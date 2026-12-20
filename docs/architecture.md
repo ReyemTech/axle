@@ -1,7 +1,37 @@
 # Architecture
 
-Axle is one Rust crate (`axle-mcp`) that builds one binary, `axl`. The same binary is the
-server, the per-session stdio bridge, the Claude Code hook and the admin CLI.
+Axle is one Rust library (`axle-mcp`, imported as `axle`) that builds one binary, `axl`. The
+same binary is the server, the per-session stdio bridge, the Claude Code hook and the admin
+CLI.
+
+## Client and server halves
+
+The library has a client half and a server half. The server half (`store`, `service`, `http`,
+`ui`, `mcp`, `delivery`, `events`, `embed`, `archive`, `metrics`, `health`, `settings`,
+`supervise`, `config`, `schedule`) compiles only with the `server` feature, which is on by
+default. The client half (`bridge`, `hook`, `cli`, `client`, `install`, `daemon`, `usage`,
+`check`, `statusline`, `latest_release`, `version`, `domain`, `session_mode`, `clock`) and
+`shared` compile in both builds.
+
+- `src/shared/` holds what both halves use: header names and the peer-text frame
+  (`protocol.rs`), label rules, text limits, the usage, limit and model types, the GitHub and
+  backup views the CLI prints, the archive line format, stacking advice, and the offline MCP
+  tool list (`catalog.json`, the router's `tool_definitions()` written out; `tests/mcp_catalog.rs`
+  keeps it current). Each server module that used to define one of these re-exports it, so
+  server code keeps its old paths (`mcp::SESSION_HEADER`, `store::UsageCounts`, …).
+- **Boundary rule:** client code never imports a `cfg(feature = "server")` module. A new item
+  the client needs moves into `src/shared/` and the server module re-exports it.
+- The repository is a Cargo workspace: the root package `axle-mcp` (the full `axl`, what every
+  installer ships) and `crates/axl`, the thin `axl`: the same `src/main.rs` built without the
+  `server` feature, as the binary `axl-thin` (not published or shipped yet). Cargo at the root
+  builds `axle-mcp` only. The thin binary runs every client command itself and `exec`s
+  `axl-server` for `serve`, `migrate`, `token`, `usage` and `stats` (`src/cli/forward.rs`;
+  exit 2 with an install hint when there is none; `AXL_FORWARDED` stops a loop). `axl install`
+  in local mode mints its token with `axl-server token create`.
+- CI's `thin` job checks and lints both, runs `cargo test -p axl`, and fails if
+  `sqlx-postgres`, `sqlx-macros`, `askama` or `prometheus-client` enters the thin dependency
+  tree. The thin build keeps `sqlx` with SQLite only: `axl db backup` and the Hermes hook read
+  SQLite files.
 
 ## Components
 
@@ -52,7 +82,7 @@ flowchart TB
 | Store | `src/store/` | A `Store` trait (`mod.rs`), the shared request and outcome types by area (`tasks.rs`, `delivery.rs`, …), and the `sqlite/` and `postgres/` implementations, each split into the same area modules plus `common.rs`; migrations in `migrations/`; `metered.rs` wraps any `Store` to time each call into `axl_store_query_seconds`, and serves the settings and per-host `account_limits` reads from `cache.rs` (30 s and 60 s TTLs, cleared by this process's writes and by `SettingsChanged`). |
 | Delivery engine | `src/delivery/engine/` | The forge-neutral delivery engine, the one system that tracks delivery: neutral model and `Forge` trait, the GitHub adapter (`github/`), the work queue (`queue.rs`), the observer (`observe.rs`), the projector that writes Axle's PR rows from snapshots (`project.rs`, with stack upkeep in `restack.rs`), the decider (`decide/`), the executor (`execute.rs`) and performer (`perform.rs`), rule owners (`owners.rs`), the backfill from pre-0.2.0 poller state (`backfill.rs`), the comparator for rules in shadow (`compare.rs`), the rule pass (`rules.rs`), the review-service seam (`review.rs`), the handle (`handle.rs`) and the loop (`runner.rs`). On whenever a GitHub credential is configured. |
 | Engine store area | `src/store/engine.rs`, `src/store/{sqlite,postgres}/engine.rs` | `engine_work` (queue), `pr_snapshots`, `engine_marks`, `engine_actions`, `engine_shadow_diffs` and the observe log `engine_observations` (one row per finished work item, keyed by its lease token); the log prune. |
-| GitHub credentials | `src/delivery/github/{credentials,resolver,app,permissions}.rs`, `src/delivery/seal.rs`, `src/delivery/install_state.rs`, `src/service/forge_credentials.rs` | Per-repo resolution (App installation, stored token, env token; no fallback after a failure), App JWT and cached installation tokens, credential sealing under `AXL_SECRET_KEY`, the signed install `state`, and storing, revoking and syncing credentials. |
+| GitHub credentials | `src/delivery/github/{credentials,resolver,app}.rs`, `src/shared/github_permissions.rs`, `src/delivery/seal.rs`, `src/delivery/install_state.rs`, `src/service/forge_credentials.rs` | Per-repo resolution (App installation, stored token, env token; no fallback after a failure), App JWT and cached installation tokens, credential sealing under `AXL_SECRET_KEY`, the signed install `state`, and storing, revoking and syncing credentials. |
 | GitHub onboarding | `src/cli/github/{mod,app,token,status}.rs`, `src/http/forge_admin.rs`, `src/service/forge_status.rs`, `src/delivery/github/verify.rs` | `axl github app create` (manifest flow on a loopback callback), `token` and `status`; the owner routes under `/v1/admin/github` they call; per-repo status (credential per purpose, missing permissions, rate limit); token checks by read probes and write probes on PR #0. |
 | Forge store area | `src/store/forge.rs`, `src/store/{sqlite,postgres}/forge.rs` | `forge_accounts` (App installations bound to the scope) and `forge_credentials` (sealed, write-only). |
 | Event bus | `src/events.rs` | Publishes changes after each commit. |
@@ -60,7 +90,7 @@ flowchart TB
 | Health window | `src/health.rs`, `ui::admin_health` | The last hour of request timings by route, pool waits, background loop passes and slow UI requests, in one-minute slots with bounded routes; owned by `Metrics` and fed from the same calls, read by `/ui/admin/health` without Prometheus. |
 | Web UI | `src/ui/`, `templates/`, `static/` | Server-rendered pages and fragments, embedded in the binary. |
 | Bridge | `src/bridge/` | Stdio MCP proxy, project detection, presence loop, session file, per-request chat sessions for shared-process harnesses such as OpenCode (`natives.rs`), wake listener and per-harness wake adapters (`adapters/`). |
-| Hook | `src/hook/` | Claude Code and Codex hooks; strictly fail-open. Each sends an activity report (`POST /v1/activity`): a heartbeat, plus what it saw of subagents. A `git push` sends a push report (`POST /v1/push`) with the branch's changed hunks (`src/delivery/hunks.rs`, also fed by PR patches). `guard.rs` is the git pre-commit and pre-push guard (`axl guard pre-commit|pre-push`, `POST /v1/reservations/check`), also fail-open. |
+| Hook | `src/hook/` | Claude Code and Codex hooks; strictly fail-open. Each sends an activity report (`POST /v1/activity`): a heartbeat, plus what it saw of subagents. A `git push` sends a push report (`POST /v1/push`) with the branch's changed hunks (`src/shared/hunks.rs`, also fed by PR patches). `guard.rs` is the git pre-commit and pre-push guard (`axl guard pre-commit|pre-push`, `POST /v1/reservations/check`), also fail-open. |
 | Delegations | `src/service/delegations.rs`, `src/store/delegations.rs` | The subagents a session dispatched, recorded from the hooks' activity reports. |
 | Knowledge | `src/service/knowledge.rs`, `src/store/knowledge.rs`, `src/store/{sqlite,postgres}/knowledge.rs`, `src/mcp/knowledge.rs`, `src/ui/knowledge.rs`, `src/http/knowledge.rs`, `src/service/embeddings/` | A project's findings (short notes) and docs (long named Markdown documents, versioned by folding onto the open doc of the same name), in `project_findings` with their history in `project_finding_events`; the `knowledge_*` tools and their deprecated `finding_*` aliases, the project page's Knowledge section and doc page, `/v1/knowledge` (and the deprecated `/v1/findings`), and the embeddings job for search by meaning. |
 | File reservations | `src/store/reservations.rs` (validation and the overlap rule), `src/service/tasks.rs` (`declare_paths`) | The paths a task declares it touches; overlaps with other live tasks are reported, never blocked. |

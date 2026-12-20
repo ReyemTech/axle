@@ -127,7 +127,7 @@ pub async fn open_events(
     };
     let res = stream_http
         .get(url)
-        .header(crate::mcp::SESSION_HEADER, session.to_string())
+        .header(crate::shared::protocol::SESSION_HEADER, session.to_string())
         .bearer_auth(token)
         .send()
         .await

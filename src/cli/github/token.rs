@@ -7,10 +7,10 @@ use serde_json::json;
 use super::{GithubEnv, OwnerClient, decode, notes, usage};
 use crate::cli::flow::Level;
 use crate::client::ClientError;
-use crate::delivery::github::permissions::token_form_permissions;
-use crate::delivery::github::verify::RepoCheck;
-use crate::service::forge_credentials::TokenCheck;
-use crate::service::forge_status::{CredentialView, GithubInfo};
+use crate::shared::forge::RepoCheck;
+use crate::shared::forge::TokenCheck;
+use crate::shared::forge::{CredentialView, GithubInfo};
+use crate::shared::github_permissions::token_form_permissions;
 
 /// How long the pre-filled token lives, in days.
 const EXPIRES_IN_DAYS: &str = "90";
@@ -263,8 +263,8 @@ pub async fn token(env: &mut GithubEnv<'_>, args: TokenArgs) -> Result<TokenOutc
 /// to `REQUEST_TIMEOUT`, plus a minute of margin; at least the client's usual minute, at most
 /// half an hour.
 pub(crate) fn token_check_wait(repos: usize) -> std::time::Duration {
-    use crate::delivery::github::client::REQUEST_TIMEOUT;
-    use crate::service::forge_credentials::CHECK_CONCURRENCY;
+    use crate::shared::forge::CHECK_CONCURRENCY;
+    use crate::shared::forge::REQUEST_TIMEOUT;
     const PROBES_PER_REPO: u32 = 5;
     const MARGIN: std::time::Duration = std::time::Duration::from_secs(60);
     const CAP: std::time::Duration = std::time::Duration::from_secs(30 * 60);

@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-use crate::store::ReportedModel;
+use crate::shared::models::ReportedModel;
 
 /// How long the Claude Code probe may take before it is given up.
 pub const CLAUDE_PROBE_TIMEOUT: Duration = Duration::from_secs(20);

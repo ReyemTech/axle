@@ -242,26 +242,7 @@ pub enum Backend {
     Postgres(PgUrls),
 }
 
-/// The file a `sqlite:` URL names, read exactly as SQLx opens it (the text after
-/// `sqlite://` or `sqlite:` up to `?`, percent-decoded; no host part), or `None` for an
-/// in-memory database or a URL SQLx would refuse.
-pub fn sqlite_url_file(url: &str) -> Option<std::path::PathBuf> {
-    let url = url.trim();
-    if !url.starts_with("sqlite:") {
-        return None;
-    }
-    let query = url.split_once('?').map_or("", |(_, q)| q);
-    if url::form_urlencoded::parse(query.as_bytes()).any(|(k, v)| k == "mode" && v == "memory") {
-        return None;
-    }
-    let opts: sqlx::sqlite::SqliteConnectOptions = url.parse().ok()?;
-    let file = opts.get_filename();
-    let text = file.to_string_lossy();
-    if text.is_empty() || text.starts_with("file:sqlx-in-memory") {
-        return None;
-    }
-    Some(file.to_path_buf())
-}
+pub use crate::shared::backup::sqlite_url_file;
 
 /// Where a PostgreSQL server connects.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -8,7 +8,6 @@
 
 use std::collections::HashMap;
 
-use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::config::ServerConfig;
@@ -17,7 +16,7 @@ use crate::delivery::github::permissions::{
     MERGE_PERMISSIONS, READ_PERMISSIONS, missing_from_grants,
 };
 use crate::delivery::github::resolver::{Binding, CredentialResolver, FORGE};
-use crate::delivery::github::verify::{RateLimit, RepoCheck, TokenVerifier, web_url};
+use crate::delivery::github::verify::{RepoCheck, TokenVerifier, web_url};
 use crate::delivery::links::RepoRef;
 use crate::domain::ProjectDelivery;
 use crate::service::forge_credentials::{ForgeCredentialError, ForgeCredentialService};
@@ -75,71 +74,10 @@ where
     out
 }
 
-/// The path GitHub delivers webhooks to on this server (spec call 9).
-pub const WEBHOOK_PATH: &str = "/v1/forge/github/webhook";
-
-/// The App this server uses, without its secrets.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AppInfo {
-    pub app_id: String,
-    /// `env` (`AXL_GITHUB_APP_ID`) or `stored`.
-    pub from: String,
-}
-
-/// What the server can do with GitHub credentials, without calling GitHub.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GithubInfo {
-    /// The credential host, e.g. `github.com`.
-    pub host: String,
-    /// The REST API base (`AXL_GITHUB_API_URL`).
-    pub api_url: String,
-    /// The browser address of that GitHub (`https://github.com`).
-    pub web_url: String,
-    /// `AXL_GITHUB_WEBHOOK_URL`, else `AXL_PUBLIC_URL` + [`WEBHOOK_PATH`], when either is set.
-    pub webhook_url: Option<String>,
-    /// `AXL_PUBLIC_URL`, the UI's address (a new App's homepage); absent from older servers.
-    #[serde(default)]
-    pub public_url: Option<String>,
-    /// Whether `webhook_url` is `AXL_GITHUB_WEBHOOK_URL` (so not on the UI's host); false from
-    /// older servers, whose `webhook_url` is always `AXL_PUBLIC_URL`-derived.
-    #[serde(default)]
-    pub webhook_url_override: bool,
-    /// Whether `AXL_SECRET_KEY` is set (storing needs it).
-    pub secret_key: bool,
-    /// Whether the GitHub source started on (else a first stored credential needs a restart).
-    pub source_on: bool,
-    pub app: Option<AppInfo>,
-    /// `auto` or `signed_state`; `None` when no credential can exist.
-    pub binding: Option<String>,
-    /// Why the App could not be read (a stored App under another key, …).
-    pub app_error: Option<String>,
-    /// How many project repositories a token check reads (`GET /v1/admin/github` fills it;
-    /// the CLI sizes its wait for `POST /v1/admin/github/tokens` from it).
-    #[serde(default)]
-    pub check_repos: usize,
-}
-
-/// A stored credential as an answer shows it: no secret, no sealed value.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CredentialView {
-    pub id: uuid::Uuid,
-    /// `pat` or `app`.
-    pub kind: String,
-    /// `read`, `merge` or `any`.
-    pub purpose: String,
-    pub last4: Option<String>,
-    /// The token's user, or the App's slug.
-    pub account: Option<String>,
-    pub status: String,
-    pub status_reason: Option<String>,
-    #[serde(with = "time::serde::rfc3339::option", default)]
-    pub expires_at: Option<OffsetDateTime>,
-    #[serde(with = "time::serde::rfc3339::option", default)]
-    pub last_used_at: Option<OffsetDateTime>,
-    pub created_by: String,
-    #[serde(with = "time::serde::rfc3339")]
-    pub created_at: OffsetDateTime,
-}
+pub use crate::shared::forge::{
+    AppInfo, CredentialView, GithubInfo, GithubStatus, InstallationView, LaneStatus, RepoStatus,
+    WEBHOOK_PATH,
+};
 
 impl From<&ForgeCredentialInfo> for CredentialView {
     fn from(c: &ForgeCredentialInfo) -> Self {
@@ -157,59 +95,6 @@ impl From<&ForgeCredentialInfo> for CredentialView {
             created_at: c.created_at,
         }
     }
-}
-
-/// An App installation bound to this scope.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InstallationView {
-    pub id: String,
-    pub account: String,
-    /// `all` or `selected`.
-    pub selection: String,
-    pub repositories: Vec<String>,
-    pub status: String,
-    pub binding: String,
-}
-
-/// One purpose's credential for a repo.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LaneStatus {
-    /// The credential's label (`app:installation/7`); `None` when there is none.
-    pub source: Option<String>,
-    /// The credential in words (`GitHub App installation 7 (acme)`).
-    pub credential: Option<String>,
-    /// What it lacks, in words; `None` when Axle cannot tell (an env token).
-    pub missing: Option<Vec<String>>,
-    /// Why the credential cannot be used or checked.
-    pub error: Option<String>,
-    /// Permissions its check could neither refuse nor confirm (a stored merge token's
-    /// write probes).
-    #[serde(default)]
-    pub unverified: Vec<String>,
-}
-
-/// One project repository.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RepoStatus {
-    pub repo: String,
-    pub read: LaneStatus,
-    pub write: LaneStatus,
-    pub rate_limit: Option<RateLimit>,
-    pub rate_limit_error: Option<String>,
-    /// Webhook delivery health over the last day, from the deliveries of the App
-    /// installation that reads the repo and of the repository webhooks of its projects
-    /// (`webhook_json`); `None` when none was recorded ("not set up").
-    pub webhook: Option<serde_json::Value>,
-    #[serde(with = "time::serde::rfc3339::option", default)]
-    pub last_observed_at: Option<OffsetDateTime>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GithubStatus {
-    pub info: GithubInfo,
-    pub credentials: Vec<CredentialView>,
-    pub installations: Vec<InstallationView>,
-    pub repos: Vec<RepoStatus>,
 }
 
 /// Every project repository (`owner/name`, lowercased, sorted, once each), GitHub polling on

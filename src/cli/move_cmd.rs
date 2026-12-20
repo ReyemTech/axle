@@ -217,7 +217,7 @@ impl Admin {
 
     fn authed(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         match &self.cred {
-            Some(Credential::Secret(s)) => req.header(crate::http::admin::SECRET_HEADER, s),
+            Some(Credential::Secret(s)) => req.header(crate::shared::protocol::SECRET_HEADER, s),
             Some(Credential::Grant(g)) => req.bearer_auth(g),
             None => req,
         }
@@ -596,7 +596,7 @@ async fn copy(source: &Admin, target: &Admin, mode: Mode) -> Result<Copied, Clie
                         held.0.extend_from_slice(&bytes[..i]);
                         held.1 = true;
                     }
-                    None if held.0.len() < crate::archive::MAX_LINE => {
+                    None if held.0.len() < crate::shared::archive_format::MAX_LINE => {
                         held.0.extend_from_slice(bytes)
                     }
                     None => held.1 = true,
@@ -656,8 +656,8 @@ async fn copy(source: &Admin, target: &Admin, mode: Mode) -> Result<Copied, Clie
     // its background work (the wake ticker) may already have written rows of its own.
     let manifest = {
         let held = first_line.lock().unwrap_or_else(|p| p.into_inner());
-        match serde_json::from_slice::<crate::archive::Line>(&held.0) {
-            Ok(crate::archive::Line::Manifest(m)) => m,
+        match serde_json::from_slice::<crate::shared::archive_format::Line>(&held.0) {
+            Ok(crate::shared::archive_format::Line::Manifest(m)) => m,
             _ => {
                 return Err(ClientError::Server(
                     "the import ran, but the source's archive manifest could not be read to \
@@ -893,7 +893,7 @@ pub async fn run_move(env: &mut MoveEnv<'_>, args: MoveArgs) -> Result<MoveRepor
             merge = true;
         } else {
             return Err(usage(
-                crate::http::admin::not_empty_text(&target_info.blocking).replacen(
+                crate::shared::protocol::not_empty_text(&target_info.blocking).replacen(
                     "this server",
                     &format!("the target {target_url}"),
                     1,

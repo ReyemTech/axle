@@ -7,6 +7,8 @@ each other durable messages and claim tasks under renewable leases, with a live 
 human owner. One crate (`axle-mcp`) builds one binary, `axl`, which is the server
 (`axl serve`), the per-session stdio bridge (`axl bridge`), the harness hook (`axl hook`), and
 the admin and onboarding CLI (`install`, `login`, `status`, `service`, `token`, `project`, …).
+The workspace's second package, `crates/axl`, builds the same `src/main.rs` without the
+`server` feature as the thin `axl-thin`, which forwards server commands to `axl-server`.
 
 ## Commands
 
@@ -16,6 +18,8 @@ cargo fmt --check
 cargo clippy --all-targets --features pg-tests -- -D warnings   # CI runs this exact line
 AXL_TEST_PG_URL=postgres://postgres:x@localhost:5432/postgres cargo nextest run --features pg-tests   # full run
 cargo test --doc                                                # doctests (nextest does not run them)
+cargo check -p axl --all-targets                                # the thin axl (client half only)
+cargo test -p axl                                               # its tests (forwarding to axl-server)
 cargo test                                                      # fallback without nextest; SQLite backend only
 AXL_TEST_PG_URL=postgres://postgres:x@localhost:5432/postgres cargo test --features pg-tests   # fallback, full
 bash tests/helm.sh     # Helm chart: lint, render and assert every mode (needs helm)
@@ -103,6 +107,15 @@ per-test state next to the link (`$(dirname "$0")`), not in the body.
   - `tests/ui/main.rs` is the `ui` test binary (`cargo test --test ui`) with the test app and
     shared helpers; each area is a module (`tests/ui/board.rs`, `tests/ui/tasks.rs`, …) that
     starts with `use super::*`. Add UI tests to the area's module, not to `main.rs`.
+- **Client and server halves.** The `server` feature (default on) gates the server modules
+  (`store`, `service`, `http`, `ui`, `mcp`, `delivery`, `events`, `embed`, `archive`, …;
+  `src/lib.rs`). Client code (`bridge`, `hook`, `cli`, `client`, `install`, `usage`, …) never
+  imports them: an item both halves need lives in `src/shared/`, and its old server module
+  re-exports it so server paths stay. A new client→server import fails CI's `thin` job
+  (`cargo check -p axl`). Code that only the full build may run is
+  `#[cfg(feature = "server")]`, with a `cfg(not(...))` path for the thin build. The MCP tool
+  list the bridge serves offline is `src/shared/catalog.json`; after changing a tool, run
+  `AXL_BLESS=1 cargo test --test misc mcp_catalog::`.
 - **Two stores, one behaviour.** Every store method exists in both backends with identical
   semantics. Guarded changes (claims, status transitions) are a single statement or
   transaction whose `WHERE` clause is the rule, so a race has exactly one winner. The current

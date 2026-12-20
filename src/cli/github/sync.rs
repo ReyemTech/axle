@@ -14,8 +14,8 @@ use serde_json::json;
 use super::{GithubEnv, OwnerClient, decode, usage};
 use crate::cli::flow::Level;
 use crate::client::ClientError;
-use crate::service::forge_status::GithubInfo;
-use crate::service::github_app_sync::AppSyncReport;
+use crate::shared::forge::AppSyncReport;
+use crate::shared::forge::GithubInfo;
 
 /// The exit code of `axl github app sync` (and of `app create` handing off to it) when the
 /// App is still out of sync.

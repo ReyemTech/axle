@@ -1,17 +1,23 @@
 use std::net::SocketAddr;
 use std::process::ExitCode;
+#[cfg(feature = "server")]
 use std::sync::Arc;
 
+#[cfg(feature = "server")]
 use axle::clock::{Clock, SystemClock};
+#[cfg(feature = "server")]
 use axle::config::{Overrides, ServerConfig, backend_from_env};
 use axle::domain::TokenId;
+#[cfg(feature = "server")]
 use axle::service::auth::AuthService;
+#[cfg(feature = "server")]
 use axle::store::{Store, open_store};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+#[cfg(feature = "server")]
 use time::format_description::well_known::Rfc3339;
 
 #[derive(Parser)]
-#[command(name = "axl", version, about = "MCP coordination server")]
+#[command(name = "axl", version = axle::version::VERSION, about = "MCP coordination server")]
 struct Cli {
     /// Use this configured server for this one command (see `axl server list`); goes before
     /// the command, e.g. `axl --server home status`
@@ -760,6 +766,11 @@ async fn main() -> ExitCode {
         Ok(cli) => cli,
         Err(e) => e.exit(),
     };
+    // A thin `axl` (no `server` feature) runs the server's commands in `axl-server`.
+    #[cfg(not(feature = "server"))]
+    if let Some(cmd) = server_command(&cli.command) {
+        axle::cli::forward::exec_server(cmd);
+    }
     if let Some(name) = &cli.server
         && let Ok(home) = home_dir()
         && let Some(e) = axle::cli::server::check_selected_server(&home, name)
@@ -795,6 +806,7 @@ async fn main() -> ExitCode {
         Command::Hook { .. } | Command::Guard { .. } | Command::Statusline { .. } => {
             unreachable!("handled before argument parsing")
         }
+        #[cfg(feature = "server")]
         Command::Serve {
             bind,
             trusted_header,
@@ -885,18 +897,28 @@ async fn main() -> ExitCode {
         Command::Upgrade { yes, no_install } => return upgrade(yes, no_install).await,
         Command::Logout { revoke } => logout(revoke).await,
         Command::Service { command } => service(command),
+        #[cfg(feature = "server")]
         Command::Migrate => migrate().await,
         Command::Man { out } => man(&out),
         Command::Db { command } => db(command).await,
+        #[cfg(feature = "server")]
         Command::Token { command } => token(command).await,
         Command::Github { command } => github(command).await,
         Command::Project { command } => project(command),
         Command::Server { command } => server_cmd(command),
         Command::Scope { command } => scope_cmd(command).await,
         Command::Host { command } => host(command).await,
+        #[cfg(feature = "server")]
         Command::Usage { command } => usage(command).await,
+        #[cfg(feature = "server")]
         Command::Stats { command } => stats(command).await,
         Command::Report { command } => return report_cmd(command).await,
+        #[cfg(not(feature = "server"))]
+        Command::Serve { .. }
+        | Command::Migrate
+        | Command::Token { .. }
+        | Command::Usage { .. }
+        | Command::Stats { .. } => unreachable!("forwarded to axl-server"),
         Command::Engine { command } => return engine_cmd(command).await,
         Command::Move {
             from,
@@ -926,6 +948,19 @@ async fn main() -> ExitCode {
             axle::cli::flow::current().fail(e);
             ExitCode::FAILURE
         }
+    }
+}
+
+/// The command a thin `axl` forwards to `axl-server`, by name, if `command` is one.
+#[cfg(not(feature = "server"))]
+fn server_command(command: &Command) -> Option<&'static str> {
+    match command {
+        Command::Serve { .. } => Some("serve"),
+        Command::Migrate => Some("migrate"),
+        Command::Token { .. } => Some("token"),
+        Command::Usage { .. } => Some("usage"),
+        Command::Stats { .. } => Some("stats"),
+        _ => None,
     }
 }
 
@@ -1051,6 +1086,7 @@ async fn rewake_hook() -> i32 {
     }
 }
 
+#[cfg(feature = "server")]
 async fn serve(
     bind: Option<SocketAddr>,
     trusted_header: Option<String>,
@@ -1935,6 +1971,7 @@ fn project(command: ProjectCommand) -> CliResult {
     Ok(())
 }
 
+#[cfg(feature = "server")]
 async fn migrate() -> CliResult {
     axle::store::run_migrations(&backend_from_env()?).await?;
     eprintln!("axl: migrations applied");
@@ -2036,6 +2073,7 @@ async fn report_cmd(command: ReportCommand) -> ExitCode {
     ExitCode::from(code)
 }
 
+#[cfg(feature = "server")]
 async fn usage(command: UsageCommand) -> CliResult {
     let UsageCommand::Reprice { since, unpriced } = command;
     let since = since
@@ -2059,6 +2097,7 @@ async fn usage(command: UsageCommand) -> CliResult {
     Ok(())
 }
 
+#[cfg(feature = "server")]
 async fn stats(command: StatsCommand) -> CliResult {
     use axle::store::rollup::RollupDomain;
     let StatsCommand::Rebuild { domain, since } = command;
@@ -2089,6 +2128,7 @@ async fn stats(command: StatsCommand) -> CliResult {
     Ok(())
 }
 
+#[cfg(feature = "server")]
 async fn token(command: TokenCommand) -> CliResult {
     let backend = backend_from_env()?;
     let store: Arc<dyn Store> = open_store(&backend).await?;
@@ -2168,6 +2208,7 @@ async fn token(command: TokenCommand) -> CliResult {
 }
 
 /// The scope `name_or_id` names on `backend`, or an error listing the scopes there are.
+#[cfg(feature = "server")]
 async fn scope_named(
     backend: &axle::config::Backend,
     name_or_id: &str,
@@ -2266,7 +2307,7 @@ mod tests {
     fn ui_login_command_parses() {
         let url = "https://axle.example.com";
         let code = "ABCDE-FGHJK";
-        let shown = axle::ui::connect::login_command(url, code);
+        let shown = axle::shared::labels::login_command(url, code);
         let argv: Vec<&str> = shown.split(' ').collect();
         match Cli::try_parse_from(&argv).unwrap().command {
             Command::Install {

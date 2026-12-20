@@ -4,11 +4,11 @@
 pub mod engine;
 pub mod followups;
 pub mod github;
-pub mod hunks;
+pub use crate::shared::hunks;
 pub mod install_state;
-pub mod links;
+pub use crate::shared::links;
 pub mod patch;
 pub mod regions;
 pub mod seal;
-pub mod signal;
+pub use crate::shared::signal;
 pub mod stages;

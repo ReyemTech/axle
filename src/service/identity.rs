@@ -284,43 +284,22 @@ impl IdentityService {
     }
 }
 
-/// Longest accepted host or harness, in bytes.
-pub const NAME_MAX: usize = 64;
-/// Longest accepted project key, in bytes.
-pub const PROJECT_KEY_MAX: usize = 200;
+pub use crate::shared::labels::{LOCAL_PREFIX, NAME_MAX, PROJECT_KEY_MAX};
 
-/// Accepts only `[A-Za-z0-9._:@-]` (plus `/` when `slash`), at most `max` bytes. Hosts and
-/// harnesses may not contain `/`, which separates the parts of an agent label.
+/// [`crate::shared::labels::check_label`] as an [`IdentityError::Invalid`].
 pub fn check_label(
     field: &'static str,
     value: &str,
     max: usize,
     slash: bool,
 ) -> Result<(), IdentityError> {
-    if value.len() > max {
-        return Err(IdentityError::Invalid {
-            field,
-            reason: "too long",
-        });
-    }
-    let ok = value
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b".:_@-".contains(&b) || (slash && b == b'/'));
-    if !ok {
-        return Err(IdentityError::Invalid {
-            field,
-            reason: if slash {
-                "only letters, digits and . _ : @ - / are allowed"
-            } else {
-                "only letters, digits and . _ : @ - are allowed"
-            },
-        });
-    }
-    Ok(())
+    crate::shared::labels::check_label(field, value, max, slash).map_err(|e| {
+        IdentityError::Invalid {
+            field: e.field,
+            reason: e.reason,
+        }
+    })
 }
-
-/// The first segment of every local project key (`local/<host>/<folder>`).
-pub const LOCAL_PREFIX: &str = "local/";
 
 /// The host and folder of a local project key: `local/mac/axl-saas` → `("mac", "axl-saas")`.
 pub fn local_parts(key: &str) -> Option<(&str, &str)> {

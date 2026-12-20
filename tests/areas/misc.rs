@@ -11,6 +11,8 @@ mod common;
 mod bench_stats;
 #[path = "../bench_ui.rs"]
 mod bench_ui;
+#[path = "../mcp_catalog.rs"]
+mod mcp_catalog;
 
 /// Every `tests/<unit>.rs` and `tests/<unit>/main.rs` is a module of exactly one area binary,
 /// and every area root is a `[[test]]` in Cargo.toml: with `autotests = false` a file no

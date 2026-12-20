@@ -12,7 +12,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use super::{Line, ParsedRecord, Parser, ParserState};
-use crate::store::UsageCounts;
+use crate::shared::usage::UsageCounts;
 
 pub(super) struct ClaudeCode;
 

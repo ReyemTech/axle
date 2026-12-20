@@ -6,11 +6,11 @@
 
 pub mod api;
 pub mod app;
-pub mod app_sync;
+pub use crate::shared::github_app_sync as app_sync;
 pub mod client;
 pub mod credentials;
 pub mod findings;
-pub mod permissions;
+pub use crate::shared::github_permissions as permissions;
 pub mod registry;
 pub mod resolver;
 pub mod stacks;

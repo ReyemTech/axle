@@ -15,7 +15,8 @@ use serde_json::{Value, json};
 use crate::client::{
     AxlDir, ClientError, load_config, read_token, resolve_host, resolve_server_url, save_config,
 };
-use crate::service::hosts::machine_name;
+
+use crate::shared::labels::machine_name;
 
 /// How long the CLI waits for the owner to approve.
 const GRANT_WAIT: Duration = Duration::from_secs(10 * 60);
@@ -94,7 +95,7 @@ async fn post(
     let mut req = client.post(url).json(&body);
     match cred {
         Some(Credential::Grant(g)) => req = req.bearer_auth(g),
-        Some(Credential::Secret(s)) => req = req.header(crate::http::admin::SECRET_HEADER, s),
+        Some(Credential::Secret(s)) => req = req.header(crate::shared::protocol::SECRET_HEADER, s),
         None => {}
     }
     let res = req

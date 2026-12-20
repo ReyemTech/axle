@@ -7,7 +7,7 @@ use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 
 use crate::domain::SessionId;
-use crate::store::{LimitSource, LimitWindow};
+use crate::shared::account_limits::{LimitSource, LimitWindow};
 
 /// Windows in one reading.
 pub const MAX_WINDOWS: usize = 4;

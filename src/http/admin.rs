@@ -48,8 +48,8 @@ use crate::config::Backend;
 use crate::store::archive::{ArchiveFault, ImportOutcome, ImportPlan, MergeOptions, blocking_rows};
 use crate::store::{AdminGrantPolled, AdminGrantRow, Store, StoreError};
 
-/// The header that carries the admin secret.
-pub const SECRET_HEADER: &str = "x-axl-admin-secret";
+pub use crate::shared::protocol::{SECRET_HEADER, not_empty_text};
+
 /// Prefix of an owner grant, so it can never be mistaken for an agent token (`axl_…`).
 pub const GRANT_PREFIX: &str = "axlo_";
 /// How long an approved grant works.
@@ -630,15 +630,6 @@ async fn import(
 }
 
 /// `this server already holds 3 projects, 2 tasks; move needs a fresh server`.
-pub fn not_empty_text(blocking: &std::collections::BTreeMap<String, u64>) -> String {
-    let what: Vec<String> = blocking.iter().map(|(t, n)| format!("{n} {t}")).collect();
-    format!(
-        "this server already holds {}, so nothing was written. axl move imports into a fresh \
-         server (a new database) unless you pass --merge to merge into it (preview with \
-         --merge --dry-run)",
-        what.join(", ")
-    )
-}
 
 #[derive(Deserialize)]
 struct StartRequest {

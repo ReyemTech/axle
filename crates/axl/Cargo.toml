@@ -1,0 +1,31 @@
+# The thin `axl`: the same CLI as `axle-mcp`'s `axl` (it builds the same src/main.rs), built
+# from the library's client half only. Server commands (`serve`, `migrate`, `token`, `usage`,
+# `stats`) exec `axl-server` (src/cli/forward.rs). Not published or shipped yet.
+[package]
+name = "axl"
+version.workspace = true
+edition = "2024"
+rust-version = "1.94"
+license = "Elastic-2.0"
+publish = false
+
+[package.metadata.dist]
+dist = false
+
+# `axl-thin`, not `axl`: two packages writing `target/<profile>/axl` would overwrite each
+# other in a shared target directory.
+[[bin]]
+name = "axl-thin"
+path = "../../src/main.rs"
+
+[features]
+# Never on here; declared so the shared src/main.rs's `cfg(feature = "server")` is known.
+server = ["axle-mcp/server"]
+
+[dependencies]
+axle-mcp = { path = "../..", default-features = false }
+clap = { version = "4.6.10", features = ["derive", "string"] }
+libc = "0.2.191"
+time = { version = "0.3.55", features = ["macros", "serde-well-known"] }
+tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+uuid = { version = "1.29.3", features = ["v7"] }

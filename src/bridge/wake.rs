@@ -244,7 +244,7 @@ pub trait WakeAdapter: Send + Sync {
     }
     /// The models the harness can run, for `POST /v1/models`, at most once per connection.
     /// The bridge asks after each heartbeat. The default has none.
-    async fn models(&self) -> Option<Vec<crate::store::ReportedModel>> {
+    async fn models(&self) -> Option<Vec<crate::shared::models::ReportedModel>> {
         None
     }
     /// Stops the child processes the adapter holds, before an in-place switch (`reexec`);
@@ -1469,7 +1469,7 @@ async fn reset(bridge: &Bridge, http: &reqwest::Client, r: &ResetData) {
         Some(d) => {
             let ask = StillWanted { bridge, http, r };
             let follow_up =
-                crate::service::handoff::text::clear_follow_up(&bridge.inner.config.harness);
+                crate::shared::handoff_text::clear_follow_up(&bridge.inner.config.harness);
             run_reset(d.as_ref(), r.expect.as_deref(), IDLE_WAIT, &ask, follow_up).await
         }
     };

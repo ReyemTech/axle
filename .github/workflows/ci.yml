@@ -149,6 +149,34 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --features pg-tests -- -D warnings
 
+  # The thin `axl` (crates/axl): the library without its `server` feature, and the binary
+  # built from it. A client module that imports a server one fails here; so does a server
+  # crate that creeps into the thin dependency tree.
+  thin:
+    needs: changes
+    if: ${{ needs.changes.outputs.code == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: thin
+          save-if: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/main' }}
+      - run: cargo check -p axl --all-targets --locked
+      - run: cargo clippy -p axle-mcp --no-default-features --lib --locked -- -D warnings
+      - run: cargo clippy -p axl --all-targets --locked -- -D warnings
+      - run: cargo test -p axl --locked
+      - name: No server crates in the thin build
+        run: |
+          if cargo tree -p axl -e normal --prefix none --locked |
+            grep -E '^(sqlx-postgres|sqlx-macros|askama|prometheus-client) '; then
+            echo "::error::the thin axl depends on a server-only crate (above)"
+            exit 1
+          fi
+
   # The minimum supported Rust version (`rust-version` in Cargo.toml) still compiles every
   # target. Bump the toolchain here and `rust-version` together; the first step fails when
   # they differ.
@@ -170,6 +198,7 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo check --all-targets --locked
+      - run: cargo check -p axl --locked
 
   # Code changes compile the selected test binaries once (with pg-tests, so store_matrix!
   # tests can cover both backends), archived for the shards: every binary off pull requests,
@@ -583,7 +612,7 @@ jobs:
   # when any failed or was cancelled. Add new jobs to `needs`, never to the branch rules.
   ci-ok:
     if: ${{ always() }}
-    needs: [changes, lint, msrv, build-tests, test, test-inline, helm, smoke, docker, supply-chain, upgrade-previous-release, upgrade]
+    needs: [changes, lint, thin, msrv, build-tests, test, test-inline, helm, smoke, docker, supply-chain, upgrade-previous-release, upgrade]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

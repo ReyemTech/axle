@@ -24,8 +24,7 @@ use crate::store::{
     RepoSelection, Store, StoreError,
 };
 
-/// How many repositories `check_pat` probes at once.
-pub const CHECK_CONCURRENCY: usize = 4;
+pub use crate::shared::forge::{CHECK_CONCURRENCY, TokenCheck};
 
 /// How often installations are read again from GitHub.
 pub const ACCOUNTS_REFRESH: std::time::Duration = std::time::Duration::from_secs(3600);
@@ -59,27 +58,6 @@ pub enum InstallerProof {
     BadCode,
     /// The App has no OAuth client ID and secret, so nothing can be confirmed.
     NoOAuthClient,
-}
-
-/// What `check_pat` found: whose token it is, when it expires, and what it may do per repo.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct TokenCheck {
-    pub login: String,
-    #[serde(with = "time::serde::rfc3339::option", default)]
-    pub expires_at: Option<time::OffsetDateTime>,
-    pub repos: Vec<RepoCheck>,
-}
-
-impl TokenCheck {
-    /// The `permissions` JSON a stored token keeps: `{"checked_at": …, "repos": [RepoCheck]}`.
-    pub fn stored_json(&self, checked_at: time::OffsetDateTime) -> serde_json::Value {
-        serde_json::json!({
-            "checked_at": checked_at
-                .format(&time::format_description::well_known::Rfc3339)
-                .unwrap_or_default(),
-            "repos": self.repos,
-        })
-    }
 }
 
 /// What one installation sync did.

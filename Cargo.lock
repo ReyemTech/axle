@@ -219,6 +219,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "axl"
+version = "0.2.16"
+dependencies = [
+ "axle-mcp",
+ "clap",
+ "libc",
+ "time",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "axle-mcp"
 version = "0.2.16"
 dependencies = [

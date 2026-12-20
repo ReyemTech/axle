@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use super::budget::{self, PART_SEP, json_len, take};
 use crate::bridge::session_file::{self, SessionInfo};
-use crate::service::context::{Context, MAX_COMPOSED, rev};
+use crate::shared::context::{Context, MAX_COMPOSED, rev};
 
 /// Of what is left after the handoff, at least this much stays for the held tasks and mail.
 const RESERVE: usize = 800;
@@ -53,10 +53,10 @@ pub(super) async fn fetch(
     cached: Option<&Context>,
 ) -> Result<Option<Context>, String> {
     let url = format!("{}/v1/context", info.server_url.trim_end_matches('/'));
-    let mut req = client
-        .get(url)
-        .bearer_auth(token)
-        .header(crate::mcp::SESSION_HEADER, info.session_id.to_string());
+    let mut req = client.get(url).bearer_auth(token).header(
+        crate::shared::protocol::SESSION_HEADER,
+        info.session_id.to_string(),
+    );
     if let Some(c) = cached {
         req = req.header(
             reqwest::header::IF_NONE_MATCH,

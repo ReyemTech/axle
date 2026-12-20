@@ -24,27 +24,7 @@ use crate::store::{
     AccountStatus, ForgeAccount, ForgeRepoSeen, ForgeRepoSync, ForgeRepoSyncOutcome, Store,
 };
 
-/// One installation's result in `reconcile_report` (and `POST /v1/admin/github/repos/sync`).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct AccountReconcile {
-    /// The installation's id (`forge_accounts.external_id`).
-    pub installation: String,
-    /// Its account login.
-    pub account: String,
-    pub created: u64,
-    pub linked: u64,
-    pub refreshed: u64,
-    pub gone: u64,
-    pub back: u64,
-    /// Linked repositories listed under a new key (renamed or transferred): the new key is
-    /// an alias of their project. Also counted in `refreshed` or `back`.
-    pub renamed: u64,
-    pub skipped_local: u64,
-    /// The listing was read to its end (an incomplete one marks nothing gone).
-    pub complete: bool,
-    /// Why this installation failed, if it did (nothing was recorded for it).
-    pub error: Option<String>,
-}
+pub use crate::shared::forge::AccountReconcile;
 
 pub struct ForgeProjectService {
     store: Arc<dyn Store>,

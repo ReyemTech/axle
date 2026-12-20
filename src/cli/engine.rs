@@ -131,7 +131,7 @@ async fn send(args: &EngineArgs, env: &EngineEnv) -> Result<Value, String> {
             client
                 // A rule id is `[a-z0-9_.-]`: nothing to escape in a path.
                 .put(format!("{base}/v1/engine/rules/{rule}"))
-                .header(crate::http::admin::SECRET_HEADER, secret)
+                .header(crate::shared::protocol::SECRET_HEADER, secret)
                 .json(&json!({ "owner": owner, "project": project }))
         }
     };
@@ -144,7 +144,7 @@ async fn send(args: &EngineArgs, env: &EngineEnv) -> Result<Value, String> {
     };
     // The scope `axl scope use` selected, for a token granted several.
     let req = match crate::client::target_or_default(&dir, None).0.scope {
-        Some(scope) => req.header(crate::http::scope::SCOPE_HEADER, scope),
+        Some(scope) => req.header(crate::shared::protocol::SCOPE_HEADER, scope),
         None => req,
     };
     let res = req

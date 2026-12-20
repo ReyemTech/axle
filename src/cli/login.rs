@@ -12,7 +12,8 @@ use crate::client::{
     remove_token, resolve_host, resolve_server_url, resolve_server_url_with_warning, save_config,
     target_or_default, write_token,
 };
-use crate::mcp::UNKNOWN;
+
+use crate::shared::protocol::UNKNOWN;
 
 /// How many names a person may try before login gives up.
 const HOST_ATTEMPTS: usize = 5;
