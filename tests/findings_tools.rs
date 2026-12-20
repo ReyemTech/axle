@@ -522,6 +522,39 @@ store_matrix!(
     }
 );
 
+store_matrix!(
+    default_paths_are_capped_when_held_tasks_declare_more_than_50,
+    |store: Arc<dyn Store>| async move {
+        let server = start(store).await;
+        let a = server.agent("claude-code", &session()).await;
+
+        let too_many: Vec<String> = (0..51).map(|i| format!("src/explicit/{i}.rs")).collect();
+        let error = refused(&a, "finding_list", json!({"paths": too_many})).await;
+        assert!(error.contains("at most 50 paths"), "{error}");
+
+        for group in 0..3 {
+            let task = ok(
+                &a,
+                "task_create",
+                json!({"title": format!("work {group}"), "body": "b"}),
+            )
+            .await;
+            let paths: Vec<String> = (0..20)
+                .map(|file| format!("src/held/{group}/{file}.rs"))
+                .collect();
+            ok(
+                &a,
+                "task_claim",
+                json!({"id": task["id"], "paths": paths}),
+            )
+            .await;
+        }
+
+        let listed = ok(&a, "finding_list", json!({})).await;
+        assert_eq!(listed["findings"], json!([]));
+    }
+);
+
 store_matrix!(a_held_task_without_paths_still_ranks, |store: Arc<
     dyn Store,
 >| async move {
