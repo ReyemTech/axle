@@ -560,8 +560,6 @@ store_matrix!(
             .unwrap();
         assert!(!context.contains("Usage warning"), "{context}");
 
-        l.send("deploy", "staging is frozen", Importance::Normal)
-            .await;
         let report = |observed_at, used_percent| LimitReport {
             key: AccountKey {
                 host: "mac".into(),
@@ -590,6 +588,8 @@ store_matrix!(
             .unwrap();
         assert!(!context.contains("Usage warning"), "{context}");
 
+        l.send("deploy", "staging is frozen", Importance::Normal)
+            .await;
         store
             .record_account_limits(&report(now + Duration::seconds(2), 92.0))
             .await
