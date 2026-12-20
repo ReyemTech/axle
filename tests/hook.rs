@@ -554,11 +554,11 @@ store_matrix!(
         assert!(!context.contains("opaque-test-ref"), "{context}");
 
         let second = run(home.0.clone(), l.token.clone()).await;
-        let output: Value = serde_json::from_str(&second.stdout).unwrap();
-        let context = output["hookSpecificOutput"]["additionalContext"]
-            .as_str()
-            .unwrap();
-        assert!(!context.contains("Usage warning"), "{context}");
+        assert_eq!(
+            (second.code, second.stdout.as_str(), second.stderr.as_str()),
+            (0, "", ""),
+            "{second:?}"
+        );
 
         let report = |observed_at, used_percent| LimitReport {
             key: AccountKey {
