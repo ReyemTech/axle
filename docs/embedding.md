@@ -9,6 +9,10 @@ routes with your own sign-in, MCP tools, delivery engine rules, actions and snap
 and the task lifecycle policy. Engine capabilities and once-per-cluster jobs follow in later
 releases (`docs/superpowers/plans/2026-12-11-server-builder.md`).
 
+`axle-mcp`'s default `server` feature is the server half. With `default-features = false`
+the library is the client half only (bridge, hook, CLI, client): no `embed`, `store`, `http`
+or `mcp`; see [architecture.md](architecture.md#client-and-server-halves).
+
 ## Compatibility
 
 Only what `axle::embed` exports is meant for embedders. `AppState`, the `Store` trait,

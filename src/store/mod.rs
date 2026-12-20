@@ -35,12 +35,10 @@ mod handoffs;
 mod hosts;
 mod knowledge;
 mod leader;
-mod limits;
 mod links;
 mod locks;
 mod messages;
 mod metrics;
-mod models;
 mod needs_you;
 mod notices;
 mod options;
@@ -59,12 +57,14 @@ mod task_spans;
 mod tasks;
 mod ui_sessions;
 mod untracked;
-mod usage;
 mod wake;
 mod wake_queue;
 mod webhooks;
 mod workspace;
 
+pub use crate::shared::account_limits::*;
+pub use crate::shared::models::*;
+pub use crate::shared::usage::*;
 pub use admin_grants::*;
 pub use auth::*;
 pub use autonomy::*;
@@ -82,12 +82,10 @@ pub use handoffs::*;
 pub use hosts::*;
 pub use knowledge::*;
 pub use leader::*;
-pub use limits::*;
 pub use links::*;
 pub use locks::*;
 pub use messages::*;
 pub use metrics::*;
-pub use models::*;
 pub use needs_you::*;
 pub use notices::*;
 pub use options::*;
@@ -108,7 +106,6 @@ pub use task_spans::*;
 pub use tasks::*;
 pub use ui_sessions::*;
 pub use untracked::*;
-pub use usage::*;
 pub use wake::*;
 pub use wake_queue::*;
 pub use webhooks::*;
@@ -194,9 +191,7 @@ pub type StoreResult<T> = Result<T, StoreError>;
 /// Maximum number of outbox rows deleted per retention statement.
 pub const OUTBOX_PRUNE_BATCH: u32 = 5_000;
 
-/// Why a PostgreSQL database is not backed up by Axle itself.
-pub const BACKUP_USE_PG_DUMP: &str =
-    "a PostgreSQL database is backed up with pg_dump as a superuser; see docs/deploy/backup.md";
+pub use crate::shared::backup::BACKUP_USE_PG_DUMP;
 
 /// A stored count or limit as `u32`.
 fn to_u32(n: i64) -> StoreResult<u32> {

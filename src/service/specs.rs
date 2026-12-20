@@ -15,10 +15,10 @@ use crate::store::{Store, StoreResult};
 
 /// At most this many specs on one plan.
 pub const MAX_SPECS: usize = 20;
-/// A spec name's longest length, in characters.
-pub const NAME_MAX: usize = 60;
-/// The longest `given`, `when`, `then` or `run`, in characters.
-pub const TEXT_MAX: usize = 500;
+
+pub use crate::shared::text::{
+    SPEC_MAX_REPORTED as MAX_REPORTED, SPEC_NAME_MAX as NAME_MAX, SPEC_TEXT_MAX as TEXT_MAX,
+};
 
 /// One acceptance spec: a behaviour in Given/When/Then and the command that checks it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -121,8 +121,6 @@ pub fn approved(events: &[TaskEvent]) -> Option<&TaskEvent> {
         .find(|e| e.kind == TaskEventKind::PlanSubmitted)
 }
 
-/// The most spec results one `axl check` report may carry.
-pub const MAX_REPORTED: usize = 200;
 /// The longest reported `run` accepted, in characters.
 const REPORTED_RUN_MAX: usize = 2000;
 

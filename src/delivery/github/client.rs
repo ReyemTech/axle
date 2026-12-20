@@ -5,7 +5,6 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT, AUTHORIZATION, ETAG, HeaderMap, IF_NONE_MATCH, LINK, USER_AGENT};
@@ -29,8 +28,8 @@ use crate::store::Store;
 #[path = "rebuild.rs"]
 mod rebuild;
 
-/// How long one request may take.
-pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) use crate::shared::forge::REQUEST_TIMEOUT;
+
 /// A rate limit without a usable reset time pauses this long.
 const DEFAULT_PAUSE: time::Duration = time::Duration::minutes(1);
 const REST_API_VERSION: &str = "2022-11-28";

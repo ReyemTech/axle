@@ -890,7 +890,9 @@ impl WakeAdapter for CodexAdapter {
                 .account_ref
                 .clone()
                 .unwrap_or_else(|| crate::usage::limits::account_ref(None)),
-            source: crate::store::LimitSource::CodexAppServer.as_str().into(),
+            source: crate::shared::account_limits::LimitSource::CodexAppServer
+                .as_str()
+                .into(),
             plan: crate::usage::limits::snapshot_plan(snapshot),
             observed_at: observed,
             windows,
@@ -909,7 +911,7 @@ impl WakeAdapter for CodexAdapter {
         }
     }
 
-    async fn models(&self) -> Option<Vec<crate::store::ReportedModel>> {
+    async fn models(&self) -> Option<Vec<crate::shared::models::ReportedModel>> {
         let conn = self.current().await?;
         if *self.models_asked.lock().expect("models lock") {
             return None;
@@ -942,7 +944,7 @@ impl WakeAdapter for CodexAdapter {
                 .get("nextCursor")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            if cursor.is_none() || models.len() >= crate::store::MAX_REPORTED_MODELS {
+            if cursor.is_none() || models.len() >= crate::shared::models::MAX_REPORTED_MODELS {
                 break;
             }
         }

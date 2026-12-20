@@ -13,7 +13,7 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::domain::Billing;
 use crate::hook::Harness;
-use crate::store::UsageCounts;
+use crate::shared::usage::UsageCounts;
 use crate::usage::report::WireRecord;
 
 mod claude_code;

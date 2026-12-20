@@ -379,8 +379,8 @@ async fn default_ref(dir: &Path) -> Option<String> {
     None
 }
 
-async fn read_hunks(dir: &Path, head: &str) -> Option<crate::delivery::hunks::HunkSet> {
-    use crate::delivery::hunks;
+async fn read_hunks(dir: &Path, head: &str) -> Option<crate::shared::hunks::HunkSet> {
+    use crate::shared::hunks;
     let default = default_ref(dir).await?;
     let base = git(dir, &["merge-base", &default, head]).await?;
     let mut diff = git(

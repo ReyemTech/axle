@@ -7,6 +7,7 @@ pub mod copilot;
 pub mod db;
 pub mod engine;
 pub mod flow;
+pub mod forward;
 pub mod gemini;
 pub mod git_guard;
 pub mod github;

@@ -225,7 +225,9 @@ pub fn reading(stdin: &[u8], home: &Path, now: OffsetDateTime) -> Option<LimitsF
     }
     Some(LimitsFile {
         account_ref: limits::account_ref(claude_account(home).as_deref()),
-        source: crate::store::LimitSource::ClaudeStatusline.as_str().into(),
+        source: crate::shared::account_limits::LimitSource::ClaudeStatusline
+            .as_str()
+            .into(),
         plan: None,
         observed_at: now.format(&Rfc3339).ok()?,
         windows,

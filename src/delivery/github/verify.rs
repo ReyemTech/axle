@@ -9,7 +9,6 @@
 //! permission the probe stands for.
 
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderValue, USER_AGENT};
-use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use super::client::{REQUEST_TIMEOUT, rate_limit};
@@ -18,33 +17,7 @@ use super::permissions::describe;
 
 const REST_API_VERSION: &str = "2022-11-28";
 
-/// What one token may do on one repository.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RepoCheck {
-    /// `owner/name`.
-    pub repo: String,
-    /// Whether the token can see the repository at all.
-    pub visible: bool,
-    /// The permissions GitHub refused, in words ("Pull requests: read").
-    pub missing: Vec<String>,
-    /// Why the check could not finish (not visible, transport failure), never a URL.
-    pub error: Option<String>,
-    /// Permissions GitHub neither refused nor confirmed: a write probe on PR #0 answered 404
-    /// or 422, or a read probe answered 404 or 422 although the repository is visible (GitHub
-    /// answers 404 for a private resource a fine-grained token may not read, so a read 404
-    /// likely means the permission is missing). Never counted as granted.
-    #[serde(default)]
-    pub unverified: Vec<String>,
-}
-
-/// A credential's REST rate limit (`GET /rate_limit`, `resources.core`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RateLimit {
-    pub limit: u64,
-    pub remaining: u64,
-    #[serde(with = "time::serde::rfc3339")]
-    pub reset_at: OffsetDateTime,
-}
+pub use crate::shared::forge::{RateLimit, RepoCheck};
 
 /// The browser address of a GitHub API: `https://api.github.com` → `https://github.com`,
 /// `https://ghe.acme.io/api/v3` → `https://ghe.acme.io`; any other host keeps its scheme,

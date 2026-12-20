@@ -6,7 +6,6 @@ use std::ffi::OsString;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use time::OffsetDateTime;
@@ -20,16 +19,13 @@ use crate::client::{
     Api, AxlDir, ClientError, load_config, read_token, resolve_host,
     resolve_server_url_with_warning, save_config, write_token,
 };
-use crate::clock::{Clock, SystemClock};
+
 use crate::daemon::{DEFAULT_PORT, NoServiceManager, ServiceControl, UnitSpec, install_unit};
 use crate::install::{
     EditError, Harness, Manifest, ManifestEntry, Plan, antigravity, apply, axl_path, claude_code,
     codex, copilot, cursor, deepseek, devin, gemini, goose, grok, hermes, kiro, openclaw, opencode,
     openhands, qwen, render_diff,
 };
-use crate::service::auth::AuthService;
-use crate::store::Store;
-use crate::store::sqlite::SqliteStore;
 
 /// How long local mode waits for the freshly installed service to answer `/readyz`.
 const LOCAL_READY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -706,18 +702,7 @@ async fn local_mode(
         }
     }
     let host = local_host(env, dir, args)?;
-    let db = format!("sqlite://{}", dir.db_path().display());
-    let store: Arc<dyn Store> = Arc::new(SqliteStore::connect(&db).await.map_err(|e| {
-        usage(format!(
-            "cannot open the local database {}: {e}",
-            dir.db_path().display()
-        ))
-    })?);
-    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let (_, token) = AuthService::new(store, clock)
-        .create(&format!("{host} (local)"))
-        .await
-        .map_err(|e| usage(format!("cannot create a token: {e}")))?;
+    let token = mint_local_token(env, dir, &format!("{host} (local)")).await?;
     write_token(dir, &token)?;
     // Load, modify, save: the port install_unit recorded stays.
     let mut cfg = load_config(dir)?;
@@ -730,6 +715,77 @@ async fn local_mode(
         format!("Connected to {url} as {host}"),
     );
     Ok(())
+}
+
+/// A new token labelled `label`, minted straight from the local service's database.
+#[cfg(feature = "server")]
+async fn mint_local_token(
+    _env: &InstallEnv<'_>,
+    dir: &AxlDir,
+    label: &str,
+) -> Result<String, ClientError> {
+    use std::sync::Arc;
+
+    use crate::clock::{Clock, SystemClock};
+    use crate::service::auth::AuthService;
+    use crate::store::Store;
+    use crate::store::sqlite::SqliteStore;
+
+    let db = format!("sqlite://{}", dir.db_path().display());
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::connect(&db).await.map_err(|e| {
+        usage(format!(
+            "cannot open the local database {}: {e}",
+            dir.db_path().display()
+        ))
+    })?);
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let (_, token) = AuthService::new(store, clock)
+        .create(label)
+        .await
+        .map_err(|e| usage(format!("cannot create a token: {e}")))?;
+    Ok(token)
+}
+
+/// A new token labelled `label`, minted by `axl-server token create` on the local service's
+/// database (a thin `axl` has no database code of its own).
+#[cfg(not(feature = "server"))]
+async fn mint_local_token(
+    env: &InstallEnv<'_>,
+    dir: &AxlDir,
+    label: &str,
+) -> Result<String, ClientError> {
+    let server = super::forward::target(
+        "token create",
+        &env.current_exe,
+        env.path_env.as_deref(),
+        false,
+        || {
+            let exe = env
+                .current_exe
+                .canonicalize()
+                .unwrap_or_else(|_| env.current_exe.clone());
+            super::upgrade::detect(&exe, &env.home, &|k| std::env::var(k).ok())
+        },
+    )
+    .map_err(usage)?;
+    let out = tokio::process::Command::new(&server)
+        .args(["token", "create", "--label", label])
+        .env(
+            "DATABASE_URL",
+            format!("sqlite://{}", dir.db_path().display()),
+        )
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .map_err(|e| usage(format!("running {} failed: {e}", server.display())))?;
+    let token = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !out.status.success() || token.is_empty() {
+        return Err(usage(format!(
+            "cannot create a token: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(token)
 }
 
 async fn wait_ready(url: &str) -> Result<(), ClientError> {

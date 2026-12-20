@@ -22,8 +22,8 @@ use sqlx::sqlite::SqliteConnectOptions;
 use super::flow::Level;
 use super::host::{Credential, GrantAsk, HostEnv, owner_credential_for, server_error};
 use crate::client::{AxlDir, ClientError, resolve_host, resolve_server_url};
-use crate::http::backup::{PrivateDir, SHA256_HEADER, restrict};
-use crate::store::BACKUP_USE_PG_DUMP;
+use crate::shared::backup::BACKUP_USE_PG_DUMP;
+use crate::shared::backup::{PrivateDir, SHA256_HEADER, restrict};
 
 const BACKUP_ASK: GrantAsk = GrantAsk {
     purpose: "backup",
@@ -228,7 +228,7 @@ async fn local(url: &str, part: &Path) -> Result<(u64, String), ClientError> {
             "DATABASE_URL must be a sqlite: URL for axl db backup, not {scheme}:"
         )));
     }
-    if crate::config::sqlite_url_file(url).is_none() {
+    if crate::shared::backup::sqlite_url_file(url).is_none() {
         return Err(usage(
             "DATABASE_URL names an in-memory database; nothing to back up",
         ));
@@ -293,7 +293,7 @@ async fn remote(
     let mut req = client.get(&url);
     req = match &cred {
         Credential::Grant(g) => req.bearer_auth(g),
-        Credential::Secret(s) => req.header(crate::http::admin::SECRET_HEADER, s),
+        Credential::Secret(s) => req.header(crate::shared::protocol::SECRET_HEADER, s),
     };
     let mut res = req
         .send()

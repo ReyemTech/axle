@@ -8,6 +8,8 @@ WORKDIR /src
 
 # Dependency layer: build against stub sources so it is cached until the manifests change.
 COPY Cargo.toml Cargo.lock build.rs ./
+# The workspace's thin `axl` member: cargo loads every member's manifest.
+COPY crates/axl/Cargo.toml crates/axl/Cargo.toml
 RUN mkdir -p src migrations \
     && echo 'fn main() {}' > src/main.rs \
     && touch src/lib.rs \

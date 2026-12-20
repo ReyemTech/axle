@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::permissions::{APP_EVENTS, APP_PERMISSIONS, describe};
+use crate::shared::github_permissions::{APP_EVENTS, APP_PERMISSIONS, describe};
 
 /// The webhook content type Axle's webhook route reads.
 pub const WEBHOOK_CONTENT_TYPE: &str = "json";

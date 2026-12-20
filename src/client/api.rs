@@ -135,7 +135,7 @@ impl Api {
 
     async fn send(&self, req: reqwest::RequestBuilder) -> Result<reqwest::Response, ClientError> {
         let req = match &self.scope {
-            Some(s) => req.header(crate::http::scope::SCOPE_HEADER, s),
+            Some(s) => req.header(crate::shared::protocol::SCOPE_HEADER, s),
             None => req,
         };
         let res = req.send().await.map_err(|e| {
@@ -323,7 +323,7 @@ impl Api {
             .send(
                 self.client
                     .get(self.url("/v1/session"))
-                    .header(crate::mcp::SESSION_HEADER, session.to_string())
+                    .header(crate::shared::protocol::SESSION_HEADER, session.to_string())
                     .bearer_auth(token),
             )
             .await?;
@@ -351,8 +351,8 @@ impl Api {
             .await?;
         if res.status() == StatusCode::NOT_FOUND {
             return Ok(vec![ScopeInfo {
-                id: crate::http::scope::DEFAULT_SCOPE.to_string(),
-                name: crate::http::scope::DEFAULT_SCOPE.to_string(),
+                id: crate::shared::protocol::DEFAULT_SCOPE.to_string(),
+                name: crate::shared::protocol::DEFAULT_SCOPE.to_string(),
             }]);
         }
         let body = ok_body(res).await?;

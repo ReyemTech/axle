@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-pub use crate::service::review_local::Reviewer;
+pub use crate::shared::review::Reviewer;
 
 /// The largest diff questions are asked on, in bytes.
 pub const MAX_DIFF_BYTES: usize = 200 * 1024;

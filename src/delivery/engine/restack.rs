@@ -42,38 +42,7 @@ pub fn reaches_owner(rows: &[InFlight], row: &InFlight, depth: usize) -> bool {
             }))
 }
 
-/// The literal placeholders a restack command may carry instead of a branch name, left
-/// unquoted; anything else in angle brackets is a real (if odd) branch name and is quoted.
-const PLACEHOLDERS: [&str; 2] = ["<your-branch>", "<child-branch>"];
-
-/// `word` as one shell word for a copy-pasted command: left as is when it holds only
-/// characters a shell never interprets (or is one of [`PLACEHOLDERS`]), otherwise quoted.
-/// Branch names come from other tasks' PRs, and Git allows `;`, `$`, `(` and backticks in
-/// them. A word with a backtick uses ANSI-C quoting (`$'…\x60…'`), so the name is kept
-/// exactly while the Markdown code span around the command never sees a backtick.
-pub fn shell_word(word: &str) -> String {
-    let safe = !word.is_empty()
-        && word
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "._/-+@:%,=".contains(c));
-    if safe || PLACEHOLDERS.contains(&word) {
-        word.to_string()
-    } else if word.contains('`') {
-        let mut out = String::from("$'");
-        for c in word.chars() {
-            match c {
-                '`' => out.push_str("\\x60"),
-                '\'' => out.push_str("\\'"),
-                '\\' => out.push_str("\\\\"),
-                c => out.push(c),
-            }
-        }
-        out.push('\'');
-        out
-    } else {
-        format!("'{}'", word.replace('\'', r"'\''"))
-    }
-}
+pub use crate::shared::stack::shell_word;
 
 /// The `gh stack` restack command for a notified agent: check out `checkout` (its own PR
 /// URL or branch), rebase from that branch to the top (`--upstack` starts at the checked-out

@@ -10,7 +10,7 @@ use super::{GithubEnv, OwnerClient, decode};
 use crate::cli::flow::Level;
 use crate::cli::ui::{self, Kind};
 use crate::client::ClientError;
-use crate::service::forge_status::{GithubStatus, LaneStatus, RepoStatus};
+use crate::shared::forge::{GithubStatus, LaneStatus, RepoStatus};
 
 pub struct StatusArgs {
     /// Print the server's JSON instead of the table.

@@ -44,7 +44,7 @@ impl Tmux {
         matches!(
             read_turn_at(file),
             Some((TurnState::Idle, Some(at)))
-                if time::OffsetDateTime::now_utc() - at >= crate::service::wake::IDLE_SETTLE
+                if time::OffsetDateTime::now_utc() - at >= crate::shared::protocol::IDLE_SETTLE
         )
     }
 

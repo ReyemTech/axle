@@ -143,7 +143,9 @@ pub async fn run(args: CheckArgs) -> ExitCode {
     // Only the specs of the branch's own task file are the server's business, and only those
     // that could match an approved spec (its name and run limits): one that never could must
     // not get the whole report refused.
-    use crate::service::specs::{MAX_REPORTED, NAME_MAX, TEXT_MAX};
+    use crate::shared::text::{
+        SPEC_MAX_REPORTED as MAX_REPORTED, SPEC_NAME_MAX as NAME_MAX, SPEC_TEXT_MAX as TEXT_MAX,
+    };
     let own: Vec<check::specs::SpecResult> = spec_results
         .iter()
         .filter(|r| branch.as_deref().is_some_and(|b| b.contains(&r.file)))
@@ -269,7 +271,7 @@ fn server() -> Result<(reqwest::Client, String, String, crate::domain::SessionId
     )?;
     let mut headers = session.client_headers();
     if let Ok(v) = session.session_id.to_string().parse() {
-        headers.insert(crate::mcp::SESSION_HEADER, v);
+        headers.insert(crate::shared::protocol::SESSION_HEADER, v);
     }
     let client = reqwest::Client::builder()
         .default_headers(headers)

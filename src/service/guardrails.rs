@@ -125,10 +125,7 @@ pub fn event_passed(event: &TaskEvent) -> bool {
         .unwrap_or(false)
 }
 
-/// A commit id's first 12 characters.
-pub fn short(sha: &str) -> &str {
-    sha.get(..12).unwrap_or(sha)
-}
+pub use crate::shared::text::short;
 
 #[cfg(test)]
 mod tests {

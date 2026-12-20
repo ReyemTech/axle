@@ -864,9 +864,9 @@ pub struct Task {
     /// How soon this should be worked on; waiting work is picked by priority, then age.
     pub priority: Priority,
     /// Advisory planning estimate; it does not affect claim eligibility.
-    pub size: crate::store::TaskSize,
+    pub size: TaskSize,
     /// Explicit capability requirements declared for this task.
-    pub requirements: crate::store::TaskRequirements,
+    pub requirements: TaskRequirements,
     /// The owner's manual order within the priority (the Queue view): a fractional index
     /// (`service::rank`), lowest first, ahead of every unranked task. `None`: unranked.
     pub rank: Option<String>,
@@ -1323,11 +1323,11 @@ impl ProjectDelivery {
     /// The settings a project has before anyone configures it: no stages, and the sources
     /// that fit its key (GitHub for `github.com` keys, generic otherwise).
     pub fn defaults(project: &Project, now: OffsetDateTime) -> Self {
-        let github = crate::delivery::links::is_github_key(&project.key);
+        let github = crate::shared::links::is_github_key(&project.key);
         ProjectDelivery {
             project_id: project.id,
             stages: Vec::new(),
-            repo: crate::delivery::links::repo_of_key(&project.key).map(|r| r.to_string()),
+            repo: crate::shared::links::repo_of_key(&project.key).map(|r| r.to_string()),
             github_enabled: github,
             release_source: if github {
                 ReleaseSource::GithubReleases
@@ -2125,6 +2125,87 @@ pub struct InboxItem {
     pub read_at: Option<OffsetDateTime>,
 }
 
+/// Coarse planning estimate. Size is advisory and never participates in claim eligibility.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum TaskSize {
+    Xs,
+    S,
+    #[default]
+    M,
+    L,
+    Xl,
+}
+
+/// Stable, user-declared capability identifiers; free-form metadata is intentionally excluded.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(transparent)]
+pub struct CapabilityId(String);
+
+pub const CAPABILITY_ID_MAX: usize = 64;
+pub const CAPABILITY_LIST_MAX: usize = 64;
+
+impl CapabilityId {
+    pub fn parse(value: &str) -> Result<Self, &'static str> {
+        let valid = !value.is_empty()
+            && value.len() <= CAPABILITY_ID_MAX
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+            && value
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+        if valid {
+            Ok(Self(value.to_owned()))
+        } else {
+            Err("invalid capability identifier")
+        }
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Explicit task requirements. One capability identifier is one required capability.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct TaskRequirements(Vec<CapabilityId>);
+
+impl TaskRequirements {
+    pub fn parse(values: &[String]) -> Result<Self, &'static str> {
+        if values.len() > CAPABILITY_LIST_MAX {
+            return Err("too many capability requirements");
+        }
+        let mut parsed = Vec::with_capacity(values.len());
+        for value in values {
+            parsed.push(CapabilityId::parse(value)?);
+        }
+        parsed.sort();
+        parsed.dedup();
+        Ok(Self(parsed))
+    }
+    pub fn as_slice(&self) -> &[CapabilityId] {
+        &self.0
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2188,8 +2269,8 @@ mod tests {
             request_chain: Vec::new(),
             request_dedupe_key: None,
             priority: Priority::Normal,
-            size: crate::store::TaskSize::default(),
-            requirements: crate::store::TaskRequirements::default(),
+            size: TaskSize::default(),
+            requirements: TaskRequirements::default(),
             rank: None,
             plan_only: false,
             docs: Vec::new(),

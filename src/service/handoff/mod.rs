@@ -7,7 +7,7 @@
 //! `expired`); the pure rules are in `rules`, the exact texts in `text`.
 
 pub mod rules;
-pub mod text;
+pub use crate::shared::handoff_text as text;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

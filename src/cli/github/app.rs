@@ -26,8 +26,8 @@ use tokio::sync::oneshot;
 use super::{GithubEnv, OwnerClient, decode, notes, usage};
 use crate::cli::flow::Level;
 use crate::client::ClientError;
-use crate::delivery::github::permissions::{APP_EVENTS, APP_PERMISSIONS, WORKFLOWS};
-use crate::service::forge_status::{GithubInfo, WEBHOOK_PATH};
+use crate::shared::forge::{GithubInfo, WEBHOOK_PATH};
+use crate::shared::github_permissions::{APP_EVENTS, APP_PERMISSIONS, WORKFLOWS};
 
 /// The server's install callback (DE 5/8), under its public URL.
 pub const INSTALL_CALLBACK_PATH: &str = "/v1/forge/github/install/callback";

@@ -79,8 +79,9 @@ fn wake_event(
 
 /// How long a woken session has to claim before its reservation lapses.
 pub const RESERVATION: Duration = Duration::minutes(2);
-/// A session counts as idle once it has reported `idle` for this long.
-pub const IDLE_SETTLE: Duration = Duration::seconds(5);
+
+pub use crate::shared::protocol::IDLE_SETTLE;
+
 /// How long after a turn ends with deferred wakes pending the ticker sends them: the settle
 /// and a second more, so the session has settled by the server's clock too.
 pub const SETTLED_FLUSH: std::time::Duration =

@@ -8,7 +8,7 @@ use std::path::Path;
 use serde::Deserialize;
 use toml::Spanned;
 
-use crate::store::{Priced, Pricer, UsageCounts};
+use crate::shared::usage::{Priced, Pricer, UsageCounts};
 
 /// The built-in table.
 pub const BUILTIN: &str = include_str!("prices.toml");

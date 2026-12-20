@@ -181,7 +181,7 @@ impl OwnerClient {
         }
         req = match &self.cred {
             Credential::Grant(g) => req.bearer_auth(g),
-            Credential::Secret(s) => req.header(crate::http::admin::SECRET_HEADER, s),
+            Credential::Secret(s) => req.header(crate::shared::protocol::SECRET_HEADER, s),
         };
         if let Some(b) = body {
             req = req.json(b);

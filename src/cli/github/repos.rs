@@ -12,7 +12,7 @@ use serde_json::json;
 use super::{GithubEnv, OwnerClient, decode};
 use crate::cli::flow::Level;
 use crate::client::ClientError;
-use crate::service::forge_projects::AccountReconcile;
+use crate::shared::forge::AccountReconcile;
 
 pub struct ReposSyncArgs {
     /// Only this installation (its id).

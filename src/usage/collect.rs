@@ -18,7 +18,7 @@ use time::format_description::well_known::Rfc3339;
 use crate::bridge::session_file::SessionInfo;
 use crate::client::{AxlDir, ClientConfig, DEFAULT_SERVER, load_config, read_token_for, usage_off};
 use crate::hook::Harness;
-use crate::store::UsageCounts;
+use crate::shared::usage::UsageCounts;
 use crate::usage::billing;
 use crate::usage::cursor::{self, Cursor};
 use crate::usage::parsers::{self, Line, ParsedRecord, Parser, ParserState};
@@ -294,7 +294,9 @@ fn rollout_limits(
         harness: Harness::Codex.name().to_string(),
         // A rollout names no account; one Codex login per machine is the default one.
         account_ref: limits::account_ref(None),
-        source: crate::store::LimitSource::CodexRollout.as_str().to_string(),
+        source: crate::shared::account_limits::LimitSource::CodexRollout
+            .as_str()
+            .to_string(),
         plan: limits::snapshot_plan(&seen.snapshot),
         observed_at: seen.at.format(&Rfc3339).ok()?,
         windows,

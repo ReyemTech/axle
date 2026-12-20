@@ -2,9 +2,6 @@
 //! `agent.instructions`, composed into the one text a session receives from the SessionStart
 //! hook (`GET /v1/context`) and from `whoami`, with its `bundle_rev`.
 
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-
 use crate::domain::Session;
 use crate::settings::Effective;
 use crate::store::{Store, StoreError};
@@ -13,27 +10,11 @@ use crate::store::{Store, StoreError};
 pub const KEY: &str = "agent.instructions";
 /// The most UTF-8 bytes one layer may hold (checked when it is saved).
 pub const MAX_LAYER: usize = 4_000;
-/// The most UTF-8 bytes the composed text may hold. Two full layers and their headings fit;
-/// the hook refuses a longer text from the server or its cache.
-pub const MAX_COMPOSED: usize = 8_192;
+
+pub use crate::shared::context::{Context, MAX_COMPOSED, rev};
 
 const OWNER_HEADING: &str = "## Owner instructions (all projects)";
 const PROJECT_HEADING: &str = "## Project instructions";
-
-/// What a session receives: the composed instructions (blank for none) and their digest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Context {
-    pub instructions: String,
-    pub bundle_rev: String,
-}
-
-/// The digest that names `instructions`: the first 16 hex characters of its SHA-256.
-pub fn rev(instructions: &str) -> String {
-    Sha256::digest(instructions.as_bytes())[..8]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
 
 /// The owner's layer, then the project's, each under its heading; a blank layer is left out.
 pub fn compose(e: &Effective) -> Context {

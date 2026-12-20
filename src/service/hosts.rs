@@ -7,10 +7,8 @@ use std::sync::Arc;
 
 use time::OffsetDateTime;
 
-use crate::bridge::sanitize_label;
 use crate::clock::Clock;
 use crate::domain::TokenId;
-use crate::mcp::UNKNOWN;
 use crate::store::{
     HOST_RECENT, HostRelease, HostRename, HostUse, Store, StoreError, host_taken_by, machine_of,
 };
@@ -31,16 +29,9 @@ pub enum HostError {
     Store(#[from] StoreError),
 }
 
-/// A machine name as the bridge would send it, or why it cannot be one: `unknown` (what an
-/// empty name becomes) is refused, since every client without a name shares it.
+/// [`crate::shared::labels::machine_name`] as a [`HostError::Invalid`].
 pub fn machine_name(raw: &str) -> Result<String, HostError> {
-    let name = sanitize_label(raw);
-    if name == UNKNOWN || raw.trim().is_empty() {
-        return Err(HostError::Invalid(
-            "name the machine with letters, digits and . _ : @ - (at most 64)".into(),
-        ));
-    }
-    Ok(name)
+    crate::shared::labels::machine_name(raw).map_err(HostError::Invalid)
 }
 
 /// One token's row on the Machines page: the host names its sessions report.

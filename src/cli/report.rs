@@ -15,7 +15,7 @@ use time::OffsetDateTime;
 
 use crate::bridge::project::{Env, resolve_project};
 use crate::client::{AxlDir, read_token, resolve_server_url_with_warning};
-use crate::delivery::signal::{ReportBody, ReportKind};
+use crate::shared::signal::{ReportBody, ReportKind};
 
 /// How long one report may take.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
@@ -152,10 +152,10 @@ async fn send(args: &ReportArgs, env: &ReportEnv) -> Result<String, String> {
                 .header("x-axl-timestamp", ts.to_string())
                 .header(
                     "x-axl-signature",
-                    crate::delivery::seal::sign(secret.as_bytes(), ts, &bytes),
+                    crate::shared::seal::sign(secret.as_bytes(), ts, &bytes),
                 )
                 .header(
-                    crate::http::delivery::DELIVERY_HEADER,
+                    crate::shared::protocol::DELIVERY_HEADER,
                     uuid::Uuid::now_v7().to_string(),
                 )
                 .body(bytes);

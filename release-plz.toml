@@ -14,3 +14,14 @@ release_always = false       # only tag when a release-plz PR is merged
 # start a release. docs, chore, ci, test and style commits never do on their own, though
 # they still appear in the changelog of the next release.
 release_commits = "^((feat|fix|perf|refactor|revert)(\\([^)]*\\))?!?|[a-z]+(\\([^)]*\\))?!):"
+
+# The thin `axl` (crates/axl) inherits the workspace version, so `axle-mcp`'s bump carries it
+# and it ships with `axle-mcp`'s release (one `v{version}` tag); it has no changelog or tag of
+# its own. `git_tag_name` is only what release-plz looks for: under the shared `v…` tag it
+# would read the package from a release that predates it and fail ("cannot find package").
+[[package]]
+name = "axl"
+git_tag_name = "axl-v{{ version }}"
+release = false
+changelog_update = false
+git_tag_enable = false

@@ -941,8 +941,7 @@ pub struct ArchiveSchema {
     pub tables: BTreeMap<String, Vec<String>>,
 }
 
-/// One exported row.
-pub type ArchiveRow = serde_json::Map<String, serde_json::Value>;
+pub use crate::shared::archive_format::ArchiveRow;
 
 /// Where an export writes: the snapshot first, then each row in table order.
 #[async_trait]

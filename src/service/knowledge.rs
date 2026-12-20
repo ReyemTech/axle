@@ -529,8 +529,7 @@ pub async fn list(
     Ok(ranked)
 }
 
-/// Notes the SessionStart pointer and `whoami` name.
-pub const SUMMARY_TOP: usize = 3;
+pub use crate::shared::text::SUMMARY_TOP;
 
 /// What SessionStart and `whoami` say about the board: how many open notes match the
 /// session's reservations or held tasks, how many are open, and the top ones, ranked as

@@ -13,8 +13,8 @@ use crate::store::{
     DelegationStatus, Store, StoreError, TaskHint,
 };
 
-/// Longest brief kept, in bytes (cut at a character boundary).
-pub const BRIEF_MAX: usize = 64 * 1024;
+pub use crate::shared::text::{AGENT_TOOLS, BRIEF_MAX, cut_bytes};
+
 /// Longest description kept, in characters.
 pub const DESCRIPTION_MAX: usize = 500;
 /// Longest short label kept (model, subagent type, isolation, tool, ids), in characters.
@@ -23,11 +23,6 @@ pub const LABEL_MAX: usize = 200;
 pub const PATH_MAX: usize = 1000;
 /// At most this many task ids are taken from one brief.
 pub const HINTS_MAX: usize = 10;
-
-/// The harness tools that dispatch a subagent: Claude Code's `Agent` (formerly `Task`) and
-/// Codex's `spawn_agent` (multi_agent_v2; `axl hook` translates its input into the
-/// dispatch shape).
-pub const AGENT_TOOLS: [&str; 3] = ["Agent", "Task", "spawn_agent"];
 
 /// The harness name of a Codex session (`X-Axl-Harness`). A Codex child's own tool event
 /// reopens its finished delegation (`DelegationActivity::reopen`).
@@ -262,18 +257,6 @@ fn label(v: Option<&str>, max: usize) -> Option<String> {
         .take(max)
         .collect();
     (!v.is_empty()).then_some(v)
-}
-
-/// `s` cut to at most `max` bytes, at a character boundary.
-pub fn cut_bytes(s: &str, max: usize) -> &str {
-    if s.len() <= max {
-        return s;
-    }
-    let mut end = max;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
 }
 
 /// The task ids a brief mentions, in order and without repeats (at most `HINTS_MAX`): full

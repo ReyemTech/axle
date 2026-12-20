@@ -50,11 +50,11 @@ use self::project::{Env, detect};
 use self::session_file::{SessionFile, SessionInfo};
 use crate::client::{AxlDir, DEFAULT_SERVER, read_token_for, resolve_host, target_or_default};
 use crate::domain::{SessionId, TurnState, WakeChannel};
-use crate::mcp::{
-    AxleMcp, FOLDER_HEADER, HARNESS_HEADER, HOST_HEADER, INSTRUCTIONS, PROJECT_HEADER,
-    SESSION_HEADER, UNKNOWN,
+use crate::shared::labels::NAME_MAX;
+use crate::shared::protocol::{
+    FOLDER_HEADER, HARNESS_HEADER, HOST_HEADER, INSTRUCTIONS, PROJECT_HEADER, SESSION_HEADER,
+    UNKNOWN,
 };
-use crate::service::identity::NAME_MAX;
 
 pub use crate::client::DEFAULT_SERVER_URL;
 /// How often the bridge heartbeats (or, while unregistered, retries registering).
@@ -495,7 +495,7 @@ struct Inner {
     claude_probe_running: std::sync::atomic::AtomicBool,
     claude_probe_done: std::sync::atomic::AtomicBool,
     /// Models whose `POST /v1/models` failed, sent again after the next heartbeat.
-    models_unsent: StdMutex<Option<Vec<crate::store::ReportedModel>>>,
+    models_unsent: StdMutex<Option<Vec<crate::shared::models::ReportedModel>>>,
     events_too_old: std::sync::atomic::AtomicBool,
     /// The warnings logged so far (`Bridge::warn`), oldest first.
     warnings: StdMutex<Vec<String>>,
@@ -947,7 +947,7 @@ impl Bridge {
             put(FOLDER_HEADER, f);
         }
         if let Some(s) = &c.scope {
-            put(crate::http::scope::SCOPE_HEADER, s);
+            put(crate::shared::protocol::SCOPE_HEADER, s);
         }
         headers
     }
@@ -1342,7 +1342,7 @@ impl Bridge {
     async fn report_models(
         &self,
         http: &reqwest::Client,
-        models: Vec<crate::store::ReportedModel>,
+        models: Vec<crate::shared::models::ReportedModel>,
     ) {
         let session = self.inner.config.session_id;
         let harness = &self.inner.config.harness;
@@ -1590,7 +1590,9 @@ impl ServerHandler for Bridge {
         // With the session off no request reaches the server. A one-shot run lists the
         // server's tools (an embedder's too): listing resolves no caller, so it enrols nothing.
         if self.inner.config.enrol == Enrol::Never {
-            return Ok(ListToolsResult::with_all_items(AxleMcp::tool_definitions()));
+            return Ok(ListToolsResult::with_all_items(
+                crate::shared::catalog::tools(),
+            ));
         }
         let fetch = async {
             match self.upstream(self.inner.config.session_id, None).await {
@@ -1619,7 +1621,7 @@ impl ServerHandler for Bridge {
                 .flatten()
         };
         Ok(ListToolsResult::with_all_items(
-            remote.unwrap_or_else(AxleMcp::tool_definitions),
+            remote.unwrap_or_else(crate::shared::catalog::tools),
         ))
     }
 
@@ -1658,7 +1660,8 @@ impl ServerHandler for Bridge {
         // A mapped chat session the server says belongs to another token (one left from
         // before a token change): forget it and retry once as a new session.
         if session != self.inner.config.session_id
-            && crate::mcp::error_code(&result) == Some(crate::mcp::SESSION_TOKEN_MISMATCH)
+            && crate::shared::protocol::error_code(&result)
+                == Some(crate::shared::protocol::SESSION_TOKEN_MISMATCH)
             && self.forget_native(session).await
         {
             session = self.session_for(&meta).await;
@@ -1728,7 +1731,7 @@ impl Bridge {
             return result;
         }
         let Ok(Some(snapshot)) = response
-            .json::<Option<crate::service::autonomy::limits::UsageWarningSnapshot>>()
+            .json::<Option<crate::shared::limits::UsageWarningSnapshot>>()
             .await
         else {
             return result;

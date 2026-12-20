@@ -12,8 +12,7 @@ use crate::delivery::signal::{ReportBody, ReportKind, SignalResult};
 use crate::domain::{ProjectId, SignalOutcome, SignalSource};
 use crate::service::delivery::DeliveryError;
 
-/// The header naming a delivery, so a retried CI job is applied once.
-pub const DELIVERY_HEADER: &str = "x-axl-delivery";
+pub use crate::shared::protocol::DELIVERY_HEADER;
 
 /// `X-Axl-Delivery`, when sent (an unreadable value counts as a bad field).
 fn delivery_id(headers: &HeaderMap) -> Result<Option<String>, ApiError> {

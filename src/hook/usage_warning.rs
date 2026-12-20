@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::service::autonomy::limits::{UsageWarningSnapshot, UsageWarningWindow};
+use crate::shared::limits::{UsageWarningSnapshot, UsageWarningWindow};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Entry {
@@ -161,7 +161,7 @@ pub fn line(snapshot: &UsageWarningSnapshot, reservations: &[Reservation]) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::autonomy::limits::WindowKind;
+    use crate::shared::limits::WindowKind;
 
     fn fixture() -> (PathBuf, UsageWarningSnapshot) {
         let dir = std::env::temp_dir().join(format!("axl-warning-test-{}", uuid::Uuid::now_v7()));

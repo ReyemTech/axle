@@ -1,6 +1,14 @@
+# `crates/axl` is the thin `axl` (the client half, no server); see docs/architecture.md.
+# With a root package and no `default-members`, cargo at the root builds `axle-mcp` only.
+[workspace]
+members = [".", "crates/axl"]
+
+[workspace.package]
+version = "0.2.16"
+
 [package]
 name = "axle-mcp"
-version = "0.2.16"
+version.workspace = true
 edition = "2024"
 # Minimum supported Rust version: the oldest toolchain the `msrv` CI job checks. sqlx 0.9
 # needs 1.94; raise this together with that job when a dependency needs a newer one.
@@ -51,35 +59,35 @@ libc = "0.2.191"
 ring = "0.17.14"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "stream"] }
 rmcp = { version = "3.12.0", default-features = false, features = ["server", "macros", "transport-streamable-http-server", "transport-io", "client", "transport-streamable-http-client-reqwest", "reqwest"] }
-schemars = "1"
+schemars = { version = "1", optional = true }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.2"
 hmac = "0.13.0"
-chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc"] }
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc"], optional = true }
 base64 = "0.22.1"
 bytes = "1.12.2"
-sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls", "sqlite", "postgres", "macros", "migrate", "uuid", "time"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls", "sqlite", "uuid", "time"] }
 thiserror = "2.0.21"
 time = { version = "0.3.55", features = ["macros", "serde-well-known"] }
 toml = "0.9"
-tower-http = { version = "0.6.11", default-features = false, features = ["compression-br", "compression-gzip"] }
+tower-http = { version = "0.6.11", default-features = false, features = ["compression-br", "compression-gzip"], optional = true }
 # `embed::ExtRoutes::layer` takes a tower layer; already in Cargo.lock through axum.
-tower-layer = "0.3.3"
-tower-service = "0.3.3"
+tower-layer = { version = "0.3.3", optional = true }
+tower-service = { version = "0.3.3", optional = true }
 tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 uuid = { version = "1.29.3", features = ["v7", "serde", "v5"] }
-askama = "0.16.1"
-serde_urlencoded = "0.7.1"
+askama = { version = "0.16.1", optional = true }
+serde_urlencoded = { version = "0.7.1", optional = true }
 toml_edit = "0.25.21"
 similar = "3.2.1"
 secrecy = "0.10"
 jsonc-parser = { version = "0.34.0", features = ["cst", "serde_json"] }
 url = "2.5.9"
 # Folds accents in picker searches (`ui::options`); already in Cargo.lock through rmcp.
-unicode-normalization = "0.1.26"
-prometheus-client = "0.26.0"
-pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
+unicode-normalization = { version = "0.1.26", optional = true }
+prometheus-client = { version = "0.26.0", optional = true }
+pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"], optional = true }
 globset = "0.4"
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake"] }
 comfy-table = { version = "8.0.1", default-features = false }
@@ -89,6 +97,24 @@ cliclack = "0.5"
 clap_mangen = "0.2"
 
 [features]
+# `server` is the server half (store, services, HTTP, UI, MCP router). Without it the library
+# is the client half only: the thin `axl` in `crates/axl` builds that way.
+default = ["server"]
+server = [
+    "dep:askama",
+    "dep:chacha20poly1305",
+    "dep:prometheus-client",
+    "dep:pulldown-cmark",
+    "dep:schemars",
+    "dep:serde_urlencoded",
+    "dep:tower-http",
+    "dep:tower-layer",
+    "dep:tower-service",
+    "dep:unicode-normalization",
+    "sqlx/postgres",
+    "sqlx/migrate",
+    "sqlx/macros",
+]
 pg-tests = []
 
 # One test binary per area; `tests/areas/<name>.rs` lists its files. See scripts/ci/test-units.sh.

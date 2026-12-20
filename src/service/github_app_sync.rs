@@ -12,14 +12,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use secrecy::ExposeSecret;
-use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::clock::Clock;
 use crate::config::ServerConfig;
 use crate::delivery::github::app_sync::{
-    AppDiff, Desired, MissingPermission, WebhookChange, diff, installation_url, is_org,
-    missing_events, missing_permissions, permissions_url,
+    Desired, diff, installation_url, is_org, missing_events, missing_permissions, permissions_url,
 };
 use crate::delivery::github::resolver::{CredentialResolver, FORGE};
 use crate::delivery::github::verify::web_url;
@@ -33,129 +31,7 @@ pub const CHECK_EVERY: Duration = Duration::from_secs(24 * 3600);
 /// How long one check may take.
 pub const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// An installation bound to this server that has not accepted everything Axle asks for.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InstallationDrift {
-    pub id: i64,
-    pub account: String,
-    /// `organization` or `user`.
-    pub account_kind: String,
-    /// Its settings page, where the admin accepts new permissions.
-    pub url: String,
-    pub permissions: Vec<MissingPermission>,
-    pub events: Vec<String>,
-}
-
-impl InstallationDrift {
-    /// What this installation lacks, for its own card's fingerprint: dismissing one
-    /// installation's card leaves the others.
-    pub fn signature(&self) -> String {
-        let mut parts: Vec<String> = self
-            .permissions
-            .iter()
-            .map(|p| format!("inst:{}:perm:{}={}", self.id, p.name, p.wanted))
-            .collect();
-        parts.extend(
-            self.events
-                .iter()
-                .map(|e| format!("inst:{}:event:{e}", self.id)),
-        );
-        parts.join("\n")
-    }
-}
-
-/// One check of the App: what differs, what was pushed, and where the owner acts.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AppSyncReport {
-    pub app_id: String,
-    pub slug: String,
-    /// The App's **Permissions & events** page.
-    pub permissions_url: String,
-    /// What still differs on the App (webhook changes left after any push included).
-    pub diff: AppDiff,
-    /// The webhook changes this check pushed (`apply`).
-    pub pushed: Vec<WebhookChange>,
-    /// The webhook URL compared against, when one is known.
-    pub webhook_url: Option<String>,
-    /// Bound installations that lack a permission or event Axle asks for.
-    pub installations: Vec<InstallationDrift>,
-}
-
-impl AppSyncReport {
-    pub fn in_sync(&self) -> bool {
-        self.diff.in_sync() && self.installations.is_empty()
-    }
-
-    /// How many things are missing or differ: the "N missing" of the Health tab.
-    pub fn missing_count(&self) -> usize {
-        self.diff.webhook.len()
-            + self.diff.permissions.len()
-            + self.diff.events.len()
-            + self
-                .installations
-                .iter()
-                .map(|i| i.permissions.len() + i.events.len())
-                .sum::<usize>()
-    }
-
-    /// What defines the drift, for deduplicating the card: unchanged text, same card.
-    pub fn signature(&self) -> String {
-        let mut parts = vec![self.app_signature()];
-        parts.extend(self.installations.iter().map(InstallationDrift::signature));
-        parts.retain(|p| !p.is_empty());
-        parts.join("\n")
-    }
-
-    /// [`Self::signature`] of the App's own settings only (webhook, permissions, events):
-    /// the App settings card's fingerprint.
-    pub fn app_signature(&self) -> String {
-        let mut parts: Vec<String> = Vec::new();
-        parts.extend(
-            self.diff
-                .webhook
-                .iter()
-                .map(|c| format!("hook:{}", c.field)),
-        );
-        parts.extend(
-            self.diff
-                .permissions
-                .iter()
-                .map(|p| format!("perm:{}={}", p.name, p.wanted)),
-        );
-        parts.extend(self.diff.events.iter().map(|e| format!("event:{e}")));
-        parts.join("\n")
-    }
-
-    /// The missing items in words, one per line, for the card and the CLI.
-    pub fn lines(&self) -> Vec<String> {
-        let mut out: Vec<String> = self.diff.webhook.iter().map(|c| c.words()).collect();
-        out.extend(
-            self.diff
-                .permissions
-                .iter()
-                .map(|p| format!("App permission {}", p.words())),
-        );
-        out.extend(
-            self.diff
-                .events
-                .iter()
-                .map(|e| format!("App event {e} (not subscribed)")),
-        );
-        for i in &self.installations {
-            out.extend(
-                i.permissions
-                    .iter()
-                    .map(|p| format!("Installation on {}: {} not accepted", i.account, p.words())),
-            );
-            out.extend(
-                i.events
-                    .iter()
-                    .map(|e| format!("Installation on {}: event {e} not accepted", i.account)),
-            );
-        }
-        out
-    }
-}
+pub use crate::shared::forge::{AppSyncReport, InstallationDrift};
 
 /// The webhook URL the server expects: `AXL_GITHUB_WEBHOOK_URL` when set, else
 /// `AXL_PUBLIC_URL` + the webhook path; `None` without either.
@@ -412,6 +288,7 @@ pub fn spawn_checks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::delivery::github::app_sync::AppDiff;
 
     fn report(events: &[&str]) -> AppSyncReport {
         AppSyncReport {

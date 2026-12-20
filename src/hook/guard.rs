@@ -24,7 +24,7 @@ use super::{LABEL_CHARS, SUBJECT_CHARS, clean, parent_of, refused};
 use crate::bridge::project::{Env, detect, project_root};
 use crate::bridge::session_file::{self, SessionInfo};
 use crate::client::{AxlDir, read_token_for, resolve_host, target_or_default};
-use crate::store::{StackCandidate, stack_advice};
+use crate::shared::stack::{StackCandidate, stack_advice};
 
 /// The whole exchange with the server (connect included) gives up after this.
 pub const GUARD_TIMEOUT: Duration = Duration::from_secs(2);

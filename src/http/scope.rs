@@ -18,12 +18,7 @@ use serde_json::json;
 use super::{ApiError, AppState, AuthToken};
 use crate::domain::{ScopeInfo, TokenId};
 
-/// The request header that names the scope.
-pub const SCOPE_HEADER: &str = "x-axl-scope";
-
-/// The name of the scope every server starts with (and, for a server from before scopes, its
-/// id too).
-pub const DEFAULT_SCOPE: &str = "default";
+pub use crate::shared::protocol::{DEFAULT_SCOPE, SCOPE_HEADER};
 
 /// A scope a token is granted: `{id, name}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use crate::service::identity::{PROJECT_KEY_MAX, check_label};
+use crate::shared::labels::{PROJECT_KEY_MAX, check_label};
 
 /// The file that pins a directory tree to a project.
 pub const PROJECT_FILE: &str = ".axl";
@@ -65,7 +65,7 @@ pub struct Detected {
     pub folder: Option<String>,
 }
 
-pub use crate::service::identity::LOCAL_PREFIX;
+pub use crate::shared::labels::LOCAL_PREFIX;
 
 /// The session's project key for `cwd` on `host`, or `None`.
 pub fn resolve_project(cwd: &Path, env: &Env, host: &str) -> Option<String> {

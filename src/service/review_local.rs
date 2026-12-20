@@ -9,7 +9,7 @@
 //! limit. Otherwise it uses the agent's own vendor, which fails open: no reading allows it,
 //! only a reading at the limit holds it.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use time::{OffsetDateTime, UtcOffset};
 
 use super::autonomy::limits::{self, GateVerdict, WindowKind};
@@ -18,13 +18,7 @@ use crate::domain::SessionId;
 use crate::settings::Effective;
 use crate::store::{AccountKey, AccountLimit, Store, StoreResult};
 
-/// A local reviewer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Reviewer {
-    Codex,
-    Claude,
-}
+pub use crate::shared::review::Reviewer;
 
 impl Reviewer {
     fn name(self) -> &'static str {

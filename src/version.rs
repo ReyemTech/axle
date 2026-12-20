@@ -201,7 +201,10 @@ pub fn client_headers() -> HeaderMap {
 pub fn scoped_client_headers(scope: Option<&str>) -> HeaderMap {
     let mut h = client_headers();
     if let Some(v) = scope.and_then(|s| HeaderValue::from_str(s.trim()).ok()) {
-        h.insert(HeaderName::from_static(crate::http::scope::SCOPE_HEADER), v);
+        h.insert(
+            HeaderName::from_static(crate::shared::protocol::SCOPE_HEADER),
+            v,
+        );
     }
     h
 }
