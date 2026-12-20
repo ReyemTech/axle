@@ -270,3 +270,56 @@ async fn ranking_a_backlog_task_rerenders_its_project() {
     );
     assert!(task_of(&app, second.id).await.rank.is_some());
 }
+
+#[tokio::test]
+async fn a_started_epic_keeps_a_start_for_its_parked_children() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let epic = parked(&app, &infra, "half-started epic", None).await;
+    let first = parked(&app, &infra, "first step", Some(epic.id)).await;
+    parked(&app, &infra, "second step", Some(epic.id)).await;
+    app.state.tasks.start(first.id).await.unwrap();
+    let page = app.get("/ui/backlog", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert!(
+        page.text().contains("Epic · 1 of 2 started"),
+        "{}",
+        page.body
+    );
+    assert!(
+        page.attrs("form", "action")
+            .contains(&format!("/ui/tasks/{}/start", epic.id)),
+        "the started epic still starts its parked child: {}",
+        page.body
+    );
+}
+
+#[tokio::test]
+async fn a_project_backlog_lists_tasks_it_takes_part_in() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let web = app.agent(WEB_APP, "mac", "claude-code").await;
+    let web_id = web.project.as_ref().unwrap().id;
+    app.state
+        .tasks
+        .create(
+            Caller::Agent(&infra),
+            NewTask {
+                project_id: infra.agent.project_id.unwrap(),
+                extra_projects: vec![web_id],
+                title: "spans both".into(),
+                body: "body".into(),
+                backlog: true,
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    let page = app
+        .get(&format!("/ui/backlog?project={web_id}"), Some(&cookie))
+        .await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert!(page.text().contains("spans both"), "{}", page.body);
+}

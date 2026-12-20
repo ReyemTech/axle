@@ -243,7 +243,7 @@ struct Builder<'a> {
 
 impl Builder<'_> {
     /// The parked tasks a Start on `root` moves: those whose chain of parked parents reaches
-    /// `root` (`root` itself when parked).
+    /// `root` (`root` itself when parked), or ends at `root` as their nearest started parent.
     fn subtree(&self, root: TaskId) -> Vec<TaskId> {
         self.loaded
             .parked
@@ -323,7 +323,8 @@ impl Builder<'_> {
             epic,
             children: Vec::new(),
             can_plan: parked && t.plan_state != PlanState::Approved,
-            starts: subtree.len(),
+            // Nothing starts under a task being planned only.
+            starts: if t.plan_only { 0 } else { subtree.len() },
             gated,
             rankable: parked,
             ranked: t.rank.is_some(),
@@ -381,14 +382,13 @@ async fn sections(
     let builder = Builder {
         now: state.clock.now(),
         loaded: &loaded,
-        parent_of: loaded
-            .parked
-            .iter()
-            .map(|t| (t.id, t.parent_id.filter(|p| in_backlog.contains(p))))
-            .collect(),
+        parent_of: loaded.parked.iter().map(|t| (t.id, t.parent_id)).collect(),
         in_backlog: in_backlog.clone(),
     };
     // Parked roots: no parent, or a parent that is not parked (a started epic, listed above).
+    // Scoped to one project, every task the store matched goes in its section, the tasks of
+    // other projects that this one takes part in too.
+    let home = |t: &Task| project.unwrap_or(t.project_id);
     let mut by_project: Vec<(ProjectId, Vec<Task>, Vec<Task>)> = Vec::new();
     let slot = |p: ProjectId, v: &mut Vec<(ProjectId, Vec<Task>, Vec<Task>)>| -> usize {
         match v.iter().position(|(id, _, _)| *id == p) {
@@ -401,7 +401,7 @@ async fn sections(
     };
     for t in &loaded.parked {
         if t.parent_id.is_none() {
-            let i = slot(t.project_id, &mut by_project);
+            let i = slot(home(t), &mut by_project);
             by_project[i].1.push(t.clone());
         }
     }
@@ -415,18 +415,13 @@ async fn sections(
     );
     active.sort_by_key(|t| (t.created_at, t.id));
     for t in active {
-        let i = slot(t.project_id, &mut by_project);
+        let i = slot(home(&t), &mut by_project);
         by_project[i].2.push(t);
     }
     by_project.sort_by_key(|(p, _, _)| labels.project(*p).name.to_lowercase());
     let show_head = project.is_none();
     let mut out = Vec::with_capacity(by_project.len());
     for (p, mut roots, active) in by_project {
-        if let Some(scope) = project
-            && p != scope
-        {
-            continue;
-        }
         rank::backlog_order(&mut roots);
         let more = if all {
             0

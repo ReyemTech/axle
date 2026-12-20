@@ -883,8 +883,9 @@ pub struct Transitioned {
 }
 
 /// The statuses a task is still open in: everything but `done` and `cancelled`.
-pub const LIVE_STATUSES: [TaskStatus; 7] = [
+pub const LIVE_STATUSES: [TaskStatus; 8] = [
     TaskStatus::Requested,
+    TaskStatus::Backlog,
     TaskStatus::Open,
     TaskStatus::Planning,
     TaskStatus::Claimed,

@@ -894,3 +894,84 @@ store_matrix!(
         assert_eq!(env.task(open.id).await.status, TaskStatus::Open);
     }
 );
+
+store_matrix!(
+    start_skips_what_is_parked_under_a_task_being_planned,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let agent = env.session("mac").await;
+        let p = project_of(&agent);
+        let epic = env.create(Caller::Human, p, "epic", None, true).await;
+        let phase = env
+            .create(Caller::Human, p, "phase", Some(epic.id), true)
+            .await;
+        let under = env
+            .create(Caller::Human, p, "under the phase", Some(phase.id), true)
+            .await;
+        let beside = env
+            .create(Caller::Human, p, "beside the phase", Some(epic.id), true)
+            .await;
+        env.svc.plan_this(phase.id).await.unwrap();
+
+        // Start on the epic starts what is not under the phase being planned.
+        let moved: Vec<TaskId> = env
+            .svc
+            .start(epic.id)
+            .await
+            .unwrap()
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        assert!(
+            moved.contains(&epic.id) && moved.contains(&beside.id),
+            "{moved:?}"
+        );
+        assert!(!moved.contains(&under.id));
+        assert_eq!(env.task(under.id).await.status, TaskStatus::Backlog);
+        assert!(
+            env.task(phase.id).await.plan_only,
+            "the phase is still being planned"
+        );
+        assert!(!env.queued().await.contains(&under.id));
+        // Start on the phase itself starts nothing.
+        assert!(matches!(
+            env.svc.start(phase.id).await,
+            Err(TaskError::BacklogAction(_))
+        ));
+        assert_eq!(env.task(under.id).await.status, TaskStatus::Backlog);
+    }
+);
+
+store_matrix!(
+    mark_done_with_subtasks_closes_parked_ones_too,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let agent = env.session("mac").await;
+        let p = project_of(&agent);
+        let parent = env.create(Caller::Human, p, "parent", None, false).await;
+        let open = env
+            .create(Caller::Human, p, "open child", Some(parent.id), false)
+            .await;
+        let parked = env
+            .create(Caller::Human, p, "parked child", Some(parent.id), true)
+            .await;
+        assert_eq!(parked.status, TaskStatus::Backlog);
+        let done = env
+            .svc
+            .mark_done_by_human(
+                parent.id,
+                None,
+                axle::service::tasks::DoneScope::WithOpenSubtree,
+            )
+            .await
+            .unwrap();
+        assert_eq!(done.status, TaskStatus::Done);
+        for id in [open.id, parked.id] {
+            assert_eq!(
+                env.task(id).await.status,
+                TaskStatus::Done,
+                "a backlog task is live"
+            );
+        }
+    }
+);

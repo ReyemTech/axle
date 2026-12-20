@@ -1566,11 +1566,15 @@ impl SqliteStore {
         // The subtree, the task included: a leaf is sanctioned, a task with children of its
         // own is a container at every level (the wake queue never takes it).
         let mut moved: Vec<Task> = sqlx::query(concat!(
-            "WITH RECURSIVE sub(id) AS (
-                 SELECT id FROM tasks WHERE scope_id = ?1 AND id = ?2
+            // A task being planned only (the root too) is not descended into: its subtree
+            // stays parked until its plan is decided.
+            "WITH RECURSIVE sub(id, planned) AS (
+                 SELECT id, plan_only = 1 AND status IN ('open', 'planning')
+                   FROM tasks WHERE scope_id = ?1 AND id = ?2
                  UNION
-                 SELECT t.id FROM tasks t JOIN sub ON t.parent_id = sub.id
-                  WHERE t.scope_id = ?1)
+                 SELECT t.id, t.plan_only = 1 AND t.status IN ('open', 'planning')
+                   FROM tasks t JOIN sub ON t.parent_id = sub.id
+                  WHERE t.scope_id = ?1 AND NOT sub.planned)
              UPDATE tasks
                 SET status = 'open', plan_only = 0,
                     sanctioned = CASE WHEN EXISTS (SELECT 1 FROM tasks c

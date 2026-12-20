@@ -4181,13 +4181,31 @@ impl TaskService {
         if task.status == TaskStatus::Backlog {
             parked.push(task.id);
         }
-        parked.extend(
-            self.open_descendants(id)
-                .await?
-                .into_iter()
-                .filter(|t| t.status == TaskStatus::Backlog)
-                .map(|t| t.id),
-        );
+        // As `Store::start_backlog` walks: not below a task being planned only (the root too).
+        let planned =
+            |t: &Task| t.plan_only && matches!(t.status, TaskStatus::Open | TaskStatus::Planning);
+        let mut queue: Vec<TaskId> = if planned(&task) { Vec::new() } else { vec![id] };
+        let mut seen = std::collections::HashSet::from([id]);
+        while let Some(parent) = queue.pop() {
+            let kids = self
+                .store
+                .list_tasks(&TaskFilter {
+                    parent: Some(parent),
+                    ..TaskFilter::default()
+                })
+                .await?;
+            for kid in kids {
+                if !seen.insert(kid.id) {
+                    continue;
+                }
+                if kid.status == TaskStatus::Backlog {
+                    parked.push(kid.id);
+                }
+                if !planned(&kid) {
+                    queue.push(kid.id);
+                }
+            }
+        }
         let pairs = self.store.unsatisfied_blockers_of(&parked).await?;
         let ids: Vec<TaskId> = pairs.iter().map(|(_, b)| b.id).collect();
         let parked_blockers: Vec<TaskId> = self
