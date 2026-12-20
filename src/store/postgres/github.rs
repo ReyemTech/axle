@@ -826,7 +826,8 @@ impl PostgresStore {
             ReviewMark::Rerequested { head, .. } => {
                 sqlx::query(
                     "UPDATE task_prs SET review_requested_head = review_requested_head
-                      WHERE task_id = $1 AND number = $2 AND repo = $4 AND review_requested_head = $3",
+                      WHERE task_id = $1 AND number = $2 AND repo = $4 AND state = 'open'
+                        AND head_sha = $3 AND review_requested_head = $3",
                 )
                 .bind(task)
                 .bind(w.number)

@@ -459,6 +459,50 @@ store_matrix!(
     }
 );
 
+store_matrix!(a_push_during_a_rerequest_opens_no_round, |store: Arc<
+    dyn Store,
+>| async move {
+    use SpanLane::*;
+    let f = fixture(&store).await;
+    let task = f.task(false).await;
+    f.delivery
+        .link_pr(Caller::Human, task, "https://github.com/o/r/pull/7")
+        .await
+        .unwrap();
+    let a = "aaaaaaa1111";
+    store.update_pr_snapshot(&f.snap(a), min(1)).await.unwrap();
+    let mark = |rerequested: bool, rounds: i64| {
+        let head: String = a.into();
+        if rerequested {
+            ReviewMark::Rerequested { head, rounds }
+        } else {
+            ReviewMark::Request { head, rounds }
+        }
+    };
+    assert!(f.mark(task, mark(false, 1), min(2)).await);
+    assert!(
+        f.mark(
+            task,
+            ReviewMark::Rerequest {
+                head: a.into(),
+                rounds: 2
+            },
+            min(5)
+        )
+        .await
+    );
+    // A new head lands while the replacement's post is in flight.
+    store
+        .update_pr_snapshot(&f.snap("bbbbbbb2222"), min(6))
+        .await
+        .unwrap();
+    assert!(!f.mark(task, mark(true, 2), min(7)).await);
+    assert_eq!(
+        f.lane(task, Review).await,
+        [s(Review, "round", 2, Some(6), "Superseded by a push")]
+    );
+});
+
 store_matrix!(delegations_are_spans_of_their_task, |store: Arc<
     dyn Store,
 >| async move {

@@ -877,7 +877,8 @@ impl SqliteStore {
             ReviewMark::Rerequested { head, .. } => {
                 sqlx::query(
                     "UPDATE task_prs SET review_requested_head = review_requested_head
-                      WHERE scope_id = ?1 AND task_id = ?2 AND number = ?3 AND repo = ?5 AND review_requested_head = ?4",
+                      WHERE scope_id = ?1 AND task_id = ?2 AND number = ?3 AND repo = ?5 AND state = 'open'
+                        AND head_sha = ?4 AND review_requested_head = ?4",
                 )
                 .bind(in_scope)
                 .bind(&task)
