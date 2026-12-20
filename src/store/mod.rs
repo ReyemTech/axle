@@ -2419,6 +2419,9 @@ pub trait Store: Send + Sync {
     /// One task's timeline spans, oldest start first (ties by id). The writers are the
     /// changes they record; this only reads.
     async fn task_spans(&self, task: TaskId) -> StoreResult<Vec<TaskSpan>>;
+    /// Up to `q.limit` spans of `q.tasks` matching its filters, newest start first (ties by
+    /// id, descending): a page of history, the next older one from its last span.
+    async fn task_spans_page(&self, q: &SpanPage<'_>) -> StoreResult<Vec<TaskSpan>>;
 
     // ---- metrics (scrape-time gauges; see `store::metrics`) ----
 

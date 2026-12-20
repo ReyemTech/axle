@@ -55,6 +55,7 @@ pub fn routes() -> Router<AppState> {
         .route("/inbox/summary", get(inbox_summary))
         .route("/leases", get(leases))
         .route("/tasks", get(tasks_list))
+        .route("/tasks/{id}/timeline", get(task_timeline))
         .route("/conversations/{agent}", get(conversation))
         .route("/metrics", get(super::process_metrics::metrics))
         .route("/workspace", post(workspace))
@@ -335,6 +336,92 @@ async fn tasks_list(
         tasks: summaries,
         next,
     }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TimelineQuery {
+    /// Deprecated: the `X-Axl-Session` header names the session.
+    #[serde(default)]
+    pub session: Option<SessionId>,
+    /// Also the descendants' spans, at any depth (default true).
+    #[serde(default)]
+    pub rollup: Option<bool>,
+    /// Comma-separated lanes (`owner,agent,ci,review,delivery,delegation,push`).
+    #[serde(default)]
+    pub lane: Option<String>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub since: Option<time::OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub until: Option<time::OffsetDateTime>,
+    /// The `older` cursor from the previous page.
+    #[serde(default)]
+    pub before: Option<String>,
+    /// Default 200, at most 500.
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// `GET /v1/tasks/{id}/timeline`: a task's timeline spans (`service::timeline`), with its
+/// descendants' by default. A task outside the session's project is not found.
+async fn task_timeline(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    axum::extract::Path(id): axum::extract::Path<TaskId>,
+    headers: axum::http::HeaderMap,
+    Query(q): Query<TimelineQuery>,
+) -> Result<Json<crate::service::timeline::Timeline>, ApiError> {
+    use crate::service::timeline::{TimelineRequest, read};
+    let caller = session_for(&state, token, named_session(q.session, &headers)?).await?;
+    let project = caller
+        .project
+        .as_ref()
+        .map(|project| project.id)
+        .ok_or_else(|| ApiError::new(StatusCode::FORBIDDEN, "session has no project"))?;
+    let not_found = || ApiError::new(StatusCode::NOT_FOUND, "unknown task");
+    let task = state
+        .store
+        .get_task(id)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(not_found)?;
+    if task.project_id != project
+        && !state
+            .store
+            .task_projects(id)
+            .await
+            .map_err(ApiError::internal)?
+            .contains(&project)
+    {
+        return Err(not_found());
+    }
+    let mut lanes = Vec::new();
+    for name in q.lane.iter().flat_map(|l| l.split(',')).map(str::trim) {
+        if name.is_empty() {
+            continue;
+        }
+        lanes.push(crate::store::SpanLane::parse(name).ok_or_else(|| {
+            ApiError::new(StatusCode::BAD_REQUEST, format!("unknown lane {name:?}"))
+        })?);
+    }
+    let before = match q.before.as_deref().filter(|b| !b.is_empty()) {
+        Some(b) => Some(
+            b.parse()
+                .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "bad cursor"))?,
+        ),
+        None => None,
+    };
+    let req = TimelineRequest {
+        rollup: q.rollup.unwrap_or(true),
+        lanes,
+        since: q.since,
+        until: q.until,
+        before,
+        limit: q.limit,
+    };
+    let timeline = read(&*state.store, &task, &req, state.clock.now())
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(timeline))
 }
 
 async fn resolve_task_project(state: &AppState, name: &str) -> Result<ProjectId, ApiError> {

@@ -10,9 +10,9 @@ use uuid::Uuid;
 
 use crate::domain::{DelegationId, TaskEvent, TaskId};
 use crate::store::{
-    CiStep, NewSpan, SPAN_LABEL_MAX, SpanEnd, SpanLane, SpanStep, SpanTaskState, StoreError,
-    StoreResult, TaskSpan, WaitKind, cap_chars, ci_step, pr_head_ref, pr_ref_prefix, ref_head,
-    same_commit, short_sha, span_follows, span_kind, stage_label, task_span_steps,
+    CiStep, NewSpan, SPAN_LABEL_MAX, SpanEnd, SpanLane, SpanPage, SpanStep, SpanTaskState,
+    StoreError, StoreResult, TaskSpan, WaitKind, cap_chars, ci_step, pr_head_ref, pr_ref_prefix,
+    ref_head, same_commit, short_sha, span_follows, span_kind, stage_label, task_span_steps,
 };
 
 use super::PostgresStore;
@@ -483,6 +483,33 @@ impl PostgresStore {
               ORDER BY started_at, id",
         )
         .bind(task.as_uuid())
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter().map(span_from).collect()
+    }
+
+    pub(super) async fn task_spans_page(&self, q: &SpanPage<'_>) -> StoreResult<Vec<TaskSpan>> {
+        let tasks: Vec<Uuid> = q.tasks.iter().map(|t| t.as_uuid()).collect();
+        let lanes: Option<Vec<&str>> =
+            (!q.lanes.is_empty()).then(|| q.lanes.iter().map(|l| l.as_str()).collect());
+        let rows = sqlx::query(
+            "SELECT id, task_id, lane, kind, started_at, ended_at, ref, label
+               FROM task_spans
+              WHERE scope_id = axl_current_scope() AND task_id = ANY($1)
+                AND ($2::text[] IS NULL OR lane = ANY($2))
+                AND ($3::timestamptz IS NULL OR ended_at IS NULL OR ended_at >= $3)
+                AND ($4::timestamptz IS NULL OR started_at <= $4)
+                AND ($5::timestamptz IS NULL OR (started_at, id) < ($5, $6::uuid))
+              ORDER BY started_at DESC, id DESC
+              LIMIT $7",
+        )
+        .bind(&tasks)
+        .bind(lanes)
+        .bind(q.since)
+        .bind(q.until)
+        .bind(q.before.map(|(at, _)| at))
+        .bind(q.before.map(|(_, id)| id))
+        .bind(i64::from(q.limit))
         .fetch_all(&mut *self.db.read().await?)
         .await?;
         rows.iter().map(span_from).collect()

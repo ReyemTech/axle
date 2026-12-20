@@ -42,5 +42,6 @@ pub mod task_fit;
 pub mod task_sources;
 pub mod tasks;
 pub mod throttle;
+pub mod timeline;
 pub mod usage;
 pub mod wake;

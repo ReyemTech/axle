@@ -25,6 +25,7 @@ treat `/v1` as internal: it may change between releases.
 | `GET /v1/inbox/summary` | bearer token | Unread mail, for hooks |
 | `GET /v1/leases` | bearer token | Tasks the session holds, for hooks |
 | `GET /v1/tasks` | bearer token | Filtered, paginated task list |
+| `GET /v1/tasks/{id}/timeline` | bearer token | A task's timeline spans, with its subtasks', paged |
 | `GET /v1/conversations/{agent}` | bearer token | The session's agent's chat with the human |
 | `GET /v1/metrics` | bearer token | Process metrics for the selected project and period |
 | `GET /v1/project` | bearer token | The session's project and any git remote waiting, for hooks |
@@ -703,6 +704,57 @@ project key) are what the hooks frame it with, the same frame the MCP tools use:
 instructions)`. `priority` is the task's [priority](mcp-tools.md#priority): `low`, `normal`,
 `high` or `urgent`; clients that do not read it can ignore it. An unknown session is 404,
 another token's session 403.
+
+## `GET /v1/tasks/{id}/timeline`
+
+A task's timeline: its spans (agent work and blocks, owner waits, CI episodes, review rounds,
+pushes, delivery stages, delegations), and by default every descendant's at any depth. Read
+only. The session (the `X-Axl-Session` header) must be registered with the token; a task
+outside the session's home project, or none, answers `404`.
+
+| Query | Notes |
+|---|---|
+| `rollup` | `false` reads only this task; default `true` adds its descendants (at most 200 tasks, `tree_truncated` says when more were left out). |
+| `lane` | Comma-separated lanes: `owner`, `agent`, `ci`, `review`, `delivery`, `delegation`, `push`. Unknown: `400`. |
+| `since`, `until` | RFC 3339. Only spans live or ended at or after `since`, and started at or before `until`. |
+| `limit` | Spans per page; default 200, clamped to 1–500. |
+| `before` | The previous response's `older` cursor: the next older page. Malformed: `400`. |
+
+```sh
+curl -s -H "Authorization: Bearer $AXL_TOKEN" \
+  -H "X-Axl-Session: 0199a000-0000-7000-8000-000000000001" \
+  "http://127.0.0.1:7420/v1/tasks/01a21e49-2ab1-7782-b68a-4deae8e35421/timeline?lane=agent,owner"
+```
+
+```json
+{
+  "task": "01a21e49-2ab1-7782-b68a-4deae8e35421",
+  "rollup": true,
+  "tasks": [
+    { "id": "01a21e49-2ab1-7782-b68a-4deae8e35421", "short_id": "axl-e8e35421", "title": "Epic",
+      "status": "claimed", "depth": 0, "path": [] },
+    { "id": "01a21e4a-0c11-7d20-9a3e-77c0de1f0a02", "short_id": "axl-de1f0a02", "title": "Step",
+      "status": "claimed", "depth": 1, "path": ["01a21e49-2ab1-7782-b68a-4deae8e35421"] }
+  ],
+  "tree_truncated": false,
+  "spans": [
+    { "id": "01a21e4b-…", "task_id": "01a21e4a-0c11-7d20-9a3e-77c0de1f0a02", "depth": 1,
+      "lane": "agent", "kind": "work", "started_at": "2026-12-03T12:00:00Z", "ended_at": null,
+      "ref": "…", "label": "Agent working", "point": false, "open": true, "seconds": 900 }
+  ],
+  "open": true,
+  "totals": [ { "lane": "agent", "kind": "work", "seconds": 900, "spans": 1 } ],
+  "older": null,
+  "now": "2026-12-03T12:15:00Z"
+}
+```
+
+`spans` is the page oldest first (by start, then id); the page holds the newest spans that
+match, and `older` is the cursor of the page before it (`null` when there is none). A point
+event has `ended_at` equal to `started_at` and `point: true`; a live interval has
+`ended_at: null`, `open: true`, and `seconds` counted to `now`. `open` says whether a span on
+this page is live. `totals` ("where time went") sums the page's intervals by lane and kind;
+overlapping intervals each count. Labels are plain text.
 
 ## `GET /v1/conversations/{agent}`
 

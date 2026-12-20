@@ -438,6 +438,16 @@ async fn store_calls_per_route() {
     let (cookie, csrf) = board.session().await;
     let item = [("HX-Request", "true")];
     let boosted = [("HX-Request", "true"), ("HX-Boosted", "true")];
+    // Timeline 4/5: the task page's lazily loaded Timeline panel.
+    let (timeline, _) = board
+        .in_session(
+            "GET",
+            &format!("/ui/tasks/{}/timeline", board.task),
+            &cookie,
+            &item,
+            None,
+        )
+        .await;
     let (board_boosted, _) = board
         .in_session("GET", "/ui/board", &cookie, &boosted, None)
         .await;
@@ -660,6 +670,7 @@ async fn store_calls_per_route() {
         ("GET /ui/board", &board_page),
         ("GET /ui/needs", &needs),
         ("GET /ui/tasks/{id}", &task),
+        ("GET /ui/tasks/{id}/timeline", &timeline),
         ("GET /ui/engine", &engine),
         ("GET /ui/board (boosted)", &board_boosted),
         ("GET /ui/pulse (cold)", &pulse_cold),
@@ -786,6 +797,9 @@ async fn store_calls_per_route() {
     // Guardrails: the Checks panel reads the task's `checked` events and its last push (two
     // reads).
     budget("task page", &task, 64);
+    // The Timeline panel (a fragment): the session, the task, one children read per level of
+    // its tree (one here, a leaf) and one page of spans. Nothing per span or per task.
+    budget("timeline fragment", &timeline, 4);
     // Engine: the top bar, one read per panel (queue, repos, failures, budget, removals),
     // and one delivery-settings read to list stage rules that do not apply to each project.
     // The repos panel also reads linked-PR repositories (including cross-project PRs and

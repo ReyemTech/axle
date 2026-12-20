@@ -1965,6 +1965,11 @@ impl Store for PausingStore {
         self.inner.task_spans(task).await
     }
 
+    async fn task_spans_page(&self, q: &SpanPage<'_>) -> StoreResult<Vec<TaskSpan>> {
+        self.before("task_spans_page").await;
+        self.inner.task_spans_page(q).await
+    }
+
     async fn task_delivery_waits(&self, task: TaskId) -> StoreResult<Vec<DeliveryWait>> {
         self.before("task_delivery_waits").await;
         self.inner.task_delivery_waits(task).await

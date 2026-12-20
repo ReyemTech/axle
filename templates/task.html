@@ -562,6 +562,11 @@
   </aside>
 </div>
 </section>
+<section id="timeline" class="panel timeline-panel" aria-label="Timeline">
+  <h2 class="panel-title">Timeline</h2>
+  {#- Loaded after the page (`ui::timeline`); with scripts off the link opens it on its own page. -#}
+  <div hx-get="/ui/tasks/{{ task.id }}/timeline" hx-trigger="load" hx-swap="outerHTML"><a href="/ui/tasks/{{ task.id }}/timeline">Open the timeline</a></div>
+</section>
 
 
 </div>

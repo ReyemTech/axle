@@ -2502,6 +2502,11 @@ impl Store for MeteredStore {
         self.timed("task_spans", self.inner.task_spans(task)).await
     }
 
+    async fn task_spans_page(&self, q: &SpanPage<'_>) -> StoreResult<Vec<TaskSpan>> {
+        self.timed("task_spans_page", self.inner.task_spans_page(q))
+            .await
+    }
+
     async fn task_delivery_waits(&self, task: TaskId) -> StoreResult<Vec<DeliveryWait>> {
         self.timed("task_delivery_waits", self.inner.task_delivery_waits(task))
             .await

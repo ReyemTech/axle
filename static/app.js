@@ -436,6 +436,19 @@
   sizeShares();
   document.addEventListener("htmx:load", sizeShares);
 
+  // A timeline bar carries its start and length in the shown range (0..1) in `data-from` and
+  // `data-len`; `--from`/`--len` place its ink.
+  function sizeSpans() {
+    document.querySelectorAll(".span-bar[data-from]").forEach(function (el) {
+      ["from", "len"].forEach(function (k) {
+        var f = Math.max(0, Math.min(1, Number(el.getAttribute("data-" + k)) || 0));
+        el.style.setProperty("--" + k, f.toFixed(4));
+      });
+    });
+  }
+  sizeSpans();
+  document.addEventListener("htmx:load", sizeSpans);
+
   // `data-countdown` holds the seconds left when rendered (a pending code or login); the text
   // counts down from when this page first saw the element, like the lease bars.
   var countdownSeen = new WeakMap();

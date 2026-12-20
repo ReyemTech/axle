@@ -2426,6 +2426,10 @@ impl Store for PostgresStore {
         PostgresStore::task_spans(self, task).await
     }
 
+    async fn task_spans_page(&self, q: &crate::store::SpanPage<'_>) -> StoreResult<Vec<TaskSpan>> {
+        PostgresStore::task_spans_page(self, q).await
+    }
+
     async fn task_delivery_waits(&self, task: TaskId) -> StoreResult<Vec<DeliveryWait>> {
         PostgresStore::task_delivery_waits(self, task).await
     }

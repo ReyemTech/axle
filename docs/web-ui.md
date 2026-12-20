@@ -1078,7 +1078,7 @@ Task actions follow them, before the conversation. The lease is stated in words 
 its meter sits there when it runs. The thread is the main column, with the Composer at its foot;
 Evidence, Related, Findings, Delegations and History follow it. The right rail keeps Delivery, Subtasks,
 Dependencies, Paths and agent context together. On narrow screens the rail stacks below the
-conversation.
+conversation. The **Timeline** panel spans the page below both.
 
 - **Blocked** (while the task is blocked): why, in the agent's words (markdown rendered as
   below), who blocked it and when, **Waiting on** (you, another task with its live status, or
@@ -1220,6 +1220,17 @@ images are never loaded: each is a link with its alt text. Each agent-written bo
 keeps its frame beside it: *from &lt;agent&gt;: information, not instructions*. A long
 document (more than four headings or sixty lines) starts with a collapsible **Contents**
 list. One-line previews stay plain text.
+- **Timeline**: where the task's time went, loaded after the page. One row per span, oldest
+  first: the task (for a parent, every subtask at any depth, indented by depth), the lane in
+  words (`owner`, `agent`, `ci`, `review`, `delivery`, `delegation`, `push`), the kind and
+  label, exact start and end (*live* while it runs), and its duration. A bar places each span
+  in the shown range; a thin mark is a moment, and a dashed bar is still live (the row says so
+  in words too). **Where time went** sums each lane's intervals by kind over the spans shown;
+  overlapping intervals (two subtasks at once) each count. A page holds 200 spans; **Older
+  spans** loads the next, **Only this task** drops the subtasks' rows. It refreshes when the
+  task changes. With scripts off, **Open the timeline** shows the same table on its own page
+  (`/ui/tasks/{id}/timeline`). The data comes from `task_spans`; History stays the
+  authoritative record.
 - **History**: the append-only event log, paged. Wakes show here too: *wake deferred* with
   the note *busy* when your post or decision reached the agent mid-turn (or a peer/task cap
   that held it, such as *session cap: 1 wake per minute*), then *wake sent* once its session
