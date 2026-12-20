@@ -7,8 +7,10 @@ impl PostgresStore {
         &self,
         x: &ConfigSnapshotWrite,
     ) -> StoreResult<ConfigSnapshot> {
+        let mut tx = self.db.write().await?;
         sqlx::query("INSERT INTO config_snapshots(scope_id,id,project_id,source_id,commit_sha,path,blob_sha,parsed_json,errors,state,created_at) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
-        .bind(x.id).bind(x.project_id).bind(x.source_id).bind(&x.commit_sha).bind(&x.path).bind(&x.blob_sha).bind(&x.parsed_json).bind(&x.errors).bind(&x.state).bind(x.created_at).execute(&mut *self.db.write().await?).await?;
+        .bind(x.id).bind(x.project_id).bind(x.source_id).bind(&x.commit_sha).bind(&x.path).bind(&x.blob_sha).bind(&x.parsed_json).bind(&x.errors).bind(&x.state).bind(x.created_at).execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(ConfigSnapshot {
             id: x.id,
             project_id: x.project_id,
@@ -23,18 +25,24 @@ impl PostgresStore {
         })
     }
     pub(super) async fn put_config_blob(&self, x: &ConfigBlobWrite) -> StoreResult<()> {
-        sqlx::query("INSERT INTO config_blobs(scope_id,sha,content,size,created_at) VALUES(axl_current_scope(),$1,$2,$3,$4) ON CONFLICT(scope_id,sha) DO NOTHING").bind(&x.sha).bind(&x.content).bind(x.content.len() as i64).bind(x.created_at).execute(&mut *self.db.write().await?).await?;
+        let mut tx = self.db.write().await?;
+        sqlx::query("INSERT INTO config_blobs(scope_id,sha,content,size,created_at) VALUES(axl_current_scope(),$1,$2,$3,$4) ON CONFLICT(scope_id,sha) DO NOTHING").bind(&x.sha).bind(&x.content).bind(x.content.len() as i64).bind(x.created_at).execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(())
     }
     pub(super) async fn put_snapshot_file(&self, x: &SnapshotFileWrite) -> StoreResult<()> {
-        sqlx::query("INSERT INTO snapshot_files(scope_id,snapshot_id,path,blob_sha) VALUES(axl_current_scope(),$1,$2,$3) ON CONFLICT(scope_id,snapshot_id,path) DO NOTHING").bind(x.snapshot_id).bind(&x.path).bind(&x.blob_sha).execute(&mut *self.db.write().await?).await?;
+        let mut tx = self.db.write().await?;
+        sqlx::query("INSERT INTO snapshot_files(scope_id,snapshot_id,path,blob_sha) VALUES(axl_current_scope(),$1,$2,$3) ON CONFLICT(scope_id,snapshot_id,path) DO NOTHING").bind(x.snapshot_id).bind(&x.path).bind(&x.blob_sha).execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(())
     }
     pub(super) async fn create_pending_change(
         &self,
         x: &PendingChangeWrite,
     ) -> StoreResult<PendingChange> {
-        sqlx::query("INSERT INTO pending_changes(scope_id,id,kind,subject,from_value,to_value,snapshot_id,state,created_at) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,'open',$7)").bind(x.id).bind(&x.kind).bind(&x.subject).bind(&x.from_value).bind(&x.to_value).bind(x.snapshot_id).bind(x.created_at).execute(&mut *self.db.write().await?).await?;
+        let mut tx = self.db.write().await?;
+        sqlx::query("INSERT INTO pending_changes(scope_id,id,kind,subject,from_value,to_value,snapshot_id,state,created_at) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,'open',$7)").bind(x.id).bind(&x.kind).bind(&x.subject).bind(&x.from_value).bind(&x.to_value).bind(x.snapshot_id).bind(x.created_at).execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(PendingChange {
             id: x.id,
             kind: x.kind.clone(),
@@ -55,7 +63,9 @@ impl PostgresStore {
         actor: &str,
         now: time::OffsetDateTime,
     ) -> StoreResult<PendingChange> {
-        let r=sqlx::query("UPDATE pending_changes SET state=$1,decided_by=$2,decided_at=$3 WHERE scope_id=axl_current_scope() AND id=$4 AND state='open' RETURNING kind,subject,from_value,to_value,snapshot_id,state,decided_by,decided_at,created_at").bind(state).bind(actor).bind(now).bind(id).fetch_optional(&mut *self.db.write().await?).await?.ok_or(StoreError::NotFound("pending change"))?;
+        let mut tx = self.db.write().await?;
+        let r=sqlx::query("UPDATE pending_changes SET state=$1,decided_by=$2,decided_at=$3 WHERE scope_id=axl_current_scope() AND id=$4 AND state='open' RETURNING kind,subject,from_value,to_value,snapshot_id,state,decided_by,decided_at,created_at").bind(state).bind(actor).bind(now).bind(id).fetch_optional(&mut *tx).await?.ok_or(StoreError::NotFound("pending change"))?;
+        tx.commit().await?;
         use sqlx::Row;
         Ok(PendingChange {
             id,
@@ -74,7 +84,9 @@ impl PostgresStore {
         &self,
         x: &ExtensionRegistryWrite,
     ) -> StoreResult<ExtensionRegistry> {
-        let r=sqlx::query("INSERT INTO extension_registries(scope_id,id,forge,host,repo,commit_sha,state,created_at,updated_at) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$7) ON CONFLICT(scope_id,forge,host,repo) DO UPDATE SET commit_sha=excluded.commit_sha,state=excluded.state,updated_at=excluded.updated_at RETURNING id,forge,host,repo,commit_sha,state,created_at,updated_at").bind(x.id).bind(&x.forge).bind(&x.host).bind(&x.repo).bind(&x.commit_sha).bind(&x.state).bind(x.now).fetch_one(&mut *self.db.write().await?).await?;
+        let mut tx = self.db.write().await?;
+        let r=sqlx::query("INSERT INTO extension_registries(scope_id,id,forge,host,repo,commit_sha,state,created_at,updated_at) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$7) ON CONFLICT(scope_id,forge,host,repo) DO UPDATE SET commit_sha=excluded.commit_sha,state=excluded.state,updated_at=excluded.updated_at RETURNING id,forge,host,repo,commit_sha,state,created_at,updated_at").bind(x.id).bind(&x.forge).bind(&x.host).bind(&x.repo).bind(&x.commit_sha).bind(&x.state).bind(x.now).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
         use sqlx::Row;
         Ok(ExtensionRegistry {
             id: r.try_get("id")?,
@@ -91,11 +103,15 @@ impl PostgresStore {
         &self,
         x: &ExtensionApprovalWrite,
     ) -> StoreResult<()> {
-        sqlx::query("INSERT INTO extension_approvals(scope_id,project_id,registry_id,name,version,checksum,permissions,mode,state,created_at,updated_at) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$9) ON CONFLICT(scope_id,project_id,registry_id,name,version) DO UPDATE SET checksum=excluded.checksum,permissions=excluded.permissions,mode=excluded.mode,state=excluded.state,updated_at=excluded.updated_at").bind(x.project_id).bind(x.registry_id).bind(&x.name).bind(&x.version).bind(&x.checksum).bind(&x.permissions).bind(&x.mode).bind(&x.state).bind(x.now).execute(&mut *self.db.write().await?).await?;
+        let mut tx = self.db.write().await?;
+        sqlx::query("INSERT INTO extension_approvals(scope_id,project_id,registry_id,name,version,checksum,permissions,mode,state,created_at,updated_at) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$9) ON CONFLICT(scope_id,project_id,registry_id,name,version) DO UPDATE SET checksum=excluded.checksum,permissions=excluded.permissions,mode=excluded.mode,state=excluded.state,updated_at=excluded.updated_at").bind(x.project_id).bind(x.registry_id).bind(&x.name).bind(&x.version).bind(&x.checksum).bind(&x.permissions).bind(&x.mode).bind(&x.state).bind(x.now).execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(())
     }
     pub(super) async fn append_extension_audit(&self, x: &ExtensionAuditWrite) -> StoreResult<()> {
-        sqlx::query("INSERT INTO extension_audit(scope_id,id,project_id,registry_id,extension_name,action,outcome,actor,created_at) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$8)").bind(x.id).bind(x.project_id).bind(x.registry_id).bind(&x.extension_name).bind(&x.action).bind(&x.outcome).bind(&x.actor).bind(x.created_at).execute(&mut *self.db.write().await?).await?;
+        let mut tx = self.db.write().await?;
+        sqlx::query("INSERT INTO extension_audit(scope_id,id,project_id,registry_id,extension_name,action,outcome,actor,created_at) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$8)").bind(x.id).bind(x.project_id).bind(x.registry_id).bind(&x.extension_name).bind(&x.action).bind(&x.outcome).bind(&x.actor).bind(x.created_at).execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(())
     }
 }
