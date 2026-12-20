@@ -545,7 +545,9 @@ claimed. The claim drops every pending new-task wake for that task, and one that
 after the task was claimed, cancelled or released to someone else is dropped instead of sent.
 There is no cap on how many sessions one task wakes; the session caps, quiet hours and paused
 wake-ups still apply. A work request still waiting for approval, and a subtask of a task in
-planning, wake nobody.
+planning, wake nobody. Follow-ups filed by `task_complete` (`followups`) are the exception: they are
+created open without the new-task wake. Agents find them in `available_tasks`, and autonomy
+pick-up can still offer them.
 
 A session whose harness account is at the project's `work.autonomy_limit_percent` (80% by
 default) of its 5-hour or weekly window, by a usable [limit reading](#harness-limits-and-autonomys-gate),
