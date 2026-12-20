@@ -643,8 +643,8 @@ store_matrix!(newer_notes_never_crowd_out_a_keyword_match, |store: Arc<
     }
 });
 
-/// A doc is embedded from its title and the first 2000 characters of its body: the fake
-/// refuses "poison", which this doc's body holds only past that opening.
+// A doc is embedded from its title and the first 2000 characters of its body: the fake
+// refuses "poison", which this doc's body holds only past that opening.
 store_matrix!(a_doc_is_embedded_from_its_opening, |store: Arc<
     dyn Store,
 >| async move {
