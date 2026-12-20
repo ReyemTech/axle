@@ -138,7 +138,7 @@ async fn a_304_cache_hit_still_obeys_the_current_body_limit() {
     let cached = t.rest_get_public_bounded::<Value>(&r, path, size - 1).await;
     assert!(matches!(
         cached,
-        Err(axle::delivery::engine::github::transport::ObserveError::Decode)
+        Err(axle::delivery::engine::ObserveError::Decode)
     ));
     assert_eq!(inm(&stub), [None, Some("\"e1\"".to_string())]);
     let budget = &t.budgets()[0];
