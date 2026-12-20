@@ -7,8 +7,7 @@ use uuid::Uuid;
 
 use crate::domain::{
     Actor, Address, AgentId, Importance, InboxItem, Message, MessageId, MessageKind, ProjectId,
-    SessionId,
-    TaskId, TokenId,
+    SessionId, TaskId, TokenId,
 };
 use crate::store::{
     AttentionThresholds, ConversationItem, HumanUnread, InboxFilter, MessageReceipt,
