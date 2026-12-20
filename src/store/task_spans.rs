@@ -108,6 +108,21 @@ pub struct SpanEnd<'a> {
     pub label: Option<&'a str>,
 }
 
+/// A page of spans of several tasks (`Store::task_spans_page`), newest start first.
+#[derive(Debug, Clone, Copy)]
+pub struct SpanPage<'a> {
+    pub tasks: &'a [TaskId],
+    /// Only these lanes; empty is every lane.
+    pub lanes: &'a [SpanLane],
+    /// Only spans still live or ended at or after this.
+    pub since: Option<OffsetDateTime>,
+    /// Only spans that started at or before this.
+    pub until: Option<OffsetDateTime>,
+    /// Only spans before this one in `(started_at, id)` order (the older page).
+    pub before: Option<(OffsetDateTime, Uuid)>,
+    pub limit: u32,
+}
+
 /// The longest label stored.
 pub const SPAN_LABEL_MAX: usize = 200;
 

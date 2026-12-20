@@ -2065,3 +2065,165 @@ async fn task_history_shows_why_the_router_picked_a_session() {
         "{notes:?}"
     );
 }
+
+#[tokio::test]
+async fn timeline_panel_loads_lazily_rolls_up_children_and_works_without_js() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let parent = app.task(&infra, "Epic", None).await;
+    let child = app.task(&infra, "Step one", Some(parent.id)).await;
+    let grandchild = app.task(&infra, "Step one, part a", Some(child.id)).await;
+    app.claim(&infra, parent.id).await;
+    app.clock.advance(time::Duration::minutes(5));
+    app.claim(&infra, grandchild.id).await;
+    app.clock.advance(time::Duration::minutes(10));
+    block(
+        &app,
+        &infra,
+        parent.id,
+        "Need a key",
+        WaitingOn::Human,
+        "send the key",
+    )
+    .await;
+    app.clock.advance(time::Duration::minutes(3));
+
+    // The task page only links the panel; its rows load after the page.
+    let page = app
+        .get(&format!("/ui/tasks/{}", parent.id), Some(&cookie))
+        .await;
+    let href = format!("/ui/tasks/{}/timeline", parent.id);
+    assert!(
+        page.body.contains(&format!("hx-get=\"{href}\"")),
+        "lazy load"
+    );
+    assert!(select_texts(&page, ".timeline-rows tr").is_empty());
+
+    // The fragment: the parent's and every descendant's spans, in words.
+    let frag = hx_from(
+        &app,
+        "GET",
+        &href,
+        &cookie,
+        &format!("/ui/tasks/{}", parent.id),
+        None,
+    )
+    .await;
+    assert_eq!(frag.status, StatusCode::OK);
+    assert!(!frag.body.contains("<html"), "a fragment");
+    let rows = select_texts(&frag, ".timeline-rows tbody tr");
+    assert!(
+        rows.iter()
+            .any(|r| r.contains("agent") && r.contains("work")),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r.contains("owner") && r.contains("block")),
+        "{rows:?}"
+    );
+    // The grandchild's live work is rolled up, with its depth and "live" in words.
+    assert!(
+        frag.body
+            .contains(&format!("/ui/tasks/{}\"", grandchild.id))
+    );
+    assert!(frag.body.contains("data-depth=\"2\""));
+    assert!(
+        rows.iter()
+            .any(|r| r.contains("live") && r.contains("so far")),
+        "{rows:?}"
+    );
+    // Where time went: the parent's 15 minutes of work.
+    let totals = select_texts(&frag, ".timeline-totals tbody tr");
+    assert!(
+        totals
+            .iter()
+            .any(|t| t.contains("agent") && t.contains("work")),
+        "{totals:?}"
+    );
+    // Bars carry their place in data attributes, never inline styles (strict CSP).
+    assert!(frag.body.contains("class=\"span-bar\" data-from="));
+    assert!(!frag.body.contains("style="));
+
+    // Only this task: the grandchild's span is gone.
+    let only = hx_from(
+        &app,
+        "GET",
+        &format!("{href}?only=task"),
+        &cookie,
+        &href,
+        None,
+    )
+    .await;
+    assert!(
+        !only
+            .body
+            .contains(&format!("/ui/tasks/{}\"", grandchild.id))
+    );
+
+    // Without htmx (scripts off), the link opens the same table on its own page.
+    let full = app.get(&href, Some(&cookie)).await;
+    assert_eq!(full.status, StatusCode::OK);
+    assert!(full.body.contains("<html"), "a full page");
+    assert_eq!(
+        select_texts(&full, ".timeline-rows tbody tr").len(),
+        rows.len()
+    );
+
+    // Unknown tasks and cursors.
+    let missing = app
+        .get(
+            &format!("/ui/tasks/{}/timeline", TaskId::new()),
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    let bad = app.get(&format!("{href}?before=nope"), Some(&cookie)).await;
+    assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn timeline_pages_older_spans() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let task = app.task(&infra, "Busy", None).await;
+    // Each claim and release is a work span: 250 overflow one 200-span page.
+    for _ in 0..250 {
+        app.claim(&infra, task.id).await;
+        app.clock.advance(time::Duration::seconds(30));
+        app.state
+            .tasks
+            .release(&infra, task.id, None)
+            .await
+            .unwrap();
+        app.clock.advance(time::Duration::seconds(30));
+    }
+    let href = format!("/ui/tasks/{}/timeline", task.id);
+    let first = hx_from(&app, "GET", &href, &cookie, &href, None).await;
+    assert_eq!(select_texts(&first, ".timeline-rows tbody tr").len(), 200);
+    let older = Selector::parse("a.older").unwrap();
+    let next = first
+        .html()
+        .select(&older)
+        .next()
+        .expect("older link")
+        .value()
+        .attr("href")
+        .unwrap()
+        .to_string();
+    let total = app.state.store.task_spans(task.id).await.unwrap().len();
+    assert!(total > 200 && total <= 400, "{total}");
+    let second = hx_from(&app, "GET", &next, &cookie, &href, None).await;
+    assert_eq!(
+        select_texts(&second, ".timeline-rows tbody tr").len(),
+        total - 200
+    );
+    assert!(second.html().select(&older).next().is_none());
+    assert!(
+        select_texts(&second, ".timeline-links a")
+            .iter()
+            .any(|t| t == "Newest spans")
+    );
+}

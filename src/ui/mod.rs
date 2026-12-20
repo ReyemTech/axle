@@ -47,6 +47,7 @@ pub mod settings;
 pub mod signals;
 pub mod task_page;
 pub mod task_sources;
+pub mod timeline;
 pub mod transport;
 pub mod usage;
 pub mod views;
@@ -945,6 +946,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/tasks", post(actions::create_task))
         .route("/ui/tasks/{id}", get(task_page::task_page))
         .route("/ui/tasks/{id}/children", get(views::children))
+        .route("/ui/tasks/{id}/timeline", get(timeline::timeline))
         .route("/ui/tasks/{id}/post", post(actions::post_to_thread))
         .route("/ui/tasks/{id}/force-release", post(actions::force_release))
         .route(

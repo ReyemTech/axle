@@ -2405,6 +2405,10 @@ impl Store for SqliteStore {
         SqliteStore::task_spans(self, task).await
     }
 
+    async fn task_spans_page(&self, q: &crate::store::SpanPage<'_>) -> StoreResult<Vec<TaskSpan>> {
+        SqliteStore::task_spans_page(self, q).await
+    }
+
     async fn task_delivery_waits(&self, task: TaskId) -> StoreResult<Vec<DeliveryWait>> {
         SqliteStore::task_delivery_waits(self, task).await
     }

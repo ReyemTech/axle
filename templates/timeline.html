@@ -1,0 +1,13 @@
+{% extends "components/shell.html" %}
+{% block title %}Timeline · {{ title }}{% endblock %}
+{% block content %}
+<div class="task-page timeline-page">
+  <header class="task-head">
+    <p class="crumb"><a href="/ui/tasks/{{ id }}"><span class="crumb-label">Task</span> {{ title }}</a></p>
+    <h1 class="task-title">Timeline</h1>
+  </header>
+  <section class="panel timeline-panel" aria-label="Timeline">
+    {{ timeline }}
+  </section>
+</div>
+{% endblock %}

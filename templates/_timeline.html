@@ -1,0 +1,51 @@
+{%- import "components/ui.html" as ui -%}
+{%- import "components/layout.html" as layout -%}
+{#- The Timeline panel's body (`ui::timeline`): complete without JavaScript. Every row names its
+    lane and span in words with exact times; the bar only places it in the shown range (app.js
+    sizes it from data-from/data-len). data-start/data-end are for the zoomable chart. -#}
+<div id="timeline-body" class="timeline" data-timeline data-task="{{ id }}"
+     {% if !paged %}hx-get="{{ href }}" hx-trigger="sse:detail-{{ id }} delay:1s" hx-swap="outerHTML"{% endif %}>
+{% if rows.is_empty() %}
+  {% call ui::empty("No timeline yet. Spans appear as the task is claimed, blocked, pushed and delivered.") %}{% endcall %}
+{% else %}
+  <p class="timeline-summary muted">
+    {% if let Some((a, b)) = range %}<span>Shown: <time datetime="{{ a.iso }}">{{ a.text }}</time> to <time datetime="{{ b.iso }}">{{ b.text }}</time></span>{% endif %}
+    <span>{{ rows.len() }} span{% if rows.len() != 1 %}s{% endif %}{% if many %} across {{ tasks }} tasks{% endif %}{% if open %}, some still live{% endif %}</span>
+    {% if tree_truncated %}<span>Only the first {{ tasks }} tasks of this tree are included.</span>{% endif %}
+  </p>
+  {% if !totals.is_empty() %}
+  <h3 class="timeline-sub">Where time went{% if paged || older.is_some() %} <span class="muted">(spans shown)</span>{% endif %}</h3>
+  {% call layout::table("Where time went, by lane and kind", "timeline-totals") %}
+    <thead><tr><th scope="col">Lane</th><th scope="col">Kind</th><th scope="col" class="num">Time</th><th scope="col" class="num">Spans</th></tr></thead>
+    <tbody>
+    {% for x in totals %}
+      <tr><td><span class="lane-word" data-lane="{{ x.lane }}">{{ x.lane }}</span></td><td>{{ x.kind }}</td><td class="num">{{ x.time }}</td><td class="num">{{ x.spans }}</td></tr>
+    {% endfor %}
+    </tbody>
+  {% endcall %}
+  <p class="muted timeline-note">Overlapping intervals each count, so totals can exceed the time shown.</p>
+  {% endif %}
+  <p class="muted timeline-note">Each bar places a span in the shown range; a thin mark is a moment.</p>
+  {% call layout::table("Timeline spans, oldest first", "timeline-rows") %}
+    <thead><tr>{% if many %}<th scope="col">Task</th>{% endif %}<th scope="col">Lane</th><th scope="col">Span</th><th scope="col">Start</th><th scope="col">End</th><th scope="col" class="num">Duration</th><th scope="col" class="timeline-bar-col"><span class="visually-hidden">Position</span></th></tr></thead>
+    <tbody>
+    {% for r in rows %}
+      <tr data-lane="{{ r.lane }}" data-start="{{ r.start.iso }}" data-end="{{ r.end_iso }}"{% if r.open %} data-open{% endif %}{% if r.point %} data-point{% endif %}>
+        {% if many %}<td class="timeline-task" data-depth="{{ r.depth }}"><a href="{{ r.task_href }}" title="{{ r.task_title }}"><span class="short-id">{{ r.task }}</span></a></td>{% endif %}
+        <td><span class="lane-word" data-lane="{{ r.lane }}">{{ r.lane }}</span></td>
+        <td class="timeline-span"><span class="timeline-kind">{{ r.kind }}</span>{% if !r.label.is_empty() %} <span class="timeline-label">{{ r.label }}</span>{% endif %}</td>
+        <td><time datetime="{{ r.start.iso }}" title="{{ r.start.ago }}">{{ r.start.text }}</time></td>
+        <td>{% if let Some(e) = r.end %}{% if r.point %}<span class="muted">—</span>{% else %}<time datetime="{{ e.iso }}" title="{{ e.ago }}">{{ e.text }}</time>{% endif %}{% else %}<span class="timeline-live">live</span>{% endif %}</td>
+        <td class="num">{{ r.duration }}{% if r.open %} so far{% endif %}</td>
+        <td class="timeline-bar-col"><span class="span-bar" data-from="{{ r.from }}" data-len="{{ r.len }}" aria-hidden="true"></span></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  {% endcall %}
+{% endif %}
+  <p class="timeline-links">
+    {% if let Some(o) = older %}<a class="older" href="{{ o }}" hx-get="{{ o }}" hx-target="#timeline-body" hx-swap="outerHTML">Older spans</a>{% endif %}
+    {% if paged %}<a href="{{ href }}" hx-get="{{ href }}" hx-target="#timeline-body" hx-swap="outerHTML">Newest spans</a>{% endif %}
+    {% if rollup %}{% if many %}<a href="/ui/tasks/{{ id }}/timeline?only=task" hx-get="/ui/tasks/{{ id }}/timeline?only=task" hx-target="#timeline-body" hx-swap="outerHTML">Only this task</a>{% endif %}{% else %}<a href="/ui/tasks/{{ id }}/timeline" hx-get="/ui/tasks/{{ id }}/timeline" hx-target="#timeline-body" hx-swap="outerHTML">With subtasks</a>{% endif %}
+  </p>
+</div>

@@ -17,7 +17,7 @@ use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{BlockInput, Caller, Completion, NewTask, TaskService};
 use axle::store::{
     CiWrite, DelegationActivity, DelegationDispatch, DelegationLaunch, PrSnapshot, ReviewMark,
-    ReviewMarkWrite, ReviewWrite, SpanLane, StageMove, Store, TaskHint, TaskSpan,
+    ReviewMarkWrite, ReviewWrite, SpanLane, SpanPage, StageMove, Store, TaskHint, TaskSpan,
 };
 use time::{Duration, OffsetDateTime, macros::datetime};
 
@@ -569,4 +569,81 @@ store_matrix!(delegations_are_spans_of_their_task, |store: Arc<
     f.service.cancel(Caller::Human, task).await.unwrap();
     let spans = f.lane(task, Delegation).await;
     assert!(spans.iter().all(|d| d.3.is_some()), "{spans:?}");
+});
+
+store_matrix!(pages_of_several_tasks_newest_first, |store: Arc<
+    dyn Store,
+>| async move {
+    use SpanLane::*;
+    let f = fixture(&store).await;
+    let a = f.task(false).await;
+    let b = f.task(false).await;
+    let other = f.task(false).await;
+    f.claim(a).await; // a: work from 0
+    f.clock.advance(Duration::minutes(5));
+    f.claim(b).await; // b: work from 5
+    f.claim(other).await;
+    f.clock.advance(Duration::minutes(5));
+    f.block(a, WaitingOn::Human).await; // a: work ends at 10, owner mark at 10
+    let page = |lanes: &'static [SpanLane], since, until, before, limit| {
+        let store = store.clone();
+        async move {
+            store
+                .task_spans_page(&SpanPage {
+                    tasks: &[a, b],
+                    lanes,
+                    since,
+                    until,
+                    before,
+                    limit,
+                })
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|s| (s.task_id, s.lane, s.kind, s.started_at))
+                .collect::<Vec<_>>()
+        }
+    };
+    let all = page(&[], None, None, None, 50).await;
+    // Newest start first; `other`'s spans are not read.
+    assert!(all.iter().all(|s| s.0 == a || s.0 == b), "{all:?}");
+    let starts: Vec<_> = all.iter().map(|s| s.3).collect();
+    let mut sorted = starts.clone();
+    sorted.sort_by(|x, y| y.cmp(x));
+    assert_eq!(starts, sorted);
+    assert_eq!(all.last().unwrap(), &(a, Agent, "work".to_string(), min(0)));
+    // Paging: the cursor is the last span's (started_at, id); pages never overlap.
+    let full = store
+        .task_spans_page(&SpanPage {
+            tasks: &[a, b],
+            lanes: &[],
+            since: None,
+            until: None,
+            before: None,
+            limit: 50,
+        })
+        .await
+        .unwrap();
+    let first = &full[..2];
+    let rest = store
+        .task_spans_page(&SpanPage {
+            tasks: &[a, b],
+            lanes: &[],
+            since: None,
+            until: None,
+            before: Some((first[1].started_at, first[1].id)),
+            limit: 50,
+        })
+        .await
+        .unwrap();
+    assert_eq!(rest, full[2..].to_vec());
+    // Lanes.
+    let agent = page(&[Agent], None, None, None, 50).await;
+    assert!(!agent.is_empty() && agent.iter().all(|s| s.1 == Agent));
+    // Window: spans live or ended at/after `since`, started at/before `until`.
+    let early = page(&[Agent], None, Some(min(2)), None, 50).await;
+    assert_eq!(early, vec![(a, Agent, "work".to_string(), min(0))]);
+    let late = page(&[Agent], Some(min(11)), None, None, 50).await;
+    assert_eq!(late, vec![(b, Agent, "work".to_string(), min(5))]);
+    assert_eq!(page(&[], None, None, None, 1).await.len(), 1);
 });

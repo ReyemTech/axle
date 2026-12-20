@@ -4148,3 +4148,121 @@ async fn models_post_is_the_sessions_own_harness() {
     let ids: Vec<_> = got[0].models.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(ids, ["gpt-6.3-astra"], "the invalid entry is dropped");
 }
+
+#[tokio::test]
+async fn task_timeline_rolls_up_descendants_in_the_session_project() {
+    let app = app().await;
+    let token = app.token().await;
+    let (session_a, _) = app.register(&token, "github.com/acme/project-a").await;
+    app.register(&token, "github.com/acme/project-b").await;
+    let project_a = app.project_id("github.com/acme/project-a").await;
+    let project_b = app.project_id("github.com/acme/project-b").await;
+    let new = |project_id, title: &str, parent_id| NewTask {
+        project_id,
+        title: title.into(),
+        parent_id,
+        ..NewTask::default()
+    };
+    let tasks = &app.state.tasks;
+    let parent = tasks
+        .create(Caller::Human, new(project_a, "Epic", None))
+        .await
+        .unwrap();
+    let child = tasks
+        .create(Caller::Human, new(project_a, "Step", Some(parent.id)))
+        .await
+        .unwrap();
+    let foreign = tasks
+        .create(Caller::Human, new(project_b, "Elsewhere", None))
+        .await
+        .unwrap();
+    // A parent spanning both projects, with a subtask in each.
+    let spanning = tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                extra_projects: vec![project_b],
+                ..new(project_a, "Shared epic", None)
+            },
+        )
+        .await
+        .unwrap();
+    let ours = tasks
+        .create(Caller::Human, new(project_a, "Ours", Some(spanning.id)))
+        .await
+        .unwrap();
+    let theirs = tasks
+        .create(Caller::Human, new(project_b, "Theirs", Some(spanning.id)))
+        .await
+        .unwrap();
+    let me = IdentityService::load(&*app.state.store, session_a)
+        .await
+        .unwrap()
+        .unwrap();
+    tasks.claim(&me, child.id).await.unwrap();
+
+    let path = format!("/v1/tasks/{}/timeline?session={session_a}", parent.id);
+    let (status, body) = app.get(&token, &path).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["task"], json!(parent.id));
+    assert_eq!(body["tasks"][1]["id"], json!(child.id));
+    assert_eq!(body["tasks"][1]["depth"], 1);
+    assert_eq!(body["tasks"][1]["path"], json!([parent.id]));
+    let spans = body["spans"].as_array().unwrap();
+    let work = spans
+        .iter()
+        .find(|s| s["task_id"] == json!(child.id) && s["kind"] == "work")
+        .expect("the child's work rolls up");
+    assert_eq!(work["lane"], "agent");
+    assert_eq!(work["depth"], 1);
+    assert_eq!(work["open"], true);
+    assert_eq!(body["open"], true);
+    assert_eq!(body["older"], Value::Null);
+
+    // Only the parent; a lane filter; a page of one with a cursor.
+    let (_, only) = app.get(&token, &format!("{path}&rollup=false")).await;
+    assert_eq!(only["spans"], json!([]));
+    let (_, lane) = app.get(&token, &format!("{path}&lane=owner")).await;
+    assert_eq!(lane["spans"], json!([]));
+    let (status, _) = app.get(&token, &format!("{path}&lane=nope")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = app.get(&token, &format!("{path}&before=nope")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, one) = app.get(&token, &format!("{path}&limit=1")).await;
+    assert_eq!(one["spans"].as_array().unwrap().len(), 1);
+    if spans.len() > 1 {
+        let cursor = one["older"].as_str().expect("older cursor");
+        let (_, rest) = app
+            .get(&token, &format!("{path}&limit=500&before={cursor}"))
+            .await;
+        assert_eq!(rest["spans"].as_array().unwrap().len(), spans.len() - 1);
+    }
+
+    // A subtask in another project is left out of the rollup.
+    let (status, shared) = app
+        .get(
+            &token,
+            &format!("/v1/tasks/{}/timeline?session={session_a}", spanning.id),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{shared}");
+    let ids: Vec<&Value> = shared["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| &t["id"])
+        .collect();
+    assert!(ids.contains(&&json!(ours.id)), "{ids:?}");
+    assert!(!ids.contains(&&json!(theirs.id)), "{ids:?}");
+
+    // Another project's task, or none, is not found.
+    for id in [foreign.id, TaskId::new()] {
+        let (status, _) = app
+            .get(
+                &token,
+                &format!("/v1/tasks/{id}/timeline?session={session_a}"),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+}
