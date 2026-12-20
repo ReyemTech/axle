@@ -11,7 +11,7 @@ use crate::domain::{DelegationId, TaskEvent, TaskId};
 use crate::store::{
     CiStep, NewSpan, RebuiltSpan, ReplayEnd, SPAN_BACKFILL, SPAN_BACKFILL_VERSION, SPAN_LABEL_MAX,
     SpanBackfill, SpanEnd, SpanLane, SpanPage, SpanStep, SpanTaskState, StoreError, StoreResult,
-    TaskSpan, WaitKind, cap_chars, ci_step, pr_head_ref, pr_ref_prefix, ref_head,
+    TaskSpan, WaitKind, cap_chars, ci_step, fit_to_recorded, pr_head_ref, pr_ref_prefix, ref_head,
     replay_task_events, same_commit, short_sha, span_follows, span_kind, stage_label,
     task_span_steps,
 };
@@ -533,17 +533,19 @@ async fn end_open(
 }
 
 /// Rebuilds `task`'s spans from its history (see `Store::backfill_task_spans`). The write
-/// transaction is the database's single writer, so no live writer interleaves.
+/// transaction is the database's single writer, so no live writer (a task transition, a
+/// delegation report, a wait) interleaves between its reads and its writes.
 async fn backfill_task(c: &mut SqliteConnection, in_scope: &str, task: TaskId) -> StoreResult<()> {
     let id = task.to_string();
-    let row: Option<(String, Option<String>, String)> = sqlx::query_as(
-        "SELECT status, waiting_kind, updated_at FROM tasks WHERE scope_id = ?1 AND id = ?2",
+    let row: Option<(String, Option<String>, String, bool)> = sqlx::query_as(
+        "SELECT status, waiting_kind, updated_at, requires_plan OR plan_only FROM tasks
+          WHERE scope_id = ?1 AND id = ?2",
     )
     .bind(in_scope)
     .bind(&id)
     .fetch_optional(&mut *c)
     .await?;
-    let Some((status, waiting, updated)) = row else {
+    let Some((status, waiting, updated, plans)) = row else {
         return Ok(());
     };
     let events = sqlx::query(
@@ -563,8 +565,20 @@ async fn backfill_task(c: &mut SqliteConnection, in_scope: &str, task: TaskId) -
             waiting_kind: waiting.as_deref(),
         },
         updated_at: ts::dec(&updated)?,
+        plans,
     };
-    for s in replay_task_events(&events, Some(end)) {
+    let recorded = sqlx::query(
+        "SELECT id, task_id, lane, kind, started_at, ended_at, ref, label
+           FROM task_spans WHERE scope_id = ?1 AND task_id = ?2",
+    )
+    .bind(in_scope)
+    .bind(&id)
+    .fetch_all(&mut *c)
+    .await?
+    .iter()
+    .map(span_from)
+    .collect::<StoreResult<Vec<_>>>()?;
+    for s in fit_to_recorded(replay_task_events(&events, Some(end)), &recorded) {
         insert(c, in_scope, &s.as_new(task)).await?;
     }
     let mut sourced = Vec::new();

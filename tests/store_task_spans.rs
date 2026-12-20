@@ -837,3 +837,153 @@ store_matrix_raw!(
         assert_eq!(full(&store, &tasks).await, rebuilt);
     }
 );
+
+store_matrix_raw!(
+    backfill_keeps_a_planning_parent_working_when_its_children_close,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let f = fixture(&store).await;
+        let parent = f.task(true).await;
+        let child = f
+            .service
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: f.owner.project.as_ref().unwrap().id,
+                    title: "child".into(),
+                    parent_id: Some(parent),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap()
+            .id;
+        f.claim(parent).await;
+        f.clock.advance(Duration::minutes(5));
+        // The parent is planning: `children_complete` is recorded, its status stays.
+        f.service.cancel(Caller::Human, child).await.unwrap();
+        let events = store.task_events(parent).await.unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.kind == axle::domain::TaskEventKind::ChildrenComplete)
+        );
+        let live = full(&store, &[parent]).await;
+        raw.execute("DELETE FROM task_spans").await;
+        backfill(&store).await;
+        assert_eq!(shapes(&full(&store, &[parent]).await), shapes(&live));
+        assert_eq!(
+            f.lane(parent, SpanLane::Agent).await,
+            [s(SpanLane::Agent, "work", 0, None, "Agent working")]
+        );
+    }
+);
+
+store_matrix_raw!(
+    backfill_ends_a_legacy_claim_where_a_recorded_one_starts,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        use SpanLane::*;
+        let f = fixture(&store).await;
+        let task = f.task(true).await;
+        // Claimed before the writers shipped: no span.
+        f.claim(task).await;
+        raw.execute("DELETE FROM task_spans").await;
+        f.clock.advance(Duration::minutes(5));
+        // The plan event, after: the writer opens work of its own.
+        f.service
+            .propose_plan(&f.owner, task, "The plan".into(), None)
+            .await
+            .unwrap();
+        backfill(&store).await;
+        // One stretch at a time: the replayed claim ends where the recorded work starts.
+        assert_eq!(
+            f.lane(task, Agent).await,
+            [
+                s(Agent, "work", 0, Some(5), "Agent working (end estimated)"),
+                s(Agent, "work", 5, None, "Agent working"),
+            ]
+        );
+    }
+);
+
+store_matrix_raw!(
+    backfill_sees_a_delegation_end_committed_while_it_waits,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        use SpanLane::*;
+        let f = fixture(&store).await;
+        let task = f.task(false).await;
+        f.claim(task).await;
+        let hints = [TaskHint::Full(task)];
+        store
+            .record_delegation(&DelegationDispatch {
+                session: f.owner.session.id,
+                agent: f.owner.agent.id,
+                project: None,
+                call_id: Some("c1"),
+                description: "Build the thing",
+                brief: "brief",
+                model: None,
+                subagent_type: None,
+                isolation: None,
+                task_hints: &hints,
+                launch: None,
+                now: min(1),
+            })
+            .await
+            .unwrap();
+        let id = f.lane(task, Delegation).await;
+        assert_eq!(id.len(), 1);
+        let delegation = store
+            .task_spans(task)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|s| s.lane == Delegation)
+            .unwrap()
+            .source_ref
+            .unwrap();
+        // A legacy delegation (no span) finishes while the backfill runs: its writer holds
+        // the delegation's row until it commits.
+        raw.execute("DELETE FROM task_spans").await;
+        let finish = format!(
+            "UPDATE delegations SET finished_at = '2026-11-01T12:09:00.000000Z' \
+              WHERE id = '{delegation}'"
+        );
+        let finished = match &raw {
+            common::RawDb::Sqlite(pool) => {
+                let mut tx = pool.begin().await.unwrap();
+                sqlx::query(sqlx::AssertSqlSafe(finish))
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                let run = tokio::spawn({
+                    let store = store.clone();
+                    async move { backfill(&store).await }
+                });
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                tx.commit().await.unwrap();
+                run
+            }
+            #[cfg(feature = "pg-tests")]
+            common::RawDb::Postgres(pool) => {
+                let mut tx = pool.begin().await.unwrap();
+                sqlx::query(sqlx::AssertSqlSafe(finish))
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                let run = tokio::spawn({
+                    let store = store.clone();
+                    async move { backfill(&store).await }
+                });
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                assert!(!run.is_finished(), "the backfill waits for the writer");
+                tx.commit().await.unwrap();
+                run
+            }
+        };
+        finished.await.unwrap();
+        assert_eq!(
+            f.lane(task, Delegation).await,
+            [s(Delegation, "subagent", 1, Some(9), "Build the thing")]
+        );
+    }
+);

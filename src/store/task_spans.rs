@@ -414,6 +414,9 @@ impl RebuiltSpan {
 pub struct ReplayEnd<'a> {
     pub state: SpanTaskState<'a>,
     pub updated_at: OffsetDateTime,
+    /// A claim from `open` plans first (`requires_plan` or `plan_only`) until a plan is
+    /// approved.
+    pub plans: bool,
 }
 
 /// The suffix of a rebuilt span whose end is the task's last change, not an event.
@@ -427,13 +430,19 @@ pub const END_ESTIMATED: &str = " (end estimated)";
 /// change, labelled as estimated.
 pub fn replay_task_events(events: &[TaskEvent], end: Option<ReplayEnd<'_>>) -> Vec<RebuiltSpan> {
     let mut out: Vec<RebuiltSpan> = Vec::new();
-    let mut state = ("open", None);
+    let mut state = Replayed {
+        status: "open",
+        waiting: None,
+        by_autonomy: false,
+        plans: end.is_some_and(|e| e.plans),
+        approved: false,
+    };
     let mut last = None;
     for event in events.iter().filter(|e| span_follows(e.kind)) {
         state = replayed_state(event, state);
         let st = SpanTaskState {
-            status: state.0,
-            waiting_kind: state.1,
+            status: state.status,
+            waiting_kind: state.waiting,
         };
         let steps = task_span_steps(event, Some(st), &open_agent(&out));
         apply_steps(&mut out, steps, event.at, "");
@@ -504,12 +513,23 @@ fn apply_steps(out: &mut Vec<RebuiltSpan>, steps: Vec<SpanStep>, at: OffsetDateT
     }
 }
 
-/// The status and wait kind `event` leaves its task in, from `prev`: what each kind's
-/// transition writes (`service::tasks`, `store::tasks`). Kinds that move nothing keep `prev`.
-fn replayed_state(
-    event: &TaskEvent,
-    prev: (&'static str, Option<&'static str>),
-) -> (&'static str, Option<&'static str>) {
+/// A task's state during the replay.
+#[derive(Debug, Clone, Copy)]
+struct Replayed {
+    status: &'static str,
+    waiting: Option<&'static str>,
+    /// The current block is autonomy's own (`blocked` with payload `by: "autonomy"`), which
+    /// the parent rule lifts when the children close.
+    by_autonomy: bool,
+    /// The task plans before it builds, and whether a plan was approved yet.
+    plans: bool,
+    approved: bool,
+}
+
+/// The state `event` leaves its task in, from `prev`: what each kind's transition writes
+/// (`service::tasks`, `store::tasks`, the parent rule in each backend's `common.rs`). Kinds
+/// that move nothing keep `prev`.
+fn replayed_state(event: &TaskEvent, prev: Replayed) -> Replayed {
     use TaskEventKind as K;
     let payload = |key: &str| event.payload.as_ref().and_then(|p| p.get(key));
     let waiting = || {
@@ -518,22 +538,88 @@ fn replayed_state(
             .into_iter()
             .find(|k| w.contains_key(*k))
     };
+    let to = |status, waiting| Replayed {
+        status,
+        waiting,
+        by_autonomy: false,
+        ..prev
+    };
     match event.kind {
-        K::Created | K::Released | K::ForceReleased | K::RequestApproved => ("open", None),
-        K::Claimed | K::LeaseExpiredTakeover | K::PlanApproved | K::Reopened => ("claimed", None),
-        K::PlanSubmitted | K::PlanChangesRequested => ("planning", None),
-        K::Blocked => ("blocked", waiting()),
-        K::BlockUpdated => ("blocked", waiting().or(prev.1)),
+        K::Created | K::Released | K::ForceReleased | K::RequestApproved => to("open", None),
+        // The claim's own rule: from `open` a task that plans first plans until its plan is
+        // approved; a planning task keeps planning.
+        K::Claimed | K::LeaseExpiredTakeover
+            if prev.status == "planning"
+                || (prev.status == "open" && prev.plans && !prev.approved) =>
+        {
+            to("planning", None)
+        }
+        K::Claimed | K::LeaseExpiredTakeover | K::Reopened => to("claimed", None),
+        K::PlanApproved => Replayed {
+            approved: true,
+            ..to("claimed", None)
+        },
+        K::PlanSubmitted | K::PlanChangesRequested => to("planning", None),
+        K::Blocked => Replayed {
+            by_autonomy: payload("by").and_then(|v| v.as_str()) == Some("autonomy"),
+            ..to("blocked", waiting())
+        },
+        K::BlockUpdated => to("blocked", waiting().or(prev.waiting)),
         // A live holder keeps the task (`reopened: false`); otherwise it reopens.
         K::Unblocked if payload("reopened").and_then(|v| v.as_bool()) == Some(false) => {
-            ("claimed", None)
+            to("claimed", None)
         }
-        K::Unblocked => ("open", None),
-        K::Review | K::ChildrenComplete => ("review", None),
-        K::Done | K::Delivered => ("done", None),
-        K::Cancelled | K::RequestDeclined => ("cancelled", None),
+        K::Unblocked => to("open", None),
+        // `close_parent` moves only a `claimed` parent (or one whose autonomy block it
+        // lifts); an open, planning, blocked or review parent only gets the event.
+        K::ChildrenComplete
+            if prev.status == "claimed" || (prev.status == "blocked" && prev.by_autonomy) =>
+        {
+            to("review", None)
+        }
+        K::ChildrenComplete => prev,
+        K::Review => to("review", None),
+        K::Done | K::Delivered => to("done", None),
+        K::Cancelled | K::RequestDeclined => to("cancelled", None),
         _ => prev,
     }
+}
+
+/// `spans` (rebuilt) fitted around `recorded` (the task's stored spans): a rebuilt interval
+/// whose `ref` is not stored but that overlaps a stored span of its lane and kind, which a
+/// live writer opened from a later event (a claim from before the writers shipped, then a
+/// plan event after), ends where the first such span starts, labelled as estimated; one
+/// that would start inside a stored span is dropped. So a lane and kind never holds two
+/// overlapping intervals.
+pub fn fit_to_recorded(spans: Vec<RebuiltSpan>, recorded: &[TaskSpan]) -> Vec<RebuiltSpan> {
+    let mut out = Vec::with_capacity(spans.len());
+    for mut s in spans {
+        let point = s.ended_at == Some(s.started_at);
+        let stored = recorded.iter().any(|r| {
+            r.lane == s.lane && r.kind == s.kind && r.source_ref.as_deref() == Some(&s.source_ref)
+        });
+        let first = recorded
+            .iter()
+            .filter(|r| r.lane == s.lane && r.kind == s.kind && r.ended_at != Some(r.started_at))
+            .filter(|r| {
+                s.ended_at.is_none_or(|e| r.started_at < e)
+                    && r.ended_at.is_none_or(|e| s.started_at < e)
+            })
+            .map(|r| r.started_at)
+            .min();
+        match first {
+            Some(at) if !point && !stored => {
+                if at <= s.started_at {
+                    continue;
+                }
+                s.ended_at = Some(at);
+                s.label.push_str(END_ESTIMATED);
+            }
+            _ => {}
+        }
+        out.push(s);
+    }
+    out
 }
 
 /// What a CI change on one PR head does to its episode.
@@ -722,6 +808,7 @@ mod tests {
                 waiting_kind: None,
             },
             updated_at: datetime!(2026-12-19 11:00 UTC),
+            plans: false,
         };
         let spans = replay_task_events(&events, Some(end));
         assert_eq!(
@@ -750,6 +837,7 @@ mod tests {
                 waiting_kind: None,
             },
             updated_at: datetime!(2026-12-19 10:30 UTC),
+            plans: false,
         };
         // Still claimed: the work stays open.
         let open = replay_task_events(&events, Some(state("claimed")));
@@ -769,6 +857,75 @@ mod tests {
                 "Agent working (end estimated)"
             )]
         );
+    }
+
+    #[test]
+    fn children_complete_moves_only_a_parent_the_rule_moves() {
+        use TaskEventKind as K;
+        let cc = at(ev(K::ChildrenComplete, None), 20);
+        let work_end = |events: &[TaskEvent]| replay_task_events(events, None)[0].ended_at;
+        let claimed = [at(ev(K::Claimed, None), 1), cc.clone()];
+        assert_eq!(work_end(&claimed), Some(datetime!(2026-12-19 10:20 UTC)));
+        let planning = [
+            at(ev(K::Claimed, None), 1),
+            at(ev(K::PlanSubmitted, None), 2),
+            cc.clone(),
+        ];
+        assert_eq!(work_end(&planning), None);
+        // Autonomy's block is lifted: the parent moves on; another block stays.
+        let block = |by: &str| {
+            at(
+                ev(
+                    K::Blocked,
+                    Some(serde_json::json!({"by": by, "waiting_on": {"external": "x"}})),
+                ),
+                5,
+            )
+        };
+        for (by, ended) in [("autonomy", true), ("agent", false)] {
+            let events = [at(ev(K::Claimed, None), 1), block(by), cc.clone()];
+            let blocked = replay_task_events(&events, None)
+                .into_iter()
+                .find(|s| s.kind == span_kind::BLOCKED)
+                .unwrap();
+            assert_eq!(blocked.ended_at.is_some(), ended, "{by}");
+        }
+    }
+
+    #[test]
+    fn rebuilt_work_fits_around_recorded_work() {
+        let t = |m: i64| datetime!(2026-12-19 10:00 UTC) + time::Duration::minutes(m);
+        let span = |r: &str, start, end: Option<i64>| RebuiltSpan {
+            lane: SpanLane::Agent,
+            kind: span_kind::WORK.into(),
+            source_ref: r.into(),
+            label: "Agent working".into(),
+            started_at: t(start),
+            ended_at: end.map(t),
+        };
+        let stored = |r: &str, start, end: Option<i64>| TaskSpan {
+            id: Uuid::now_v7(),
+            task_id: TaskId::from(Uuid::nil()),
+            lane: SpanLane::Agent,
+            kind: span_kind::WORK.into(),
+            started_at: t(start),
+            ended_at: end.map(t),
+            source_ref: Some(r.into()),
+            label: "Agent working".into(),
+        };
+        let recorded = [stored("live", 5, None)];
+        let fitted = fit_to_recorded(
+            vec![
+                span("old", 0, None),
+                span("late", 6, Some(8)),
+                span("live", 5, None),
+            ],
+            &recorded,
+        );
+        assert_eq!(fitted.len(), 2, "{fitted:?}");
+        assert_eq!(fitted[0].ended_at, Some(t(5)));
+        assert!(fitted[0].label.ends_with(END_ESTIMATED));
+        assert_eq!(fitted[1].source_ref, "live");
     }
 
     #[test]
