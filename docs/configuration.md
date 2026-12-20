@@ -145,6 +145,11 @@ has not claimed the task within 2 minutes (see [new tasks](concepts.md#new-tasks
 [`task_claim`](mcp-tools.md#task_claim) with `next: true` does for a caller whose account is
 at the limit: `warn` claims and adds a `capacity` warning to the result, `refuse` claims
 nothing and says why. Claiming a task by id only ever warns.
+The same threshold also drives a one-line usage warning in supported SessionStart and
+UserPromptSubmit hooks, and in bridge tool notices for harnesses without those hooks. It shows
+the 5-hour and weekly windows at or above the threshold, with reset times in the server's
+local time. Each window warns once per threshold crossing; a newer usable reading below the
+threshold rearms it.
 `work.autonomy_max_nudges` (1 to 10, default 3) is how many nudges without progress flag a
 task to you: after that many it shows in Needs you as **No progress**, and autonomy keeps
 nudging it (every 60 minutes past the backoff of 5, 15 and 30 minutes). Autonomy never

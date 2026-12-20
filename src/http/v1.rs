@@ -65,6 +65,7 @@ pub fn routes() -> Router<AppState> {
         .route("/context", get(session_context))
         .route("/usage", post(usage))
         .route("/limits", post(limits))
+        .route("/session/usage-warnings", get(usage_warnings))
         .route("/models", post(models))
         .route("/whoami", get(whoami))
         .route("/review-local", get(review_local))
@@ -1031,6 +1032,61 @@ async fn usage(
 pub struct LimitsWritten {
     /// Window rows written (0 when the stored reading is as new or newer).
     pub written: u32,
+}
+
+/// Fresh account usage for the calling session, including low windows for rearming.
+async fn usage_warnings(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    headers: axum::http::HeaderMap,
+    Query(q): Query<SessionQuery>,
+) -> Result<Json<Option<crate::service::autonomy::limits::UsageWarningSnapshot>>, ApiError> {
+    let session = named_session(q.session, &headers)?;
+    let caller = session_for(&state, token, session).await?;
+    let billing = state
+        .store
+        .session_billing(&[session])
+        .await
+        .map_err(ApiError::internal)?
+        .into_iter()
+        .find_map(|(id, billing)| (id == session).then_some(billing));
+    if billing == Some(crate::domain::Billing::Api) {
+        return Ok(Json(None));
+    }
+    let binding = state
+        .store
+        .session_accounts(&[session])
+        .await
+        .map_err(ApiError::internal)?
+        .into_iter()
+        .find_map(|(id, key)| (id == session).then_some(key));
+    let rows = state
+        .store
+        .account_limits(Some(&caller.agent.host))
+        .await
+        .map_err(ApiError::internal)?;
+    // `account_limits` stores only harness-reported limits. Retain its source/harness
+    // validation here as a defense against legacy or malformed rows; API billing is separate.
+    let rows: Vec<_> = rows
+        .into_iter()
+        .filter(|row| {
+            row.key.harness == caller.agent.harness
+                && binding.as_ref().is_none_or(|key| &row.key == key)
+                && crate::usage::limits::source_fits(row.source, &row.key.harness)
+        })
+        .collect();
+    let effective =
+        crate::service::settings::effective(&*state.store, caller.project.as_ref().map(|p| p.id))
+            .await
+            .map_err(ApiError::internal)?;
+    let now = state.clock.now();
+    let snapshot = crate::service::autonomy::limits::usage_warning_snapshot(
+        &rows,
+        effective.autonomy().limit_percent,
+        now,
+        |at| state.clock.local_offset(at),
+    );
+    Ok(Json(snapshot))
 }
 
 /// Stores a harness rate-limit reading of the calling session (its own host and harness

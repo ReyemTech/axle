@@ -228,8 +228,7 @@ pub async fn run(
     )
     .await
     {
-        Ok(Some(output)) => output,
-        Ok(None) => return super::Output::default(),
+        Ok(output) => output,
         Err(error) => {
             return super::Output {
                 stdout: None,
@@ -237,12 +236,24 @@ pub async fn run(
             };
         }
     };
-    let context = serde_json::from_str::<Value>(&mail).ok().and_then(|value| {
-        value
-            .pointer("/hookSpecificOutput/additionalContext")?
-            .as_str()
-            .map(str::to_string)
-    });
+    let output = super::append_usage_warning(
+        mail,
+        super::Event::UserPromptSubmit,
+        home,
+        &info,
+        &token,
+        &http,
+    )
+    .await;
+    let context = output
+        .as_deref()
+        .and_then(|mail| serde_json::from_str::<Value>(mail).ok())
+        .and_then(|value| {
+            value
+                .pointer("/hookSpecificOutput/additionalContext")?
+                .as_str()
+                .map(str::to_string)
+        });
     super::Output {
         stdout: context.as_deref().and_then(context_output),
         stderr: None,

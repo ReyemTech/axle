@@ -14,8 +14,9 @@ use axle::config::ServerConfig;
 use axle::domain::{Actor, Address, AgentId, Importance, SessionId};
 use axle::http::{AppState, router};
 use axle::service::messages::NewMessage;
-use axle::store::Store;
+use axle::store::{AccountKey, LimitReport, LimitSource, LimitWindow, Store};
 use serde_json::{Value, json};
+use time::{Duration, OffsetDateTime};
 
 const EVENTS: [&str; 5] = [
     "session-start",
@@ -509,6 +510,107 @@ store_matrix!(
 );
 
 store_matrix!(
+    usage_warning_is_added_to_prompt_output_once,
+    |store: Arc<dyn Store>| async move {
+        let home = TempDir::new();
+        let l = live(store.clone(), &home.0).await;
+        let now = OffsetDateTime::now_utc();
+        store
+            .record_account_limits(&LimitReport {
+                key: AccountKey {
+                    host: "mac".into(),
+                    harness: "claude-code".into(),
+                    account_ref: "opaque-test-ref".into(),
+                },
+                source: LimitSource::ClaudeSdk,
+                plan: Some("pro".into()),
+                session: l.session,
+                observed_at: now,
+                received_at: now,
+                windows: vec![LimitWindow {
+                    minutes: 300,
+                    used_percent: 92.0,
+                    resets_at: Some(now + Duration::hours(2)),
+                }],
+            })
+            .await
+            .unwrap();
+
+        let run = |home: PathBuf, token: String| async move {
+            tokio::task::spawn_blocking(move || {
+                hook(&home, "user-prompt-submit", "{}", Some(&token))
+            })
+            .await
+            .unwrap()
+        };
+        let first = run(home.0.clone(), l.token.clone()).await;
+        assert_eq!((first.code, first.stderr.as_str()), (0, ""), "{first:?}");
+        let output: Value = serde_json::from_str(&first.stdout).unwrap();
+        let context = output["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(context.contains("Usage warning"), "{context}");
+        assert!(context.contains("5h"), "{context}");
+        assert!(!context.contains("opaque-test-ref"), "{context}");
+
+        let second = run(home.0.clone(), l.token.clone()).await;
+        assert_eq!(
+            (second.code, second.stdout.as_str(), second.stderr.as_str()),
+            (0, "", ""),
+            "{second:?}"
+        );
+
+        let report = |observed_at, used_percent| LimitReport {
+            key: AccountKey {
+                host: "mac".into(),
+                harness: "claude-code".into(),
+                account_ref: "opaque-test-ref".into(),
+            },
+            source: LimitSource::ClaudeSdk,
+            plan: Some("pro".into()),
+            session: l.session,
+            observed_at,
+            received_at: observed_at,
+            windows: vec![LimitWindow {
+                minutes: 300,
+                used_percent,
+                resets_at: Some(now + Duration::hours(2)),
+            }],
+        };
+        l.state
+            .store
+            .record_account_limits(&report(now + Duration::seconds(1), 50.0))
+            .await
+            .unwrap();
+        let rearmed = run(home.0.clone(), l.token.clone()).await;
+        assert_eq!(
+            (
+                rearmed.code,
+                rearmed.stdout.as_str(),
+                rearmed.stderr.as_str()
+            ),
+            (0, "", ""),
+            "{rearmed:?}"
+        );
+
+        l.send("deploy", "staging is frozen", Importance::Normal)
+            .await;
+        l.state
+            .store
+            .record_account_limits(&report(now + Duration::seconds(2), 92.0))
+            .await
+            .unwrap();
+        let combined = run(home.0.clone(), l.token.clone()).await;
+        let output: Value = serde_json::from_str(&combined.stdout).unwrap();
+        let context = output["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(context.contains("deploy"), "{context}");
+        assert!(context.contains("Usage warning"), "{context}");
+    }
+);
+
+store_matrix!(
     post_tool_use_only_high_once,
     |store: Arc<dyn Store>| async move {
         let home = TempDir::new();
@@ -758,12 +860,13 @@ store_matrix!(urgent_behind_a_full_page_still_wakes, |store: Arc<
 });
 
 /// The session reads the hooks make, which name the session.
-const SESSION_READS: [&str; 5] = [
+const SESSION_READS: [&str; 6] = [
     "/v1/session",
     "/v1/project",
     "/v1/leases",
     "/v1/inbox/summary",
     "/v1/tasks",
+    "/v1/session/usage-warnings",
 ];
 
 /// Each request's method, path and query, and its `X-Axl-Session` header.

@@ -389,6 +389,17 @@ struct UrgentNoticeState {
     after: Option<String>,
 }
 
+fn append_usage_notice(
+    mut result: CallToolResult,
+    notice: crate::hook::Notice,
+) -> (CallToolResult, bool) {
+    let Some(text) = crate::hook::format_notices(&[notice]) else {
+        return (result, false);
+    };
+    result.content.push(ContentBlock::text(text));
+    (result, true)
+}
+
 fn append_urgent_notice(
     mut result: CallToolResult,
     session: SessionId,
@@ -1676,13 +1687,71 @@ impl Bridge {
         match self.forward(session, request).await {
             Ok(result) => {
                 self.recovered();
-                self.with_urgent_notice(session, result).await
+                let result = self.with_urgent_notice(session, result).await;
+                self.with_usage_warning(session, result).await
             }
             Err(reason) => {
                 self.problem(&reason);
                 unavailable(&reason)
             }
         }
+    }
+
+    async fn with_usage_warning(
+        &self,
+        session: SessionId,
+        result: CallToolResult,
+    ) -> CallToolResult {
+        let (Some(home), Ok(token)) =
+            (self.inner.config.home.as_deref(), self.inner.config.token())
+        else {
+            return result;
+        };
+        let Ok(http) = reqwest::Client::builder()
+            .default_headers(self.inner.config.client_headers())
+            .timeout(Duration::from_secs(3))
+            .build()
+        else {
+            return result;
+        };
+        let url = format!("{}/v1/session/usage-warnings", self.inner.config.server_url);
+        let Ok(response) = http
+            .get(url)
+            .headers(self.identity_headers(session).into_iter().collect())
+            .bearer_auth(token)
+            .send()
+            .await
+        else {
+            return result;
+        };
+        if !response.status().is_success() {
+            return result;
+        }
+        let Ok(Some(snapshot)) = response
+            .json::<Option<crate::service::autonomy::limits::UsageWarningSnapshot>>()
+            .await
+        else {
+            return result;
+        };
+        let path = session_file::usage_warning_path(home, session);
+        let Ok(reservations) = crate::hook::usage_warning::reserve(&path, &snapshot) else {
+            return result;
+        };
+        let Some(text) = crate::hook::usage_warning::line(&snapshot, &reservations) else {
+            return result;
+        };
+        let notice = crate::hook::Notice {
+            kind: crate::hook::NoticeKind::Usage,
+            id: reservations
+                .iter()
+                .map(|r| r.crossing_id.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
+            text,
+        };
+        let (result, emitted) = append_usage_notice(result, notice);
+        let _ = crate::hook::usage_warning::finish(&path, &reservations, emitted);
+        result
     }
 
     /// Appends urgent unread mail to one successful tool result for hookless harnesses.
@@ -1949,6 +2018,28 @@ mod tests {
             importance: "urgent".into(),
             preview: "please review".into(),
         }
+    }
+
+    #[test]
+    fn bridge_formats_usage_notice_through_the_shared_notice_seam() {
+        let result = CallToolResult::success(vec![ContentBlock::text("tool output")]);
+        let (result, emitted) = append_usage_notice(
+            result,
+            crate::hook::Notice {
+                kind: crate::hook::NoticeKind::Usage,
+                id: "opaque-window".into(),
+                text: "Usage warning: Claude (mbp) 5h at 90%, resets 14:00.".into(),
+            },
+        );
+        assert!(emitted);
+        assert_eq!(result.content.len(), 2);
+        assert!(
+            result.content[1]
+                .as_text()
+                .unwrap()
+                .text
+                .contains("Usage warning")
+        );
     }
 
     #[test]

@@ -67,6 +67,7 @@ pub mod nudge;
 pub mod push;
 pub mod rewake;
 pub mod upgrade;
+pub mod usage_warning;
 
 /// The whole HTTP exchange (connect included) gives up after this.
 pub const HTTP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -561,6 +562,39 @@ mod notice_tests {
             }]),
             Some(text)
         );
+        assert!(usage_warning_event(Harness::Grok, Event::PostToolUse));
+        assert!(!usage_warning_event(Harness::Grok, Event::UserPromptSubmit));
+        assert!(usage_warning_event(Harness::Cursor, Event::SessionStart));
+        assert!(usage_warning_event(Harness::Devin, Event::UserPromptSubmit));
+        assert!(usage_warning_event(Harness::Kiro, Event::UserPromptSubmit));
+        assert!(usage_warning_event(
+            Harness::Antigravity,
+            Event::UserPromptSubmit
+        ));
+        assert!(!usage_warning_event(
+            Harness::Hermes,
+            Event::UserPromptSubmit
+        ));
+        let (usage, emitted) = append_usage_text(
+            None,
+            Event::UserPromptSubmit,
+            "Usage warning: Claude 5h at 90%.",
+        );
+        assert!(emitted);
+        let usage = usage.unwrap();
+        let parsed: Value = serde_json::from_str(&usage).unwrap();
+        assert!(
+            parsed["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap()
+                .contains("Usage warning")
+        );
+        let full = json!({"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"x".repeat(budget::BUDGET)}}).to_string();
+        let (preserved, emitted) =
+            append_usage_text(Some(full.clone()), Event::UserPromptSubmit, "warning");
+        assert!(!emitted);
+        assert_eq!(preserved.as_deref(), Some(full.as_str()));
+        assert!(full.len() > budget::BUDGET);
     }
 }
 
@@ -624,8 +658,104 @@ const WORK_TOOLS: [&str; 6] = [
 
 /// Runs one hook. Never fails: every problem becomes at most one stderr line.
 ///
-/// `env` is the process environment (`AXL_TOKEN`, `AXL_USAGE`, the billing variables).
-/// Stop reports token usage alongside the mail check, SessionEnd only reports usage.
+fn usage_warning_event(harness: Harness, event: Event) -> bool {
+    match harness {
+        Harness::Grok => event == Event::PostToolUse,
+        Harness::Cursor | Harness::Copilot => event == Event::SessionStart,
+        Harness::Antigravity => event == Event::UserPromptSubmit,
+        Harness::Hermes => false, // handled by Hermes' dedicated pre-LLM hook path
+        _ => matches!(event, Event::SessionStart | Event::UserPromptSubmit),
+    }
+}
+
+/// Append a usage warning to supported hook output if the full line fits its byte budget.
+/// Session and account state is shared with bridge notices through the private session file.
+pub async fn append_usage_warning(
+    stdout: Option<String>,
+    event: Event,
+    home: &Path,
+    info: &SessionInfo,
+    token: &str,
+    client: &reqwest::Client,
+) -> Option<String> {
+    let url = format!("{}/v1/session/usage-warnings", info.server_url);
+    let response = match tokio::time::timeout(
+        http_timeout(),
+        client
+            .get(url)
+            .headers(info.client_headers())
+            .header(crate::mcp::SESSION_HEADER, info.session_id.to_string())
+            .bearer_auth(token)
+            .send(),
+    )
+    .await
+    {
+        Ok(Ok(response)) if response.status().is_success() => response,
+        _ => return stdout,
+    };
+    let snapshot: Option<crate::service::autonomy::limits::UsageWarningSnapshot> =
+        match response.json().await {
+            Ok(snapshot) => snapshot,
+            Err(_) => return stdout,
+        };
+    let Some(snapshot) = snapshot else {
+        return stdout;
+    };
+    let path = session_file::usage_warning_path(home, info.session_id);
+    let reservations = match usage_warning::reserve(&path, &snapshot) {
+        Ok(r) => r,
+        Err(_) => return stdout,
+    };
+    let Some(text) = usage_warning::line(&snapshot, &reservations) else {
+        return stdout;
+    };
+    let notice = Notice {
+        kind: NoticeKind::Usage,
+        id: reservations
+            .iter()
+            .map(|r| r.crossing_id.as_str())
+            .collect::<Vec<_>>()
+            .join(","),
+        text,
+    };
+    let Some(text) = format_notices(&[notice]) else {
+        let _ = usage_warning::finish(&path, &reservations, false);
+        return stdout;
+    };
+    let (rendered, emitted) = append_usage_text(stdout, event, &text);
+    let _ = usage_warning::finish(&path, &reservations, emitted);
+    rendered
+}
+
+fn append_usage_text(stdout: Option<String>, event: Event, text: &str) -> (Option<String>, bool) {
+    let mut out: Value = match stdout.as_deref() {
+        Some(s) => match serde_json::from_str(s) {
+            Ok(out) => out,
+            Err(_) => return (Some(s.to_string()), false),
+        },
+        None => json!({"hookSpecificOutput":{"hookEventName":event.name(),"additionalContext":""}}),
+    };
+    let Some(context_value) = out.pointer_mut("/hookSpecificOutput/additionalContext") else {
+        return (stdout, false);
+    };
+    let Some(context) = context_value.as_str().map(str::to_string) else {
+        return (stdout, false);
+    };
+    let joined = if context.is_empty() {
+        text.to_string()
+    } else {
+        format!("{context}\n\n{text}")
+    };
+    *out.pointer_mut("/hookSpecificOutput/additionalContext")
+        .unwrap() = json!(joined);
+    let rendered = out.to_string();
+    if rendered.len() <= budget::BUDGET {
+        (Some(rendered), true)
+    } else {
+        (stdout, false)
+    }
+}
+
 pub async fn run(
     event: Event,
     harness: Harness,
@@ -633,6 +763,7 @@ pub async fn run(
     home: Option<&Path>,
     env: &(dyn Fn(&str) -> Option<String> + Sync),
 ) -> Output {
+    let run_started = tokio::time::Instant::now();
     // `AXL_SESSION=off`, or a one-shot Codex run (`codex exec`, `codex review`): not an
     // agent session, so nothing is printed or sent. A one-shot run's hooks would otherwise
     // walk past it to the session of the agent that started it (`crate::session_mode`).
@@ -804,6 +935,21 @@ pub async fn run(
     }
     if event == Event::SessionStart && binding == CodexBinding::Ambiguous {
         out.stdout = out.stdout.map(|s| add_context(&s, CODEX_WHOAMI_FIRST));
+    }
+    if usage_warning_event(harness, event)
+        && !(event == Event::SessionStart && binding == CodexBinding::Ambiguous)
+        && let Some(home) = home
+        && let Some((_pid, info)) = find_session(home, harness)
+        && let (Ok(token), Ok(client)) = (token(home, env_token, &info), client(&info))
+    {
+        let left = network_budget().saturating_sub(run_started.elapsed());
+        let original_stdout = out.stdout.clone();
+        out.stdout = tokio::time::timeout(
+            left,
+            append_usage_warning(out.stdout.take(), event, home, &info, &token, &client),
+        )
+        .await
+        .unwrap_or(original_stdout);
     }
     if harness == Harness::Gemini {
         out.stdout = format::gemini::format(event, out.stdout.as_deref());

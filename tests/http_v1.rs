@@ -5,7 +5,7 @@ use crate::common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axle::clock::TestClock;
+use axle::clock::{Clock, TestClock};
 use axle::config::ServerConfig;
 use axle::domain::{
     Actor, Address, AgentId, Importance, Priority, ProjectId, RequestState, SessionId,
@@ -3061,6 +3061,153 @@ fn limits_body(session: SessionId) -> Value {
             {"minutes": 300, "used_percent": 12.5}
         ]
     })
+}
+
+#[tokio::test]
+async fn usage_warnings_are_session_scoped_and_use_project_threshold() {
+    let app = app().await;
+    let token = app.token().await;
+    let session = app.register_as(&token, "github.com/acme/a", "codex").await;
+    let mut limits = limits_body(session);
+    limits["windows"][0]["used_percent"] = json!(74.0);
+    let (status, body) = app.post(&token, "/v1/limits", limits).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Same host, different harness: the caller must not see these rows.
+    let claude = app
+        .register_as(&token, "github.com/acme/a", "claude-code")
+        .await;
+    let mut claude_body = limits_body(claude);
+    claude_body["harness"] = json!("claude-code");
+    claude_body["source"] = json!("claude_statusline");
+    claude_body["account_ref"] = json!("default");
+    let (status, body) = app.post(&token, "/v1/limits", claude_body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let project = app
+        .state
+        .store
+        .get_project_by_key("github.com/acme/a")
+        .await
+        .unwrap()
+        .unwrap();
+    axle::service::settings::set(
+        &*app.state.store,
+        app.clock.now(),
+        axle::settings::SettingScope::Project(project.id),
+        "work.autonomy_limit_percent",
+        &json!(60),
+    )
+    .await
+    .unwrap();
+    let path = format!("/v1/session/usage-warnings?session={session}");
+    let (status, body) = app.get(&token, &path).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["threshold_percent"], 60);
+    assert_eq!(body["label"], "Codex (mac)");
+    assert_eq!(body["windows"].as_array().unwrap().len(), 2);
+    assert!(
+        body["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|w| w["crossing_id"].as_str().unwrap().len() == 64)
+    );
+    assert_eq!(body["windows"][1]["used_percent"], 74);
+    assert!(body["windows"][1]["above_threshold"].as_bool().unwrap());
+    assert!(body["windows"][1]["crossing_id"].as_str().unwrap().len() == 64);
+    assert!(body.to_string().find("3f9a3f9a3f9a3f9a").is_none());
+
+    let other_token = app.token().await;
+    let (status, _) = app.get(&other_token, &path).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn usage_warnings_follow_explicit_account_binding_when_rows_are_ambiguous() {
+    let app = app().await;
+    let token = app.token().await;
+    let bound = app.register_as(&token, "github.com/acme/a", "codex").await;
+    let mut bound_limits = limits_body(bound);
+    bound_limits["account_ref"] = json!("aaaaaaaaaaaaaaaa");
+    bound_limits["windows"][0]["used_percent"] = json!(95.0);
+    let (status, body) = app.post(&token, "/v1/limits", bound_limits).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let other = app.register_as(&token, "github.com/acme/a", "codex").await;
+    let mut other_limits = limits_body(other);
+    other_limits["account_ref"] = json!("bbbbbbbbbbbbbbbb");
+    other_limits["windows"][0]["used_percent"] = json!(20.0);
+    let (status, body) = app.post(&token, "/v1/limits", other_limits).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = app
+        .get(
+            &token,
+            &format!("/v1/session/usage-warnings?session={bound}"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["windows"].as_array().unwrap().len(), 2);
+    let weekly = body["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|window| window["kind"] == "weekly")
+        .expect("bound weekly window");
+    assert_eq!(weekly["used_percent"], 95);
+}
+
+#[tokio::test]
+async fn usage_warnings_suppress_api_billed_sessions() {
+    let app = app().await;
+    let token = app.token().await;
+    let session = app.register_as(&token, "github.com/acme/a", "codex").await;
+    let mut limits = limits_body(session);
+    limits["windows"][0]["used_percent"] = json!(95.0);
+    let (status, body) = app.post(&token, "/v1/limits", limits).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let at = app
+        .clock
+        .now()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let (status, body) = app
+        .post(
+            &token,
+            "/v1/usage",
+            json!({
+                "session_id": session,
+                "parser": "test/1",
+                "records": [{
+                    "key": "api-record-1",
+                    "at": at,
+                    "model": "test-model",
+                    "input": 1,
+                    "output": 1,
+                    "cache_write_5m": 0,
+                    "cache_write_1h": 0,
+                    "cache_read": 0,
+                    "reasoning": 0,
+                    "billing": "api"
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = app
+        .get(
+            &token,
+            &format!("/v1/session/usage-warnings?session={session}"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body.is_null(),
+        "API-billed session has no subscription warning: {body}"
+    );
 }
 
 #[tokio::test]
