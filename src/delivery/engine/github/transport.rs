@@ -577,6 +577,82 @@ impl Transport {
         Ok((body, next))
     }
 
+    /// Reads a public resource with the configured credential when available, otherwise
+    /// anonymously. Anonymous responses share the ETag cache under a distinct identity.
+    pub async fn rest_get_public<T: DeserializeOwned>(
+        &self,
+        repo: &RepoRef,
+        path_and_query: &str,
+    ) -> Result<(T, Option<u32>), ObserveError> {
+        match self.rest_get(repo, path_and_query).await {
+            Err(ObserveError::NoCredential) => {
+                let url = format!("{}{}", self.api_url, path_and_query);
+                let key = ("anonymous".to_string(), url.clone());
+                let cached = self
+                    .etags
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&key);
+                let mut request = self
+                    .http
+                    .get(&url)
+                    .header(ACCEPT, "application/vnd.github+json")
+                    .header(USER_AGENT, "axle")
+                    .header("X-GitHub-Api-Version", REST_API_VERSION);
+                if let Some(c) = &cached {
+                    request = request.header(IF_NONE_MATCH, c.etag.clone());
+                }
+                let response = request
+                    .send()
+                    .await
+                    .map_err(|_| ObserveError::Transient("request failed".into()))?;
+                let status = response.status();
+                let headers = response.headers().clone();
+                if status == reqwest::StatusCode::NOT_MODIFIED {
+                    if let Some(c) = cached {
+                        let next = c
+                            .link
+                            .as_ref()
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(next_page);
+                        let body =
+                            serde_json::from_slice(&c.body).map_err(|_| ObserveError::Decode)?;
+                        return Ok((body, next));
+                    }
+                }
+                let bytes = response
+                    .bytes()
+                    .await
+                    .map_err(|_| ObserveError::Transient("request failed".into()))?;
+                if !status.is_success() {
+                    return Err(classify(
+                        status.as_u16(),
+                        &headers,
+                        &bytes,
+                        self.clock.now(),
+                    ));
+                }
+                if let Some(etag) = headers.get(ETAG).cloned() {
+                    self.etags.lock().unwrap_or_else(|e| e.into_inner()).put(
+                        key,
+                        Cached {
+                            etag,
+                            body: bytes.clone(),
+                            link: headers.get(LINK).cloned(),
+                        },
+                    );
+                }
+                let next = headers
+                    .get(LINK)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(next_page);
+                let body = serde_json::from_slice(&bytes).map_err(|_| ObserveError::Decode)?;
+                Ok((body, next))
+            }
+            other => other,
+        }
+    }
+
     /// One budget-accounted REST GET for a bounded text patch response.
     pub async fn rest_text(
         &self,
