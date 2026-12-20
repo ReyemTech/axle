@@ -1443,9 +1443,9 @@ dequeue, `dequeue_note` tells the task's owner, with GitHub's reason, once per r
 the PR itself, once per removal: the head it was removed at (short sha) and when, GitHub's
 reason in plain words with its raw code in a code span (for example "someone removed it from
 the queue by hand (`MANUAL`)"), and the next step: fix what removed it (the checks, or a
-conflict: rebase, never merge the base in), push, and add it to the queue again; Axle does
-not re-enqueue it. GitHub's removal event does not say who removed a PR by hand, so the
-comment does not name them. The comment follows the note; when it fails, the note and wake
+conflict: rebase, never merge the base in) and push; with auto-merge on, Axle queues it
+again once the new head passes the gates, otherwise the owner decides. GitHub's removal
+event does not say who removed a PR by hand, so the comment does not name them. The comment follows the note; when it fails, the note and wake
 still stand and Engine Activity names the failure (`the PR comment failed (<class>)`); a
 retried attempt that finds the note already posted posts no comment. For a failed-check removal, Axle also looks for
 the matching synthetic merge-group ref and names its failed check runs when GitHub exposes
@@ -1532,7 +1532,7 @@ for a task that just left the in-flight set (done, or at its last stage):
 | `review_round` | Codex has a round and the head is unreviewed with no review carried forward from its newest round, every thread is settled and no request is pending (a request lapses after 30 minutes); this includes a changed head after a clean round. A same-head review or same-patch rebase/restack needs no new round. Or Codex has no round yet and replied without reviewing, or posted nothing within `review.first_round_wait` | comments `review.request_message` with Axle's attribution line (with a write credential, or your token under `review.request_as = pat`), or tells the owner to (without one); at `review.max_rounds`, the cap note |
 | `stack_retarget` | the PR's stacked parent merged (a chain of merged parents is followed to the first branch still open) | retargets the PR (with `delivery.retarget_stacked` and a write credential), or tells the owner the `gh pr edit` command, with restack guidance from the chain's merge methods |
 | `conflict_note` | the PR conflicts with its base while the task is `claimed` or `delivering` (once per head) | notes it and wakes the owner; a PR on an open stacked parent is told to restack |
-| `dequeue_note` | the open PR was removed from its merge queue while the task is `claimed` or `delivering`, at its current head, within the last 24 hours (once per removal) | notes it with GitHub's reason and wakes the owner (`dequeued`) to fix it and enqueue again |
+| `dequeue_note` | the open PR was removed from its merge queue while the task is `claimed` or `delivering`, at its current head, within the last 24 hours (once per removal) | notes it with GitHub's reason and wakes the owner (`dequeued`) to fix it and push; auto-merge, or the human owner, queues it again |
 | `auto_complete` | `delivery.auto_complete`: (never for a parent with a subtask not `done` or `cancelled`) every open PR of a `claimed` task is clean; or the stack merged into the default branch while the task is `claimed` or `blocked`; or new unresolved threads appear on a `delivering` task before Merged | completes the task, or sends it back to `claimed` |
 | `stage_merged` | the PR merged into the default branch (or through merged stacked parents) and no PR of the stack is open | records Merged |
 | `release_stage` | a GitHub release (or tag, per the release source) that is not a draft or prerelease and matches the tag pattern contains the merge commit | records Released with that version (a released task that waits for Deployed is recorded in later versions that contain it too) |

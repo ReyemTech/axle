@@ -565,8 +565,8 @@ impl DeliveryService {
                  on {url}/checks, or a conflict with its base: rebase, never merge the base \
                  in) and push. With auto-merge on, Axle queues it again once the new head \
                  passes the gates (CI, and a clean review, which a rebase-only push carries \
-                 over; a high-risk PR still needs the owner's approval). Otherwise add it to \
-                 the merge queue again.",
+                 over; a high-risk PR still needs the owner's approval). Otherwise tell the \
+                 owner it is ready and let them decide; never add it to the queue yourself.",
                 url = pr.url
             ),
             true,
@@ -651,7 +651,7 @@ pub fn dequeue_comment_body(head: &str, note: &QueueRemovalNote<'_>) -> String {
          Next: fix what removed it (the failing checks, or a conflict with the base: rebase, \
          never merge the base in) and push. With auto-merge on, once the new head passes the \
          gates (CI, and a clean review, which a rebase-only push carries over), Axle queues it \
-         again; otherwise add it to the merge queue again.\n{DEQUEUE_MARKER}"
+         again; otherwise the owner decides.\n{DEQUEUE_MARKER}"
     )
 }
 
@@ -683,6 +683,8 @@ mod dequeue_comment_tests {
         );
         assert!(b.contains("rebase, never merge the base in"), "{b}");
         assert!(!b.contains("does not re-enqueue"), "{b}");
+        assert!(!b.contains("add it to the merge queue"), "{b}");
+        assert!(b.contains("otherwise the owner decides"), "{b}");
         assert!(
             b.contains(
                 "a clean review, which a rebase-only push carries over), Axle queues it again"
