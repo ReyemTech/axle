@@ -70,7 +70,7 @@ impl SqliteStore {
         now: time::OffsetDateTime,
     ) -> StoreResult<PendingChange> {
         let mut tx = self.db.write().await?;
-        let r = sqlx::query("UPDATE pending_changes SET state=?2,decided_by=?3,decided_at=?4 WHERE scope_id=?1 AND id=?5 AND state='open' AND ?2 IN ('approved','rejected','superseded') RETURNING kind,subject,from_value,to_value,snapshot_id,state,decided_by,decided_at,created_at")
+        let r = sqlx::query("UPDATE pending_changes SET state=?2,decided_by=?3,decided_at=?4 WHERE scope_id = ?1 AND id=?5 AND state='open' AND ?2 IN ('approved','rejected','superseded') RETURNING kind,subject,from_value,to_value,snapshot_id,state,decided_by,decided_at,created_at")
             .bind(self.db.scope()).bind(state).bind(actor).bind(ts::enc(now)).bind(id.to_string()).fetch_optional(&mut *tx).await?.ok_or(StoreError::NotFound("pending change"))?;
         tx.commit().await?;
         use sqlx::Row;

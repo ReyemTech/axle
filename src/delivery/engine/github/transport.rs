@@ -895,6 +895,9 @@ impl Transport {
         if let Some(c) = cached.filter(|_| not_modified) {
             lane.observe_headers(api, &headers);
             lane.state().free_answers += 1;
+            if max_body_bytes.is_some_and(|max| c.body.len() > max) {
+                return Err(ObserveError::Decode);
+            }
             source::note_read(ReadPath::Rest304);
             // A `Link` or `ETag` on the 304 itself is the current one, and is kept for the
             // next 304; otherwise the kept one stands in for it.
