@@ -850,7 +850,11 @@ store_matrix!(
         assert_eq!(new.parent_id, None, "a follow-up is top-level");
         assert_eq!(new.priority, Priority::Low);
         assert_eq!(new.project_id, work.project_id);
-        assert_eq!(new.status, TaskStatus::Backlog, "a follow-up waits in the backlog");
+        assert_eq!(
+            new.status,
+            TaskStatus::Backlog,
+            "a follow-up waits in the backlog"
+        );
         assert!(!new.sanctioned);
 
         // Each follow-up points at the completed task, even one another agent created.

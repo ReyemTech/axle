@@ -41,14 +41,24 @@ async fn the_backlog_lists_parked_work_off_the_board_with_a_quiet_count() {
 
     let page = app.get("/ui/backlog", Some(&cookie)).await;
     assert_eq!(page.status, StatusCode::OK, "{}", page.body);
-    let titles = select_texts(&page, ".backlog-list > .backlog-row > .backlog-line .queue-title");
-    assert_eq!(titles, ["phase 2 epic", "phase 3"], "created order before any rank");
+    let titles = select_texts(
+        &page,
+        ".backlog-list > .backlog-row > .backlog-line .queue-title",
+    );
+    assert_eq!(
+        titles,
+        ["phase 2 epic", "phase 3"],
+        "created order before any rank"
+    );
     let text = page.text();
     assert!(text.contains("Epic · 0 of 1 started"), "{text}");
     assert!(text.contains("plan 2.1"));
     assert!(text.contains("No plan"));
     assert!(text.contains(".planning/ROADMAP.md"), "doc links by name");
-    assert!(!text.contains("ordinary open task"), "open work is the board's");
+    assert!(
+        !text.contains("ordinary open task"),
+        "open work is the board's"
+    );
     // Start on the epic asks first: it starts two tasks.
     assert!(text.contains("Start 2 tasks?"), "{text}");
 
@@ -79,7 +89,11 @@ async fn an_empty_backlog_says_how_to_fill_it() {
     let cookie = app.login().await;
     let page = app.get("/ui/backlog", Some(&cookie)).await;
     assert_eq!(page.status, StatusCode::OK);
-    assert!(page.text().contains("Nothing in the backlog."), "{}", page.body);
+    assert!(
+        page.text().contains("Nothing in the backlog."),
+        "{}",
+        page.body
+    );
     assert!(page.attrs("#tab-backlog-count", "hidden").len() == 1);
 }
 
@@ -123,11 +137,22 @@ async fn start_and_plan_this_are_the_owners_buttons() {
     let board = app.get("/ui/board", Some(&cookie)).await;
     assert!(board.text().contains("Plan only"), "{}", board.body);
     let page = app.get("/ui/backlog", Some(&cookie)).await;
-    assert!(page.text().contains("Started or being planned"), "{}", page.body);
-    assert!(page.text().contains("Waiting for an agent to write the plan"));
+    assert!(
+        page.text().contains("Started or being planned"),
+        "{}",
+        page.body
+    );
+    assert!(
+        page.text()
+            .contains("Waiting for an agent to write the plan")
+    );
     // The task page offers Move to backlog, which ends the round.
     let task_page = app.get(&format!("/ui/tasks/{}", b.id), Some(&cookie)).await;
-    assert!(task_page.text().contains("Move to backlog"), "{}", task_page.body);
+    assert!(
+        task_page.text().contains("Move to backlog"),
+        "{}",
+        task_page.body
+    );
     let moved = app
         .post_form(
             &format!("/ui/tasks/{}/backlog", b.id),
@@ -231,11 +256,15 @@ async fn ranking_a_backlog_task_rerenders_its_project() {
         [format!("backlog-{pid}")]
     );
     assert_eq!(
-        select_texts(&frag, ".backlog-list > .backlog-row > .backlog-line .queue-title"),
+        select_texts(
+            &frag,
+            ".backlog-list > .backlog-row > .backlog-line .queue-title"
+        ),
         ["second", "first"]
     );
     assert!(
-        frag.body.contains("Moved “second”: now 1 of 2 in the backlog."),
+        frag.body
+            .contains("Moved “second”: now 1 of 2 in the backlog."),
         "{}",
         frag.body
     );

@@ -14,9 +14,9 @@ use crate::store::{
     Claimant, Cover, DUPLICATE_DONE_CAP, DUPLICATE_DONE_WINDOW, DUPLICATE_LIVE_PER_STATUS,
     DuplicateCandidate, EditRequest, InsertParentRequest, MoveRequest, Moved, ParentInserted,
     PriorityOutcome, PriorityRequest, ProjectsAdded, RankWrite, RequirementsOutcome,
-    RequirementsRequest, ReviseTaskEstimateRequest, StaleRelease, StoreError, StoreResult,
-    SubtreeDone, SubtreeDoneRequest, TaskActivity, TaskFilter, TaskInsert, TaskOrder,
-    StartRequest, TaskRequirements, TransitionRequest, Transitioned, UnblockRule, claim_event, edit_payload,
+    RequirementsRequest, ReviseTaskEstimateRequest, StaleRelease, StartRequest, StoreError,
+    StoreResult, SubtreeDone, SubtreeDoneRequest, TaskActivity, TaskFilter, TaskInsert, TaskOrder,
+    TaskRequirements, TransitionRequest, Transitioned, UnblockRule, claim_event, edit_payload,
     eligible, incapable_requirements, like_pattern, parent_above_rows, parent_sweep_source,
     priority_note, priority_payload, projects_added_note, projects_added_payload,
     requirements_payload, started_payload, subtree_step,
@@ -636,7 +636,8 @@ impl SqliteStore {
         if let Some(parent) = task.parent_id {
             // The parent's status and the covering rule, read under the write lock.
             let row: Option<(String, Option<bool>)> = sqlx::query_as(
-                "SELECT status,
+                "SELECT CASE WHEN plan_only = 1 AND status = 'open' THEN 'backlog'
+                             ELSE status END,
                         sanctioned = 1 AND (requires_plan = 0 OR plan_state = 'approved')
                           AND owner_session_id = ?3
                           AND status IN ('planning', 'claimed', 'blocked', 'review')
@@ -650,6 +651,12 @@ impl SqliteStore {
             if row.as_ref().is_some_and(|(status, _)| status == "planning") {
                 tx.commit().await?;
                 return Ok(TaskInsert::ParentPlanning);
+            }
+            if task.status != TaskStatus::Backlog
+                && row.as_ref().is_some_and(|(status, _)| status == "backlog")
+            {
+                tx.commit().await?;
+                return Ok(TaskInsert::ParentBacklog);
             }
             // The placement, re-decided under the same lock: a running parent that has its own
             // work (or already had a parent put above it) takes the subtask beside it instead.
@@ -1547,7 +1554,8 @@ impl SqliteStore {
                 SET status = 'open', plan_only = 0,
                     sanctioned = CASE WHEN EXISTS (SELECT 1 FROM tasks c
                                                     WHERE c.scope_id = ?1
-                                                      AND c.parent_id = tasks.id)
+                                                      AND c.parent_id = tasks.id
+                                                      AND c.status NOT IN ('done', 'cancelled'))
                                       THEN 0 ELSE 1 END,
                     version = version + 1, updated_at = ?3
               WHERE scope_id = ?1 AND status = 'backlog' AND id IN (SELECT id FROM sub)
@@ -1830,13 +1838,12 @@ impl SqliteStore {
     pub(super) async fn edit_task(&self, req: &EditRequest<'_>) -> StoreResult<Option<Task>> {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        let previous: Option<(String, String, String)> = sqlx::query_as(
-            "SELECT title, body, docs FROM tasks WHERE scope_id = ?1 AND id = ?2",
-        )
-        .bind(in_scope)
-        .bind(req.task.to_string())
-        .fetch_optional(&mut *tx)
-        .await?;
+        let previous: Option<(String, String, String)> =
+            sqlx::query_as("SELECT title, body, docs FROM tasks WHERE scope_id = ?1 AND id = ?2")
+                .bind(in_scope)
+                .bind(req.task.to_string())
+                .fetch_optional(&mut *tx)
+                .await?;
         let Some((title, body, docs)) = previous else {
             return Ok(None);
         };
@@ -1862,7 +1869,10 @@ impl SqliteStore {
         .bind(req.task.to_string())
         .bind(req.agent.to_string())
         .bind(req.session.to_string())
-        .bind(req.docs.map(|d| serde_json::Value::from(d.to_vec()).to_string()))
+        .bind(
+            req.docs
+                .map(|d| serde_json::Value::from(d.to_vec()).to_string()),
+        )
         .fetch_optional(&mut *tx)
         .await?
         .as_ref()

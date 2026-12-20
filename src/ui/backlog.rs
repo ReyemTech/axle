@@ -303,10 +303,10 @@ impl Builder<'_> {
         let gated = subtree
             .iter()
             .filter(|id| {
-                self.loaded.blockers.get(id).is_some_and(|bs| {
-                    bs.iter()
-                        .any(|(b, parked)| *parked && !subtree.contains(b))
-                })
+                self.loaded
+                    .blockers
+                    .get(id)
+                    .is_some_and(|bs| bs.iter().any(|(b, parked)| *parked && !subtree.contains(b)))
             })
             .count();
         Ok(BacklogRow {
@@ -422,7 +422,11 @@ async fn sections(
             continue;
         }
         rank::backlog_order(&mut roots);
-        let more = if all { 0 } else { roots.len().saturating_sub(PAGE) };
+        let more = if all {
+            0
+        } else {
+            roots.len().saturating_sub(PAGE)
+        };
         roots.truncate(roots.len() - more);
         let mut rows = Vec::with_capacity(roots.len());
         for t in &roots {
@@ -471,7 +475,10 @@ pub(super) async fn backlog_page(
 /// Where a backlog action returns: the page it came from when that is the Backlog, else
 /// the task page.
 fn back(raw: &str, id: TaskId) -> String {
-    if raw.starts_with("/ui/backlog") && !raw.contains("//") {
+    if raw.starts_with("/ui/backlog")
+        && !raw.contains("//")
+        && raw.bytes().all(|b| b.is_ascii_graphic())
+    {
         raw.to_string()
     } else {
         format!("/ui/tasks/{id}")
@@ -533,6 +540,7 @@ pub(super) async fn move_to_backlog(
 /// The rank change of a backlog task (from `queue::set_rank`): moved among its siblings, or
 /// its rank cleared. An htmx request gets its project's section again and the new position
 /// for the status region; a plain form goes back to the Backlog.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn set_rank(
     state: &AppState,
     session: SessionCtx,
@@ -583,7 +591,11 @@ pub(super) async fn set_rank(
         .iter()
         .position(|r| r.id == id.to_string())
         .map(|i| {
-            let what = if clear { "Cleared the rank of" } else { "Moved" };
+            let what = if clear {
+                "Cleared the rank of"
+            } else {
+                "Moved"
+            };
             format!(
                 "{what} “{}”: now {} of {} in the backlog.",
                 task.title,

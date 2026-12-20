@@ -589,7 +589,11 @@ store_matrix!(
                 panic!("expected Created, got {outcome:?}");
             };
             let t = env.store.get_task(id).await.unwrap().unwrap();
-            assert_eq!(t.status, axle::domain::TaskStatus::Backlog, "parked for the human");
+            assert_eq!(
+                t.status,
+                axle::domain::TaskStatus::Backlog,
+                "parked for the human"
+            );
             let c = Count {
                 task: Some(id),
                 trigger: Some(WakeTrigger::NewTask),
@@ -2123,7 +2127,11 @@ store_matrix!(
         env.advance(Duration::seconds(6));
         env.beat(&idle).await;
         env.wake.tick().await.unwrap();
-        for trigger in [WakeTrigger::NewTask, WakeTrigger::StartNow, WakeTrigger::Queue] {
+        for trigger in [
+            WakeTrigger::NewTask,
+            WakeTrigger::StartNow,
+            WakeTrigger::Queue,
+        ] {
             assert_eq!(env.woken(&idle, trigger).await, 0, "{trigger:?}");
         }
         assert!(env.pending(&busy).await.is_empty());

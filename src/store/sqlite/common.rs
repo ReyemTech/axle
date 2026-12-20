@@ -1812,6 +1812,10 @@ pub(super) async fn transition_in(
                 version = version + 1, updated_at = ?29
           WHERE scope_id = ?1 AND id = ?30
             AND NOT (COALESCE(?43, plan_only) = 1 AND COALESCE(?2, status) = 'claimed')
+            AND (COALESCE(?2, status) <> 'backlog' OR status = 'backlog'
+                 OR NOT EXISTS (SELECT 1 FROM tasks c
+                                 WHERE c.scope_id = ?1 AND c.parent_id = tasks.id
+                                   AND c.status NOT IN ('backlog', 'done', 'cancelled')))
             AND instr(?31, ',' || status || ',') > 0
             AND (?32 IS NULL OR instr(?33, ',' || plan_state || ',') > 0)
             AND (?34 IS NULL OR owner_session_id = ?35)

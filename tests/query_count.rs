@@ -716,8 +716,11 @@ async fn store_calls_per_route() {
     // page whose top bar computes the shared counts.
     // Busy-silence cards add three constant reads when computing the top bar: held tasks,
     // live sessions, and open delegations.
-    budget("top bar", &pulse, 30);
-    budget("top bar, computed", &pulse_cold, 30);
+    // The Backlog tab's count is one indexed `count_tasks` in the shared counts: one more
+    // call on each page whose top bar computes them (top bar, home, activity, board,
+    // projects, project page, settings, needs, task page, engine), none on a shared read.
+    budget("top bar", &pulse, 31);
+    budget("top bar, computed", &pulse_cold, 31);
     budget("top bar, shared", &pulse_shared, 1);
     budget("strip summary, shared", &strip_shared, 1);
     budget("scope controls, shared", &scope_shared, 1);
@@ -736,43 +739,43 @@ async fn store_calls_per_route() {
     // panel's delivery-health line adds three constant-time reads (follow-ups by day, owner
     // waits, first push to deployed). Busy-silence cards add three constant reads through
     // the shared top bar: held tasks, live sessions, and open delegations.
-    budget("home", &overview, 47);
+    budget("home", &overview, 48);
     budget("home, boosted", &home_boosted, 19);
     budget("home attention re-fetch", &home_attention, 4);
     budget("home panel re-fetch", &home_panel, 18);
     // Activity: the top bar's counts plus one read per list; thread titles in one read.
     // Busy-silence cards add three constant reads to the shared top bar: held tasks, live
     // sessions, and open delegations.
-    budget("activity", &activity, 35);
-    budget("activity, all messages", &activity_all, 35);
+    budget("activity", &activity, 36);
+    budget("activity, all messages", &activity_all, 36);
     // The cross-replica event relay adds one outbox page read on each request.
-    budget("activity, finished", &finished, 32);
+    budget("activity, finished", &finished, 33);
     budget("activity, boosted", &activity_boosted, 7);
     budget("activity finished, boosted", &finished_boosted, 4);
     // The strip's shared counts include the unread count (one read).
     // Rebases 2/5: plus the same-code chips' one `live_branch_hunks` read.
-    budget("board", &board_page, 67);
+    budget("board", &board_page, 68);
     // Projects: one read each for the projects, deliveries, settings, webhook health and
     // every project's App repository links (the filters), the task lists by state Home reads
     // too, and the top bar; nothing per project.
-    budget("projects", &projects, 41);
+    budget("projects", &projects, 42);
     budget("projects, boosted", &projects_boosted, 13);
     // A project's page: its delivery, webhook, signals, autonomy status, recent wakes and
     // App repository links ("last seen via").
     // A project page reads source configuration and queued lifecycle-effect health.
     // Findings: one list read, plus one history read per listed note (none here).
-    budget("project page", &project_page, 49);
+    budget("project page", &project_page, 50);
     budget("project page, boosted", &project_boosted, 18);
     // Settings: every scope's rows in one read and the projects (both cached for 30 s) and
     // the top bar, which includes the unread count (GitHub credentials moved to the Tokens
     // page).
-    budget("settings", &settings, 31);
-    budget("settings, a project", &settings_project, 31);
+    budget("settings", &settings, 32);
+    budget("settings, a project", &settings_project, 32);
     budget("settings, boosted", &settings_boosted, 4);
     // A save in place: the scope's rows before, the write, its outbox row; the row it
     // answers with reads the (just cleared, then cached) settings once.
     budget("setting saved in place", &setting_saved, 5);
-    budget("needs", &needs, 29);
+    budget("needs", &needs, 30);
     // The task page: the confirm dialogs are markup only; nothing per subtask, link or message.
     // It reads the latest estimate event, or the creation event when no revision exists.
     // A task page also reads its external source reference for the issue link.
@@ -781,13 +784,13 @@ async fn store_calls_per_route() {
     // project (one here).
     // Guardrails: the Checks panel reads the task's `checked` events and its last push (two
     // reads).
-    budget("task page", &task, 63);
+    budget("task page", &task, 64);
     // Engine: the top bar, one read per panel (queue, repos, failures, budget, removals),
     // and one delivery-settings read to list stage rules that do not apply to each project.
     // The repos panel also reads linked-PR repositories (including cross-project PRs and
     // done tasks' late links) in one read. The #489 stack adds one bounded health sample; this
     // branch adds one more bounded failed-action lookup for the label-permission notice.
-    budget("engine", &engine, 41);
+    budget("engine", &engine, 42);
     budget("heartbeat", &heartbeat, 4);
     budget("inbox summary", &inbox, 3);
     // whoami's findings summary: the session's reservations and two board reads.

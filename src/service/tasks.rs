@@ -242,7 +242,12 @@ const DOC_NAME_MAX: usize = 300;
 /// `docs` as stored: each name trimmed, `\` as `/`, without a leading `./` or `/`, one word
 /// of at most 300 characters; at most `MAX_DOCS`; a repeated name counts once.
 pub fn check_docs(docs: &[String]) -> Result<Vec<String>, TaskError> {
-    let bad = |reason| Err(TaskError::InvalidField { field: "docs", reason });
+    let bad = |reason| {
+        Err(TaskError::InvalidField {
+            field: "docs",
+            reason,
+        })
+    };
     let mut out: Vec<String> = Vec::with_capacity(docs.len());
     for d in docs {
         let name = crate::store::normalise_path(d);
@@ -1447,8 +1452,10 @@ impl TaskService {
                     }
                     checked => checked?,
                 }
-                // Nothing started sits under a backlog parent: its subtasks are parked too.
-                if p.status == TaskStatus::Backlog {
+                // Nothing started sits under a backlog parent (or one sent to be planned
+                // only, which returns there): its subtasks are parked too.
+                if p.status == TaskStatus::Backlog || (p.plan_only && p.status == TaskStatus::Open)
+                {
                     new.backlog = true;
                 }
                 parent = Some(p);
@@ -1555,6 +1562,14 @@ impl TaskService {
                             true
                         }
                         TaskInsert::ParentPlanning => false,
+                        // The parent went to the backlog after the snapshot: decide again
+                        // (the next round parks the subtask too).
+                        TaskInsert::ParentBacklog => {
+                            if attempts > MAX_GUARD_RETRIES {
+                                return Err(TaskError::ParentChanged);
+                            }
+                            continue;
+                        }
                         TaskInsert::ProjectMismatch => {
                             // The parent changed after the snapshot check (it was moved under a
                             // new parent and its projects went up with it): decide again.
@@ -4068,7 +4083,9 @@ impl TaskService {
     pub async fn plan_this(&self, id: TaskId) -> Result<Task, TaskError> {
         let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
         if task.status != TaskStatus::Backlog {
-            return Err(TaskError::BacklogAction("only a backlog task can be sent to plan"));
+            return Err(TaskError::BacklogAction(
+                "only a backlog task can be sent to plan",
+            ));
         }
         if task.plan_state == PlanState::Approved {
             return Err(TaskError::BacklogAction(
@@ -4207,10 +4224,12 @@ impl TaskService {
                 ..TaskFilter::default()
             })
             .await?;
-        if children
-            .iter()
-            .any(|c| !matches!(c.status, TaskStatus::Backlog | TaskStatus::Done | TaskStatus::Cancelled))
-        {
+        if children.iter().any(|c| {
+            !matches!(
+                c.status,
+                TaskStatus::Backlog | TaskStatus::Done | TaskStatus::Cancelled
+            )
+        }) {
             return Err(TaskError::BacklogAction(
                 "it has a started subtask: a started task never sits under a backlog task",
             ));

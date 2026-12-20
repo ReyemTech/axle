@@ -1029,9 +1029,7 @@ fn lease_text(now: OffsetDateTime, task: &Task, owner: Option<&str>) -> String {
     let owner = owner.unwrap_or("nobody");
     match task.status {
         TaskStatus::Open => "Not claimed.".into(),
-        TaskStatus::Backlog => {
-            "In the backlog: no agent starts it until you press Start.".into()
-        }
+        TaskStatus::Backlog => "In the backlog: no agent starts it until you press Start.".into(),
         TaskStatus::Planning => match (task.plan_state, task.lease_expires_at) {
             (PlanState::Submitted, _) => format!(
                 "Held by {owner} for planning; the lease does not expire while the plan awaits \
@@ -1301,8 +1299,7 @@ pub(super) async fn render_task_page_with(
         estimate_rationale,
         can_set_priority: open,
         plan_only: task.plan_only,
-        can_plan_this: task.status == TaskStatus::Backlog
-            && task.plan_state != PlanState::Approved,
+        can_plan_this: task.status == TaskStatus::Backlog && task.plan_state != PlanState::Approved,
         starts: if task.status == TaskStatus::Backlog
             || (task.status == TaskStatus::Open
                 && kids.iter().any(|k| k.status == TaskStatus::Backlog))

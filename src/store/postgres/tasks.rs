@@ -15,9 +15,9 @@ use crate::store::{
     Claimant, Cover, DUPLICATE_DONE_CAP, DUPLICATE_DONE_WINDOW, DUPLICATE_LIVE_PER_STATUS,
     DuplicateCandidate, EditRequest, InsertParentRequest, MoveRequest, Moved, ParentInserted,
     PriorityOutcome, PriorityRequest, ProjectsAdded, RankWrite, RequirementsOutcome,
-    RequirementsRequest, ReviseTaskEstimateRequest, StaleRelease, StoreError, StoreResult,
-    SubtreeDone, SubtreeDoneRequest, TaskActivity, TaskFilter, TaskInsert, TaskOrder,
-    StartRequest, TaskRequirements, TransitionRequest, Transitioned, UnblockRule, claim_event, edit_payload,
+    RequirementsRequest, ReviseTaskEstimateRequest, StaleRelease, StartRequest, StoreError,
+    StoreResult, SubtreeDone, SubtreeDoneRequest, TaskActivity, TaskFilter, TaskInsert, TaskOrder,
+    TaskRequirements, TransitionRequest, Transitioned, UnblockRule, claim_event, edit_payload,
     eligible, incapable_requirements, like_pattern, parent_above_rows, parent_sweep_source,
     priority_note, priority_payload, projects_added_note, projects_added_payload,
     requirements_payload, started_payload, subtree_step,
@@ -494,7 +494,7 @@ impl PostgresStore {
             // release, force-release or cancel that would end the covering rule.
             task_lock(&mut tx).await?;
             let row: Option<(String, bool)> = sqlx::query_as(
-                "SELECT status,
+                "SELECT CASE WHEN plan_only AND status = 'open' THEN 'backlog' ELSE status END,
                         COALESCE(sanctioned AND (NOT requires_plan OR plan_state = 'approved')
                                    AND owner_session_id = $2
                                    AND status IN ('planning', 'claimed', 'blocked', 'review'),
@@ -508,6 +508,12 @@ impl PostgresStore {
             if row.as_ref().is_some_and(|(status, _)| status == "planning") {
                 tx.commit().await?;
                 return Ok(TaskInsert::ParentPlanning);
+            }
+            if task.status != TaskStatus::Backlog
+                && row.as_ref().is_some_and(|(status, _)| status == "backlog")
+            {
+                tx.commit().await?;
+                return Ok(TaskInsert::ParentBacklog);
             }
             // The placement, re-decided under the same row lock (which holds off claims,
             // releases and `insert_parent_above`): a running parent that has its own work (or
@@ -1421,7 +1427,8 @@ impl PostgresStore {
                  SELECT t.id FROM tasks t JOIN sub ON t.parent_id = sub.id)
              UPDATE tasks
                 SET status = 'open', plan_only = false,
-                    sanctioned = NOT EXISTS (SELECT 1 FROM tasks c WHERE c.parent_id = tasks.id),
+                    sanctioned = NOT EXISTS (SELECT 1 FROM tasks c WHERE c.parent_id = tasks.id
+                                               AND c.status NOT IN ('done', 'cancelled')),
                     version = version + 1, updated_at = $2
               WHERE status = 'backlog' AND id IN (SELECT id FROM sub)
               RETURNING ",

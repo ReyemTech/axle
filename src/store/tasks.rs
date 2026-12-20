@@ -184,6 +184,9 @@ pub enum TaskInsert {
     Inserted { sanctioned: bool },
     /// The parent is `planning`; nothing was written.
     ParentPlanning,
+    /// The parent is in the backlog (or open to be planned only) and the task is not parked:
+    /// nothing was written, so nothing started ever sits under a backlog task.
+    ParentBacklog,
     /// The parent is running and has work of its own (or a parent was already put above it):
     /// nothing was written; the subtask goes beside it instead (`insert_parent_above`).
     ParentRunning,

@@ -2616,7 +2616,10 @@ async fn tasks_backlog_rebuild_keeps_every_row() {
             .fetch_all(&pool)
             .await
             .expect("columns");
-    assert_eq!(columns_after, columns, "a pure copy: the same columns, in order");
+    assert_eq!(
+        columns_after, columns,
+        "a pure copy: the same columns, in order"
+    );
     let rows_after: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(rows_sql.clone()))
         .fetch_all(&pool)
         .await
@@ -2627,18 +2630,20 @@ async fn tasks_backlog_rebuild_keeps_every_row() {
         .fetch_all(&pool)
         .await
         .expect("schema");
-    assert_eq!(schema_after, schema_before, "every index and trigger is back");
+    assert_eq!(
+        schema_after, schema_before,
+        "every index and trigger is back"
+    );
     let fk: Vec<(String, i64, String, i64)> = sqlx::query_as("PRAGMA foreign_key_check")
         .fetch_all(&pool)
         .await
         .expect("fk check");
     assert!(fk.is_empty(), "{fk:?}");
-    let joined: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM task_events e JOIN tasks t ON t.id = e.task_id",
-    )
-    .fetch_one(&pool)
-    .await
-    .expect("join");
+    let joined: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM task_events e JOIN tasks t ON t.id = e.task_id")
+            .fetch_one(&pool)
+            .await
+            .expect("join");
     assert_eq!(joined, 1);
 
     sqlx::query("UPDATE tasks SET status = 'backlog' WHERE id = ?")

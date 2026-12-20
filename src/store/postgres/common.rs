@@ -1737,6 +1737,10 @@ pub(super) async fn transition_in(
           WHERE id = $6
             AND NOT (COALESCE($22::boolean, plan_only)
                      AND COALESCE($1::text, status) = 'claimed')
+            AND (COALESCE($1::text, status) <> 'backlog' OR status = 'backlog'
+                 OR NOT EXISTS (SELECT 1 FROM tasks c
+                                 WHERE c.parent_id = tasks.id
+                                   AND c.status NOT IN ('backlog', 'done', 'cancelled')))
             AND status = ANY($7::text[])
             AND ($8::uuid IS NULL OR owner_session_id = $8)
             AND ($10::text[] IS NULL OR plan_state = ANY($10::text[]))
