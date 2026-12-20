@@ -1,5 +1,4 @@
 //! Registry persistence is scoped and shared by both SQL backends.
-use crate::common;
 use axle::store::*;
 use serde_json::json;
 use std::sync::Arc;
