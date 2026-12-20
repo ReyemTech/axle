@@ -12,7 +12,6 @@ use uuid::Uuid;
 use super::scopes::DEFAULT_SCOPE_NAME;
 use super::{
     AddProjectsRequest, AttemptQuery, CapabilityProfile, CiWrite, CiWritten, ClaimAttempt,
-<<<<<<< HEAD
     ClaimRequest, Claimable, Claimant, CompleteRequest, Completed, ConfigBlobWrite, ConfigSnapshot,
     ConfigSnapshotWrite, ConversationItem, DeliveryHook, EditRequest, ExtensionApprovalWrite,
     ExtensionAuditWrite, ExtensionRegistry, ExtensionRegistryWrite, InFlight, InboxFilter,
