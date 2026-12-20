@@ -562,31 +562,38 @@ store_matrix!(
 
         l.send("deploy", "staging is frozen", Importance::Normal)
             .await;
-        for (observed_at, used_percent) in [
-            (now + Duration::seconds(1), 50.0),
-            (now + Duration::seconds(2), 92.0),
-        ] {
-            store
-                .record_account_limits(&LimitReport {
-                    key: AccountKey {
-                        host: "mac".into(),
-                        harness: "claude-code".into(),
-                        account_ref: "opaque-test-ref".into(),
-                    },
-                    source: LimitSource::ClaudeSdk,
-                    plan: Some("pro".into()),
-                    session: l.session,
-                    observed_at,
-                    received_at: observed_at,
-                    windows: vec![LimitWindow {
-                        minutes: 300,
-                        used_percent,
-                        resets_at: Some(now + Duration::hours(2)),
-                    }],
-                })
-                .await
-                .unwrap();
-        }
+        let report = |observed_at, used_percent| LimitReport {
+            key: AccountKey {
+                host: "mac".into(),
+                harness: "claude-code".into(),
+                account_ref: "opaque-test-ref".into(),
+            },
+            source: LimitSource::ClaudeSdk,
+            plan: Some("pro".into()),
+            session: l.session,
+            observed_at,
+            received_at: observed_at,
+            windows: vec![LimitWindow {
+                minutes: 300,
+                used_percent,
+                resets_at: Some(now + Duration::hours(2)),
+            }],
+        };
+        store
+            .record_account_limits(&report(now + Duration::seconds(1), 50.0))
+            .await
+            .unwrap();
+        let rearmed = run(home.0.clone(), l.token.clone()).await;
+        let output: Value = serde_json::from_str(&rearmed.stdout).unwrap();
+        let context = output["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(!context.contains("Usage warning"), "{context}");
+
+        store
+            .record_account_limits(&report(now + Duration::seconds(2), 92.0))
+            .await
+            .unwrap();
         let combined = run(home.0.clone(), l.token.clone()).await;
         let output: Value = serde_json::from_str(&combined.stdout).unwrap();
         let context = output["hookSpecificOutput"]["additionalContext"]

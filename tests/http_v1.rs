@@ -3068,7 +3068,9 @@ async fn usage_warnings_are_session_scoped_and_use_project_threshold() {
     let app = app().await;
     let token = app.token().await;
     let session = app.register_as(&token, "github.com/acme/a", "codex").await;
-    let (status, body) = app.post(&token, "/v1/limits", limits_body(session)).await;
+    let mut limits = limits_body(session);
+    limits["windows"][0]["used_percent"] = json!(74.0);
+    let (status, body) = app.post(&token, "/v1/limits", limits).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
     // Same host, different harness: the caller must not see these rows.
@@ -3111,7 +3113,7 @@ async fn usage_warnings_are_session_scoped_and_use_project_threshold() {
             .iter()
             .all(|w| w["crossing_id"].as_str().unwrap().len() == 64)
     );
-    assert_eq!(body["windows"][1]["used_percent"], 34);
+    assert_eq!(body["windows"][1]["used_percent"], 74);
     assert!(body["windows"][1]["above_threshold"].as_bool().unwrap());
     assert!(body["windows"][1]["crossing_id"].as_str().unwrap().len() == 64);
     assert!(body.to_string().find("3f9a3f9a3f9a3f9a").is_none());
@@ -3147,7 +3149,13 @@ async fn usage_warnings_follow_explicit_account_binding_when_rows_are_ambiguous(
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["windows"].as_array().unwrap().len(), 2);
-    assert_eq!(body["windows"][0]["used_percent"], 95);
+    let weekly = body["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|window| window["kind"] == "weekly")
+        .expect("bound weekly window");
+    assert_eq!(weekly["used_percent"], 95);
 }
 
 #[tokio::test]
