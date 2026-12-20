@@ -18,6 +18,9 @@
   // The window each task's chart shows, kept across the panel's live refreshes.
   const views = new Map();
   const charts = new WeakMap();
+  // The chart control that had focus when htmx swapped its panel ({task, act}); the new chart
+  // gives it back, so a live refresh never drops the keyboard to the page.
+  let refocus = null;
 
   const svg = (name, attrs, parent) => {
     const n = document.createElementNS(NS, name);
@@ -168,6 +171,11 @@
       charts.set(fig, c);
       fig.hidden = false;
       draw(c);
+      if (refocus?.task === c.task) {
+        const sel = refocus.act ? `button[data-act="${refocus.act}"]` : ".timeline-plot";
+        refocus = null;
+        fig.querySelector(sel)?.focus({ preventScroll: true });
+      }
       fig.querySelectorAll("button[data-act]").forEach((btn) =>
         btn.addEventListener("click", () => act(c, btn.dataset.act)),
       );
@@ -180,6 +188,13 @@
     });
   }
 
+  document.addEventListener("htmx:beforeSwap", (e) => {
+    const el = document.activeElement;
+    const fig = el?.closest("[data-timeline-chart]");
+    if (fig && e.detail.target?.contains(fig)) {
+      refocus = { task: fig.closest("[data-timeline]")?.dataset.task, act: el.dataset.act ?? null };
+    }
+  });
   enhance();
   document.addEventListener("htmx:load", enhance);
   let pending = false;
