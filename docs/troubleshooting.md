@@ -167,6 +167,20 @@ Run `axl status` first; it names what is wrong and the fix. Common causes:
 - **Already connected to another server**: pass `--force` to `axl install --server URL` (or `axl login`) to switch. A
   `--code` on `axl install` counts as consent.
 
+## `axl serve` says it runs in axl-server
+
+```
+axl: `axl serve` runs in axl-server, which is not next to /usr/local/bin/axl or on PATH. Install it with: …
+```
+
+This `axl` is the thin client (the `axl-<target>.tar.xz` archive), which hands `serve`,
+`migrate`, `token`, `usage` and `stats` to the full binary under the name `axl-server`. Run
+the command the message names, which puts `axl-server` next to `axl`, or install the full
+`axl` from Homebrew or the shell installer, which needs no `axl-server`. See
+[Server commands and `axl-server`](cli.md#server-commands-and-axl-server). "is not a server
+build; it forwarded back to itself" means the `axl-server` found is a thin `axl` too: replace
+it with the full binary.
+
 ## Something is off after `axl upgrade`
 
 Running harness sessions keep the `axl` they started with, so restart them after an upgrade.

@@ -23,7 +23,8 @@ default. The client half (`bridge`, `hook`, `cli`, `client`, `install`, `daemon`
   the client needs moves into `src/shared/` and the server module re-exports it.
 - The repository is a Cargo workspace: the root package `axle-mcp` (the full `axl`, what every
   installer ships) and `crates/axl`, the thin `axl`: the same `src/main.rs` built without the
-  `server` feature, as the binary `axl-thin` (not published or shipped yet). Cargo at the root
+  `server` feature, as the binary `axl-thin` (released as the `axl-<target>.tar.xz` archive and
+  installed as `axl` in the Docker image, beside the full binary as `axl-server`). Cargo at the root
   builds `axle-mcp` only. The thin binary runs every client command itself and `exec`s
   `axl-server` for `serve`, `migrate`, `token`, `usage` and `stats` (`src/cli/forward.rs`;
   exit 2 with an install hint when there is none; `AXL_FORWARDED` stops a loop). `axl install`

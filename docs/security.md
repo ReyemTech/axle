@@ -388,8 +388,9 @@ gh attestation verify oci://ghcr.io/reyemtech/axle:X.Y.Z -R ReyemTech/axle
 - **Helm chart.** The chart is signed keyless with cosign; verify it with
   `cosign verify ghcr.io/reyemtech/charts/axle:X.Y.Z` as
   [the Kubernetes guide](deploy/kubernetes.md#verify-the-chart-signature) shows.
-- **SBOM.** Each GitHub Release has a CycloneDX SBOM of the crate's dependencies,
-  `axle-mcp.cdx.xml`. The image index also holds BuildKit's SBOM and provenance:
+- **SBOM.** Each GitHub Release has a CycloneDX SBOM of each package's dependencies:
+  `axle-mcp.cdx.xml` (the full `axl`) and `axl.cdx.xml` (the thin `axl`, in the
+  `axl-<target>.tar.xz` archives, which carry their own attestation and checksum). The image index also holds BuildKit's SBOM and provenance:
   `docker buildx imagetools inspect ghcr.io/reyemtech/axle:X.Y.Z --format '{{ json .SBOM }}'`.
 - **Audit an installed binary.** Release binaries are built with `cargo auditable`, so the
   exact dependency list is embedded in `axl` itself. `cargo audit bin "$(which axl)"`

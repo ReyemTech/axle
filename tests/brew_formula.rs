@@ -76,6 +76,9 @@ fn adds_post_install_and_caveats_once() {
     );
     assert!(text.contains("run `axl install` to set up a new"), "{text}");
     assert!(text.contains("restart harness sessions."), "{text}");
+    // dist's `bin-aliases` (Cargo.toml): the formula links `axl-server` to the full `axl`.
+    assert!(text.contains("\"axl-server\""), "{text}");
+    assert!(text.contains("    install_binary_aliases!\n"), "{text}");
     // Inside the class: the original body is intact and the file still ends with `end`.
     // The install step installs the man pages, first thing, once.
     let man = "  def install\n    man1.install Dir[\"man/*.1\"]\n";

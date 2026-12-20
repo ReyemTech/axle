@@ -2,7 +2,11 @@
 
 The image is `ghcr.io/reyemtech/axle`, multi-arch (amd64 and arm64), built on distroless and
 running as a non-root user (uid 65532). Its entrypoint is `axl` and its default command is
-`serve --bind 0.0.0.0:7420`. SQLite data goes in the `/data` volume.
+`serve --bind 0.0.0.0:7420`. SQLite data goes in the `/data` volume. The image's `axl` is the
+thin client; `serve`, `migrate` and `token` run in the full binary beside it, `axl-server`,
+which `axl` replaces itself with ([Server commands and
+`axl-server`](../cli.md#server-commands-and-axl-server)), so every command on this page works
+as written.
 
 Tags: `latest` and the release version (for example `0.1.0`).
 
