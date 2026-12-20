@@ -3391,8 +3391,9 @@ fn reason(trigger: WakeTrigger) -> &'static str {
         WakeTrigger::PeerMessage => "another agent sent you a message; call fetch_inbox",
         WakeTrigger::DependencyReady => "the task your task waited on is ready",
         WakeTrigger::Dequeued => {
-            "your task's PR was removed from its merge queue; fix what removed it, then \
-             re-enqueue it"
+            "your task's PR was removed from its merge queue; fix what removed it and push. With \
+             auto-merge on, Axle re-queues it once the new head passes the gates; otherwise add it \
+             to the merge queue again"
         }
     }
 }
@@ -3761,6 +3762,7 @@ mod tests {
             WakeTrigger::ReviewActivity,
             WakeTrigger::CiFailing,
             WakeTrigger::PrConflict,
+            WakeTrigger::Dequeued,
             WakeTrigger::NewTask,
         ] {
             assert!(
@@ -3884,6 +3886,7 @@ mod tests {
             WakeTrigger::DirectMessage,
             WakeTrigger::PeerMessage,
             WakeTrigger::DependencyReady,
+            WakeTrigger::Dequeued,
         ] {
             assert!(wake_text(t, None).ends_with('.'));
         }
@@ -3899,6 +3902,12 @@ mod tests {
             reason(WakeTrigger::AutonomyChain),
             "autonomy is on and you finished your last task, so the next open task was routed \
              to you"
+        );
+        assert_eq!(
+            reason(WakeTrigger::Dequeued),
+            "your task's PR was removed from its merge queue; fix what removed it and push. With \
+             auto-merge on, Axle re-queues it once the new head passes the gates; otherwise add it \
+             to the merge queue again"
         );
     }
 
