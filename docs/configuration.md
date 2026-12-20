@@ -151,6 +151,12 @@ nudging it (every 60 minutes past the backoff of 5, 15 and 30 minutes). Autonomy
 blocks or drops a task it holds; to stop it, reply in the task's thread, release it, or turn
 `work.autonomy` off. `work.stall_minutes` also bounds a lost turn end: a live session busy
 twice that long with no tool call counts as idle again for wake-ups.
+`work.autonomy_reminder_minutes` (1 to 240, default 15) limits how often a session receives
+an end-of-turn reminder when it made no recorded progress on its claimed tasks. Progress
+means a task post, push or status change during that turn. `work.autonomy_busy_minutes`
+(1 to 240, default 15) controls the informational Needs you hint shown for a session that
+remains busy without tool activity. The hint clears when activity resumes or the session
+goes idle; it does not escalate to you. Both settings apply only when autonomy is enabled.
 
 <a id="stale-holders"></a>**Stale holders.** `work.stall_release_hours` (per project, 0 to
 720, default 24; 0 turns it off) releases a task whose holder has gone quiet: no session of

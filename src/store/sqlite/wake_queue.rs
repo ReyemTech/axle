@@ -4,7 +4,9 @@ use sqlx::Row;
 use time::OffsetDateTime;
 
 use crate::domain::{Agent, Session, SessionId, Task, TaskId, TurnState, WakeChannel, WakeTrigger};
-use crate::store::{OrphanAdoption, PendingWake, Reservation, StoreError, StoreResult};
+use crate::store::{
+    OrphanAdoption, PendingWake, Reservation, StoreError, StoreResult, TurnReportOutcome,
+};
 
 use super::SqliteStore;
 use super::common::{agent_from, opt_uuid, parse_text, session_from, task_from, ts, uuid_of};
@@ -155,7 +157,7 @@ impl SqliteStore {
         channel: Option<WakeChannel>,
         reported_at: Option<OffsetDateTime>,
         now: OffsetDateTime,
-    ) -> StoreResult<Option<SessionId>> {
+    ) -> StoreResult<TurnReportOutcome> {
         let in_scope = self.db.scope();
         // SQLite timestamps are encoded at microsecond precision. Compare and bind the same
         // normalized value so nanosecond client reports can match their persisted copy.
@@ -194,12 +196,12 @@ impl SqliteStore {
                 && channel_unchanged
                 && !clears_taskless_busy_reservation
             {
-                return Ok(None);
+                return Ok(TurnReportOutcome::default());
             }
         }
         let mut tx = self.db.write().await?;
         let row = sqlx::query(
-            "SELECT wake_task_id, wake_until FROM sessions WHERE scope_id = ?1 AND id = ?2",
+            "SELECT wake_task_id, wake_until, turn_state, turn_state_at FROM sessions WHERE scope_id = ?1 AND id = ?2",
         )
         .bind(in_scope)
         .bind(session.to_string())
@@ -208,6 +210,9 @@ impl SqliteStore {
         .ok_or(StoreError::NotFound("session"))?;
         let task: Option<&str> = row.try_get("wake_task_id")?;
         let until: Option<&str> = row.try_get("wake_until")?;
+        let previous_state: &str = row.try_get("turn_state")?;
+        let previous_state_at: Option<&str> = row.try_get("turn_state_at")?;
+        let previous_state_at = previous_state_at.map(ts::dec).transpose()?;
         if let Some(channel) = channel {
             sqlx::query("UPDATE sessions SET wake_channel = ?2 WHERE scope_id = ?1 AND id = ?3")
                 .bind(in_scope)
@@ -217,6 +222,7 @@ impl SqliteStore {
                 .await?;
         }
         let mut cleared = false;
+        let mut busy_since = None;
         if let Some(state) = state {
             let busy = state == TurnState::Busy && until.is_some() && task.is_none();
             let reported_at = reported_at.map(ts::enc);
@@ -244,9 +250,15 @@ impl SqliteStore {
             .rows_affected()
                 == 1;
             cleared = busy && applied;
+            if applied && state == TurnState::Idle && previous_state == TurnState::Busy.as_str() {
+                busy_since = previous_state_at;
+            }
         }
         tx.commit().await?;
-        Ok(cleared.then_some(session))
+        Ok(TurnReportOutcome {
+            cleared_reservation: cleared,
+            busy_since,
+        })
     }
 
     pub(super) async fn reserve_session(&self, r: &Reservation) -> StoreResult<bool> {

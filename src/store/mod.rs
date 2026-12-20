@@ -1382,16 +1382,17 @@ pub trait Store: Send + Sync {
 
     /// Records what `session`'s harness reports: `state` and `channel` are each kept when
     /// `None`, and `turn_state_at` moves to `now` only when the state changes. Reporting
-    /// `Busy` clears a reservation that has no task (a wake to read the inbox was delivered)
-    /// and returns the session; reservations for a task are cleared by the claim. `NotFound`
-    /// for an unknown session.
+    /// `Busy` clears a reservation that has no task (a wake to read the inbox was delivered).
+    /// The result also carries the prior busy start for an accepted Busy → Idle transition;
+    /// repeats and stale reports carry none. Reservations for tasks are cleared by the claim.
+    /// `NotFound` for an unknown session.
     async fn report_turn(
         &self,
         session: SessionId,
         state: Option<TurnState>,
         channel: Option<WakeChannel>,
         now: OffsetDateTime,
-    ) -> StoreResult<Option<SessionId>> {
+    ) -> StoreResult<TurnReportOutcome> {
         self.report_turn_at(session, state, channel, None, now)
             .await
     }
@@ -1407,7 +1408,19 @@ pub trait Store: Send + Sync {
         channel: Option<WakeChannel>,
         reported_at: Option<OffsetDateTime>,
         now: OffsetDateTime,
-    ) -> StoreResult<Option<SessionId>>;
+    ) -> StoreResult<TurnReportOutcome>;
+    /// Atomically rechecks a session's claimed tasks for progress and inserts its reminder
+    /// message with cooldown and per-turn dedupe. `None` means no candidates remain eligible
+    /// or the session is still inside its cooldown.
+    async fn insert_autonomy_turn_reminder(
+        &self,
+        session: SessionId,
+        busy_since: OffsetDateTime,
+        now: OffsetDateTime,
+        cooldown_minutes: u32,
+        candidates: &[TaskId],
+        message: &Message,
+    ) -> StoreResult<Option<Message>>;
     /// Reserves the session for one wake with a single guarded write; `false` when the
     /// session is not free (see `Reservation`) or another reserver won the race.
     async fn reserve_session(&self, r: &Reservation) -> StoreResult<bool>;

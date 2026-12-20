@@ -56,7 +56,7 @@ async fn every_key_sits_in_one_of_ten_sections() {
         [
             "Interface 5",
             "Work and wake-ups 14",
-            "Autonomy 6",
+            "Autonomy 8",
             "Review 11",
             "Delivery 18",
             "Needs you 3",
@@ -79,6 +79,8 @@ async fn every_key_sits_in_one_of_ten_sections() {
             "work.autonomy",
             "work.autonomy_idle_minutes",
             "work.autonomy_max_nudges",
+            "work.autonomy_reminder_minutes",
+            "work.autonomy_busy_minutes",
             "work.autonomy_limit_percent",
             "work.autonomy_daily_budget",
             "work.autonomy_daily_budget_all"

@@ -6,7 +6,7 @@ use time::OffsetDateTime;
 
 use crate::domain::{
     Actor, Address, AgentId, Importance, InboxItem, Message, MessageId, MessageKind, ProjectId,
-    TaskId, TokenId,
+    SessionId, TaskId, TokenId,
 };
 use crate::store::{
     AttentionThresholds, ConversationItem, HumanUnread, InboxFilter, MessageReceipt,
@@ -327,6 +327,68 @@ impl SqliteStore {
             return Ok(None);
         }
         let stored = insert_message(&mut tx, in_scope, &req.message, None).await?;
+        tx.commit().await?;
+        Ok(Some(stored))
+    }
+
+    pub(super) async fn insert_autonomy_turn_reminder(
+        &self,
+        session: SessionId,
+        busy_since: OffsetDateTime,
+        now: OffsetDateTime,
+        cooldown_minutes: u32,
+        candidates: &[TaskId],
+        message: &Message,
+    ) -> StoreResult<Option<Message>> {
+        if candidates.is_empty() || message.to != Address::Session(session) {
+            return Ok(None);
+        }
+        let in_scope = self.db.scope();
+        let ids = serde_json::to_string(
+            &candidates
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+        )
+        .expect("task ids serialize");
+        let since = ts::enc(busy_since);
+        let cooldown_at = ts::enc(now - time::Duration::minutes(cooldown_minutes.into()));
+        let now = ts::enc(now);
+        let mut tx = self.db.write().await?;
+        let claimed = sqlx::query(
+            "INSERT INTO turn_reminders (scope_id, session_id, busy_since, sent_at)
+             SELECT ?1, ?2, ?3, ?4
+              WHERE EXISTS (SELECT 1 FROM sessions s WHERE s.scope_id = ?1 AND s.id = ?2
+                AND NOT EXISTS (SELECT 1 FROM json_each(?5) c WHERE NOT EXISTS (
+                  SELECT 1 FROM tasks t WHERE t.scope_id = ?1 AND t.id = c.value
+                    AND t.owner_session_id = s.id AND t.owner_agent_id = s.agent_id
+                    AND t.status = 'claimed' AND t.created_at <= ?3
+                    AND NOT EXISTS (SELECT 1 FROM task_events e WHERE e.scope_id = ?1
+                      AND e.task_id = t.id AND e.created_at > ?3
+                      AND ((e.actor_agent_id = s.agent_id AND e.actor_session_id = s.id
+                            AND e.kind IN ('claimed','blocked','review','done','cancelled','released'))
+                        OR e.kind IN ('pr_linked','pr_relinked','pr_unlinked','pr_paths','stage_reached')))
+                    AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.scope_id = ?1
+                      AND m.task_id = t.id AND m.from_agent_id = s.agent_id
+                      AND m.from_session_id = s.id AND m.created_at > ?3 AND m.kind = 'message'))))
+             ON CONFLICT (scope_id, session_id) DO UPDATE
+                SET busy_since = excluded.busy_since, sent_at = excluded.sent_at
+              WHERE turn_reminders.busy_since <> excluded.busy_since
+                AND turn_reminders.sent_at <= ?6",
+        )
+        .bind(in_scope)
+        .bind(session.to_string())
+        .bind(&since)
+        .bind(&now)
+        .bind(ids)
+        .bind(cooldown_at)
+        .execute(&mut *tx)
+        .await?;
+        if claimed.rows_affected() != 1 {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        let stored = insert_message(&mut tx, in_scope, message, None).await?;
         tx.commit().await?;
         Ok(Some(stored))
     }

@@ -43,6 +43,23 @@ async fn session(store: &Arc<dyn Store>) -> Resolved {
     session_on(store, "host").await
 }
 
+fn turn_reminder_message(session: SessionId, project: ProjectId, at: OffsetDateTime) -> Message {
+    Message {
+        id: MessageId::new(),
+        project_id: Some(project),
+        from: Actor::Human,
+        to: Address::Session(session),
+        subject: Some("Autonomy: record task progress".into()),
+        body: "Post a milestone or block with `waiting_on`.".into(),
+        importance: Importance::Normal,
+        task_id: None,
+        reply_to: None,
+        created_at: at,
+        kind: MessageKind::System,
+        options: Vec::new(),
+    }
+}
+
 /// Makes `s` wakeable, idle since `idle_at` and heartbeating at `beat_at`.
 async fn idle(
     store: &Arc<dyn Store>,
@@ -998,6 +1015,125 @@ store_matrix!(
                 .reserve_session_steer(id, T0 + Duration::seconds(1), live_since, until)
                 .await
                 .unwrap()
+        );
+    }
+);
+
+store_matrix!(
+    accepted_busy_to_idle_reports_include_the_busy_start_once,
+    |store: Arc<dyn Store>| async move {
+        let s = session(&store).await;
+        let id = s.session.id;
+        let busy_at = T0 + Duration::seconds(2);
+        let idle_at = T0 + Duration::seconds(9);
+        store
+            .report_turn_at(id, Some(TurnState::Busy), None, Some(busy_at), busy_at)
+            .await
+            .unwrap();
+        let ended = store
+            .report_turn_at(id, Some(TurnState::Idle), None, Some(idle_at), idle_at)
+            .await
+            .unwrap();
+        assert_eq!(ended.busy_since, Some(busy_at));
+        let repeated = store
+            .report_turn_at(id, Some(TurnState::Idle), None, Some(idle_at), idle_at)
+            .await
+            .unwrap();
+        assert_eq!(repeated.busy_since, None);
+    }
+);
+
+store_matrix!(
+    atomic_turn_reminder_rechecks_task_posts_and_ownership,
+    |store: Arc<dyn Store>| async move {
+        let session = session(&store).await;
+        let project = session.project.as_ref().unwrap().id;
+        let task = insert(&store, project, "progressed task", true).await;
+        claim(&store, &session, task.id, T0).await;
+        let busy_since = T0 + Duration::seconds(1);
+        let post_at = busy_since + Duration::seconds(1);
+        let post = Message {
+            id: MessageId::new(),
+            project_id: Some(project),
+            from: Actor::Agent(session.agent.id, session.session.id),
+            to: Address::Task(task.id),
+            subject: None,
+            body: "Progress posted during the turn".into(),
+            importance: Importance::Normal,
+            task_id: Some(task.id),
+            reply_to: None,
+            created_at: post_at,
+            kind: MessageKind::Message,
+            options: Vec::new(),
+        };
+        store.insert_message(&post, None).await.unwrap();
+        let reminder = turn_reminder_message(session.session.id, project, post_at);
+        assert!(
+            store
+                .insert_autonomy_turn_reminder(
+                    session.session.id,
+                    busy_since,
+                    post_at,
+                    15,
+                    &[task.id],
+                    &reminder
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+);
+
+store_matrix!(
+    turn_reminder_is_once_per_turn_and_cooldown_limited,
+    |store: Arc<dyn Store>| async move {
+        let session = session(&store).await;
+        let id = session.session.id;
+        let project = session.project.as_ref().unwrap().id;
+        let task = insert(&store, project, "reminder task", true).await;
+        claim(&store, &session, task.id, T0).await;
+        let busy1 = T0 + Duration::seconds(1);
+        let first = turn_reminder_message(id, project, busy1);
+        assert!(
+            store
+                .insert_autonomy_turn_reminder(id, busy1, busy1, 15, &[task.id], &first)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let repeated = turn_reminder_message(id, project, busy1 + Duration::minutes(1));
+        assert!(
+            store
+                .insert_autonomy_turn_reminder(
+                    id,
+                    busy1,
+                    busy1 + Duration::minutes(1),
+                    15,
+                    &[task.id],
+                    &repeated
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let busy2 = busy1 + Duration::minutes(10);
+        let rate_limited = turn_reminder_message(id, project, busy2);
+        assert!(
+            store
+                .insert_autonomy_turn_reminder(id, busy2, busy2, 15, &[task.id], &rate_limited)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let busy3 = busy1 + Duration::minutes(15);
+        let after_cooldown = turn_reminder_message(id, project, busy3);
+        assert!(
+            store
+                .insert_autonomy_turn_reminder(id, busy3, busy3, 15, &[task.id], &after_cooldown)
+                .await
+                .unwrap()
+                .is_some()
         );
     }
 );

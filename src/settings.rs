@@ -318,7 +318,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 68] = [
+pub static KEYS: [KeySpec; 70] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -868,6 +868,24 @@ pub static KEYS: [KeySpec; 68] = [
         per_project: true,
         enforced: true,
         default: || json!(3),
+    },
+    KeySpec {
+        key: "work.autonomy_reminder_minutes",
+        label: "Autonomy turn reminder cooldown",
+        help: "Minimum minutes between end-of-turn reminders for a session.",
+        kind: Kind::Int { min: 1, max: 240 },
+        per_project: true,
+        enforced: true,
+        default: || json!(15),
+    },
+    KeySpec {
+        key: "work.autonomy_busy_minutes",
+        label: "Autonomy busy silence",
+        help: "Minutes without tool activity before a busy session gets an informational hint.",
+        kind: Kind::Int { min: 1, max: 240 },
+        per_project: true,
+        enforced: true,
+        default: || json!(15),
     },
     KeySpec {
         key: "work.autonomy_limit_percent",
@@ -1951,6 +1969,8 @@ pub struct AutonomySettings {
     pub mode: &'static str,
     pub idle_minutes: u32,
     pub max_nudges: u32,
+    pub reminder_minutes: u32,
+    pub busy_minutes: u32,
     pub limit_percent: u32,
     /// Whole US dollars a day for API-key sessions.
     pub daily_budget_usd: u32,
@@ -2352,6 +2372,8 @@ impl Effective {
                 .unwrap_or("off"),
             idle_minutes: int("work.autonomy_idle_minutes", 15),
             max_nudges: int("work.autonomy_max_nudges", 3),
+            reminder_minutes: int("work.autonomy_reminder_minutes", 15),
+            busy_minutes: int("work.autonomy_busy_minutes", 15),
             limit_percent: int("work.autonomy_limit_percent", 80),
             daily_budget_usd: int("work.autonomy_daily_budget", 20),
         }
@@ -3540,6 +3562,8 @@ mod tests {
         };
         range("work.autonomy_idle_minutes", 5, 240);
         range("work.autonomy_max_nudges", 1, 10);
+        range("work.autonomy_reminder_minutes", 1, 240);
+        range("work.autonomy_busy_minutes", 1, 240);
         range("work.autonomy_limit_percent", 50, 100);
         range("work.autonomy_daily_budget", 1, 10000);
         range("work.autonomy_daily_budget_all", 0, 100000);
@@ -3558,6 +3582,8 @@ mod tests {
             "work.autonomy",
             "work.autonomy_idle_minutes",
             "work.autonomy_max_nudges",
+            "work.autonomy_reminder_minutes",
+            "work.autonomy_busy_minutes",
             "work.autonomy_limit_percent",
             "work.autonomy_daily_budget",
             "work.autonomy_daily_budget_all",
@@ -3577,6 +3603,8 @@ mod tests {
             "work.autonomy",
             "work.autonomy_idle_minutes",
             "work.autonomy_max_nudges",
+            "work.autonomy_reminder_minutes",
+            "work.autonomy_busy_minutes",
             "work.autonomy_limit_percent",
             "work.autonomy_daily_budget",
         ] {
@@ -3601,6 +3629,8 @@ mod tests {
                 mode: "off",
                 idle_minutes: 15,
                 max_nudges: 3,
+                reminder_minutes: 15,
+                busy_minutes: 15,
                 limit_percent: 80,
                 daily_budget_usd: 20,
             }
@@ -3610,6 +3640,8 @@ mod tests {
             row("work.autonomy", json!("chain")),
             row("work.autonomy_idle_minutes", json!(30)),
             row("work.autonomy_max_nudges", json!(5)),
+            row("work.autonomy_reminder_minutes", json!(20)),
+            row("work.autonomy_busy_minutes", json!(25)),
             row("work.autonomy_limit_percent", json!(90)),
             row("work.autonomy_daily_budget", json!(7)),
             row("work.autonomy_daily_budget_all", json!(40)),
@@ -3622,6 +3654,8 @@ mod tests {
                 mode: "resume",
                 idle_minutes: 30,
                 max_nudges: 5,
+                reminder_minutes: 20,
+                busy_minutes: 25,
                 limit_percent: 90,
                 daily_budget_usd: 7,
             }

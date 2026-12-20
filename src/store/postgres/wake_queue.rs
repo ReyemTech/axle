@@ -5,7 +5,9 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::domain::{Agent, Session, SessionId, Task, TaskId, TurnState, WakeChannel, WakeTrigger};
-use crate::store::{OrphanAdoption, PendingWake, Reservation, StoreError, StoreResult};
+use crate::store::{
+    OrphanAdoption, PendingWake, Reservation, StoreError, StoreResult, TurnReportOutcome,
+};
 
 use super::PostgresStore;
 use super::common::{agent_from, begin, parse_text, session_from, task_from, task_lock};
@@ -155,12 +157,12 @@ impl PostgresStore {
         channel: Option<WakeChannel>,
         reported_at: Option<OffsetDateTime>,
         now: OffsetDateTime,
-    ) -> StoreResult<Option<SessionId>> {
+    ) -> StoreResult<TurnReportOutcome> {
         // One statement: the locked row read and both writes (the channel always applies;
         // the turn only when not older than the stored report, which is the guard). Each
         // round trip counts here, since bridges and hooks report turns all the time.
         let mut tx = begin(&self.db).await?;
-        let cleared: Option<bool> = sqlx::query_scalar(
+        let result: Option<(bool, bool, Option<OffsetDateTime>)> = sqlx::query_as(
             "WITH old AS (
                  SELECT id, turn_state, turn_state_at, turn_reported_at, wake_until,
                         ($1::text IS NOT NULL
@@ -182,7 +184,7 @@ impl PostgresStore {
                                       THEN NULL ELSE old.wake_until END
                FROM old
               WHERE s.id = old.id
-          RETURNING old.applies AND old.busy",
+          RETURNING old.applies AND old.busy, old.applies AND old.turn_state = 'busy', old.turn_state_at",
         )
         .bind(state.map(|s| s.as_str()))
         .bind(now)
@@ -191,9 +193,14 @@ impl PostgresStore {
         .bind(session.as_uuid())
         .fetch_optional(&mut *tx)
         .await?;
-        let cleared = cleared.ok_or(StoreError::NotFound("session"))?;
+        let (cleared, was_busy, busy_since) = result.ok_or(StoreError::NotFound("session"))?;
         tx.commit().await?;
-        Ok(cleared.then_some(session))
+        Ok(TurnReportOutcome {
+            cleared_reservation: cleared,
+            busy_since: (state == Some(TurnState::Idle) && was_busy)
+                .then_some(busy_since)
+                .flatten(),
+        })
     }
 
     pub(super) async fn reserve_session(&self, r: &Reservation) -> StoreResult<bool> {

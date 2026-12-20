@@ -745,6 +745,12 @@ decisions lead [Home](#home), and it is shown in full on the [Needs you page](#t
 by kind; within a kind, higher priority first, then oldest. The line appears only when
 something waits, and its total is the top bar's "need you" count.
 
+When autonomy is enabled, a task held by a session that remains busy without tool activity
+past `work.autonomy_busy_minutes` can show a **Busy without activity** hint. It clears as
+soon as the session reports idle or makes another tool call, and is suppressed while that
+session has an active delegation. This hint is informational: it does not change task state,
+send a wake, or count toward the usual autonomy nudges.
+
 ### The strip
 
 On the board, Needs you is one line: the total, then each kind counted in

@@ -978,10 +978,32 @@ impl Store for PausingStore {
         channel: Option<WakeChannel>,
         reported_at: Option<OffsetDateTime>,
         now: OffsetDateTime,
-    ) -> StoreResult<Option<SessionId>> {
+    ) -> StoreResult<axle::store::TurnReportOutcome> {
         self.before("report_turn_at").await;
         self.inner
             .report_turn_at(session, state, channel, reported_at, now)
+            .await
+    }
+
+    async fn insert_autonomy_turn_reminder(
+        &self,
+        session: SessionId,
+        busy_since: OffsetDateTime,
+        now: OffsetDateTime,
+        cooldown_minutes: u32,
+        candidates: &[TaskId],
+        message: &Message,
+    ) -> StoreResult<Option<Message>> {
+        self.before("insert_autonomy_turn_reminder").await;
+        self.inner
+            .insert_autonomy_turn_reminder(
+                session,
+                busy_since,
+                now,
+                cooldown_minutes,
+                candidates,
+                message,
+            )
             .await
     }
 
