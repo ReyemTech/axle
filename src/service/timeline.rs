@@ -9,7 +9,7 @@ use serde::Serialize;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::domain::{Task, TaskId, short_id};
+use crate::domain::{ProjectId, Task, TaskId, short_id};
 use crate::store::{SpanLane, SpanPage, Store, StoreResult, TaskSpan};
 
 /// Spans on a page when the caller does not ask for a number, and the most it may ask.
@@ -23,6 +23,9 @@ pub const TREE_MAX: usize = 200;
 pub struct TimelineRequest {
     /// Also the descendants' spans (at any depth).
     pub rollup: bool,
+    /// Only descendants homed in this project (and nothing below one that is not): an agent
+    /// session reads its own project's work. `None` (the owner) reads every descendant.
+    pub project: Option<ProjectId>,
     /// Only these lanes; empty is every lane.
     pub lanes: Vec<SpanLane>,
     pub since: Option<OffsetDateTime>,
@@ -48,7 +51,8 @@ impl std::str::FromStr for Cursor {
     fn from_str(s: &str) -> Result<Self, ()> {
         let (micros, id) = s.split_once('.').ok_or(())?;
         let micros: i128 = micros.parse().map_err(|_| ())?;
-        let at = OffsetDateTime::from_unix_timestamp_nanos(micros * 1000).map_err(|_| ())?;
+        let at = OffsetDateTime::from_unix_timestamp_nanos(micros.checked_mul(1000).ok_or(())?)
+            .map_err(|_| ())?;
         Ok(Cursor(at, id.parse().map_err(|_| ())?))
     }
 }
@@ -139,7 +143,7 @@ pub async fn read(
                 .collect();
             let mut next = Vec::new();
             for child in store.children_of(&level).await? {
-                if !seen.insert(child.id) {
+                if req.project.is_some_and(|p| p != child.project_id) || !seen.insert(child.id) {
                     continue;
                 }
                 if tasks.len() == TREE_MAX {
@@ -248,6 +252,8 @@ mod tests {
         assert_eq!(c.to_string().parse::<Cursor>(), Ok(c));
         assert!("nope".parse::<Cursor>().is_err());
         assert!("12.not-a-uuid".parse::<Cursor>().is_err());
+        let huge = format!("{}.{}", i128::MAX, Uuid::nil());
+        assert!(huge.parse::<Cursor>().is_err());
     }
 
     #[test]

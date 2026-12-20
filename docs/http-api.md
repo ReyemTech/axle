@@ -714,7 +714,7 @@ outside the session's home project, or none, answers `404`.
 
 | Query | Notes |
 |---|---|
-| `rollup` | `false` reads only this task; default `true` adds its descendants (at most 200 tasks, `tree_truncated` says when more were left out). |
+| `rollup` | `false` reads only this task; default `true` adds its descendants homed in the session's project (at most 200 tasks, `tree_truncated` says when more were left out). A subtask in another project, and everything below it, is left out. |
 | `lane` | Comma-separated lanes: `owner`, `agent`, `ci`, `review`, `delivery`, `delegation`, `push`. Unknown: `400`. |
 | `since`, `until` | RFC 3339. Only spans live or ended at or after `since`, and started at or before `until`. |
 | `limit` | Spans per page; default 200, clamped to 1–500. |

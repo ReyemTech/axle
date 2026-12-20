@@ -412,6 +412,7 @@ async fn task_timeline(
     };
     let req = TimelineRequest {
         rollup: q.rollup.unwrap_or(true),
+        project: Some(project),
         lanes,
         since: q.since,
         until: q.until,

@@ -4176,6 +4176,25 @@ async fn task_timeline_rolls_up_descendants_in_the_session_project() {
         .create(Caller::Human, new(project_b, "Elsewhere", None))
         .await
         .unwrap();
+    // A parent spanning both projects, with a subtask in each.
+    let spanning = tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                extra_projects: vec![project_b],
+                ..new(project_a, "Shared epic", None)
+            },
+        )
+        .await
+        .unwrap();
+    let ours = tasks
+        .create(Caller::Human, new(project_a, "Ours", Some(spanning.id)))
+        .await
+        .unwrap();
+    let theirs = tasks
+        .create(Caller::Human, new(project_b, "Theirs", Some(spanning.id)))
+        .await
+        .unwrap();
     let me = IdentityService::load(&*app.state.store, session_a)
         .await
         .unwrap()
@@ -4218,6 +4237,23 @@ async fn task_timeline_rolls_up_descendants_in_the_session_project() {
             .await;
         assert_eq!(rest["spans"].as_array().unwrap().len(), spans.len() - 1);
     }
+
+    // A subtask in another project is left out of the rollup.
+    let (status, shared) = app
+        .get(
+            &token,
+            &format!("/v1/tasks/{}/timeline?session={session_a}", spanning.id),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{shared}");
+    let ids: Vec<&Value> = shared["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| &t["id"])
+        .collect();
+    assert!(ids.contains(&&json!(ours.id)), "{ids:?}");
+    assert!(!ids.contains(&&json!(theirs.id)), "{ids:?}");
 
     // Another project's task, or none, is not found.
     for id in [foreign.id, TaskId::new()] {
