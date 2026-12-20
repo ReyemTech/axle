@@ -7,6 +7,64 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.2.16](https://github.com/ReyemTech/axle/compare/v0.2.15...v0.2.16) - 2026-12-20
+
+### Added
+
+- knowledge — rename findings and add project docs
+- task backlog with plan-only claims and Start
+- label pull requests that auto-merge merges or the queue drops
+- *(autonomy)* nudge silent task turns
+- follow-up tasks are created without a new-task wake
+- chat view for conversations with agents
+- *(usage)* warn agents at budget thresholds
+- task_spans table and span writers for the task timeline
+- *(bridge)* deliver urgent inbox notices
+- warn or refuse task_claim next over the subscription limit; stagger new-task wakes by headroom
+- *(store)* standing_jobs table and store methods
+- say on the routed event when subscription headroom picked the session
+- route plain wakes by subscription headroom through a shared capacity module
+- work.schedules setting with presets or 5-field cron and a pure due_slot
+
+### Fixed
+
+- find a doc by its exact name, and name the old server's tool in the hook pointer
+- *(findings)* cap implicit path context
+- rank a shared backlog task within the section it was ranked in
+- backlog tasks are live, Start skips plan-only subtrees, and the Backlog page keeps started epics and spanned tasks
+- refuse work requests under a backlog or plan-only parent
+- nothing starts under a task being planned only; lock backlog moves on Postgres
+- guard the backlog invariant in the store and park subtasks of plan-only tasks
+- a head's own review round overrides a carried review
+- auto-merge re-queues a PR after a rebase-only push
+- keep the auto-merged label through same-pass and pending merges
+- update purge order length after rebase
+- finish reminder scoped catalog updates
+- complete turn reminder CI coverage
+- scope turn reminders and busy silence controls
+- *(autonomy)* resolve reminder compile errors
+- resolve usage warning CI failures
+- route usage warnings by session header
+- fit chat to the viewport, space state marks, plain previews
+- scope usage warnings to caller billing
+- resolve usage warning CI errors
+- refuse a re-requested review round after a newer push
+- open a re-requested review round only once its post succeeds
+- *(bridge)* skip mail-hook harnesses
+- *(bridge)* resolve notice compilation errors
+- skip the routing lock when a session has no deferred wakes
+- decide the new-task stagger under the task's routing lock
+- *(store)* keep standing job names unique across a folded project
+- edit work.schedules as named groups instead of raw JSON
+- accept cron schedules whose slots are years apart
+
+### Other
+
+- Merge pull request #639 from ReyemTech/axl-b804555d
+- Merge pull request #638 from ReyemTech/axl-ea6cffdb
+- format rebased store imports
+- Merge pull request #637 from ReyemTech/axl-ad00049f
+
 ## [0.2.15](https://github.com/ReyemTech/axle/compare/v0.2.14...v0.2.15) - 2026-12-19
 
 ### Added
