@@ -83,8 +83,11 @@ pub async fn read_file(
         path,
         commit
     );
+    // The API wraps base64 file bytes in JSON, so allow for 2x encoding and metadata
+    // while still bounding the response before it is buffered.
+    let response_limit = max_bytes.saturating_mul(2).saturating_add(4096);
     let (content, _) = transport
-        .rest_get_public::<ContentResponse>(repo, &url)
+        .rest_get_public_bounded::<ContentResponse>(repo, &url, response_limit)
         .await?;
     if content.encoding != "base64" || content.size > max_bytes as u64 {
         return Err(query_error(
@@ -120,8 +123,11 @@ pub async fn list_tree(
         segment(&repo.name),
         commit
     );
+    // Bound JSON size along with entry count; a malicious or malformed tree must not
+    // be fully buffered before its advertised entry limit is checked.
+    let response_limit = max_entries.saturating_mul(2048).saturating_add(4096);
     let (tree, _) = transport
-        .rest_get_public::<TreeResponse>(repo, &url)
+        .rest_get_public_bounded::<TreeResponse>(repo, &url, response_limit)
         .await?;
     if tree.truncated || tree.tree.len() > max_entries {
         return Err(query_error(
@@ -184,6 +190,12 @@ mod tests {
                         body
                     );
                     let _ = socket.write_all(response.as_bytes()).await;
+                } else if path.contains("oversized") {
+                    let body = "x".repeat(128);
+                    let head = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n";
+                    let chunk = format!("{:x}\r\n{}\r\n0\r\n\r\n", body.len(), body);
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(chunk.as_bytes()).await;
                 } else {
                     let body = r#"{"sha":"blob","encoding":"base64","content":"YWJj","size":3}"#;
                     let response = format!(
@@ -209,6 +221,12 @@ mod tests {
             name: "repo".into(),
         };
         let commit = "a".repeat(40);
+        assert!(
+            transport
+                .rest_get_public_bounded::<serde_json::Value>(&repo, "/oversized", 16)
+                .await
+                .is_err()
+        );
         let first = read_file(&transport, &repo, &commit, "small", 3)
             .await
             .unwrap();

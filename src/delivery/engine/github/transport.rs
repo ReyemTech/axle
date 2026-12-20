@@ -584,9 +584,44 @@ impl Transport {
         repo: &RepoRef,
         path_and_query: &str,
     ) -> Result<(T, Option<u32>), ObserveError> {
-        match self.rest_get(repo, path_and_query).await {
+        self.rest_get_public_bounded_inner(repo, path_and_query, None)
+            .await
+    }
+
+    /// Reads a public resource while limiting the response body before it is buffered.
+    pub async fn rest_get_public_bounded<T: DeserializeOwned>(
+        &self,
+        repo: &RepoRef,
+        path_and_query: &str,
+        max_body_bytes: usize,
+    ) -> Result<(T, Option<u32>), ObserveError> {
+        self.rest_get_public_bounded_inner(repo, path_and_query, Some(max_body_bytes))
+            .await
+    }
+
+    async fn rest_get_public_bounded_inner<T: DeserializeOwned>(
+        &self,
+        repo: &RepoRef,
+        path_and_query: &str,
+        max_body_bytes: Option<usize>,
+    ) -> Result<(T, Option<u32>), ObserveError> {
+        let url = format!("{}{}", self.api_url, path_and_query);
+        match self
+            .send(repo, Api::Rest, Some(&url), max_body_bytes, |http| {
+                http.get(&url)
+                    .header("X-GitHub-Api-Version", REST_API_VERSION)
+            })
+            .await
+        {
+            Ok((headers, bytes, _reservation)) => {
+                let next = headers
+                    .get(LINK)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(next_page);
+                let body = serde_json::from_slice(&bytes).map_err(|_| ObserveError::Decode)?;
+                Ok((body, next))
+            }
             Err(ObserveError::NoCredential) => {
-                let url = format!("{}{}", self.api_url, path_and_query);
                 let key = ("anonymous".to_string(), url.clone());
                 let cached = self
                     .etags
@@ -611,6 +646,9 @@ impl Transport {
                 if status == reqwest::StatusCode::NOT_MODIFIED
                     && let Some(c) = cached
                 {
+                    if max_body_bytes.is_some_and(|max| c.body.len() > max) {
+                        return Err(ObserveError::Decode);
+                    }
                     let next = c
                         .link
                         .as_ref()
@@ -619,10 +657,32 @@ impl Transport {
                     let body = serde_json::from_slice(&c.body).map_err(|_| ObserveError::Decode)?;
                     return Ok((body, next));
                 }
-                let bytes = response
-                    .bytes()
-                    .await
-                    .map_err(|_| ObserveError::Transient("request failed".into()))?;
+                let mut response = response;
+                let bytes = if let Some(max) = max_body_bytes {
+                    if response
+                        .content_length()
+                        .is_some_and(|size| size > max as u64)
+                    {
+                        return Err(ObserveError::Decode);
+                    }
+                    let mut body = Vec::new();
+                    while let Some(chunk) = response
+                        .chunk()
+                        .await
+                        .map_err(|_| ObserveError::Transient("response body failed".into()))?
+                    {
+                        if body.len().saturating_add(chunk.len()) > max {
+                            return Err(ObserveError::Decode);
+                        }
+                        body.extend_from_slice(&chunk);
+                    }
+                    bytes::Bytes::from(body)
+                } else {
+                    response
+                        .bytes()
+                        .await
+                        .map_err(|_| ObserveError::Transient("response body failed".into()))?
+                };
                 if !status.is_success() {
                     return Err(classify(
                         status.as_u16(),
@@ -648,7 +708,7 @@ impl Transport {
                 let body = serde_json::from_slice(&bytes).map_err(|_| ObserveError::Decode)?;
                 Ok((body, next))
             }
-            other => other,
+            Err(error) => Err(error),
         }
     }
 

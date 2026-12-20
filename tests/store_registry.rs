@@ -49,6 +49,12 @@ store_matrix!(
             })
             .await
             .unwrap();
+        assert!(
+            store
+                .decide_pending_change(pending.id, "open", "owner", now)
+                .await
+                .is_err()
+        );
         let decided = store
             .decide_pending_change(pending.id, "approved", "owner", now)
             .await
