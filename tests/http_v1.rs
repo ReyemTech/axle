@@ -5,7 +5,7 @@ use crate::common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axle::clock::TestClock;
+use axle::clock::{Clock, TestClock};
 use axle::config::ServerConfig;
 use axle::domain::{
     Actor, Address, AgentId, Importance, Priority, ProjectId, RequestState, SessionId,
