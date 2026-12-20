@@ -744,7 +744,7 @@ async fn store_calls_per_route() {
     // Busy-silence cards add three constant reads to the shared top bar: held tasks, live
     // sessions, and open delegations.
     budget("activity", &activity, 35);
-    budget("activity, all messages", &activity_all, 32);
+    budget("activity, all messages", &activity_all, 35);
     // The cross-replica event relay adds one outbox page read on each request.
     budget("activity, finished", &finished, 29);
     budget("activity, boosted", &activity_boosted, 7);
