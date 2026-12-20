@@ -613,6 +613,48 @@ pub const TABLES: &[TableSpec] = &[
         ),
     },
     TableSpec {
+        name: "config_snapshots",
+        decision: Decision::Skipped(
+            "registry snapshots are tied to a forge commit and are refreshed from the source",
+        ),
+    },
+    TableSpec {
+        name: "config_blobs",
+        decision: Decision::Skipped(
+            "content-addressed config blobs are re-fetched with their registry snapshots",
+        ),
+    },
+    TableSpec {
+        name: "snapshot_files",
+        decision: Decision::Skipped(
+            "snapshot file links are recreated when registry snapshots are refreshed",
+        ),
+    },
+    TableSpec {
+        name: "pending_changes",
+        decision: Decision::Skipped(
+            "pending config reviews are local to the source server and require fresh review",
+        ),
+    },
+    TableSpec {
+        name: "extension_registries",
+        decision: Decision::Skipped(
+            "registry subscriptions are explicitly re-established on the target server",
+        ),
+    },
+    TableSpec {
+        name: "extension_approvals",
+        decision: Decision::Skipped(
+            "extension approvals are local trust decisions and must be reviewed on the target",
+        ),
+    },
+    TableSpec {
+        name: "extension_audit",
+        decision: Decision::Skipped(
+            "extension audit records belong to the source server's local trust history",
+        ),
+    },
+    TableSpec {
         name: "review_jobs",
         decision: Decision::Skipped(
             "queued and leased local reviews; the poller queues a job again for any head \

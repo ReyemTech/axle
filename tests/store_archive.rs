@@ -1040,7 +1040,9 @@ async fn check_backfill(raw: &RawDb) {
          'ui_sessions', 'rate_buckets', 'admin_grants', 'engine_patch_drift', \
          'project_task_sources', 'external_refs', 'task_source_effects', \
          'task_branch_hunks', 'pr_gone', 'project_findings', 'project_finding_events', \
-         'standing_jobs', 'task_spans', 'turn_reminders'";
+         'standing_jobs', 'task_spans', 'turn_reminders', 'config_snapshots', 'config_blobs', \
+         'snapshot_files', 'pending_changes', 'extension_registries', 'extension_approvals', \
+         'extension_audit'";
     let scope = raw
         .text("SELECT CAST(id AS TEXT) FROM scopes WHERE name = 'default'")
         .await;
@@ -1059,7 +1061,7 @@ async fn check_backfill(raw: &RawDb) {
         ))
         .await
     };
-    assert_eq!(tables.len(), 45, "{tables:?}");
+    assert_eq!(tables.len(), 53, "{tables:?}");
     // Process observations start with the first poll under the new schema.
     assert!(tables.iter().any(|t| t == "process_observations"));
     assert_eq!(
