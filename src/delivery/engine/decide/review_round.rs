@@ -302,10 +302,19 @@ pub fn carry_holds(m: &EngineMark, s: &PrSnapshot) -> bool {
 
 /// The review carried forward to `s`'s head by a rebase-only push (`record_review_carry`):
 /// the mark that names the head as reviewed and still holds (`carry_holds`), a `CARRY_MARK`
-/// or the old poller's reviewed-head mark. Auto-complete counts it as a review; auto-merge
-/// also needs a clean round on the head it came from (`CARRIED_FROM`).
-pub fn carried_to<'a>(s: &PrSnapshot, marks: &'a [EngineMark]) -> Option<&'a EngineMark> {
+/// or the old poller's reviewed-head mark. It counts only while the head has no round of its
+/// own in `rounds`: once the reviewer reviewed the head, that round decides, clean or not.
+/// Auto-complete counts it as a review; auto-merge also needs a clean round on the head it
+/// came from (`CARRIED_FROM`).
+pub fn carried_to<'a>(
+    s: &PrSnapshot,
+    marks: &'a [EngineMark],
+    rounds: &[Round],
+) -> Option<&'a EngineMark> {
     let head = s.change.head_sha.as_str();
+    if reviewed(rounds, head) {
+        return None;
+    }
     marks
         .iter()
         .filter(|m| carry_holds(m, s))

@@ -150,7 +150,7 @@ pub fn unclean(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Optio
         return Some(format!("a review request on PR #{n} is not answered yet"));
     }
     // A review carried forward to this head (a rebase-only push after a reviewed head).
-    let carried = super::review_round::carried_to(s, marks).is_some();
+    let carried = super::review_round::carried_to(s, marks, &rounds).is_some();
     let author = s.change.author.as_ref().map(|a| a.login.as_str());
     let by_review = s.reviews.items.iter().any(|r| {
         matches!(r.verdict, Verdict::Approved | Verdict::Commented)

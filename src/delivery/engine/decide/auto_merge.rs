@@ -1127,8 +1127,8 @@ fn registered_run(s: &PrSnapshot, prefix: &[i64], ctx: &RuleContext) -> bool {
 
 /// The reviewer's clean review that proves `s`'s head (gate 4), in words, and whether it was
 /// carried: a clean round on the head, or a clean round carried to it by a
-/// rebase-only push (the same patch, `review_round::carried_to`, as auto-complete reads it).
-/// `None` when there is neither.
+/// rebase-only push (the same patch, `review_round::carried_to`, as auto-complete reads it)
+/// while the head has no round of its own. `None` when there is neither.
 fn clean_review(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Option<(String, bool)> {
     let name = ctx.reviewer.name();
     let rounds = ctx.reviewer.rounds(s);
@@ -1141,7 +1141,7 @@ fn clean_review(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Opti
     if let Some(r) = clean_on(&s.change.head_sha) {
         return Some((format!("clean {name} round on {}", short(&r.sha)), false));
     }
-    let from = super::review_round::carried_to(s, marks)?
+    let from = super::review_round::carried_to(s, marks, &rounds)?
         .detail
         .get(super::review_round::CARRIED_FROM)?
         .as_str()?;
@@ -1675,6 +1675,24 @@ mod tests {
         fails(
             gate_of(&dirty, &with_carry, &task, &am(Mode::Shadow, &dirty)),
             "no clean Codex review",
+        );
+        // The reviewer then reviews the rebased head itself with findings, and no thread is left
+        // open (as after resolving them): that round decides, not the older carried clean one.
+        let mut reviewed_here = s.clone();
+        reviewed_here.reviews.items.push(review(
+            codex(),
+            new,
+            Some(1),
+            AT + time::Duration::minutes(5),
+        ));
+        fails(
+            gate_of(
+                &reviewed_here,
+                &with_carry,
+                &task,
+                &am(Mode::Shadow, &reviewed_here),
+            ),
+            "no clean Codex review on head ccccccc",
         );
         // A push that also changes the patch carries nothing, and a carry recorded for the
         // old patch no longer holds: it waits for a new clean round.
