@@ -81,7 +81,7 @@ async fn live_claim(
     Ok(req)
 }
 
-fn event_from(row: &SqliteRow) -> StoreResult<TaskEvent> {
+pub(super) fn event_from(row: &SqliteRow) -> StoreResult<TaskEvent> {
     let payload: Option<&str> = row.try_get("payload")?;
     Ok(TaskEvent {
         id: uuid_of(row.try_get("id")?)?,

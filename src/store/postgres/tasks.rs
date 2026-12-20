@@ -67,7 +67,7 @@ fn rfc3339(t: OffsetDateTime) -> String {
         .expect("timestamp formats")
 }
 
-fn event_from(row: &PgRow) -> StoreResult<TaskEvent> {
+pub(super) fn event_from(row: &PgRow) -> StoreResult<TaskEvent> {
     let payload: Option<&str> = row.try_get("payload")?;
     Ok(TaskEvent {
         id: row.try_get("id")?,

@@ -37,6 +37,7 @@ async fn axl_serve_starts_what_it_started_before() {
             "subscriber:settings-cache",
             "job:findings-embeddings",
             "job:lifecycle-stalls",
+            "job:task-spans-backfill",
             "task:leader"
         ]
     );
@@ -53,6 +54,7 @@ async fn with_a_secret_key_the_app_check_and_webhook_prune_run_too() {
             "job:forge-webhook-prune",
             "job:findings-embeddings",
             "job:lifecycle-stalls",
+            "job:task-spans-backfill",
             "task:metrics",
             "task:leader",
         ]

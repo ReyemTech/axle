@@ -2424,6 +2424,15 @@ pub trait Store: Send + Sync {
     /// Up to `q.limit` spans of `q.tasks` matching its filters, newest start first (ties by
     /// id, descending): a page of history, the next older one from its last span.
     async fn task_spans_page(&self, q: &SpanPage<'_>) -> StoreResult<Vec<TaskSpan>>;
+    /// Rebuilds from history the spans of up to `limit` more tasks (oldest first, from the
+    /// stored progress; tasks sharing the last one's `created_at` join the batch), each in
+    /// its own transaction, and records the progress at `now`. Idempotent: a span is written
+    /// once by its `ref`. Once every task was read it records that and does nothing more.
+    async fn backfill_task_spans(
+        &self,
+        limit: u32,
+        now: OffsetDateTime,
+    ) -> StoreResult<SpanBackfill>;
 
     // ---- metrics (scrape-time gauges; see `store::metrics`) ----
 
