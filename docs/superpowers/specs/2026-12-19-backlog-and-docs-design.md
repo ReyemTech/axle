@@ -748,52 +748,51 @@ version.
 
 ## PR breakdown
 
-Each PR is mergeable on its own and useful without the next.
+Condensed at the owner's request (2026-12-20) so the work builds faster: two feature PRs that
+run **in parallel** (they touch different areas), then the later contract step. Each is
+mergeable on its own.
 
-0. **Knowledge rename** (`refactor`). Part 0, and nothing else: new tool names with two
-   listed aliases, `/v1/knowledge` with the old route as an alias, the settings and
-   environment fallbacks, the chart setting both names, the UI area name, the installed text
-   and its fixtures, the module renames, the docs. No migration, no behaviour change. Tests:
-   the alias list and its dispatch; an old settings row and an old environment name are
-   read, and the new one wins; the hook's `404` fallback; `tests/helm.sh`.
+A. **Knowledge** (`feat`). Part 0 and Part 2 together, since both rewrite the same findings
+   modules and a separate rename PR would churn them twice:
+   - the rename: new tool names with two listed aliases, `/v1/knowledge` with the old route
+     as an alias, settings and environment fallbacks, the chart setting both names, the UI
+     area name, installed text and fixtures, module renames;
+   - docs: `FindingKind::Doc` and its rules (key, cap, no staleness, unchanged post,
+     title-only lists, embedding input), `knowledge_get`, `project` on the reads, the Docs
+     section, the doc page;
+   - `docs/roadmaps.md` (the import notes).
+   Its one migration widens the `project_findings.kind` CHECK (a SQLite rebuild, marked
+   `-- axl:rebuild`). Tests: the alias list and dispatch; old settings and env names read,
+   new wins; the hook's `404` fallback; `tests/helm.sh`; store-matrix tests for the fold, the
+   unchanged post, versions and the body-less list; `whoami` and the default list never
+   carry a doc.
 
-1. **Backlog status and gates** (`feat`). Both rebuild migrations and `tasks.plan_only`;
-   `TaskStatus::Backlog`; `task_create { backlog }`; the inherit and move rules;
-   `ClaimOutcome::InBacklog`; the `plan_only` claim rule and the plan-only approval;
-   Plan this, Start (task and epic) and Move to backlog as `TaskService` methods; `task_list`
-   and `StatusParam`; rank and priority on backlog tasks; events `plan_requested`, `started`,
-   `backlogged`. Minimal UI so the status is not a hole: the status word and labels, and
-   **Plan this**, **Start** and **Move to backlog** on the task page. Store-matrix tests:
-   one test that drives a backlog task past every hand-out path (claim by id, `next`,
-   `claimable_tasks`, `queue_due`, `list_queued`, the reservation guard,
-   `autonomy_open_tasks`, an unblock) and sees nothing; Plan this → claim → approve ends in
-   `backlog` with plan state `approved` and no owner; a `plan_only` task cannot reach
-   `claimed`; approving a plan-only task's plan never leaves it `open` or `claimed`, for
-   every state the approval can meet (plan submitted, resubmitted after changes, the planner's
-   session ended); Start with an approved plan claims straight to `claimed`; Start on an epic;
-   Start on a child lifts its ancestors; the rebuild keeps every row.
-2. **Backlog UI** (`feat`). `/ui/backlog`, the nav item and its count in `Pulse`, ranking,
-   the epic rows, the New task checkbox, the Plan only marks on the board and Needs you.
-   UI tests in `tests/ui/backlog.rs`; the board-reads-no-backlog test; `bench_ui` updated.
-3. **Docs** (`feat`). `FindingKind::Doc` and its rules (key, cap, no staleness, unchanged
-   post, title-only lists, embedding input); `knowledge_get`; `project` on the reads;
-   `tasks.docs` with `task_create`/`task_update`/`task_get`; the Docs section, the doc page
-   and the task page row. Store-matrix tests for the fold, the unchanged post, versions and
-   the body-less list; a test that `whoami`'s summary and the default list never carry a
-   doc.
-4. **Roadmap notes** (`docs`). `docs/roadmaps.md`, then the `mcp-canada` import as its own
-   Axle task.
-5. **Remove the old names** (`refactor!`, a contract step). At least one release after
-   PR 0's release, and after every agent machine has run `axl upgrade`: the two alias tools,
-   the `/v1/findings` routes, the hook's fallback, the old settings keys (their fallback
-   read, and a migration that deletes their leftover rows, marked `-- axl:contract` with
-   `contract` in its file name), the old environment names in the binary and the chart.
-   The tool count test goes to 26.
+B. **Backlog** (`feat`). Part 1 whole, plus follow-ups landing in the backlog:
+   - the `tasks` rebuild migration and `tasks.plan_only`, `tasks.docs`; `TaskStatus::Backlog`;
+     `task_create { backlog }`; the inherit and move rules; `ClaimOutcome::InBacklog`; the
+     `plan_only` claim rule and plan-only approval; Plan this, Start (task and epic) and Move
+     to backlog; `task_list` and `StatusParam`; rank and priority; the events;
+   - **follow-ups** from `task_complete { followups }` are created in `backlog` (option D;
+     replaces the "created open, not announced" interim from axl-3b2d286f);
+   - the UI: `/ui/backlog`, the nav item and its `Pulse` count, ranking, epic rows, the New
+     task checkbox, the Plan only marks on the board and Needs you, the task-page buttons
+     and the doc-links row (names only until A is in);
+   - every store-matrix test listed under Part 1 (no hand-out path sees a backlog task;
+     plan approval never leaves a plan-only task `open` or `claimed`; Start with an approved
+     plan claims straight to `claimed`; epics; the rebuild keeps every row), UI tests in
+     `tests/ui/backlog.rs`, the board-reads-no-backlog test, `bench_ui`.
 
-Order: 0, 1, 2, 3, 4, then 5 a release later. PR 0 touches the findings modules and PR 1
-the task modules, so they can be built in parallel, but PR 0 merges first so PR 3 builds on
-the new names. PR 2 needs PR 1. PR 3 needs PR 0 and PR 1's `CHECK` widening, and is otherwise independent of
-1 and 2 (the Backlog page shows doc names once both are in). PR 4 needs 1 and 3 deployed.
+C. **Remove the old names** (`refactor!`, a contract step). At least one release after A's
+   release, once the agent list shows no old clients: the two alias tools, the
+   `/v1/findings` routes, the hook's fallback, the old settings keys (fallback read plus a
+   migration deleting leftover rows, marked `-- axl:contract`, `contract` in the file name),
+   the old environment names in the binary and chart. Tool count test goes to 26.
+
+Order: A and B are built in parallel and merge in either order; both carry a rebuild
+migration, so they should land in the **same release** (one release an older binary cannot
+cross, not two). They overlap only in `docs/mcp-tools.md`, `docs/concepts.md` and the nav;
+whichever lands second rebases. Then the `mcp-canada` import runs as its own Axle task (an
+agent on creed, no PR). C follows a release later.
 
 ## Left to the builder
 
