@@ -47,6 +47,7 @@ mod options;
 mod patch_drift;
 mod process_metrics;
 mod projects;
+mod registry;
 mod reservations;
 mod review_jobs;
 mod scopes;
@@ -93,6 +94,7 @@ pub use options::*;
 pub use patch_drift::*;
 pub use process_metrics::*;
 pub use projects::*;
+pub use registry::*;
 pub use reservations::*;
 pub use review_jobs::*;
 pub use scopes::{
@@ -2759,6 +2761,30 @@ pub trait Store: Send + Sync {
         delivery_id: &str,
         now: OffsetDateTime,
     ) -> StoreResult<()>;
+
+    async fn put_config_snapshot(
+        &self,
+        snapshot: &ConfigSnapshotWrite,
+    ) -> StoreResult<ConfigSnapshot>;
+    async fn put_config_blob(&self, blob: &ConfigBlobWrite) -> StoreResult<()>;
+    async fn put_snapshot_file(&self, file: &SnapshotFileWrite) -> StoreResult<()>;
+    async fn create_pending_change(
+        &self,
+        change: &PendingChangeWrite,
+    ) -> StoreResult<PendingChange>;
+    async fn decide_pending_change(
+        &self,
+        id: uuid::Uuid,
+        state: &str,
+        actor: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<PendingChange>;
+    async fn put_extension_registry(
+        &self,
+        registry: &ExtensionRegistryWrite,
+    ) -> StoreResult<ExtensionRegistry>;
+    async fn put_extension_approval(&self, approval: &ExtensionApprovalWrite) -> StoreResult<()>;
+    async fn append_extension_audit(&self, audit: &ExtensionAuditWrite) -> StoreResult<()>;
     /// Counts one delivery in its (forge, host, source, UTC day of `now`) bucket: the
     /// outcome's counter goes up by one; a verified outcome sets `last_ok_at` and
     /// `last_event`, a failure sets `last_failure_at` and `last_failure_reason`.

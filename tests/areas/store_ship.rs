@@ -39,6 +39,8 @@ mod store_pr_reservations;
 mod store_pr_stacks;
 #[path = "../store_receiver.rs"]
 mod store_receiver;
+#[path = "../store_registry.rs"]
+mod store_registry;
 #[path = "../store_request_admission.rs"]
 mod store_request_admission;
 #[path = "../store_review_jobs.rs"]

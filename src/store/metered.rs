@@ -4070,6 +4070,60 @@ impl Store for MeteredStore {
         )
         .await
     }
+
+    async fn put_config_snapshot(&self, x: &ConfigSnapshotWrite) -> StoreResult<ConfigSnapshot> {
+        self.timed("put_config_snapshot", self.inner.put_config_snapshot(x))
+            .await
+    }
+    async fn put_config_blob(&self, x: &ConfigBlobWrite) -> StoreResult<()> {
+        self.timed("put_config_blob", self.inner.put_config_blob(x))
+            .await
+    }
+    async fn put_snapshot_file(&self, x: &SnapshotFileWrite) -> StoreResult<()> {
+        self.timed("put_snapshot_file", self.inner.put_snapshot_file(x))
+            .await
+    }
+    async fn create_pending_change(&self, x: &PendingChangeWrite) -> StoreResult<PendingChange> {
+        self.timed("create_pending_change", self.inner.create_pending_change(x))
+            .await
+    }
+    async fn decide_pending_change(
+        &self,
+        id: uuid::Uuid,
+        state: &str,
+        actor: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<PendingChange> {
+        self.timed(
+            "decide_pending_change",
+            self.inner.decide_pending_change(id, state, actor, now),
+        )
+        .await
+    }
+    async fn put_extension_registry(
+        &self,
+        x: &ExtensionRegistryWrite,
+    ) -> StoreResult<ExtensionRegistry> {
+        self.timed(
+            "put_extension_registry",
+            self.inner.put_extension_registry(x),
+        )
+        .await
+    }
+    async fn put_extension_approval(&self, x: &ExtensionApprovalWrite) -> StoreResult<()> {
+        self.timed(
+            "put_extension_approval",
+            self.inner.put_extension_approval(x),
+        )
+        .await
+    }
+    async fn append_extension_audit(&self, x: &ExtensionAuditWrite) -> StoreResult<()> {
+        self.timed(
+            "append_extension_audit",
+            self.inner.append_extension_audit(x),
+        )
+        .await
+    }
 }
 
 #[cfg(test)]
