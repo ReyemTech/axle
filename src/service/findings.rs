@@ -360,14 +360,16 @@ pub async fn list(
     context: (Vec<String>, Vec<TaskId>),
     now: OffsetDateTime,
 ) -> Result<Vec<Ranked>, FindingError> {
+    if !input.paths.is_empty() && input.paths.len() > 50 {
+        return invalid("at most 50 paths");
+    }
+    // The limit applies to paths the caller supplied. Implicit context can include more
+    // than 50 paths when a session holds several tasks, so rank by the first 50.
     let paths = if input.paths.is_empty() {
-        context.0
+        context.0.into_iter().take(50).collect()
     } else {
         input.paths.clone()
     };
-    if paths.len() > 50 {
-        return invalid("at most 50 paths");
-    }
     let tasks = if input.tasks.is_empty() {
         context.1
     } else {
