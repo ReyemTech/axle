@@ -151,7 +151,7 @@ struct Loaded {
 
 async fn load_tasks(state: &AppState, project: Option<ProjectId>) -> UiResult<Loaded> {
     let store = &*state.store;
-    let parked = store
+    let mut parked = store
         .list_tasks(&TaskFilter {
             project,
             status: Some(TaskStatus::Backlog),
@@ -197,6 +197,17 @@ async fn load_tasks(state: &AppState, project: Option<ProjectId>) -> UiResult<Lo
             }
         }
     }
+    // A shared epic's subtasks may live in another project than the page's: they are parked
+    // here all the same (rankable and counted by Start), as the epic is.
+    let mut extra: Vec<Task> = children
+        .values()
+        .flatten()
+        .filter(|c| c.status == TaskStatus::Backlog && !in_backlog.contains(&c.id))
+        .cloned()
+        .collect();
+    extra.sort_by_key(|t| t.id);
+    extra.dedup_by_key(|t| t.id);
+    parked.extend(extra);
     let mut asked: Vec<TaskId> = parked.iter().map(|t| t.id).collect();
     asked.extend(planning.iter().map(|t| t.id));
     let pairs = if asked.is_empty() {
@@ -375,8 +386,11 @@ async fn sections(
     state: &AppState,
     project: Option<ProjectId>,
     all: bool,
+    home_only: bool,
 ) -> UiResult<Vec<ProjectSection>> {
-    let loaded = load_tasks(state, project).await?;
+    // Home-only (the all-projects page's section): read as that page does, every project,
+    // and keep the home project's own rows below.
+    let loaded = load_tasks(state, if home_only { None } else { project }).await?;
     let mut labels = Labels::load(&*state.store).await?;
     let in_backlog: HashSet<TaskId> = loaded.parked.iter().map(|t| t.id).collect();
     let builder = Builder {
@@ -389,6 +403,7 @@ async fn sections(
     // Scoped to one project, every task the store matched goes in its section, the tasks of
     // other projects that this one takes part in too.
     let home = |t: &Task| project.unwrap_or(t.project_id);
+    let shown = |t: &Task| !home_only || project.is_none_or(|p| t.project_id == p);
     let mut by_project: Vec<(ProjectId, Vec<Task>, Vec<Task>)> = Vec::new();
     let slot = |p: ProjectId, v: &mut Vec<(ProjectId, Vec<Task>, Vec<Task>)>| -> usize {
         match v.iter().position(|(id, _, _)| *id == p) {
@@ -400,7 +415,7 @@ async fn sections(
         }
     };
     for t in &loaded.parked {
-        if t.parent_id.is_none() {
+        if t.parent_id.is_none() && shown(t) {
             let i = slot(home(t), &mut by_project);
             by_project[i].1.push(t.clone());
         }
@@ -414,7 +429,7 @@ async fn sections(
             .cloned(),
     );
     active.sort_by_key(|t| (t.created_at, t.id));
-    for t in active {
+    for t in active.into_iter().filter(|t| shown(t)) {
         let i = slot(home(&t), &mut by_project);
         by_project[i].2.push(t);
     }
@@ -466,7 +481,7 @@ pub(super) async fn backlog_page(
     let all = q.all.as_deref().is_some_and(|a| !a.trim().is_empty());
     html(&BacklogPage {
         shell: Shell::load(&state, &session, Nav::Backlog).await?,
-        sections: sections(&state, project, all).await?,
+        sections: sections(&state, project, all, false).await?,
         project: bq.project.unwrap_or_default(),
         all,
         status: None,
@@ -552,10 +567,35 @@ pub(super) async fn set_rank(
     clear: bool,
     project: &str,
 ) -> UiResult<Response> {
+    let Some(task) = state.store.get_task(id).await? else {
+        return Err(UiError::NotFound("No such task."));
+    };
+    // A row's section is its top-level task's: a subtask lives in its parent's project or one
+    // the parent takes part in, and holds no participating projects of its own.
+    let mut root = task.clone();
+    for _ in 0..64 {
+        match root.parent_id {
+            Some(p) => match state.store.get_task(p).await? {
+                Some(parent) => root = parent,
+                None => break,
+            },
+            None => break,
+        }
+    }
+    // The section the form was rendered in: the page's project filter when it names one the
+    // top-level task belongs to (its home or a project it takes part in), else its home.
+    let scope = match project.parse::<ProjectId>() {
+        Ok(p) if p == root.project_id || state.store.task_projects(root.id).await?.contains(&p) => {
+            p
+        }
+        _ => root.project_id,
+    };
+    // A top-level row on a page scoped to a project ranks among that section's tasks.
+    let page_scope = project.parse::<ProjectId>().ok().filter(|p| *p == scope);
     let result = if clear {
         rank::clear(&*state.store, id).await
     } else {
-        rank::move_in_backlog(&*state.store, id, after, before).await
+        rank::move_in_backlog(&*state.store, id, after, before, page_scope).await
     };
     let task = match result {
         Ok(task) => task,
@@ -571,9 +611,15 @@ pub(super) async fn set_rank(
         .emit(crate::events::Event::QueueRanked { ranked: id })
         .await;
     if !super::transport::is_item_request(headers) {
-        return Ok(Redirect::to(&format!("/ui/backlog?project={project}")).into_response());
+        let back = if page_scope.is_some() {
+            scope.to_string()
+        } else {
+            String::new()
+        };
+        return Ok(Redirect::to(&format!("/ui/backlog?project={back}")).into_response());
     }
-    let section = sections(state, Some(task.project_id), true)
+    // On the all-projects page a section holds its home project's own tasks only.
+    let section = sections(state, Some(scope), true, page_scope.is_none())
         .await?
         .into_iter()
         .next()

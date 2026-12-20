@@ -252,15 +252,19 @@ pub fn backlog_order(tasks: &mut [Task]) {
     tasks.sort_by(|a, b| rank_key(a).cmp(&rank_key(b)));
 }
 
-/// Moves backlog task `id` among its siblings (same project and parent, in the backlog) to
-/// sit between `after` and `before` (its new neighbours as the Backlog page showed them;
-/// `None`: an end). The siblings are the write's guard: a concurrent move is read again and
-/// tried once more. Returns the task as it is now.
+/// Moves backlog task `id` among its siblings (same parent, in the backlog) to sit between
+/// `after` and `before` (its new neighbours as the Backlog page showed them; `None`: an end).
+/// An epic's subtasks are ranked among all its parked subtasks; top-level siblings are those
+/// of the page's section: `scope`'s backlog (the tasks taking part in it too) when the page
+/// is scoped to a project, else the task's home project's own.
+/// The siblings are the write's guard: a concurrent move is read again and tried once more.
+/// Returns the task as it is now.
 pub async fn move_in_backlog(
     store: &dyn Store,
     id: TaskId,
     after: Option<TaskId>,
     before: Option<TaskId>,
+    scope: Option<ProjectId>,
 ) -> Result<Task, RankError> {
     for _ in 0..MOVE_TRIES {
         let task = store.get_task(id).await?.ok_or(RankError::NotFound)?;
@@ -269,7 +273,11 @@ pub async fn move_in_backlog(
         }
         let mut siblings: Vec<Task> = store
             .list_tasks(&TaskFilter {
-                project: Some(task.project_id),
+                // An epic's subtasks are its own, whatever their project.
+                project: match task.parent_id {
+                    Some(_) => None,
+                    None => Some(scope.unwrap_or(task.project_id)),
+                },
                 status: Some(TaskStatus::Backlog),
                 parent: task.parent_id,
                 top_level: task.parent_id.is_none(),
@@ -277,7 +285,12 @@ pub async fn move_in_backlog(
             })
             .await?
             .into_iter()
-            .filter(|t| t.id != id && t.project_id == task.project_id)
+            .filter(|t| {
+                t.id != id
+                    && (task.parent_id.is_some()
+                        || scope.is_some()
+                        || t.project_id == task.project_id)
+            })
             .collect();
         let known = |n: Option<TaskId>| n.is_none_or(|n| siblings.iter().any(|t| t.id == n));
         if !known(after) || !known(before) || after == Some(id) || before == Some(id) {

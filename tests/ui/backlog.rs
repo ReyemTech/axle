@@ -323,3 +323,126 @@ async fn a_project_backlog_lists_tasks_it_takes_part_in() {
     assert_eq!(page.status, StatusCode::OK, "{}", page.body);
     assert!(page.text().contains("spans both"), "{}", page.body);
 }
+
+#[tokio::test]
+async fn ranking_a_shared_task_keeps_the_section_it_was_ranked_in() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let web = app.agent(WEB_APP, "mac", "claude-code").await;
+    let web_id = web.project.as_ref().unwrap().id;
+    let shared = app
+        .state
+        .tasks
+        .create(
+            Caller::Agent(&infra),
+            NewTask {
+                project_id: infra.agent.project_id.unwrap(),
+                extra_projects: vec![web_id],
+                title: "spans both".into(),
+                body: "body".into(),
+                backlog: true,
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    app.clock.advance(time::Duration::minutes(1));
+    let own = parked(&app, &web, "web only", None).await;
+    parked(&app, &infra, "infra only", None).await;
+    let web_s = web_id.to_string();
+    let post = |fields: Vec<(&'static str, String)>| {
+        let mut body = vec![("csrf", csrf.clone()), ("project", web_s.clone())];
+        body.extend(fields);
+        Request::post(format!("/ui/tasks/{}/rank", shared.id))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::COOKIE, &cookie)
+            .header("hx-request", "true")
+            .body(Body::from(serde_urlencoded::to_string(&body).unwrap()))
+            .unwrap()
+    };
+    let titles = |page: &Page| {
+        select_texts(
+            page,
+            ".backlog-list > .backlog-row > .backlog-line .queue-title",
+        )
+    };
+    // Ranked on B's backlog, then unranked: both answers are B's section, with B's tasks.
+    for fields in [
+        vec![("after", String::new()), ("before", own.id.to_string())],
+        vec![("clear", "1".to_string())],
+    ] {
+        let frag = app.send(post(fields)).await;
+        assert_eq!(frag.status, StatusCode::OK, "{}", frag.body);
+        assert_eq!(
+            frag.attrs("section.backlog-project", "id"),
+            [format!("backlog-{web_id}")]
+        );
+        let shown = titles(&frag);
+        assert!(shown.contains(&"spans both".to_string()), "{shown:?}");
+        assert!(shown.contains(&"web only".to_string()), "{shown:?}");
+        assert!(!shown.contains(&"infra only".to_string()), "{shown:?}");
+    }
+}
+
+#[tokio::test]
+async fn ranking_a_subtask_of_a_shared_epic_keeps_its_section() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let web = app.agent(WEB_APP, "mac", "claude-code").await;
+    let web_id = web.project.as_ref().unwrap().id;
+    let epic = app
+        .state
+        .tasks
+        .create(
+            Caller::Agent(&infra),
+            NewTask {
+                project_id: infra.agent.project_id.unwrap(),
+                extra_projects: vec![web_id],
+                title: "shared epic".into(),
+                body: "body".into(),
+                backlog: true,
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    let a = parked(&app, &infra, "step a", Some(epic.id)).await;
+    app.clock.advance(time::Duration::minutes(1));
+    let b = parked(&app, &infra, "step b", Some(epic.id)).await;
+    parked(&app, &infra, "infra only", None).await;
+    let body = serde_urlencoded::to_string([
+        ("csrf", csrf.as_str()),
+        ("after", ""),
+        ("before", &a.id.to_string()),
+        ("project", &web_id.to_string()),
+    ])
+    .unwrap();
+    let frag = app
+        .send(
+            Request::post(format!("/ui/tasks/{}/rank", b.id))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(header::COOKIE, &cookie)
+                .header("hx-request", "true")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(frag.status, StatusCode::OK, "{}", frag.body);
+    assert_eq!(
+        frag.attrs("section.backlog-project", "id"),
+        [format!("backlog-{web_id}")]
+    );
+    let text = frag.text();
+    assert!(text.contains("shared epic"), "{text}");
+    assert!(!text.contains("infra only"), "{text}");
+    assert!(
+        frag.body
+            .contains("Moved “step b”: now 1 of 2 in the backlog."),
+        "{}",
+        frag.body
+    );
+}

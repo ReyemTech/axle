@@ -605,7 +605,7 @@ store_matrix!(
         env.clock.advance(Duration::seconds(1));
         let c = env.create(Caller::Human, p, "c", None, true).await;
         // Move c to the top: it is ranked ahead of the unranked, oldest first.
-        axle::service::rank::move_in_backlog(&*env.store, c.id, None, Some(a.id))
+        axle::service::rank::move_in_backlog(&*env.store, c.id, None, Some(a.id), None)
             .await
             .unwrap();
         let mut order = env
