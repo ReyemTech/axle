@@ -76,6 +76,8 @@ fn task_error(e: TaskError) -> UiError {
         | TaskError::ParentIsDescendant) => UiError::Invalid(capitalise(&e.to_string())),
         e @ (TaskError::AlreadyAChild
         | TaskError::ParentClosed(_)
+        | TaskError::ParentInBacklog
+        | TaskError::BacklogAction(_)
         | TaskError::MoveMakesAncestorWait { .. }) => UiError::Conflict(capitalise(&e.to_string())),
         e @ (TaskError::ReasonRequired
         | TaskError::NothingToUpdate
@@ -155,6 +157,8 @@ struct CreateTaskForm {
     also: Vec<String>,
     plan_first: bool,
     start_now: bool,
+    /// **Add to backlog**: parked until the human presses Start (Start now is ignored).
+    backlog: bool,
     title: String,
     body: String,
     parent: String,
@@ -175,6 +179,7 @@ impl CreateTaskForm {
                 "also" => form.also.push(v),
                 "plan_first" => form.plan_first = v == "on",
                 "start_now" => form.start_now = v == "on",
+                "backlog" => form.backlog = v == "on",
                 "title" => form.title = v,
                 "body" => form.body = v,
                 "parent" => form.parent = v,
@@ -245,7 +250,8 @@ pub async fn create_task(
                 body: form.body,
                 extra_projects,
                 requires_plan: Some(form.plan_first),
-                start_now: form.start_now,
+                start_now: form.start_now && !form.backlog,
+                backlog: form.backlog,
                 priority,
                 estimate,
                 ..NewTask::default()

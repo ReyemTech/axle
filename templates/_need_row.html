@@ -26,7 +26,7 @@
           {% call ui::csrf(token) %}{% endcall %}
           <input type="hidden" name="back" value="{{ back }}">
           <input type="hidden" name="plan" value="{{ pid }}">
-          <button type="submit">Approve plan</button>
+          <button type="submit">{% if n.plan_only %}Approve plan (stays in backlog){% else %}Approve plan{% endif %}</button>
         </form>
         {% else %}
         <a class="button-like" href="{{ n.href }}">Choose a path</a>

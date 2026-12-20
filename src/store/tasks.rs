@@ -184,6 +184,9 @@ pub enum TaskInsert {
     Inserted { sanctioned: bool },
     /// The parent is `planning`; nothing was written.
     ParentPlanning,
+    /// The parent is in the backlog (or open to be planned only) and the task is not parked:
+    /// nothing was written, so nothing started ever sits under a backlog task.
+    ParentBacklog,
     /// The parent is running and has work of its own (or a parent was already put above it):
     /// nothing was written; the subtask goes beside it instead (`insert_parent_above`).
     ParentRunning,
@@ -268,6 +271,30 @@ pub struct TransitionRequest {
     pub version: Option<i64>,
     /// `None` keeps `sanctioned`.
     pub sanctioned: Option<bool>,
+    /// `None` keeps `plan_only`. Whatever this says, a transition never leaves a `plan_only`
+    /// task `claimed`: the store refuses it (a plan from the backlog is never built).
+    pub plan_only: Option<bool>,
+}
+
+/// The human's Start on a backlog task (`Store::start_backlog`).
+#[derive(Debug, Clone)]
+pub struct StartRequest {
+    pub task: TaskId,
+    pub now: OffsetDateTime,
+    /// The template of each `started` event: its `id`, `task_id` and `payload` are filled
+    /// in per task the Start moves.
+    pub event: TaskEvent,
+}
+
+/// The `started` event payload of `task`, started by a Start on `root`: the epic it was
+/// started with (when it is not the root) and whether it was left an unsanctioned container.
+pub fn started_payload(task: TaskId, root: TaskId, container: bool) -> serde_json::Value {
+    let mut p = serde_json::Map::new();
+    if task != root {
+        p.insert("epic".into(), root.to_string().into());
+    }
+    p.insert("container".into(), container.into());
+    p.into()
 }
 
 /// Block detail written by a transition. Each `None` keeps the stored value (on entering
@@ -856,8 +883,9 @@ pub struct Transitioned {
 }
 
 /// The statuses a task is still open in: everything but `done` and `cancelled`.
-pub const LIVE_STATUSES: [TaskStatus; 7] = [
+pub const LIVE_STATUSES: [TaskStatus; 8] = [
     TaskStatus::Requested,
+    TaskStatus::Backlog,
     TaskStatus::Open,
     TaskStatus::Planning,
     TaskStatus::Claimed,
@@ -947,6 +975,10 @@ pub struct TaskFilter {
     pub min_priority: Option<Priority>,
     /// Row order; also what `after` is a cursor into.
     pub order: TaskOrder,
+    /// Leaves `backlog` tasks out (an agent's default `task_list`).
+    pub hide_backlog: bool,
+    /// Only tasks the human sent to be planned from the backlog (`Task::plan_only`).
+    pub plan_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1023,6 +1055,8 @@ pub struct EditRequest<'a> {
     pub task: TaskId,
     pub title: Option<&'a str>,
     pub body: Option<&'a str>,
+    /// The doc names the task links (`Task::docs`); `None` keeps them.
+    pub docs: Option<&'a [String]>,
     /// The editor: allowed as the task's creator, or as the session holding it.
     pub agent: AgentId,
     pub session: SessionId,
@@ -1041,14 +1075,23 @@ pub struct ReviseTaskEstimateRequest {
     pub token: Option<TokenId>,
 }
 
-/// `previous_title` / `previous_body` for the fields an edit replaces.
-pub fn edit_payload(req: &EditRequest<'_>, title: String, body: String) -> serde_json::Value {
+/// `previous_title` / `previous_body` / `previous_docs` for the fields an edit replaces.
+pub fn edit_payload(
+    req: &EditRequest<'_>,
+    title: String,
+    body: String,
+    docs: Vec<String>,
+) -> serde_json::Value {
     let mut previous = serde_json::Map::new();
     if req.title.is_some() {
         previous.insert("previous_title".into(), title.into());
     }
     if req.body.is_some() {
         previous.insert("previous_body".into(), body.into());
+    }
+    if let Some(new) = req.docs {
+        previous.insert("previous_docs".into(), docs.into());
+        previous.insert("docs".into(), new.to_vec().into());
     }
     previous.into()
 }

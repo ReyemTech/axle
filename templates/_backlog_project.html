@@ -1,0 +1,23 @@
+{#- One project's backlog (src/ui/backlog.rs `ProjectSection`): what is being planned or was
+    started from it, then the parked items in backlog order. Rank forms post
+    `/ui/tasks/{id}/rank` (the Queue's endpoint); htmx swaps this section in place and the
+    out-of-band status says where the task went. static/queue.js adds drag to reorder. -#}
+{% import "components/ui.html" as ui %}
+{% import "components/confirm.html" as confirm %}
+<section class="backlog-project" id="backlog-{{ section.id }}" aria-label="Backlog of {{ section.project.name }}">
+  {% if section.show_head %}<h2 class="queue-head">{% call ui::pill(section.project) %}{% endcall %} <span class="muted">{{ section.rows.len() }} parked</span></h2>{% endif %}
+  {% if !section.active.is_empty() %}
+  <h3 class="backlog-sub">Started or being planned</h3>
+  <ul class="backlog-list">
+  {% for row in section.active %}{% let numbered = false %}{% let pos = 0 %}{% include "_backlog_row.html" %}{% endfor %}
+  </ul>
+  {% endif %}
+  {% if !section.rows.is_empty() %}
+  {% if !section.active.is_empty() %}<h3 class="backlog-sub">Parked</h3>{% endif %}
+  <ol class="queue-list backlog-list" data-queue-list data-queue-group="backlog-{{ section.id }}" data-project="{{ project }}">
+  {% for row in section.rows %}{% let numbered = true %}{% let pos = loop.index %}{% include "_backlog_row.html" %}{% endfor %}
+  </ol>
+  {% endif %}
+  {% if section.more > 0 %}<p class="muted">{{ section.more }} more parked items. <a href="/ui/backlog?project={{ project }}&amp;all=1">Show all</a></p>{% endif %}
+</section>
+{% if let Some(s) = status %}<div id="queue-status" hx-swap-oob="innerHTML">{{ s }}</div>{% endif %}

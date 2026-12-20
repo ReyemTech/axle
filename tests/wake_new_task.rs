@@ -589,7 +589,11 @@ store_matrix!(
                 panic!("expected Created, got {outcome:?}");
             };
             let t = env.store.get_task(id).await.unwrap().unwrap();
-            assert_eq!(t.status, axle::domain::TaskStatus::Open, "still claimable");
+            assert_eq!(
+                t.status,
+                axle::domain::TaskStatus::Backlog,
+                "parked for the human"
+            );
             let c = Count {
                 task: Some(id),
                 trigger: Some(WakeTrigger::NewTask),
@@ -2086,5 +2090,57 @@ store_matrix!(
             })
             .await;
         assert_eq!(sent, 1, "one first wake inside the window");
+    }
+);
+
+store_matrix!(
+    a_backlog_task_wakes_nobody_until_the_human_starts_it,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let idle = env.session_of(PA, "i").await;
+        let busy = env.session_of(PA, "b").await;
+        env.idle(&idle).await;
+        env.busy(&busy).await;
+        let parked = env
+            .create(
+                Caller::Human,
+                PA,
+                NewTask {
+                    title: "parked".into(),
+                    start_now: true,
+                    backlog: true,
+                    ..NewTask::default()
+                },
+            )
+            .await;
+        env.create(
+            Caller::Agent(&busy),
+            PA,
+            NewTask {
+                title: "parked by an agent".into(),
+                backlog: true,
+                ..NewTask::default()
+            },
+        )
+        .await;
+        // No new-task wake, no route, nothing pending, and the ticker places nothing.
+        env.advance(Duration::seconds(6));
+        env.beat(&idle).await;
+        env.wake.tick().await.unwrap();
+        for trigger in [
+            WakeTrigger::NewTask,
+            WakeTrigger::StartNow,
+            WakeTrigger::Queue,
+        ] {
+            assert_eq!(env.woken(&idle, trigger).await, 0, "{trigger:?}");
+        }
+        assert!(env.pending(&busy).await.is_empty());
+
+        // Start: the wake queue places it on the idle session, under the usual caps.
+        env.tasks.start(parked.id).await.unwrap();
+        env.advance(Duration::seconds(6));
+        env.beat(&idle).await;
+        env.wake.tick().await.unwrap();
+        assert_eq!(env.woken(&idle, WakeTrigger::Queue).await, 1);
     }
 );

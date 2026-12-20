@@ -383,6 +383,7 @@ impl DeliveryService {
                 unblock: Some(self.unblock_rule()),
                 version: Some(task.version),
                 sanctioned: None,
+                plan_only: None,
             },
             link: None,
             push_head: None,
@@ -456,6 +457,7 @@ impl DeliveryService {
             unblock: None,
             version: Some(task.version),
             sanctioned: None,
+            plan_only: None,
         };
         let Some(back) = self.store.transition_task(&req).await? else {
             return Ok(AutoOutcome::Missed);

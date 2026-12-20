@@ -227,6 +227,13 @@ pub struct TaskCreateParams {
     pub blocked_by: Option<Vec<String>>,
     #[schemars(description = BLOCKED_UNTIL_DESCRIPTION)]
     pub blocked_until: Option<DependUntilParam>,
+    /// `true` parks the task in the backlog: no agent can claim it, is woken for it or is
+    /// offered it until the human presses Start. A task under a backlog parent is always
+    /// created there.
+    pub backlog: Option<bool>,
+    /// Names of the project docs this task comes from, such as `.planning/ROADMAP.md` (at
+    /// most 8).
+    pub docs: Option<Vec<String>>,
 }
 
 /// The `blocked_until` description of `task_create`.
@@ -282,6 +289,7 @@ pub struct TaskRequestParams {
 #[serde(rename_all = "lowercase")]
 pub enum StatusParam {
     Requested,
+    Backlog,
     Open,
     Planning,
     Claimed,
@@ -296,6 +304,7 @@ impl From<StatusParam> for TaskStatus {
     fn from(s: StatusParam) -> Self {
         match s {
             StatusParam::Requested => TaskStatus::Requested,
+            StatusParam::Backlog => TaskStatus::Backlog,
             StatusParam::Open => TaskStatus::Open,
             StatusParam::Planning => TaskStatus::Planning,
             StatusParam::Claimed => TaskStatus::Claimed,
@@ -312,6 +321,7 @@ impl From<StatusParam> for TaskStatus {
 pub struct TaskListParams {
     /// Key or display name; also matches parent tasks that span it.
     pub project: Option<String>,
+    /// Left out: every status but `backlog` (ask for `backlog` to list parked tasks).
     pub status: Option<StatusParam>,
     /// Owning agent, as `<project>/<host>/<harness>`.
     pub owner: Option<String>,
@@ -444,6 +454,9 @@ pub struct TaskUpdateParams {
     pub paths: Option<Vec<String>>,
     #[schemars(description = PRIORITY_DESCRIPTION)]
     pub priority: Option<PriorityParam>,
+    /// Replaces the names of the project docs this task comes from (creator or owner only;
+    /// at most 8; `[]` clears them).
+    pub docs: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -532,8 +545,8 @@ pub struct TaskCompleteParams {
     pub tests: Option<Vec<String>>,
     pub links: Option<Vec<String>>,
     /// Work found while doing this task and left for later: at most 5. Each becomes a
-    /// top-level low-priority task in this task's project, linked `follow-up` to it; an open
-    /// task of the project with the same title (ignoring case, spacing and a trailing `.!?`) is linked instead.
+    /// top-level low-priority task in this task's project's backlog (the human starts it),
+    /// linked `follow-up` to it; a live task of the project with the same title (ignoring case, spacing and a trailing `.!?`) is linked instead.
     /// A refused entry (no title, too long) refuses the whole call before anything is done.
     pub followups: Option<Vec<FollowUpParam>>,
 }
@@ -1068,8 +1081,8 @@ impl AxleMcp {
         description = described!(
             "Mark a task you own done, with a summary and evidence (changed files, tests, links). \
              `followups` (at most 5 `{title, body}`) files work left for later as low-priority \
-             tasks linked `follow-up` to this one; an open task with the same title is linked \
-             instead. The response lists each one's `id` and `outcome`."
+             backlog tasks linked `follow-up` to this one; a live task with the same title is \
+             linked instead. The response lists each one's `id` and `outcome`."
         ),
         annotations(
             read_only_hint = false,
@@ -1631,7 +1644,8 @@ impl AxleMcp {
             blocked_until: p.blocked_until.map(Into::into),
             // Size and requirements reach `task_create` with the MCP surface (sizing 4/7).
             estimate: Default::default(),
-            quiet: false,
+            backlog: p.backlog.unwrap_or(false),
+            docs: p.docs.unwrap_or_default(),
         };
         let created = match p.from_message {
             Some(m) => {
@@ -1746,6 +1760,8 @@ impl AxleMcp {
             done: DoneFilter::Any,
             priority: p.priority.map(Into::into),
             min_priority: p.min_priority.map(Into::into),
+            // A project may park hundreds: they fill a list only when asked for.
+            hide_backlog: p.status.is_none(),
             ..TaskFilter::default()
         };
         if !p.include_acked.unwrap_or(false) {
@@ -1950,6 +1966,9 @@ impl AxleMcp {
                     ClaimOutcome::AwaitingApproval => Err(ToolError::invalid(
                         "waiting for the human to approve this request",
                     )),
+                    ClaimOutcome::InBacklog => Err(ToolError::invalid(
+                        "the task is in the backlog: only the human starts it",
+                    )),
                 }
             }
             (None, true) => {
@@ -2080,11 +2099,12 @@ impl AxleMcp {
             && workspace.is_none()
             && paths.is_none()
             && p.priority.is_none()
+            && p.docs.is_none()
         {
             return Err(ToolError::invalid(
                 "nothing to update: pass `status`, `title`, `body`, `add_projects`, `related`, \
-                 `unrelate`, `parent`, `pr`, `unlink_pr`, `workspace`, `paths` and/or \
-                 `priority`",
+                 `unrelate`, `parent`, `pr`, `unlink_pr`, `workspace`, `paths`, `priority` \
+                 and/or `docs`",
             ));
         }
         // Only the holder declares paths: refused before any other write.
@@ -2161,6 +2181,9 @@ impl AxleMcp {
         if let Some(body) = &p.body {
             check_body(body).map_err(ToolError::from)?;
         }
+        if let Some(docs) = &p.docs {
+            crate::service::tasks::check_docs(docs).map_err(ToolError::from)?;
+        }
         let reason = non_blank(p.reason);
         if let Some(reason) = &reason {
             check_body(reason).map_err(ToolError::from)?;
@@ -2191,7 +2214,9 @@ impl AxleMcp {
                 .await?;
         }
         // An edit runs after the writes below, so who may edit is checked before them.
-        if (p.title.is_some() || p.body.is_some()) && (p.pr.is_some() || p.status.is_some()) {
+        if (p.title.is_some() || p.body.is_some() || p.docs.is_some())
+            && (p.pr.is_some() || p.status.is_some())
+        {
             self.state.tasks.check_edit(me, id).await?;
         }
         // The PR link's checks (repo, who may link, closed task) write nothing; what only the
@@ -2273,8 +2298,13 @@ impl AxleMcp {
         if let Some(unlink) = &unlink {
             task = Some(self.state.delivery.unlink_prepared(unlink).await?);
         }
-        if p.title.is_some() || p.body.is_some() {
-            task = Some(self.state.tasks.edit(me, id, p.title, p.body).await?);
+        if p.title.is_some() || p.body.is_some() || p.docs.is_some() {
+            task = Some(
+                self.state
+                    .tasks
+                    .edit_with_docs(me, id, p.title, p.body, p.docs)
+                    .await?,
+            );
         }
         if !projects.is_empty() {
             task = Some(
@@ -2639,7 +2669,22 @@ fn with_plan_step(
     model: Option<String>,
     harness: &str,
 ) -> ToolResult {
-    if task.status == TaskStatus::Planning {
+    if task.status == TaskStatus::Planning && task.plan_only {
+        let on = model.map_or("your most capable model".to_string(), |m| format!("`{m}`"));
+        v["next_step"] = json!(format!(
+            "The human wants a plan for this backlog task, not the work. Write the plan in a \
+             subagent on {on} (work.planning_model) and submit it with task_propose_plan, \
+             passing `model`. When it is approved the task returns to the backlog and is no \
+             longer yours; do not start building."
+        ));
+    } else if task.status == TaskStatus::Claimed
+        && task.plan_state == crate::domain::PlanState::Approved
+    {
+        v["next_step"] = json!(
+            "This task's plan was approved earlier, possibly written by another agent: read the \
+             `plan` message in its thread (task_get) and build what it says."
+        );
+    } else if task.status == TaskStatus::Planning {
         // Codex: the turns Axle wakes it for on a planning task already run on the model.
         let woken = if harness == "codex" && model.is_some() {
             " Turns Axle wakes you for on this task already run on it."

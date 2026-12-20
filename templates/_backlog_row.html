@@ -1,0 +1,116 @@
+{#- One Backlog row (src/ui/backlog.rs `BacklogRow`), included by _backlog_project.html with
+    `row`, `numbered` and `pos` in scope. An epic expands to its children, the parked ones
+    rankable among themselves. Every state is in words; every action is a labelled button. -#}
+<li class="queue-row backlog-row"{% if row.rankable && numbered %} data-queue-row="{{ row.id }}"{% endif %}>
+  <div class="backlog-line">
+    {% if row.rankable && numbered %}<span class="queue-handle" data-js-only data-queue-handle title="Drag to reorder in the backlog" aria-hidden="true">drag</span>{% endif %}
+    {% if numbered %}<span class="queue-pos">{{ pos }}.</span>{% endif %}
+    <a class="queue-title" href="/ui/tasks/{{ row.id }}">{{ row.title }}</a>
+    {% call ui::short_id(row.short) %}{% endcall %}
+    {% if row.status != "backlog" %}{% call ui::chip_quiet("status", row.status, "Where it is now") %}{% endcall %}{% endif %}
+    {% if let Some(p) = row.priority %}<span class="backlog-fact">{{ p }}</span>{% endif %}
+    <span class="backlog-fact">{{ row.plan }}</span>
+    {% for b in row.blockers %}<span class="backlog-fact">{{ b }}</span>{% endfor %}
+    {% if !row.docs.is_empty() %}<span class="backlog-fact">Docs: {% for d in row.docs %}<code>{{ d }}</code>{% if !loop.last %}, {% endif %}{% endfor %}</span>{% endif %}
+    <span class="backlog-fact muted">{{ row.by }} · {{ row.age }}</span>
+  </div>
+  {% if let Some(token) = csrf %}
+  <div class="queue-actions backlog-actions">
+    {% if row.can_plan %}
+    <form method="post" action="/ui/tasks/{{ row.id }}/plan-this">
+      {% call ui::csrf(token) %}{% endcall %}<input type="hidden" name="back" value="/ui/backlog?project={{ project }}">
+      <button type="submit" class="secondary" aria-label="Plan this: {{ row.title }}">Plan this</button>
+    </form>
+    {% endif %}
+    {% if row.starts == 1 %}
+    <form method="post" action="/ui/tasks/{{ row.id }}/start">
+      {% call ui::csrf(token) %}{% endcall %}<input type="hidden" name="back" value="/ui/backlog?project={{ project }}">
+      <button type="submit" aria-label="Start: {{ row.title }}">Start</button>
+    </form>
+    {% else if row.starts > 1 %}
+    {% let start_id = format!("start-{}", row.id) %}{% let start_title = format!("Start {} tasks?", row.starts) %}{% let start_action = format!("/ui/tasks/{}/start", row.id) %}
+    {% call confirm::dialog(start_id, "Start", start_title, row.start_consequence(), start_action, "Start", token) %}<input type="hidden" name="back" value="/ui/backlog?project={{ project }}">{% endcall %}
+    {% endif %}
+    {% if row.rankable && numbered %}
+    {% if let Some((after, before)) = row.up %}
+    <form method="post" action="/ui/tasks/{{ row.id }}/rank" hx-post="/ui/tasks/{{ row.id }}/rank" hx-target="#backlog-{{ section.id }}" hx-swap="outerHTML">
+      {% call ui::csrf(token) %}{% endcall %}
+      <input type="hidden" name="after" value="{{ after }}"><input type="hidden" name="before" value="{{ before }}"><input type="hidden" name="project" value="{{ project }}">
+      <button type="submit" class="secondary" data-queue-key="{{ row.id }}:up" aria-label="Move up: {{ row.title }}">Move up</button>
+    </form>
+    {% endif %}
+    {% if let Some((after, before)) = row.down %}
+    <form method="post" action="/ui/tasks/{{ row.id }}/rank" hx-post="/ui/tasks/{{ row.id }}/rank" hx-target="#backlog-{{ section.id }}" hx-swap="outerHTML">
+      {% call ui::csrf(token) %}{% endcall %}
+      <input type="hidden" name="after" value="{{ after }}"><input type="hidden" name="before" value="{{ before }}"><input type="hidden" name="project" value="{{ project }}">
+      <button type="submit" class="secondary" data-queue-key="{{ row.id }}:down" aria-label="Move down: {{ row.title }}">Move down</button>
+    </form>
+    {% endif %}
+    {% if row.ranked %}
+    <form method="post" action="/ui/tasks/{{ row.id }}/rank" hx-post="/ui/tasks/{{ row.id }}/rank" hx-target="#backlog-{{ section.id }}" hx-swap="outerHTML">
+      {% call ui::csrf(token) %}{% endcall %}
+      <input type="hidden" name="clear" value="1"><input type="hidden" name="project" value="{{ project }}">
+      <button type="submit" class="link" data-queue-key="{{ row.id }}:clear" aria-label="Clear rank: {{ row.title }}">Clear rank</button>
+    </form>
+    {% endif %}
+    {% endif %}
+  </div>
+  {% endif %}
+  {% if let Some(epic) = row.epic %}
+  <details class="backlog-epic">
+    <summary>{{ epic }}</summary>
+    <ol class="queue-list backlog-children" data-queue-list data-queue-group="backlog-{{ section.id }}" data-project="{{ project }}">
+    {% for child in row.children %}
+      <li class="queue-row backlog-row"{% if child.rankable %} data-queue-row="{{ child.id }}"{% endif %}>
+        <div class="backlog-line">
+          {% if child.rankable %}<span class="queue-handle" data-js-only data-queue-handle title="Drag to reorder in this epic" aria-hidden="true">drag</span>{% endif %}
+          <a class="queue-title" href="/ui/tasks/{{ child.id }}">{{ child.title }}</a>
+          {% call ui::short_id(child.short) %}{% endcall %}
+          {% call ui::chip_quiet("status", child.status, "Where it is now") %}{% endcall %}
+          {% if let Some(e) = child.epic %}<span class="backlog-fact">{{ e }}</span>{% endif %}
+          {% for b in child.blockers %}<span class="backlog-fact">{{ b }}</span>{% endfor %}
+          {% if !child.docs.is_empty() %}<span class="backlog-fact">Docs: {% for d in child.docs %}<code>{{ d }}</code>{% if !loop.last %}, {% endif %}{% endfor %}</span>{% endif %}
+        </div>
+        {% if let Some(token) = csrf %}{% if child.rankable %}
+        <div class="queue-actions backlog-actions">
+          {% if child.can_plan %}
+          <form method="post" action="/ui/tasks/{{ child.id }}/plan-this">
+            {% call ui::csrf(token) %}{% endcall %}<input type="hidden" name="back" value="/ui/backlog?project={{ project }}">
+            <button type="submit" class="secondary" aria-label="Plan this: {{ child.title }}">Plan this</button>
+          </form>
+          {% endif %}
+{% if child.starts > 0 %}
+          <form method="post" action="/ui/tasks/{{ child.id }}/start">
+            {% call ui::csrf(token) %}{% endcall %}<input type="hidden" name="back" value="/ui/backlog?project={{ project }}">
+            <button type="submit" class="secondary" aria-label="Start: {{ child.title }}">Start{% if child.starts > 1 %} ({{ child.starts }} tasks){% endif %}</button>
+          </form>
+          {% endif %}
+          {% if let Some((after, before)) = child.up %}
+          <form method="post" action="/ui/tasks/{{ child.id }}/rank" hx-post="/ui/tasks/{{ child.id }}/rank" hx-target="#backlog-{{ section.id }}" hx-swap="outerHTML">
+            {% call ui::csrf(token) %}{% endcall %}
+            <input type="hidden" name="after" value="{{ after }}"><input type="hidden" name="before" value="{{ before }}"><input type="hidden" name="project" value="{{ project }}">
+            <button type="submit" class="secondary" data-queue-key="{{ child.id }}:up" aria-label="Move up: {{ child.title }}">Move up</button>
+          </form>
+          {% endif %}
+          {% if let Some((after, before)) = child.down %}
+          <form method="post" action="/ui/tasks/{{ child.id }}/rank" hx-post="/ui/tasks/{{ child.id }}/rank" hx-target="#backlog-{{ section.id }}" hx-swap="outerHTML">
+            {% call ui::csrf(token) %}{% endcall %}
+            <input type="hidden" name="after" value="{{ after }}"><input type="hidden" name="before" value="{{ before }}"><input type="hidden" name="project" value="{{ project }}">
+            <button type="submit" class="secondary" data-queue-key="{{ child.id }}:down" aria-label="Move down: {{ child.title }}">Move down</button>
+          </form>
+          {% endif %}
+          {% if child.ranked %}
+          <form method="post" action="/ui/tasks/{{ child.id }}/rank" hx-post="/ui/tasks/{{ child.id }}/rank" hx-target="#backlog-{{ section.id }}" hx-swap="outerHTML">
+            {% call ui::csrf(token) %}{% endcall %}
+            <input type="hidden" name="clear" value="1"><input type="hidden" name="project" value="{{ project }}">
+            <button type="submit" class="link" data-queue-key="{{ child.id }}:clear" aria-label="Clear rank: {{ child.title }}">Clear rank</button>
+          </form>
+          {% endif %}
+        </div>
+        {% endif %}{% endif %}
+      </li>
+    {% endfor %}
+    </ol>
+  </details>
+  {% endif %}
+</li>

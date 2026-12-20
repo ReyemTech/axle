@@ -783,6 +783,7 @@ store_matrix!(reopening_a_ready_task_breaks_its_stretch, |store: Arc<
             unblock: None,
             version: Some(t.version),
             sanctioned: None,
+            plan_only: None,
         })
         .await
         .unwrap();

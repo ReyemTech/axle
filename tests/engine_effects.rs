@@ -1003,6 +1003,33 @@ store_matrix!(
     }
 );
 
+store_matrix!(
+    engine_clean_pr_does_not_complete_a_parent_with_a_parked_subtask,
+    |store: Arc<dyn Store>| async move {
+        // A subtask still in the backlog is live: the parent's work is not finished.
+        let f = fx_parent(store).await;
+        let tasks = TaskService::new(
+            f.store.clone(),
+            f.clock.clone(),
+            Duration::minutes(15),
+            Duration::hours(2),
+            Duration::seconds(90),
+        );
+        let parked = tasks.move_to_backlog(f.child.unwrap()).await.unwrap();
+        assert_eq!(parked.status, TaskStatus::Backlog);
+        let pass = live_pass(&f);
+        store_snapshot(&f, &clean_at("aaaaaaaa1")).await;
+        pass.run().await;
+        assert_eq!(f.task().await.status, TaskStatus::Claimed);
+        let rows = auto_complete_rows(&f).await;
+        assert!(
+            rows.iter()
+                .any(|r| r.reason.contains("1 subtask(s) not done or cancelled")),
+            "{rows:?}"
+        );
+    }
+);
+
 /// The engine's snapshot of PR #9, merged into main at `abc123`, with release v1.2.0 and
 /// a successful deployment to production containing it.
 fn merged_released() -> PrSnapshot {

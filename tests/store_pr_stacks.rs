@@ -533,6 +533,8 @@ fn adopt_req(sx: &Sx, n: i64, at: OffsetDateTime) -> AdoptRequest {
         request_chain: Vec::new(),
         request_dedupe_key: None,
         rank: None,
+        plan_only: false,
+        docs: Vec::new(),
         priority: Priority::Normal,
         size: axle::store::TaskSize::default(),
         requirements: axle::store::TaskRequirements::default(),

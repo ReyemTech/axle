@@ -55,7 +55,7 @@ pub(super) fn scope_pair(cookies: &[String]) -> String {
 }
 
 #[tokio::test]
-async fn nav_has_five_primary_items_and_more_with_insights_and_admin() {
+async fn nav_has_six_primary_items_and_more_with_insights_and_admin() {
     let app = app().await;
     let cookie = app.login().await;
     let page = app.get("/ui/board", Some(&cookie)).await;
@@ -64,7 +64,10 @@ async fn nav_has_five_primary_items_and_more_with_insights_and_admin() {
         .iter()
         .map(|t| t.split_whitespace().next().unwrap_or("").to_string())
         .collect();
-    assert_eq!(primary, ["Home", "Needs", "Board", "Activity", "Chat"]);
+    assert_eq!(
+        primary,
+        ["Home", "Needs", "Board", "Backlog", "Activity", "Chat"]
+    );
     assert_eq!(
         select_texts(&page, "nav.tabs details.more > summary")[0].trim(),
         "More"
@@ -83,7 +86,7 @@ async fn nav_has_five_primary_items_and_more_with_insights_and_admin() {
         ["Log out"]
     );
     // The old eleven tabs are gone from the row.
-    assert!(select_texts(&page, "nav.tabs > a").len() == 5);
+    assert!(select_texts(&page, "nav.tabs > a").len() == 6);
 }
 
 #[tokio::test]

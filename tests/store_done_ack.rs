@@ -216,6 +216,7 @@ async fn reopen(env: &Env, id: TaskId, now: OffsetDateTime) -> Transitioned {
             unblock: None,
             version: None,
             sanctioned: None,
+            plan_only: None,
         })
         .await
         .unwrap()

@@ -757,7 +757,7 @@ set `include_acked=true` to include them.
 |---|---|
 | `session` | Deprecated: send the `X-Axl-Session` header ([Naming the session](#naming-the-session)). One of the two is required: the token's registered session, whose home project scopes the list. |
 | `project` | Project key or display name. If present, it must match the session's home project. |
-| `status` | Exact task status: `requested`, `open`, `planning`, `claimed`, `blocked`, `review`, `delivering`, `done` or `cancelled`. |
+| `status` | Exact task status: `requested`, `backlog`, `open`, `planning`, `claimed`, `blocked`, `review`, `delivering`, `done` or `cancelled`. Without it, `backlog` tasks are listed too. |
 | `priority` | Exact priority: `low`, `normal`, `high` or `urgent`. |
 | `min_priority` | Minimum priority, inclusive. |
 | `owner` | Owning agent in the session's project: `<project>/<host>/<harness>` or `<host>/<harness>`. |

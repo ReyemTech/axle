@@ -1166,6 +1166,7 @@ fn probe_request(
         unblock: None,
         version: Some(t.version),
         sanctioned: None,
+        plan_only: None,
     }
 }
 

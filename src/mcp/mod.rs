@@ -806,6 +806,12 @@ impl<'a> Labels<'a> {
         if let Some(b) = &t.block {
             v["blocked"] = self.block(t, b).await?;
         }
+        if t.plan_only {
+            v["plan_only"] = json!(true);
+        }
+        if !t.docs.is_empty() {
+            v["docs"] = json!(t.docs);
+        }
         Ok(v)
     }
 

@@ -173,6 +173,8 @@ impl Env {
             request_chain: Vec::new(),
             request_dedupe_key: None,
             rank: None,
+            plan_only: false,
+            docs: Vec::new(),
             priority: axle::domain::Priority::Normal,
             size: axle::store::TaskSize::default(),
             requirements: axle::store::TaskRequirements::default(),
@@ -267,6 +269,7 @@ impl Env {
             sanctioned: None,
             block: None,
             unblock: None,
+            plan_only: None,
         };
         assert!(self.store.transition_task(&req).await.unwrap().is_some());
     }
@@ -1831,6 +1834,7 @@ fn release_like(task: TaskId, now: OffsetDateTime) -> TransitionRequest {
         unblock: None,
         version: None,
         sanctioned: None,
+        plan_only: None,
     }
 }
 

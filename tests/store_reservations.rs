@@ -122,6 +122,8 @@ fn task_in(project: ProjectId, title: &str, sanctioned: bool) -> Task {
         request_chain: Vec::new(),
         request_dedupe_key: None,
         rank: None,
+        plan_only: false,
+        docs: Vec::new(),
         priority: axle::domain::Priority::Normal,
         size: axle::store::TaskSize::default(),
         requirements: axle::store::TaskRequirements::default(),
@@ -196,6 +198,7 @@ async fn queue(store: &Arc<dyn Store>, task: TaskId, at: OffsetDateTime) {
         sanctioned: None,
         block: None,
         unblock: None,
+        plan_only: None,
     };
     assert!(store.transition_task(&req).await.unwrap().is_some());
 }
@@ -265,6 +268,7 @@ async fn transition_held(
         sanctioned: None,
         block,
         unblock: None,
+        plan_only: None,
     };
     assert!(store.transition_task(&req).await.unwrap().is_some());
 }
@@ -297,6 +301,7 @@ async fn make_planning(store: &Arc<dyn Store>, who: &Resolved, task: TaskId, now
         sanctioned: None,
         block: None,
         unblock: None,
+        plan_only: None,
     };
     assert!(store.transition_task(&req).await.unwrap().is_some());
 }
@@ -768,6 +773,7 @@ async fn cancel_task(store: &Arc<dyn Store>, id: TaskId) {
         sanctioned: None,
         block: None,
         unblock: None,
+        plan_only: None,
     };
     assert!(store.transition_task(&req).await.unwrap().is_some());
 }

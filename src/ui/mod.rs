@@ -20,6 +20,7 @@ pub mod admin_health;
 pub mod agent_context;
 pub mod assets;
 pub mod auto_merge;
+mod backlog;
 pub mod capabilities;
 pub mod chat;
 mod checks;
@@ -926,6 +927,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/board/autonomy", get(views::board_autonomy))
         .route("/ui/board/density", get(views::set_density))
         .route("/ui/board/queue", get(queue::queue_page))
+        .route("/ui/backlog", get(backlog::backlog_page))
+        .route("/ui/tasks/{id}/plan-this", post(backlog::plan_this))
+        .route("/ui/tasks/{id}/start", post(backlog::start))
+        .route("/ui/tasks/{id}/backlog", post(backlog::move_to_backlog))
         .route("/ui/tasks/{id}/card", get(views::card_fragment))
         .route("/ui/activity", get(activity::activity))
         .route("/ui/history", get(activity::history_redirect))

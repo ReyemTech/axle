@@ -135,8 +135,10 @@ Most task tools return a task summary. `task_create` and `task_get` add `body`.
 }
 ```
 
-`status` is one of `requested`, `open`, `planning`, `claimed`, `blocked`, `review`, `delivering`,
-`done`, `cancelled`. `task_get` and `task_claim` also return `short_id` (`axl-` and 8 hex digits) and
+`status` is one of `requested`, `backlog`, `open`, `planning`, `claimed`, `blocked`, `review`,
+`delivering`, `done`, `cancelled` (a [backlog](concepts.md#the-backlog) task is parked until
+the human starts it). A task sent from the backlog to be planned adds `"plan_only": true`; a
+task that names the project docs it comes from adds `docs` (their names). `task_get` and `task_claim` also return `short_id` (`axl-` and 8 hex digits) and
 `delivery`: `null` when the task's project has no stages enabled (even with a PR linked),
 otherwise `{ stage, stages_enabled, pr: { url, number, state, ci } | null }`. `ci` is `none`,
 `pending`, `passing` or `failing` (always `none` without the
@@ -492,7 +494,8 @@ appear.
 
 ### `task_create`
 
-Create an open task. Its body becomes the first message of its thread.
+Create an open task, or a parked one with `backlog: true`. Its body becomes the first message
+of its thread.
 
 | Parameter | Type | Notes |
 |---|---|---|
@@ -506,6 +509,8 @@ Create an open task. Its body becomes the first message of its thread.
 | `requires_plan` | boolean | Require a human-approved plan before work. Left out, the project's `work.require_plan_default` setting decides (off unless the human turned it on), except for a step: a subtask you create under a sanctioned task you hold that is past its plan gate (its plan approved, or no gate) needs no plan of its own. An explicit value always wins. |
 | `priority` | string | How soon this should be worked on: `low`, `normal` (default), `high` or `urgent`. Use this, not a `[P0]`-`[P3]` title prefix. Only the human sets or clears `urgent`: an agent asking for it is refused, see [priority](#priority). |
 | `blocked_by` | string array | Task ids this task is [blocked by](concepts.md#blocked-by-dependencies): it cannot be claimed, offered or announced until each is done, cancelled or at its link's `until` stage. The links are written with the task. At most 20; each must exist (else `linked task <id> not found`). |
+| `backlog` | boolean | `true` parks the task in the [backlog](concepts.md#the-backlog): nobody claims it, is woken for it or is offered it until the human presses Start. A task under a backlog parent is always created there; the response shows `status: "backlog"`. Use it to bring a roadmap in: epics as parents (with `requires_plan: false` when they have children), steps as children, the order as `blocked_by` links. |
+| `docs` | string array | Names of the project docs the task comes from, such as `.planning/ROADMAP.md`: at most 8, each one word of at most 300 characters (a leading `./` or `/` is dropped). |
 | `blocked_until` | string | The stage every `blocked_by` link waits for: `merged`, `released`, `deployed` or `done`. Left out, each link takes [its default](concepts.md#blocked-by-dependencies): `released` for a blocker in another project that publishes releases, else `merged`. The response's `blocked_until` lists `{id, until}` for each link. |
 
 ```json
@@ -601,7 +606,7 @@ a free session if there is one, else queued (also during the project's quiet hou
 | `body` | string, required | At most 64 KB. |
 | `eligibility` | object | `harness` and/or `host` allowed to claim it. |
 | `importance` | string | `normal` (default), `high` or `urgent`; applies to the first message. |
-| `parent` | string | Parent task id, to make the request a child task. |
+| `parent` | string | Parent task id, to make the request a child task. Refused under a [backlog](concepts.md#the-backlog) task, or one open to be planned only: `the parent is in the backlog: start it, or move this task to the backlog first`. |
 | `priority` | string | The requested task's: how soon it should be worked on, `low`, `normal` (default), `high` or `urgent`. Use this, not a `[P0]`-`[P3]` title prefix. Only the human sets or clears `urgent`: an agent asking for it is refused, see [priority](#priority). |
 
 ```json
@@ -641,7 +646,7 @@ Agents cannot ack tasks; only the human can, in the web UI.
 | Parameter | Type | Notes |
 |---|---|---|
 | `project` | string | Also matches parent tasks that span this project. |
-| `status` | string | One status, such as `delivering` or `requested` (work requests awaiting the human). A default listing never hides `delivering` tasks. |
+| `status` | string | One status, such as `delivering` or `requested` (work requests awaiting the human). A default listing never hides `delivering` tasks, and always leaves `backlog` tasks out: ask for `status: "backlog"` to list them. |
 | `owner` | string | Owning agent label. |
 | `parent` | string | List this task's children. |
 | `include_acked` | boolean | Also return acked and auto-acked done tasks. Default `false`. |
@@ -777,6 +782,12 @@ knows no best model for, or Codex before its app-server reported a list) the ste
 "your most capable model". For Codex it adds that turns Axle wakes the agent for on this
 task already run on the model.
 
+A task the human sent from the backlog to be planned (`plan_only`) is always claimed into
+`planning`, and its `next_step` says: "The human wants a plan for this backlog task, not the
+work. … When it is approved the task returns to the backlog and is no longer yours; do not
+start building." A claim of a task whose plan was approved earlier (by you or another agent)
+goes straight to `claimed`, and its `next_step` points at the `plan` message in the thread.
+
 When `next` finds nothing: `{ "task": null, "note": "no open task you are eligible for in github.com/acme/web-app" }`.
 
 **At the subscription limit.** When your harness account is at or over the project's
@@ -802,6 +813,7 @@ Errors:
 - `you are not eligible for this task (harness, host or project)`
 - `task not found`, `the task is done`, `the task is cancelled`
 - `waiting for the human to approve this request` (a work request the human has not approved yet)
+- `the task is in the backlog: only the human starts it`
 - `blocked by axl-xxxxxxxx, …: it can be claimed once each is done, cancelled or at the stage its link waits for (task_get lists them under blocked_by, with `until`)`
   (open work, or a lapsed claim, with an unsatisfied [blocker](concepts.md#blocked-by-dependencies);
   read under the claim's lock. Taking back your own held task is not gated. The blockers are
@@ -868,11 +880,12 @@ merged) changes no status.
 | `add_projects` | string array | Projects to add to a top-level task. Creator or owner. Never removed; adding one already listed does nothing. |
 | `related` | array of `{id, kind}` | Links from this task to others. Creator or owner. `kind` is `relates`, `follow-up` (this task follows up the other), `duplicate` (this task duplicates the other: it is cancelled with a note in its thread; refused once it is done), `blocked-by` (this task cannot be claimed until the other is done, cancelled or at the link's `until` stage) or `blocks` (the other task is blocked by this one; stored as the other's `blocked-by`). Each entry may carry `until` with `blocked-by` / `blocks` only (else ``` `until` goes only with a `blocked-by` or `blocks` link ```): `merged`, `released`, `deployed` or `done`. Left out, an existing link keeps its stage and a new one takes [the default](concepts.md#blocked-by-dependencies); a new stage on an existing link replaces it and gates the task again. The response's `until` lists `{id, until}` for each dependency added. The linked task needs no rights; both tasks show the link. At most 20 links per task; one link per pair, so a new kind replaces the old one. A `blocked-by` / `blocks` link that would close a cycle is refused: ``blocked-by axl-… would make a cycle: it is already blocked by or waits on this one (directly or through other tasks)``; the walk follows both `blocked-by` links and the task a blocked task waits on (`waiting_on`). |
 | `unrelate` | string array | Task ids whose link with this task to remove, whichever task added it. Creator or owner. Removing does not reopen a duplicate. |
-| `parent` | string | Move this top-level task under this parent (id). Creator or owner. See below. |
+| `parent` | string | Move this top-level task under this parent (id). Creator or owner. See below. A started task cannot move under a [backlog](concepts.md#the-backlog) parent: `the parent is in the backlog: start it, or move this task to the backlog first`. |
 | `pr` | string | URL of a pull request you opened. Creator or owner, in any status except `cancelled`; a `done` task takes a late link until its PR has merged. For a numbered PR in a project with delivery stages, the link starts delivery at In PR and clears the previous completion time and acknowledgment. Reaching the last enabled stage completes the task again with a new `delivered` event; unresolved review findings before then reopen it to `claimed` and wake its owner. Without delivery stages (or for an unnumbered link), the task stays done. A late-linked PR closed without merging is no longer followed. The PR may be in the project's repository, in the repository of a project taking part in the task (a subtask uses its top-level task's), or in another registered project's repository, which is then added to the task (the top-level task, for a subtask) as taking part. A repository no project has is refused. Each PR reported is added to the task's stack (until the task is merged); the response's `pr_stack` says where it landed, such as `PR #13 is 2 of 2 of this task`. Report every PR you open for the task: Axle follows each one (CI, reviews, conflicts) and completes the task only once all of them are clean or merged. See [delivery](delivery.md#pr-stacks). |
 | `unlink_pr` | string | URL of a PR to remove from the task's stack, such as one opened by mistake. Creator or owner; refused once the task has merged, on a cancelled task, and for a PR the task does not hold. |
 | `workspace` | object | `{"path": "<absolute path>", "branch": "<git branch>"}` (branch optional): where the task's work lives, when it is not where you run, such as a subagent's worktree. Creator or owner; the host is yours. It then wins over the folder your session reports until the task changes owner. |
 | `paths` | string array | Repo-relative globs this task touches. **Replaces** the task's declared set (`[]` clears it). The session holding the task only; refused before any other write in the call. See [file reservations](#file-reservations). |
+| `docs` | string array | **Replaces** the names of the project docs the task comes from (`[]` clears them; at most 8, as for `task_create`). Creator or owner; the previous list is kept in the `edited` event. |
 | `priority` | string | `low`, `normal` or `high`. Creator or holder. Checked with the rest before any write, so a refused priority changes nothing; `urgent`, or changing an urgent task's priority, is the human's alone. See [priority](#priority). |
 
 ```json
@@ -1189,7 +1202,7 @@ agent cannot take over this way.
 | `changed_files` | string array | Paths. |
 | `tests` | string array | Commands or test names that passed. |
 | `links` | string array | Pull requests, builds, docs. In a project with delivery stages, a pull request of the project's repository is linked to the task if none is yet; without stages nothing is linked. |
-| `followups` | array of `{title, body}` | Work found while doing this task and left for later; at most 5. Each becomes a top-level, `low`-priority task in this task's project, linked `follow-up` to this task (the new task follows it up). It is created quietly: open and in `available_tasks`, but not announced with a new-task wake (autonomy pick-up can still offer it). When an open task of the project (`requested` through `review`) already has the same title, compared trimmed, with spacing collapsed, case and trailing `.`, `!` or `?` ignored, that task gets the link instead and nothing is created; one already linked to this task, in any kind, keeps that link. `title` is one line of at most 200 characters; `body` is optional, at most 64 KB. |
+| `followups` | array of `{title, body}` | Work found while doing this task and left for later; at most 5. Each becomes a top-level, `low`-priority task in this task's project's [backlog](concepts.md#the-backlog), linked `follow-up` to this task (the new task follows it up). When a live task of the project (`requested`, `backlog`, then `open` through `review`) already has the same title, compared trimmed, with spacing collapsed, case and trailing `.`, `!` or `?` ignored, that task gets the link instead and nothing is created; one already linked to this task, in any kind, keeps that link. `title` is one line of at most 200 characters; `body` is optional, at most 64 KB. |
 
 ```json
 { "id": "01a21e49-0e09-77db-8833-c454a159bf8e", "summary": "Added a token bucket on /login.", "changed_files": ["src/auth.rs"], "tests": ["cargo test login_rate_limit"], "followups": [ { "title": "Rate-limit /signup too", "body": "Same bucket; /signup has none yet." } ] }
@@ -1201,9 +1214,8 @@ Returns the task object with `status: "done"`, or `"delivering"` when the projec
 With `followups`, the result adds `followups`: one `{title, id, outcome}` per entry, in order,
 where `outcome` is `created` or `linked` (an existing open task). An entry that could not be
 filed after the task was completed (say, a task already at the 20-link limit) shows
-`outcome: "failed"` and an `error`; the completion stands. A follow-up is a new open task, so
-with `work.wake_on_new_task` on it wakes the project's sessions like any other (see
-[new tasks](concepts.md#new-tasks)).
+`outcome: "failed"` and an `error`; the completion stands. A follow-up waits in the backlog
+and wakes nobody until the human starts it.
 `task_complete` never contacts GitHub. Errors: `a summary is required`,
 `invalid followups: at most 5 entries`, `invalid followups: each follow-up needs a title`, a
 follow-up title over 200 characters or a body over 64 KB (all refused before the task is

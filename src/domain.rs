@@ -333,6 +333,9 @@ text_enum!(ScopeState {
 pub enum TaskStatus {
     /// Asked of another project and waiting for the human to approve it; never claimable.
     Requested,
+    /// Parked by the human or an agent: never claimable, offered, woken for or queued. Only
+    /// the human's Start (or Plan this) in the web UI moves it on.
+    Backlog,
     Open,
     /// Claimed, but the owner is writing a plan for the human to approve before any work.
     Planning,
@@ -348,6 +351,7 @@ pub enum TaskStatus {
 
 text_enum!(TaskStatus {
     Requested => "requested",
+    Backlog => "backlog",
     Open => "open",
     Planning => "planning",
     Claimed => "claimed",
@@ -360,8 +364,9 @@ text_enum!(TaskStatus {
 
 impl TaskStatus {
     /// Every status, in workflow order.
-    pub const ALL: [TaskStatus; 9] = [
+    pub const ALL: [TaskStatus; 10] = [
         Self::Requested,
+        Self::Backlog,
         Self::Open,
         Self::Planning,
         Self::Claimed,
@@ -865,6 +870,11 @@ pub struct Task {
     /// The owner's manual order within the priority (the Queue view): a fractional index
     /// (`service::rank`), lowest first, ahead of every unranked task. `None`: unranked.
     pub rank: Option<String>,
+    /// The human pressed Plan this on it in the backlog: a claim only plans it (it never
+    /// becomes `claimed`), and approving the plan returns it to the backlog.
+    pub plan_only: bool,
+    /// The names of the project docs the task comes from (at most 8).
+    pub docs: Vec<String>,
 }
 
 /// What a blocked task waits on.
@@ -1726,6 +1736,14 @@ pub enum TaskEventKind {
     /// not pushed, so it told the human instead (payload: `by: "stall"`, `quiet_hours`). Once
     /// until something else happens on the task.
     StallEscalated,
+    /// The human pressed Plan this on a backlog task: it is open and `plan_only`, so a claim
+    /// plans it and the approved plan returns it to the backlog.
+    PlanRequested,
+    /// The human pressed Start on a backlog task (payload: `epic`, the task Start was pressed
+    /// on when it is not this one; `container`, true for a parent left unsanctioned).
+    Started,
+    /// The task went (back) to the backlog (payload: `reason`, `human` or `plan_approved`).
+    Backlogged,
 }
 
 impl TaskEventKind {
@@ -1800,6 +1818,9 @@ text_enum!(TaskEventKind {
     NeedsYouRestored => "needs_you_restored",
     Checked => "checked",
     StallEscalated => "stall_escalated",
+    PlanRequested => "plan_requested",
+    Started => "started",
+    Backlogged => "backlogged",
 });
 
 /// Where a task's work lives: the host, the absolute path (repo checkout or worktree root)
@@ -2170,6 +2191,8 @@ mod tests {
             size: crate::store::TaskSize::default(),
             requirements: crate::store::TaskRequirements::default(),
             rank: None,
+            plan_only: false,
+            docs: Vec::new(),
         };
         let done = |at| task(TaskStatus::Done, Some(at), None);
         assert_eq!(ack_state(&done(now - n), now - n), Some(AckState::Unseen));

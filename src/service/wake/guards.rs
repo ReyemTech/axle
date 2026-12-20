@@ -168,6 +168,8 @@ mod tests {
             request_chain: chain,
             request_dedupe_key: None,
             rank: None,
+            plan_only: false,
+            docs: Vec::new(),
             priority: crate::domain::Priority::Normal,
             size: crate::store::TaskSize::default(),
             requirements: crate::store::TaskRequirements::default(),

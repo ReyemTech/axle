@@ -17,6 +17,8 @@ pub enum Nav {
     None,
     Home,
     Board,
+    /// Tasks parked until the human presses Start.
+    Backlog,
     Needs,
     /// Messages and finished tasks (Inbox and History merged).
     Activity,
@@ -57,12 +59,13 @@ const fn item(nav: Nav, href: &'static str, label: &'static str, group: NavGroup
     }
 }
 
-/// Every destination (spec C.1): four primary items, then More's Insights and Admin.
+/// Every destination (spec C.1): six primary items, then More's Insights and Admin.
 /// Activity is Inbox and History merged (spec D.2); their old URLs redirect to it.
-pub const NAV_ITEMS: [NavItem; 12] = [
+pub const NAV_ITEMS: [NavItem; 13] = [
     item(Nav::Home, "/ui/", "Home", NavGroup::Primary),
     item(Nav::Needs, "/ui/needs", "Needs you", NavGroup::Primary),
     item(Nav::Board, "/ui/board", "Board", NavGroup::Primary),
+    item(Nav::Backlog, "/ui/backlog", "Backlog", NavGroup::Primary),
     item(Nav::Activity, "/ui/activity", "Activity", NavGroup::Primary),
     item(Nav::Chat, "/ui/chat", "Chat", NavGroup::Primary),
     item(Nav::Usage, "/ui/usage", "Usage", NavGroup::Insights),
@@ -82,10 +85,11 @@ pub const NAV_ITEMS: [NavItem; 12] = [
 /// The go-to shortcuts (spec C.5): `g` then this key opens the page. The keyboard help
 /// dialog lists them, and app.js reads its links, so this table is the only place they are
 /// defined.
-pub const GO_KEYS: [(char, Nav); 11] = [
+pub const GO_KEYS: [(char, Nav); 12] = [
     ('h', Nav::Home),
     ('n', Nav::Needs),
     ('b', Nav::Board),
+    ('l', Nav::Backlog),
     ('a', Nav::Activity),
     ('c', Nav::Chat),
     ('u', Nav::Usage),

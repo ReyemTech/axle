@@ -167,7 +167,7 @@ pub async fn queue(
 pub enum RankError {
     #[error("no such task")]
     NotFound,
-    #[error("only open tasks are ranked")]
+    #[error("only open and backlog tasks are ranked")]
     NotOpen,
     #[error("the queue changed; reload it")]
     Stale,
@@ -239,6 +239,78 @@ pub async fn move_task(
             .set_task_ranks(&writes, &expect, Some(task.priority))
             .await?
         {
+            return store.get_task(id).await?.ok_or(RankError::NotFound);
+        }
+    }
+    Err(RankError::Stale)
+}
+
+/// The backlog order of `tasks` (siblings: one project's top-level backlog items, or one
+/// epic's children): ranked first by rank, then unranked oldest first. Priority does not
+/// order the backlog.
+pub fn backlog_order(tasks: &mut [Task]) {
+    tasks.sort_by(|a, b| rank_key(a).cmp(&rank_key(b)));
+}
+
+/// Moves backlog task `id` among its siblings (same parent, in the backlog) to sit between
+/// `after` and `before` (its new neighbours as the Backlog page showed them; `None`: an end).
+/// An epic's subtasks are ranked among all its parked subtasks; top-level siblings are those
+/// of the page's section: `scope`'s backlog (the tasks taking part in it too) when the page
+/// is scoped to a project, else the task's home project's own.
+/// The siblings are the write's guard: a concurrent move is read again and tried once more.
+/// Returns the task as it is now.
+pub async fn move_in_backlog(
+    store: &dyn Store,
+    id: TaskId,
+    after: Option<TaskId>,
+    before: Option<TaskId>,
+    scope: Option<ProjectId>,
+) -> Result<Task, RankError> {
+    for _ in 0..MOVE_TRIES {
+        let task = store.get_task(id).await?.ok_or(RankError::NotFound)?;
+        if task.status != TaskStatus::Backlog {
+            return Err(RankError::NotOpen);
+        }
+        let mut siblings: Vec<Task> = store
+            .list_tasks(&TaskFilter {
+                // An epic's subtasks are its own, whatever their project.
+                project: match task.parent_id {
+                    Some(_) => None,
+                    None => Some(scope.unwrap_or(task.project_id)),
+                },
+                status: Some(TaskStatus::Backlog),
+                parent: task.parent_id,
+                top_level: task.parent_id.is_none(),
+                ..TaskFilter::default()
+            })
+            .await?
+            .into_iter()
+            .filter(|t| {
+                t.id != id
+                    && (task.parent_id.is_some()
+                        || scope.is_some()
+                        || t.project_id == task.project_id)
+            })
+            .collect();
+        let known = |n: Option<TaskId>| n.is_none_or(|n| siblings.iter().any(|t| t.id == n));
+        if !known(after) || !known(before) || after == Some(id) || before == Some(id) {
+            return Err(RankError::Stale);
+        }
+        backlog_order(&mut siblings);
+        let at = |n: Option<TaskId>| n.and_then(|n| siblings.iter().position(|t| t.id == n));
+        let pos = match (at(after), at(before)) {
+            (_, Some(b)) => b,
+            (Some(a), None) => a + 1,
+            (None, None) => 0,
+        };
+        let order: Vec<RankWrite> = siblings.iter().map(|t| (t.id, t.rank.clone())).collect();
+        let writes: Vec<RankWrite> = placement(&order, pos, id)
+            .into_iter()
+            .map(|(t, r)| (t, Some(r)))
+            .collect();
+        let mut expect = order;
+        expect.push((id, task.rank.clone()));
+        if store.set_task_ranks(&writes, &expect, None).await? {
             return store.get_task(id).await?.ok_or(RankError::NotFound);
         }
     }

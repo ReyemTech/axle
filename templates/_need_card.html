@@ -8,6 +8,7 @@
   <div class="card-meta">
     {% if let Some(p) = n.project %}{% call ui::pill(p) %}{% endcall %}{% endif %}
     {% if let Some((pk, pl)) = n.priority_chip() %}{% call ui::chip("priority-" ~ pk, pl, "Task priority: agents pick higher priority work first") %}{% endcall %}{% endif %}
+    {% if n.plan_only %}{% call ui::chip_quiet("plan-only", "Plan only", "Sent from the backlog for a plan only: approving returns it to the backlog") %}{% endcall %}{% endif %}
     {% if let Some(a) = n.agent %}<span class="need-agent"><span class="visually-hidden">from </span><span class="owner">{{ a }}</span></span>{% endif %}
     <span class="need-wait">waiting <time datetime="{{ n.since }}" title="{{ n.since }}">{{ n.waited }}</time></span>
   </div>
@@ -74,7 +75,7 @@
       {% call ui::csrf(token) %}{% endcall %}
       <input type="hidden" name="back" value="{{ back }}">
       <input type="hidden" name="plan" value="{{ pid }}">
-      {% if n.options.is_empty() %}<button type="submit">Approve plan</button>{% else %}<button type="submit" class="secondary">Approve as written</button>{% endif %}
+      {% if n.plan_only %}<button type="submit"{% if !n.options.is_empty() %} class="secondary"{% endif %}>Approve plan (stays in backlog)</button>{% else if n.options.is_empty() %}<button type="submit">Approve plan</button>{% else %}<button type="submit" class="secondary">Approve as written</button>{% endif %}
     </form>
     <details class="need-changes">
       <summary class="button-like">Request changes</summary>

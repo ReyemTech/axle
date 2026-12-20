@@ -1211,7 +1211,7 @@ pub trait Store: Send + Sync {
     async fn set_task_priority(&self, req: &PriorityRequest) -> StoreResult<PriorityOutcome>;
     /// Sets (or with `None` clears) the owner's manual rank (`Task::rank`) of each task in
     /// `writes`, in one transaction that first locks every task named (id order) and checks
-    /// the guard: each `expect` task, and each written one, is `open` (and has `priority`, when
+    /// the guard: each `expect` task, and each written one, is `open` or `backlog` (and has `priority`, when
     /// given), and each `expect` task still has exactly that rank. Any miss is `false` with nothing written. The human's ordering preference, not task
     /// state: no event, no version or `updated_at` bump.
     async fn set_task_ranks(
@@ -1640,6 +1640,16 @@ pub trait Store: Send + Sync {
     /// transaction.
     /// `None` when the guard did not match (callers re-read to explain why).
     async fn transition_task(&self, req: &TransitionRequest) -> StoreResult<Option<Transitioned>>;
+    /// The human's Start on `req.task`, in one transaction. Every `backlog` task in its
+    /// subtree (the task included) becomes `open`: a leaf (no children) sanctioned, a task
+    /// with children of its own unsanctioned (a container, at every level). Every ancestor
+    /// still in the backlog becomes `open` and unsanctioned too, so no started task has a
+    /// backlog ancestor. Each moved task clears `plan_only`, bumps `version` and gets one
+    /// `started` event (`started_payload`). Returns the moved tasks (empty: nothing in that
+    /// subtree was in the backlog, or an ancestor is being planned only, whose approval
+    /// returns it to the backlog). A task in the subtree being planned only (the root too) is
+    /// not descended into: what is parked under it stays parked.
+    async fn start_backlog(&self, req: &StartRequest) -> StoreResult<Vec<Task>>;
     /// Applies `req` (a stale holder's release, `blocked` / `review` / `delivering` → `open`, or its escalation, which keeps the status) only while
     /// `guard` holds, read in the same transaction as the write: `guard.owner` still holds the
     /// task at `guard.version`, the task waits on nobody in Axle (`waiting_on` is not the human

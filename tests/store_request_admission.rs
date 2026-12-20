@@ -76,6 +76,8 @@ fn request(by: &Resolved, key: &str, at: OffsetDateTime) -> (Task, TaskEvent, Me
         request_chain: vec![project],
         request_dedupe_key: Some(key.into()),
         rank: None,
+        plan_only: false,
+        docs: Vec::new(),
         priority: axle::domain::Priority::Normal,
         size: axle::store::TaskSize::default(),
         requirements: axle::store::TaskRequirements::default(),

@@ -271,6 +271,9 @@ kbd {
   background: var(--sig-green);
 }
 :is(.aspect[data-aspect="open"], .station[data-status="open"]) { border-color: var(--text); }
+/* Backlog: a dotted muted ring, parked and not a signal (no hue); always beside its word. */
+:is(.aspect[data-aspect="backlog"], .station[data-status="backlog"]) { border-style: dotted; border-color: var(--muted); }
+.station-word { margin-left: 14px; font-size: 11px; color: var(--muted); white-space: nowrap; }
 /* Delivering: a solid dot inside an outer ring (block cleared, train still moving). Always
    beside the stage word; the ring keeps it apart from done's plain solid. */
 .aspect[data-aspect="delivering"] {
@@ -394,6 +397,8 @@ kbd {
 .tabs a:focus-visible { outline-offset: -2px; }
 /* The Needs you tab's count: what waits on the human, in the amber of the pulse item. */
 .tab-count { margin-left: 5px; font-weight: 700; color: var(--sig-amber); font-variant-numeric: tabular-nums; }
+/* The Backlog tab's count: a quiet number in the bar's muted ink, never the alert amber. */
+.tab-count.is-quiet { font-weight: 400; color: var(--bar-muted); }
 .topbar .search {
   flex: 1 1 120px;
   min-width: 0;
@@ -2118,3 +2123,15 @@ html:not(.js) [data-js-only] { display: none; }
   .chat-switch { display: inline-block; }
   .chat-msg { max-width: 94%; }
 }
+/* The Backlog (templates/backlog.html): dense rows like the Queue's. The backlog is not a
+   signal state, so it uses ink and muted text only, in both themes. */
+.backlog-project + .backlog-project { margin-top: 20px; }
+.backlog-sub { margin: 12px 0 4px; font-size: 0.85rem; font-weight: 600; color: var(--muted); }
+.backlog-list { list-style: none; margin: 0; padding: 0; }
+.backlog-row { flex-wrap: wrap; }
+.backlog-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; flex: 1 1 auto; min-width: 0; }
+.backlog-fact { font-size: 0.85rem; }
+.backlog-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.backlog-epic { flex-basis: 100%; margin: 4px 0 0 28px; }
+.backlog-epic > summary { cursor: pointer; font-size: 0.85rem; color: var(--muted); }
+.backlog-children { margin-top: 4px; }

@@ -56,8 +56,9 @@ Every page, Engine and Metrics included, shares one bar. From left to right:
   a project (`?project=`) shows that one instead, so a link can still widen a view to All
   projects. [Settings](#settings) opens on that project's overrides; Projects lists every
   project whatever the scope.
-- **Home**, **Needs you** with its count, **Board**, **Activity** (messages and finished
-  tasks) and **Chat** with its unread count ([Chat](#chat)), then **More**, which holds **Insights** (Usage, Metrics, Engine) and
+- **Home**, **Needs you** with its count, **Board**, **[Backlog](#backlog)** with a quiet
+  count of parked tasks (all projects; never the alert colour), **Activity** (messages and
+  finished tasks) and **Chat** with its unread count ([Chat](#chat)), then **More**, which holds **Insights** (Usage, Metrics, Engine) and
   **Admin** (Projects, Tokens, Settings, Approve a code) and **Log out**. When the page you are
   on sits under More, it reads **More: Settings** (for example). More works without
   JavaScript.
@@ -131,6 +132,7 @@ while you type in a field and while another dialog is open.
 | `g` `h` | Home |
 | `g` `n` | Needs you |
 | `g` `b` | Board |
+| `g` `l` | Backlog |
 | `g` `a` | Activity |
 | `g` `u` | Usage |
 | `g` `m` | Metrics |
@@ -427,9 +429,47 @@ details, and **Plan first — I approve before work starts**, ticked by default,
 **Priority** (urgent, high, normal or low; normal is selected). See
 [the plan gate](concepts.md#the-plan-gate). **Start now — wake an idle agent to begin** is
 also ticked by default: the task is routed to a free session at once. Untick it to create a
-plain open task that waits to be claimed.
+plain open task that waits to be claimed. **Add to backlog — agents will not start it until
+you press Start** parks the task in the [backlog](#backlog) instead; Start now is then
+ignored.
 
 <img src="images/new-task-form.webp" width="1440" alt="The New task form: lead project select, Also involves checkboxes for other projects, title, details, priority and ticked Plan first and Start now checkboxes.">
+
+## Backlog
+
+**Backlog** (`/ui/backlog`, after Board in the bar) holds the work parked until you press
+Start: tasks created with **Add to backlog** or by agents with `backlog: true`, and the
+follow-ups `task_complete` files. Agents never claim, are woken for or are offered them (see
+[the backlog](concepts.md#the-backlog)). It follows the top bar's project scope like the
+board; across all projects each project has a heading. The board shows none of these tasks.
+
+Each project lists **Started or being planned** first (an epic started with subtasks still
+parked, a task sent to be planned with "Plan being written by …" or "Plan waiting for you"),
+then the **parked** items, numbered in your order: ranked first, then oldest first, so a
+roadmap created in order reads in order. Each row says, in words, its priority when not
+normal, its plan ("No plan", "Plan approved"), what blocks it ("Blocked by axl-… · in
+backlog"), the docs it names, and who created it when. An epic (a task with subtasks) reads
+"Epic · 2 of 6 started" and expands to its subtasks, the parked ones first with their own
+buttons, the others with their status word. The first 200 items show; **Show all** lists the
+rest. The page updates live as tasks change, except while you drag a row.
+
+Each row's buttons:
+
+- **Plan this** (no approved plan yet): an agent writes a plan only. The task joins the board
+  marked **Plan only**; approving the plan (**Approve plan (stays in backlog)**) brings it
+  back here with the plan kept.
+- **Start**: the task becomes ordinary work the wake queue places on an idle session under
+  the usual caps. On an epic it starts every parked subtask: a confirm dialog says how many
+  and how many wait on blockers still parked. Leaves become work; the epic and any subtask
+  with subtasks wait as containers.
+- **drag**, **Move up**, **Move down** and **Clear rank**, as in the [Queue](#queue), within
+  the project (or within the epic for its subtasks).
+
+**Cancel task** and **Move to backlog** are on the [task page](#task-page): Move to backlog
+takes an open task nobody holds, or one being planned from the backlog. A backlog task's page
+shows the status **backlog**, its approved plan as "Approved plan · kept for when you start
+it", and **Plan this**, **Start** and **Cancel task**; the docs it names are listed by name.
+On the board, a started epic's subtask stations mark the ones still parked "backlog".
 
 ## Metrics
 
