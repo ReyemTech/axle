@@ -264,7 +264,7 @@ async fn catalogue_rls_forced() {
             assert_eq!(using.as_deref(), Some(want), "{table}: USING");
             assert_eq!(check.as_deref(), Some(want), "{table}: WITH CHECK");
         }
-        assert_eq!(scoped, 82);
+        assert_eq!(scoped, 83);
         admin.close().await;
     })
     .await;
@@ -684,7 +684,7 @@ async fn archive_import_never_lowers_sequences() {
 
 /// The foreign keys to a scoped table: every one is composite (see
 /// `catalogue_fks_are_composite`). A literal, so a new one is a conscious change.
-const COMPOSITE_FKS: usize = 97;
+const COMPOSITE_FKS: usize = 98;
 
 /// The foreign keys that stay single-column: their parent is server-level.
 const SINGLE_COLUMN_FKS: [&str; 12] = [

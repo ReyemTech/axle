@@ -554,6 +554,25 @@ impl SqliteStore {
             tx.rollback().await?;
             return Ok(None);
         };
+        // The tasks holding the PR at another head: the snapshot is a push to each.
+        let pushed: Vec<String> = if s.head_sha.is_empty() {
+            Vec::new()
+        } else {
+            sqlx::query_scalar(
+                "SELECT task_id FROM task_prs
+                  WHERE scope_id = ?1 AND repo = ?2 AND number = ?3 AND head_sha IS NOT ?4",
+            )
+            .bind(in_scope)
+            .bind(&s.repo)
+            .bind(s.number)
+            .bind(&s.head_sha)
+            .fetch_all(&mut *tx)
+            .await?
+        };
+        for task in &pushed {
+            let pr = (s.repo.as_str(), s.number, s.head_sha.as_str());
+            super::task_spans::observe_push(&mut tx, in_scope, uuid_of(task)?, pr, now).await?;
+        }
         sqlx::query(
             "UPDATE task_prs
                 SET ci_state = CASE WHEN head_sha IS ?3 THEN ci_state ELSE 'none' END,
@@ -648,6 +667,11 @@ impl SqliteStore {
         .execute(&mut *tx)
         .await?;
         let changed = previous != w.state;
+        if changed {
+            let pr = (w.repo.as_str(), w.number, w.head_sha.as_str());
+            let state = w.state.as_str();
+            super::task_spans::observe_ci(&mut tx, in_scope, w.task, pr, state, w.now).await?;
+        }
         let mut noted = false;
         if changed {
             if w.state == CiState::Failing
@@ -804,6 +828,9 @@ impl SqliteStore {
             tx.rollback().await?;
             return Ok(false);
         }
+        let pr = (w.repo.as_str(), w.number);
+        super::task_spans::reviews_seen(&mut tx, in_scope, w.task, pr, &w.codex_commits, w.now)
+            .await?;
         if let Some(note) = &w.note {
             insert_message(&mut tx, in_scope, note, None).await?;
         }
@@ -843,6 +870,20 @@ impl SqliteStore {
                 .bind(w.number)
                 .bind(head)
                 .bind(rounds)
+                .bind(&w.repo)
+.execute(&mut *tx)
+                .await?
+            }
+            ReviewMark::Rerequested { head, .. } => {
+                sqlx::query(
+                    "UPDATE task_prs SET review_requested_head = review_requested_head
+                      WHERE scope_id = ?1 AND task_id = ?2 AND number = ?3 AND repo = ?5 AND state = 'open'
+                        AND head_sha = ?4 AND review_requested_head = ?4",
+                )
+                .bind(in_scope)
+                .bind(&task)
+                .bind(w.number)
+                .bind(head)
                 .bind(&w.repo)
 .execute(&mut *tx)
                 .await?
@@ -931,6 +972,18 @@ impl SqliteStore {
         if done != 1 {
             tx.rollback().await?;
             return Ok(false);
+        }
+        match &w.mark {
+            ReviewMark::Request { head, rounds } | ReviewMark::Rerequested { head, rounds } => {
+                let pr = (w.repo.as_str(), w.number, head.as_str());
+                super::task_spans::review_requested(&mut tx, in_scope, w.task, pr, *rounds, w.at)
+                    .await?;
+            }
+            ReviewMark::Unrequest { head, .. } => {
+                let pr = (w.repo.as_str(), w.number, head.as_str());
+                super::task_spans::review_unrequested(&mut tx, in_scope, w.task, pr, w.at).await?;
+            }
+            _ => {}
         }
         if let Some(note) = &w.note {
             insert_message(&mut tx, in_scope, note, None).await?;

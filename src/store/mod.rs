@@ -54,6 +54,7 @@ mod sessions;
 mod signals;
 mod standing_jobs;
 mod task_sources;
+mod task_spans;
 mod tasks;
 mod ui_sessions;
 mod untracked;
@@ -101,6 +102,7 @@ pub use sessions::*;
 pub use signals::*;
 pub use standing_jobs::*;
 pub use task_sources::*;
+pub use task_spans::*;
 pub use tasks::*;
 pub use ui_sessions::*;
 pub use untracked::*;
@@ -2375,6 +2377,12 @@ pub trait Store: Send + Sync {
         &self,
         filter: &DeliveryWaitFilter,
     ) -> StoreResult<Vec<WaitSample>>;
+
+    // ---- task spans (see `store::task_spans`) ----
+
+    /// One task's timeline spans, oldest start first (ties by id). The writers are the
+    /// changes they record; this only reads.
+    async fn task_spans(&self, task: TaskId) -> StoreResult<Vec<TaskSpan>>;
 
     // ---- metrics (scrape-time gauges; see `store::metrics`) ----
 

@@ -167,6 +167,7 @@ async fn apply_launch(
             .bind(&other)
             .execute(&mut *c)
             .await?;
+            super::task_spans::sync_delegation(c, in_scope, uuid_of(&other)?, false).await?;
             if moves {
                 sqlx::query(
                     "UPDATE delegations
@@ -281,6 +282,7 @@ impl SqliteStore {
             .fetch_optional(&mut *tx)
             .await?;
         }
+        let created = existing.is_none();
         let id = match existing {
             Some(id) => {
                 if let Some(l) = &d.launch {
@@ -335,6 +337,7 @@ impl SqliteStore {
             }
         };
         let row = get(&mut tx, in_scope, uuid_of(&id)?, d.now).await?;
+        super::task_spans::sync_delegation(&mut tx, in_scope, row.id, created).await?;
         tx.commit().await?;
         Ok(row)
     }
@@ -365,9 +368,13 @@ impl SqliteStore {
             .bind(a.output_path)
             .fetch_optional(&mut *tx)
             .await?;
+        let row = row.map(|r| delegation_from(&r, a.now)).transpose()?;
+        if let Some(d) = &row {
+            super::task_spans::sync_delegation(&mut tx, in_scope, d.id, false).await?;
+        }
         tx.commit().await?;
         if let Some(row) = row {
-            return delegation_from(&row, a.now).map(Some);
+            return Ok(Some(row));
         }
         // Not known yet (whatever its status, a row carrying the id is known): attach it to
         // the session's oldest open dispatch of its type that has no subagent id. Under the
@@ -387,6 +394,7 @@ impl SqliteStore {
             .await?;
         if let Some(row) = row {
             let out = delegation_from(&row, a.now)?;
+            super::task_spans::sync_delegation(&mut tx, in_scope, out.id, false).await?;
             tx.commit().await?;
             return Ok(Some(out));
         }
@@ -427,12 +435,19 @@ impl SqliteStore {
                     .bind(a.output_path)
                     .fetch_optional(&mut *tx)
                     .await?;
+                let row = row.map(|r| delegation_from(&r, a.now)).transpose()?;
+                if let Some(d) = &row {
+                    super::task_spans::sync_delegation(&mut tx, in_scope, d.id, false).await?;
+                }
                 tx.commit().await?;
-                return row.map(|r| delegation_from(&r, a.now)).transpose();
+                return Ok(row);
             }
             Err(e) => return Err(e.into()),
         };
         let out = row.map(|r| delegation_from(&r, a.now)).transpose()?;
+        if let Some(d) = &out {
+            super::task_spans::sync_delegation(&mut tx, in_scope, d.id, false).await?;
+        }
         tx.commit().await?;
         Ok(out)
     }

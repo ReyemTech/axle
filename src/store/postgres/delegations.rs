@@ -177,6 +177,7 @@ async fn apply_launch(
             .bind(other)
             .execute(&mut *c)
             .await?;
+            super::task_spans::sync_delegation(c, other.into(), false).await?;
             if moves {
                 sqlx::query(
                     "UPDATE delegations
@@ -332,6 +333,7 @@ impl PostgresStore {
                 match inserted {
                     Some(id) => {
                         let row = get(&mut tx, id.into(), d.now).await?;
+                        super::task_spans::sync_delegation(&mut tx, row.id, true).await?;
                         tx.commit().await?;
                         return Ok(row);
                     }
@@ -350,6 +352,7 @@ impl PostgresStore {
             apply_launch(&mut tx, d.session, id, l, d.now).await?;
         }
         let row = get(&mut tx, id.into(), d.now).await?;
+        super::task_spans::sync_delegation(&mut tx, row.id, false).await?;
         tx.commit().await?;
         Ok(row)
     }
@@ -378,9 +381,13 @@ impl PostgresStore {
             .bind(a.output_path)
             .fetch_optional(&mut *tx)
             .await?;
+        let row = row.map(|r| delegation_from(&r, a.now)).transpose()?;
+        if let Some(d) = &row {
+            super::task_spans::sync_delegation(&mut tx, d.id, false).await?;
+        }
         tx.commit().await?;
         if let Some(row) = row {
-            return delegation_from(&row, a.now).map(Some);
+            return Ok(Some(row));
         }
         // Not known yet: under the session's delegation lock, so of two reports for the same
         // new subagent one attaches it and the other bumps that row. The unique index
@@ -399,6 +406,7 @@ impl PostgresStore {
             .await?;
         if let Some(row) = row {
             let out = delegation_from(&row, a.now)?;
+            super::task_spans::sync_delegation(&mut tx, out.id, false).await?;
             tx.commit().await?;
             return Ok(Some(out));
         }
@@ -436,12 +444,19 @@ impl PostgresStore {
                     .bind(a.output_path)
                     .fetch_optional(&mut *tx)
                     .await?;
+                let row = row.map(|r| delegation_from(&r, a.now)).transpose()?;
+                if let Some(d) = &row {
+                    super::task_spans::sync_delegation(&mut tx, d.id, false).await?;
+                }
                 tx.commit().await?;
-                return row.map(|r| delegation_from(&r, a.now)).transpose();
+                return Ok(row);
             }
             Err(e) => return Err(e.into()),
         };
         let out = row.map(|r| delegation_from(&r, a.now)).transpose()?;
+        if let Some(d) = &out {
+            super::task_spans::sync_delegation(&mut tx, d.id, false).await?;
+        }
         tx.commit().await?;
         Ok(out)
     }

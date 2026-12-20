@@ -471,6 +471,7 @@ async fn a_review_round_without_a_write_token_shows_in_needs_you() {
         app.state
             .store
             .mark_review(&ReviewMarkWrite {
+                at: time::OffsetDateTime::now_utc(),
                 task: task.id,
                 repo: "acme/web".into(),
                 number: 12,

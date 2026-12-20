@@ -28,7 +28,7 @@ use super::{ClaimReceiver, Cover, ReceiverClaim, ReceiverLease};
 use super::{
     DeliveryMerge, DeliveryMergeFilter, DeliveryMergeHunkRange, DeliveryMergeWrite, MergeOutcome,
 };
-use super::{DeliveryWait, DeliveryWaitFilter, FlowSample, ReadyWaitWrite, WaitSample};
+use super::{DeliveryWait, DeliveryWaitFilter, FlowSample, ReadyWaitWrite, TaskSpan, WaitSample};
 use super::{DependencyNotice, NoticeKey, NoticeWoke};
 use super::{LiveReservation, PathsDeclaration, PathsDeclared};
 use super::{ProcessMetrics, ProcessMetricsFilter, SubtreeDone, SubtreeDoneRequest};
@@ -74,6 +74,7 @@ mod notices;
 mod options;
 mod patch_drift;
 mod process_metrics;
+mod task_spans;
 mod ui_sessions;
 /// The process-metrics statements, for the stats benches only.
 #[doc(hidden)]
@@ -2381,6 +2382,10 @@ impl Store for PostgresStore {
 
     async fn record_ready_wait(&self, w: &ReadyWaitWrite<'_>) -> StoreResult<bool> {
         PostgresStore::record_ready_wait(self, w).await
+    }
+
+    async fn task_spans(&self, task: TaskId) -> StoreResult<Vec<TaskSpan>> {
+        PostgresStore::task_spans(self, task).await
     }
 
     async fn task_delivery_waits(&self, task: TaskId) -> StoreResult<Vec<DeliveryWait>> {

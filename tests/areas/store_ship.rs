@@ -49,6 +49,8 @@ mod store_rollup;
 mod store_snapshot_merge;
 #[path = "../store_task_sources.rs"]
 mod store_task_sources;
+#[path = "../store_task_spans.rs"]
+mod store_task_spans;
 #[path = "../store_wake_fold.rs"]
 mod store_wake_fold;
 #[path = "../store_webhooks.rs"]

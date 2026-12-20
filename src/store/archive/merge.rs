@@ -332,6 +332,7 @@ pub const REFERENCES: &[(&str, &str, &[&str], RefKind)] = {
         ("delivery_merge_hunks", "path", &["delivery_merge_files"], C),
         ("delivery_waits", "task_id", &["tasks"], C),
         ("task_stages", "task_id", &["tasks"], C),
+        ("task_spans", "task_id", &["tasks"], C),
         ("task_stages", "signal_id", &["delivery_signals"], C),
         ("delivery_signals", "project_id", &["projects"], C),
         ("delivery_versions", "project_id", &["projects"], C),

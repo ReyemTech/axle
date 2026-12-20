@@ -230,6 +230,11 @@ pub enum ReviewMark {
     /// `review_rounds` becomes at least `rounds`. The engine's send key (one per lapsed
     /// request) is what keeps it from being posted twice.
     Rerequest { head: String, rounds: i64 },
+    /// The replacement request `Rerequest` claimed on `head` was posted: opens its review
+    /// round on the timeline (only while the PR is open at `head` and `head` is still the
+    /// requested head). Written after the post, so a failed one leaves the unanswered round
+    /// open, and one that a push overtook opens none.
+    Rerequested { head: String, rounds: i64 },
     /// Gives back the claim on `head` (the post failed): `review_rounds` goes back to
     /// `rounds`, the count before the claim.
     Unrequest { head: String, rounds: i64 },
@@ -258,6 +263,8 @@ pub struct ReviewMarkWrite {
     pub number: i64,
     pub mark: ReviewMark,
     pub note: Option<Message>,
+    /// When the mark is written: a review round's start or end on the timeline.
+    pub at: OffsetDateTime,
 }
 
 /// A review comment with a severity badge, to record (see `ReviewWrite::findings`).
