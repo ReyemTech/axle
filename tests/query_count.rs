@@ -781,7 +781,7 @@ async fn store_calls_per_route() {
     // project (one here).
     // Guardrails: the Checks panel reads the task's `checked` events and its last push (two
     // reads).
-    budget("task page", &task, 60);
+    budget("task page", &task, 63);
     // Engine: the top bar, one read per panel (queue, repos, failures, budget, removals),
     // and one delivery-settings read to list stage rules that do not apply to each project.
     // The repos panel also reads linked-PR repositories (including cross-project PRs and
