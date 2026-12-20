@@ -133,13 +133,13 @@ body is never listed.
 - Both files are marked `-- axl:rebuild <why>` and have `rebuild` as a word in their names.
   The Postgres files share the names, so they carry the marker too. Each rebuild gets a test
   like `harness_channels_rebuild_keeps_sessions`: seed, migrate, compare every row.
-- **Ship both rebuilds in PR 1**, as two migration files. Each one is a point an older
-  binary cannot cross; one release with both is one such point instead of two. `doc` in the
-  `CHECK` is harmless until PR 3 writes one. PR 3 stays independently mergeable (it then
-  needs only an additive column).
+- **One rebuild per PR:** PR B carries the `tasks` rebuild and PR A the
+  `project_findings.kind` rebuild. Each is a point an older binary cannot cross, so A and B
+  ship in the **same release** (one such point, not two); hold the release PR until both
+  are in.
 - **Additive columns**, each its own migration so the rebuilds stay pure copies:
-  - `tasks.plan_only` (`INTEGER NOT NULL DEFAULT 0` / `boolean NOT NULL DEFAULT false`), PR 1.
-  - `tasks.docs` (`TEXT NOT NULL DEFAULT '[]'`, a JSON array of doc names), PR 3.
+  - `tasks.plan_only` (`INTEGER NOT NULL DEFAULT 0` / `boolean NOT NULL DEFAULT false`), PR B.
+  - `tasks.docs` (`TEXT NOT NULL DEFAULT '[]'`, a JSON array of doc names), PR B.
 - `rank` is reused for the backlog order; no new column.
 - Rollout: a running older pod keeps serving during the rollout but would fail to read a
   `backlog` row. No such row can exist until the new binary serves a `task_create` with
@@ -197,11 +197,11 @@ findings code is churned once; no other feature PR carries a rename.
 
 | Surface | Old | New | Old name during the alias release |
 |---|---|---|---|
-| MCP tools | `finding_post`, `finding_list` | `knowledge_post`, `knowledge_list` (and `knowledge_get` in PR 3) | Listed and working, as deprecated aliases |
+| MCP tools | `finding_post`, `finding_list` | `knowledge_post`, `knowledge_list` (and `knowledge_get`, also PR A) | Listed and working, as deprecated aliases |
 | `/v1` | `/v1/findings`, `/v1/findings/summary` | `/v1/knowledge`, `/v1/knowledge/summary` | Served by the same handlers |
 | Settings | `findings.embeddings_provider`, `_endpoint`, `_model`, `_region` | `knowledge.embeddings_*` | Still read; the new key wins |
 | Environment defaults | `AXL_FINDINGS_EMBEDDINGS_PROVIDER`, `_ENDPOINT`, `_MODEL` | `AXL_KNOWLEDGE_EMBEDDINGS_*` | Still read; the new name wins |
-| UI | **Findings** section of the project page | **Knowledge**, with **Findings** and (PR 3) **Docs** | The old anchor and URLs redirect |
+| UI | **Findings** section of the project page | **Knowledge**, with **Findings** and **Docs** | The old anchor and URLs redirect |
 | Installed text | `finding_*` in `src/install/instructions.md`, the skill text, the hook's SessionStart pointer | `knowledge_*` | Older installs keep their text; the aliases serve it |
 | Code | `service::findings`, `store::findings` and both backends' `findings.rs`, `mcp::findings`, `ui::findings`, `http::findings`, `tests/findings_*.rs` | `…::knowledge`, `tests/knowledge_*.rs` | n/a |
 
@@ -261,7 +261,7 @@ keyed by the key text, per project or as the owner's default. The four embedding
 are renamed in the registry. The old keys are not registry entries any more; a lookup of a
 `knowledge.embeddings_*` key that finds no row reads the row of its old name before the
 default. No data migration: reading both is enough, an older pod mid-rollout still finds
-its rows, and PR 5 deletes the leftovers. `settings_get` returns the new keys only.
+its rows, and PR C deletes the leftovers. `settings_get` returns the new keys only.
 
 The defaults come from the environment at start (`AXL_FINDINGS_EMBEDDINGS_PROVIDER`,
 `_ENDPOINT`, `_MODEL`, read into `EMBEDDINGS_*` in `src/settings.rs`). The new names are
@@ -284,7 +284,7 @@ the old text and works through the aliases; `axl upgrade` rewrites it.
 **`refactor:`, without `!`.** With listed aliases, alias routes, old settings keys and old
 environment names all still honoured, nothing stops working for an older client or an
 existing deployment. (`refactor` starts a release, which is wanted: the alias release must
-be a real release.) PR 5, which removes the old names, is the breaking one: `refactor!:`.
+be a real release.) PR C, which removes the old names, is the breaking one: `refactor!:`.
 
 ## Part 1: Backlog
 
@@ -374,7 +374,7 @@ nothing else.
 **Rule: plan approval never moves a plan-only task to `open` or `claimed`.** Its only
 target is `backlog`. A task planned from the backlog reaches execution through the owner's
 **Start** and no other way. `decide_plan` picks the target from `plan_only` inside the
-guarded transition, and a store-matrix test pins it (PR 1).
+guarded transition, and a store-matrix test pins it (PR B).
 
 "Exactly one planning-only claim" means one at a time and planning only: if the planner
 releases the task or its lease lapses, the task is `open` and still `plan_only`, and the
@@ -538,7 +538,7 @@ backlog: agents do not start them until you press Start".
 - Each row: number, title (link to the task page), priority in words when not normal, the
   plan in words ("No plan", "Plan being written by <agent>", "Plan waiting for you", "Plan
   approved 12 d ago"), blockers ("Blocked by axl-1a2b3c4d · in backlog"), linked docs by
-  name (PR 3), and the creator and age.
+  name (once PR A is in), and the creator and age.
 - Actions on the row, each a labelled button: **Plan this** (secondary; hidden when a plan
   is approved or being written), **Start** (primary), and the Queue's rank controls
   (**drag** handle, **Move up**, **Move down**, **Clear rank**; reuse `_queue_group.html`'s
