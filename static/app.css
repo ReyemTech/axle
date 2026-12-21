@@ -1788,7 +1788,7 @@ a.heat-cell:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px
 /* GitHub delivery source: CI, merge and stall chips, the source banner, review status. */
 .chip[data-chip="ci-danger"] { border-color: var(--danger); background: var(--danger-soft); color: var(--danger); }
 .chip[data-chip="ci-ok"] { border-color: var(--ok); background: transparent; color: var(--ok); }
-.chip:is([data-chip="ci-quiet"], [data-chip="merged"], [data-chip="follows"], [data-chip="queued"]) { border-color: var(--rule); background: transparent; color: var(--muted); }
+.chip:is([data-chip="ci-quiet"], [data-chip="merged"], [data-chip="follows"], [data-chip="queued"], [data-chip="fleet"]) { border-color: var(--rule); background: transparent; color: var(--muted); }
 /* Generic delivery signals: release and deploy chips (text carries the meaning). */
 .chip:is([data-chip="release"], [data-chip="subtask-release"], [data-chip="deployed-other"]) { border-color: var(--rule); background: transparent; color: var(--muted); }
 .chip[data-chip="deployed"] { border-color: var(--ok); background: transparent; color: var(--ok); }
@@ -2219,3 +2219,17 @@ html:not(.js) [data-js-only] { display: none; }
 .page-index ul ul { padding-left: 10px; }
 .doc-old-version { border: 1px solid var(--rule); border-radius: 3px; padding: 6px 10px; margin: 0 0 8px; }
 .doc-body { overflow-wrap: anywhere; }
+
+/* Fleets: the Fleet page's nodes, run tables, the run page's log, the task page's Fleet panel. */
+.chip[data-chip="fleet-ok"] { border-color: var(--ok); background: transparent; color: var(--ok); }
+.chip[data-chip="fleet-warn"] { border-color: var(--warn); background: var(--warn-soft); color: var(--text); }
+.fleet-section { margin-bottom: 24px; }
+.fleet-node { display: grid; gap: 4px; justify-content: stretch; }
+.fleet-node-head, .fleet-node-meta { display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: baseline; }
+.fleet-node-meta { font-size: 12.5px; }
+.node-harness { display: inline-flex; gap: 6px; align-items: baseline; }
+.run-status { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: baseline; font-weight: 600; }
+.run-events { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; font-size: 12.5px; }
+.run-log { max-height: 60vh; overflow: auto; margin: 8px 0 0; padding: 8px 10px; background: var(--card); border: 1px solid var(--rule); border-radius: 4px; font: 12px/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.run-raw { margin-top: 8px; }
+.task-runs .task-run { justify-content: flex-start; gap: 4px 8px; font-size: 12.5px; }

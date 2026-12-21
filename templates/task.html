@@ -315,6 +315,33 @@
       </div>
       {% endif %}
     </section>
+    {% if let Some(f) = fleet %}
+    <section id="task-fleet" class="panel task-fleet" aria-label="Fleet">
+      <h2 class="panel-title">Fleet <span class="count">{{ f.runs.len() }}</span></h2>
+      {% if let Some(token) = shell.csrf %}
+      <form class="stack task-action-form" method="post" action="/ui/tasks/{{ f.task }}/fleet">
+        {% call ui::csrf(token) %}{% endcall %}
+        <label for="fleet-harness">Harness</label>
+        <select id="fleet-harness" name="harness"{% if f.refusal.is_some() %} disabled{% endif %}>
+          {% for h in f.harnesses %}<option value="{{ h.value }}"{% if h.selected %} selected{% endif %}{% if !h.offered %} disabled{% endif %}>{{ h.label }}{% if !h.offered %} (no node offers it){% endif %}</option>{% endfor %}
+        </select>
+        <button type="submit"{% if let Some(r) = f.refusal %} disabled aria-describedby="fleet-refusal"{% endif %}>{{ f.verb }}</button>
+        {% if let Some(r) = f.refusal %}<p class="hint" id="fleet-refusal">{{ r }}</p>{% else %}<p class="hint">A node clones the repository and starts the harness on this task; the run page shows its log.</p>{% endif %}
+      </form>
+      {% endif %}
+      {% if !f.runs.is_empty() %}
+      <ul class="rows task-runs">
+      {% for r in f.runs %}
+        <li class="row task-run" data-run="{{ r.id }}">
+          <a class="mono" href="{{ r.href }}">{{ r.short }}</a> <span class="state">{% call ui::state(r.aspect, r.state) %}{% endcall %}</span>
+          <span class="muted">{% if let Some(o) = r.outcome %}{{ o }} · {% endif %}{% if let Some(n) = r.node %}{{ n }} · {% endif %}{{ r.harness }} · <time datetime="{{ r.queued.iso }}" title="{{ r.queued.text }}">{{ r.queued.ago }}</time></span>
+          {% if r.live %}{% if let Some(token) = shell.csrf %}{% call confirm::dialog("run-cancel-" ~ r.id, "Cancel run…", "Cancel " ~ r.short ~ "?", "The node stops the harness, and the run ends as cancelled. The task stays where the run left it.", r.href ~ "/cancel", "Cancel run", token, true) %}<input type="hidden" name="back" value="/ui/tasks/{{ f.task }}">{% endcall %}{% endif %}{% endif %}
+        </li>
+      {% endfor %}
+      </ul>
+      {% endif %}
+    </section>
+    {% endif %}
     {% if task.not_routed.is_some() || task.usage.is_some() || task.eligibility.is_some() || task.workspace.is_some() %}
     <section class="panel task-context" aria-label="Task context">
     <h2 class="panel-title">Context</h2>

@@ -85,6 +85,16 @@
           <button type="submit" title="Offer the waiting tasks to a free agent now, past the usage and build caps">Wake now</button>
         </form>
       {% endif %}
+      {% else if n.need.key() == "run-failed" %}
+        <form method="post" action="{{ n.href }}/retry">
+          {% call ui::csrf(token) %}{% endcall %}
+          <input type="hidden" name="back" value="{{ back }}">
+          <button type="submit" title="Queue the task on the fleet again, on the same harness">Retry</button>
+        </form>
+      {% else if n.need.key() == "run-unclaimed" %}
+        <a class="button-like" href="{{ n.href }}">Open the run</a>
+      {% else if n.need.key() == "node-login" || n.need.key() == "node-offline" %}
+        <a class="button-like" href="{{ n.href }}">Open the Fleet page</a>
       {% else if n.need.key() == "github-app" %}
         <a class="button-like" href="{{ n.href }}" rel="noopener noreferrer" target="_blank">Open on GitHub</a>
       {% else if n.need.key() == "stalled" %}{% if let Some(st) = n.stall %}

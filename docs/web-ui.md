@@ -394,6 +394,7 @@ Click **Key** for the legend.
 | low priority | Picked after normal work. Normal priority shows no chip. |
 | fixing: codex@mini / follow-up open | Its owner is away and a [follow-up](delivery.md#follow-ups-any-agent-can-claim) subtask fixes its PR: another agent holds it, or none has claimed it yet. |
 | nudge 2 of 3 | Autonomy woke the idle agent holding this task twice; after the third without progress it also shows the task to you as **No progress**, and keeps nudging (past 3 the chip reads "nudge 4 of 3", and so on). |
+| Running on macmini (claude-code) / Queued for the fleet | A [fleet](#fleet) node runs this task, or it waits for one. The task page links the run. |
 | Autonomy: pick up / Autonomy held | The board bar's autonomy chip: the mode and the harness limits (filtered to one project), or how many projects have it on and how many are held. Held names what stops it. Links to Projects. Axle computes it in the background (every 30 seconds and shortly after a change); when what it shows is more than 45 seconds old it adds a muted "as of 10:12:04". |
 | Ready to merge, needs your merge · reason, PR open · agent working, merged · waiting for release, released · waiting for deploy, deployed, shipping | The Shipping column's tags: what a card waits on (see above). |
 | lease | Bar length is the time left on the claim; amber when under a fifth remains. |
@@ -904,6 +905,20 @@ A card is one of:
   eligible agents as your own Start now, past the usage and build caps (paused wake-ups and
   quiet hours still hold it). **Open autonomy** goes to the project's Autonomy section. See
   [Autonomy](concepts.md#autonomy).
+- **Fleet run failed**: a [fleet](#fleet) run of the task failed, timed out, or was lost
+  after its last retry, and nothing has run the task since. The card says on which node,
+  with which harness and why; **Retry** queues the task on the fleet again on the same
+  harness. It shows at once.
+- **Fleet run waiting**: a run queued longer than its project's
+  [`fleet.unclaimed_alert_minutes`](configuration.md), with why no node takes it: no node
+  is online, no node offers the harness, every node that offers it is draining, or the
+  harness needs sign-in on every node that offers it. **Open the run** goes to its page.
+- **Node needs sign-in**: one per node and harness whose sign-in lapsed, "Sign in to
+  Claude Code on macmini", with the command to run there (`claude auth login`,
+  `codex login`). Until then the node runs nothing with that harness. A decision: it shows
+  at once.
+- **Node offline**: a node that stopped sending heartbeats while runs wait, with what to
+  start on it.
 - **Review**: a task in `review`, with a link to review the work. A review of a task you
   created shows at once; one an agent created is its agent's to finish first, so it waits the
   grace period, counted from when the task entered review (see
@@ -1266,6 +1281,19 @@ The **Actions** panel sits at the top of the right rail. **Set priority**, **Lin
 **Move under a parent**, **Add project** and **Add a subtask** have labelled forms there,
 ready to use. **Mark done**, **Force release** and **Cancel task** ask for confirmation before
 they change the task.
+
+Under it, once a [fleet](#fleet) node is enrolled (or the task has run on one), the **Fleet**
+panel offers **Run on fleet**: pick the harness (the project's `fleet.default_harness` is
+selected; one no node offers reads "(no node offers it)" and cannot be picked) and a node
+clones the repository and works the task; the button opens the run's page. When an ended run
+still holds the task the button reads **Run follow-up**. When it cannot run, the button is
+off and says why in words: "Local projects cannot run on a fleet: a node clones the
+repository from GitHub.", "Already running on macmini.", "Already queued for the fleet.",
+"An agent holds this task: it runs on the fleet once released.", "No node offers Claude
+Code or Codex: connect one on the Fleet page.", or, while this release has no `axl node`,
+"No node can be connected yet: connecting one needs the axl node command, which arrives in
+a later release." Below it the task's runs, newest first, each
+with its status, outcome, node, harness and age, and **Cancel run…** on a live one.
 
 - **Priority** (until the task is done or cancelled): pick urgent, high, normal or low and
   save. You may set or clear urgent; agents cannot. The change shows in the history as
@@ -1705,6 +1733,45 @@ A task that came through a job carries a quiet **Standing job: Issue intake** ch
 board card (both densities) and on its task page, where it links to the job's row. On
 [Home](#home), an agent row adds "handles: Issue intake, Release captain" for the enabled
 jobs that pin it.
+
+## Fleet
+
+**Fleet** (in More › Admin, `/ui/fleet`) lists the machines that run tasks for you without a
+terminal, the runs queued and running on them, and the last 50 runs that ended. See
+[Fleets](fleets.md) for what a node is and how it runs a task.
+
+- **Nodes**: each node's name and state in words ("Online", "Offline since 2026-12-21
+  14:02 UTC", "Draining", "Not connected yet"), how busy it is ("1 of 2 busy"), each harness
+  it offers with its version and "Signed in" or "Needs sign-in", its permission profile in
+  words ("Sandboxed: edits and listed commands only" or "Full: no prompts, no sandbox"), its
+  last heartbeat, its axl version and platform. **Drain** stops it taking new runs (the runs
+  it holds finish); **Undrain** lets it take them again; **Remove…** revokes its token after
+  a confirm, and a run it holds is lost.
+- **Queued and running** and **Recent runs**: each run's short id (`run-1a2b3c4d`, a link to
+  its page), task, status and outcome in words, node, harness, and when it was queued and
+  ended. The page refreshes itself every 10 seconds.
+- **Connect a node**: connecting a node needs the `axl node` command, which arrives in a
+  later release; until then the panel says so and mints no code. With it, you name the node
+  (letters, digits, dots, dashes or underscores) and **Create node code**: the code is shown
+  once, works once and expires in 15 minutes, with the two commands to run on the node,
+  `axl node enroll --code … --name … --server …`, then `axl service install --node`.
+
+Without `AXL_SECRET_KEY` a banner says "Runs use each machine's own GitHub credentials: set
+AXL_SECRET_KEY to give runs short-lived App tokens" (see [configuration](configuration.md)).
+
+### A run's page
+
+`/ui/runs/<id>` shows one run: its status and outcome in words ("Failed", "Lost: its node
+went quiet"; "Completed the task", "Submitted a plan", "Blocked the task", "Released the
+task", "No progress"), the node and slot, harness, attempt (and the run it retries), who
+asked for it and when, when it started and ended with its exit code (or its time limit while
+live), the branch and head it pushed, and the task's pull request. Under it: the summary and
+error the node reported, the run's events, and its log: the node's own lines and the
+harness's error output, with the harness's raw JSON output folded behind **Show raw
+output**, and the last output the node kept behind **Last output the node kept**. While the
+run is live the page refreshes every 5 seconds and offers **Cancel run…** (a confirm); it
+keeps refreshing after the run ended until its outcome is recorded (for up to 10 minutes).
+Once it ended, **Retry** queues the task again on the same harness.
 
 ## Tokens
 

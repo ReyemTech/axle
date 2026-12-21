@@ -887,6 +887,7 @@ impl DeliveryService {
                 task: Some(task.id),
                 live_only: true,
                 unsettled: false,
+                ended_only: false,
                 limit: 1,
             })
             .await?;

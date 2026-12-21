@@ -322,6 +322,7 @@ impl Fx {
                 task: Some(self.task.id),
                 live_only: false,
                 unsettled: false,
+                ended_only: false,
                 limit: 50,
             })
             .await

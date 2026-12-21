@@ -404,6 +404,7 @@ async fn every_page_renders_through_the_shell() {
         ("/ui/activity".to_string(), "Activity"),
         ("/ui/chat".to_string(), "Chat"),
         ("/ui/projects".to_string(), "Projects"),
+        ("/ui/fleet".to_string(), "Fleet"),
         ("/ui/tokens".to_string(), "Tokens"),
         ("/ui/settings".to_string(), "Settings"),
         (format!("/ui/tasks/{}", task.id), "Board"),

@@ -115,6 +115,15 @@ pub enum Need {
     /// Open tasks in a project that picks up which a hold keeps from every agent (usage
     /// cap, no live session, build cap, quiet hours), with Wake now.
     WaitingOnAgents,
+    /// A fleet run failed, timed out, or was lost after its last retry, and nothing has
+    /// run the task since (`ui::fleet`), with Retry.
+    RunFailed,
+    /// A fleet run queued past its project's `fleet.unclaimed_alert_minutes`, with why.
+    RunUnclaimed,
+    /// A node offers a harness that needs signing in on that machine.
+    NodeNeedsLogin,
+    /// A node is offline while runs wait.
+    NodeOffline,
 }
 
 impl Need {
@@ -132,7 +141,8 @@ impl Need {
             | Need::WaitingOnAgents
             | Need::ReviewCap
             | Need::RepeatedDequeue
-            | Need::ReviewRound => Class::Decision,
+            | Need::ReviewRound
+            | Need::NodeNeedsLogin => Class::Decision,
             Need::CiFailing
             | Need::PrClosedUnmerged
             | Need::MergedElsewhere
@@ -142,7 +152,10 @@ impl Need {
             | Need::BusySilence
             | Need::Stalled
             | Need::StaleHolder
-            | Need::Review => Class::Problem,
+            | Need::Review
+            | Need::RunFailed
+            | Need::RunUnclaimed
+            | Need::NodeOffline => Class::Problem,
         }
     }
 
@@ -170,6 +183,10 @@ impl Need {
             Need::HandoffLoaded => "handoff-loaded",
             Need::GithubApp => "github-app",
             Need::WaitingOnAgents => "waiting-on-agents",
+            Need::RunFailed => "run-failed",
+            Need::RunUnclaimed => "run-unclaimed",
+            Need::NodeNeedsLogin => "node-login",
+            Need::NodeOffline => "node-offline",
         }
     }
 
@@ -197,6 +214,10 @@ impl Need {
             Need::HandoffLoaded => "Handoff loaded",
             Need::GithubApp => "GitHub App settings",
             Need::WaitingOnAgents => "Waiting on agents",
+            Need::RunFailed => "Fleet run failed",
+            Need::RunUnclaimed => "Fleet run waiting",
+            Need::NodeNeedsLogin => "Node needs sign-in",
+            Need::NodeOffline => "Node offline",
         }
     }
 
@@ -226,6 +247,10 @@ impl Need {
             Need::HandoffLoaded => ("handoff loaded", "handoffs loaded"),
             Need::GithubApp => ("GitHub App settings", "GitHub App settings"),
             Need::WaitingOnAgents => ("waiting on agents", "waiting on agents"),
+            Need::RunFailed => ("fleet run failed", "fleet runs failed"),
+            Need::RunUnclaimed => ("fleet run waiting", "fleet runs waiting"),
+            Need::NodeNeedsLogin => ("node needs sign-in", "node sign-ins needed"),
+            Need::NodeOffline => ("node offline", "nodes offline"),
         };
         format!("{n} {}", if n == 1 { one } else { many })
     }
@@ -695,10 +720,11 @@ enum Source {
     Handoffs,
     GithubApp,
     WaitingOnAgents,
+    Fleet,
     Replies,
 }
 
-const EVERY_SOURCE: [Source; 18] = [
+const EVERY_SOURCE: [Source; 19] = [
     Source::Requests,
     Source::Plans,
     Source::Blocked,
@@ -716,6 +742,7 @@ const EVERY_SOURCE: [Source; 18] = [
     Source::Handoffs,
     Source::GithubApp,
     Source::WaitingOnAgents,
+    Source::Fleet,
     Source::Replies,
 ];
 
@@ -774,6 +801,9 @@ pub(super) async fn card_by_key(state: &AppState, key: &str) -> StoreResult<Opti
         "handoff-ready" | "handoff-loaded" => (&[Source::Handoffs], Vec::new()),
         "github-app" => (&[Source::GithubApp], Vec::new()),
         "waiting-on-agents" => (&[Source::WaitingOnAgents], Vec::new()),
+        "run-failed" | "run-unclaimed" | "node-login" | "node-offline" => {
+            (&[Source::Fleet], Vec::new())
+        }
         "reply" => return reply_card(state, subject).await,
         _ => return Ok(None),
     };
@@ -1159,6 +1189,9 @@ async fn cards_from(
     if want(Source::WaitingOnAgents) {
         cards.extend(waiting_needs(state, labels, now).await?);
     }
+    if want(Source::Fleet) {
+        cards.extend(fleet_needs(state, labels, &all, now).await?);
+    }
 
     if want(Source::Replies) {
         // A read-only peek: showing the strip must not mark anything delivered. Each message
@@ -1334,7 +1367,13 @@ pub fn escalate_after(settings: &Effective, kind: Need) -> Option<Duration> {
     let escalate = || Some(Duration::hours(settings.escalate_after_hours()));
     match kind {
         _ if kind.class() == Class::Decision => Some(Duration::ZERO),
-        Need::Stalled | Need::PrFixer => Some(Duration::ZERO),
+        // Their own triggers (the last retry, the unclaimed alert, runs waiting) are their
+        // grace periods.
+        Need::Stalled
+        | Need::PrFixer
+        | Need::RunFailed
+        | Need::RunUnclaimed
+        | Need::NodeOffline => Some(Duration::ZERO),
         Need::PrConflict | Need::PrOverlap => match settings.conflict_after_hours() {
             Some(set) => set.map(Duration::hours),
             None => escalate(),
@@ -3055,6 +3094,230 @@ async fn waiting_needs(
             subject: None,
             priority: None,
         });
+    }
+    Ok(cards)
+}
+
+/// A Needs you card about the fleet: Axle's own words, no agent, no task actions.
+#[allow(clippy::too_many_arguments)]
+fn fleet_card(
+    need: Need,
+    title: String,
+    href: String,
+    project: Option<ProjectLabel>,
+    preview: String,
+    since_at: OffsetDateTime,
+    now: OffsetDateTime,
+    key: String,
+    fingerprint_of: &[&str],
+    about: Option<TaskId>,
+) -> NeedCard {
+    NeedCard {
+        need,
+        class: need.class(),
+        aspect: "blocked",
+        title,
+        href,
+        project,
+        agent: None,
+        task_title: None,
+        preview: Some(preview),
+        plan_html: None,
+        plan_only: false,
+        plan_model: None,
+        plan_specs: Vec::new(),
+        waited: waited(now, since_at),
+        since: since_at.format(&Rfc3339).unwrap_or_default(),
+        task_id: None,
+        plan_id: None,
+        message_id: None,
+        importance: "normal",
+        options: Vec::new(),
+        reply: None,
+        reply_task: None,
+        request_head: None,
+        request_version: None,
+        pr_url: None,
+        autonomy_project: None,
+        stall: None,
+        handoff_id: None,
+        app_checklist: None,
+        key,
+        fingerprint: fingerprint(fingerprint_of),
+        about,
+        also_unblocks: Vec::new(),
+        stall_line: None,
+        lost_work: None,
+        subject: None,
+        priority: None,
+    }
+}
+
+/// Most recent runs the fleet cards look at for failures.
+const FLEET_RUNS: u32 = 500;
+/// Most live runs the fleet cards read.
+const LIVE_RUNS: u32 = 10_000;
+
+/// The fleet's cards (plan §8): a run that failed, timed out or was lost after its last
+/// retry and is still its task's newest run (Retry); a run queued past its project's
+/// `fleet.unclaimed_alert_minutes`, with why no node takes it; a node harness that needs
+/// signing in (one per node and harness); a node offline while runs wait.
+async fn fleet_needs(
+    state: &AppState,
+    labels: &mut Labels<'_>,
+    all: &settings::AllEffective,
+    now: OffsetDateTime,
+) -> StoreResult<Vec<NeedCard>> {
+    use crate::store::{NodeStatus, RunFilter, RunStatus, run_short};
+    use crate::ui::fleet::{harness_name, run_state, unclaimed_reason};
+    // Removed nodes too: a run queued or failed after the last node was removed still
+    // needs its card.
+    let every = state.store.fleet_nodes().await?;
+    // Every live run, apart from the newest runs below, so a long-waiting queued run is never
+    // pushed out by newer ones; also read with no node, so a run queued before any node was
+    // enrolled still says it waits.
+    // shortcut: at most LIVE_RUNS live runs are read; page them if a fleet ever queues more.
+    let live = state
+        .store
+        .fleet_runs(&RunFilter {
+            live_only: true,
+            limit: LIVE_RUNS,
+            ..RunFilter::default()
+        })
+        .await?;
+    // No node was ever enrolled and nothing waits: the fleet is not in use.
+    if every.is_empty() && live.is_empty() {
+        return Ok(Vec::new());
+    }
+    let nodes: Vec<_> = every
+        .into_iter()
+        .filter(|n| n.status != NodeStatus::Removed)
+        .collect();
+    // The newest runs, for failures.
+    let runs = state
+        .store
+        .fleet_runs(&RunFilter {
+            limit: FLEET_RUNS,
+            ..RunFilter::default()
+        })
+        .await?;
+    let ids: Vec<TaskId> = runs.iter().chain(&live).map(|r| r.task_id).collect();
+    labels.prefetch_titles(&ids).await?;
+    let mut cards = Vec::new();
+    // Newest first: the first run seen of a task is its newest.
+    let mut seen = std::collections::HashSet::new();
+    for r in &runs {
+        if !seen.insert(r.task_id) {
+            continue;
+        }
+        if !matches!(
+            r.status,
+            RunStatus::Failed | RunStatus::TimedOut | RunStatus::Lost
+        ) {
+            continue;
+        }
+        let Some(task) = state.store.get_task(r.task_id).await? else {
+            continue;
+        };
+        if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
+            continue;
+        }
+        let (_, words) = run_state(r.status);
+        let at = r.ended_at.unwrap_or(r.queued_at);
+        let why = r
+            .error
+            .clone()
+            .map(|e| clip(&e))
+            .unwrap_or_else(|| words.to_string());
+        cards.push(fleet_card(
+            Need::RunFailed,
+            task.title.clone(),
+            format!("/ui/runs/{}", r.id),
+            Some(labels.project(r.project_id)),
+            format!(
+                "{words} on {} ({}), attempt {}: {why}. Retry queues the task on the fleet again.",
+                r.node_name.as_deref().unwrap_or("no node"),
+                harness_name(&r.harness),
+                r.attempt
+            ),
+            at,
+            now,
+            format!("run-failed:{}", r.id),
+            &[&r.id.to_string()],
+            Some(r.task_id),
+        ));
+    }
+    let queued: Vec<_> = live
+        .iter()
+        .filter(|r| r.status == RunStatus::Queued)
+        .collect();
+    for r in &queued {
+        let alert = Duration::minutes(i64::from(
+            all.get(Some(r.project_id)).fleet_unclaimed_alert_minutes(),
+        ));
+        if now - r.queued_at < alert {
+            continue;
+        }
+        let reason = unclaimed_reason(r, &nodes, now);
+        let title = labels.task_title(r.task_id).await?.unwrap_or_default();
+        cards.push(fleet_card(
+            Need::RunUnclaimed,
+            title,
+            format!("/ui/runs/{}", r.id),
+            Some(labels.project(r.project_id)),
+            format!("{} has waited for a node: {reason}.", run_short(r.id)),
+            r.queued_at,
+            now,
+            format!("run-unclaimed:{}", r.id),
+            &[&reason],
+            Some(r.task_id),
+        ));
+    }
+    for n in &nodes {
+        for h in n.harnesses.iter().filter(|h| !h.signed_in()) {
+            let login = match h.name.as_str() {
+                "claude-code" => "claude auth login",
+                "codex" => "codex login",
+                other => other,
+            };
+            cards.push(fleet_card(
+                Need::NodeNeedsLogin,
+                format!("Sign in to {} on {}", harness_name(&h.name), n.name),
+                "/ui/fleet".to_string(),
+                None,
+                format!(
+                    "Run `{login}` on {} as the user the node runs as; until then it runs                      nothing with {}.",
+                    n.name,
+                    harness_name(&h.name)
+                ),
+                n.last_heartbeat_at.unwrap_or(n.created_at),
+                now,
+                format!("node-login:{}:{}", n.id, h.name),
+                &[&h.version],
+                None,
+            ));
+        }
+        if !queued.is_empty() && !n.online(now) {
+            let at = n.last_heartbeat_at.unwrap_or(n.created_at);
+            cards.push(fleet_card(
+                Need::NodeOffline,
+                format!("{} is offline", n.name),
+                "/ui/fleet".to_string(),
+                None,
+                format!(
+                    "{} run{} wait{} for a node. Start `axl node run` (or its service) on {},                      or remove the node on the Fleet page.",
+                    queued.len(),
+                    if queued.len() == 1 { "" } else { "s" },
+                    if queued.len() == 1 { "s" } else { "" },
+                    n.name
+                ),
+                at,
+                now,
+                format!("node-offline:{}", n.id),
+                &[&at.format(&Rfc3339).unwrap_or_default()],
+                None,
+            ));
+        }
     }
     Ok(cards)
 }

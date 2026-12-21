@@ -943,12 +943,15 @@ impl PostgresStore {
                 AND (NOT $2 OR status IN ('queued', 'claimed', 'preparing', 'running'))
                 AND (NOT $4 OR (outcome IS NULL
                                 AND status NOT IN ('queued', 'claimed', 'preparing', 'running')))
-              ORDER BY queued_at DESC, id DESC LIMIT $3"
+                AND (NOT $5 OR status NOT IN ('queued', 'claimed', 'preparing', 'running'))
+              ORDER BY CASE WHEN $5 THEN ended_at END DESC NULLS LAST, queued_at DESC, id DESC
+              LIMIT $3"
         ))
         .bind(filter.task.map(|t| t.as_uuid()))
         .bind(filter.live_only)
         .bind(i64::from(filter.limit.max(1)))
         .bind(filter.unsettled)
+        .bind(filter.ended_only)
         .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()

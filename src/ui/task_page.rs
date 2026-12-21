@@ -758,6 +758,8 @@ struct TaskPage {
     /// "Why this did not auto-merge" and each PR's Pause auto-merge, while auto-merge is
     /// not off for the project.
     auto_merge: Option<super::auto_merge::AutoMergePanel>,
+    /// **Run on fleet** and the task's fleet runs; `None` with no node and no run.
+    fleet: Option<super::fleet::TaskFleetPanel>,
     shell: Shell,
     /// The single post box at the foot of the task thread.
     composer: Composer,
@@ -1774,6 +1776,7 @@ pub(super) async fn render_task_page_with(
     // refused link, the task that was chosen).
     let link_targets = super::options::task_choices(state, &labels, &link_form.task).await?;
     let parent_targets = super::options::task_choices(state, &labels, "").await?;
+    let fleet = super::fleet::task_panel(state, &mut labels, &task).await?;
     let shell = Shell::load(state, &session, Nav::Board).await?;
     // The project pickers' Recent group: the top bar's ranking.
     let recent = super::views::recent_projects(state, &shell, labels.projects.values()).await?;
@@ -1781,6 +1784,7 @@ pub(super) async fn render_task_page_with(
         checks: super::checks::panel(state, &task, now).await?,
         engine,
         auto_merge,
+        fleet,
         delivery: DeliveryPanel {
             followups,
             ..delivery_panel(state, &task, now, error, notice_of(&q)).await?

@@ -578,6 +578,9 @@ pub struct CardView {
     pub same_code: Vec<String>,
     /// Autonomy's resume nudges of the idle holder: `(nudge, of)`, the "nudge 2 of 3" chip.
     pub nudge: Option<(u32, u32)>,
+    /// A live fleet run of the task, in words: "Running on macmini (claude-code)" or
+    /// "Queued for the fleet".
+    pub fleet: Option<String>,
     /// An open follow-up subtask on its PR: "fixing: codex@mini" when another agent holds
     /// one, else "follow-up open" while one is unclaimed (`service::delivery::followup`).
     pub followup: Option<String>,
@@ -1220,6 +1223,7 @@ async fn card(labels: &mut Labels<'_>, ctx: CardCtx, task: &Task) -> StoreResult
         overlaps: 0,
         same_code: Vec::new(),
         nudge: None,
+        fleet: None,
         followup,
         // Set by the caller: `BlockedBy` for a board, `blocked_by_one` for a single card.
         blocked_by: Vec::new(),
@@ -1336,6 +1340,8 @@ pub(super) struct OverlapCounts(
     HashMap<TaskId, usize>,
     HashMap<TaskId, (u32, u32)>,
     HashMap<TaskId, Vec<String>>,
+    /// Each task's live fleet run, in words (`ui::fleet::board_text`).
+    HashMap<TaskId, String>,
 );
 
 impl OverlapCounts {
@@ -1375,7 +1381,7 @@ impl OverlapCounts {
                 same.entry(p.b).or_default().push(name(p.a));
             }
         }
-        Ok(Self(counts, HashMap::new(), same))
+        Ok(Self(counts, HashMap::new(), same, HashMap::new()))
     }
 
     pub(super) fn same_code(&self, id: TaskId) -> Vec<String> {
@@ -1390,6 +1396,7 @@ impl OverlapCounts {
     ) -> StoreResult<Self> {
         let mut me = Self::load(&*state.store, project, now).await?;
         me.1 = state.autonomy.current_snapshot().await?.nudge_map();
+        me.3 = fleet_texts(state).await?;
         Ok(me)
     }
 
@@ -1413,6 +1420,7 @@ impl OverlapCounts {
         };
         let mut me = Self::of_live(&*state.store, project, live).await?;
         me.1 = state.autonomy.current_snapshot().await?.nudge_map();
+        me.3 = fleet_texts(state).await?;
         Ok(me)
     }
 
@@ -1423,6 +1431,26 @@ impl OverlapCounts {
     pub(super) fn nudge(&self, id: TaskId) -> Option<(u32, u32)> {
         self.1.get(&id).copied()
     }
+
+    pub(super) fn fleet(&self, id: TaskId) -> Option<String> {
+        self.3.get(&id).cloned()
+    }
+}
+
+/// Every live fleet run's board words, by task: one read per render.
+async fn fleet_texts(state: &AppState) -> StoreResult<HashMap<TaskId, String>> {
+    let runs = state
+        .store
+        .fleet_runs(&crate::store::RunFilter {
+            live_only: true,
+            limit: 500,
+            ..crate::store::RunFilter::default()
+        })
+        .await?;
+    Ok(runs
+        .iter()
+        .map(|r| (r.task_id, super::fleet::board_text(r)))
+        .collect())
 }
 
 /// `requested` for a work request awaiting approval; `queued` for a sanctioned open task
@@ -1516,6 +1544,7 @@ pub async fn card_fragment(
     card.overlaps = marks.of(task.id);
     card.same_code = marks.same_code(task.id);
     card.nudge = marks.nudge(task.id);
+    card.fleet = marks.fleet(task.id);
     card.compact = compact(&state, &headers).await;
     // The same delivery decoration as the board and the live frame: PR chips (a stuck
     // stacked PR's too), ship chips, the stage word and the ship tag.
@@ -2245,6 +2274,7 @@ async fn columns(
             c.overlaps = overlaps.of(t.id);
             c.same_code = overlaps.same_code(t.id);
             c.nudge = overlaps.nudge(t.id);
+            c.fleet = overlaps.fleet(t.id);
             c.show_project = project.is_none();
             cards.push(c);
         }
@@ -2712,6 +2742,7 @@ impl StageBoard {
             c.overlaps = board.overlaps.of(t.id);
             c.same_code = board.overlaps.same_code(t.id);
             c.nudge = board.overlaps.nudge(t.id);
+            c.fleet = board.overlaps.fleet(t.id);
             c.show_project = board.scope.project.is_none();
             let rank = (
                 !(tag.needs_you() || c.urgent),
@@ -2788,6 +2819,7 @@ impl StageBoard {
                 c.overlaps = overlaps.of(t.id);
                 c.same_code = overlaps.same_code(t.id);
                 c.nudge = overlaps.nudge(t.id);
+                c.fleet = overlaps.fleet(t.id);
                 c.show_project = show_project;
                 cards.push(c);
             }
@@ -3404,6 +3436,7 @@ async fn task_frames(state: &AppState, event: &Event) -> UiResult<Frames> {
     card.overlaps = marks.of(root.id);
     card.same_code = marks.same_code(root.id);
     card.nudge = marks.nudge(root.id);
+    card.fleet = marks.fleet(root.id);
     decorate_one(state, &mut card, &root).await?;
     // SSE data must be one line per `data:` field; HTML does not care about the newlines.
     let html = CardFragment { card }.render()?.replace(['\r', '\n'], " ");

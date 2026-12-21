@@ -1,0 +1,71 @@
+{#- A fleet run's page (src/ui/fleet.rs): header, summary, events and log; it refreshes every
+    5 s while the run is live, and after it ended until its outcome is recorded. -#}
+{% extends "components/shell.html" %}
+{% import "components/confirm.html" as confirm %}
+{% import "components/forms.html" as forms %}
+{% import "components/layout.html" as layout %}
+{% import "components/ui.html" as ui %}
+{% block title %}Run {{ run.short }}{% endblock %}
+{% block content %}
+<div id="run-live"{% if poll %} hx-get="{{ run.href }}" hx-select="#run-live" hx-trigger="every 5s" hx-swap="outerHTML" hx-disinherit="*" data-keep-drafts{% endif %}>
+{% call layout::page_head("Run " ~ run.short) %}
+  <p class="muted">A fleet run of <a href="{{ run.task_href }}">{{ run.task_title }}</a> ({{ run.purpose }}, {{ run.harness }}).</p>
+{% endcall %}
+<section class="panel run-head" aria-label="Run">
+  <p class="run-status"><span class="state run-state">{% call ui::state(run.aspect, run.state) %}{% endcall %}</span>{% if let Some(o) = run.outcome %} <span class="run-outcome">Outcome: {{ o }}</span>{% else if !run.live %} <span class="muted">Outcome not recorded yet</span>{% endif %}</p>
+  <dl class="facts">
+    <div><dt>Node</dt><dd>{% if let Some(n) = run.node %}<span class="mono">{{ n }}</span>{% if let Some(s) = detail.slot %} <span class="muted">slot {{ s }}</span>{% endif %}{% else %}<span class="muted">not claimed yet</span>{% endif %}</dd></div>
+    <div><dt>Harness</dt><dd>{{ run.harness }}</dd></div>
+    <div><dt>Attempt</dt><dd>{{ detail.attempt }}{% if let Some((href, short)) = detail.retry_of %} <span class="muted">retry of</span> <a class="mono" href="{{ href }}">{{ short }}</a>{% endif %}</dd></div>
+    <div><dt>Requested</dt><dd>by {{ detail.requested_by }} ({{ detail.reason }}), <time datetime="{{ run.queued.iso }}" title="{{ run.queued.text }}">{{ run.queued.ago }}</time></dd></div>
+    {% if let Some(s) = detail.started %}<div><dt>Started</dt><dd><time datetime="{{ s.iso }}" title="{{ s.text }}">{{ s.ago }}</time></dd></div>{% else if let Some(s) = detail.claimed %}<div><dt>Claimed</dt><dd><time datetime="{{ s.iso }}" title="{{ s.text }}">{{ s.ago }}</time></dd></div>{% endif %}
+    {% if let Some(e) = run.ended %}<div><dt>Ended</dt><dd><time datetime="{{ e.iso }}" title="{{ e.text }}">{{ e.ago }}</time>{% if let Some(c) = detail.exit_code %} <span class="muted">exit code {{ c }}</span>{% endif %}</dd></div>{% else if let Some(d) = detail.deadline %}<div><dt>Time limit</dt><dd>{{ detail.max_runtime_minutes }} minutes, until <time datetime="{{ d.iso }}">{{ d.text }}</time></dd></div>{% endif %}
+    {% if let Some(b) = detail.branch %}<div><dt>Branch</dt><dd><span class="mono">{{ b }}</span>{% if let Some(h) = detail.head_sha %} <span class="mono muted">{{ h }}</span>{% endif %}</dd></div>{% endif %}
+    {% if let Some((url, number)) = detail.pr %}<div><dt>Pull request</dt><dd><a class="pr-chip" href="{{ url }}" rel="noopener noreferrer" target="_blank">PR #{{ number }}</a></dd></div>{% endif %}
+  </dl>
+  {% if let Some(token) = shell.csrf %}
+  <div class="button-row">
+    {% if run.live %}{% call confirm::dialog("run-cancel", "Cancel run…", "Cancel this run?", "The node stops the harness, and the run ends as cancelled. The task stays where the run left it.", run.href ~ "/cancel", "Cancel run", token, true) %}{% endcall %}
+    {% else %}{% call forms::action_form(run.href ~ "/retry", token, "Retry") %}{% endcall %}{% endif %}
+    <a class="button-like" href="{{ run.task_href }}">Open the task</a>
+  </div>
+  {% endif %}
+</section>
+{% if detail.summary.is_some() || detail.error.is_some() %}
+<section class="panel" aria-label="Summary">
+  <h2 class="panel-title">Summary</h2>
+  {% if let Some(e) = detail.error %}{% call ui::error_line(e) %}{% endcall %}{% endif %}
+  {% if let Some(s) = detail.summary %}<p class="peer-text" title="Harness-written">{{ s }}</p>{% endif %}
+</section>
+{% endif %}
+<section class="panel" aria-label="Events">
+  <h2 class="panel-title">Events <span class="count">{{ events.len() }}</span></h2>
+  {% if events.is_empty() %}{% call ui::empty("No events yet.") %}{% endcall %}{% else %}
+  <ol class="run-events">
+  {% for e in events %}<li><time datetime="{{ e.at.iso }}" title="{{ e.at.text }}">{{ e.at.text }}</time> <strong>{{ e.kind }}</strong>{% if !e.detail.is_empty() %} <span class="mono muted">{{ e.detail }}</span>{% endif %}</li>{% endfor %}
+  </ol>
+  {% endif %}
+</section>
+<section class="panel" aria-label="Log">
+  <h2 class="panel-title">Log <span class="count">{{ log.len() }}</span></h2>
+  <p class="hint">The node's own lines and the harness's error output. {% if detail.log_bytes > 0 %}{{ detail.log_bytes }} bytes stored.{% endif %}{% if log_cut %} Only the first lines are shown.{% endif %}</p>
+  {% if log.is_empty() %}{% call ui::empty("No log lines yet.") %}{% endcall %}{% else %}
+  <pre class="run-log">{% for l in log %}<span class="run-log-line" data-stream="{{ l.stream }}"><span class="muted">{{ l.at.text }} {{ l.stream }}</span> {{ l.text }}</span>
+{% endfor %}</pre>
+  {% endif %}
+  {% if !raw.is_empty() %}
+  <details class="run-raw">
+    <summary>Show raw output ({{ raw.len() }} lines)</summary>
+    <pre class="run-log">{% for l in raw %}{{ l.text }}
+{% endfor %}</pre>
+  </details>
+  {% endif %}
+  {% if let Some(t) = detail.tail %}
+  <details class="run-raw"{% if log.is_empty() && raw.is_empty() %} open{% endif %}>
+    <summary>Last output the node kept</summary>
+    <pre class="run-log">{{ t }}</pre>
+  </details>
+  {% endif %}
+</section>
+</div>
+{% endblock %}

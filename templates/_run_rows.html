@@ -1,0 +1,21 @@
+{#- A table of fleet runs (src/ui/fleet.rs `RunRow`), each linking to its run page. Needs
+    `runs` and `caption`; `with_task` adds the task column. -#}
+{% import "components/ui.html" as ui %}
+{% import "components/layout.html" as layout %}
+{% call layout::table(caption, "run-table") %}
+  <thead><tr><th scope="col">Run</th>{% if with_task %}<th scope="col">Task</th>{% endif %}<th scope="col">Status</th><th scope="col">Outcome</th><th scope="col">Node</th><th scope="col">Harness</th><th scope="col">Queued</th><th scope="col">Ended</th></tr></thead>
+  <tbody>
+  {% for r in runs %}
+  <tr data-run="{{ r.id }}">
+    <td><a class="mono" href="{{ r.href }}">{{ r.short }}</a> <span class="muted">{{ r.purpose }}</span></td>
+    {% if with_task %}<td><a href="{{ r.task_href }}">{{ r.task_title }}</a></td>{% endif %}
+    <td><span class="state run-state">{% call ui::state(r.aspect, r.state) %}{% endcall %}</span></td>
+    <td>{% if let Some(o) = r.outcome %}{{ o }}{% else %}<span class="muted">{% if r.live %}not yet{% else %}not recorded{% endif %}</span>{% endif %}</td>
+    <td>{% if let Some(n) = r.node %}<span class="mono">{{ n }}</span>{% else %}<span class="muted">none yet</span>{% endif %}</td>
+    <td>{{ r.harness }}</td>
+    <td><time datetime="{{ r.queued.iso }}" title="{{ r.queued.text }}">{{ r.queued.ago }}</time></td>
+    <td>{% if let Some(e) = r.ended %}<time datetime="{{ e.iso }}" title="{{ e.text }}">{{ e.ago }}</time>{% else %}<span class="muted">not yet</span>{% endif %}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+{% endcall %}

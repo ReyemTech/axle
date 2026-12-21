@@ -144,6 +144,7 @@ pub async fn holding_run(store: &dyn Store, task: &Task) -> Result<Option<FleetR
             task: Some(task.id),
             live_only: false,
             unsettled: false,
+            ended_only: false,
             limit: 50,
         })
         .await?;
@@ -713,6 +714,7 @@ impl FleetService {
             .store
             .fleet_runs(&RunFilter {
                 unsettled: true,
+                ended_only: false,
                 limit: 100,
                 ..RunFilter::default()
             })

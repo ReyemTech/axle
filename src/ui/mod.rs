@@ -28,6 +28,7 @@ pub mod components;
 pub mod connect;
 pub mod delivery;
 mod engine;
+pub mod fleet;
 pub mod github_app;
 pub mod github_credentials;
 pub mod handoff;
@@ -946,6 +947,13 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/engine/shadow", get(engine::shadow_redirect))
         .route("/ui/tasks", post(actions::create_task))
         .route("/ui/tasks/{id}", get(task_page::task_page))
+        .route("/ui/tasks/{id}/fleet", post(fleet::run_on_fleet))
+        .route("/ui/fleet", get(fleet::fleet_page))
+        .route("/ui/fleet/connect", post(fleet::connect_node))
+        .route("/ui/fleet/nodes/{id}/{action}", post(fleet::node_action))
+        .route("/ui/runs/{id}", get(fleet::run_page))
+        .route("/ui/runs/{id}/cancel", post(fleet::cancel_run))
+        .route("/ui/runs/{id}/retry", post(fleet::retry_run))
         .route("/ui/tasks/{id}/children", get(views::children))
         .route("/ui/tasks/{id}/timeline", get(timeline::timeline))
         .route("/ui/tasks/{id}/post", post(actions::post_to_thread))

@@ -694,6 +694,7 @@ store_matrix!(the_human_closing_a_task_cancels_its_run, |store: Arc<
                 task: Some(task.id),
                 live_only: true,
                 unsettled: false,
+                ended_only: false,
                 limit: 10,
             })
             .await
@@ -960,3 +961,43 @@ store_matrix!(
         assert_eq!(expired[0].run.status, RunStatus::Lost);
     }
 );
+
+store_matrix!(ended_runs_list_the_latest_ended_first, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let creator = env.agent("mac").await;
+    let older = env.task(&creator, None).await;
+    let newer = env.task(&creator, None).await;
+    let waiting = env.task(&creator, None).await;
+    let a = env.queue(&older, "claude-code", 1).await;
+    env.clock.advance(Duration::minutes(1));
+    let b = env.queue(&newer, "claude-code", 1).await;
+    env.clock.advance(Duration::minutes(1));
+    env.queue(&waiting, "claude-code", 1).await;
+    env.clock.advance(Duration::minutes(1));
+    env.store
+        .fleet_cancel(b.id, "human", env.now())
+        .await
+        .unwrap()
+        .unwrap();
+    env.clock.advance(Duration::minutes(1));
+    env.store
+        .fleet_cancel(a.id, "human", env.now())
+        .await
+        .unwrap()
+        .unwrap();
+    let ended: Vec<_> = env
+        .store
+        .fleet_runs(&RunFilter {
+            ended_only: true,
+            limit: 10,
+            ..RunFilter::default()
+        })
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(ended, [a.id, b.id], "the run queued first ended last");
+});

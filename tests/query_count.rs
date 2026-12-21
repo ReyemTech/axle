@@ -730,8 +730,13 @@ async fn store_calls_per_route() {
     // The Backlog tab's count is one indexed `count_tasks` in the shared counts: one more
     // call on each page whose top bar computes them (top bar, home, activity, board,
     // projects, project page, settings, needs, task page, engine), none on a shared read.
-    budget("top bar", &pulse, 31);
-    budget("top bar, computed", &pulse_cold, 31);
+    // Fleets 2/7: Needs you's fleet cards read the enrolled nodes and the live runs (two
+    // reads; with neither, the fleet is off and nothing more is read): two more calls on each page whose top bar
+    // computes the shared counts. The board reads every live fleet run once per render for
+    // the cards' "Running on macmini" words (one more on the board, boosted or not); the task
+    // page's Fleet panel reads the task's runs and the nodes (two more).
+    budget("top bar", &pulse, 33);
+    budget("top bar, computed", &pulse_cold, 33);
     budget("top bar, shared", &pulse_shared, 1);
     budget("strip summary, shared", &strip_shared, 1);
     budget("scope controls, shared", &scope_shared, 1);
@@ -742,7 +747,7 @@ async fn store_calls_per_route() {
     // hunks once per render (`live_branch_hunks`, one read).
     // Standing jobs 3/5: the cards' "Standing job" chips read their jobs' names once per
     // render (`list_task_standing_jobs`, one batched read, none without cards).
-    budget("board, boosted", &board_boosted, 41);
+    budget("board, boosted", &board_boosted, 42);
     // Hiding a plan card rebuilds it, with its plan's `plan_submitted` event (one read).
     budget("snooze in place", &snooze, 6);
     budget("ack in place", &ack, 7);
@@ -755,48 +760,48 @@ async fn store_calls_per_route() {
     // Standing jobs 3/5: the agent rows' "handles" read every enabled pinned job once
     // (`list_pinned_standing_jobs`, none without agent rows); the boosted home stays within
     // its budget.
-    budget("home", &overview, 49);
+    budget("home", &overview, 51);
     budget("home, boosted", &home_boosted, 19);
     budget("home attention re-fetch", &home_attention, 4);
     budget("home panel re-fetch", &home_panel, 19);
     // Activity: the top bar's counts plus one read per list; thread titles in one read.
     // Busy-silence cards add three constant reads to the shared top bar: held tasks, live
     // sessions, and open delegations.
-    budget("activity", &activity, 36);
-    budget("activity, all messages", &activity_all, 36);
+    budget("activity", &activity, 38);
+    budget("activity, all messages", &activity_all, 38);
     // The cross-replica event relay adds one outbox page read on each request.
-    budget("activity, finished", &finished, 33);
+    budget("activity, finished", &finished, 35);
     budget("activity, boosted", &activity_boosted, 7);
     budget("activity finished, boosted", &finished_boosted, 4);
     // The strip's shared counts include the unread count (one read).
     // Rebases 2/5: plus the same-code chips' one `live_branch_hunks` read.
     // Standing jobs 3/5: plus the chips' one `list_task_standing_jobs` read.
-    budget("board", &board_page, 69);
+    budget("board", &board_page, 72);
     // Projects: one read each for the projects, deliveries, settings, webhook health and
     // every project's App repository links (the filters), the task lists by state Home reads
     // too, and the top bar; nothing per project.
-    budget("projects", &projects, 42);
+    budget("projects", &projects, 44);
     budget("projects, boosted", &projects_boosted, 13);
     // A project's page: its delivery, webhook, signals, autonomy status, recent wakes and
     // App repository links ("last seen via").
     // A project page reads source configuration and queued lifecycle-effect health.
     // Findings: one list read, plus one history read per listed note (none here).
     // Docs: one more list read, of the project's open docs (no bodies).
-    budget("project page", &project_page, 51);
+    budget("project page", &project_page, 53);
     budget("project page, boosted", &project_boosted, 19);
     // Settings: every scope's rows in one read and the projects (both cached for 30 s) and
     // the top bar, which includes the unread count (GitHub credentials moved to the Tokens
     // page). Config files: the open pending changes and the refused files, one read each.
-    budget("settings", &settings, 34);
+    budget("settings", &settings, 36);
     // A project's page also lists its standing jobs, for the schedules' "Standing job".
-    budget("settings, a project", &settings_project, 35);
+    budget("settings, a project", &settings_project, 37);
     budget("settings, boosted", &settings_boosted, 4);
     // A save in place: the scope's rows before, the write, its outbox row; the row it
     // answers with reads the (just cleared, then cached) settings once; the workspace repo's
     // locks are checked before the write (one read of the config file layers), and the row
     // reads the open pending changes for its own.
     budget("setting saved in place", &setting_saved, 7);
-    budget("needs", &needs, 30);
+    budget("needs", &needs, 32);
     // The task page: the confirm dialogs are markup only; nothing per subtask, link or message.
     // It reads the latest estimate event, or the creation event when no revision exists.
     // A task page also reads its external source reference for the issue link.
@@ -806,7 +811,7 @@ async fn store_calls_per_route() {
     // Guardrails: the Checks panel reads the task's `checked` events and its last push (two
     // reads).
     // Standing jobs 3/5: the "Standing job" chip reads the task's job (one read).
-    budget("task page", &task, 65);
+    budget("task page", &task, 69);
     // The Timeline panel (a fragment): the session, the task, one children read per level of
     // its tree (one here, a leaf) and one page of spans. Nothing per span or per task.
     budget("timeline fragment", &timeline, 4);
@@ -816,7 +821,7 @@ async fn store_calls_per_route() {
     // done tasks' late links) in one read. The #489 stack adds one bounded health sample; this
     // branch adds one more bounded failed-action lookup for the label-permission notice. The
     // status line reads the engine's last stored pass (one row), credential or not.
-    budget("engine", &engine, 43);
+    budget("engine", &engine, 45);
     budget("heartbeat", &heartbeat, 4);
     budget("inbox summary", &inbox, 3);
     // whoami's findings summary: the session's reservations and two board reads.

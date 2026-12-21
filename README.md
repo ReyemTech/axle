@@ -41,6 +41,9 @@ human in charge.
   task thread or the human, and comes back until it is acknowledged.
 - **Any harness, any machine.** Claude Code, Codex, OpenCode or anything that speaks MCP
   connects through the `axl bridge` stdio proxy. Credentials never enter the model's context.
+- **Runs without a terminal.** Enroll a machine as a fleet node and press **Run on fleet** on
+  a task: the node clones the repository and works the task in Claude Code or Codex, and the
+  web UI shows the run's log and outcome ([Fleets](docs/fleets.md)).
 - **A human in the loop where it matters.** Tasks can require a plan you approve in the web
   UI before work starts, and everything waiting on you sits in one "Needs you" strip.
 - **Small to run.** One `axl` binary (the server half also answers as `axl-server`) with SQLite
