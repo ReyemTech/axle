@@ -100,6 +100,71 @@ publish = false" >Cargo.toml; lock 0.1.1 1.0.0 >Cargo.lock'
 check "trailing blank line in Cargo.toml" no \
   '{ manifest 0.1.1 1.0.0; echo; } >Cargo.toml; lock 0.1.1 1.0.0 >Cargo.lock'
 check "Cargo.lock deleted" no 'rm Cargo.lock'
+
+# A workspace (`crates/axl` inherits `[workspace.package]`'s version, which release-plz bumps).
+workspace_manifest() { # VERSION DEP_VERSION
+  cat <<EOT
+[workspace]
+members = [".", "crates/axl"]
+
+[workspace.package]
+version = "$1"
+
+[package]
+name = "axle-mcp"
+version.workspace = true
+edition = "2024"
+
+[dependencies]
+serde = { version = "$2", features = ["derive"] }
+EOT
+}
+workspace_lock() { # VERSION SERDE_VERSION [AXL_VERSION]
+  cat <<EOT
+version = 4
+
+[[package]]
+name = "axl"
+version = "${3:-$1}"
+
+[[package]]
+name = "axle-mcp"
+version = "$1"
+
+[[package]]
+name = "serde"
+version = "$2"
+EOT
+}
+WS_BASE='mkdir -p crates/axl; printf "[package]\nname = \"axl\"\nversion.workspace = true\n" >crates/axl/Cargo.toml;
+  workspace_manifest 0.1.0 1.0.0 >Cargo.toml; workspace_lock 0.1.0 1.0.0 >Cargo.lock'
+# Turn the base repo into a workspace in one commit, then apply the change on top.
+check_ws() {
+  local name=$1 expected=$2 change=$3 dir got out
+  dir=$(base_repo)
+  (cd "$dir" && eval "$WS_BASE")
+  git -C "$dir" add -A && git -C "$dir" commit -qm workspace
+  (cd "$dir" && eval "$change")
+  git -C "$dir" add -A
+  git -C "$dir" commit -qm head --allow-empty
+  if out=$(cd "$dir" && bash "$script" HEAD~1 HEAD 2>&1); then got=yes; else got=no; fi
+  if [[ $got != "$expected" ]]; then
+    echo "FAIL $name"; echo "  expected: $expected"; echo "  got:      $got ($out)"
+    failures=$((failures + 1))
+  else
+    echo "ok   $name ($out)"
+  fi
+}
+check_ws "workspace release bump" yes \
+  'workspace_manifest 0.2.0 1.0.0 >Cargo.toml; workspace_lock 0.2.0 1.0.0 >Cargo.lock;
+  printf "# Changelog\n\n## 0.2.0\n" >CHANGELOG.md'
+check_ws "workspace dependency bump" no \
+  'workspace_manifest 0.2.0 1.0.1 >Cargo.toml; workspace_lock 0.2.0 1.0.0 >Cargo.lock'
+check_ws "workspace other crate in Cargo.lock" no \
+  'workspace_manifest 0.2.0 1.0.0 >Cargo.toml; workspace_lock 0.2.0 1.0.1 >Cargo.lock'
+check_ws "workspace member manifest changed" no \
+  'workspace_manifest 0.2.0 1.0.0 >Cargo.toml; workspace_lock 0.2.0 1.0.0 >Cargo.lock;
+  echo "publish = false" >>crates/axl/Cargo.toml'
 check "no changes" no ':'
 
 # A bad argument is a usage error, not a skip.

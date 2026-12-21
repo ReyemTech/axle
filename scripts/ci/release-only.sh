@@ -7,9 +7,10 @@
 # otherwise:
 #
 #   - the changed files are a subset of CHANGELOG.md, Cargo.toml and Cargo.lock;
-#   - in Cargo.toml, the only changed line is `version = "..."` in `[package]`;
-#   - in Cargo.lock, the only changed line is the `version = "..."` of this crate's own
-#     `[[package]]` entry (the name comes from Cargo.toml).
+#   - in Cargo.toml, the only changed lines are `version = "..."` in `[package]` and in
+#     `[workspace.package]`;
+#   - in Cargo.lock, the only changed lines are the `version = "..."` of the workspace's own
+#     `[[package]]` entries (the root package and each `members` path's package).
 #
 # Each file is compared with that one version line blanked out on both sides, so any other
 # change (a dependency bump, another crate's version, a new section) counts. Anything
@@ -43,22 +44,26 @@ done <<<"$changed"
 # The file at a commit, or a failure when it does not exist there.
 show() { git show "$1:$2" 2>/dev/null; }
 
-# Cargo.toml with the `version` line of `[package]` blanked.
+# Cargo.toml with the `version` line of `[package]` and of `[workspace.package]` blanked
+# (the workspace's members inherit the latter, which release-plz bumps).
 blank_manifest() {
   awk '
     /^[[:space:]]*\[/ { section = $0; sub(/[[:space:]]*(#.*)?$/, "", section) }
-    section == "[package]" && !done && /^version[[:space:]]*=[[:space:]]*"[^"]*"[[:space:]]*$/ {
-      print "version = <blanked>"; done = 1; next
+    (section == "[package]" || section == "[workspace.package]") && !done[section] &&
+      /^version[[:space:]]*=[[:space:]]*"[^"]*"[[:space:]]*$/ {
+      print "version = <blanked>"; done[section] = 1; next
     }
     { print }
   '
 }
 
-# Cargo.lock with the `version` line of the `[[package]]` entry named $1 blanked.
+# Cargo.lock with the `version` line of each `[[package]]` entry named in $1 (space-separated)
+# blanked.
 blank_lock() {
-  awk -v crate="$1" '
+  awk -v crates="$1" '
+    BEGIN { n = split(crates, list, " "); for (i = 1; i <= n; i++) own[list[i]] = 1 }
     /^\[\[package\]\]$/ { target = 0 }
-    $0 == "name = \"" crate "\"" { target = 1 }
+    /^name = "[^"]*"$/ { name = $0; sub(/^name = "/, "", name); sub(/"$/, "", name); if (name in own) target = 1 }
     target && /^version = "[^"]*"$/ { print "version = <blanked>"; target = 0; next }
     { print }
   '
@@ -80,15 +85,28 @@ if grep -qx 'Cargo.toml' <<<"$changed"; then
 fi
 
 if grep -qx 'Cargo.lock' <<<"$changed"; then
-  crate=$(awk '
-    /^[[:space:]]*\[/ { section = $0; sub(/[[:space:]]*(#.*)?$/, "", section) }
-    section == "[package]" && /^name[[:space:]]*=/ {
-      sub(/^name[[:space:]]*=[[:space:]]*"/, ""); sub(/".*/, ""); print; exit
-    }
-  ' < <(show "$head" Cargo.toml))
-  [[ -n $crate ]] || no "no package name in Cargo.toml"
-  cmp -s <(show "$base" Cargo.lock | blank_lock "$crate") <(show "$head" Cargo.lock | blank_lock "$crate") ||
-    no "Cargo.lock changed beyond the $crate version"
+  # The `[package]` name of a manifest on stdin.
+  package_name() {
+    awk '
+      /^[[:space:]]*\[/ { section = $0; sub(/[[:space:]]*(#.*)?$/, "", section) }
+      section == "[package]" && /^name[[:space:]]*=/ {
+        sub(/^name[[:space:]]*=[[:space:]]*"/, ""); sub(/".*/, ""); print; exit
+      }
+    '
+  }
+  crates=$(show "$head" Cargo.toml | package_name)
+  [[ -n $crates ]] || no "no package name in Cargo.toml"
+  # Workspace members other than the root (`members = [".", "crates/axl"]` on one line).
+  members=$(show "$head" Cargo.toml |
+    sed -n 's/^members[[:space:]]*=[[:space:]]*\[\(.*\)\][[:space:]]*$/\1/p' | tr ',' '\n' |
+    sed 's/^[[:space:]]*"//; s/"[[:space:]]*$//' | grep -vx '\.' || true)
+  for member in $members; do
+    name=$(show "$head" "$member/Cargo.toml" | package_name) || no "no $member/Cargo.toml"
+    [[ -n $name ]] || no "no package name in $member/Cargo.toml"
+    crates="$crates $name"
+  done
+  cmp -s <(show "$base" Cargo.lock | blank_lock "$crates") <(show "$head" Cargo.lock | blank_lock "$crates") ||
+    no "Cargo.lock changed beyond the $crates versions"
 fi
 
 echo "release-only: $(paste -sd ' ' - <<<"$changed")"
