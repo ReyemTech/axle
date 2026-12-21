@@ -327,9 +327,14 @@ impl SqliteStore {
         .execute(&mut *tx)
         .await?;
         let r = if w.refresh {
-            sqlx::query("UPDATE extension_registries SET commit_sha=?3,updated_at=?4 WHERE scope_id = ?1 AND id=?2 RETURNING id,forge,host,repo,commit_sha,rev,state,created_at,updated_at")
+            // The write transaction already excludes a remove; guarded all the same.
+            match sqlx::query("UPDATE extension_registries SET commit_sha=?3,updated_at=?4 WHERE scope_id = ?1 AND id=?2 AND state <> 'removed' RETURNING id,forge,host,repo,commit_sha,rev,state,created_at,updated_at")
                 .bind(self.db.scope()).bind(&id).bind(&x.commit_sha).bind(&now)
-                .fetch_one(&mut *tx).await?
+                .fetch_optional(&mut *tx).await?
+            {
+                Some(r) => r,
+                None => return Ok(RegistryReadOutcome::NotFound),
+            }
         } else {
             sqlx::query("INSERT INTO extension_registries(scope_id,id,forge,host,repo,commit_sha,state,created_at,updated_at,rev) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,?9) ON CONFLICT(scope_id,forge,host,repo) DO UPDATE SET commit_sha=excluded.commit_sha,state=excluded.state,updated_at=excluded.updated_at,rev=excluded.rev RETURNING id,forge,host,repo,commit_sha,rev,state,created_at,updated_at")
                 .bind(self.db.scope()).bind(&id).bind(&x.forge).bind(&x.host).bind(&x.repo).bind(&x.commit_sha).bind(&x.state).bind(&now).bind(&x.rev)

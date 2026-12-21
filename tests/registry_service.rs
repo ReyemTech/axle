@@ -309,3 +309,44 @@ store_matrix!(
         assert_eq!(listed[0].entries.len(), 2, "the winning id has A's read");
     }
 );
+
+store_matrix!(
+    a_remove_during_a_refresh_wins,
+    |store: Arc<dyn Store>| async move {
+        let paused = PausingStore::new(store.clone());
+        let repo: Shared = Arc::new(Mutex::new(Repo {
+            commit: sha('a'),
+            manifest: manifest("1.0.0", 3),
+        }));
+        let svc = Arc::new(service(paused.clone(), repo.clone()).await);
+        svc.add("acme/registry", "owner").await.unwrap();
+        // The refresh has looked the registry up and read commit b; it is held before it
+        // publishes while the remove lands.
+        repo.lock().unwrap().commit = sha('b');
+        let mut held = paused.pause_at("publish_registry_read");
+        let refresh = tokio::spawn({
+            let svc = svc.clone();
+            async move { svc.refresh("acme/registry", "owner").await }
+        });
+        held.reached().await;
+        svc.remove("acme/registry", "owner").await.unwrap();
+        held.resume();
+        assert!(matches!(
+            refresh.await.unwrap(),
+            Err(RegistryError::NotFound(_))
+        ));
+        let rows = store.list_extension_registries().await.unwrap();
+        assert_eq!(
+            (rows[0].state.as_str(), rows[0].commit_sha.clone()),
+            ("removed", Some(sha('a')))
+        );
+        assert!(
+            store
+                .latest_config_snapshot(rows[0].id, &sha('b'))
+                .await
+                .unwrap()
+                .is_none(),
+            "the refused read left no snapshot"
+        );
+    }
+);
