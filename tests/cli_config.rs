@@ -25,8 +25,8 @@ struct Server {
     _db: common::TempDb,
 }
 
-/// A server whose project `KEY` has the standing job `Standup`.
-async fn server() -> Server {
+/// A server whose project `key` has the standing job `Standup`.
+async fn server(key: &str) -> Server {
     let (store, db) = common::sqlite_store().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -43,7 +43,7 @@ async fn server() -> Server {
         &*store,
         &*clock,
         IdentityInput {
-            project_key: Some(KEY.into()),
+            project_key: Some(key.into()),
             host: "mac".into(),
             harness: "claude-code".into(),
             session: SessionId::new(),
@@ -104,7 +104,7 @@ fn schedule(job: &str) -> String {
 
 #[tokio::test]
 async fn a_repo_file_is_validated_with_its_project() {
-    let s = server().await;
+    let s = server(KEY).await;
     let repo = temp_dir();
     std::fs::create_dir_all(repo.join(".axle")).unwrap();
     let file = PathBuf::from(".axle/config.toml");
@@ -127,7 +127,7 @@ async fn a_repo_file_is_validated_with_its_project() {
 
 #[tokio::test]
 async fn axl_server_url_wins_over_the_config_file() {
-    let s = server().await;
+    let s = server(KEY).await;
     let home = temp_dir();
     std::fs::create_dir_all(home.join(".axl")).unwrap();
     // Nothing listens on port 9: without the override the request would fail.
@@ -149,5 +149,27 @@ async fn axl_server_url_wins_over_the_config_file() {
     assert_eq!(
         validate(None, &env(&vars, &cwd, &home)).await,
         Ok("axle.toml is valid".into())
+    );
+}
+
+#[tokio::test]
+async fn a_local_projects_file_resolves_from_the_folder_holding_axle() {
+    // No git and no pin: the project is `local/<host>/<folder>`, named after the repo folder.
+    let repo = temp_dir();
+    let key = axle::bridge::project::local_key("mac", &repo).unwrap();
+    let s = server(&key).await;
+    std::fs::create_dir_all(repo.join(".axle")).unwrap();
+    std::fs::write(repo.join(".axle/config.toml"), schedule("Standup")).unwrap();
+    let vars = [
+        ("AXL_SERVER_URL", s.base.as_str()),
+        ("AXL_TOKEN", s.token.as_str()),
+    ];
+    assert_eq!(
+        validate(
+            Some(PathBuf::from(".axle/config.toml")),
+            &env(&vars, &repo, &temp_dir())
+        )
+        .await,
+        Ok(".axle/config.toml is valid".into())
     );
 }

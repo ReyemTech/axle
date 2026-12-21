@@ -22,7 +22,12 @@ pub async fn validate(path: Option<PathBuf>, env: &ConfigEnv) -> Result<String, 
     let repo = path.file_name().is_some_and(|n| n == "config.toml");
     // A repo file's schedules name that project's jobs, so the server needs the project.
     let project = if repo {
+        // From the folder holding `.axle`, as a session there resolves it (a local key names it).
         let dir = full.parent().unwrap_or(Path::new("."));
+        let dir = match dir.file_name() {
+            Some(n) if n == ".axle" => dir.parent().unwrap_or(dir),
+            _ => dir,
+        };
         Some(resolve_project(dir, &env.vars, &env.host).ok_or(
             "cannot tell the project for this file; set AXL_PROJECT or run it inside the repository",
         )?)
