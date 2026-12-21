@@ -11,7 +11,7 @@ use std::sync::Arc;
 use time::{OffsetDateTime, PrimitiveDateTime, format_description::BorrowedFormatItem};
 
 use crate::clock::Clock;
-use crate::domain::{Project, Task, TaskStatus};
+use crate::domain::{Project, Task, TaskEventKind, TaskStatus};
 use crate::http::Shutdown;
 use crate::schedule::{Schedule, due_slot};
 use crate::service::settings;
@@ -101,9 +101,15 @@ impl ScheduleService {
             && let Some(previous) = self.store.get_task(r.task_id).await?
         {
             let closed_at = match previous.status {
-                TaskStatus::Done | TaskStatus::Cancelled => {
-                    Some(previous.done_at.unwrap_or(previous.updated_at))
-                }
+                TaskStatus::Done => previous.done_at.or(Some(previous.updated_at)),
+                // `updated_at` moves with later edits; the cancel event does not.
+                TaskStatus::Cancelled => Some(
+                    self.store
+                        .task_events_page(previous.id, Some(TaskEventKind::Cancelled), None, 1)
+                        .await?
+                        .first()
+                        .map_or(previous.updated_at, |e| e.at),
+                ),
                 _ => None,
             };
             if closed_at.is_none_or(|at| self.local(at) > slot) {
