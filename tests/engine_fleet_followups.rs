@@ -245,6 +245,8 @@ fn failing() -> PrSnapshot {
         "observed_with": "env:AXL_GITHUB_TOKEN"
     }))
     .unwrap();
+    // A same-repository PR, as current snapshots say.
+    s.change.cross_repository = Some(false);
     s.checks.rollup = CheckRollup::Failing;
     s.checks.items = vec![axle::delivery::engine::model::Check {
         name: "test".into(),
@@ -259,7 +261,11 @@ fn failing() -> PrSnapshot {
 impl Fx {
     /// Projects the failing PR, its CI note sent first as the rule pass does.
     async fn project_failing(&self) {
-        let s = failing();
+        self.project(failing()).await;
+    }
+
+    /// Projects `s` (PR #9 failing CI), its CI note sent first as the rule pass does.
+    async fn project(&self, s: PrSnapshot) {
         let key = s.key();
         let idem = format!("ci_note:github.com/acme/web#9@{HEAD}:task:{}", self.task.id);
         self.store
@@ -640,5 +646,28 @@ store_matrix!(
         let round = f.round().await;
         assert!(round["run"].is_null());
         assert_eq!(round["task"].as_str(), Some(sub.id.to_string().as_str()));
+    }
+);
+
+store_matrix!(
+    an_unknown_fork_status_needs_the_owners_push,
+    |store| async move {
+        let f = fx(store, 1).await;
+        f.end_run().await;
+        // An older snapshot that does not say whether the PR is from a fork.
+        let mut unknown = failing();
+        unknown.change.cross_repository = None;
+        f.project(unknown.clone()).await;
+        assert!(
+            f.followup_runs().await.is_empty(),
+            "no fleet run without proof the PR head is the run's own push"
+        );
+        // With the run's push matching the PR head, the round goes to the fleet.
+        f.tasks
+            .record_push(&f.harness, "/w/x", "feat/x", HEAD, false, false, None, None)
+            .await
+            .unwrap();
+        f.project(unknown).await;
+        assert_eq!(f.followup_runs().await.len(), 1);
     }
 );

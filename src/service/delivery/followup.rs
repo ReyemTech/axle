@@ -751,6 +751,13 @@ impl DeliveryService {
         {
             return Ok(());
         }
+        // A snapshot that does not say whether the PR comes from a fork (an older one) needs
+        // the subtask path's proof instead: the PR's head is the owner's own push.
+        if snap.change.cross_repository.is_none()
+            && !handoff_ready(task, self.store.task_push(task.id).await?.as_ref(), pr)
+        {
+            return Ok(());
+        }
         let Some(holder) = crate::service::fleet::holding_run(&*self.store, task).await? else {
             return Ok(());
         };
