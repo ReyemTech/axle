@@ -7,6 +7,16 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.3.1](https://github.com/ReyemTech/axle/compare/v0.3.0...v0.3.1) - 2026-12-21
+
+### Fixed
+
+- deduplicate delivery merge hunk ranges
+
+### Other
+
+- correct merge queue regression expectations
+
 ## [0.3.0](https://github.com/ReyemTech/axle/compare/v0.2.16...v0.3.0) - 2026-12-20
 
 ### Added
