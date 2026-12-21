@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Run Cargo in an isolated, shared cache slot. Keep this process's lock open through exec so
+# the sweeper can detect the active slot by its Cargo environment.
+set -euo pipefail
+
+root="${AXLE_CARGO_CACHE_ROOT:-${XDG_CACHE_HOME:-$HOME/.cache}/axle/cargo}"
+slots="${AXLE_CARGO_SLOTS:-3}"
+
+if ! [[ "$slots" =~ ^[0-9]+$ ]] || ((slots < 2)); then
+  echo "AXLE_CARGO_SLOTS must be an integer of at least 2" >&2
+  exit 2
+fi
+
+cargo_bin="$(command -v cargo || true)"
+if [ -z "$cargo_bin" ]; then
+  echo "axl-cargo cannot find Cargo on PATH" >&2
+  exit 127
+fi
+if ! command -v flock >/dev/null 2>&1 && ! command -v lockf >/dev/null 2>&1; then
+  echo "axl-cargo requires flock (Linux) or lockf (macOS)" >&2
+  exit 127
+fi
+mkdir -p "$root"
+
+# Slot 0 is the default for direct Cargo invocations via ~/.cargo/config.toml. The wrapper
+# leases one of the remaining slots so parallel agent builds don't share intermediates.
+while :; do
+  for ((slot = 1; slot < slots; slot++)); do
+    slot_dir="$root/slot-$slot"
+    lock_file="$root/slot-$slot.lock"
+    mkdir -p "$slot_dir/target" "$slot_dir/build"
+    if command -v flock >/dev/null 2>&1; then
+      exec 9>"$lock_file"
+      if flock -n 9; then
+        export CARGO_TARGET_DIR="$slot_dir/target"
+        export CARGO_BUILD_BUILD_DIR="$slot_dir/build"
+        "$cargo_bin" "$@"
+        exit $?
+      fi
+      exec 9>&-
+    else
+      export CARGO_TARGET_DIR="$slot_dir/target"
+      export CARGO_BUILD_BUILD_DIR="$slot_dir/build"
+      status=0
+      lockf -t 0 "$lock_file" env CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
+        CARGO_BUILD_BUILD_DIR="$CARGO_BUILD_BUILD_DIR" "$cargo_bin" "$@" || status=$?
+      [ "$status" -eq 75 ] || exit "$status"
+    fi
+  done
+  sleep 0.25
+done

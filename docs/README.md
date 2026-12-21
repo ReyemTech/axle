@@ -25,6 +25,8 @@ human who runs them.
 
 ## Run
 
+- [Local Cargo build cache](local-cargo-cache.md): shared per-slot build output, cleanup policy,
+  configuration and scheduler removal.
 - [Configuration](configuration.md): environment variables, database URLs and UI sign-in.
 - Deploy: [local](deploy/local.md), [Docker](deploy/docker.md),
   [Kubernetes with Helm](deploy/kubernetes.md), [back up and restore](deploy/backup.md).
