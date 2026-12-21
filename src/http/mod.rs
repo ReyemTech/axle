@@ -660,6 +660,50 @@ impl AppState {
                         let remote_period = state.config.engine_reconcile;
                         let engine_term = term.clone();
                         let remote_term = term.clone();
+                        // Reconcile built-in sources independently of the leader loops. GitHub
+                        // reads can be slow, and source fetches already use bounded concurrency.
+                        let bootstrap_state = state.clone();
+                        let bootstrap_term = term.clone();
+                        tokio::spawn(async move {
+                            let Some(github) = bootstrap_state.github.as_ref() else {
+                                return;
+                            };
+                            let forge = crate::delivery::engine::github::GithubForge::new(
+                                bootstrap_state.config.github.api_url.clone(),
+                                github.read.clone(),
+                                bootstrap_state.clock.clone(),
+                                crate::delivery::engine::github::GithubForgeOptions {
+                                    concurrency: 2,
+                                    budget_percent: Some(
+                                        crate::settings::DEFAULT_GITHUB_BUDGET_PERCENT,
+                                    ),
+                                },
+                            );
+                            let mut retry_delay = Duration::from_secs(30);
+                            loop {
+                                let result = tokio::select! {
+                                    _ = bootstrap_term.wait() => return,
+                                    result = crate::service::sources::bootstrap_builtin_sources(
+                                        &*bootstrap_state.store,
+                                        forge.transport(),
+                                        bootstrap_state.clock.now(),
+                                    ) => result,
+                                };
+                                match result {
+                                    Ok(()) => break,
+                                    Err(error) => {
+                                        eprintln!("axl: built-in source refresh: {error}");
+                                    }
+                                }
+                                tokio::select! {
+                                    _ = bootstrap_term.wait() => return,
+                                    _ = tokio::time::sleep(retry_delay) => {}
+                                }
+                                retry_delay = retry_delay
+                                    .saturating_mul(2)
+                                    .min(Duration::from_secs(15 * 60));
+                            }
+                        });
                         // Each loop is boxed: inline, the join holds all their futures at
                         // once and polling it overflowed a debug build's 2 MiB test stack.
                         tokio::join!(

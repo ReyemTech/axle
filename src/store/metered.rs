@@ -4612,6 +4612,17 @@ impl Store for MeteredStore {
         self.timed("create_pending_change", self.inner.create_pending_change(x))
             .await
     }
+    async fn find_pending_change(
+        &self,
+        kind: &str,
+        subject: &str,
+    ) -> StoreResult<Option<PendingChange>> {
+        self.timed(
+            "find_pending_change",
+            self.inner.find_pending_change(kind, subject),
+        )
+        .await
+    }
     async fn decide_pending_change(
         &self,
         id: uuid::Uuid,
@@ -4753,6 +4764,16 @@ impl Store for MeteredStore {
                 .finish_config_sync(token, seen, synced, error, now),
         )
         .await
+    }
+    async fn put_source(&self, x: &AgentSourceWrite) -> StoreResult<AgentSource> {
+        self.timed("put_source", self.inner.put_source(x)).await
+    }
+    async fn list_sources(&self) -> StoreResult<Vec<AgentSource>> {
+        self.timed("list_sources", self.inner.list_sources()).await
+    }
+    async fn remove_source(&self, id: uuid::Uuid) -> StoreResult<()> {
+        self.timed("remove_source", self.inner.remove_source(id))
+            .await
     }
     async fn put_extension_approval(&self, x: &ExtensionApprovalWrite) -> StoreResult<()> {
         self.timed(

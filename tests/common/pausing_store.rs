@@ -3806,6 +3806,18 @@ impl Store for PausingStore {
         self.before("create_pending_change").await;
         self.inner.create_pending_change(x).await
     }
+    async fn open_pending_changes(&self) -> StoreResult<Vec<PendingChange>> {
+        self.before("open_pending_changes").await;
+        self.inner.open_pending_changes().await
+    }
+    async fn find_pending_change(
+        &self,
+        kind: &str,
+        subject: &str,
+    ) -> StoreResult<Option<PendingChange>> {
+        self.before("find_pending_change").await;
+        self.inner.find_pending_change(kind, subject).await
+    }
     async fn decide_pending_change(
         &self,
         id: uuid::Uuid,
@@ -3917,6 +3929,18 @@ impl Store for PausingStore {
         self.inner
             .finish_config_sync(token, seen, synced, error, now)
             .await
+    }
+    async fn put_source(&self, x: &AgentSourceWrite) -> StoreResult<AgentSource> {
+        self.before("put_source").await;
+        self.inner.put_source(x).await
+    }
+    async fn list_sources(&self) -> StoreResult<Vec<AgentSource>> {
+        self.before("list_sources").await;
+        self.inner.list_sources().await
+    }
+    async fn remove_source(&self, id: uuid::Uuid) -> StoreResult<()> {
+        self.before("remove_source").await;
+        self.inner.remove_source(id).await
     }
     async fn put_extension_approval(&self, x: &ExtensionApprovalWrite) -> StoreResult<()> {
         self.before("put_extension_approval").await;

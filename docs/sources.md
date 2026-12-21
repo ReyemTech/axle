@@ -1,0 +1,22 @@
+# Agent context sources
+
+Axle stores one source per repository in each workspace. A source records its repository,
+subdirectory, ref and resolved commit, update policy (`pin`, `review`, or `auto`), delivery
+mode (`auto`, `serve`, or `install`), project applicability, audience, and the live and seen
+commits. Subscription requests must provide a full resolved commit SHA. Adding the same repo
+again updates its settings and widens a project list; `all` covers every project.
+
+The official `ReyemTech/axle-plugins` marketplace is available as a built-in source using
+review policy and automatic mode.
+
+Repository reads use the GitHub tree and contents endpoints at that exact commit. Tree size,
+file count, individual files, and total downloaded bytes are bounded. Axle recognizes standalone
+Agent Skills and Claude marketplace/plugin manifests, keeps valid skill text, and reports
+unreadable or executable plugin parts as dropped content. Marketplace entries that name an
+external Git repository are followed at their explicit commit SHA or after resolving the
+configured ref once to a commit. Recursion is bounded and repeated repository commits are
+skipped. Axle never runs plugin code.
+
+When executable plugin content requires a first decision, Axle creates a pending `source_install`
+change. It appears in Needs you with approve and reject actions. The decision records the pending
+change state; it does not execute the plugin.

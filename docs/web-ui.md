@@ -2004,6 +2004,11 @@ string, as do Claude Code and Codex at MCP initialization. The page shows that s
 its 4,096-character display budget separately. It is independent of workspace and project
 instructions. The display budgets do not change runtime limits.
 
+Agent context repositories are pinned to a resolved commit and bounded before Axle reads their
+files. Standalone skills are read as text; executable plugin parts are listed as dropped and
+put in **Needs you** for a first owner decision. See [Agent context sources](sources.md) for
+the source fields, supported layouts and fetch limits.
+
 `/ui/settings` holds your preferences. **Your defaults** apply everywhere; each
 project can override them for that project. Settings follows the bar's [project scope](#the-top-bar):
 in **All** scope it edits **Your defaults**, and in a project scope it edits that project's

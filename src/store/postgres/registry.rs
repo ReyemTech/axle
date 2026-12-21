@@ -7,6 +7,62 @@ use uuid::Uuid;
 const REGISTRY_LOCK_CLASS: i32 = 0x7265_6773; // "regs"
 
 impl PostgresStore {
+    pub(super) async fn put_source(&self, x: &AgentSourceWrite) -> StoreResult<AgentSource> {
+        let mut tx = self.db.write().await?;
+        use sqlx::Row;
+        let row = sqlx::query("INSERT INTO sources(scope_id,id,repo,path,ref,rev,policy,mode,applies_to,audience,live_commit,seen_commit,created_at,updated_at) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$12) ON CONFLICT(scope_id,repo) DO UPDATE SET path=excluded.path,ref=excluded.ref,rev=excluded.rev,policy=excluded.policy,mode=excluded.mode,applies_to=CASE WHEN sources.applies_to='\"all\"'::jsonb OR excluded.applies_to='\"all\"'::jsonb THEN '\"all\"'::jsonb ELSE COALESCE((SELECT jsonb_agg(v ORDER BY ord) FROM (SELECT value AS v,MIN(ord) AS ord FROM (SELECT value,ordinality AS ord FROM jsonb_array_elements(sources.applies_to) WITH ORDINALITY UNION ALL SELECT value,1000000+ordinality AS ord FROM jsonb_array_elements(excluded.applies_to) WITH ORDINALITY) entries GROUP BY value) merged),'[]'::jsonb) END,audience=excluded.audience,seen_commit=excluded.seen_commit,updated_at=excluded.updated_at RETURNING id,created_at,applies_to")
+            .bind(x.id).bind(&x.repo).bind(&x.path).bind(&x.reference).bind(&x.revision).bind(&x.policy).bind(&x.mode)
+            .bind(&x.applies_to).bind(&x.audience).bind(&x.live_commit).bind(&x.seen_commit).bind(x.now).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(AgentSource {
+            id: row.try_get("id")?,
+            repo: x.repo.clone(),
+            path: x.path.clone(),
+            reference: x.reference.clone(),
+            revision: x.revision.clone(),
+            policy: x.policy.clone(),
+            mode: x.mode.clone(),
+            applies_to: row.try_get("applies_to")?,
+            audience: x.audience.clone(),
+            live_commit: x.live_commit.clone(),
+            seen_commit: x.seen_commit.clone(),
+            created_at: row.try_get("created_at")?,
+            updated_at: x.now,
+        })
+    }
+    pub(super) async fn list_sources(&self) -> StoreResult<Vec<AgentSource>> {
+        use sqlx::Row;
+        let mut conn = self.db.read().await?;
+        let rows = sqlx::query("SELECT id,repo,path,ref,rev,policy,mode,applies_to,audience,live_commit,seen_commit,created_at,updated_at FROM sources WHERE scope_id=axl_current_scope() ORDER BY repo").fetch_all(&mut *conn).await?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(AgentSource {
+                    id: r.try_get("id")?,
+                    repo: r.try_get("repo")?,
+                    path: r.try_get("path")?,
+                    reference: r.try_get("ref")?,
+                    revision: r.try_get("rev")?,
+                    policy: r.try_get("policy")?,
+                    mode: r.try_get("mode")?,
+                    applies_to: r.try_get("applies_to")?,
+                    audience: r.try_get("audience")?,
+                    live_commit: r.try_get("live_commit")?,
+                    seen_commit: r.try_get("seen_commit")?,
+                    created_at: r.try_get("created_at")?,
+                    updated_at: r.try_get("updated_at")?,
+                })
+            })
+            .collect()
+    }
+    pub(super) async fn remove_source(&self, id: Uuid) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
+        sqlx::query("DELETE FROM sources WHERE scope_id=axl_current_scope() AND id=$1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
     pub(super) async fn put_config_snapshot(
         &self,
         x: &ConfigSnapshotWrite,
@@ -203,6 +259,29 @@ impl PostgresStore {
             decided_at: None,
             created_at: x.created_at,
         })
+    }
+
+    pub(super) async fn find_pending_change(
+        &self,
+        kind: &str,
+        subject: &str,
+    ) -> StoreResult<Option<PendingChange>> {
+        use sqlx::Row;
+        let mut conn = self.db.read().await?;
+        let Some(r) = sqlx::query("SELECT id,kind,subject,from_value,to_value,snapshot_id,state,decided_by,decided_at,created_at FROM pending_changes WHERE scope_id=axl_current_scope() AND kind=$1 AND subject=$2 ORDER BY created_at DESC LIMIT 1")
+            .bind(kind).bind(subject).fetch_optional(&mut *conn).await? else { return Ok(None); };
+        Ok(Some(PendingChange {
+            id: r.try_get("id")?,
+            kind: r.try_get("kind")?,
+            subject: r.try_get("subject")?,
+            from_value: r.try_get("from_value")?,
+            to_value: r.try_get("to_value")?,
+            snapshot_id: r.try_get("snapshot_id")?,
+            state: r.try_get("state")?,
+            decided_by: r.try_get("decided_by")?,
+            decided_at: r.try_get("decided_at")?,
+            created_at: r.try_get("created_at")?,
+        }))
     }
     pub(super) async fn decide_pending_change(
         &self,

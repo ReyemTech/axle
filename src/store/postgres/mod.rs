@@ -11,22 +11,22 @@ use uuid::Uuid;
 
 use super::scopes::DEFAULT_SCOPE_NAME;
 use super::{
-    AddProjectsRequest, AttemptQuery, CapabilityProfile, CiWrite, CiWritten, ClaimAttempt,
-    ClaimRequest, Claimable, Claimant, CompleteRequest, Completed, ConfigBlobWrite, ConfigSnapshot,
-    ConfigSnapshotWrite, ConversationItem, DeliveryHook, EditRequest, EffectClaim, EventSink,
-    EventSinkClaim, EventSinkSettle, ExtensionApproval, ExtensionApprovalWrite, ExtensionAudit,
-    ExtensionAuditWrite, ExtensionConfigReviewWrite, ExtensionRegistry, ExtensionRegistryWrite,
-    InFlight, InboxFilter, InsertParentRequest, LinkOutcome, LinkPrRequest, LinkedTransition,
-    MessageReceipt, MoveRequest, Moved, NewEnrollment, NewToken, OutboxCursor, OutboxRow,
-    PackSetting, ParentInserted, PendingChange, PendingChangeWrite, PendingWakeEffect,
-    PendingWakeEffectSettlement, PollOutcome, PrSnapshot, Priced, Pricer, PriorityOutcome,
-    PriorityRequest, ProjectActivity, ProjectsAdded, PushWrite, RankWrite, Recipient,
-    RegistryConfigReviewWrite, RelateRequest, Related, RepriceRow, RequestAdmission, RequestInsert,
-    RequirementsOutcome, RequirementsRequest, Reservation, ReviewMarkWrite, ReviewWrite,
-    ReviseTaskEstimateRequest, SignalInsert, SnapshotFileWrite, StageMove, StageMoved,
-    StagesApplied, Store, StoreResult, StoredUsage, TaskFilter, TaskInsert, TaskPush,
-    TransitionRequest, Transitioned, UnblockRule, UsageBatch, UsageFilter, UsageGroup, UsageRow,
-    UsageWritten, WorkspaceWrite,
+    AddProjectsRequest, AgentSource, AgentSourceWrite, AttemptQuery, CapabilityProfile, CiWrite,
+    CiWritten, ClaimAttempt, ClaimRequest, Claimable, Claimant, CompleteRequest, Completed,
+    ConfigBlobWrite, ConfigSnapshot, ConfigSnapshotWrite, ConversationItem, DeliveryHook,
+    EditRequest, EffectClaim, EventSink, EventSinkClaim, EventSinkSettle, ExtensionApproval,
+    ExtensionApprovalWrite, ExtensionAudit, ExtensionAuditWrite, ExtensionConfigReviewWrite,
+    ExtensionRegistry, ExtensionRegistryWrite, InFlight, InboxFilter, InsertParentRequest,
+    LinkOutcome, LinkPrRequest, LinkedTransition, MessageReceipt, MoveRequest, Moved,
+    NewEnrollment, NewToken, OutboxCursor, OutboxRow, PackSetting, ParentInserted, PendingChange,
+    PendingChangeWrite, PendingWakeEffect, PendingWakeEffectSettlement, PollOutcome, PrSnapshot,
+    Priced, Pricer, PriorityOutcome, PriorityRequest, ProjectActivity, ProjectsAdded, PushWrite,
+    RankWrite, Recipient, RegistryConfigReviewWrite, RelateRequest, Related, RepriceRow,
+    RequestAdmission, RequestInsert, RequirementsOutcome, RequirementsRequest, Reservation,
+    ReviewMarkWrite, ReviewWrite, ReviseTaskEstimateRequest, SignalInsert, SnapshotFileWrite,
+    StageMove, StageMoved, StagesApplied, Store, StoreResult, StoredUsage, TaskFilter, TaskInsert,
+    TaskPush, TransitionRequest, Transitioned, UnblockRule, UsageBatch, UsageFilter, UsageGroup,
+    UsageRow, UsageWritten, WorkspaceWrite,
 };
 use super::{AgentMatch, ForgeRepoSync, ForgeRepoSyncOutcome, OptionSearch, TaskMatch};
 use super::{ClaimReceiver, Cover, ReceiverClaim, ReceiverLease};
@@ -3299,6 +3299,13 @@ impl Store for PostgresStore {
     async fn create_pending_change(&self, x: &PendingChangeWrite) -> StoreResult<PendingChange> {
         PostgresStore::create_pending_change(self, x).await
     }
+    async fn find_pending_change(
+        &self,
+        kind: &str,
+        subject: &str,
+    ) -> StoreResult<Option<PendingChange>> {
+        PostgresStore::find_pending_change(self, kind, subject).await
+    }
     async fn decide_pending_change(
         &self,
         id: uuid::Uuid,
@@ -3387,6 +3394,15 @@ impl Store for PostgresStore {
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
         PostgresStore::finish_config_sync(self, token, seen, synced, error, now).await
+    }
+    async fn put_source(&self, x: &AgentSourceWrite) -> StoreResult<AgentSource> {
+        PostgresStore::put_source(self, x).await
+    }
+    async fn list_sources(&self) -> StoreResult<Vec<AgentSource>> {
+        PostgresStore::list_sources(self).await
+    }
+    async fn remove_source(&self, id: uuid::Uuid) -> StoreResult<()> {
+        PostgresStore::remove_source(self, id).await
     }
     async fn put_extension_approval(&self, x: &ExtensionApprovalWrite) -> StoreResult<()> {
         PostgresStore::put_extension_approval(self, x).await

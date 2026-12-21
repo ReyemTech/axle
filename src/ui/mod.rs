@@ -1003,6 +1003,14 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/done/ack", post(actions::ack_done))
         .route("/ui/tasks/{id}/plan/approve", post(actions::approve_plan))
         .route(
+            "/ui/sources/pending/{id}/approve",
+            post(actions::approve_source_install),
+        )
+        .route(
+            "/ui/sources/pending/{id}/reject",
+            post(actions::reject_source_install),
+        )
+        .route(
             "/ui/tasks/{id}/plan/changes",
             post(actions::request_plan_changes),
         )

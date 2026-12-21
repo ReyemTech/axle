@@ -35,6 +35,11 @@ struct TreeResponse {
     tree: Vec<TreeEntry>,
 }
 
+#[derive(Deserialize)]
+struct CommitResponse {
+    sha: String,
+}
+
 fn valid_commit(commit: &str) -> bool {
     commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -223,6 +228,32 @@ pub async fn list_directory(
         return Err(query_error("directory exceeds the entry limit"));
     }
     Ok(entries)
+}
+
+/// Resolve a branch or tag once to the immutable commit used by subsequent bounded reads.
+pub async fn resolve_ref(
+    transport: &Transport,
+    repo: &RepoRef,
+    reference: &str,
+) -> Result<String, ObserveError> {
+    if reference.is_empty() || reference.len() > 256 || reference.starts_with('-') {
+        return Err(query_error("invalid external repository ref"));
+    }
+    let url = format!(
+        "/repos/{}/{}/commits/{}",
+        segment(&repo.owner),
+        segment(&repo.name),
+        segment(reference),
+    );
+    let (commit, _) = transport
+        .rest_get_public_bounded::<CommitResponse>(repo, &url, 16 * 1024)
+        .await?;
+    if !valid_commit(&commit.sha) {
+        return Err(query_error(
+            "external ref did not resolve to a full commit SHA",
+        ));
+    }
+    Ok(commit.sha)
 }
 
 #[cfg(test)]

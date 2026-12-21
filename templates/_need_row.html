@@ -74,6 +74,14 @@
         {% endif %}
       {% else if n.need.key() == "review" %}
         <a class="button-like" href="{{ n.href }}">Review the work</a>
+      {% else if n.need.key() == "source-install" %}{% if let Some(change) = n.task_id %}
+        <form method="post" action="/ui/sources/pending/{{ change }}/approve">
+          {% call ui::csrf(token) %}{% endcall %}<input type="hidden" name="back" value="{{ back }}"><button type="submit">Approve install</button>
+        </form>
+        <form method="post" action="/ui/sources/pending/{{ change }}/reject">
+          {% call ui::csrf(token) %}{% endcall %}<input type="hidden" name="back" value="{{ back }}"><button type="submit" class="secondary">Reject</button>
+        </form>
+      {% endif %}
       {% else if n.need.key() == "ci-failing" || n.need.key() == "pr-conflict" || n.need.key() == "pr-overlap" || n.need.key() == "review-cap" || n.need.key() == "review-round" || n.need.key() == "repeated-dequeue" %}
         {% if let Some(u) = n.pr_url %}<a class="button-like" href="{{ u }}" rel="noopener noreferrer" target="_blank">Open the PR</a>{% else %}<a class="button-like" href="{{ n.href }}">Open the task</a>{% endif %}
       {% else if n.need.key() == "pr-fixer" %}
