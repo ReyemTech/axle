@@ -689,3 +689,19 @@ store_matrix!(
         assert_eq!(fx.done_events(task.id).await.len(), 1);
     }
 );
+
+store_matrix!(released_completes_at_in_pr_when_final, |store: Arc<
+    dyn Store,
+>| async move {
+    let fx = Fx::new(store).await;
+    fx.set_stages(vec![DeliveryStage::InPr]).await;
+    let task = fx.claimed(None, false).await;
+    fx.pr_at(task.id, 12, PrState::Closed, DeliveryStage::InPr)
+        .await;
+    fx.force(task.id, TaskStatus::Review).await;
+
+    assert_eq!(fx.delivery().complete_released().await.unwrap(), 1);
+    assert_eq!(fx.get(task.id).await.status, TaskStatus::Done);
+    let done = fx.done_events(task.id).await;
+    assert_eq!(done[0].payload.as_ref().unwrap()["stage"], "in_pr");
+});

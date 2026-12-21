@@ -886,7 +886,7 @@ impl PostgresStore {
                             WHERE d.project_id = tasks.project_id AND d.stages <> '[]'::jsonb)
                AND (EXISTS (SELECT 1 FROM task_stages s
                              WHERE s.task_id = tasks.id
-                               AND s.stage IN ('merged', 'released', 'deployed'))
+                               AND s.stage IN ('in_pr', 'merged', 'released', 'deployed'))
                     OR (NOT EXISTS (SELECT 1 FROM task_prs p WHERE p.task_id = tasks.id)
                         AND EXISTS (SELECT 1 FROM tasks c WHERE c.parent_id = tasks.id)))
                AND NOT EXISTS (SELECT 1 FROM task_prs p
