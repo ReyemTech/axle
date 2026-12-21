@@ -272,6 +272,7 @@
         text.textContent = name;
         var remove = el("button", "pick-chip-remove", { type: "button", "aria-label": "Remove " + name, title: "Remove " + name });
         remove.textContent = "Remove";
+        remove.disabled = select.disabled;
         remove.addEventListener("click", function () {
           opt.selected = false;
           changed();

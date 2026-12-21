@@ -1063,6 +1063,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/settings/set", post(settings::set_setting))
         .route("/ui/settings/reset", post(settings::reset_setting))
         .route("/ui/settings/undo", post(settings::undo_setting))
+        .route(
+            "/ui/settings/pending/{decision}",
+            post(settings::decide_pending),
+        )
         .route("/ui/settings/preview", post(settings::preview_setting))
         .route("/ui/settings/section", post(settings::save_section))
         .route(

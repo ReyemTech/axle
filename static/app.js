@@ -147,7 +147,12 @@
     if (!(t instanceof HTMLTextAreaElement) || !t.form) return;
     var form = t.form;
     e.preventDefault();
-    var submit = form.querySelector('button[type="submit"]:not(.quick-reply), input[type="submit"]');
+    // A button another form owns (`form=`, such as a setting's Approve change) never sends
+    // this one.
+    var submit = Array.prototype.find.call(
+      form.querySelectorAll('button[type="submit"]:not(.quick-reply), input[type="submit"]'),
+      function (b) { return b.form === form; }
+    );
     // A plan's quick-reply form approves only with a chosen option: the shortcut cannot pick
     // one, so it does nothing there (the server refuses such a submission too).
     if (!submit && form.querySelector('input[name="choose"]')) return;
@@ -277,7 +282,7 @@
     var disabled = requestAs.value === "none";
     document.querySelectorAll("[data-review-request-dependent]").forEach(function (row) {
       row.setAttribute("aria-disabled", disabled ? "true" : "false");
-      row.querySelectorAll("input, select, textarea, button").forEach(function (control) {
+      row.querySelectorAll("input, select, textarea, button:not([data-pending-action])").forEach(function (control) {
         control.disabled = disabled;
       });
       var reason = row.querySelector("[data-review-request-disabled]");

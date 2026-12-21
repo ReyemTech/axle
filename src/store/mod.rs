@@ -2958,6 +2958,21 @@ pub trait Store: Send + Sync {
     async fn live_config_snapshots(&self) -> StoreResult<Vec<ConfigSnapshot>>;
     /// Every `open` pending change, oldest first.
     async fn open_pending_changes(&self) -> StoreResult<Vec<PendingChange>>;
+    /// In one transaction: marks the open pending change `id` approved (by `actor`, at the
+    /// snapshot's time) and stores `snapshot` (`applied`: the live one of its (project, path)
+    /// with the change in it), only while that live one is still `replaces`. `false`: the
+    /// live snapshot changed and nothing was written; read again. `NotFound`: the change is
+    /// not open (decided or superseded).
+    async fn approve_pending_change(
+        &self,
+        id: uuid::Uuid,
+        actor: &str,
+        snapshot: &ConfigSnapshotWrite,
+        replaces: uuid::Uuid,
+    ) -> StoreResult<bool>;
+    /// The newest config-file snapshot of each (project, path), applied or refused, where it
+    /// is refused: a file error while the last applied snapshot stays in force.
+    async fn refused_config_snapshots(&self) -> StoreResult<Vec<ConfigSnapshot>>;
     async fn put_snapshot_file(&self, file: &SnapshotFileWrite) -> StoreResult<()>;
     async fn create_pending_change(
         &self,

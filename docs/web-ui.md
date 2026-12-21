@@ -1853,6 +1853,24 @@ names it: "Overridden in: axle, web-app", each a link to that project's row. Key
 make sense as defaults (where `/ui` lands, the theme, the all-projects budget) read "Set in
 your defaults only" on a project, with **Change in your defaults**.
 
+Values can also come from [config files](configuration.md#settings-from-config-files) in
+git. Such a row says which file and commit: "Set by the workspace repo's axle.toml @
+abc1234" or "Set by this project's .axle/config.toml @ abc1234". A value set on the page
+over a file's adds "; overrides axle.toml" (or ".axle/config.toml"), and its Reset brings
+the file's value back. A key the workspace repo's `axle.toml` locks reads "Locked: …",
+says "Locked by the workspace repo's axle.toml @ abc1234: change it there, not here", and
+its controls are disabled.
+
+When a file changes a gated key, the key's row shows the change in an amber box: "Waiting
+for you: the workspace repo's axle.toml @ abc1234 changes this from 2 to 3. Until you
+approve, the current value stays in force", with **Approve change** and **Reject change**. A line at the
+top of the page confirms the decision, or says the change was no longer waiting (decided
+already, or replaced by a newer file). A **Config files** block at the top of the page
+lists a file whose newest version was refused, with every reason and its commit, and says
+which version is still in use; and a change to `axle.toml`'s lock list, with the same two
+buttons. On your defaults it shows the workspace repo's file; on a project, that
+project's `.axle/config.toml` too.
+
 The keys are grouped in sections: **Interface** (`ui.*`), **Work and wake-ups** (with `harness.*`), **Autonomy**
 (the `work.autonomy*` keys), **Review**, **Delivery**, **Needs you**, **Handoff**,
 **Knowledge** and **Done**. The **Sections** index beside them (a row of links on a phone) jumps to each and

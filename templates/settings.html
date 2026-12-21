@@ -19,7 +19,37 @@
   </form>
 </div>
 {% if let Some((why, anchor)) = error %}{% call ui::error_line(why) %}{% endcall %}<p class="settings-scope"><a href="#{{ anchor }}">Go to the setting</a>. Nothing in its section was saved; the fields keep what you typed.</p>{% endif %}
+{% if !decided.is_empty() %}{% call ui::flash(decided, "ok") %}{% endcall %}{% endif %}
 <p class="settings-scope">{{ scope_line }}</p>
+{#- Config files: a refused file's reasons (the last good one stays in force) and changes
+    to the workspace repo's lock list waiting for you. A change to one key shows on its row. -#}
+{#- The form a row's Approve and Reject buttons submit (`form="pending-decisions"`): apart
+    from the section forms, so a section's save never carries a decision. -#}
+<form id="pending-decisions" method="post" action="/ui/settings/pending/approve" hidden>
+  {% if let Some(token) = shell.csrf %}{% call ui::csrf(token) %}{% endcall %}{% endif %}
+  <input type="hidden" name="scope" value="{{ scope }}">
+</form>
+{% if !file_errors.is_empty() || !lock_pending.is_empty() %}
+<section class="config-files" id="config-files" aria-label="Config files">
+  <h2 class="config-files-title">Config files</h2>
+  {% for f in file_errors %}
+  <div class="config-file-error" data-config-error>
+    {% call ui::error_line(f.head) %}{% endcall %}
+    <ul class="config-file-reasons">{% for r in f.reasons %}<li>{{ r }}</li>{% endfor %}</ul>
+    <p class="config-file-in-use">{{ f.in_use }}</p>
+  </div>
+  {% endfor %}
+  {% for c in lock_pending %}
+  <form method="post" class="setting-pending" data-pending-change="{{ c.id }}">
+    {% if let Some(token) = shell.csrf %}{% call ui::csrf(token) %}{% endcall %}{% endif %}
+    <input type="hidden" name="scope" value="{{ scope }}">
+    <input type="hidden" name="id" value="{{ c.id }}">
+    <p><strong>Waiting for you:</strong> {{ c.file }}{% if !c.commit.is_empty() %} @ <code>{{ c.commit }}</code>{% endif %} changes the locked settings from {% if let Some(v) = c.from %}<code>{{ v }}</code>{% else %}none{% endif %} to {% if let Some(v) = c.to %}<code>{{ v }}</code>{% else %}none{% endif %}. Until you approve, the current lock list stays in force.</p>
+    {% if shell.csrf.is_some() %}<div class="button-row"><button type="submit" formaction="/ui/settings/pending/approve">Approve change</button><button type="submit" class="secondary" formaction="/ui/settings/pending/reject">Reject change</button></div>{% endif %}
+  </form>
+  {% endfor %}
+</section>
+{% endif %}
 {% if instance_admin %}<p class="settings-scope">How this server is doing (request times, the database pool, background loops, slow requests): <a class="settings-health-link" href="/ui/admin/health">Server health</a>.</p>{% endif %}
 {% if let Some((id, name)) = project %}<p class="settings-scope">Delivery stages (In PR, Merged, Released, Deployed) are set on the project's page: <a class="settings-stages-link" href="/ui/projects/{{ id }}#delivery">Delivery stages for {{ name }}</a>.</p>{% endif %}
 <div class="settings-layout">

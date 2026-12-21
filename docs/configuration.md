@@ -341,9 +341,9 @@ server is configured to read it. They are two more layers; from lowest to highes
 | # | Layer | Shown as |
 |---|---|---|
 | 1 | Built-in default | `default` |
-| 2 | The workspace repo's `axle.toml` | `workspace_repo@<commit>` |
+| 2 | The workspace repo's `axle.toml` | `workspace_repo@<commit>` (Settings: "Set by the workspace repo's axle.toml @ abc1234") |
 | 3 | Your defaults (Settings page) | `user` |
-| 4 | The project repo's `.axle/config.toml` | `repo_file@<commit>` |
+| 4 | The project repo's `.axle/config.toml` | `repo_file@<commit>` (Settings: "Set by this project's .axle/config.toml @ abc1234") |
 | 5 | The project's overrides (Settings page) | `project` |
 
 A higher layer wins, so the Settings page stays on top. File values are never copied into
@@ -366,17 +366,24 @@ delivery.auto_merge_tiers = { high = ["migrations/**"], low = [], default = "low
   the Settings page.
 - **Locks.** A key listed in `axle.toml`'s `lock` takes the workspace value, or the built-in
   default when the file sets none; your defaults, the repo file and the project's override
-  are ignored for it, and the Settings page refuses to save it. `work.autonomy` cannot be
+  are ignored for it, and the Settings page shows its row locked, with the commit, and
+  its controls disabled. `work.autonomy` cannot be
   locked, so the autonomy kill switch always stops it.
 - **A repo file** (`.axle/config.toml`) may set only per-project keys, and may not hold
   `lock` or `[[registry]]`.
 - **Refused whole.** A file that does not parse, has no `version = 1`, names an unknown key,
   has a bad value, sets a key twice, names a key no file may set, or is over 128 KiB is
-  refused as a whole. The last file that passed stays in force.
+  refused as a whole. The last file that passed stays in force. The Settings page lists a
+  refused file under **Config files** with every reason and its commit, and says which
+  version is still in use, until a file that passes is read.
 - **Gated keys wait for you.** A file that changes a gated key, tighter or looser, or adds
   or removes it, opens a pending change, and the value in force stays until you approve
-  (the *Needs you* card to approve it arrives with the settings page's file view). A
-  newer file replaces the older file's pending changes. Changes to `lock` wait too, unless
+  on the Settings page: the key's row shows the file, its commit, the value in force and
+  the file's value, with **Approve change** and **Reject change**. Approving puts the
+  file's value in force; rejecting keeps the value in force (the same file does not ask
+  again; a newer commit of the file that still differs asks again). A change to `lock` shows under
+  **Config files** at the top of the page. A newer file replaces the older file's pending
+  changes. Changes to `lock` wait too, unless
   the workspace repo's binding trusts merges (then its gated keys apply at once as well; a
   repo file's never do).
 
