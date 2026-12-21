@@ -187,6 +187,44 @@ store_matrix!(
 );
 
 store_matrix!(
+    latest_external_ref_is_the_newest_for_its_source_and_host,
+    |store: Arc<dyn Store>| async move {
+        let (project_id, task_id) = linked_task(&store).await;
+        let at = |id: &str, host: &str, minutes: i64| ExternalRef {
+            source: "schedule".into(),
+            host: host.into(),
+            external_id: id.into(),
+            task_id,
+            project_id,
+            canonical_url: String::new(),
+            metadata_json: "{}".into(),
+            created_at: NOW + time::Duration::minutes(minutes),
+            updated_at: NOW + time::Duration::minutes(minutes),
+        };
+        assert_eq!(
+            store.latest_external_ref("schedule", "p/a").await.unwrap(),
+            None
+        );
+        let newest = at("2026-12-14T09:00", "p/a", 2);
+        for r in [
+            at("2026-12-13T09:00", "p/a", 1),
+            newest.clone(),
+            at("2026-12-15T09:00", "p/b", 3),
+        ] {
+            assert!(store.insert_external_ref(&r).await.unwrap());
+        }
+        assert_eq!(
+            store.latest_external_ref("schedule", "p/a").await.unwrap(),
+            Some(newest)
+        );
+        assert_eq!(
+            store.latest_external_ref("github", "p/a").await.unwrap(),
+            None
+        );
+    }
+);
+
+store_matrix!(
     source_effects_are_idempotent_leased_retried_and_completed,
     |store: Arc<dyn Store>| async move {
         let (project_id, task_id) = linked_task(&store).await;

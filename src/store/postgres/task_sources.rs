@@ -154,6 +154,18 @@ impl PostgresStore {
         row.as_ref().map(external_ref_from).transpose()
     }
 
+    pub(super) async fn latest_external_ref(
+        &self,
+        source: &str,
+        host: &str,
+    ) -> StoreResult<Option<ExternalRef>> {
+        let mut conn = self.db.read().await?;
+        let row = sqlx::query("SELECT source,host,external_id,task_id,project_id,canonical_url,metadata_json,created_at,updated_at FROM external_refs WHERE scope_id=$1 AND source=$2 AND host=$3 ORDER BY created_at DESC, external_id DESC LIMIT 1")
+            .bind(self.db.scope_id().as_uuid()).bind(source).bind(host)
+            .fetch_optional(&mut *conn).await?;
+        row.as_ref().map(external_ref_from).transpose()
+    }
+
     pub(super) async fn list_external_refs_for_task(
         &self,
         task: TaskId,

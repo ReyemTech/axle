@@ -372,6 +372,12 @@ pub trait Store: Send + Sync {
         host: &str,
         external_id: &str,
     ) -> StoreResult<Option<ExternalRef>>;
+    /// The newest ref (by `created_at`, then `external_id`) for a source and host.
+    async fn latest_external_ref(
+        &self,
+        source: &str,
+        host: &str,
+    ) -> StoreResult<Option<ExternalRef>>;
     async fn list_external_refs_for_task(&self, task: TaskId) -> StoreResult<Vec<ExternalRef>>;
     async fn list_external_refs_for_tasks(&self, tasks: &[TaskId])
     -> StoreResult<Vec<ExternalRef>>;

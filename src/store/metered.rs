@@ -555,6 +555,18 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn latest_external_ref(
+        &self,
+        source: &str,
+        host: &str,
+    ) -> StoreResult<Option<ExternalRef>> {
+        self.timed(
+            "latest_external_ref",
+            self.inner.latest_external_ref(source, host),
+        )
+        .await
+    }
+
     async fn list_external_refs_for_task(&self, task: TaskId) -> StoreResult<Vec<ExternalRef>> {
         self.timed(
             "list_external_refs_for_task",

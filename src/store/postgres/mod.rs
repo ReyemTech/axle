@@ -423,6 +423,13 @@ impl Store for PostgresStore {
     ) -> StoreResult<Option<super::ExternalRef>> {
         PostgresStore::get_external_ref(self, s, h, id).await
     }
+    async fn latest_external_ref(
+        &self,
+        s: &str,
+        h: &str,
+    ) -> StoreResult<Option<super::ExternalRef>> {
+        PostgresStore::latest_external_ref(self, s, h).await
+    }
     async fn list_external_refs_for_task(
         &self,
         task: crate::domain::TaskId,
