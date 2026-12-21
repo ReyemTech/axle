@@ -54,7 +54,13 @@ in_use() {
       [ "$cwd/target" = "$dir" ] && return 0
       tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | grep -qF -- "$dir" && return 0
     else
-      ps -E -p "$pid" -o command= 2>/dev/null | grep -qF "CARGO_TARGET_DIR=$dir" && return 0
+      # macOS has no /proc. `ps -E` includes the process environment; both Cargo paths
+      # matter because the wrapper gives target/ and build/ separate slot directories.
+      local process_env
+      process_env="$(ps -E -p "$pid" -o command= 2>/dev/null || true)"
+      case "$process_env" in
+        *"CARGO_TARGET_DIR=$dir"*|*"CARGO_BUILD_BUILD_DIR=$dir"*) return 0 ;;
+      esac
     fi
   done
   return 1

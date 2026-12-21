@@ -5,7 +5,7 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "$0")/.." && pwd -P)"
 install_root="$HOME/.local/libexec/axle-cargo-sweeper"
 cargo_config="$HOME/.cargo/config.toml"
-cache_root="$HOME/.cache/axle/cargo"
+cache_root="${AXLE_CARGO_CACHE_ROOT:-${XDG_CACHE_HOME:-$HOME/.cache}/axle/cargo}"
 label=com.reyemtech.axle-cargo-sweep
 
 case "$(uname -s)" in
@@ -36,15 +36,18 @@ build-dir = "$cache_root/slot-0/build"
 EOF
 
 # Confirm the exact installed script is safe before loading its scheduler.
-AXLE_WORKTREES_DIR="$HOME/code/ReyemTech/ai/axle/.worktrees" \
+AXLE_CARGO_CACHE_ROOT="$cache_root" AXLE_WORKTREES_DIR="$repo_root/.worktrees" \
   "$install_root/scripts/sweep-cargo-cache.sh" --dry-run
 
 case "$platform" in
   systemd)
     unit_dir="$HOME/.config/systemd/user"
     install -d "$unit_dir"
-    install -m 0644 "$repo_root/deploy/systemd/user/axle-cargo-sweep.service" \
-      "$repo_root/deploy/systemd/user/axle-cargo-sweep.timer" "$unit_dir/"
+    sed -e "s|@CACHE_ROOT@|$cache_root|g" -e "s|@WORKTREES@|$repo_root/.worktrees|g" \
+      "$repo_root/deploy/systemd/user/axle-cargo-sweep.service" \
+      >"$unit_dir/axle-cargo-sweep.service"
+    chmod 0644 "$unit_dir/axle-cargo-sweep.service"
+    install -m 0644 "$repo_root/deploy/systemd/user/axle-cargo-sweep.timer" "$unit_dir/"
     systemctl --user daemon-reload
     systemctl --user enable --now axle-cargo-sweep.timer
     systemctl --user list-timers --all --no-pager axle-cargo-sweep.timer
@@ -53,7 +56,9 @@ case "$platform" in
     agent_dir="$HOME/Library/LaunchAgents"
     plist="$agent_dir/$label.plist"
     install -d "$agent_dir"
-    sed "s|@HOME@|$HOME|g" "$repo_root/deploy/launchd/$label.plist" >"$plist"
+    sed -e "s|@HOME@|$HOME|g" -e "s|@CACHE_ROOT@|$cache_root|g" \
+      -e "s|@WORKTREES@|$repo_root/.worktrees|g" \
+      "$repo_root/deploy/launchd/$label.plist" >"$plist"
     plutil -lint "$plist"
     launchctl bootout "gui/$(id -u)/$label" >/dev/null 2>&1 || true
     launchctl bootstrap "gui/$(id -u)" "$plist"

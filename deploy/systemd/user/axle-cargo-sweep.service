@@ -3,5 +3,6 @@ Description=Sweep stale Axle Cargo build caches
 
 [Service]
 Type=oneshot
-Environment=AXLE_WORKTREES_DIR=%h/code/ReyemTech/ai/axle/.worktrees
+Environment=AXLE_CARGO_CACHE_ROOT=@CACHE_ROOT@
+Environment=AXLE_WORKTREES_DIR=@WORKTREES@
 ExecStart=%h/.local/libexec/axle-cargo-sweeper/scripts/sweep-cargo-cache.sh

@@ -10,8 +10,10 @@
 	</array>
 	<key>EnvironmentVariables</key>
 	<dict>
+		<key>AXLE_CARGO_CACHE_ROOT</key>
+		<string>@CACHE_ROOT@</string>
 		<key>AXLE_WORKTREES_DIR</key>
-		<string>@HOME@/code/ReyemTech/ai/axle/.worktrees</string>
+		<string>@WORKTREES@</string>
 	</dict>
 	<key>RunAtLoad</key>
 	<true/>
