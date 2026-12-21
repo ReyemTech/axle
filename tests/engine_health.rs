@@ -595,18 +595,30 @@ store_matrix!(
         // Without a credential, and no engine here, it is off.
         let h = health(&*store, &on(), false, &web, HealthWindow::Day, T0).await;
         assert_eq!(h.mode, EngineMode::Off);
-        // The engine in this process counts even when the stored pass is stale.
+        // The engine in this process counts when its own start is newer than the stored pass,
+        // and goes stale like any other.
+        let late = T0 + every * 99;
         let rt = EngineRuntime::default();
-        rt.attach(T0, "github.com".into(), Arc::new(NoBudget));
+        rt.attach(late, "github.com".into(), Arc::new(NoBudget));
+        let h = health(&*store, &on(), true, &rt, HealthWindow::Day, late).await;
+        assert!(
+            matches!(&h.mode, EngineMode::Running(p) if p.at == late),
+            "{:?}",
+            h.mode
+        );
         let h = health(
             &*store,
             &on(),
             true,
             &rt,
             HealthWindow::Day,
-            T0 + every * 99,
+            late + every * 4,
         )
         .await;
-        assert!(h.mode.running(), "{:?}", h.mode);
+        assert!(
+            matches!(&h.mode, EngineMode::Stale(p) if p.at == late),
+            "{:?}",
+            h.mode
+        );
     }
 );

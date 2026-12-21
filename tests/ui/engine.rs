@@ -1229,6 +1229,15 @@ async fn health_says_the_engine_acts_for_every_applicable_rule() {
     );
     let cookie = app.login().await;
     let status = |page: &Page| select_texts(page, "dl.engine-status div:first-child dd");
+    // Started two hours ago and never reconciled since: stale, even in this process.
+    let line = status(&app.get("/ui/engine", Some(&cookie)).await).join(" ");
+    assert!(
+        line.starts_with("stale No engine pass since 2h ago"),
+        "{line}"
+    );
+    app.state
+        .engine
+        .note_reconcile(NOW - time::Duration::minutes(1), 2);
     let page = app.get("/ui/engine", Some(&cookie)).await;
     let line = status(&page).join(" ");
     assert!(line.starts_with("Running on "), "{line}");

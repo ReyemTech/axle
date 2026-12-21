@@ -534,7 +534,8 @@ pub async fn health(
         webhooks_healthy: healthy,
         last_webhook: webhooks.and_then(|s| s.last_ok_at),
     };
-    // The engine in this process is evidence too, before its first pass is stored.
+    // The engine in this process is evidence too (before its first pass is stored, or when
+    // the stored pass could not be read).
     let local = view.as_ref().map(|v| EnginePass {
         at: v.last_reconcile.map_or(v.started_at, |m| m.at),
         host: crate::bridge::short_hostname(),
@@ -545,16 +546,19 @@ pub async fn health(
     } else {
         let fresh = time::Duration::try_from(reconcile.configured.saturating_mul(FRESH_PASSES))
             .unwrap_or(time::Duration::MAX);
-        let stored = logged(
+        let (stored, failed) = match logged(
             "could not read the last engine pass",
             store.last_engine_pass().await,
-        );
-        match (stored, local) {
-            (Ok(Some(pass)), _) if now - pass.at <= fresh => EngineMode::Running(pass),
-            (_, Some(here)) => EngineMode::Running(here),
-            (Ok(Some(pass)), None) => EngineMode::Stale(pass),
-            (Ok(None), None) => EngineMode::NoPass,
-            (Err(_), None) => EngineMode::Unknown,
+        ) {
+            Ok(p) => (p, false),
+            Err(_) => (None, true),
+        };
+        // The newer of the stored pass and this process's own, judged alike.
+        match [stored, local].into_iter().flatten().max_by_key(|p| p.at) {
+            Some(pass) if now - pass.at <= fresh => EngineMode::Running(pass),
+            Some(pass) => EngineMode::Stale(pass),
+            None if failed => EngineMode::Unknown,
+            None => EngineMode::NoPass,
         }
     };
     let queue = logged(
