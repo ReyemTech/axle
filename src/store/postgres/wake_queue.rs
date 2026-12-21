@@ -251,7 +251,14 @@ impl PostgresStore {
                         SELECT 1 FROM tasks t
                          WHERE t.owner_session_id = sessions.id
                            AND t.status IN ('planning', 'claimed')
-                           AND t.lease_expires_at > $3))",
+                           AND t.lease_expires_at > $3
+                           AND t.id NOT IN (
+                               SELECT p.id FROM tasks c JOIN tasks p ON p.id = c.parent_id
+                                WHERE c.id = $1
+                               UNION ALL
+                               SELECT g.id FROM tasks c JOIN tasks p ON p.id = c.parent_id
+                                 JOIN tasks g ON g.id = p.parent_id
+                                WHERE c.id = $1)))",
         )
         .bind(r.task.map(|t| t.as_uuid()))
         .bind(r.until)

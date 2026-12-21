@@ -2061,6 +2061,76 @@ store_matrix!(
     }
 );
 
+/// The creator holds sanctioned parent `p` claimed and step `a`, and queues step `b` under `p`
+/// blocked by `a`; only the router acts. Returns `(a, b)`.
+async fn step_under_held_parent(env: &Env, creator: &Resolved) -> (Task, Task) {
+    env.setting(PA, "work.wake_on_new_task", serde_json::json!(false))
+        .await;
+    let parent = env
+        .create(
+            Caller::Human,
+            PA,
+            NewTask {
+                title: "parent".into(),
+                start_now: true,
+                requires_plan: Some(false),
+                ..NewTask::default()
+            },
+        )
+        .await;
+    let a = env.human_task(PA, "step a").await;
+    for t in [&parent, &a] {
+        assert!(matches!(
+            env.tasks.claim(creator, t.id).await.unwrap(),
+            ClaimOutcome::Claimed(_)
+        ));
+    }
+    let b = env
+        .create(
+            Caller::Agent(creator),
+            PA,
+            NewTask {
+                title: "step b".into(),
+                parent_id: Some(parent.id),
+                blocked_by: vec![a.id],
+                ..NewTask::default()
+            },
+        )
+        .await;
+    (a, b)
+}
+
+store_matrix!(
+    a_claimed_parent_does_not_make_its_creator_busy,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let creator = env.session_of(PA, "h").await;
+        let (a, b) = step_under_held_parent(&env, &creator).await;
+        finish(&env, &creator, a.id).await;
+        env.idle(&creator).await;
+        env.wake.place_queued().await.unwrap();
+        assert_eq!(reserved(&env, &creator).await, Some(b.id));
+    }
+);
+
+store_matrix!(
+    an_unrelated_claimed_task_still_makes_a_session_busy,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let creator = env.session_of(PA, "h").await;
+        let (a, _) = step_under_held_parent(&env, &creator).await;
+        let other = env.human_task(PA, "unrelated").await;
+        assert!(matches!(
+            env.tasks.claim(&creator, other.id).await.unwrap(),
+            ClaimOutcome::Claimed(_)
+        ));
+        finish(&env, &creator, a.id).await;
+        env.idle(&creator).await;
+        env.wake.place_queued().await.unwrap();
+        assert_eq!(reserved(&env, &creator).await, None);
+    }
+);
+
 // ---------------------------------------------------------------- claiming at the limit
 
 store_matrix!(claim_next_over_the_limit_warns_by_default, |store: Arc<
