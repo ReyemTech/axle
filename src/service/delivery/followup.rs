@@ -673,10 +673,13 @@ impl DeliveryService {
         }
         for kind in wanted {
             let facts = facts(kind, snap, &marks);
-            // The removal goes in with the round's guarded insert, so a round is never
-            // without it.
+            // The removal and its facts go in with the round's guarded insert: a round is
+            // never without them, and a subtask created later (a recovered round, the PR
+            // back in the queue so the removal is gone from the snapshot) keeps them.
             let extra = match (kind, &removal) {
-                (FollowupKind::MergeQueue, Some(id)) => json!({ MARK_REMOVAL: id }),
+                (FollowupKind::MergeQueue, Some(id)) => {
+                    json!({ MARK_REMOVAL: id, MARK_FACTS: facts })
+                }
                 _ => json!({}),
             };
             if let Some(mark) = self.claim_round(&key, &marks, kind, pr, extra).await? {

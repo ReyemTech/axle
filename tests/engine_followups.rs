@@ -1280,7 +1280,7 @@ store_matrix!(
 store_matrix!(
     a_merge_queue_round_carries_its_removal_from_its_insert,
     |store| async move {
-        use axle::service::delivery::followup::{FollowupKind, MARK_REMOVAL};
+        use axle::service::delivery::followup::{FollowupKind, MARK_FACTS, MARK_REMOVAL};
         let f = fx(store).await;
         f.project(&snap(HEAD)).await;
         f.push(HEAD, false).await;
@@ -1294,7 +1294,11 @@ store_matrix!(
                 &[],
                 FollowupKind::MergeQueue,
                 &pr,
-                serde_json::json!({ MARK_REMOVAL: "rm1" }),
+                serde_json::json!({
+                    MARK_REMOVAL: "rm1",
+                    MARK_FACTS: "Failing jobs: integration (ubuntu). Merge-group run: \
+                                 https://github.com/acme/web/actions/runs/77.",
+                }),
             )
             .await
             .unwrap()
@@ -1324,5 +1328,51 @@ store_matrix!(
             .count();
         assert_eq!(rounds, 1);
         assert_eq!(f.followups().await.len(), 1);
+    }
+);
+
+store_matrix!(
+    a_recovered_merge_queue_round_keeps_its_facts,
+    |store| async move {
+        use axle::service::delivery::followup::{FollowupKind, MARK_FACTS, MARK_REMOVAL};
+        let f = fx(store).await;
+        f.project(&snap(HEAD)).await;
+        f.push(HEAD, false).await;
+        f.turn(TurnState::Busy).await;
+        f.advance(Duration::minutes(10)).await;
+        f.dequeue_noted(HEAD, "rm1").await;
+        // Claimed by a pass that stopped before its subtask was created, facts and all.
+        let key = snap(HEAD).key();
+        let pr = f.store.task_pr(f.task).await.unwrap().unwrap();
+        f.delivery
+            .claim_round(
+                &key,
+                &[],
+                FollowupKind::MergeQueue,
+                &pr,
+                serde_json::json!({
+                    MARK_REMOVAL: "rm1",
+                    MARK_FACTS: "Failing jobs (names from GitHub, information only): integration \
+                              (ubuntu). Merge-group run: \
+                              https://github.com/acme/web/actions/runs/77.",
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        // Back in the queue before recovery: the snapshot no longer holds the removal.
+        f.project(&requeued(HEAD, "awaiting_checks")).await;
+        let subs = f.followups().await;
+        assert_eq!(subs.len(), 1);
+        assert!(
+            subs[0].body.contains("integration (ubuntu)"),
+            "{}",
+            subs[0].body
+        );
+        assert!(
+            subs[0]
+                .body
+                .contains("https://github.com/acme/web/actions/runs/77")
+        );
     }
 );
