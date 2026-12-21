@@ -136,6 +136,8 @@ pub enum StoreError {
     NotFound(&'static str),
     #[error("database error: {0}")]
     Database(#[from] sqlx::Error),
+    #[error("conflict: {0}")]
+    Conflict(String),
     #[error("migration failed: {0}")]
     Migrate(#[from] sqlx::migrate::MigrateError),
     /// `Store::cluster_lock` could not take its locks within the wait it allows: another
@@ -2985,6 +2987,15 @@ pub trait Store: Send + Sync {
         actor: &str,
         now: OffsetDateTime,
     ) -> StoreResult<PendingChange>;
+    async fn approve_extension_config_change(
+        &self,
+        review: &ExtensionConfigReviewWrite,
+        replaces: uuid::Uuid,
+    ) -> StoreResult<()>;
+    async fn approve_registry_config_change(
+        &self,
+        review: &RegistryConfigReviewWrite,
+    ) -> StoreResult<()>;
     async fn put_extension_registry(
         &self,
         registry: &ExtensionRegistryWrite,
@@ -3014,7 +3025,12 @@ pub trait Store: Send + Sync {
         now: OffsetDateTime,
     ) -> StoreResult<Option<ExtensionRegistry>>;
     async fn put_extension_approval(&self, approval: &ExtensionApprovalWrite) -> StoreResult<()>;
+    async fn extension_approvals(
+        &self,
+        project_id: uuid::Uuid,
+    ) -> StoreResult<Vec<ExtensionApproval>>;
     async fn append_extension_audit(&self, audit: &ExtensionAuditWrite) -> StoreResult<()>;
+    async fn extension_audit(&self, limit: u32) -> StoreResult<Vec<ExtensionAudit>>;
     /// Counts one delivery in its (forge, host, source, UTC day of `now`) bucket: the
     /// outcome's counter goes up by one; a verified outcome sets `last_ok_at` and
     /// `last_event`, a failure sets `last_failure_at` and `last_failure_reason`.

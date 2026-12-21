@@ -17,17 +17,18 @@ use super::scopes::DEFAULT_SCOPE_NAME;
 use super::{
     AddProjectsRequest, AttemptQuery, CapabilityProfile, CiWrite, CiWritten, ClaimAttempt,
     ClaimRequest, Claimable, Claimant, CompleteRequest, Completed, ConfigBlobWrite, ConfigSnapshot,
-    ConfigSnapshotWrite, ConversationItem, DeliveryHook, EditRequest, ExtensionApprovalWrite,
-    ExtensionAuditWrite, ExtensionRegistry, ExtensionRegistryWrite, InFlight, InboxFilter,
-    InsertParentRequest, LinkOutcome, LinkPrRequest, LinkedTransition, MessageReceipt, MoveRequest,
-    Moved, NewEnrollment, NewToken, OutboxCursor, OutboxRow, ParentInserted, PendingChange,
+    ConfigSnapshotWrite, ConversationItem, DeliveryHook, EditRequest, ExtensionApproval,
+    ExtensionApprovalWrite, ExtensionAudit, ExtensionAuditWrite, ExtensionConfigReviewWrite,
+    ExtensionRegistry, ExtensionRegistryWrite, InFlight, InboxFilter, InsertParentRequest,
+    LinkOutcome, LinkPrRequest, LinkedTransition, MessageReceipt, MoveRequest, Moved,
+    NewEnrollment, NewToken, OutboxCursor, OutboxRow, ParentInserted, PendingChange,
     PendingChangeWrite, PollOutcome, PrSnapshot, Priced, Pricer, PriorityOutcome, PriorityRequest,
-    ProjectActivity, ProjectsAdded, PushWrite, RankWrite, Recipient, RelateRequest, Related,
-    RepriceRow, RequestAdmission, RequestInsert, RequirementsOutcome, RequirementsRequest,
-    Reservation, ReviewMarkWrite, ReviewWrite, ReviseTaskEstimateRequest, SignalInsert,
-    SnapshotFileWrite, StageMove, StageMoved, StagesApplied, Store, StoreResult, StoredUsage,
-    TaskFilter, TaskInsert, TaskPush, TransitionRequest, Transitioned, UnblockRule, UsageBatch,
-    UsageFilter, UsageGroup, UsageRow, UsageWritten, WorkspaceWrite,
+    ProjectActivity, ProjectsAdded, PushWrite, RankWrite, Recipient, RegistryConfigReviewWrite,
+    RelateRequest, Related, RepriceRow, RequestAdmission, RequestInsert, RequirementsOutcome,
+    RequirementsRequest, Reservation, ReviewMarkWrite, ReviewWrite, ReviseTaskEstimateRequest,
+    SignalInsert, SnapshotFileWrite, StageMove, StageMoved, StagesApplied, Store, StoreResult,
+    StoredUsage, TaskFilter, TaskInsert, TaskPush, TransitionRequest, Transitioned, UnblockRule,
+    UsageBatch, UsageFilter, UsageGroup, UsageRow, UsageWritten, WorkspaceWrite,
 };
 use super::{AgentMatch, ForgeRepoSync, ForgeRepoSyncOutcome, OptionSearch, TaskMatch};
 use super::{ClaimReceiver, Cover, ReceiverClaim, ReceiverLease};
@@ -3167,6 +3168,19 @@ impl Store for SqliteStore {
     ) -> StoreResult<PendingChange> {
         SqliteStore::decide_pending_change(self, id, state, actor, now).await
     }
+    async fn approve_extension_config_change(
+        &self,
+        review: &ExtensionConfigReviewWrite,
+        replaces: uuid::Uuid,
+    ) -> StoreResult<()> {
+        SqliteStore::approve_extension_config_change(self, review, replaces).await
+    }
+    async fn approve_registry_config_change(
+        &self,
+        review: &RegistryConfigReviewWrite,
+    ) -> StoreResult<()> {
+        SqliteStore::approve_registry_config_change(self, review).await
+    }
     async fn put_extension_registry(
         &self,
         x: &ExtensionRegistryWrite,
@@ -3201,8 +3215,17 @@ impl Store for SqliteStore {
     async fn put_extension_approval(&self, x: &ExtensionApprovalWrite) -> StoreResult<()> {
         SqliteStore::put_extension_approval(self, x).await
     }
+    async fn extension_approvals(
+        &self,
+        project_id: uuid::Uuid,
+    ) -> StoreResult<Vec<ExtensionApproval>> {
+        SqliteStore::extension_approvals(self, project_id).await
+    }
     async fn append_extension_audit(&self, x: &ExtensionAuditWrite) -> StoreResult<()> {
         SqliteStore::append_extension_audit(self, x).await
+    }
+    async fn extension_audit(&self, limit: u32) -> StoreResult<Vec<ExtensionAudit>> {
+        SqliteStore::extension_audit(self, limit).await
     }
 
     async fn claim_webhook_delivery(

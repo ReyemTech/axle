@@ -44,6 +44,7 @@ mod process_metrics;
 pub mod projects;
 mod queue;
 pub mod reason;
+pub mod registry;
 pub mod settings;
 pub mod signals;
 mod standing_jobs;
@@ -944,6 +945,21 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/engine/health/panel", get(engine::health_panel))
         .route("/ui/engine/activity", get(engine::activity_page))
         .route("/ui/engine/registry", get(engine::registry_page))
+        .route("/ui/engine/registry/add", post(registry::add))
+        .route("/ui/engine/registry/refresh", post(registry::refresh))
+        .route(
+            "/ui/engine/registry/switch",
+            post(registry::registry_switch),
+        )
+        .route("/ui/engine/registry/approve", post(registry::approve))
+        .route(
+            "/ui/engine/registry/extension-switch",
+            post(registry::extension_switch),
+        )
+        .route(
+            "/ui/engine/registry/review-pending",
+            post(registry::review_pending),
+        )
         .route("/ui/engine/shadow", get(engine::shadow_redirect))
         .route("/ui/tasks", post(actions::create_task))
         .route("/ui/tasks/{id}", get(task_page::task_page))

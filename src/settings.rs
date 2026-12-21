@@ -3029,6 +3029,10 @@ pub const MAX_CONFIG_FILE: usize = 128 * 1024;
 pub struct ParsedConfig {
     pub settings: Map<String, Value>,
     pub lock: Vec<String>,
+    /// Pinned registry subscriptions declared by this file.
+    pub registries: Vec<Value>,
+    /// Extension enable/disable declarations from this file.
+    pub extensions: Value,
 }
 
 /// Reads `text` as `file`. Any problem refuses the whole file, with every reason: a parse
@@ -3046,7 +3050,10 @@ pub fn parse_config(file: ConfigFile, text: &str) -> Result<ParsedConfig, Vec<St
         .parse()
         .map_err(|e: toml::de::Error| vec![e.to_string()])?;
     let mut errors = Vec::new();
-    let mut out = ParsedConfig::default();
+    let mut out = ParsedConfig {
+        extensions: json!({}),
+        ..Default::default()
+    };
     if !doc.contains_key("version") {
         errors.push("version is missing: start the file with version = 1".to_string());
     }
@@ -3064,9 +3071,84 @@ pub fn parse_config(file: ConfigFile, text: &str) -> Result<ParsedConfig, Vec<St
             ("lock", ConfigFile::Workspace) => {
                 out.lock = lock_list(v, &mut errors);
             }
-            // Read by later steps (registries, extensions, sources); accepted here so a
-            // file using them is not refused.
-            ("registry", ConfigFile::Workspace) | ("extensions" | "sources", _) => {}
+            ("registry", _) => {
+                match v {
+                    toml::Value::Array(items) => {
+                        for (i, item) in items.iter().enumerate() {
+                            let Some(table) = item.as_table() else {
+                                errors.push(format!("registry entry {} must be a table", i + 1));
+                                continue;
+                            };
+                            let Some(repo) = table.get("repo").and_then(toml::Value::as_str) else {
+                                errors.push(format!("registry entry {} needs repo", i + 1));
+                                continue;
+                            };
+                            let rev = table.get("rev").and_then(toml::Value::as_str);
+                            let repo_ok = repo.split_once('/').is_some_and(|(owner, name)| {
+                                let segment_ok = |s: &str| {
+                                    !s.is_empty()
+                                        && s != "."
+                                        && s != ".."
+                                        && s.bytes().all(|b| {
+                                            b.is_ascii_alphanumeric() || b"-_.".contains(&b)
+                                        })
+                                };
+                                segment_ok(owner) && segment_ok(name)
+                            });
+                            if table.keys().any(|k| !["repo", "rev"].contains(&k.as_str()))
+                                || !repo_ok
+                                || rev.is_none_or(|r| {
+                                    r.len() < 40 || !r.bytes().all(|b| b.is_ascii_hexdigit())
+                                })
+                            {
+                                errors.push(format!("registry entry {} needs repo = owner/repo and a full pinned rev", i + 1));
+                                continue;
+                            }
+                            out.registries
+                                .push(serde_json::to_value(item).unwrap_or(Value::Null));
+                        }
+                    }
+                    _ => errors.push("registry must be an array of tables".into()),
+                }
+            }
+            ("extensions", _) => match v.as_table() {
+                Some(t) => {
+                    for key in ["enable", "disable"] {
+                        if let Some(values) = t.get(key)
+                            && !values
+                                .as_array()
+                                .is_some_and(|a| a.iter().all(toml::Value::is_str))
+                        {
+                            errors.push(format!("extensions.{key} must be a list of names"));
+                        }
+                    }
+                    let enabled = t
+                        .get("enable")
+                        .and_then(toml::Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(toml::Value::as_str)
+                        .collect::<Vec<_>>();
+                    let disabled = t
+                        .get("disable")
+                        .and_then(toml::Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(toml::Value::as_str)
+                        .collect::<Vec<_>>();
+                    if enabled.iter().any(|name| disabled.contains(name)) {
+                        errors.push("an extension may not be in both enable and disable".into());
+                    }
+                    if t.keys()
+                        .any(|k| !["enable", "disable"].contains(&k.as_str()))
+                    {
+                        errors.push("extensions may contain only enable and disable".into());
+                    }
+                    out.extensions = serde_json::to_value(v).unwrap_or(Value::Null);
+                }
+                None => errors.push("extensions must be a table".into()),
+            },
+            ("sources", _) => {}
             ("extension", ConfigFile::Repo) => {}
             (other, _) => errors.push(format!("{} may not hold {other:?}", file.path())),
         }
@@ -4534,6 +4616,7 @@ require_plan_default = true
 
 [[registry]]
 repo = "acme/axle-registry"
+rev = "0123456789abcdef0123456789abcdef01234567"
 "#;
         let p = parse_config(ConfigFile::Workspace, text).unwrap();
         assert_eq!(p.settings["review.max_rounds"], json!(3));
@@ -4612,10 +4695,18 @@ repo = "acme/axle-registry"
             "version = 1\nlock = [\"review.max_rounds\"]\n",
             "may not hold \"lock\"",
         );
+        // A registry entry, allowed in either file, must pin a full revision.
         refused(
             repo,
             "version = 1\n[[registry]]\nrepo = \"a/b\"\n",
-            "may not hold \"registry\"",
+            "a full pinned rev",
+        );
+        assert!(
+            parse_config(
+                repo,
+                "version = 1\n[[registry]]\nrepo = \"a/b\"\nrev = \"0123456789abcdef0123456789abcdef01234567\"\n"
+            )
+            .is_ok()
         );
         let workspace_only = KEYS
             .iter()

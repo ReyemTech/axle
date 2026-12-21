@@ -21,8 +21,9 @@ use crate::delivery::engine::ObserveError;
 use crate::delivery::engine::github::GithubForge;
 use crate::shared::links::RepoRef;
 use crate::store::{
-    ConfigBlobWrite, ExtensionAuditWrite, ExtensionRegistry, ExtensionRegistryWrite,
-    RegistryReadOutcome, RegistryReadWrite, Store, StoreError,
+    ConfigBlobWrite, ExtensionApproval, ExtensionApprovalWrite, ExtensionAudit,
+    ExtensionAuditWrite, ExtensionRegistry, ExtensionRegistryWrite, RegistryReadOutcome,
+    RegistryReadWrite, Store, StoreError,
 };
 
 /// The index file at a registry repository's root.
@@ -408,6 +409,52 @@ impl RegistryService {
         self.read(&repo, rev, existing, false, actor).await
     }
 
+    /// Reads and validates a pinned subscription without publishing it. Config review uses
+    /// this to finish every remote read before the pending proposal is transactionally applied.
+    pub async fn prepare_config_subscription(
+        &self,
+        spec: &str,
+    ) -> Result<RegistryReadWrite, RegistryError> {
+        let (repo, rev) = parse_spec(spec)?;
+        let existing = self.find(&repo).await?;
+        let commit = crate::delivery::github::registry::resolve_commit(
+            self.forge.transport(),
+            &repo,
+            rev.as_deref(),
+        )
+        .await?;
+        let file = self
+            .forge
+            .read_file_at(&repo, &commit, MANIFEST, MAX_MANIFEST_BYTES)
+            .await?;
+        let parsed = Parsed {
+            entries: parse_index(&file.bytes)?,
+        };
+        let now = self.clock.now();
+        Ok(RegistryReadWrite {
+            registry: ExtensionRegistryWrite {
+                id: existing.map(|row| row.id).unwrap_or_else(Uuid::new_v4),
+                forge: "github".into(),
+                host: self.forge.host().to_string(),
+                repo: repo.to_string(),
+                commit_sha: Some(commit),
+                rev,
+                state: "active".into(),
+                now,
+            },
+            refresh: false,
+            blob: ConfigBlobWrite {
+                sha: format!("sha256:{}", sha256_hex(&file.bytes)),
+                content: file.bytes,
+                created_at: now,
+            },
+            snapshot_id: Uuid::now_v7(),
+            path: MANIFEST.into(),
+            parsed_json: serde_json::to_value(parsed).unwrap_or_default(),
+            history: HISTORY_READS,
+        })
+    }
+
     /// Reads a subscribed registry again at the revision it was added at.
     pub async fn refresh(&self, spec: &str, actor: &str) -> Result<RegistryView, RegistryError> {
         let current = self.live(spec).await?;
@@ -515,6 +562,121 @@ impl RegistryService {
         Ok(out)
     }
 
+    pub async fn approvals(
+        &self,
+        project_id: Uuid,
+    ) -> Result<Vec<ExtensionApproval>, RegistryError> {
+        Ok(self.store.extension_approvals(project_id).await?)
+    }
+
+    pub async fn list_audit(&self, limit: u32) -> Result<Vec<ExtensionAudit>, RegistryError> {
+        Ok(self.store.extension_audit(limit).await?)
+    }
+
+    /// Approves exactly the manifest entry currently read from this registry revision.
+    pub async fn approve(
+        &self,
+        project_id: Uuid,
+        registry_id: Uuid,
+        entry: &Entry,
+        mode: &str,
+        actor: &str,
+    ) -> Result<(), RegistryError> {
+        if !["shadow", "live"].contains(&mode) {
+            return Err(RegistryError::BadSpec(
+                "approval mode must be shadow or live".into(),
+            ));
+        }
+        self.store
+            .put_extension_approval(&ExtensionApprovalWrite {
+                project_id,
+                registry_id,
+                name: entry.name.clone(),
+                version: entry.version.clone(),
+                checksum: entry.checksum.clone(),
+                permissions: serde_json::json!(entry.permissions),
+                mode: mode.to_string(),
+                state: "enabled".into(),
+                now: self.clock.now(),
+            })
+            .await?;
+        self.audit_action(
+            Some(project_id),
+            Some(registry_id),
+            Some(&entry.name),
+            "extension.approved",
+            actor,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// The per-extension kill switch. Approval and its recorded permission set stay intact.
+    pub async fn set_extension_state(
+        &self,
+        project_id: Uuid,
+        registry_id: Uuid,
+        name: &str,
+        version: &str,
+        state: &str,
+        actor: &str,
+    ) -> Result<(), RegistryError> {
+        let approvals = self.store.extension_approvals(project_id).await?;
+        let old = approvals
+            .into_iter()
+            .find(|a| a.registry_id == registry_id && a.name == name && a.version == version)
+            .ok_or_else(|| RegistryError::NotFound(name.to_string()))?;
+        self.store
+            .put_extension_approval(&ExtensionApprovalWrite {
+                project_id,
+                registry_id,
+                name: old.name.clone(),
+                version: old.version.clone(),
+                checksum: old.checksum,
+                permissions: old.permissions,
+                mode: old.mode,
+                state: state.into(),
+                now: self.clock.now(),
+            })
+            .await?;
+        self.audit_action(
+            Some(project_id),
+            Some(registry_id),
+            Some(name),
+            if state == "disabled" {
+                "extension.disabled"
+            } else {
+                "extension.enabled"
+            },
+            actor,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn audit_action(
+        &self,
+        project_id: Option<Uuid>,
+        registry_id: Option<Uuid>,
+        name: Option<&str>,
+        action: &str,
+        actor: &str,
+    ) -> Result<(), RegistryError> {
+        self.store
+            .append_extension_audit(&ExtensionAuditWrite {
+                id: Uuid::now_v7(),
+                project_id,
+                registry_id,
+                extension_name: name.map(str::to_string),
+                action: action.into(),
+                outcome: Some("ok".into()),
+                actor: Some(actor.into()),
+                created_at: self.clock.now(),
+            })
+            .await?;
+        Ok(())
+    }
+
     async fn set_state(
         &self,
         spec: &str,
@@ -537,6 +699,11 @@ impl RegistryService {
     /// The registry's kill switch: it stays subscribed, and nothing from it runs.
     pub async fn disable(&self, spec: &str, actor: &str) -> Result<RegistryView, RegistryError> {
         self.set_state(spec, "disabled", "registry.disabled", actor)
+            .await
+    }
+
+    pub async fn enable(&self, spec: &str, actor: &str) -> Result<RegistryView, RegistryError> {
+        self.set_state(spec, "active", "registry.enabled", actor)
             .await
     }
 

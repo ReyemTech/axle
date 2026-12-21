@@ -3694,6 +3694,23 @@ impl Store for PausingStore {
             .decide_pending_change(id, state, actor, now)
             .await
     }
+    async fn approve_extension_config_change(
+        &self,
+        review: &ExtensionConfigReviewWrite,
+        replaces: uuid::Uuid,
+    ) -> StoreResult<()> {
+        self.before("approve_extension_config_change").await;
+        self.inner
+            .approve_extension_config_change(review, replaces)
+            .await
+    }
+    async fn approve_registry_config_change(
+        &self,
+        review: &RegistryConfigReviewWrite,
+    ) -> StoreResult<()> {
+        self.before("approve_registry_config_change").await;
+        self.inner.approve_registry_config_change(review).await
+    }
     async fn put_extension_registry(
         &self,
         x: &ExtensionRegistryWrite,
@@ -3739,8 +3756,19 @@ impl Store for PausingStore {
         self.before("put_extension_approval").await;
         self.inner.put_extension_approval(x).await
     }
+    async fn extension_approvals(
+        &self,
+        project_id: uuid::Uuid,
+    ) -> StoreResult<Vec<ExtensionApproval>> {
+        self.before("extension_approvals").await;
+        self.inner.extension_approvals(project_id).await
+    }
     async fn append_extension_audit(&self, x: &ExtensionAuditWrite) -> StoreResult<()> {
         self.before("append_extension_audit").await;
         self.inner.append_extension_audit(x).await
+    }
+    async fn extension_audit(&self, limit: u32) -> StoreResult<Vec<ExtensionAudit>> {
+        self.before("extension_audit").await;
+        self.inner.extension_audit(limit).await
     }
 }

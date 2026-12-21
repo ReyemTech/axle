@@ -1220,6 +1220,28 @@ async fn engine_registry_lists_builtins_with_descriptions_settings_and_state() {
 }
 
 #[tokio::test]
+async fn engine_registry_shows_third_party_registries_under_the_builtins() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let page = app.get("/ui/engine/registry", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let builtins = page.body.find("Built-in rules").expect("built-in section");
+    let third = page
+        .body
+        .find("Third-party registries")
+        .expect("third-party section");
+    assert!(
+        builtins < third,
+        "third-party registries follow the built-ins"
+    );
+    assert_eq!(
+        select_texts(&page, "form[action='/ui/engine/registry/add'] button"),
+        ["Add registry"]
+    );
+    assert!(page.body.contains("No registry actions recorded."));
+}
+
+#[tokio::test]
 async fn health_says_the_engine_acts_for_every_applicable_rule() {
     let app = app().await;
     app.state.engine.attach(

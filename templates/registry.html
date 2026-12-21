@@ -1,0 +1,45 @@
+{% import "components/ui.html" as ui %}
+<section class="engine-registry-third-party" aria-labelledby="registry-third-party">
+<h2 id="registry-third-party">Third-party registries</h2>
+<p class="muted">Third-party registry entries are untrusted until you approve them for a project. Adding a registry installs nothing.</p>
+<form class="usage-filters" method="get" action="/ui/engine/registry">
+  <div class="field"><label for="registry-from">From</label><input id="registry-from" name="from" value="{{ from }}" placeholder="owner/repo"></div>
+  <div class="field usage-actions"><button class="secondary" type="submit">Filter</button><a class="button secondary" href="/ui/engine/registry">Clear</a></div>
+</form>
+<form method="post" action="/ui/engine/registry/add" class="registry-add">
+{% call ui::csrf(csrf) %}{% endcall %}
+<label for="registry-repo">Subscribe to a registry</label><input id="registry-repo" name="repo" placeholder="owner/repo[@rev]" required><button type="submit">Add registry</button>
+</form>
+{% if no_project %}<aside class="notice warning">Choose a project scope in the top bar to approve or manage extension switches.</aside>{% endif %}
+<section aria-label="Third-party registries">
+{% for r in rows %}<article class="engine-registry-source">
+<header><h2>{{ r.repo }}</h2><p><strong>untrusted · from {{ r.origin }}</strong> · {{ r.state }} · revision {{ r.commit }}</p>
+<form method="post" action="/ui/engine/registry/refresh">{% call ui::csrf(csrf) %}{% endcall %}<input type="hidden" name="id" value="{{ r.id }}"><button class="secondary" type="submit">Refresh</button></form>
+<form method="post" action="/ui/engine/registry/switch">{% call ui::csrf(csrf) %}{% endcall %}<input type="hidden" name="id" value="{{ r.id }}"><button class="secondary" type="submit">{% if r.state == "disabled" %}Enable registry{% else %}Disable registry{% endif %}</button></form>
+</header>
+{% if r.entries.is_empty() %}<p class="muted">No entries in this registry.</p>{% endif %}
+{% for e in r.entries %}<details class="engine-registry-entry"><summary><strong>{{ e.name }}</strong> · {{ e.version }}{% if e.approved %}{% if e.enabled %} · approved and enabled{% else %} · approved, switched off{% endif %}{% else if e.update_available %} · update available{% else %} · approval needed{% endif %}</summary>
+<p>{{ e.description }}</p>
+<h3>Permissions</h3><ul>{% for permission in e.permissions %}<li>{{ permission }}</li>{% endfor %}{% if e.permissions.is_empty() %}<li>No additional permissions</li>{% endif %}</ul>
+{% if let Some(d) = e.permission_diff %}<section class="notice warning"><h3>Permissions changed since the previous approval</h3><p>Review these differences before approving this update.</p>
+{% if !d.added.is_empty() %}<h4>Added</h4><ul>{% for x in d.added %}<li>{{ x }}</li>{% endfor %}</ul>{% endif %}
+{% if !d.removed.is_empty() %}<h4>Removed</h4><ul>{% for x in d.removed %}<li>{{ x }}</li>{% endfor %}</ul>{% endif %}
+{% if !d.unchanged.is_empty() %}<h4>Unchanged</h4><ul>{% for x in d.unchanged %}<li>{{ x }}</li>{% endfor %}</ul>{% endif %}</section>{% endif %}
+{% if no_project %}<p>Choose a project to approve this extension.</p>{% else %}
+{% if e.checksum_changed %}<p class="notice warning">The content changed. Review the current entry and permissions before approving.</p>{% endif %}
+{% if !e.approved %}<form method="post" action="/ui/engine/registry/approve">{% call ui::csrf(csrf) %}{% endcall %}<input type="hidden" name="registry_id" value="{{ r.id }}"><input type="hidden" name="name" value="{{ e.name }}"><input type="hidden" name="version" value="{{ e.version }}"><button type="submit">{% if e.update_available %}Approve update{% else %}Approve for this project{% endif %}</button></form>{% endif %}
+{% if e.approved %}<form method="post" action="/ui/engine/registry/extension-switch">{% call ui::csrf(csrf) %}{% endcall %}<input type="hidden" name="registry_id" value="{{ r.id }}"><input type="hidden" name="name" value="{{ e.name }}"><input type="hidden" name="version" value="{{ e.version }}"><input type="hidden" name="state" value="{{ e.next_state }}"><button class="secondary" type="submit">{% if e.enabled %}Switch off extension{% else %}Enable extension{% endif %}</button></form>{% endif %}
+{% endif %}</details>{% endfor %}</article>{% endfor %}
+</section>
+<section aria-labelledby="registry-pending"><h2 id="registry-pending">Pending config changes</h2>
+{% if pending.is_empty() %}<p class="muted">No registry or extension config changes need review.</p>{% else %}
+{% for p in pending %}<article class="notice warning"><h3>{{ p.kind }} · {{ p.subject }}</h3><p>Current: <code>{{ p.from }}</code></p><p>Proposed: <code>{{ p.to }}</code></p>
+{% if !p.permissions.is_empty() %}<h4>Permissions for enabled extensions</h4><ul>{% for permission in p.permissions %}<li>{{ permission }}</li>{% endfor %}</ul>{% endif %}
+<form method="post" action="/ui/engine/registry/review-pending">{% call ui::csrf(csrf) %}{% endcall %}<input type="hidden" name="id" value="{{ p.id }}"><input type="hidden" name="reviewed" value="{{ p.reviewed }}"><input type="hidden" name="decision" value="approve"><button type="submit">Approve and apply</button></form>
+<form method="post" action="/ui/engine/registry/review-pending">{% call ui::csrf(csrf) %}{% endcall %}<input type="hidden" name="id" value="{{ p.id }}"><input type="hidden" name="decision" value="reject"><button class="secondary" type="submit">Reject</button></form></article>{% endfor %}
+{% endif %}
+</section>
+<section aria-labelledby="registry-audit"><h2 id="registry-audit">Audit history</h2>
+{{ audit }}
+</section>
+</section>
