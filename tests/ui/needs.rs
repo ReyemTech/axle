@@ -3656,3 +3656,174 @@ async fn a_stale_holder_card_with_a_waiting_followup_can_be_snoozed_and_dismisse
     );
     assert!(stale_cards(&app, &cookie).await.is_empty(), "dismissed");
 }
+
+/// A config file's change to a gated setting and a refused config file each get a card in
+/// words and count toward the top bar; the change is approved or rejected from its card
+/// with the Settings page's endpoints and CSRF check, and the page is empty again after.
+#[tokio::test]
+async fn config_changes_and_refused_files_are_cards() {
+    use super::settings::config_file;
+    let app = app().await;
+    let cookie = app.login().await;
+    let change = "#needs-you .need-card[data-need=config-change]";
+    let refused = "#needs-you .need-card[data-need=config-refused]";
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert!(select_texts(&page, change).is_empty());
+    assert!(select_texts(&page, refused).is_empty());
+    assert_eq!(top_count(&app, &cookie).await, 0);
+
+    // A gated key held back, then a newer file refused: the held-back file stays in force.
+    config_file(
+        &app,
+        None,
+        "w1aaaaaaaa",
+        "version = 1\n[settings]\nreview.max_rounds = 3\n",
+        false,
+    )
+    .await;
+    config_file(
+        &app,
+        None,
+        "bad2222222",
+        "version = 1\n[settings]\nwork.stall_minutes = 1\n",
+        false,
+    )
+    .await;
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, &format!("{change} .need-what")),
+        ["Config change"]
+    );
+    assert_eq!(
+        select_texts(&page, &format!("{change} .card-title")),
+        ["review.max_rounds"]
+    );
+    assert_eq!(
+        page.attrs(&format!("{change} .card-title a"), "href"),
+        ["/ui/settings?scope=user#setting-review.max_rounds"]
+    );
+    let text = select_texts(&page, &format!("{change} .need-config")).join(" ");
+    assert!(
+        text.contains(
+            "The workspace repo's axle.toml @ w1aaaaa changes review.max_rounds from not set to 3."
+        ),
+        "{text}"
+    );
+    assert!(text.contains("the current value stays in force"), "{text}");
+    assert_eq!(
+        select_texts(
+            &page,
+            &format!("{change} .need-actions form button[type=submit]")
+        )[..2]
+            .to_vec(),
+        ["Approve change", "Reject change"]
+    );
+    assert_eq!(
+        page.attrs(
+            &format!("{change} .need-actions form[action^='/ui/settings/pending']"),
+            "action"
+        ),
+        ["/ui/settings/pending/approve"]
+    );
+    assert_eq!(
+        page.attrs(&format!("{change} button[formaction]"), "formaction"),
+        ["/ui/settings/pending/reject"]
+    );
+    assert_eq!(
+        page.attrs(
+            &format!("{change} form[action='/ui/settings/pending/approve'] input[name=back]"),
+            "value"
+        ),
+        ["/ui/needs"]
+    );
+    assert_eq!(
+        select_texts(&page, &format!("{refused} .card-title")),
+        ["The workspace repo's axle.toml @ bad2222 was refused"]
+    );
+    let text = select_texts(&page, refused).join(" ");
+    assert!(text.contains("work.stall_minutes"), "{text}");
+    assert!(
+        text.contains("The last good version, @ w1aaaaa, is still in use"),
+        "{text}"
+    );
+    assert_eq!(
+        page.attrs(&format!("{refused} a.button-like"), "href"),
+        ["/ui/settings?scope=user#config-files"]
+    );
+    assert_eq!(top_count(&app, &cookie).await, 2);
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&board, "#pulse a.pulse-item[href='/ui/needs'] .num"),
+        ["2"]
+    );
+
+    // Without the CSRF token nothing is decided.
+    let id = page.attrs(&format!("{change} input[name=id]"), "value")[0].clone();
+    let no_csrf = app
+        .post_form(
+            "/ui/settings/pending/approve",
+            Some(&cookie),
+            &serde_urlencoded::to_string([("back", "/ui/needs"), ("id", id.as_str())]).unwrap(),
+        )
+        .await;
+    assert_eq!(no_csrf.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        app.state.store.open_pending_changes().await.unwrap().len(),
+        1
+    );
+    // Approved from its card: back to Needs you, the card gone and the value in force.
+    let csrf = csrf_for(&app, &cookie).await;
+    let done = app
+        .post_form(
+            "/ui/settings/pending/approve",
+            Some(&cookie),
+            &form(&csrf, &[("back", "/ui/needs"), ("id", &id)]),
+        )
+        .await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    assert_eq!(done.location.as_deref(), Some("/ui/needs"));
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert!(select_texts(&page, change).is_empty());
+    assert_eq!(top_count(&app, &cookie).await, 1);
+    let max_rounds = || async {
+        axle::service::settings::effective(&*app.state.store, None)
+            .await
+            .unwrap()
+            .get("review.max_rounds")
+            .unwrap()
+            .value
+            .clone()
+    };
+    assert_eq!(max_rounds().await, serde_json::json!(3));
+
+    // A fixed file clears the refusal; its change, rejected from its card, never applies.
+    config_file(
+        &app,
+        None,
+        "w3cccccccc",
+        "version = 1\n[settings]\nreview.max_rounds = 9\n",
+        false,
+    )
+    .await;
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert!(select_texts(&page, refused).is_empty());
+    let id = page.attrs(&format!("{change} input[name=id]"), "value")[0].clone();
+    let done = app
+        .post_form(
+            "/ui/settings/pending/reject",
+            Some(&cookie),
+            &form(&csrf, &[("back", "/ui/needs"), ("id", &id)]),
+        )
+        .await;
+    assert_eq!(done.location.as_deref(), Some("/ui/needs"));
+    assert_eq!(max_rounds().await, serde_json::json!(3));
+    assert_eq!(top_count(&app, &cookie).await, 0);
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    let empty = select_texts(&page, "#needs-you .needs-empty");
+    assert!(
+        empty
+            .first()
+            .is_some_and(|e| e.starts_with("Nothing needs you right now.")),
+        "{empty:?}"
+    );
+}

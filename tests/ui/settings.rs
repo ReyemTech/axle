@@ -2614,7 +2614,7 @@ async fn schedule_form_presets_cron_and_next_run() {
 
 /// Applies `text` as the workspace's `axle.toml` (`project` `None`) or a project's
 /// `.axle/config.toml` at `commit` (also its blob SHA).
-async fn config_file(
+pub(super) async fn config_file(
     app: &App,
     project: Option<axle::domain::ProjectId>,
     commit: &str,
