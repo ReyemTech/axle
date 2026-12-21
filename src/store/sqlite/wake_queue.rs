@@ -283,7 +283,16 @@ impl SqliteStore {
                         SELECT 1 FROM tasks t
                          WHERE t.scope_id = ?1 AND t.owner_session_id = sessions.id
                            AND t.status IN ('planning', 'claimed')
-                           AND t.lease_expires_at > ?8))
+                           AND t.lease_expires_at > ?8
+                           AND t.id NOT IN (
+                               SELECT p.id FROM tasks c
+                                 JOIN tasks p ON p.scope_id = ?1 AND p.id = c.parent_id
+                                WHERE c.scope_id = ?1 AND c.id = ?2
+                               UNION ALL
+                               SELECT g.id FROM tasks c
+                                 JOIN tasks p ON p.scope_id = ?1 AND p.id = c.parent_id
+                                 JOIN tasks g ON g.scope_id = ?1 AND g.id = p.parent_id
+                                WHERE c.scope_id = ?1 AND c.id = ?2)))
                 AND (NOT ?10 OR ?11 IS NULL OR EXISTS (
                         SELECT 1 FROM tasks t
                          WHERE t.scope_id = ?1 AND t.id = ?12
