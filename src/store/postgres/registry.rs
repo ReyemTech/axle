@@ -212,10 +212,12 @@ impl PostgresStore {
     pub(super) async fn latest_config_snapshot(
         &self,
         source_id: Uuid,
+        commit_sha: &str,
     ) -> StoreResult<Option<ConfigSnapshot>> {
         use sqlx::Row;
-        let Some(r) = sqlx::query("SELECT id,project_id,source_id,commit_sha,path,blob_sha,parsed_json,errors,state,created_at FROM config_snapshots WHERE scope_id = axl_current_scope() AND source_id = $1 AND state = 'valid' ORDER BY created_at DESC, id DESC LIMIT 1")
+        let Some(r) = sqlx::query("SELECT id,project_id,source_id,commit_sha,path,blob_sha,parsed_json,errors,state,created_at FROM config_snapshots WHERE scope_id = axl_current_scope() AND source_id = $1 AND commit_sha = $2 AND state = 'valid' ORDER BY created_at DESC, id DESC LIMIT 1")
             .bind(source_id)
+            .bind(commit_sha)
             .fetch_optional(&mut *self.db.read().await?)
             .await?
         else {
@@ -232,6 +234,30 @@ impl PostgresStore {
             errors: r.try_get("errors")?,
             state: r.try_get("state")?,
             created_at: r.try_get("created_at")?,
+        }))
+    }
+    pub(super) async fn refresh_extension_registry(
+        &self,
+        id: Uuid,
+        commit_sha: &str,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<Option<ExtensionRegistry>> {
+        use sqlx::Row;
+        let mut tx = self.db.write().await?;
+        let r = sqlx::query("UPDATE extension_registries SET commit_sha=$2,updated_at=$3 WHERE scope_id = axl_current_scope() AND id=$1 AND state <> 'removed' RETURNING id,forge,host,repo,commit_sha,state,created_at,updated_at")
+            .bind(id).bind(commit_sha).bind(now)
+            .fetch_optional(&mut *tx).await?;
+        tx.commit().await?;
+        let Some(r) = r else { return Ok(None) };
+        Ok(Some(ExtensionRegistry {
+            id: r.try_get("id")?,
+            forge: r.try_get("forge")?,
+            host: r.try_get("host")?,
+            repo: r.try_get("repo")?,
+            commit_sha: r.try_get("commit_sha")?,
+            state: r.try_get("state")?,
+            created_at: r.try_get("created_at")?,
+            updated_at: r.try_get("updated_at")?,
         }))
     }
     pub(super) async fn put_extension_approval(

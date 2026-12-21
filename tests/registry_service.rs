@@ -99,6 +99,11 @@ store_matrix!(
         assert_eq!(added.state, "active");
         assert_eq!(added.entries.len(), 2);
         assert!(added.entries[0].checksum.starts_with("sha256:"));
+        // The kind's own fields are kept with the entry.
+        assert_eq!(
+            added.entries[0].fields.get("set"),
+            Some(&json!({ "review.max_rounds": 3 }))
+        );
         assert_eq!(svc.list().await.unwrap(), vec![added.clone()]);
 
         // The same version with other content is refused; the last good read stays.

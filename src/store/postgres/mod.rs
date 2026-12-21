@@ -3022,8 +3022,17 @@ impl Store for PostgresStore {
     async fn latest_config_snapshot(
         &self,
         source_id: uuid::Uuid,
+        commit_sha: &str,
     ) -> StoreResult<Option<ConfigSnapshot>> {
-        PostgresStore::latest_config_snapshot(self, source_id).await
+        PostgresStore::latest_config_snapshot(self, source_id, commit_sha).await
+    }
+    async fn refresh_extension_registry(
+        &self,
+        id: uuid::Uuid,
+        commit_sha: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<ExtensionRegistry>> {
+        PostgresStore::refresh_extension_registry(self, id, commit_sha, now).await
     }
     async fn put_extension_approval(&self, x: &ExtensionApprovalWrite) -> StoreResult<()> {
         PostgresStore::put_extension_approval(self, x).await

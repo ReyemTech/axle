@@ -28,6 +28,8 @@ axl registry remove acme/axle-extensions
   the file does not matter); the index does not carry one. A refresh in which an entry
   keeps its name and version but its checksum changes is refused, and the last good read
   stays. Publish a new version instead.
+- **Refresh never undoes the kill switch.** A `disable` or `remove` that lands while a
+  refresh is reading wins; the refresh only moves the commit.
 - **Reads go through the forge.** The server reads the repository with the scope's GitHub
   read credential, or anonymously for a public repository when it has none (60 requests an
   hour per server address).
@@ -71,8 +73,8 @@ An index is refused whole, with every problem listed, when:
   permissions, or it is a literal address that is not public;
 - a `link` has no `https` source.
 
-Other fields (`set`, `when`, `action`, `events`, `needs`, …) are kept as written and count
-toward the checksum.
+Other fields (`set`, `when`, `action`, `events`, `needs`, …) are kept with the entry as
+written and count toward the checksum.
 
 ## The egress guard
 
@@ -107,6 +109,7 @@ The owner routes behind `axl registry`. They take the admin secret
 | `POST /v1/admin/registry/remove` | `{"repo": "owner/repo"}` | Unsubscribe |
 
 A registry answers as `{id, host, repo, rev, commit, state, entries, updated_at}`, each entry
-as `{name, version, description, kind, source, permissions, checksum}`. Errors answer
+as `{name, version, description, kind, source, permissions, checksum}` plus the kind's own
+fields as written (`set`, `when`, …). Errors answer
 `{"error": class, "detail": text}`: `bad_spec` or `invalid_index` (422), `not_found` (404),
 `checksum_changed` (409), `forge` (502).

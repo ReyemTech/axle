@@ -3503,9 +3503,23 @@ impl Store for PausingStore {
     async fn latest_config_snapshot(
         &self,
         source_id: uuid::Uuid,
+        commit_sha: &str,
     ) -> StoreResult<Option<ConfigSnapshot>> {
         self.before("latest_config_snapshot").await;
-        self.inner.latest_config_snapshot(source_id).await
+        self.inner
+            .latest_config_snapshot(source_id, commit_sha)
+            .await
+    }
+    async fn refresh_extension_registry(
+        &self,
+        id: uuid::Uuid,
+        commit_sha: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<ExtensionRegistry>> {
+        self.before("refresh_extension_registry").await;
+        self.inner
+            .refresh_extension_registry(id, commit_sha, now)
+            .await
     }
     async fn put_extension_approval(&self, x: &ExtensionApprovalWrite) -> StoreResult<()> {
         self.before("put_extension_approval").await;

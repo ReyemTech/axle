@@ -3001,8 +3001,17 @@ impl Store for SqliteStore {
     async fn latest_config_snapshot(
         &self,
         source_id: uuid::Uuid,
+        commit_sha: &str,
     ) -> StoreResult<Option<ConfigSnapshot>> {
-        SqliteStore::latest_config_snapshot(self, source_id).await
+        SqliteStore::latest_config_snapshot(self, source_id, commit_sha).await
+    }
+    async fn refresh_extension_registry(
+        &self,
+        id: uuid::Uuid,
+        commit_sha: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<ExtensionRegistry>> {
+        SqliteStore::refresh_extension_registry(self, id, commit_sha, now).await
     }
     async fn put_extension_approval(&self, x: &ExtensionApprovalWrite) -> StoreResult<()> {
         SqliteStore::put_extension_approval(self, x).await

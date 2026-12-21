@@ -4246,10 +4246,23 @@ impl Store for MeteredStore {
     async fn latest_config_snapshot(
         &self,
         source_id: uuid::Uuid,
+        commit_sha: &str,
     ) -> StoreResult<Option<ConfigSnapshot>> {
         self.timed(
             "latest_config_snapshot",
-            self.inner.latest_config_snapshot(source_id),
+            self.inner.latest_config_snapshot(source_id, commit_sha),
+        )
+        .await
+    }
+    async fn refresh_extension_registry(
+        &self,
+        id: uuid::Uuid,
+        commit_sha: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<ExtensionRegistry>> {
+        self.timed(
+            "refresh_extension_registry",
+            self.inner.refresh_extension_registry(id, commit_sha, now),
         )
         .await
     }

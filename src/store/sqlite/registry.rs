@@ -264,6 +264,7 @@ impl SqliteStore {
     pub(super) async fn latest_config_snapshot(
         &self,
         source_id: Uuid,
+        commit_sha: &str,
     ) -> StoreResult<Option<ConfigSnapshot>> {
         use sqlx::Row;
         let json = |v: Option<String>| -> StoreResult<Option<serde_json::Value>> {
@@ -276,9 +277,10 @@ impl SqliteStore {
                 .transpose()
                 .map_err(|e| StoreError::Corrupt(e.to_string()))
         };
-        let Some(r) = sqlx::query("SELECT id,project_id,source_id,commit_sha,path,blob_sha,parsed_json,errors,state,created_at FROM config_snapshots WHERE scope_id = ?1 AND source_id = ?2 AND state = 'valid' ORDER BY created_at DESC, id DESC LIMIT 1")
+        let Some(r) = sqlx::query("SELECT id,project_id,source_id,commit_sha,path,blob_sha,parsed_json,errors,state,created_at FROM config_snapshots WHERE scope_id = ?1 AND source_id = ?2 AND commit_sha = ?3 AND state = 'valid' ORDER BY created_at DESC, id DESC LIMIT 1")
             .bind(self.db.scope())
             .bind(source_id.to_string())
+            .bind(commit_sha)
             .fetch_optional(&mut *self.db.read().await?)
             .await?
         else {
@@ -295,6 +297,30 @@ impl SqliteStore {
             errors: json(r.try_get("errors")?)?.unwrap_or_default(),
             state: r.try_get("state")?,
             created_at: ts::dec(r.try_get("created_at")?)?,
+        }))
+    }
+    pub(super) async fn refresh_extension_registry(
+        &self,
+        id: Uuid,
+        commit_sha: &str,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<Option<ExtensionRegistry>> {
+        use sqlx::Row;
+        let mut tx = self.db.write().await?;
+        let r = sqlx::query("UPDATE extension_registries SET commit_sha=?3,updated_at=?4 WHERE scope_id = ?1 AND id=?2 AND state <> 'removed' RETURNING forge,host,repo,state,created_at")
+            .bind(self.db.scope()).bind(id.to_string()).bind(commit_sha).bind(ts::enc(now))
+            .fetch_optional(&mut *tx).await?;
+        tx.commit().await?;
+        let Some(r) = r else { return Ok(None) };
+        Ok(Some(ExtensionRegistry {
+            id,
+            forge: r.try_get("forge")?,
+            host: r.try_get("host")?,
+            repo: r.try_get("repo")?,
+            commit_sha: Some(commit_sha.to_string()),
+            state: r.try_get("state")?,
+            created_at: ts::dec(r.try_get("created_at")?)?,
+            updated_at: now,
         }))
     }
     pub(super) async fn put_extension_approval(

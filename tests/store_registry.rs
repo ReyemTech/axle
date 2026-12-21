@@ -149,7 +149,7 @@ store_matrix!(registries_list_and_latest_valid_snapshot, |store: Arc<
     let source = ids[0];
     assert!(
         store
-            .latest_config_snapshot(source)
+            .latest_config_snapshot(source, "c2")
             .await
             .unwrap()
             .is_none()
@@ -167,7 +167,7 @@ store_matrix!(registries_list_and_latest_valid_snapshot, |store: Arc<
         created_at: at,
     };
     store
-        .put_config_snapshot(&snap("c1", "valid", now))
+        .put_config_snapshot(&snap("c2", "valid", now))
         .await
         .unwrap();
     let newest = store
@@ -175,14 +175,71 @@ store_matrix!(registries_list_and_latest_valid_snapshot, |store: Arc<
         .await
         .unwrap();
     store
-        .put_config_snapshot(&snap("c3", "invalid", now + time::Duration::seconds(2)))
+        .put_config_snapshot(&snap("c1", "valid", now + time::Duration::seconds(2)))
         .await
         .unwrap();
-    let got = store.latest_config_snapshot(source).await.unwrap().unwrap();
-    assert_eq!(got, newest);
+    store
+        .put_config_snapshot(&snap("c3", "invalid", now + time::Duration::seconds(3)))
+        .await
+        .unwrap();
+    let at = |commit: &'static str| {
+        let store = store.clone();
+        async move { store.latest_config_snapshot(source, commit).await.unwrap() }
+    };
+    assert_eq!(at("c2").await, Some(newest), "newest at that commit");
+    assert_eq!(at("c1").await.unwrap().commit_sha, "c1");
+    assert!(at("c3").await.is_none(), "an invalid read is never used");
     assert!(
         store
-            .latest_config_snapshot(ids[1])
+            .latest_config_snapshot(ids[1], "c2")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // A refresh moves the commit and keeps the state; a removed registry is not moved.
+    let later = now + time::Duration::seconds(9);
+    let put = |commit: &str, state: &str| ExtensionRegistryWrite {
+        id: source,
+        forge: "github".into(),
+        host: "github.com".into(),
+        repo: "b/second".into(),
+        commit_sha: Some(commit.into()),
+        state: state.into(),
+        now,
+    };
+    store
+        .put_extension_registry(&put("c2", "disabled"))
+        .await
+        .unwrap();
+    let moved = store
+        .refresh_extension_registry(source, "c4", later)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            moved.commit_sha.as_deref(),
+            moved.state.as_str(),
+            moved.updated_at
+        ),
+        (Some("c4"), "disabled", later)
+    );
+    assert_eq!(moved, store.list_extension_registries().await.unwrap()[0]);
+    store
+        .put_extension_registry(&put("c4", "removed"))
+        .await
+        .unwrap();
+    assert!(
+        store
+            .refresh_extension_registry(source, "c5", later)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .refresh_extension_registry(uuid::Uuid::new_v4(), "c5", later)
             .await
             .unwrap()
             .is_none()

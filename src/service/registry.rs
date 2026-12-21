@@ -72,6 +72,9 @@ pub struct Entry {
     #[serde(default)]
     pub permissions: Vec<String>,
     pub checksum: String,
+    /// The kind's own fields (`set`, `when`, `action`, `events`, …), as written.
+    #[serde(flatten)]
+    pub fields: serde_json::Map<String, serde_json::Value>,
 }
 
 /// A registry as the routes and the CLI show it.
@@ -271,6 +274,18 @@ pub fn parse_index(bytes: &[u8]) -> Result<Vec<Entry>, RegistryError> {
         // shortcut: the checksum covers the entry's own fields; files an entry names in the
         // repo join it when packs (step 9) define that field.
         let checksum = format!("sha256:{}", sha256_hex(json.to_string().as_bytes()));
+        let mut fields = json.as_object().cloned().unwrap_or_default();
+        for k in [
+            "name",
+            "version",
+            "description",
+            "kind",
+            "source",
+            "permissions",
+            "checksum",
+        ] {
+            fields.remove(k);
+        }
         entries.push(Entry {
             name,
             version,
@@ -279,6 +294,7 @@ pub fn parse_index(bytes: &[u8]) -> Result<Vec<Entry>, RegistryError> {
             source,
             permissions,
             checksum,
+            fields,
         });
     }
     if errors.is_empty() {
@@ -346,10 +362,15 @@ impl RegistryService {
         }
     }
 
-    async fn parsed(&self, id: Uuid) -> Result<Parsed, RegistryError> {
+    /// The read the registry points at: a snapshot whose registry update never landed is
+    /// at another commit and is not used.
+    async fn parsed(&self, r: &ExtensionRegistry) -> Result<Parsed, RegistryError> {
+        let Some(commit) = r.commit_sha.as_deref() else {
+            return Ok(Parsed::default());
+        };
         Ok(self
             .store
-            .latest_config_snapshot(id)
+            .latest_config_snapshot(r.id, commit)
             .await?
             .and_then(|s| s.parsed_json)
             .and_then(|v| serde_json::from_value(v).ok())
@@ -396,25 +417,15 @@ impl RegistryService {
     pub async fn add(&self, spec: &str, actor: &str) -> Result<RegistryView, RegistryError> {
         let (repo, rev) = parse_spec(spec)?;
         let existing = self.find(&repo).await?;
-        self.read(&repo, rev, existing, "active", "registry.added", actor)
-            .await
+        self.read(&repo, rev, existing, false, actor).await
     }
 
     /// Reads a subscribed registry again at the revision it was added at.
     pub async fn refresh(&self, spec: &str, actor: &str) -> Result<RegistryView, RegistryError> {
         let current = self.live(spec).await?;
         let (repo, _) = parse_spec(spec)?;
-        let rev = self.parsed(current.id).await?.rev;
-        let state = current.state.clone();
-        self.read(
-            &repo,
-            rev,
-            Some(current),
-            &state,
-            "registry.refreshed",
-            actor,
-        )
-        .await
+        let rev = self.parsed(&current).await?.rev;
+        self.read(&repo, rev, Some(current), true, actor).await
     }
 
     async fn read(
@@ -422,10 +433,14 @@ impl RegistryService {
         repo: &RepoRef,
         rev: Option<String>,
         existing: Option<ExtensionRegistry>,
-        state: &str,
-        action: &str,
+        refresh: bool,
         actor: &str,
     ) -> Result<RegistryView, RegistryError> {
+        let action = if refresh {
+            "registry.refreshed"
+        } else {
+            "registry.added"
+        };
         let id = existing.as_ref().map(|r| r.id).unwrap_or_else(Uuid::new_v4);
         let audit_id = existing.as_ref().map(|r| r.id);
         let read = async {
@@ -451,7 +466,7 @@ impl RegistryService {
         };
         // A removed subscription starts over; a live one may not change a published version.
         if let Some(r) = existing.as_ref().filter(|r| r.state != "removed") {
-            let changed = changed_checksums(&self.parsed(r.id).await?.entries, &entries);
+            let changed = changed_checksums(&self.parsed(r).await?.entries, &entries);
             if !changed.is_empty() {
                 self.audit(audit_id, action, "checksum_changed", actor)
                     .await?;
@@ -490,18 +505,31 @@ impl RegistryService {
                 blob_sha,
             })
             .await?;
-        let registry = self
-            .store
-            .put_extension_registry(&ExtensionRegistryWrite {
-                id,
-                forge: "github".into(),
-                host: self.forge.host().to_string(),
-                repo: repo.to_string(),
-                commit_sha: Some(commit),
-                state: state.into(),
-                now,
-            })
-            .await?;
+        // The snapshot is written first and found by the registry's commit, so it is used
+        // only once the registry points at it.
+        let registry = if refresh {
+            // Keeps the state: a disable or remove that landed during the read wins.
+            match self
+                .store
+                .refresh_extension_registry(id, &commit, now)
+                .await?
+            {
+                Some(r) => r,
+                None => return Err(RegistryError::NotFound(repo.to_string())),
+            }
+        } else {
+            self.store
+                .put_extension_registry(&ExtensionRegistryWrite {
+                    id,
+                    forge: "github".into(),
+                    host: self.forge.host().to_string(),
+                    repo: repo.to_string(),
+                    commit_sha: Some(commit),
+                    state: "active".into(),
+                    now,
+                })
+                .await?
+        };
         self.audit(Some(registry.id), action, "ok", actor).await?;
         Ok(Self::view(registry, parsed))
     }
@@ -511,7 +539,7 @@ impl RegistryService {
         let mut out = Vec::new();
         for r in self.store.list_extension_registries().await? {
             if r.state != "removed" {
-                let p = self.parsed(r.id).await?;
+                let p = self.parsed(&r).await?;
                 out.push(Self::view(r, p));
             }
         }
@@ -539,7 +567,7 @@ impl RegistryService {
             })
             .await?;
         self.audit(Some(registry.id), action, "ok", actor).await?;
-        let p = self.parsed(registry.id).await?;
+        let p = self.parsed(&registry).await?;
         Ok(Self::view(registry, p))
     }
 
