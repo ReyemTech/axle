@@ -36,33 +36,20 @@ pub use query::{ONE_PR_QUEUE_QUERY, OPEN_PRS_QUEUE_QUERY};
 
 use transport::Transport;
 
+/// The merge-group commit's checks (`MERGE_GROUP_CHECKS_QUERY`).
 #[derive(Debug, Deserialize)]
-struct MergeQueueRefs {
-    repository: Option<MergeQueueRepository>,
+struct MergeGroupCommit {
+    repository: Option<MergeGroupRepository>,
 }
 
 #[derive(Debug, Deserialize)]
-struct MergeQueueRepository {
-    #[serde(default)]
-    refs: MergeQueueRefConnection,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct MergeQueueRefConnection {
-    #[serde(default)]
-    nodes: Vec<MergeQueueRef>,
-}
-
-#[derive(Debug, Deserialize)]
-struct MergeQueueRef {
-    name: String,
-    target: Option<MergeQueueCommit>,
+struct MergeGroupRepository {
+    object: Option<MergeQueueCommit>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct MergeQueueCommit {
-    committed_date: Option<String>,
     status_check_rollup: Option<MergeQueueRollup>,
 }
 
@@ -79,15 +66,30 @@ struct MergeQueueContexts {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct MergeQueueCheck {
     #[serde(rename = "__typename", default)]
     typename: String,
     name: Option<String>,
     conclusion: Option<String>,
     summary: Option<String>,
+    check_suite: Option<MergeQueueSuite>,
 }
 
-const MERGE_GROUP_REFS_QUERY: &str = "query($owner:String!,$name:String!,$prefix:String!){repository(owner:$owner,name:$name){refs(refPrefix:$prefix,first:100){nodes{name target{... on Commit{committedDate statusCheckRollup{contexts(first:100){nodes{__typename ... on CheckRun{name conclusion summary}}}}}}}}}}";
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MergeQueueSuite {
+    workflow_run: Option<MergeQueueRun>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MergeQueueRun {
+    url: Option<String>,
+}
+
+/// The checks of one commit, read by its oid: GitHub deletes a failed merge group's
+/// `gh-readonly-queue/…` branch, but the commit (the removal's `beforeCommit`) stays readable.
+const MERGE_GROUP_CHECKS_QUERY: &str = "query($owner:String!,$name:String!,$sha:GitObjectID!){repository(owner:$owner,name:$name){object(oid:$sha){... on Commit{statusCheckRollup{contexts(first:100){nodes{__typename ... on CheckRun{name conclusion summary checkSuite{workflowRun{url}}}}}}}}}}";
 
 fn first_failed_test(summary: &str) -> Option<String> {
     summary.lines().find_map(|line| {
@@ -99,16 +101,13 @@ fn first_failed_test(summary: &str) -> Option<String> {
     })
 }
 
-fn failing_merge_group_jobs(data: MergeQueueRefs, prefix: &str) -> (Vec<String>, Option<String>) {
-    let latest = data
+/// Up to five failing check runs of the merge-group commit: their names, the first failed
+/// test in their summaries, and the first one's workflow run.
+fn failing_merge_group_jobs(data: MergeGroupCommit) -> MergeGroupFailure {
+    let failures: Vec<_> = data
         .repository
-        .into_iter()
-        .flat_map(|repo| repo.refs.nodes)
-        .filter(|reference| reference.name.starts_with(prefix))
-        .filter_map(|reference| reference.target)
-        .max_by_key(|target| target.committed_date.clone());
-    let failures: Vec<_> = latest
-        .and_then(|target| target.status_check_rollup)
+        .and_then(|repo| repo.object)
+        .and_then(|commit| commit.status_check_rollup)
         .into_iter()
         .flat_map(|rollup| rollup.contexts.nodes)
         .flatten()
@@ -126,8 +125,20 @@ fn failing_merge_group_jobs(data: MergeQueueRefs, prefix: &str) -> (Vec<String>,
         .iter()
         .filter_map(|check| check.summary.as_deref())
         .find_map(first_failed_test);
-    (jobs, failed_test)
+    let run_url = failures.first().and_then(|check| {
+        check
+            .check_suite
+            .as_ref()?
+            .workflow_run
+            .as_ref()?
+            .url
+            .clone()
+    });
+    (jobs, failed_test, run_url)
 }
+
+/// Failing job names, the first failed test, and the run's URL.
+type MergeGroupFailure = (Vec<String>, Option<String>, Option<String>);
 
 /// How one `GithubForge` talks to GitHub.
 #[derive(Debug, Clone)]
@@ -573,14 +584,15 @@ impl GithubForge {
             .merge_queue
             .as_mut()
             .and_then(|view| view.removed.as_mut())
-            && removal
-                .reason
-                .as_deref()
-                .is_some_and(|reason| matches!(reason, "CI_FAILURE" | "FAILED_CHECKS"))
+            && removal.reason.as_deref().is_some_and(|reason| {
+                ["CI_FAILURE", "FAILED_CHECKS"]
+                    .iter()
+                    .any(|known| reason.eq_ignore_ascii_case(known))
+            })
+            && let Some(sha) = removal.group_sha.clone()
         {
-            (removal.failed_jobs, removal.failed_test) = self
-                .failed_merge_group_jobs(r, &pr.base_ref_name, pr.number)
-                .await;
+            (removal.failed_jobs, removal.failed_test, removal.run_url) =
+                self.failed_merge_group_jobs(r, &sha).await;
         }
         snap.change.patch_failed_at = failed_at;
         // The listed files (renames with their old path) replace the query's first page.
@@ -678,32 +690,17 @@ pub fn queue_refused(e: &ObserveError) -> bool {
 }
 
 impl GithubForge {
-    /// Names failing jobs from the latest visible merge-group run for this PR. GitHub's
+    /// Names failing jobs of the merge-group commit `sha` the queue tested. GitHub's
     /// timeline removal has no check details; a bounded GraphQL lookup is best effort only.
-    async fn failed_merge_group_jobs(
-        &self,
-        repo: &RepoRef,
-        base: &str,
-        number: i64,
-    ) -> (Vec<String>, Option<String>) {
-        let prefix = format!("gh-readonly-queue/{base}/pr-{number}-");
-        let data = self
-            .transport
-            .graphql::<MergeQueueRefs>(
+    async fn failed_merge_group_jobs(&self, repo: &RepoRef, sha: &str) -> MergeGroupFailure {
+        self.transport
+            .graphql::<MergeGroupCommit>(
                 repo,
-                MERGE_GROUP_REFS_QUERY,
-                json!({
-                    "owner": repo.owner,
-                    "name": repo.name,
-                    "prefix": format!("refs/heads/{prefix}"),
-                }),
+                MERGE_GROUP_CHECKS_QUERY,
+                json!({ "owner": repo.owner, "name": repo.name, "sha": sha }),
             )
             .await
-            .ok();
-        data.map_or_else(
-            || (Vec::new(), None),
-            |data| failing_merge_group_jobs(data, &prefix),
-        )
+            .map_or_else(|_| (Vec::new(), None, None), failing_merge_group_jobs)
     }
 
     /// One PR read: `with_queue` (the query with the `Mq` fragment) unless GitHub refused
@@ -1009,59 +1006,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn merge_group_refs_query_has_balanced_braces() {
-        let mut depth = 0;
-        for brace in MERGE_GROUP_REFS_QUERY
-            .chars()
-            .filter(|character| matches!(character, '{' | '}'))
-        {
-            match brace {
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    assert!(depth >= 0, "query closes a block before opening it");
-                }
-                _ => unreachable!(),
-            }
-        }
-        assert_eq!(depth, 0, "query has unclosed selection sets");
+    fn merge_group_checks_query_has_balanced_braces() {
+        let q = MERGE_GROUP_CHECKS_QUERY;
+        assert_eq!(q.matches('{').count(), q.matches('}').count(), "{q}");
     }
 
     #[test]
-    fn merge_group_failure_reads_jobs_from_latest_matching_queue_ref() {
-        let data: MergeQueueRefs = serde_json::from_value(json!({
-            "repository": {"refs": {"nodes": [
-                {"name": "gh-readonly-queue/main/pr-388-old", "target": {
-                    "committedDate": "2026-12-13T10:00:00Z",
-                    "statusCheckRollup": {"contexts": {"nodes": [
-                        {"__typename": "CheckRun", "name": "old failure", "conclusion": "FAILURE"}
-                    ]}}
-                }},
-                {"name": "gh-readonly-queue/main/pr-388-new", "target": {
-                    "committedDate": "2026-12-13T11:00:00Z",
-                    "statusCheckRollup": {"contexts": {"nodes": [
-                        {"__typename": "CheckRun", "name": "test (1/4)", "conclusion": "FAILURE",
-                            "summary": "test sqlite_scope_lint::sqlite_sql_mentions_scope_id ... FAILED"},
-                        {"__typename": "CheckRun", "name": "build", "conclusion": "SUCCESS"},
-                        {"__typename": "StatusContext", "context": "legacy", "state": "FAILURE"}
-                    ]}}
-                }},
-                {"name": "gh-readonly-queue/main/pr-392-new", "target": {
-                    "committedDate": "2026-12-13T12:00:00Z",
-                    "statusCheckRollup": {"contexts": {"nodes": [
-                        {"__typename": "CheckRun", "name": "wrong PR", "conclusion": "FAILURE"}
-                    ]}}
-                }}
-            ]}}
+    fn merge_group_failure_reads_jobs_and_run_from_the_group_commit() {
+        let data: MergeGroupCommit = serde_json::from_value(json!({
+            "repository": {"object": {"statusCheckRollup": {"contexts": {"nodes": [
+                {"__typename": "CheckRun", "name": "test (1/4)", "conclusion": "FAILURE",
+                    "summary": "test sqlite_scope_lint::sqlite_sql_mentions_scope_id ... FAILED",
+                    "checkSuite": {"workflowRun": {"url": "https://github.com/o/r/actions/runs/7"}}},
+                {"__typename": "CheckRun", "name": "build", "conclusion": "SUCCESS"},
+                {"__typename": "StatusContext", "context": "legacy", "state": "FAILURE"},
+                {"__typename": "CheckRun", "name": "lint", "conclusion": "FAILURE"}
+            ]}}}}
         }))
         .unwrap();
         assert_eq!(
-            failing_merge_group_jobs(data, "gh-readonly-queue/main/pr-388-"),
+            failing_merge_group_jobs(data),
             (
-                vec!["test (1/4)".to_string()],
-                Some("test sqlite_scope_lint::sqlite_sql_mentions_scope_id ... FAILED".to_string())
+                vec!["test (1/4)".to_string(), "lint".to_string()],
+                Some("test sqlite_scope_lint::sqlite_sql_mentions_scope_id ... FAILED".to_string()),
+                Some("https://github.com/o/r/actions/runs/7".to_string()),
             )
         );
+        let gone: MergeGroupCommit =
+            serde_json::from_value(json!({"repository": {"object": null}})).unwrap();
+        assert_eq!(failing_merge_group_jobs(gone), (vec![], None, None));
     }
 
     #[test]

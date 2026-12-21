@@ -24,7 +24,7 @@ use time::Duration;
 use time::OffsetDateTime;
 use time::macros::datetime;
 
-const T0: OffsetDateTime = datetime!(2026-12-09 9:00 UTC);
+pub(crate) const T0: OffsetDateTime = datetime!(2026-12-09 9:00 UTC);
 
 /// Project `acme/web` with two delivering tasks: PR #9 (`feat-a` onto `main`, head
 /// `aaaaaaaa1`) and PR #10 (`feat-b` onto `feat-a`, head `bbbbbbbb2`). Returns the project.
@@ -39,7 +39,7 @@ async fn two_stacked(
 
 /// `two_stacked` with delivering tasks for every PR in `numbers` (9 and 10 are set up as
 /// there; a further PR's row is the caller's to set).
-async fn stacked(
+pub(crate) async fn stacked(
     store: &Arc<dyn Store>,
     raw: &common::RawDb,
     clock: &Arc<TestClock>,
@@ -115,7 +115,7 @@ async fn stacked(
 
 /// Open PR `number` from `source` onto `target` at `head`: CI passing, one low-risk file,
 /// a clean Codex review on the head.
-fn snapshot(number: i64, source: &str, target: &str, head: &str) -> PrSnapshot {
+pub(crate) fn snapshot(number: i64, source: &str, target: &str, head: &str) -> PrSnapshot {
     let mut s: PrSnapshot = serde_json::from_value(json!({
         "repo": {"forge": "github", "host": "github.com", "path": "acme/web"},
         "change": {
@@ -157,7 +157,7 @@ fn snapshot(number: i64, source: &str, target: &str, head: &str) -> PrSnapshot {
     s
 }
 
-async fn store_snapshot(store: &Arc<dyn Store>, s: &PrSnapshot) {
+pub(crate) async fn store_snapshot(store: &Arc<dyn Store>, s: &PrSnapshot) {
     let k = s.key();
     let json = s.to_json();
     store
@@ -178,7 +178,7 @@ async fn store_snapshot(store: &Arc<dyn Store>, s: &PrSnapshot) {
         .unwrap();
 }
 
-fn pass(store: &Arc<dyn Store>, clock: &Arc<TestClock>) -> RulePass {
+pub(crate) fn pass(store: &Arc<dyn Store>, clock: &Arc<TestClock>) -> RulePass {
     let log: LogSink = Arc::new(|_| {});
     RulePass::new(
         store.clone(),
@@ -203,7 +203,7 @@ async fn set(
 }
 
 /// Auto-merge in shadow for the project, with docs low risk.
-async fn shadow_on(store: &Arc<dyn Store>, now: OffsetDateTime, project: ProjectId) {
+pub(crate) async fn shadow_on(store: &Arc<dyn Store>, now: OffsetDateTime, project: ProjectId) {
     let scope = SettingScope::Project(project);
     set(store, now, scope, "delivery.auto_merge", json!("shadow")).await;
     set(
@@ -217,7 +217,7 @@ async fn shadow_on(store: &Arc<dyn Store>, now: OffsetDateTime, project: Project
 }
 
 /// The newest `auto_merge` row for PR `number`.
-async fn newest(store: &Arc<dyn Store>, number: i64) -> EngineAction {
+pub(crate) async fn newest(store: &Arc<dyn Store>, number: i64) -> EngineAction {
     let rows = store
         .list_engine_actions(&EngineActionFilter {
             rule: Some("auto_merge".into()),

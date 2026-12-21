@@ -684,6 +684,8 @@ pub(crate) mod tests {
             head_sha: Some("aaaaaaaa1".into()),
             failed_jobs: vec!["lint".into()],
             failed_test: Some("tests::broken".into()),
+            group_sha: None,
+            run_url: None,
         };
         assert!(
             current_queue_removal("aaaaaaaa1", "aaaaaaaa1", false, Some(&removal), None).is_some()

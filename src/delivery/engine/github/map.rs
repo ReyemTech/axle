@@ -450,11 +450,16 @@ pub(crate) fn queue_view(pr: &GqlPr) -> Option<MergeQueueView> {
         position: e.position,
         enqueued_at: parse_time(e.enqueued_at.as_deref()),
     });
+    // The latest removal, force push or commit: this removal (no push since, so the head is
+    // the one removed), a push (the removal no longer applies), or not read.
+    let last_push = pr.last_push.as_ref().and_then(|c| c.items().last());
     let removed = events
         .items()
         .last()
         .filter(|e| e.typename == "RemovedFromMergeQueueEvent" && !e.id.is_empty())
+        .filter(|e| last_push.is_none_or(|p| p.typename == e.typename))
         .and_then(|e| {
+            let unpushed = last_push.is_some_and(|p| p.id == e.id);
             Some(QueueRemoval {
                 id: e.id.clone(),
                 at: parse_time(e.created_at.as_deref())?,
@@ -464,13 +469,15 @@ pub(crate) fn queue_view(pr: &GqlPr) -> Option<MergeQueueView> {
                     .map(str::trim)
                     .filter(|r| !r.is_empty())
                     .map(|r| r.chars().take(QUEUE_REASON_MAX).collect()),
-                head_sha: e
+                head_sha: Some(pr.head_ref_oid.clone()).filter(|h| unpushed && !h.is_empty()),
+                group_sha: e
                     .before_commit
                     .as_ref()
                     .map(|c| c.oid.clone())
                     .filter(|o| !o.is_empty()),
                 failed_jobs: vec![],
                 failed_test: None,
+                run_url: None,
             })
         });
     Some(MergeQueueView { entry, removed })
