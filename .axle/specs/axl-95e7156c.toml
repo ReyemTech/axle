@@ -1,0 +1,24 @@
+[[spec]]
+name = "packs-pin-files-and-reject-instructions"
+run = "cargo test --test server registry_service::pack_files"
+expect = "fail"
+
+[[spec]]
+name = "settings-diff-gates-and-denied-keys"
+run = "cargo test --test server registry_service::pack_settings"
+expect = "fail"
+
+[[spec]]
+name = "project-presets-honor-limit"
+run = "cargo test --test server registry_service::pack_presets"
+expect = "fail"
+
+[[spec]]
+name = "project-prices-change-history-only-on-reprice"
+run = "cargo test --test server registry_service::pack_prices"
+expect = "fail"
+
+[[spec]]
+name = "check-rules-create-one-framed-task-and-refuse-oversize"
+run = "cargo test --test server registry_service::pack_check_rules"
+expect = "fail"
