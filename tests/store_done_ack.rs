@@ -190,6 +190,7 @@ store_matrix!(
 async fn reopen(env: &Env, id: TaskId, now: OffsetDateTime) -> Transitioned {
     env.store
         .transition_task(&TransitionRequest {
+            end_live_run: false,
             task: id,
             from: vec![TaskStatus::Done],
             to: Some(TaskStatus::Open),

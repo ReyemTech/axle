@@ -316,6 +316,7 @@ store_matrix!(waits_that_could_never_end_are_refused, |store: Arc<
     let raw = env
         .store
         .transition_task(&TransitionRequest {
+            end_live_run: false,
             task: z.id,
             from: vec![TaskStatus::Claimed],
             to: Some(TaskStatus::Blocked),

@@ -4,7 +4,7 @@
 //! snapshot publisher, the stats reconciler, the hourly credential refresh and the delivery
 //! engine, all on the lease), the App settings check whenever a credential resolver exists,
 //! the webhook log prune whenever webhooks can be verified, and the metrics listener; and
-//! since findings embeddings, their worker job.
+//! since findings embeddings, their worker job; since fleets, the fleet scheduler.
 
 use super::*;
 
@@ -37,6 +37,7 @@ async fn axl_serve_starts_what_it_started_before() {
             "subscriber:settings-cache",
             "job:findings-embeddings",
             "job:lifecycle-stalls",
+            "job:fleet-scheduler",
             "job:task-spans-backfill",
             "task:leader"
         ]
@@ -54,6 +55,7 @@ async fn with_a_secret_key_the_app_check_and_webhook_prune_run_too() {
             "job:forge-webhook-prune",
             "job:findings-embeddings",
             "job:lifecycle-stalls",
+            "job:fleet-scheduler",
             "job:task-spans-backfill",
             "task:metrics",
             "task:leader",

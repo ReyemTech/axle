@@ -1621,7 +1621,8 @@ macro_rules! empty_session {
          AND NOT EXISTS (SELECT 1 FROM session_handoffs h
                           WHERE h.session_id = s.id OR h.to_session_id = s.id)
          AND NOT EXISTS (SELECT 1 FROM pending_wakes p WHERE p.session_id = s.id)
-         AND NOT EXISTS (SELECT 1 FROM task_workspaces w WHERE w.pin_session = s.id)"
+         AND NOT EXISTS (SELECT 1 FROM task_workspaces w WHERE w.pin_session = s.id)
+         AND NOT EXISTS (SELECT 1 FROM fleet_runs fr WHERE fr.session_id = s.id)"
     };
 }
 
@@ -1804,6 +1805,10 @@ pub(super) async fn transition_in(
         .bind(req.task.as_uuid())
         .execute(&mut *conn)
         .await?;
+    }
+    // The human wins over a fleet run: closing or releasing the task ends its live run.
+    if req.end_live_run {
+        super::fleet::cancel_task_runs_in(conn, req.task, req.now).await?;
     }
     if let Some(message) = &req.message {
         insert_message(conn, message, req.token).await?;

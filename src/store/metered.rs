@@ -276,8 +276,8 @@ impl Store for MeteredStore {
         .await
     }
 
-    async fn check_token(&self, hash: &str) -> StoreResult<Option<TokenId>> {
-        self.timed("check_token", self.inner.check_token(hash))
+    async fn check_token(&self, hash: &str, now: OffsetDateTime) -> StoreResult<Option<TokenId>> {
+        self.timed("check_token", self.inner.check_token(hash, now))
             .await
     }
 
@@ -306,9 +306,13 @@ impl Store for MeteredStore {
     async fn check_token_scopes(
         &self,
         hash: &str,
-    ) -> StoreResult<Option<(TokenId, Vec<ScopeInfo>)>> {
-        self.timed("check_token_scopes", self.inner.check_token_scopes(hash))
-            .await
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<(TokenId, Vec<ScopeInfo>, crate::domain::TokenKind)>> {
+        self.timed(
+            "check_token_scopes",
+            self.inner.check_token_scopes(hash, now),
+        )
+        .await
     }
 
     async fn listed_token_scopes(
@@ -2809,6 +2813,219 @@ impl Store for MeteredStore {
         self.timed(
             "set_standing_job_sources",
             self.inner.set_standing_job_sources(job, sources),
+        )
+        .await
+    }
+
+    async fn fleet_queue_run(
+        &self,
+        run: &crate::store::NewRun,
+    ) -> StoreResult<Result<crate::store::FleetRun, crate::store::QueueRefusal>> {
+        self.timed("fleet_queue_run", self.inner.fleet_queue_run(run))
+            .await
+    }
+
+    async fn fleet_claim(
+        &self,
+        node: crate::domain::FleetNodeId,
+        offer: &crate::store::ClaimOffer,
+    ) -> StoreResult<Option<crate::store::FleetRun>> {
+        self.timed("fleet_claim", self.inner.fleet_claim(node, offer))
+            .await
+    }
+
+    async fn fleet_heartbeat(
+        &self,
+        node: crate::domain::FleetNodeId,
+        report: &crate::store::HeartbeatReport,
+    ) -> StoreResult<Option<crate::store::HeartbeatOutcome>> {
+        self.timed("fleet_heartbeat", self.inner.fleet_heartbeat(node, report))
+            .await
+    }
+
+    async fn fleet_phase(
+        &self,
+        run: crate::domain::FleetRunId,
+        epoch: i64,
+        detail: Option<&str>,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "fleet_phase",
+            self.inner.fleet_phase(run, epoch, detail, now),
+        )
+        .await
+    }
+
+    async fn fleet_append_log(
+        &self,
+        run: crate::domain::FleetRunId,
+        epoch: i64,
+        chunks: &[crate::store::LogChunk],
+        cap: i64,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<Option<crate::store::LogAppend>> {
+        self.timed(
+            "fleet_append_log",
+            self.inner.fleet_append_log(run, epoch, chunks, cap, now),
+        )
+        .await
+    }
+
+    async fn fleet_finish(
+        &self,
+        run: crate::domain::FleetRunId,
+        epoch: i64,
+        finish: &crate::store::RunFinish,
+    ) -> StoreResult<Option<crate::store::FleetRun>> {
+        self.timed("fleet_finish", self.inner.fleet_finish(run, epoch, finish))
+            .await
+    }
+
+    async fn fleet_cancel(
+        &self,
+        run: crate::domain::FleetRunId,
+        by: &str,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<Option<crate::store::FleetRun>> {
+        self.timed("fleet_cancel", self.inner.fleet_cancel(run, by, now))
+            .await
+    }
+
+    async fn fleet_expire(
+        &self,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<Vec<crate::store::ExpiredRun>> {
+        self.timed("fleet_expire", self.inner.fleet_expire(now))
+            .await
+    }
+
+    async fn fleet_set_outcome(
+        &self,
+        run: crate::domain::FleetRunId,
+        outcome: crate::store::RunOutcome,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "fleet_set_outcome",
+            self.inner.fleet_set_outcome(run, outcome, now),
+        )
+        .await
+    }
+
+    async fn fleet_nodes(&self) -> StoreResult<Vec<crate::store::FleetNode>> {
+        self.timed("fleet_nodes", self.inner.fleet_nodes()).await
+    }
+
+    async fn fleet_node_by_token(
+        &self,
+        token: crate::domain::TokenId,
+    ) -> StoreResult<Option<crate::store::FleetNode>> {
+        self.timed("fleet_node_by_token", self.inner.fleet_node_by_token(token))
+            .await
+    }
+
+    async fn fleet_set_node_status(
+        &self,
+        node: crate::domain::FleetNodeId,
+        status: crate::store::NodeStatus,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "fleet_set_node_status",
+            self.inner.fleet_set_node_status(node, status, now),
+        )
+        .await
+    }
+
+    async fn fleet_run(
+        &self,
+        run: crate::domain::FleetRunId,
+    ) -> StoreResult<Option<crate::store::FleetRun>> {
+        self.timed("fleet_run", self.inner.fleet_run(run)).await
+    }
+
+    async fn fleet_runs(
+        &self,
+        filter: &crate::store::RunFilter,
+    ) -> StoreResult<Vec<crate::store::FleetRun>> {
+        self.timed("fleet_runs", self.inner.fleet_runs(filter))
+            .await
+    }
+
+    async fn fleet_run_events(
+        &self,
+        run: crate::domain::FleetRunId,
+    ) -> StoreResult<Vec<crate::store::RunEvent>> {
+        self.timed("fleet_run_events", self.inner.fleet_run_events(run))
+            .await
+    }
+
+    async fn fleet_run_logs(
+        &self,
+        run: crate::domain::FleetRunId,
+        after_seq: i64,
+        limit: u32,
+    ) -> StoreResult<Vec<crate::store::RunLogLine>> {
+        self.timed(
+            "fleet_run_logs",
+            self.inner.fleet_run_logs(run, after_seq, limit),
+        )
+        .await
+    }
+
+    async fn fleet_put_github_token(
+        &self,
+        token: &crate::store::RunGithubToken,
+        epoch: i64,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "fleet_put_github_token",
+            self.inner.fleet_put_github_token(token, epoch, now),
+        )
+        .await
+    }
+
+    async fn fleet_github_token(
+        &self,
+        run: crate::domain::FleetRunId,
+        fresh_until: time::OffsetDateTime,
+    ) -> StoreResult<Option<crate::store::RunGithubToken>> {
+        self.timed(
+            "fleet_github_token",
+            self.inner.fleet_github_token(run, fresh_until),
+        )
+        .await
+    }
+
+    async fn fleet_github_tokens_to_revoke(
+        &self,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<Vec<crate::store::RunGithubToken>> {
+        self.timed(
+            "fleet_github_tokens_to_revoke",
+            self.inner.fleet_github_tokens_to_revoke(now),
+        )
+        .await
+    }
+
+    async fn fleet_mark_github_token_revoked(
+        &self,
+        id: uuid::Uuid,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<()> {
+        self.timed(
+            "fleet_mark_github_token_revoked",
+            self.inner.fleet_mark_github_token_revoked(id, now),
+        )
+        .await
+    }
+
+    async fn fleet_prune_logs(&self, before: time::OffsetDateTime, limit: u32) -> StoreResult<u64> {
+        self.timed(
+            "fleet_prune_logs",
+            self.inner.fleet_prune_logs(before, limit),
         )
         .await
     }

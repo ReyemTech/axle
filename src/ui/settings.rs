@@ -149,7 +149,7 @@ pub fn section_of(key: &str) -> &'static str {
     match key.split_once('.').map_or(key, |(prefix, _)| prefix) {
         "ui" => "interface",
         "work" if key.starts_with("work.autonomy") => "autonomy",
-        "work" | "harness" | "tasks" => "work",
+        "work" | "harness" | "tasks" | "fleet" => "work",
         "review" | "guardrails" => "review",
         "delivery" => "delivery",
         "needs_you" => "needs-you",

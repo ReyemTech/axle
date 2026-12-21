@@ -463,7 +463,7 @@ impl PostgresStore {
                JOIN agents a ON a.id = s.agent_id
                JOIN tokens t ON t.id = s.token_id
               WHERE a.merged_into IS NULL AND t.revoked_at IS NULL
-                AND s.last_heartbeat_at >= $1
+                AND t.kind = 'agent' AND s.last_heartbeat_at >= $1
               GROUP BY a.host, s.token_id
              UNION ALL
              SELECT f.host AS host, s.token_id AS token_id,

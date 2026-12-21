@@ -2,13 +2,15 @@
 
 use time::OffsetDateTime;
 
-use crate::domain::{Enrollment, EnrollmentId, EnrollmentKind, TokenId};
+use crate::domain::{Enrollment, EnrollmentId, EnrollmentKind, EnrollmentPurpose, TokenId};
 
 /// A new enrollment row; `secret_hash` / `user_code_hash` are SHA-256 hex of the secrets.
 #[derive(Debug, Clone)]
 pub struct NewEnrollment<'a> {
     pub id: EnrollmentId,
     pub kind: EnrollmentKind,
+    /// `Node`: redeeming it mints a node token and inserts the node (`store::fleet`).
+    pub purpose: EnrollmentPurpose,
     pub secret_hash: &'a str,
     pub user_code_hash: Option<&'a str>,
     pub label: &'a str,
@@ -24,6 +26,9 @@ pub struct NewEnrollment<'a> {
 pub struct NewToken<'a> {
     pub id: TokenId,
     pub hash: &'a str,
+    /// Only an enrollment of this purpose is redeemed: a node code never mints an agent
+    /// token, nor an agent code a node token.
+    pub purpose: EnrollmentPurpose,
 }
 
 /// What a device-flow poll found.

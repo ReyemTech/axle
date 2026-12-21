@@ -1,0 +1,1113 @@
+//! Fleets: nodes, the run queue, run events, logs and per-run GitHub tokens
+//! (`store::fleet` holds the types and rules). Row-level security binds every statement to
+//! the transaction's scope.
+
+use sqlx::postgres::PgRow;
+use sqlx::{PgConnection, Row};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::domain::{FleetNodeId, FleetRunId, SessionId, TaskId, TokenId};
+use crate::shared::fleet::LOG_LINE_MAX;
+use crate::store::{
+    ClaimOffer, ExpiredRun, FleetNode, FleetRun, HarnessOffer, HeartbeatOutcome, HeartbeatReport,
+    LogAppend, LogChunk, NewRun, NodeStatus, QueueRefusal, RUN_LEASE, RUN_TOKEN_GRACE, RunEvent,
+    RunFilter, RunFinish, RunGithubToken, RunLogLine, RunOutcome, RunStatus, ScopeKeyKind,
+    StoreError, StoreResult, run_token_label,
+};
+use crate::store::{LOG_TAIL_MAX, tail_of};
+
+use super::PostgresStore;
+use super::common::{begin, drop_scope_key, opt_id, parse_text, write_token_scope};
+
+macro_rules! run_cols {
+    () => {
+        "id, task_id, project_id, node_id, node_name, slot, session_id, harness, purpose, \
+         status, outcome, attempt, retry_of, requested_by, reason, max_runtime_minutes, \
+         max_retries, lease_expires_at, lease_epoch, deadline_at, queued_at, claimed_at, \
+         started_at, ended_at, exit_code, branch, head_sha, summary, error, log_tail, run_token_id, \
+         log_bytes"
+    };
+}
+
+macro_rules! node_cols {
+    () => {
+        "id, name, token_id, status, capacity, labels_json, harnesses_json, permission_profile, \
+         os, arch, version, last_heartbeat_at, created_at, removed_at"
+    };
+}
+
+macro_rules! gh_cols {
+    () => {
+        "id, run_id, sealed, key_id, expires_at"
+    };
+}
+
+macro_rules! held {
+    () => {
+        "('claimed', 'preparing', 'running')"
+    };
+}
+
+fn run_from(r: &PgRow) -> StoreResult<FleetRun> {
+    let outcome: Option<String> = r.try_get("outcome")?;
+    Ok(FleetRun {
+        id: r.try_get::<Uuid, _>("id")?.into(),
+        task_id: r.try_get::<Uuid, _>("task_id")?.into(),
+        project_id: r.try_get::<Uuid, _>("project_id")?.into(),
+        node_id: opt_id(r, "node_id")?,
+        node_name: r.try_get("node_name")?,
+        slot: r.try_get::<Option<i32>, _>("slot")?.map(|s| s as u32),
+        session_id: opt_id(r, "session_id")?,
+        harness: r.try_get("harness")?,
+        purpose: parse_text(r.try_get("purpose")?)?,
+        status: parse_text(r.try_get("status")?)?,
+        outcome: outcome.as_deref().map(parse_text).transpose()?,
+        attempt: r.try_get::<i32, _>("attempt")? as u32,
+        retry_of: opt_id(r, "retry_of")?,
+        requested_by: r.try_get("requested_by")?,
+        reason: r.try_get("reason")?,
+        max_runtime_minutes: r.try_get::<i32, _>("max_runtime_minutes")? as u32,
+        max_retries: r.try_get::<i32, _>("max_retries")? as u32,
+        lease_expires_at: r.try_get("lease_expires_at")?,
+        lease_epoch: r.try_get("lease_epoch")?,
+        deadline_at: r.try_get("deadline_at")?,
+        queued_at: r.try_get("queued_at")?,
+        claimed_at: r.try_get("claimed_at")?,
+        started_at: r.try_get("started_at")?,
+        ended_at: r.try_get("ended_at")?,
+        exit_code: r.try_get("exit_code")?,
+        branch: r.try_get("branch")?,
+        head_sha: r.try_get("head_sha")?,
+        summary: r.try_get("summary")?,
+        error: r.try_get("error")?,
+        log_tail: r.try_get("log_tail")?,
+        run_token_id: opt_id(r, "run_token_id")?,
+        log_bytes: r.try_get("log_bytes")?,
+    })
+}
+
+fn json_list<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> Vec<T> {
+    serde_json::from_value(v).unwrap_or_default()
+}
+
+fn node_from(r: &PgRow) -> StoreResult<FleetNode> {
+    Ok(FleetNode {
+        id: r.try_get::<Uuid, _>("id")?.into(),
+        name: r.try_get("name")?,
+        token_id: r.try_get::<Uuid, _>("token_id")?.into(),
+        status: parse_text(r.try_get("status")?)?,
+        capacity: r.try_get::<i32, _>("capacity")?.max(0) as u32,
+        labels: json_list(r.try_get("labels_json")?),
+        harnesses: json_list(r.try_get("harnesses_json")?),
+        permission_profile: r.try_get("permission_profile")?,
+        os: r.try_get("os")?,
+        arch: r.try_get("arch")?,
+        version: r.try_get("version")?,
+        last_heartbeat_at: r.try_get("last_heartbeat_at")?,
+        created_at: r.try_get("created_at")?,
+        removed_at: r.try_get("removed_at")?,
+    })
+}
+
+fn gh_from(r: &PgRow) -> StoreResult<RunGithubToken> {
+    Ok(RunGithubToken {
+        id: r.try_get("id")?,
+        run_id: r.try_get::<Uuid, _>("run_id")?.into(),
+        sealed: r.try_get("sealed")?,
+        key_id: r.try_get("key_id")?,
+        expires_at: r.try_get("expires_at")?,
+    })
+}
+
+/// Appends a run event inside the caller's transaction.
+pub(super) async fn record_run_event(
+    c: &mut PgConnection,
+    run: FleetRunId,
+    kind: &str,
+    detail: serde_json::Value,
+    now: OffsetDateTime,
+) -> StoreResult<()> {
+    sqlx::query(
+        "INSERT INTO fleet_run_events (id, run_id, at, kind, detail_json)
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(run.as_uuid())
+    .bind(now)
+    .bind(kind)
+    .bind(detail)
+    .execute(&mut *c)
+    .await?;
+    Ok(())
+}
+
+/// Revokes a token (once) and drops its scope key, inside the caller's transaction.
+async fn revoke_token_in(
+    c: &mut PgConnection,
+    token: Option<TokenId>,
+    now: OffsetDateTime,
+) -> StoreResult<()> {
+    let Some(token) = token else {
+        return Ok(());
+    };
+    let hash: Option<String> = sqlx::query_scalar(
+        "UPDATE tokens SET revoked_at = COALESCE(revoked_at, $1) WHERE id = $2 RETURNING hash",
+    )
+    .bind(now)
+    .bind(token.as_uuid())
+    .fetch_optional(&mut *c)
+    .await?;
+    if let Some(hash) = hash {
+        drop_scope_key(c, ScopeKeyKind::Token, &hash).await?;
+    }
+    Ok(())
+}
+
+/// Inserts a new active node for an enrollment, inside the caller's transaction. A
+/// non-removed node of the same name is the same machine enrolling again: it is removed
+/// and its token revoked first.
+pub(super) async fn insert_node_in(
+    c: &mut PgConnection,
+    id: FleetNodeId,
+    name: &str,
+    token: TokenId,
+    now: OffsetDateTime,
+) -> StoreResult<()> {
+    let old: Vec<Uuid> = sqlx::query_scalar(
+        "UPDATE fleet_nodes SET status = 'removed', removed_at = $1
+          WHERE name = $2 AND status <> 'removed' RETURNING token_id",
+    )
+    .bind(now)
+    .bind(name)
+    .fetch_all(&mut *c)
+    .await?;
+    for t in old {
+        revoke_token_in(c, Some(t.into()), now).await?;
+    }
+    sqlx::query("UPDATE tokens SET kind = 'node' WHERE id = $1")
+        .bind(token.as_uuid())
+        .execute(&mut *c)
+        .await?;
+    sqlx::query("INSERT INTO fleet_nodes (id, name, token_id, created_at) VALUES ($1, $2, $3, $4)")
+        .bind(id.as_uuid())
+        .bind(name)
+        .bind(token.as_uuid())
+        .bind(now)
+        .execute(&mut *c)
+        .await?;
+    Ok(())
+}
+
+/// The session bind (plan §2.4): the first session created with a run's token is the
+/// run's session, and the run turns `running`. Inside `create_session`'s transaction.
+pub(super) async fn bind_session_in(
+    c: &mut PgConnection,
+    token: TokenId,
+    session: SessionId,
+    now: OffsetDateTime,
+) -> StoreResult<()> {
+    let bound: Option<Uuid> = sqlx::query_scalar(
+        "UPDATE fleet_runs SET session_id = $1, status = 'running', started_at = $2
+          WHERE run_token_id = $3 AND session_id IS NULL
+            AND status IN ('claimed', 'preparing')
+          RETURNING id",
+    )
+    .bind(session.as_uuid())
+    .bind(now)
+    .bind(token.as_uuid())
+    .fetch_optional(&mut *c)
+    .await?;
+    if let Some(run) = bound {
+        record_run_event(
+            c,
+            run.into(),
+            "session_bound",
+            serde_json::json!({ "session": session }),
+            now,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Cancels the live run of `task` (the human closed or released it), inside the caller's
+/// transaction.
+pub(super) async fn cancel_task_runs_in(
+    c: &mut PgConnection,
+    task: TaskId,
+    now: OffsetDateTime,
+) -> StoreResult<()> {
+    let rows = sqlx::query(
+        "UPDATE fleet_runs SET status = 'cancelled', ended_at = $1
+          WHERE task_id = $2 AND status IN ('queued', 'claimed', 'preparing', 'running')
+          RETURNING id, run_token_id",
+    )
+    .bind(now)
+    .bind(task.as_uuid())
+    .fetch_all(&mut *c)
+    .await?;
+    for r in rows {
+        let run: Uuid = r.try_get("id")?;
+        revoke_token_in(c, opt_id(&r, "run_token_id")?, now).await?;
+        record_run_event(
+            c,
+            run.into(),
+            "cancelled",
+            serde_json::json!({ "by": "human" }),
+            now,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// The live run that reserves `task` against a claimant without its token, read inside
+/// the claim's transaction: its id and the node it runs on.
+pub(super) async fn reserving_run_in(
+    c: &mut PgConnection,
+    task: TaskId,
+) -> StoreResult<Option<(FleetRunId, Option<String>)>> {
+    let row = sqlx::query(
+        "SELECT id, node_name FROM fleet_runs
+          WHERE task_id = $1 AND status IN ('queued', 'claimed', 'preparing', 'running')",
+    )
+    .bind(task.as_uuid())
+    .fetch_optional(&mut *c)
+    .await?;
+    row.map(|r| Ok((r.try_get::<Uuid, _>("id")?.into(), r.try_get("node_name")?)))
+        .transpose()
+}
+
+/// Whether `token` is the run token of a live, claimed run of `task`.
+pub(super) async fn holds_live_run_in(
+    c: &mut PgConnection,
+    task: TaskId,
+    token: TokenId,
+) -> StoreResult<bool> {
+    Ok(sqlx::query_scalar(concat!(
+        "SELECT EXISTS (SELECT 1 FROM fleet_runs
+                         WHERE task_id = $1 AND run_token_id = $2 AND status IN ",
+        held!(),
+        ")"
+    ))
+    .bind(task.as_uuid())
+    .bind(token.as_uuid())
+    .fetch_one(&mut *c)
+    .await?)
+}
+
+async fn run_in(c: &mut PgConnection, run: FleetRunId) -> StoreResult<Option<FleetRun>> {
+    sqlx::query(concat!(
+        "SELECT ",
+        run_cols!(),
+        " FROM fleet_runs WHERE id = $1"
+    ))
+    .bind(run.as_uuid())
+    .fetch_optional(&mut *c)
+    .await?
+    .as_ref()
+    .map(run_from)
+    .transpose()
+}
+
+/// Cuts `text` to at most `max` bytes on a character boundary.
+fn cut(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+impl PostgresStore {
+    pub(super) async fn fleet_queue_run(
+        &self,
+        run: &NewRun,
+    ) -> StoreResult<Result<FleetRun, QueueRefusal>> {
+        let mut tx = begin(&self.db).await?;
+        // The task's row lock orders a queue against a claim of the same task.
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM tasks WHERE id = $1 FOR UPDATE")
+                .bind(run.task.as_uuid())
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(status) = status else {
+            tx.commit().await?;
+            return Ok(Err(QueueRefusal::NoTask));
+        };
+        let inserted = sqlx::query(
+            "INSERT INTO fleet_runs (id, task_id, project_id, harness, purpose, status,
+                                     requested_by, reason, max_runtime_minutes, max_retries,
+                                     queued_at)
+             SELECT $1, t.id, t.project_id, $2, $3, 'queued', $4, $5, $6, $7, $8
+               FROM tasks t
+              WHERE t.id = $9
+                AND (t.status = 'open'
+                     OR (t.status IN ('claimed', 'planning') AND t.lease_expires_at < $8)
+                     OR (t.status IN ('claimed', 'planning', 'blocked', 'review', 'delivering')
+                         AND EXISTS (SELECT 1 FROM fleet_runs e
+                                      WHERE e.task_id = t.id
+                                        AND e.session_id = t.owner_session_id
+                                        AND e.status NOT IN
+                                            ('queued', 'claimed', 'preparing', 'running'))))
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(run.id.as_uuid())
+        .bind(&run.harness)
+        .bind(run.purpose.as_str())
+        .bind(&run.requested_by)
+        .bind(&run.reason)
+        .bind(run.max_runtime_minutes as i32)
+        .bind(run.max_retries as i32)
+        .bind(run.now)
+        .bind(run.task.as_uuid())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        if !inserted {
+            let refusal = match reserving_run_in(&mut tx, run.task).await? {
+                Some((live, _)) => QueueRefusal::AlreadyLive(live),
+                None => QueueRefusal::NotEligible(parse_text(&status)?),
+            };
+            tx.commit().await?;
+            return Ok(Err(refusal));
+        }
+        record_run_event(
+            &mut tx,
+            run.id,
+            "queued",
+            serde_json::json!({ "by": run.requested_by, "purpose": run.purpose.as_str() }),
+            run.now,
+        )
+        .await?;
+        let row = run_in(&mut tx, run.id)
+            .await?
+            .ok_or(StoreError::NotFound("fleet run"))?;
+        tx.commit().await?;
+        Ok(Ok(row))
+    }
+
+    pub(super) async fn fleet_claim(
+        &self,
+        node: FleetNodeId,
+        offer: &ClaimOffer,
+    ) -> StoreResult<Option<FleetRun>> {
+        let now = offer.now;
+        let mut tx = begin(&self.db).await?;
+        // The node's row lock serialises its claims, so two never take the same slot.
+        let Some(n) = sqlx::query(
+            "SELECT name, capacity FROM fleet_nodes WHERE id = $1 AND status = 'active' FOR UPDATE",
+        )
+        .bind(node.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            return Ok(None);
+        };
+        let name: String = n.try_get("name")?;
+        let capacity: i32 = n.try_get("capacity")?;
+        let used: Vec<i32> = sqlx::query_scalar(concat!(
+            "SELECT slot FROM fleet_runs WHERE node_id = $1 AND status IN ",
+            held!()
+        ))
+        .bind(node.as_uuid())
+        .fetch_all(&mut *tx)
+        .await?;
+        let Some(slot) = (1..=capacity).find(|s| !used.contains(s)) else {
+            return Ok(None);
+        };
+        let picked = sqlx::query(concat!(
+            "SELECT r.id, r.max_runtime_minutes FROM fleet_runs r JOIN tasks t ON t.id = r.task_id
+              WHERE r.status = 'queued' AND r.harness = ANY($1)
+              ORDER BY ",
+            priority_rank!(),
+            " DESC, r.queued_at, r.id LIMIT 1 FOR UPDATE OF r SKIP LOCKED"
+        ))
+        .bind(&offer.harnesses)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(picked) = picked else {
+            return Ok(None);
+        };
+        let run: FleetRunId = picked.try_get::<Uuid, _>("id")?.into();
+        let max_minutes: i32 = picked.try_get("max_runtime_minutes")?;
+        let deadline = now + time::Duration::minutes(i64::from(max_minutes));
+        sqlx::query(
+            "INSERT INTO tokens (id, label, hash, created_at, kind, expires_at)
+             VALUES ($1, $2, $3, $4, 'run', $5)",
+        )
+        .bind(offer.token_id.as_uuid())
+        .bind(run_token_label(run))
+        .bind(&offer.token_hash)
+        .bind(now)
+        .bind(deadline + RUN_TOKEN_GRACE)
+        .execute(&mut *tx)
+        .await?;
+        write_token_scope(
+            &mut tx,
+            offer.token_id.as_uuid(),
+            &offer.token_hash,
+            true,
+            now,
+        )
+        .await?;
+        let claimed = sqlx::query(concat!(
+            "UPDATE fleet_runs
+                SET status = 'claimed', node_id = $1, node_name = $2, slot = $3,
+                    lease_epoch = lease_epoch + 1, lease_expires_at = $4, claimed_at = $5,
+                    deadline_at = $6, run_token_id = $7
+              WHERE id = $8 AND status = 'queued'
+              RETURNING ",
+            run_cols!()
+        ))
+        .bind(node.as_uuid())
+        .bind(&name)
+        .bind(slot)
+        .bind(now + RUN_LEASE)
+        .bind(now)
+        .bind(deadline)
+        .bind(offer.token_id.as_uuid())
+        .bind(run.as_uuid())
+        .fetch_one(&mut *tx)
+        .await?;
+        let claimed = run_from(&claimed)?;
+        record_run_event(
+            &mut tx,
+            run,
+            "claimed",
+            serde_json::json!({ "node": name, "slot": slot, "epoch": claimed.lease_epoch }),
+            now,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Some(claimed))
+    }
+
+    pub(super) async fn fleet_heartbeat(
+        &self,
+        node: FleetNodeId,
+        r: &HeartbeatReport,
+    ) -> StoreResult<Option<HeartbeatOutcome>> {
+        let mut tx = begin(&self.db).await?;
+        let status: Option<String> = sqlx::query_scalar(
+            "UPDATE fleet_nodes
+                SET harnesses_json = $1, capacity = $2, labels_json = $3, version = $4, os = $5,
+                    arch = $6, permission_profile = $7, last_heartbeat_at = $8,
+                    status = CASE WHEN $9::boolean IS NULL THEN status
+                                  WHEN $9::boolean THEN 'draining' ELSE 'active' END
+              WHERE id = $10 AND status <> 'removed'
+              RETURNING status",
+        )
+        .bind(serde_json::to_value(&r.harnesses).unwrap_or_default())
+        .bind(r.capacity as i32)
+        .bind(serde_json::to_value(&r.labels).unwrap_or_default())
+        .bind(&r.version)
+        .bind(&r.os)
+        .bind(&r.arch)
+        .bind(&r.permission_profile)
+        .bind(r.now)
+        .bind(r.drain)
+        .bind(node.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(status) = status else {
+            return Ok(None);
+        };
+        let mut cancel = Vec::new();
+        for (run, epoch) in &r.active {
+            let renewed = sqlx::query(concat!(
+                "UPDATE fleet_runs SET lease_expires_at = $1
+                  WHERE id = $2 AND node_id = $3 AND lease_epoch = $4
+                    AND lease_expires_at >= $5
+                    AND (deadline_at IS NULL OR deadline_at > $5) AND status IN ",
+                held!()
+            ))
+            .bind(r.now + RUN_LEASE)
+            .bind(run.as_uuid())
+            .bind(node.as_uuid())
+            .bind(epoch)
+            .bind(r.now)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if renewed == 0 {
+                cancel.push(*run);
+            }
+        }
+        tx.commit().await?;
+        Ok(Some(HeartbeatOutcome {
+            drain: status == NodeStatus::Draining.as_str(),
+            cancel,
+        }))
+    }
+
+    pub(super) async fn fleet_phase(
+        &self,
+        run: FleetRunId,
+        epoch: i64,
+        detail: Option<&str>,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let mut tx = begin(&self.db).await?;
+        let moved: Option<String> = sqlx::query_scalar(concat!(
+            "UPDATE fleet_runs
+                SET status = CASE WHEN status = 'claimed' THEN 'preparing' ELSE status END
+              WHERE id = $1 AND lease_epoch = $2 AND status IN ",
+            held!(),
+            " RETURNING status"
+        ))
+        .bind(run.as_uuid())
+        .bind(epoch)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if moved.is_some() {
+            record_run_event(
+                &mut tx,
+                run,
+                "preparing",
+                serde_json::json!({ "detail": detail }),
+                now,
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(moved.is_some())
+    }
+
+    pub(super) async fn fleet_append_log(
+        &self,
+        run: FleetRunId,
+        epoch: i64,
+        chunks: &[LogChunk],
+        cap: i64,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<LogAppend>> {
+        let mut tx = begin(&self.db).await?;
+        let bytes: Option<i64> = sqlx::query_scalar(concat!(
+            "SELECT log_bytes FROM fleet_runs WHERE id = $1 AND lease_epoch = $2 AND status IN ",
+            held!(),
+            " FOR UPDATE"
+        ))
+        .bind(run.as_uuid())
+        .bind(epoch)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(start) = bytes else {
+            return Ok(None);
+        };
+        let mut total = start;
+        let mut accepted = 0u32;
+        let mut capped = total >= cap;
+        for chunk in chunks {
+            if capped {
+                break;
+            }
+            let text = cut(&chunk.text, LOG_LINE_MAX);
+            let len = text.len() as i64;
+            if total + len > cap {
+                capped = true;
+                break;
+            }
+            let added = sqlx::query(
+                "INSERT INTO fleet_run_logs (run_id, seq, at, stream, text)
+                 VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
+            )
+            .bind(run.as_uuid())
+            .bind(chunk.seq)
+            .bind(now)
+            .bind(&chunk.stream)
+            .bind(text)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if added == 1 {
+                total += len;
+                accepted += 1;
+            }
+        }
+        // A capped run reads as full, so it is capped (and recorded) once.
+        if capped {
+            total = total.max(cap);
+        }
+        sqlx::query("UPDATE fleet_runs SET log_bytes = $1 WHERE id = $2")
+            .bind(total)
+            .bind(run.as_uuid())
+            .execute(&mut *tx)
+            .await?;
+        if capped && start < cap {
+            record_run_event(
+                &mut tx,
+                run,
+                "log_capped",
+                serde_json::json!({ "bytes": total }),
+                now,
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(Some(LogAppend { accepted, capped }))
+    }
+
+    pub(super) async fn fleet_finish(
+        &self,
+        run: FleetRunId,
+        epoch: i64,
+        f: &RunFinish,
+    ) -> StoreResult<Option<FleetRun>> {
+        let status = f.status();
+        let error = match (&f.error, f.auth_failed) {
+            (Some(e), _) => Some(e.clone()),
+            (None, true) => Some("harness login expired".to_string()),
+            (None, false) => None,
+        };
+        let mut tx = begin(&self.db).await?;
+        let ended = sqlx::query(concat!(
+            "UPDATE fleet_runs
+                SET status = $1, ended_at = $2, exit_code = $3, summary = $4, branch = $5,
+                    head_sha = $6, error = $7, log_tail = $10
+              WHERE id = $8 AND lease_epoch = $9 AND status IN ",
+            held!(),
+            " RETURNING ",
+            run_cols!()
+        ))
+        .bind(status.as_str())
+        .bind(f.now)
+        .bind(f.exit_code)
+        .bind(&f.summary)
+        .bind(&f.branch)
+        .bind(&f.head_sha)
+        .bind(&error)
+        .bind(run.as_uuid())
+        .bind(epoch)
+        .bind(f.log_tail.as_deref().map(|t| tail_of(t, LOG_TAIL_MAX)))
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(ended) = ended else {
+            return Ok(None);
+        };
+        let ended = run_from(&ended)?;
+        revoke_token_in(&mut tx, ended.run_token_id, f.now).await?;
+        record_run_event(
+            &mut tx,
+            run,
+            status.as_str(),
+            serde_json::json!({ "exit_code": f.exit_code, "auth_failed": f.auth_failed }),
+            f.now,
+        )
+        .await?;
+        tx.commit().await?;
+        // After the run's commit, in a transaction of its own: a heartbeat locks the node
+        // before its runs, so taking the node's row while holding the run's could deadlock.
+        if f.auth_failed
+            && let Some(node) = ended.node_id
+        {
+            let mut tx = begin(&self.db).await?;
+            let stored: Option<serde_json::Value> = sqlx::query_scalar(
+                "SELECT harnesses_json FROM fleet_nodes WHERE id = $1 FOR UPDATE",
+            )
+            .bind(node.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await?;
+            let mut harnesses: Vec<HarnessOffer> = stored.map(json_list).unwrap_or_default();
+            for h in harnesses.iter_mut().filter(|h| h.name == ended.harness) {
+                h.login = "needs_login".to_string();
+            }
+            sqlx::query("UPDATE fleet_nodes SET harnesses_json = $1 WHERE id = $2")
+                .bind(serde_json::to_value(&harnesses).unwrap_or_default())
+                .bind(node.as_uuid())
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+        }
+        Ok(Some(ended))
+    }
+
+    pub(super) async fn fleet_cancel(
+        &self,
+        run: FleetRunId,
+        by: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<FleetRun>> {
+        let mut tx = begin(&self.db).await?;
+        let ended = sqlx::query(concat!(
+            "UPDATE fleet_runs SET status = 'cancelled', ended_at = $1
+              WHERE id = $2 AND status IN ('queued', 'claimed', 'preparing', 'running')
+              RETURNING ",
+            run_cols!()
+        ))
+        .bind(now)
+        .bind(run.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(ended) = ended else {
+            return Ok(None);
+        };
+        let ended = run_from(&ended)?;
+        revoke_token_in(&mut tx, ended.run_token_id, now).await?;
+        record_run_event(
+            &mut tx,
+            run,
+            "cancelled",
+            serde_json::json!({ "by": by }),
+            now,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Some(ended))
+    }
+
+    pub(super) async fn fleet_expire(&self, now: OffsetDateTime) -> StoreResult<Vec<ExpiredRun>> {
+        let mut tx = begin(&self.db).await?;
+        let timed_out = sqlx::query(concat!(
+            "UPDATE fleet_runs SET status = 'timed_out', ended_at = $1
+              WHERE deadline_at < $1 AND status IN ",
+            held!(),
+            " RETURNING ",
+            run_cols!()
+        ))
+        .bind(now)
+        .fetch_all(&mut *tx)
+        .await?;
+        let lost = sqlx::query(concat!(
+            "UPDATE fleet_runs SET status = 'lost', ended_at = $1
+              WHERE lease_expires_at < $1 AND status IN ",
+            held!(),
+            " RETURNING ",
+            run_cols!()
+        ))
+        .bind(now)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut out = Vec::new();
+        for row in timed_out.iter().chain(&lost) {
+            let run = run_from(row)?;
+            revoke_token_in(&mut tx, run.run_token_id, now).await?;
+            record_run_event(
+                &mut tx,
+                run.id,
+                run.status.as_str(),
+                serde_json::json!({ "attempt": run.attempt }),
+                now,
+            )
+            .await?;
+            let mut retry = None;
+            if run.status == RunStatus::Lost && run.attempt <= run.max_retries {
+                let id = FleetRunId::new();
+                let added = sqlx::query(
+                    "INSERT INTO fleet_runs (id, task_id, project_id, harness, purpose, status,
+                                             attempt, retry_of, requested_by, reason,
+                                             max_runtime_minutes, max_retries, queued_at)
+                     SELECT $1, task_id, project_id, harness, purpose, 'queued', attempt + 1,
+                            id, requested_by, reason, max_runtime_minutes, max_retries, $2
+                       FROM fleet_runs WHERE id = $3
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(id.as_uuid())
+                .bind(now)
+                .bind(run.id.as_uuid())
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                if added == 1 {
+                    record_run_event(
+                        &mut tx,
+                        id,
+                        "queued",
+                        serde_json::json!({ "retry_of": run.id }),
+                        now,
+                    )
+                    .await?;
+                    record_run_event(
+                        &mut tx,
+                        run.id,
+                        "retried",
+                        serde_json::json!({ "retry": id }),
+                        now,
+                    )
+                    .await?;
+                    retry = run_in(&mut tx, id).await?;
+                }
+            }
+            out.push(ExpiredRun { run, retry });
+        }
+        tx.commit().await?;
+        Ok(out)
+    }
+
+    pub(super) async fn fleet_set_outcome(
+        &self,
+        run: FleetRunId,
+        outcome: RunOutcome,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let mut tx = begin(&self.db).await?;
+        let set = sqlx::query(
+            "UPDATE fleet_runs SET outcome = $1
+              WHERE id = $2 AND outcome IS NULL
+                AND status NOT IN ('queued', 'claimed', 'preparing', 'running')",
+        )
+        .bind(outcome.as_str())
+        .bind(run.as_uuid())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        if set {
+            record_run_event(
+                &mut tx,
+                run,
+                "settled",
+                serde_json::json!({ "outcome": outcome.as_str() }),
+                now,
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(set)
+    }
+
+    pub(super) async fn fleet_nodes(&self) -> StoreResult<Vec<FleetNode>> {
+        sqlx::query(concat!(
+            "SELECT ",
+            node_cols!(),
+            " FROM fleet_nodes ORDER BY name, created_at"
+        ))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(node_from)
+        .collect()
+    }
+
+    pub(super) async fn fleet_node_by_token(
+        &self,
+        token: TokenId,
+    ) -> StoreResult<Option<FleetNode>> {
+        sqlx::query(concat!(
+            "SELECT ",
+            node_cols!(),
+            " FROM fleet_nodes WHERE token_id = $1"
+        ))
+        .bind(token.as_uuid())
+        .fetch_optional(&mut *self.db.read().await?)
+        .await?
+        .as_ref()
+        .map(node_from)
+        .transpose()
+    }
+
+    pub(super) async fn fleet_set_node_status(
+        &self,
+        node: FleetNodeId,
+        status: NodeStatus,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let mut tx = begin(&self.db).await?;
+        let token: Option<Uuid> = sqlx::query_scalar(
+            "UPDATE fleet_nodes
+                SET status = $1,
+                    removed_at = CASE WHEN $1 = 'removed' THEN $2 ELSE removed_at END
+              WHERE id = $3 AND status <> 'removed'
+              RETURNING token_id",
+        )
+        .bind(status.as_str())
+        .bind(now)
+        .bind(node.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if status == NodeStatus::Removed
+            && let Some(t) = token
+        {
+            revoke_token_in(&mut tx, Some(t.into()), now).await?;
+        }
+        tx.commit().await?;
+        Ok(token.is_some())
+    }
+
+    pub(super) async fn fleet_run(&self, run: FleetRunId) -> StoreResult<Option<FleetRun>> {
+        let mut conn = self.db.read().await?;
+        run_in(&mut conn, run).await
+    }
+
+    pub(super) async fn fleet_runs(&self, filter: &RunFilter) -> StoreResult<Vec<FleetRun>> {
+        sqlx::query(concat!(
+            "SELECT ",
+            run_cols!(),
+            " FROM fleet_runs
+              WHERE ($1::uuid IS NULL OR task_id = $1)
+                AND (NOT $2 OR status IN ('queued', 'claimed', 'preparing', 'running'))
+                AND (NOT $4 OR (outcome IS NULL
+                                AND status NOT IN ('queued', 'claimed', 'preparing', 'running')))
+              ORDER BY queued_at DESC, id DESC LIMIT $3"
+        ))
+        .bind(filter.task.map(|t| t.as_uuid()))
+        .bind(filter.live_only)
+        .bind(i64::from(filter.limit.max(1)))
+        .bind(filter.unsettled)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(run_from)
+        .collect()
+    }
+
+    pub(super) async fn fleet_run_events(&self, run: FleetRunId) -> StoreResult<Vec<RunEvent>> {
+        sqlx::query(
+            "SELECT id, run_id, at, kind, detail_json FROM fleet_run_events
+              WHERE run_id = $1 ORDER BY at, id",
+        )
+        .bind(run.as_uuid())
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(|r| {
+            Ok(RunEvent {
+                id: r.try_get("id")?,
+                run_id: r.try_get::<Uuid, _>("run_id")?.into(),
+                at: r.try_get("at")?,
+                kind: r.try_get("kind")?,
+                detail: r.try_get("detail_json")?,
+            })
+        })
+        .collect()
+    }
+
+    pub(super) async fn fleet_run_logs(
+        &self,
+        run: FleetRunId,
+        after_seq: i64,
+        limit: u32,
+    ) -> StoreResult<Vec<RunLogLine>> {
+        sqlx::query(
+            "SELECT seq, at, stream, text FROM fleet_run_logs
+              WHERE run_id = $1 AND seq > $2 ORDER BY seq LIMIT $3",
+        )
+        .bind(run.as_uuid())
+        .bind(after_seq)
+        .bind(i64::from(limit))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(|r| {
+            Ok(RunLogLine {
+                seq: r.try_get("seq")?,
+                at: r.try_get("at")?,
+                stream: r.try_get("stream")?,
+                text: r.try_get("text")?,
+            })
+        })
+        .collect()
+    }
+
+    pub(super) async fn fleet_put_github_token(
+        &self,
+        t: &RunGithubToken,
+        epoch: i64,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let mut tx = begin(&self.db).await?;
+        let stored = sqlx::query(concat!(
+            "INSERT INTO fleet_run_github_tokens
+                 (id, run_id, sealed, key_id, expires_at, created_at)
+             SELECT $1, r.id, $3, $4, $5, $6 FROM fleet_runs r
+              WHERE r.id = $2 AND r.lease_epoch = $7 AND r.status IN ",
+            held!()
+        ))
+        .bind(t.id)
+        .bind(t.run_id.as_uuid())
+        .bind(&t.sealed)
+        .bind(&t.key_id)
+        .bind(t.expires_at)
+        .bind(now)
+        .bind(epoch)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        tx.commit().await?;
+        Ok(stored)
+    }
+
+    pub(super) async fn fleet_github_token(
+        &self,
+        run: FleetRunId,
+        fresh_until: OffsetDateTime,
+    ) -> StoreResult<Option<RunGithubToken>> {
+        sqlx::query(concat!(
+            "SELECT ",
+            gh_cols!(),
+            " FROM fleet_run_github_tokens
+              WHERE run_id = $1 AND revoked_at IS NULL AND expires_at > $2
+              ORDER BY expires_at DESC LIMIT 1"
+        ))
+        .bind(run.as_uuid())
+        .bind(fresh_until)
+        .fetch_optional(&mut *self.db.read().await?)
+        .await?
+        .as_ref()
+        .map(gh_from)
+        .transpose()
+    }
+
+    pub(super) async fn fleet_github_tokens_to_revoke(
+        &self,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<RunGithubToken>> {
+        sqlx::query(
+            "SELECT g.id, g.run_id, g.sealed, g.key_id, g.expires_at
+               FROM fleet_run_github_tokens g JOIN fleet_runs r ON r.id = g.run_id
+              WHERE g.revoked_at IS NULL
+                AND (g.expires_at <= $1
+                     OR r.status NOT IN ('queued', 'claimed', 'preparing', 'running'))
+              ORDER BY g.expires_at LIMIT 200",
+        )
+        .bind(now)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(gh_from)
+        .collect()
+    }
+
+    pub(super) async fn fleet_mark_github_token_revoked(
+        &self,
+        id: Uuid,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        let mut tx = begin(&self.db).await?;
+        sqlx::query(
+            "UPDATE fleet_run_github_tokens SET revoked_at = COALESCE(revoked_at, $1)
+              WHERE id = $2",
+        )
+        .bind(now)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(super) async fn fleet_prune_logs(
+        &self,
+        before: OffsetDateTime,
+        limit: u32,
+    ) -> StoreResult<u64> {
+        let mut tx = begin(&self.db).await?;
+        let n = sqlx::query(
+            "DELETE FROM fleet_run_logs WHERE (run_id, seq) IN
+                (SELECT run_id, seq FROM fleet_run_logs WHERE at < $1 LIMIT $2)",
+        )
+        .bind(before)
+        .bind(i64::from(limit))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(n)
+    }
+}

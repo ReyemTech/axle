@@ -826,6 +826,10 @@ Errors:
   (open work, or a lapsed claim, with an unsatisfied [blocker](concepts.md#blocked-by-dependencies);
   read under the claim's lock. Taking back your own held task is not gated. The blockers are
   named by short id only; `task_get` shows their titles, framed.)
+- `reserved for fleet run run-1a2b3c4d (running on macmini); the human can cancel it`
+  (a [fleet](http-api.md#fleets-v1fleet) run is queued or running for the task: only that run's
+  harness may claim it. `next: true` and `fetch_inbox`'s `available_tasks` skip such tasks.
+  A follow-up run's harness takes over a task an ended run of it still holds, at its status.)
 - ``you have no home project, so there is no `next` task; claim one by id``
 - `your subscription account is at 85% of its 5-hour or weekly limit, … ; work.claim_over_limit is refuse, so nothing was claimed. …`
   (`next: true` only, with `work.claim_over_limit = refuse`; nothing is claimed or released)

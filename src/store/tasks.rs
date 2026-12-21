@@ -147,6 +147,9 @@ pub struct ClaimAttempt {
     /// When the guarded update missed: the task's unsatisfied blockers (`blocked-by`), read
     /// under the claim's lock. Empty when it has none or the claim matched.
     pub blocked_by: Vec<super::Blocker>,
+    /// When the guarded update missed: the live fleet run that reserves the task, and the
+    /// node it runs on (`None` before a node claims it).
+    pub reserved_by: Option<(crate::domain::FleetRunId, Option<String>)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,6 +200,9 @@ pub struct TransitionRequest {
     /// `None` keeps `plan_only`. Whatever this says, a transition never leaves a `plan_only`
     /// task `claimed`: the store refuses it (a plan from the backlog is never built).
     pub plan_only: Option<bool>,
+    /// Cancels the task's live fleet run in the same transaction when the transition
+    /// applies (the human's force release, Mark done and cancel: the human wins).
+    pub end_live_run: bool,
 }
 
 /// The human's Start on a backlog task (`Store::start_backlog`).

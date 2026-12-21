@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use time::{Duration, OffsetDateTime};
 
 use crate::clock::Clock;
-use crate::domain::{ScopeId, ScopeInfo, TokenId, TokenInfo};
+use crate::domain::{ScopeId, ScopeInfo, TokenId, TokenInfo, TokenKind};
 use crate::store::{Store, StoreError};
 
 /// Every token's plaintext starts with this, so leaked tokens are recognisable.
@@ -79,28 +79,29 @@ impl AuthService {
         if !plaintext.starts_with(TOKEN_PREFIX) {
             return Ok(None);
         }
-        let Some(id) = self.store.check_token(&hash(plaintext)).await? else {
+        let Some(id) = self.store.check_token(&hash(plaintext), now).await? else {
             return Ok(None);
         };
         self.stamp(id, now).await;
         Ok(Some(id))
     }
 
-    /// `verify`, with the active scopes the token is granted (`scopes`), from one read: what
-    /// every authenticated request needs. Never cached, like `verify`.
+    /// `verify`, with the active scopes the token is granted (`scopes`) and its kind, from
+    /// one read: what every authenticated request needs. Never cached, like `verify`.
     pub async fn verify_scoped(
         &self,
         plaintext: &str,
         now: OffsetDateTime,
-    ) -> Result<Option<(TokenId, Vec<ScopeInfo>)>, AuthError> {
+    ) -> Result<Option<(TokenId, Vec<ScopeInfo>, TokenKind)>, AuthError> {
         if !plaintext.starts_with(TOKEN_PREFIX) {
             return Ok(None);
         }
-        let Some((id, scopes)) = self.store.check_token_scopes(&hash(plaintext)).await? else {
+        let Some((id, scopes, kind)) = self.store.check_token_scopes(&hash(plaintext), now).await?
+        else {
             return Ok(None);
         };
         self.stamp(id, now).await;
-        Ok(Some((id, scopes)))
+        Ok(Some((id, scopes, kind)))
     }
 
     /// Records that `id` was used at `now`, when its stamp is due; a failure is logged.

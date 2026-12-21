@@ -7,6 +7,7 @@ pub mod archive_format;
 pub mod backup;
 pub mod catalog;
 pub mod context;
+pub mod fleet;
 pub mod forge;
 pub mod github_app_sync;
 pub mod github_permissions;

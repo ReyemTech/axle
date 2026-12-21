@@ -339,7 +339,7 @@ macro_rules! eligible {
 /// harness, host, home project, home project, and the claimant agent at the position the
 /// caller passes (`requirements_clear!`). `claimable_tasks` lists the same set.
 macro_rules! claimable {
-    ($agent:literal) => {
+    ($agent:literal, $token:literal) => {
         concat!(
             "project_id = ?2
              AND (status = 'open'
@@ -349,7 +349,24 @@ macro_rules! claimable {
             " AND ",
             blockers_clear!(),
             " AND ",
-            requirements_clear!($agent)
+            requirements_clear!($agent),
+            " AND ",
+            unreserved!($token)
+        )
+    };
+}
+
+/// No live fleet run reserves the `tasks` row in scope against the claimant, whose token is
+/// bound at `$token`: a run's own token passes (plan §5.2).
+macro_rules! unreserved {
+    ($token:literal) => {
+        concat!(
+            "NOT EXISTS (SELECT 1 FROM fleet_runs fr
+                          WHERE fr.scope_id = ?1 AND fr.task_id = tasks.id
+                            AND fr.status IN ('queued', 'claimed', 'preparing', 'running')
+                            AND fr.run_token_id IS NOT ",
+            $token,
+            ")"
         )
     };
 }
@@ -396,6 +413,36 @@ async fn requirements_met(
     Ok(incapable_requirements(requirements, &profile).is_empty())
 }
 
+/// `clear_block!`, except where `$keep` (a bound boolean) holds: a fleet follow-up that keeps
+/// a `blocked` task blocked keeps why and on what it waits, so its blocker still unblocks it.
+macro_rules! claim_block {
+    ($keep:literal) => {
+        concat!(
+            "block_reason = CASE WHEN ",
+            $keep,
+            " THEN block_reason END, ",
+            "blocked_at = CASE WHEN ",
+            $keep,
+            " THEN blocked_at END, ",
+            "waiting_kind = CASE WHEN ",
+            $keep,
+            " THEN waiting_kind END, ",
+            "waiting_task_id = CASE WHEN ",
+            $keep,
+            " THEN waiting_task_id END, ",
+            "waiting_text = CASE WHEN ",
+            $keep,
+            " THEN waiting_text END, ",
+            "unblock_text = CASE WHEN ",
+            $keep,
+            " THEN unblock_text END, ",
+            "waiting_until = CASE WHEN ",
+            $keep,
+            " THEN waiting_until END"
+        )
+    };
+}
+
 /// The guarded claim on an already-open write transaction.
 async fn claim_locked(
     conn: &mut SqliteConnection,
@@ -423,6 +470,7 @@ async fn claim_locked(
             eligible: false,
             claimed: None,
             blocked_by: Vec::new(),
+            reserved_by: None,
         });
     };
     let previous = task_from(&row)?;
@@ -444,12 +492,19 @@ async fn claim_locked(
             eligible: false,
             claimed: None,
             blocked_by: Vec::new(),
+            reserved_by: None,
         });
     }
 
     // A `requires_plan` task is claimed into `planning`, unless its plan was approved before
     // a reopen (then it is claimed straight into `claimed`); a planning task stays planning
     // on a takeover, and a submitted plan (waiting on the human) keeps having no lease.
+    // A fleet follow-up takes a blocked, review or delivering task over where it stands
+    // (plan §5.2): read once here, under the claim's write lock.
+    let keep = matches!(
+        previous.status,
+        TaskStatus::Blocked | TaskStatus::Review | TaskStatus::Delivering
+    ) && super::fleet::holds_live_run_in(conn, in_scope, task, c.token).await?;
     let claimed = sqlx::query(concat!(
         "UPDATE tasks
             SET owner_session_id = ?2, owner_agent_id = ?3,
@@ -458,6 +513,9 @@ async fn claim_locked(
                                         OR (requires_plan AND plan_state <> 'approved'))
                                    THEN 'planning'
                               WHEN status = 'planning' THEN 'planning'
+                              -- A fleet follow-up takes the task over where it stands.
+                              WHEN status IN ('blocked', 'review', 'delivering') AND ?12
+                                   THEN status
                               ELSE 'claimed' END,
                 plan_state = CASE WHEN status = 'open'
                                        AND (plan_only = 1
@@ -465,11 +523,17 @@ async fn claim_locked(
                                        THEN 'drafting'
                                   ELSE plan_state END,
                 lease_expires_at = CASE WHEN status = 'planning' AND plan_state = 'submitted'
-                                        THEN NULL ELSE ?4 END,
+                                        THEN NULL
+                                        WHEN status IN ('blocked', 'review', 'delivering')
+                                             AND ?12
+                                        THEN lease_expires_at
+                                        ELSE ?4 END,
                 lease_epoch = lease_epoch + 1, version = version + 1, updated_at = ?5, ",
-        clear_block!(),
+        claim_block!("?12"),
         "
-          WHERE scope_id = ?1 AND id = ?6
+          WHERE scope_id = ?1 AND id = ?6 AND ",
+        unreserved!("?11"),
+        "
             AND (((status = 'open'
                    OR (status IN ('claimed', 'planning') AND lease_expires_at < ?7))
                   AND ",
@@ -479,7 +543,19 @@ async fn claim_locked(
                      AND (owner_session_id = ?9
                           OR NOT EXISTS (SELECT 1 FROM sessions s
                                           WHERE s.scope_id = ?1 AND s.id = tasks.owner_session_id
-                                            AND s.last_heartbeat_at >= ?10))))
+                                            AND s.last_heartbeat_at >= ?10)))
+                 -- A fleet follow-up (plan §5.2): the holder is the session of an ended run
+                 -- of this task, and the claimant holds the task's live run's token.
+                 OR (status IN ('claimed', 'planning', 'blocked', 'review', 'delivering')
+                     AND EXISTS (SELECT 1 FROM fleet_runs ended
+                                  WHERE ended.scope_id = ?1 AND ended.task_id = tasks.id
+                                    AND ended.session_id = tasks.owner_session_id
+                                    AND ended.status NOT IN
+                                        ('queued', 'claimed', 'preparing', 'running'))
+                     AND EXISTS (SELECT 1 FROM fleet_runs live
+                                  WHERE live.scope_id = ?1 AND live.task_id = tasks.id
+                                    AND live.status IN ('claimed', 'preparing', 'running')
+                                    AND live.run_token_id = ?11)))
           RETURNING ",
         task_cols!()
     ))
@@ -493,6 +569,8 @@ async fn claim_locked(
     .bind(&agent)
     .bind(c.session.to_string())
     .bind(ts::enc(req.live_since))
+    .bind(c.token.to_string())
+    .bind(keep)
     .fetch_optional(&mut *conn)
     .await?
     .as_ref()
@@ -500,6 +578,7 @@ async fn claim_locked(
     .transpose()?;
 
     let mut blocked_by = Vec::new();
+    let mut reserved_by = None;
     if let Some(task) = &claimed {
         record_event(
             conn,
@@ -514,12 +593,14 @@ async fn claim_locked(
         }
     } else {
         blocked_by = unsatisfied_in(conn, in_scope, task).await?;
+        reserved_by = super::fleet::reserving_run_in(conn, in_scope, task).await?;
     }
     Ok(ClaimAttempt {
         previous: Some(previous),
         eligible: true,
         claimed,
         blocked_by,
+        reserved_by,
     })
 }
 
@@ -1452,7 +1533,7 @@ impl SqliteStore {
         // abandoned (expired) claims. `claim_locked` then applies the full guard.
         let picked: Option<String> = sqlx::query_scalar(concat!(
             "SELECT id FROM tasks WHERE scope_id = ?1 AND ",
-            claimable!("?8"),
+            claimable!("?8", "?9"),
             " ORDER BY ",
             priority_rank!(),
             " DESC, rank IS NULL, rank, created_at, id LIMIT 1"
@@ -1465,6 +1546,7 @@ impl SqliteStore {
         .bind(&home)
         .bind(&home)
         .bind(c.agent.to_string())
+        .bind(c.token.to_string())
         .fetch_optional(&mut *tx)
         .await?;
         let claimed = match picked {
@@ -1544,7 +1626,7 @@ impl SqliteStore {
             "SELECT ",
             task_cols!(),
             ", COUNT(*) OVER () AS claimable_total FROM tasks WHERE scope_id = ?1 AND ",
-            claimable!("?9"),
+            claimable!("?9", "?10"),
             " ORDER BY ",
             priority_rank!(),
             " DESC, rank IS NULL, rank, created_at, id LIMIT ?8"
@@ -1558,6 +1640,7 @@ impl SqliteStore {
         .bind(&home)
         .bind(i64::from(limit))
         .bind(claimant.agent.to_string())
+        .bind(claimant.token.to_string())
         .fetch_all(&mut *conn)
         .await?;
         let total = match rows.first() {

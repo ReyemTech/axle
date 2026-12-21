@@ -12,7 +12,9 @@ use time::{Duration, OffsetDateTime};
 
 use crate::bridge::sanitize_label;
 use crate::clock::Clock;
-use crate::domain::{Enrollment, EnrollmentId, EnrollmentKind, EnrollmentStatus};
+use crate::domain::{
+    Enrollment, EnrollmentId, EnrollmentKind, EnrollmentPurpose, EnrollmentStatus, FleetNodeId,
+};
 use crate::events::{Event, EventBus};
 use crate::service::auth::{self, AuthError};
 use crate::store::{NewEnrollment, NewToken, PollOutcome, Store, StoreError};
@@ -160,6 +162,15 @@ impl EnrollService {
 
     /// Creates a one-time code for a host to be named `label`.
     pub async fn issue_code(&self, label: &str) -> Result<IssuedCode, EnrollError> {
+        self.issue_code_for(label, EnrollmentPurpose::Agent).await
+    }
+
+    /// `issue_code` for `purpose`: a `Node` code enrolls a fleet node (`axl node enroll`).
+    pub async fn issue_code_for(
+        &self,
+        label: &str,
+        purpose: EnrollmentPurpose,
+    ) -> Result<IssuedCode, EnrollError> {
         let label = label.trim();
         let now = self.clock.now();
         let expires_at = now + CODE_TTL;
@@ -170,6 +181,7 @@ impl EnrollService {
             let new = NewEnrollment {
                 id,
                 kind: EnrollmentKind::Code,
+                purpose,
                 secret_hash: &hash,
                 user_code_hash: None,
                 label,
@@ -200,8 +212,23 @@ impl EnrollService {
         &self,
         code: &str,
         host: &str,
-        _ip: Option<&str>,
+        ip: Option<&str>,
     ) -> Result<Option<String>, EnrollError> {
+        Ok(self
+            .exchange_for(code, host, ip, EnrollmentPurpose::Agent)
+            .await?
+            .map(|(token, _)| token))
+    }
+
+    /// `exchange` of a code of `purpose`; a `Node` code also returns the node it enrolled.
+    /// A code of the other purpose reads as unknown.
+    pub async fn exchange_for(
+        &self,
+        code: &str,
+        host: &str,
+        _ip: Option<&str>,
+        purpose: EnrollmentPurpose,
+    ) -> Result<Option<(String, Option<FleetNodeId>)>, EnrollError> {
         let Some(raw) = normalize_len(code, ONE_TIME_LEN) else {
             return Ok(None);
         };
@@ -209,6 +236,7 @@ impl EnrollService {
         let new_token = NewToken {
             id: crate::domain::TokenId::new(),
             hash: &token_hash,
+            purpose,
         };
         let consumed = self
             .store
@@ -219,13 +247,19 @@ impl EnrollService {
                 &new_token,
             )
             .await?;
-        Ok(match consumed {
-            Some(e) => {
-                self.changed(e.id, EnrollmentStatus::Consumed).await;
-                Some(token)
-            }
-            None => None,
-        })
+        let Some(e) = consumed else {
+            return Ok(None);
+        };
+        self.changed(e.id, EnrollmentStatus::Consumed).await;
+        let node = match e.purpose {
+            EnrollmentPurpose::Node => self
+                .store
+                .fleet_node_by_token(new_token.id)
+                .await?
+                .map(|n| n.id),
+            EnrollmentPurpose::Agent => None,
+        };
+        Ok(Some((token, node)))
     }
 
     /// Starts a device login for `host`: the poller keeps `device_code`, the person types
@@ -254,6 +288,7 @@ impl EnrollService {
             let new = NewEnrollment {
                 id,
                 kind: EnrollmentKind::Device,
+                purpose: EnrollmentPurpose::Agent,
                 secret_hash: &secret_hash,
                 user_code_hash: Some(&user_hash),
                 label: &host,
@@ -289,6 +324,7 @@ impl EnrollService {
         let new_token = NewToken {
             id: crate::domain::TokenId::new(),
             hash: &token_hash,
+            purpose: EnrollmentPurpose::Agent,
         };
         let outcome = self
             .store

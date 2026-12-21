@@ -479,6 +479,7 @@ async fn request_by(
 
 fn transition(id: TaskId, version: Option<i64>, sanctioned: Option<bool>) -> TransitionRequest {
     TransitionRequest {
+        end_live_run: false,
         task: id,
         from: vec![TaskStatus::Requested],
         to: Some(TaskStatus::Open),

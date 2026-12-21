@@ -402,6 +402,23 @@ server's registered settings and project-specific references. The default path i
 repo settings can be checked before the project is registered; schedules that name standing
 jobs require the project to exist on the server.
 
+### Fleets
+
+Fleet runs read these settings (Settings page, **Work and wake-ups** section):
+
+| Key | Values | What it does |
+|---|---|---|
+| `fleet.default_harness` | `claude-code` or `codex`, per project | The harness **Run on fleet** starts when none is picked. |
+| `fleet.max_runtime_minutes` | 10 to 1440, default 120, per project | A run past it is stopped as `timed_out` (not retried). Its run token expires 15 minutes later. |
+| `fleet.max_retries` | 0 to 5, default 1, per project | How often a `lost` run (its node stopped heartbeating for 2 minutes) is queued again. |
+| `fleet.unclaimed_alert_minutes` | 1 to 1440, default 10, per project | How long a queued run waits for a node before Needs you says why. |
+| `fleet.keep_workdir_hours` | 0 to 720, default 24 | How long a node keeps a finished run's clone. |
+| `fleet.log_retention_days` | 1 to 365, default 14 | How long run logs are kept; the scheduler prunes them hourly. |
+
+A run's GitHub token is an App installation token only when `AXL_SECRET_KEY` is set (the token
+is sealed so it can be revoked after a restart); otherwise runs use the node machine's own git
+and `gh` credentials.
+
 ### Agent instructions
 
 `agent.instructions` is text every agent session receives (see

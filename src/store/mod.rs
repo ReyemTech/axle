@@ -29,6 +29,7 @@ mod delivery_merges;
 mod delivery_waits;
 mod engine;
 mod events;
+mod fleet;
 mod forge;
 mod github;
 mod handoffs;
@@ -76,6 +77,7 @@ pub use delivery_merges::*;
 pub use delivery_waits::*;
 pub use engine::*;
 pub use events::*;
+pub use fleet::*;
 pub use forge::*;
 pub use github::*;
 pub use handoffs::*;
@@ -120,11 +122,11 @@ use time::{Duration, OffsetDateTime};
 use crate::config::Backend;
 use crate::domain::{
     Actor, Adoption, Agent, AgentId, Billing, DelegationId, DeliverySignal, DeliveryVersion,
-    DependUntil, Enrollment, EnrollmentId, FindingId, GithubHealth, HealthState, Importance,
-    InboxItem, Message, MessageId, Project, ProjectDelivery, ProjectId, ProjectWakeSettings,
-    ScopeId, ScopeInfo, ServerSettings, Session, SessionId, Task, TaskEvent, TaskEventKind, TaskId,
-    TaskLink, TaskPr, TaskStageRow, TokenId, TokenInfo, TurnState, UsageId, WakeAttempt,
-    WakeChannel, Workspace,
+    DependUntil, Enrollment, EnrollmentId, FindingId, FleetNodeId, FleetRunId, GithubHealth,
+    HealthState, Importance, InboxItem, Message, MessageId, Project, ProjectDelivery, ProjectId,
+    ProjectWakeSettings, ScopeId, ScopeInfo, ServerSettings, Session, SessionId, Task, TaskEvent,
+    TaskEventKind, TaskId, TaskLink, TaskPr, TaskStageRow, TokenId, TokenInfo, TurnState, UsageId,
+    WakeAttempt, WakeChannel, Workspace,
 };
 use crate::settings::{SettingEvent, SettingScope, StoredSetting};
 
@@ -216,14 +218,16 @@ pub trait Store: Send + Sync {
     /// Read only: the unrevoked token whose hash is `hash` and which is granted this
     /// handle's scope, while that scope is active. Every request runs it, so a revocation
     /// (by any process on the database) refuses the very next request.
-    async fn check_token(&self, hash: &str) -> StoreResult<Option<TokenId>>;
+    /// A token whose `expires_at` is at or before `now` is refused like a revoked one.
+    async fn check_token(&self, hash: &str, now: OffsetDateTime) -> StoreResult<Option<TokenId>>;
     /// Sets the token's `last_used_at = now` (never moving it back), if it is unrevoked and
     /// granted this handle's scope; otherwise does nothing.
     async fn stamp_token_used(&self, id: TokenId, now: OffsetDateTime) -> StoreResult<()>;
     /// Sets `revoked_at` (once; revoking again is a no-op). `NotFound` for an unknown token
     /// or one not granted this handle's scope.
     async fn revoke_token(&self, id: TokenId, now: OffsetDateTime) -> StoreResult<()>;
-    /// Every token granted this handle's scope (revoked ones too), oldest first. Tokens are
+    /// Every agent token granted this handle's scope (revoked ones too), oldest first; node
+    /// and run tokens are listed on the Fleet page instead. Tokens are
     /// server-level; `token_grants` says which scopes each may act in.
     async fn list_tokens(&self) -> StoreResult<Vec<TokenInfo>>;
     /// The active scopes `token` is granted, by name. A request runs in one of them
@@ -236,10 +240,12 @@ pub trait Store: Send + Sync {
     /// `hash`, granted this handle's scope while that scope is active, with the active scopes
     /// it is granted (by name). `None` exactly when `check_token` is. Every request runs it,
     /// so like `check_token` it is never cached.
+    /// Also returns the token's kind.
     async fn check_token_scopes(
         &self,
         hash: &str,
-    ) -> StoreResult<Option<(TokenId, Vec<ScopeInfo>)>>;
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<(TokenId, Vec<ScopeInfo>, crate::domain::TokenKind)>>;
     /// Grants `token` the scope `scope`: `true` when newly granted, `false` when it already
     /// was. `NotFound` for an unknown token or scope.
     async fn grant_token_scope(
@@ -1794,6 +1800,123 @@ pub trait Store: Send + Sync {
         job: crate::domain::StandingJobId,
         sources: &[(String, String)],
     ) -> StoreResult<bool>;
+
+    // ---- fleet (`store::fleet` holds the types and rules) ----
+
+    /// Queues `run` for its task in one guarded insert: the task is `open`, its claim
+    /// lapsed, or it is held by the session of an ended run of it (a follow-up); and it has
+    /// no live run (the partial unique index decides a race). Records `queued`.
+    async fn fleet_queue_run(&self, run: &NewRun) -> StoreResult<Result<FleetRun, QueueRefusal>>;
+    /// Claims for `node` (when `active` and under capacity) the highest-priority, then
+    /// oldest, queued run whose harness it offers: `claimed`, the lowest free slot, a new
+    /// epoch and lease, its deadline, and the run token `offer` carries (kind `run`, expiring
+    /// `RUN_TOKEN_GRACE` after the deadline, granted this scope), in one transaction.
+    async fn fleet_claim(
+        &self,
+        node: FleetNodeId,
+        offer: &ClaimOffer,
+    ) -> StoreResult<Option<FleetRun>>;
+    /// Records a node's heartbeat and renews the leases of the listed runs it still holds at
+    /// their epoch. `None` for a removed or unknown node.
+    async fn fleet_heartbeat(
+        &self,
+        node: FleetNodeId,
+        report: &HeartbeatReport,
+    ) -> StoreResult<Option<HeartbeatOutcome>>;
+    /// `claimed → preparing`, guarded on the epoch; `false` when the run is not live at it.
+    async fn fleet_phase(
+        &self,
+        run: FleetRunId,
+        epoch: i64,
+        detail: Option<&str>,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// Stores `chunks` while the run is live at `epoch` and under `cap` bytes (lines cut to
+    /// `LOG_LINE_MAX`); records `log_capped` once. `None` when the run is not live at it.
+    async fn fleet_append_log(
+        &self,
+        run: FleetRunId,
+        epoch: i64,
+        chunks: &[LogChunk],
+        cap: i64,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<LogAppend>>;
+    /// Ends a live run at `epoch` as `finished` or `failed` and revokes its run token; with
+    /// `auth_failed`, the node's harness reads `needs_login`. `None` when not live at it.
+    async fn fleet_finish(
+        &self,
+        run: FleetRunId,
+        epoch: i64,
+        finish: &RunFinish,
+    ) -> StoreResult<Option<FleetRun>>;
+    /// Cancels a live run (`by` is recorded) and revokes its run token.
+    async fn fleet_cancel(
+        &self,
+        run: FleetRunId,
+        by: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<FleetRun>>;
+    /// Ends runs whose lease lapsed (`lost`) or whose deadline passed (`timed_out`),
+    /// revoking their tokens; a lost run under its `max_retries` queues its retry in the same
+    /// transaction.
+    async fn fleet_expire(&self, now: OffsetDateTime) -> StoreResult<Vec<ExpiredRun>>;
+    /// Sets an ended run's outcome once; `false` when it had one or is live.
+    async fn fleet_set_outcome(
+        &self,
+        run: FleetRunId,
+        outcome: RunOutcome,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// Every node, removed ones too, by name.
+    async fn fleet_nodes(&self) -> StoreResult<Vec<FleetNode>>;
+    /// The node whose token is `token`.
+    async fn fleet_node_by_token(&self, token: TokenId) -> StoreResult<Option<FleetNode>>;
+    /// Drains, undrains or removes a node (removing revokes its token); `false` for an
+    /// unknown or removed node.
+    async fn fleet_set_node_status(
+        &self,
+        node: FleetNodeId,
+        status: NodeStatus,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
+    async fn fleet_run(&self, run: FleetRunId) -> StoreResult<Option<FleetRun>>;
+    /// Runs, newest first.
+    async fn fleet_runs(&self, filter: &RunFilter) -> StoreResult<Vec<FleetRun>>;
+    /// A run's events, oldest first.
+    async fn fleet_run_events(&self, run: FleetRunId) -> StoreResult<Vec<RunEvent>>;
+    /// A run's log lines after `after_seq`, in order, at most `limit`.
+    async fn fleet_run_logs(
+        &self,
+        run: FleetRunId,
+        after_seq: i64,
+        limit: u32,
+    ) -> StoreResult<Vec<RunLogLine>>;
+    /// Stores a sealed per-run GitHub token while its run is live at `epoch`; `false` (and
+    /// nothing stored) once the run ended or moved on, so the caller revokes the token.
+    async fn fleet_put_github_token(
+        &self,
+        token: &RunGithubToken,
+        epoch: i64,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// The run's newest unrevoked GitHub token that expires after `fresh_until`.
+    async fn fleet_github_token(
+        &self,
+        run: FleetRunId,
+        fresh_until: OffsetDateTime,
+    ) -> StoreResult<Option<RunGithubToken>>;
+    /// Unrevoked GitHub tokens of ended runs, and expired ones.
+    async fn fleet_github_tokens_to_revoke(
+        &self,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<RunGithubToken>>;
+    async fn fleet_mark_github_token_revoked(
+        &self,
+        id: uuid::Uuid,
+        now: OffsetDateTime,
+    ) -> StoreResult<()>;
+    /// Deletes at most `limit` log lines written before `before`; the count deleted.
+    async fn fleet_prune_logs(&self, before: OffsetDateTime, limit: u32) -> StoreResult<u64>;
 
     // ---- findings board (`store::knowledge` holds the rules) ----
 

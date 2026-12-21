@@ -304,3 +304,66 @@ async fn concurrent_get_or_mint_mints_once() {
     assert_eq!(minted.load(Ordering::SeqCst), 1);
     assert_eq!(stub.requests().len(), 1);
 }
+
+#[tokio::test]
+async fn mint_scoped_narrows_the_token_to_one_repository() {
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/app/installations/7/access_tokens",
+        vec![StubResponse::json(201, token_body("ghs_run"))],
+    );
+    let client = AppClient::new(stub.url.clone());
+    let permissions = axle::delivery::github::resolver::run_permissions(&json!({
+        "contents": "write", "pull_requests": "write", "metadata": "read",
+        "checks": "read", "actions": "write", "statuses": "none"
+    }));
+    let minted = client
+        .mint_scoped(&app(), 7, "acme", "web", &permissions, T0)
+        .await
+        .unwrap();
+    assert_eq!(minted.token, SecretToken::new("ghs_run".into()));
+    let body: serde_json::Value = serde_json::from_str(&stub.requests()[0].body).unwrap();
+    assert_eq!(
+        body,
+        json!({
+            "repositories": ["web"],
+            "permissions": {
+                "contents": "write", "pull_requests": "write", "metadata": "read",
+                "checks": "read", "actions": "read"
+            }
+        })
+    );
+}
+
+#[tokio::test]
+async fn revoke_installation_token_treats_gone_as_done() {
+    for status in [204, 401] {
+        let stub = GithubStub::start().await;
+        stub.on(
+            "DELETE",
+            "/installation/token",
+            vec![StubResponse::status(status)],
+        );
+        AppClient::new(stub.url.clone())
+            .revoke_installation_token(&SecretToken::new("ghs_run".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            stub.requests()[0].authorization.as_deref(),
+            Some("Bearer ghs_run")
+        );
+    }
+    let stub = GithubStub::start().await;
+    stub.on(
+        "DELETE",
+        "/installation/token",
+        vec![StubResponse::status(500)],
+    );
+    assert!(
+        AppClient::new(stub.url.clone())
+            .revoke_installation_token(&SecretToken::new("ghs_run".into()))
+            .await
+            .is_err()
+    );
+}

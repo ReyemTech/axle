@@ -141,9 +141,9 @@ impl Store for PausingStore {
         self.inner.insert_token(id, label, hash, now).await
     }
 
-    async fn check_token(&self, hash: &str) -> StoreResult<Option<TokenId>> {
+    async fn check_token(&self, hash: &str, now: OffsetDateTime) -> StoreResult<Option<TokenId>> {
         self.before("check_token").await;
-        self.inner.check_token(hash).await
+        self.inner.check_token(hash, now).await
     }
 
     async fn stamp_token_used(&self, id: TokenId, now: OffsetDateTime) -> StoreResult<()> {
@@ -164,15 +164,17 @@ impl Store for PausingStore {
     async fn check_token_scopes(
         &self,
         hash: &str,
-    ) -> StoreResult<Option<(TokenId, Vec<ScopeInfo>)>> {
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<(TokenId, Vec<ScopeInfo>, axle::domain::TokenKind)>> {
         self.before("check_token_scopes").await;
-        let Some((token, mut scopes)) = self.inner.check_token_scopes(hash).await? else {
+        let Some((token, mut scopes, kind)) = self.inner.check_token_scopes(hash, now).await?
+        else {
             return Ok(None);
         };
         if let Some(extra) = self.extra_scope.lock().unwrap().clone() {
             scopes.push(extra);
         }
-        Ok(Some((token, scopes)))
+        Ok(Some((token, scopes, kind)))
     }
 
     async fn token_scopes(&self, token: TokenId) -> StoreResult<Vec<ScopeInfo>> {
@@ -2248,6 +2250,193 @@ impl Store for PausingStore {
     ) -> StoreResult<bool> {
         self.before("set_standing_job_sources").await;
         self.inner.set_standing_job_sources(job, sources).await
+    }
+
+    async fn fleet_queue_run(
+        &self,
+        run: &axle::store::NewRun,
+    ) -> StoreResult<Result<axle::store::FleetRun, axle::store::QueueRefusal>> {
+        self.before("fleet_queue_run").await;
+        self.inner.fleet_queue_run(run).await
+    }
+
+    async fn fleet_claim(
+        &self,
+        node: axle::domain::FleetNodeId,
+        offer: &axle::store::ClaimOffer,
+    ) -> StoreResult<Option<axle::store::FleetRun>> {
+        self.before("fleet_claim").await;
+        self.inner.fleet_claim(node, offer).await
+    }
+
+    async fn fleet_heartbeat(
+        &self,
+        node: axle::domain::FleetNodeId,
+        report: &axle::store::HeartbeatReport,
+    ) -> StoreResult<Option<axle::store::HeartbeatOutcome>> {
+        self.before("fleet_heartbeat").await;
+        self.inner.fleet_heartbeat(node, report).await
+    }
+
+    async fn fleet_phase(
+        &self,
+        run: axle::domain::FleetRunId,
+        epoch: i64,
+        detail: Option<&str>,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.before("fleet_phase").await;
+        self.inner.fleet_phase(run, epoch, detail, now).await
+    }
+
+    async fn fleet_append_log(
+        &self,
+        run: axle::domain::FleetRunId,
+        epoch: i64,
+        chunks: &[axle::store::LogChunk],
+        cap: i64,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<Option<axle::store::LogAppend>> {
+        self.before("fleet_append_log").await;
+        self.inner
+            .fleet_append_log(run, epoch, chunks, cap, now)
+            .await
+    }
+
+    async fn fleet_finish(
+        &self,
+        run: axle::domain::FleetRunId,
+        epoch: i64,
+        finish: &axle::store::RunFinish,
+    ) -> StoreResult<Option<axle::store::FleetRun>> {
+        self.before("fleet_finish").await;
+        self.inner.fleet_finish(run, epoch, finish).await
+    }
+
+    async fn fleet_cancel(
+        &self,
+        run: axle::domain::FleetRunId,
+        by: &str,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<Option<axle::store::FleetRun>> {
+        self.before("fleet_cancel").await;
+        self.inner.fleet_cancel(run, by, now).await
+    }
+
+    async fn fleet_expire(
+        &self,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<Vec<axle::store::ExpiredRun>> {
+        self.before("fleet_expire").await;
+        self.inner.fleet_expire(now).await
+    }
+
+    async fn fleet_set_outcome(
+        &self,
+        run: axle::domain::FleetRunId,
+        outcome: axle::store::RunOutcome,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.before("fleet_set_outcome").await;
+        self.inner.fleet_set_outcome(run, outcome, now).await
+    }
+
+    async fn fleet_nodes(&self) -> StoreResult<Vec<axle::store::FleetNode>> {
+        self.before("fleet_nodes").await;
+        self.inner.fleet_nodes().await
+    }
+
+    async fn fleet_node_by_token(
+        &self,
+        token: axle::domain::TokenId,
+    ) -> StoreResult<Option<axle::store::FleetNode>> {
+        self.before("fleet_node_by_token").await;
+        self.inner.fleet_node_by_token(token).await
+    }
+
+    async fn fleet_set_node_status(
+        &self,
+        node: axle::domain::FleetNodeId,
+        status: axle::store::NodeStatus,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.before("fleet_set_node_status").await;
+        self.inner.fleet_set_node_status(node, status, now).await
+    }
+
+    async fn fleet_run(
+        &self,
+        run: axle::domain::FleetRunId,
+    ) -> StoreResult<Option<axle::store::FleetRun>> {
+        self.before("fleet_run").await;
+        self.inner.fleet_run(run).await
+    }
+
+    async fn fleet_runs(
+        &self,
+        filter: &axle::store::RunFilter,
+    ) -> StoreResult<Vec<axle::store::FleetRun>> {
+        self.before("fleet_runs").await;
+        self.inner.fleet_runs(filter).await
+    }
+
+    async fn fleet_run_events(
+        &self,
+        run: axle::domain::FleetRunId,
+    ) -> StoreResult<Vec<axle::store::RunEvent>> {
+        self.before("fleet_run_events").await;
+        self.inner.fleet_run_events(run).await
+    }
+
+    async fn fleet_run_logs(
+        &self,
+        run: axle::domain::FleetRunId,
+        after_seq: i64,
+        limit: u32,
+    ) -> StoreResult<Vec<axle::store::RunLogLine>> {
+        self.before("fleet_run_logs").await;
+        self.inner.fleet_run_logs(run, after_seq, limit).await
+    }
+
+    async fn fleet_put_github_token(
+        &self,
+        token: &axle::store::RunGithubToken,
+        epoch: i64,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.before("fleet_put_github_token").await;
+        self.inner.fleet_put_github_token(token, epoch, now).await
+    }
+
+    async fn fleet_github_token(
+        &self,
+        run: axle::domain::FleetRunId,
+        fresh_until: time::OffsetDateTime,
+    ) -> StoreResult<Option<axle::store::RunGithubToken>> {
+        self.before("fleet_github_token").await;
+        self.inner.fleet_github_token(run, fresh_until).await
+    }
+
+    async fn fleet_github_tokens_to_revoke(
+        &self,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<Vec<axle::store::RunGithubToken>> {
+        self.before("fleet_github_tokens_to_revoke").await;
+        self.inner.fleet_github_tokens_to_revoke(now).await
+    }
+
+    async fn fleet_mark_github_token_revoked(
+        &self,
+        id: uuid::Uuid,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<()> {
+        self.before("fleet_mark_github_token_revoked").await;
+        self.inner.fleet_mark_github_token_revoked(id, now).await
+    }
+
+    async fn fleet_prune_logs(&self, before: time::OffsetDateTime, limit: u32) -> StoreResult<u64> {
+        self.before("fleet_prune_logs").await;
+        self.inner.fleet_prune_logs(before, limit).await
     }
 
     async fn get_finding(

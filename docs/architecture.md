@@ -337,8 +337,20 @@ suite on both backends:
 Both backends use the same layout: `<backend>/mod.rs` connects, runs migrations and holds an
 `impl Store` that only delegates; each area (`tasks`, `messages`, `delivery`, `github`,
 `wake`, `wake_queue`, `workspace`, `reservations`, `review_jobs`, `settings`, `usage`, `links`, `options`, `done_ack`, `projects`,
-`knowledge`, `agents`, `hosts`, `auth`, `events`, `engine`, `forge`) is a module of inherent methods, and helpers more than one area
+`knowledge`, `agents`, `hosts`, `auth`, `events`, `engine`, `forge`, `fleet`) is a module of inherent methods, and helpers more than one area
 uses live in `common.rs`.
+
+**Fleets** (`store/fleet.rs`, `service/fleet.rs`, `http/fleet.rs`): enrolled nodes
+(`fleet_nodes`) claim queued runs (`fleet_runs`, with append-only `fleet_run_events`, capped
+`fleet_run_logs` and sealed `fleet_run_github_tokens`) over `/v1/fleet/*`. A claim mints a
+`run` token; the first session created with it binds the run (`create_session`) and turns it
+`running`. A live run reserves its task: the guarded claim (`claim_locked`) and the
+claimable set refuse every token but the run's own, and a follow-up run's token takes over a
+task an ended run's session still holds. The `fleet-scheduler` job (every 15 s per scope, on
+workers) ends runs whose lease lapsed (`lost`, with a retry in the same transaction) or whose
+deadline passed (`timed_out`), settles each ended run's outcome from its task, and revokes
+ended runs' GitHub tokens; every write is guarded on status and epoch, so workers running it
+together change each run once.
 
 Every store handle is bound to one **scope** (`ScopeId`). A `Storage` (`open_storage`) owns
 the database and hands out the handles; `open_store` returns the handle of the database's

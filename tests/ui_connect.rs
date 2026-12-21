@@ -771,6 +771,7 @@ async fn hostile_labels_and_hosts_are_escaped() {
     let raw = axle::store::NewEnrollment {
         id: axle::domain::EnrollmentId::new(),
         kind: axle::domain::EnrollmentKind::Device,
+        purpose: axle::domain::EnrollmentPurpose::Agent,
         secret_hash: &axle::service::auth::hash("axld_raw-host"),
         user_code_hash: Some(&axle::service::auth::hash("ABCD2345")),
         label: XSS,

@@ -172,6 +172,7 @@ async fn insert(store: &Arc<dyn Store>, project: ProjectId, title: &str, sanctio
 /// Records a `queued` event on an open task at `at`.
 async fn queue(store: &Arc<dyn Store>, task: TaskId, at: OffsetDateTime) {
     let req = TransitionRequest {
+        end_live_run: false,
         task,
         from: vec![TaskStatus::Open],
         to: None,
@@ -242,6 +243,7 @@ async fn transition_held(
         (TaskEventKind::Review, None)
     };
     let req = TransitionRequest {
+        end_live_run: false,
         task,
         from: vec![TaskStatus::Claimed],
         to: Some(status),
@@ -275,6 +277,7 @@ async fn transition_held(
 
 async fn make_planning(store: &Arc<dyn Store>, who: &Resolved, task: TaskId, now: OffsetDateTime) {
     let req = TransitionRequest {
+        end_live_run: false,
         task,
         from: vec![TaskStatus::Claimed],
         to: Some(TaskStatus::Planning),
@@ -747,6 +750,7 @@ store_matrix!(wake_candidates_least_recently_woken_first, |store: Arc<
 /// Cancels the open task `id` through the store.
 async fn cancel_task(store: &Arc<dyn Store>, id: TaskId) {
     let req = TransitionRequest {
+        end_live_run: false,
         task: id,
         from: vec![TaskStatus::Open],
         to: Some(TaskStatus::Cancelled),

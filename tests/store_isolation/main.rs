@@ -97,6 +97,7 @@ impl World {
         a.insert_enrollment(&NewEnrollment {
             id: enrollment,
             kind: EnrollmentKind::Code,
+            purpose: axle::domain::EnrollmentPurpose::Agent,
             secret_hash: "hash-enroll",
             user_code_hash: None,
             label: "laptop",
@@ -194,6 +195,7 @@ impl World {
     /// Any status of A's task to done, as `me`.
     pub fn finish(&self) -> TransitionRequest {
         TransitionRequest {
+            end_live_run: false,
             task: self.task.id,
             from: vec![
                 TaskStatus::Open,

@@ -388,6 +388,7 @@ store_matrix!(sanctioned_tasks_left_to_the_queue, |store: Arc<
     // Sanctioned (Start now, an approval): the wake queue's, not autonomy's.
     env.store
         .transition_task(&axle::store::TransitionRequest {
+            end_live_run: false,
             task: human.id,
             from: vec![TaskStatus::Open],
             to: None,
@@ -803,6 +804,7 @@ store_matrix!(chain_window_reads_entry_into_delivering, |store: Arc<
     // Put it in `delivering` (as a completion with stages does) half an hour ago.
     env.store
         .transition_task(&axle::store::TransitionRequest {
+            end_live_run: false,
             task: t.id,
             from: vec![TaskStatus::Claimed],
             to: Some(TaskStatus::Delivering),

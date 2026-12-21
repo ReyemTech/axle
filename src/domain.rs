@@ -67,6 +67,10 @@ id_type!(
     FindingId,
     /// A standing job: a named, long-lived duty in a project (`store::standing_jobs`).
     StandingJobId,
+    /// A machine enrolled to run tasks headless (`store::fleet`).
+    FleetNodeId,
+    /// One fleet run of a task on a node (`store::fleet`).
+    FleetRunId,
     /// A tenant boundary: every stored row belongs to one scope, and every store handle
     /// runs in one (see `store::Storage`).
     ScopeId
@@ -734,6 +738,38 @@ text_enum!(EnrollmentKind {
     Device => "device",
 });
 
+/// What an enrollment's token is for: an agent machine, or a fleet node (`axl node`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnrollmentPurpose {
+    #[default]
+    Agent,
+    Node,
+}
+
+text_enum!(EnrollmentPurpose {
+    Agent => "agent",
+    Node => "node",
+});
+
+/// What a token may do: an agent machine's (`/mcp` and the agent routes), a fleet node's
+/// (only the node routes under `/v1/fleet`), or one fleet run's (an agent for its own
+/// session, plus its own run's routes; it expires).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenKind {
+    #[default]
+    Agent,
+    Node,
+    Run,
+}
+
+text_enum!(TokenKind {
+    Agent => "agent",
+    Node => "node",
+    Run => "run",
+});
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EnrollmentStatus {
@@ -774,6 +810,7 @@ text_enum!(Billing {
 pub struct Enrollment {
     pub id: EnrollmentId,
     pub kind: EnrollmentKind,
+    pub purpose: EnrollmentPurpose,
     pub label: String,
     pub host: String,
     pub status: EnrollmentStatus,

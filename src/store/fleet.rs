@@ -1,0 +1,334 @@
+//! The `fleet` area: enrolled nodes, the run queue, run events, logs and sealed per-run
+//! GitHub tokens (plan `2026-12-21-fleets-2-run-queue-and-node.md` §5.1). Both backends
+//! implement the same guarded statements; the rules both share live here.
+
+use time::{Duration, OffsetDateTime};
+
+use crate::domain::{FleetNodeId, FleetRunId, ProjectId, SessionId, TaskId, TokenId};
+pub use crate::shared::fleet::{HarnessOffer, LogChunk};
+
+/// How long a claim's lease runs without a heartbeat renewing it.
+pub const RUN_LEASE: Duration = Duration::minutes(2);
+/// A node with no heartbeat for this long is offline.
+pub const NODE_OFFLINE_AFTER: Duration = Duration::seconds(90);
+/// Most log bytes one run keeps.
+pub const LOG_CAP_BYTES: i64 = 2 * 1024 * 1024;
+/// Most bytes of a finished run's log tail kept on its row.
+pub const LOG_TAIL_MAX: usize = 16 * 1024;
+/// A run token outlives its run's deadline by this much (the harness may still be ending).
+pub const RUN_TOKEN_GRACE: Duration = Duration::minutes(15);
+/// The statuses of a live run: it holds its task's reservation.
+pub const RUN_LIVE_STATUSES: [RunStatus; 4] = [
+    RunStatus::Queued,
+    RunStatus::Claimed,
+    RunStatus::Preparing,
+    RunStatus::Running,
+];
+
+macro_rules! words {
+    ($name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum $name { $($variant),+ }
+
+        impl $name {
+            pub fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $text),+ }
+            }
+        }
+
+        impl std::str::FromStr for $name {
+            type Err = String;
+            fn from_str(s: &str) -> Result<Self, String> {
+                match s {
+                    $($text => Ok(Self::$variant),)+
+                    other => Err(format!(concat!("unknown ", stringify!($name), " {:?}"), other)),
+                }
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+    };
+}
+
+words!(NodeStatus {
+    Active => "active",
+    Draining => "draining",
+    Removed => "removed",
+});
+
+words!(RunStatus {
+    Queued => "queued",
+    Claimed => "claimed",
+    Preparing => "preparing",
+    Running => "running",
+    Finished => "finished",
+    Failed => "failed",
+    Lost => "lost",
+    Cancelled => "cancelled",
+    TimedOut => "timed_out",
+});
+
+impl RunStatus {
+    pub fn is_live(self) -> bool {
+        RUN_LIVE_STATUSES.contains(&self)
+    }
+}
+
+words!(RunOutcome {
+    Completed => "completed",
+    PlanSubmitted => "plan_submitted",
+    Blocked => "blocked",
+    Released => "released",
+    NoProgress => "no_progress",
+});
+
+words!(RunPurpose {
+    Plan => "plan",
+    Work => "work",
+    Followup => "followup",
+});
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetNode {
+    pub id: FleetNodeId,
+    pub name: String,
+    pub token_id: TokenId,
+    pub status: NodeStatus,
+    pub capacity: u32,
+    pub labels: Vec<String>,
+    pub harnesses: Vec<HarnessOffer>,
+    /// `sandboxed` or `full`.
+    pub permission_profile: String,
+    pub os: Option<String>,
+    pub arch: Option<String>,
+    pub version: Option<String>,
+    pub last_heartbeat_at: Option<OffsetDateTime>,
+    pub created_at: OffsetDateTime,
+    pub removed_at: Option<OffsetDateTime>,
+}
+
+impl FleetNode {
+    /// A heartbeat within `NODE_OFFLINE_AFTER` of `now`.
+    pub fn online(&self, now: OffsetDateTime) -> bool {
+        self.last_heartbeat_at
+            .is_some_and(|t| now - t < NODE_OFFLINE_AFTER)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetRun {
+    pub id: FleetRunId,
+    pub task_id: TaskId,
+    pub project_id: ProjectId,
+    pub node_id: Option<FleetNodeId>,
+    /// Kept for history: the node's name when it claimed the run.
+    pub node_name: Option<String>,
+    pub slot: Option<u32>,
+    pub session_id: Option<SessionId>,
+    pub harness: String,
+    pub purpose: RunPurpose,
+    pub status: RunStatus,
+    pub outcome: Option<RunOutcome>,
+    pub attempt: u32,
+    pub retry_of: Option<FleetRunId>,
+    pub requested_by: String,
+    pub reason: String,
+    pub max_runtime_minutes: u32,
+    pub max_retries: u32,
+    pub lease_expires_at: Option<OffsetDateTime>,
+    pub lease_epoch: i64,
+    pub deadline_at: Option<OffsetDateTime>,
+    pub queued_at: OffsetDateTime,
+    pub claimed_at: Option<OffsetDateTime>,
+    pub started_at: Option<OffsetDateTime>,
+    pub ended_at: Option<OffsetDateTime>,
+    pub exit_code: Option<i32>,
+    pub branch: Option<String>,
+    pub head_sha: Option<String>,
+    pub summary: Option<String>,
+    pub error: Option<String>,
+    /// The last output lines the node kept (`LOG_TAIL_MAX`), stored with `finish`: what a
+    /// capped log no longer holds.
+    pub log_tail: Option<String>,
+    pub run_token_id: Option<TokenId>,
+    pub log_bytes: i64,
+}
+
+/// A run to queue (`Store::fleet_queue_run`).
+#[derive(Debug, Clone)]
+pub struct NewRun {
+    pub id: FleetRunId,
+    pub task: TaskId,
+    pub harness: String,
+    pub purpose: RunPurpose,
+    pub requested_by: String,
+    /// `manual` in phase 2.
+    pub reason: String,
+    pub max_runtime_minutes: u32,
+    pub max_retries: u32,
+    pub now: OffsetDateTime,
+}
+
+/// Why `fleet_queue_run` queued nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueueRefusal {
+    NoTask,
+    /// The task already has a live run.
+    AlreadyLive(FleetRunId),
+    /// The task is not open, its claim has not lapsed, and no ended run of it holds it.
+    NotEligible(crate::domain::TaskStatus),
+}
+
+/// What a node offers a claim: the harnesses it may run now (signed in, at an accepted
+/// version), and a run token minted by the service (only its hash is stored).
+#[derive(Debug, Clone)]
+pub struct ClaimOffer {
+    pub harnesses: Vec<String>,
+    pub token_id: TokenId,
+    pub token_hash: String,
+    pub now: OffsetDateTime,
+}
+
+/// A node's heartbeat (`Store::fleet_heartbeat`).
+#[derive(Debug, Clone)]
+pub struct HeartbeatReport {
+    pub harnesses: Vec<HarnessOffer>,
+    pub capacity: u32,
+    pub labels: Vec<String>,
+    /// The runs the node runs: `(run, epoch)`.
+    pub active: Vec<(FleetRunId, i64)>,
+    pub version: String,
+    pub os: String,
+    pub arch: String,
+    pub permission_profile: String,
+    /// `Some(true)` drains, `Some(false)` undrains.
+    pub drain: Option<bool>,
+    pub now: OffsetDateTime,
+}
+
+/// What a heartbeat tells the node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeartbeatOutcome {
+    pub drain: bool,
+    /// Listed runs that are no longer this node's live claim at that epoch.
+    pub cancel: Vec<FleetRunId>,
+}
+
+/// What a log upload did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogAppend {
+    pub accepted: u32,
+    /// The run reached its cap: the node stops sending.
+    pub capped: bool,
+}
+
+/// How a run ended, as the node reports it (`Store::fleet_finish`).
+#[derive(Debug, Clone)]
+pub struct RunFinish {
+    pub exit_code: i32,
+    pub summary: Option<String>,
+    pub branch: Option<String>,
+    pub head_sha: Option<String>,
+    pub error: Option<String>,
+    /// The node's last output lines; stored cut to `LOG_TAIL_MAX`.
+    pub log_tail: Option<String>,
+    pub auth_failed: bool,
+    pub now: OffsetDateTime,
+}
+
+impl RunFinish {
+    /// `finished` for a clean exit, else `failed`.
+    pub fn status(&self) -> RunStatus {
+        if self.exit_code == 0 && !self.auth_failed && self.error.is_none() {
+            RunStatus::Finished
+        } else {
+            RunStatus::Failed
+        }
+    }
+}
+
+/// A run `fleet_expire` ended, and the retry it queued in the same transaction.
+#[derive(Debug, Clone)]
+pub struct ExpiredRun {
+    pub run: FleetRun,
+    pub retry: Option<FleetRun>,
+}
+
+/// One run event (append-only).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunEvent {
+    pub id: uuid::Uuid,
+    pub run_id: FleetRunId,
+    pub at: OffsetDateTime,
+    pub kind: String,
+    pub detail: serde_json::Value,
+}
+
+/// One stored log line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunLogLine {
+    pub seq: i64,
+    pub at: OffsetDateTime,
+    pub stream: String,
+    pub text: String,
+}
+
+/// Which runs `fleet_runs` lists, newest first.
+#[derive(Debug, Clone, Default)]
+pub struct RunFilter {
+    pub task: Option<TaskId>,
+    pub live_only: bool,
+    /// Only runs that ended and have no outcome yet: settlements to retry.
+    pub unsettled: bool,
+    pub limit: u32,
+}
+
+/// A sealed per-run GitHub token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunGithubToken {
+    pub id: uuid::Uuid,
+    pub run_id: FleetRunId,
+    pub sealed: String,
+    pub key_id: String,
+    pub expires_at: OffsetDateTime,
+}
+
+/// A run's short id: `run-` plus the last 8 hex digits of its id.
+pub fn run_short(run: FleetRunId) -> String {
+    let hex = run.to_string();
+    format!("run-{}", &hex[hex.len() - 8..])
+}
+
+/// The label of a run token.
+pub fn run_token_label(run: FleetRunId) -> String {
+    format!("fleet {}", run_short(run))
+}
+
+/// The last at most `max` bytes of `text`, starting on a character boundary.
+pub fn tail_of(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut start = text.len() - max;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tails_keep_the_end_on_a_character_boundary() {
+        assert_eq!(tail_of("hello", 10), "hello");
+        assert_eq!(tail_of("hello", 3), "llo");
+        assert_eq!(tail_of("aé", 1), "");
+        assert_eq!(tail_of("aéb", 2), "b");
+    }
+}

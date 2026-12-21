@@ -145,7 +145,8 @@ pub const TABLES: &[TableSpec] = &[
     export!("tokens", key: ["id"], order: "created_at, id", deferred: ["replaced_by"],
         identity: None, columns: [
         "id" => Uuid, "label" => Text, "hash" => Text, "created_at" => Ts,
-        "last_used_at" => Ts, "revoked_at" => Ts, "replaced_by" => Uuid,
+        "last_used_at" => Ts, "revoked_at" => Ts, "replaced_by" => Uuid, "kind" => Text,
+        "expires_at" => Ts,
     ]),
     export!("host_aliases", key: ["token_id", "host"], order: "token_id, host", deferred: [],
         identity: None, columns: [
@@ -787,6 +788,30 @@ pub const TABLES: &[TableSpec] = &[
         decision: Decision::Skipped(
             "the target's own background leader liveness; one row per database, not scope data",
         ),
+    },
+    // Fleets: nodes enroll again on the target and runs are not moved between servers.
+    TableSpec {
+        name: "fleet_nodes",
+        decision: Decision::Skipped("nodes re-enroll on the target with a new node code"),
+    },
+    TableSpec {
+        name: "fleet_runs",
+        decision: Decision::Skipped(
+            "fleet runs are tied to this server's nodes and run tokens; the tasks and PRs \
+             they worked travel",
+        ),
+    },
+    TableSpec {
+        name: "fleet_run_events",
+        decision: Decision::Skipped("the history of fleet runs, which do not travel"),
+    },
+    TableSpec {
+        name: "fleet_run_logs",
+        decision: Decision::Skipped("fleet run logs age out; their runs do not travel"),
+    },
+    TableSpec {
+        name: "fleet_run_github_tokens",
+        decision: Decision::Skipped("sealed short-lived GitHub tokens of fleet runs"),
     },
     TableSpec {
         name: "token_grants",

@@ -38,8 +38,16 @@ const SPANS_BACKFILL_EVERY: std::time::Duration = std::time::Duration::from_secs
 /// Tasks per backfill batch.
 const SPANS_BACKFILL_BATCH: u32 = 200;
 
+/// Ends lapsed and overdue fleet runs, settles them and queues retries
+/// (`service::fleet::FleetService::pass`).
+pub(crate) const FLEET_SCHEDULER: &str = "fleet-scheduler";
+/// How often `FLEET_SCHEDULER` runs.
+const FLEET_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
+/// How often a scheduler prunes fleet logs.
+const FLEET_PRUNE_EVERY: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
 /// Names an extension cannot register.
-pub(crate) const RESERVED: [&str; 10] = [
+pub(crate) const RESERVED: [&str; 11] = [
     HANDOFF,
     SETTINGS_CACHE,
     GITHUB_APP_CHECKS,
@@ -50,6 +58,7 @@ pub(crate) const RESERVED: [&str; 10] = [
     FINDINGS_EMBEDDINGS,
     LIFECYCLE_STALLS,
     TASK_SPANS_BACKFILL,
+    FLEET_SCHEDULER,
 ];
 
 /// The built-in subscribers, registered by `ServerBuilder::new`.
@@ -148,6 +157,50 @@ impl Job for Stalls {
     }
 }
 
+/// Every 15 s per scope, on workers; the writes are guarded on status and epoch, so workers
+/// that run it together change each run once. Logs are pruned at most hourly per scope and
+/// process.
+struct FleetScheduler {
+    prunes: PruneClock,
+}
+
+#[async_trait::async_trait]
+impl Job for FleetScheduler {
+    async fn run(&self, ctx: JobContext) -> Result<(), JobError> {
+        let Some(scope) = ctx.scope else {
+            return Ok(());
+        };
+        let prune = self.prunes.due(scope.id(), std::time::Instant::now());
+        if let Err(e) = crate::http::fleet::service(&scope.state).pass(prune).await {
+            eprintln!("axl: fleet scheduler: {e}");
+        }
+        Ok(())
+    }
+}
+
+/// When each scope last pruned its fleet logs: one job instance serves every scope, so the
+/// hourly interval is kept per scope, not shared.
+#[derive(Default)]
+struct PruneClock {
+    last: std::sync::Mutex<
+        std::collections::HashMap<Option<crate::domain::ScopeId>, std::time::Instant>,
+    >,
+}
+
+impl PruneClock {
+    /// Whether `scope`'s prune is due at `now`; recorded as done when it is.
+    fn due(&self, scope: Option<crate::domain::ScopeId>, now: std::time::Instant) -> bool {
+        let mut last = self.last.lock().unwrap_or_else(|p| p.into_inner());
+        let due = last
+            .get(&scope)
+            .is_none_or(|t| now.duration_since(*t) >= FLEET_PRUNE_EVERY);
+        if due {
+            last.insert(scope, now);
+        }
+        due
+    }
+}
+
 /// Per scope, on workers, in the background: never holds up startup. Each batch's writes
 /// are idempotent, so workers that run it together write each span once; progress is
 /// stored, so a restart resumes.
@@ -220,6 +273,17 @@ pub(crate) async fn startup(state: &AppState) -> Startup {
         JobSpec::every(LIFECYCLE_STALLS, STALLS_EVERY, Arc::new(Stalls))
             .on_workers()
             .per_scope(),
+    );
+    jobs.push(
+        JobSpec::every(
+            FLEET_SCHEDULER,
+            FLEET_EVERY,
+            Arc::new(FleetScheduler {
+                prunes: PruneClock::default(),
+            }),
+        )
+        .on_workers()
+        .per_scope(),
     );
     jobs.push(
         JobSpec::every(
@@ -373,4 +437,24 @@ async fn forge_webhooks(state: &AppState) -> bool {
         }
     );
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_scope_prunes_on_its_own_hour() {
+        let clock = PruneClock::default();
+        let (a, b) = (
+            Some(crate::domain::ScopeId::new()),
+            Some(crate::domain::ScopeId::new()),
+        );
+        let t0 = std::time::Instant::now();
+        assert!(clock.due(a, t0));
+        assert!(clock.due(b, t0), "another scope still prunes");
+        assert!(!clock.due(a, t0 + std::time::Duration::from_secs(60)));
+        assert!(clock.due(a, t0 + FLEET_PRUNE_EVERY));
+        assert!(!clock.due(b, t0 + std::time::Duration::from_secs(60)));
+    }
 }

@@ -243,6 +243,7 @@ impl Env {
     async fn release(&self, task: TaskId) {
         let now = self.now();
         let req = TransitionRequest {
+            end_live_run: false,
             task,
             from: vec![TaskStatus::Claimed],
             to: Some(TaskStatus::Open),
@@ -1808,6 +1809,7 @@ impl Env {
 /// A no-op transition of an open task (keeps it open), to flip `sanctioned`.
 fn release_like(task: TaskId, now: OffsetDateTime) -> TransitionRequest {
     TransitionRequest {
+        end_live_run: false,
         task,
         from: vec![TaskStatus::Open],
         to: None,

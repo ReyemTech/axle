@@ -267,7 +267,9 @@ impl Authenticator for AgentTokenAuth {
             .verify_scoped(token, self.state.clock.now())
             .await
             .map_err(|e| AuthError::new(format!("verifying an agent token: {e}")))?;
-        Ok(verified.map(|(id, scopes)| {
+        // Node tokens act only on the node routes.
+        let verified = verified.filter(|(_, _, kind)| *kind != crate::domain::TokenKind::Node);
+        Ok(verified.map(|(id, scopes, _)| {
             let grants = scopes
                 .into_iter()
                 .map(|s| Grant::new(s.id, Role::Viewer))

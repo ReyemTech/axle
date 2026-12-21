@@ -85,7 +85,7 @@ check "store postgres area" pg=true \
 check "store area without its own tests" pg=false 'shards=[1,2]' \
   "filter=($UNIT | (binary(=store) & test(/^store_[^:]*::/)) | (binary(=store_ship) & test(/^store_[^:]*::/)) | (binary(=store_work) & test(/^store_[^:]*::/)) | (binary(=store) & test(/^store_scope::/)) | (binary(=store) & test(/^pg_rls::/)) | (binary(=store) & test(/^sqlite_scope_lint::/)) | (binary(=store) & test(/^query_count::/))) - ($NOPG)" -- \
   src/store/sqlite/wake_queue.rs
-check "migrations" code=true pg=false 'shards=[1,2]' \
+check "migrations" code=true pg=false 'shards=[1,2,3,4]' \
   "filter=($UNIT | (binary(=store) & test(/^store_[^:]*::/)) | (binary(=store_ship) & test(/^store_[^:]*::/)) | (binary(=store_work) & test(/^store_[^:]*::/)) | (binary(=store) & test(/^migrations::/)) | (binary(=store) & test(/^pg_[^:]*::/)) | (binary(=store) & test(/^sqlite_scope_lint::/)) | (binary(=store) & test(/^query_count::/))) - ($NOPG)" -- \
   migrations/sqlite/202612020000_x.sql
 check "postgres migration" pg=true -- migrations/postgres/202612020000_x.sql

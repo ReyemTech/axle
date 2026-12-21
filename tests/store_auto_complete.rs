@@ -125,6 +125,7 @@ impl Fx {
     fn auto_complete(&self, task: &Task, at: time::OffsetDateTime) -> CompleteRequest {
         CompleteRequest {
             transition: TransitionRequest {
+                end_live_run: false,
                 task: task.id,
                 from: vec![TaskStatus::Claimed],
                 to: Some(TaskStatus::Done),
@@ -162,6 +163,7 @@ impl Fx {
     /// The poller's reopen of `task` as it was read.
     fn reopen(&self, task: &Task, at: time::OffsetDateTime) -> TransitionRequest {
         TransitionRequest {
+            end_live_run: false,
             task: task.id,
             from: vec![TaskStatus::Delivering],
             to: Some(TaskStatus::Claimed),
@@ -433,6 +435,7 @@ impl Fx {
         let t = self
             .store
             .transition_task(&TransitionRequest {
+                end_live_run: false,
                 task: id,
                 from: LIVE.into_iter().chain([TaskStatus::Planning]).collect(),
                 to: Some(to),

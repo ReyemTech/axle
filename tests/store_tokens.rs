@@ -145,8 +145,20 @@ store_matrix!(check_token_reads_and_stamp_moves_forward, |store: Arc<
                 .last_used_at
         }
     };
-    assert_eq!(store.check_token("hash-mac").await.unwrap(), Some(id));
-    assert_eq!(store.check_token("hash-other").await.unwrap(), None);
+    assert_eq!(
+        store
+            .check_token("hash-mac", time::OffsetDateTime::now_utc())
+            .await
+            .unwrap(),
+        Some(id)
+    );
+    assert_eq!(
+        store
+            .check_token("hash-other", time::OffsetDateTime::now_utc())
+            .await
+            .unwrap(),
+        None
+    );
     assert_eq!(last_used().await, None, "checking writes nothing");
 
     let t1 = t0 + Duration::minutes(10);
@@ -159,7 +171,13 @@ store_matrix!(check_token_reads_and_stamp_moves_forward, |store: Arc<
     store.stamp_token_used(TokenId::new(), t1).await.unwrap();
 
     store.revoke_token(id, t1).await.unwrap();
-    assert_eq!(store.check_token("hash-mac").await.unwrap(), None);
+    assert_eq!(
+        store
+            .check_token("hash-mac", time::OffsetDateTime::now_utc())
+            .await
+            .unwrap(),
+        None
+    );
     store
         .stamp_token_used(id, t1 + Duration::minutes(1))
         .await

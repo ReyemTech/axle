@@ -222,6 +222,7 @@ impl Flow {
         let now = self.clock.now();
         self.store
             .transition_task(&TransitionRequest {
+                end_live_run: false,
                 task,
                 from: vec![TaskStatus::Done],
                 to: Some(TaskStatus::Claimed),

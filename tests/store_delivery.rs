@@ -934,6 +934,7 @@ impl Fx {
     ) -> CompleteRequest {
         CompleteRequest {
             transition: TransitionRequest {
+                end_live_run: false,
                 task,
                 from: vec![TaskStatus::Claimed, TaskStatus::Review],
                 to: Some(TaskStatus::Done),
@@ -982,6 +983,7 @@ impl Fx {
     async fn deliver(&self, task: TaskId, at: time::OffsetDateTime) -> Task {
         self.store
             .transition_task(&TransitionRequest {
+                end_live_run: false,
                 task,
                 from: vec![TaskStatus::Delivering],
                 to: Some(TaskStatus::Done),
