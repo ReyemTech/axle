@@ -41,7 +41,10 @@ if [ "$platform" = launchd ]; then
   install -d "$install_root/scripts"
   launcher="$install_root/axle-cargo-sweeper-launcher"
   if [ "${AXLE_CARGO_SWEEPER_LAUNCHD_CHILD:-0}" != 1 ]; then
-    launcher_tmp="$launcher.tmp.$$"
+    launcher_tmp_dir="$(mktemp -d "$install_root/.launcher-build.XXXXXX")"
+    trap 'rm -rf "$launcher_tmp_dir"' EXIT
+    # Keep the output basename stable: Apple clang embeds an LC_UUID derived from it.
+    launcher_tmp="$launcher_tmp_dir/axle-cargo-sweeper-launcher"
     clang -Wall -Wextra -Werror "$repo_root/scripts/cargo-sweeper-launcher.c" -o "$launcher_tmp"
     # Keep the ad-hoc code-signing identifier stable across temporary build paths.
     # macOS Full Disk Access is associated with this code identity, so signing the
@@ -50,9 +53,9 @@ if [ "$platform" = launchd ]; then
     chmod 0755 "$launcher_tmp"
     if ! cmp -s "$launcher_tmp" "$launcher" 2>/dev/null; then
       mv -f "$launcher_tmp" "$launcher"
-    else
-      rm -f "$launcher_tmp"
     fi
+    rm -rf "$launcher_tmp_dir"
+    trap - EXIT
 
     setup_label=com.reyemtech.axle-cargo-sweeper-install
     setup_plist="$install_root/$setup_label.plist"
@@ -120,9 +123,6 @@ EOF
       exit 1
     fi
     if [ "$status_code" != 0 ]; then
-      if grep -q "Full Disk Access setup" "$setup_log" "$setup_err" 2>/dev/null; then
-        open 'x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles' >/dev/null 2>&1 || open -a 'System Settings' >/dev/null 2>&1 || true
-      fi
       cat "$setup_log" "$setup_err" >&2 || true
       echo "The launchd installer child exited with status $status_code. See $setup_log and $setup_err." >&2
       exit "$status_code"
