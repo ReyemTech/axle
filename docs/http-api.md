@@ -1125,15 +1125,17 @@ The bridge reports how its pane driver handled a `ResetRequested` event.
 
 `outcome` is `sent` (`/clear` was typed; the handoff stays resetting until the SessionStart of
 the clear consumes it, or falls back to the human after 2 minutes), `refused` (nothing was
-typed: the pane did not verify or did not go idle) or `failed` (typing failed). `refused` and
+typed: the pane did not verify or did not go idle; a herdr refusal names the status seen,
+e.g. `did not go idle within 30 s (herdr: working)`) or `failed` (typing failed). `refused` and
 `failed` fall back to the human at once, with `detail` (at most 300 characters kept) in the
 handoff's history. `204`; `409` when the handoff is not this session's or not being reset; an
 unknown session is 404, another token's 403.
 
 Just before it types, the bridge sends `"outcome": "ready"` (no state change): `204` while
 the server still wants the reset, `409` once it does not (the owner cancelled the handoff
-meanwhile, or the session started a turn or was woken since the reset began: the handoff is
-then cancelled as outdated and asked again), and then nothing is typed. Every driver command has a deadline (10 seconds, the
+meanwhile, or the session started a turn or was woken since the reset began, or one of its
+subagents finished since the save: the handoff is then cancelled as outdated and asked
+again), and then nothing is typed. Every driver command has a deadline (10 seconds, the
 idle wait 30 seconds more); one that does not finish is killed and counts as a refusal or
 failure.
 

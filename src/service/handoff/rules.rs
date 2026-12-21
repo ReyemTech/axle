@@ -168,14 +168,16 @@ pub fn outdated(
 }
 
 /// Whether a resetting handoff is no longer wanted when the driver is about to type: its
-/// session's turn state changed after the reset began (`reset_at`), or it was woken since
-/// the save.
+/// session's turn state changed after the reset began (`reset_at`), it was woken since the
+/// save, or one of its subagents finished since the save (its result reaches the session
+/// the handoff no longer covers).
 pub fn turned_since_reset(
     reset_at: OffsetDateTime,
     turn_at: Option<OffsetDateTime>,
     wakes_since: u32,
+    subagent_finished: bool,
 ) -> bool {
-    turn_at.is_some_and(|at| at > reset_at) || wakes_since > 0
+    turn_at.is_some_and(|at| at > reset_at) || wakes_since > 0 || subagent_finished
 }
 
 #[cfg(test)]
@@ -367,18 +369,23 @@ mod tests {
     #[test]
     fn turned_since_reset_rules() {
         let later = NOW + Duration::seconds(1);
-        assert!(turned_since_reset(NOW, Some(later), 0), "a new turn");
+        assert!(turned_since_reset(NOW, Some(later), 0, false), "a new turn");
         assert!(
-            !turned_since_reset(NOW, Some(NOW), 0),
+            !turned_since_reset(NOW, Some(NOW), 0, false),
             "the idle that reset it"
         );
         assert!(!turned_since_reset(
             NOW,
             Some(NOW - Duration::seconds(5)),
-            0
+            0,
+            false
         ));
-        assert!(!turned_since_reset(NOW, None, 0));
-        assert!(turned_since_reset(NOW, Some(NOW), 1), "woken since");
+        assert!(!turned_since_reset(NOW, None, 0, false));
+        assert!(turned_since_reset(NOW, Some(NOW), 1, false), "woken since");
+        assert!(
+            turned_since_reset(NOW, None, 0, true),
+            "a subagent finished"
+        );
     }
 
     #[test]

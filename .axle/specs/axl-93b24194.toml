@@ -1,0 +1,29 @@
+# .axle/specs/axl-93b24194.toml: herdr reset with background subagents
+
+[[spec]]
+name = "driver_herdr::working_with_idle_main_turn_is_cleared"
+run = "cargo nextest run -E 'test(/^driver_herdr::working_with_idle_main_turn_is_cleared/)'"
+
+[[spec]]
+name = "driver_herdr::working_with_busy_main_turn_is_refused"
+run = "cargo nextest run -E 'test(/^driver_herdr::working_with_busy_main_turn_is_refused/)'"
+
+[[spec]]
+name = "driver_herdr::working_is_refused_when_subagents_do_not_survive"
+run = "cargo nextest run -E 'test(/^driver_herdr::working_is_refused_when_subagents_do_not_survive/)'"
+
+[[spec]]
+name = "driver_herdr::blocked_is_refused_with_background_ok"
+run = "cargo nextest run -E 'test(/^driver_herdr::blocked_is_refused_with_background_ok/)'"
+
+[[spec]]
+name = "driver_herdr::done_counts_as_idle"
+run = "cargo nextest run -E 'test(/^driver_herdr::done_counts_as_idle/)'"
+
+[[spec]]
+name = "handoff_service::ready_after_a_subagent_finished_asks_again"
+run = "cargo nextest run -E 'test(/^handoff_service::ready_after_a_subagent_finished_asks_again/)'"
+
+[[spec]]
+name = "handoff_service::ready_with_open_subagent_is_still_wanted"
+run = "cargo nextest run -E 'test(/^handoff_service::ready_with_open_subagent_is_still_wanted/)'"

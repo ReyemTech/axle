@@ -18,7 +18,10 @@ use axle::service::handoff::rules::{self, Mode};
 use axle::service::handoff::{Locator, RequestError, ResetReport, SaveError, StartReport, text};
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{Caller, ClaimOutcome, NewTask};
-use axle::store::{AttemptQuery, DelegationDispatch, Handoff, HandoffChange, RuntimeReport, Store};
+use axle::store::{
+    AttemptQuery, DelegationActivity, DelegationDispatch, Handoff, HandoffChange, RuntimeReport,
+    Store,
+};
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
 use tokio::sync::broadcast::Receiver;
@@ -2189,6 +2192,74 @@ store_matrix!(
         }
     }
 );
+
+store_matrix!(ready_after_a_subagent_finished_asks_again, |store: Arc<
+    dyn Store,
+>| async move {
+    // A Claude Code subagent outlives the clear, but one that finished after the save
+    // handed its result to the session the saved handoff no longer covers: the driver
+    // is refused before it types, and the handoff asked again.
+    let env = Env::new(store);
+    let a = env.session().await;
+    env.pane(&a, PaneDriver::Herdr, true).await;
+    env.dispatch(&a).await;
+    let h = env.saved(&a).await;
+    env.turn_ends(&a).await;
+    assert_eq!(env.get(&h).await.state, HandoffState::Resetting);
+    env.advance(Duration::seconds(1));
+    for (start, finish) in [(true, false), (false, true)] {
+        env.store()
+            .delegation_activity(&DelegationActivity {
+                session: a.session.id,
+                harness_agent_id: "sub-1",
+                agent_type: None,
+                tool: None,
+                start,
+                reopen: false,
+                finish,
+                output_path: None,
+                now: env.now(),
+            })
+            .await
+            .unwrap()
+            .expect("attached to the dispatch");
+    }
+    assert!(
+        !env.state
+            .handoff
+            .reset_result(a.session.id, h.id, ResetReport::Ready, None)
+            .await
+            .unwrap()
+    );
+    let got = env.get(&h).await;
+    assert_eq!(got.state, HandoffState::Cancelled);
+    assert_eq!(got.detail.as_deref(), Some(text::OUTDATED));
+    let again = live(&env, &a).await.expect("asked again");
+    assert_ne!(again.id, h.id);
+    assert_eq!(again.state, HandoffState::Requested);
+});
+
+store_matrix!(ready_with_open_subagent_is_still_wanted, |store: Arc<
+    dyn Store,
+>| async move {
+    // A subagent still running (none finished since the save) survives the clear: the
+    // reset goes ahead.
+    let env = Env::new(store);
+    let a = env.session().await;
+    env.pane(&a, PaneDriver::Herdr, true).await;
+    env.dispatch(&a).await;
+    let h = env.saved(&a).await;
+    env.turn_ends(&a).await;
+    env.advance(Duration::seconds(1));
+    assert!(
+        env.state
+            .handoff
+            .reset_result(a.session.id, h.id, ResetReport::Ready, None)
+            .await
+            .unwrap()
+    );
+    assert_eq!(env.get(&h).await.state, HandoffState::Resetting);
+});
 
 store_matrix!(
     ready_accepts_an_idle_report_landing_during_a_tick,

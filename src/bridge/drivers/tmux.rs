@@ -8,8 +8,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use super::{Driver, ResetOutcome, Verify};
-use crate::bridge::session_file::read_turn_at;
-use crate::domain::{PaneDriver, TurnState};
+use crate::domain::PaneDriver;
 
 pub struct Tmux {
     pub bin: PathBuf,
@@ -38,14 +37,7 @@ impl Tmux {
 
     /// Whether the hooks' turn file says idle, settled for `IDLE_SETTLE`.
     fn idle_now(&self) -> bool {
-        let Some(file) = &self.turn_file else {
-            return false;
-        };
-        matches!(
-            read_turn_at(file),
-            Some((TurnState::Idle, Some(at)))
-                if time::OffsetDateTime::now_utc() - at >= crate::shared::protocol::IDLE_SETTLE
-        )
+        super::turn_idle(self.turn_file.as_deref())
     }
 
     /// The pane's process id, as tmux reports it.

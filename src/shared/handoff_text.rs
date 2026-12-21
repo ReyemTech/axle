@@ -4,6 +4,13 @@
 
 use crate::domain::{HandoffTrigger, PaneDriver};
 
+/// Whether subagents of `harness` keep running through a `/clear` and hand back to the fresh
+/// session (Claude Code), so a handoff need not wait for them. Shared: the bridge's pane
+/// driver reads it too.
+pub fn harness_subagents_survive_clear(harness: &str) -> bool {
+    harness == "claude-code"
+}
+
 /// What the agent is asked to do (the `<why>` is per trigger). `subagents_survive_clear`
 /// (Claude Code) asks it to list its running subagents instead of waiting for them: they
 /// keep running through the reset and hand back to the fresh session.
