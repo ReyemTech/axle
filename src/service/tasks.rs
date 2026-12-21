@@ -4132,6 +4132,9 @@ impl TaskService {
             return Err(TaskError::TaskChanged);
         };
         self.after_transition(&done, &req.event, None).await;
+        // This is an explicit human request for work. Use the normal new-task wake path;
+        // `plan_only` ensures the claim writes a plan without starting implementation.
+        self.announce(&done.task, Caller::Human).await;
         Ok(done.task)
     }
 

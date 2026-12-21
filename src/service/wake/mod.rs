@@ -3523,7 +3523,7 @@ pub fn wake_text_ready(
     };
     let id = task.id;
     let next = if trigger == WakeTrigger::NewTask {
-        new_task::next_line(id, &flatten(project, LABEL_CHARS))
+        new_task::next_line(id, &flatten(project, LABEL_CHARS), task.plan_only)
     } else if trigger == WakeTrigger::DependencyReady {
         dependency_next_line(id, ready)
     } else if new_job(trigger) {
@@ -3609,6 +3609,7 @@ pub fn deferred_wake_text_ready(
                     out.push_str(&new_task::next_line(
                         task.id,
                         &flatten(project, LABEL_CHARS),
+                        task.plan_only,
                     ));
                 } else if *trigger == WakeTrigger::DependencyReady {
                     out.push('\n');

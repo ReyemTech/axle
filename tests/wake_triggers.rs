@@ -513,6 +513,37 @@ async fn start_now_routes_and_unticked_does_not() {
     assert_eq!(env.sent().await, 1);
 }
 
+#[tokio::test]
+async fn plan_this_wakes_an_eligible_session_with_plan_only_next_step() {
+    let env = Env::new().await;
+    let planner = env.session_of(PA, "planner").await;
+    env.idle(&planner).await;
+    let task = env.human_task(PA, "plan me", false).await;
+    let task = env.tasks.move_to_backlog(task.id).await.unwrap();
+    assert_eq!(task.status, TaskStatus::Backlog);
+    assert!(!task.sanctioned);
+
+    let planned = env.tasks.plan_this(task.id).await.unwrap();
+
+    assert!(planned.sanctioned);
+    assert!(planned.plan_only);
+    assert_eq!(env.reserved_task(&planner).await, Some(task.id));
+    assert_eq!(env.woken(&planner, WakeTrigger::NewTask).await, 1);
+    let bodies = env.inbox_bodies(&planner, "[axl wake]").await;
+    assert_eq!(bodies.len(), 1);
+    assert!(
+        bodies[0].contains("Plan requested for task"),
+        "{}",
+        bodies[0]
+    );
+    assert!(bodies[0].contains("to write the plan"), "{}", bodies[0]);
+    assert!(
+        bodies[0].contains("do not start implementation"),
+        "{}",
+        bodies[0]
+    );
+}
+
 // ---------------------------------------------------------------- the covering rule
 
 #[tokio::test]
