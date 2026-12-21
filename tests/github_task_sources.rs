@@ -600,3 +600,25 @@ async fn any_trigger_imports_only_issues_opened_since_the_binding_was_saved() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn any_trigger_reconcile_lists_only_issues_since_the_cutoff() {
+    let stub = GithubStub::start().await;
+    let mut new = issue_with(22, "I_22", &[], "open");
+    new["created_at"] = json!("2026-12-17T09:00:00Z");
+    stub.get(
+        "/repos/acme/web/issues?state=open&since=2026-12-17T09:00:00Z&per_page=100&page=1",
+        vec![StubResponse::ok(json!([new.clone()]))],
+    );
+    stub.get("/repos/acme/web/issues/22", vec![StubResponse::ok(new)]);
+    let (adapter, store, _db, _) =
+        source_adapter(&stub, "any", r#"{"repo":"acme/web"}"#, true).await;
+    assert_eq!(adapter.reconcile().await.unwrap(), 1);
+    assert!(
+        store
+            .get_external_ref("github", "github.com", "I_22")
+            .await
+            .unwrap()
+            .is_some()
+    );
+}

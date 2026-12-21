@@ -914,10 +914,34 @@ impl GithubClient {
     /// Lists current Issues for a bounded reconciliation run. Reconciliation fails closed
     /// when pagination is malformed, skips a page, or exceeds the cap.
     pub async fn list_issues(&self, repo: &RepoRef) -> Result<Vec<GithubIssue>, GhError> {
+        self.list_issues_where(repo, "state=all").await
+    }
+
+    /// `list_issues` for open Issues updated at or after `since` (GitHub's `since` filter),
+    /// so a scan for recently opened Issues does not page through the whole history.
+    pub async fn list_open_issues_since(
+        &self,
+        repo: &RepoRef,
+        since: OffsetDateTime,
+    ) -> Result<Vec<GithubIssue>, GhError> {
+        let since = since
+            .replace_nanosecond(0)
+            .unwrap_or(since)
+            .format(&time::format_description::well_known::Rfc3339)
+            .map_err(|_| GhError::Decode)?;
+        self.list_issues_where(repo, &format!("state=open&since={since}"))
+            .await
+    }
+
+    async fn list_issues_where(
+        &self,
+        repo: &RepoRef,
+        query: &str,
+    ) -> Result<Vec<GithubIssue>, GhError> {
         let mut page = 1;
         let mut issues = Vec::new();
         for index in 0..MAX_TASK_SOURCE_PAGES {
-            let path = format!("/issues?state=all&per_page=100&page={page}");
+            let path = format!("/issues?{query}&per_page=100&page={page}");
             let Fetched::Fresh {
                 body, next_page, ..
             } = self.get_fresh::<Vec<GithubIssue>>(repo, &path).await?

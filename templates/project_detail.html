@@ -119,7 +119,7 @@
   <form class="stack" method="post" action="/ui/projects/{{ p.id }}/sources">
     {% call ui::csrf(token) %}{% endcall %}
     <label>Repository <input name="repo" value="{{ sources.repo }}" placeholder="owner/repository" required></label>
-    <label>Intake mode <select name="mode"><option value="label" {% if sources.trigger == "label" %}selected{% endif %}>Issue label</option><option value="project_status" {% if sources.trigger == "project_status" %}selected{% endif %}>Projects v2 status</option></select></label>
+    <label>Intake mode <select name="mode"><option value="label" {% if sources.trigger == "label" %}selected{% endif %}>Issue label</option><option value="project_status" {% if sources.trigger == "project_status" %}selected{% endif %}>Projects v2 status</option><option value="any" {% if sources.trigger == "any" %}selected{% endif %}>Every new issue</option></select></label>
     <label>Intake label <input name="label" value="{{ sources.label }}"></label>
     <label>Projects v2 project node ID <input name="project_node_id" value="{{ sources.project_node_id }}"></label>
     <label>Status field <input name="status_field" value="{{ sources.status_field }}"></label>
