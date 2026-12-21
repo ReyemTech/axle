@@ -4171,14 +4171,15 @@ impl Store for MeteredStore {
     async fn apply_config_snapshot(
         &self,
         snapshot: &ConfigSnapshotWrite,
+        replaces: Option<uuid::Uuid>,
         supersede: Option<&str>,
         changes: &[PendingChangeWrite],
-    ) -> StoreResult<ConfigSnapshot> {
+    ) -> StoreResult<Option<ConfigSnapshot>> {
         let out = self
             .timed(
                 "apply_config_snapshot",
                 self.inner
-                    .apply_config_snapshot(snapshot, supersede, changes),
+                    .apply_config_snapshot(snapshot, replaces, supersede, changes),
             )
             .await;
         self.clear_settings();

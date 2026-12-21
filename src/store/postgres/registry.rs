@@ -33,11 +33,21 @@ impl PostgresStore {
     pub(super) async fn apply_config_snapshot(
         &self,
         snapshot: &ConfigSnapshotWrite,
+        replaces: Option<uuid::Uuid>,
         supersede: Option<&str>,
         changes: &[PendingChangeWrite],
-    ) -> StoreResult<ConfigSnapshot> {
+    ) -> StoreResult<Option<ConfigSnapshot>> {
         let x = snapshot;
         let mut tx = self.db.write().await?;
+        if x.state == "applied" {
+            // One writer per scope at a time: the live row read here stays live.
+            super::common::scope_lock(&mut tx, super::common::CONFIG_LOCK).await?;
+            let live: Option<Uuid> = sqlx::query_scalar("SELECT id FROM config_snapshots WHERE scope_id = axl_current_scope() AND state = 'applied' AND project_id IS NOT DISTINCT FROM $1 AND path = $2 ORDER BY created_at DESC, id DESC LIMIT 1")
+                .bind(x.project_id).bind(&x.path).fetch_optional(&mut *tx).await?;
+            if live != replaces {
+                return Ok(None);
+            }
+        }
         sqlx::query("INSERT INTO config_snapshots(scope_id,id,project_id,source_id,commit_sha,path,blob_sha,parsed_json,errors,state,created_at) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
             .bind(x.id).bind(x.project_id).bind(x.source_id).bind(&x.commit_sha).bind(&x.path).bind(&x.blob_sha).bind(&x.parsed_json).bind(&x.errors).bind(&x.state).bind(x.created_at).execute(&mut *tx).await?;
         if let Some(blob) = &x.blob_sha {
@@ -53,7 +63,7 @@ impl PostgresStore {
                 .bind(c.id).bind(&c.kind).bind(&c.subject).bind(&c.from_value).bind(&c.to_value).bind(c.snapshot_id).bind(c.created_at).execute(&mut *tx).await?;
         }
         tx.commit().await?;
-        Ok(ConfigSnapshot {
+        Ok(Some(ConfigSnapshot {
             id: x.id,
             project_id: x.project_id,
             source_id: x.source_id,
@@ -64,7 +74,7 @@ impl PostgresStore {
             errors: x.errors.clone(),
             state: x.state.clone(),
             created_at: x.created_at,
-        })
+        }))
     }
     pub(super) async fn live_config_snapshots(&self) -> StoreResult<Vec<ConfigSnapshot>> {
         use sqlx::Row;

@@ -349,3 +349,60 @@ store_matrix!(
         assert_eq!((live.len(), live[0].commit_sha.as_str()), (1, "r1"));
     }
 );
+
+store_matrix!(an_applied_snapshot_has_one_race_winner, |store: Arc<
+    dyn Store,
+>| async move {
+    let snap = |commit: &str| axle::store::ConfigSnapshotWrite {
+        id: uuid::Uuid::now_v7(),
+        project_id: None,
+        source_id: None,
+        commit_sha: commit.into(),
+        path: "axle.toml".into(),
+        blob_sha: None,
+        parsed_json: Some(json!({"settings": {}, "lock": []})),
+        errors: json!([]),
+        state: "applied".into(),
+        created_at: NOW,
+    };
+    let pending = |snapshot: &axle::store::ConfigSnapshotWrite| axle::store::PendingChangeWrite {
+        id: uuid::Uuid::now_v7(),
+        kind: "setting".into(),
+        subject: "workspace/review.max_rounds".into(),
+        from_value: None,
+        to_value: Some(json!(3)),
+        snapshot_id: Some(snapshot.id),
+        created_at: NOW,
+    };
+    // Two writers both computed against "nothing live": only the first is written.
+    let (a, b) = (snap("a"), snap("b"));
+    let first = store
+        .apply_config_snapshot(&a, None, Some("workspace/"), &[pending(&a)])
+        .await
+        .unwrap();
+    assert_eq!(first.map(|s| s.id), Some(a.id));
+    let lost = store
+        .apply_config_snapshot(&b, None, Some("workspace/"), &[pending(&b)])
+        .await
+        .unwrap();
+    assert!(lost.is_none());
+    let open = store.open_pending_changes().await.unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].snapshot_id, Some(a.id));
+    // Recomputed against the winner, it is written and supersedes the winner's change.
+    let c = snap("c");
+    assert!(
+        store
+            .apply_config_snapshot(&c, Some(a.id), Some("workspace/"), &[pending(&c)])
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let open = store.open_pending_changes().await.unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].snapshot_id, Some(c.id));
+    assert_eq!(
+        store.live_config_snapshots().await.unwrap()[0].commit_sha,
+        "c"
+    );
+});

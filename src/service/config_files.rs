@@ -20,7 +20,8 @@ use crate::settings::{
     ConfigFile, FileLayer, FileLayers, ParsedConfig, SettingScope, parse_config, spec,
 };
 use crate::store::{
-    ConfigBlobWrite, ConfigSnapshot, ConfigSnapshotWrite, PendingChangeWrite, Store, StoreResult,
+    ConfigBlobWrite, ConfigSnapshot, ConfigSnapshotWrite, PendingChangeWrite, Store, StoreError,
+    StoreResult,
 };
 
 /// A snapshot in force.
@@ -98,13 +99,31 @@ fn layer_name(project: Option<ProjectId>) -> String {
     project.map_or_else(|| "workspace".to_string(), |p| p.to_string())
 }
 
+/// How often [`apply`] recomputes after another writer changed the live snapshot first.
+const ATTEMPTS: usize = 5;
+
 /// Checks `f` and stores it as a snapshot (see the module docs). The caller publishes
-/// `SettingsChanged` when the outcome is `Applied`.
+/// `SettingsChanged` when the outcome is `Applied`. Two applies of the same file never both
+/// compare against the same live snapshot: the loser recomputes against the winner's.
 pub async fn apply(
     store: &dyn Store,
     now: OffsetDateTime,
     f: &FetchedFile<'_>,
 ) -> StoreResult<Applied> {
+    for _ in 0..ATTEMPTS {
+        if let Some(out) = attempt(store, now, f).await? {
+            return Ok(out);
+        }
+    }
+    Err(StoreError::LockTimedOut)
+}
+
+/// One [`apply`]; `None` when the live snapshot changed meanwhile.
+async fn attempt(
+    store: &dyn Store,
+    now: OffsetDateTime,
+    f: &FetchedFile<'_>,
+) -> StoreResult<Option<Applied>> {
     let file = if f.project.is_some() {
         ConfigFile::Repo
     } else {
@@ -126,7 +145,7 @@ pub async fn apply(
     };
     if prev.is_some_and(|s| s.blob_sha.as_deref() == Some(f.blob_sha) && trusted_then(s) == trusted)
     {
-        return Ok(Applied::Unchanged);
+        return Ok(Some(Applied::Unchanged));
     }
     store
         .put_config_blob(&ConfigBlobWrite {
@@ -155,11 +174,12 @@ pub async fn apply(
         Ok(p) => p,
         Err(errors) => {
             store
-                .apply_config_snapshot(&snapshot(REFUSED, None, json!(errors)), None, &[])
+                .apply_config_snapshot(&snapshot(REFUSED, None, json!(errors)), None, None, &[])
                 .await?;
-            return Ok(Applied::Refused(errors));
+            return Ok(Some(Applied::Refused(errors)));
         }
     };
+    let replaces = prev.map(|s| s.id);
     let prev = prev.map(layer_of).unwrap_or_default();
     // (kind, key, from, to) of each change that waits for the owner.
     let mut pending: Vec<(&str, String, Option<Value>, Option<Value>)> = Vec::new();
@@ -210,12 +230,12 @@ pub async fn apply(
         })
         .collect();
     // This file replaces every change an older one of the same layer still asks for.
-    store
-        .apply_config_snapshot(&s, Some(&format!("{layer}/")), &changes)
+    let written = store
+        .apply_config_snapshot(&s, replaces, Some(&format!("{layer}/")), &changes)
         .await?;
-    Ok(Applied::Applied {
+    Ok(written.map(|_| Applied::Applied {
         pending: changes.len(),
-    })
+    }))
 }
 
 /// The checks a value passes on the Settings page beyond its shape: `work.schedules` may

@@ -37,11 +37,20 @@ impl SqliteStore {
     pub(super) async fn apply_config_snapshot(
         &self,
         snapshot: &ConfigSnapshotWrite,
+        replaces: Option<uuid::Uuid>,
         supersede: Option<&str>,
         changes: &[PendingChangeWrite],
-    ) -> StoreResult<ConfigSnapshot> {
+    ) -> StoreResult<Option<ConfigSnapshot>> {
         let x = snapshot;
         let mut tx = self.db.write().await?;
+        if x.state == "applied" {
+            // BEGIN IMMEDIATE holds the one write lock: the live row read here stays live.
+            let live: Option<String> = sqlx::query_scalar("SELECT id FROM config_snapshots WHERE scope_id = ?1 AND state = 'applied' AND project_id IS ?2 AND path = ?3 ORDER BY created_at DESC, id DESC LIMIT 1")
+                .bind(self.db.scope()).bind(x.project_id.map(|v| v.to_string())).bind(&x.path).fetch_optional(&mut *tx).await?;
+            if live != replaces.map(|v| v.to_string()) {
+                return Ok(None);
+            }
+        }
         sqlx::query("INSERT INTO config_snapshots(scope_id,id,project_id,source_id,commit_sha,path,blob_sha,parsed_json,errors,state,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)")
             .bind(self.db.scope()).bind(x.id.to_string()).bind(x.project_id.map(|v| v.to_string())).bind(x.source_id.map(|v| v.to_string()))
             .bind(&x.commit_sha).bind(&x.path).bind(&x.blob_sha).bind(x.parsed_json.as_ref().map(serde_json::Value::to_string))
@@ -59,7 +68,7 @@ impl SqliteStore {
                 .bind(self.db.scope()).bind(c.id.to_string()).bind(&c.kind).bind(&c.subject).bind(c.from_value.as_ref().map(serde_json::Value::to_string)).bind(c.to_value.as_ref().map(serde_json::Value::to_string)).bind(c.snapshot_id.map(|v| v.to_string())).bind(ts::enc(c.created_at)).execute(&mut *tx).await?;
         }
         tx.commit().await?;
-        Ok(ConfigSnapshot {
+        Ok(Some(ConfigSnapshot {
             id: x.id,
             project_id: x.project_id,
             source_id: x.source_id,
@@ -70,7 +79,7 @@ impl SqliteStore {
             errors: x.errors.clone(),
             state: x.state.clone(),
             created_at: x.created_at,
-        })
+        }))
     }
     pub(super) async fn live_config_snapshots(&self) -> StoreResult<Vec<ConfigSnapshot>> {
         use sqlx::Row;
