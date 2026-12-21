@@ -3033,6 +3033,32 @@ pub trait Store: Send + Sync {
         state: Option<&str>,
         now: OffsetDateTime,
     ) -> StoreResult<Option<ExtensionRegistry>>;
+    /// Binds the scope's workspace config repo, or changes the binding. A new repo or
+    /// branch starts its sync state afresh; the same one keeps it.
+    async fn put_config_binding(&self, binding: &ConfigBindingWrite) -> StoreResult<ConfigBinding>;
+    /// The scope's workspace config repo, if one is bound.
+    async fn get_config_binding(&self) -> StoreResult<Option<ConfigBinding>>;
+    /// A push of `commit` to `branch` of `repo` (`owner/repo`, any case): when it is the
+    /// bound repo and branch, `commit` becomes the pending commit. Whether it was.
+    async fn queue_config_sync(
+        &self,
+        repo: &str,
+        branch: &str,
+        commit: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// Records a sync of the binding of repository `repo_id`: `synced` (when it read a
+    /// commit) and `error` (`None` clears it). The pending commit is cleared only while it is
+    /// still `seen`, so a push that lands during the sync stays queued. Whether the binding
+    /// still names that repository.
+    async fn finish_config_sync(
+        &self,
+        repo_id: i64,
+        seen: Option<&str>,
+        synced: Option<&str>,
+        error: Option<&str>,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
     async fn put_extension_approval(&self, approval: &ExtensionApprovalWrite) -> StoreResult<()>;
     async fn extension_approvals(
         &self,

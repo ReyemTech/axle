@@ -3243,6 +3243,34 @@ impl Store for PostgresStore {
     ) -> StoreResult<Option<ExtensionRegistry>> {
         PostgresStore::update_extension_registry(self, id, commit_sha, state, now).await
     }
+    async fn put_config_binding(
+        &self,
+        x: &super::ConfigBindingWrite,
+    ) -> StoreResult<super::ConfigBinding> {
+        PostgresStore::put_config_binding(self, x).await
+    }
+    async fn get_config_binding(&self) -> StoreResult<Option<super::ConfigBinding>> {
+        PostgresStore::get_config_binding(self).await
+    }
+    async fn queue_config_sync(
+        &self,
+        repo: &str,
+        branch: &str,
+        commit: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        PostgresStore::queue_config_sync(self, repo, branch, commit, now).await
+    }
+    async fn finish_config_sync(
+        &self,
+        repo_id: i64,
+        seen: Option<&str>,
+        synced: Option<&str>,
+        error: Option<&str>,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        PostgresStore::finish_config_sync(self, repo_id, seen, synced, error, now).await
+    }
     async fn put_extension_approval(&self, x: &ExtensionApprovalWrite) -> StoreResult<()> {
         PostgresStore::put_extension_approval(self, x).await
     }

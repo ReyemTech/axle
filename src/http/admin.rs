@@ -15,6 +15,8 @@
 //! - `/v1/admin/github*`: GitHub credentials for `axl github` (`super::forge_admin`).
 //! - `/v1/admin/registry*`: extension registries for `axl registry`
 //!   (`super::registry_admin`), behind the same `github` grant.
+//! - `/v1/admin/config*`: the workspace config repo for `axl config bind|status|sync`
+//!   (`super::config_admin`), behind the same `github` grant.
 //!
 //! A grant carries its purpose: a `move` grant opens every owner route, a `host-rename`
 //! grant only the rename, a `backup` grant only the backup and a `github` grant only the
@@ -343,6 +345,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         ));
     let github = super::forge_admin::routes()
         .merge(super::registry_admin::routes())
+        .merge(super::config_admin::routes())
         .route_layer(middleware::from_fn_with_state(state, require_github_owner));
     Router::new()
         .route("/admin/grant/start", post(grant_start))

@@ -1,0 +1,298 @@
+//! The workspace config repo: the binding's store rules and `service::config_sync` against a
+//! stub GitHub, on both stores. A push queues a sync, an unchanged blob is a no-op, a bad
+//! file (or a bad `axle-registry.toml` beside it) is refused whole and the last good layer
+//! stays, and gated keys wait as pending changes.
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use axle::delivery::engine::github::{GithubForge, GithubForgeOptions};
+use axle::delivery::github::credentials::StaticToken;
+use axle::service::config_sync::ConfigSyncService;
+use axle::service::settings;
+use axle::settings::Source;
+use axle::store::{ConfigBindingWrite, Store};
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use serde_json::{Value, json};
+use time::macros::datetime;
+
+const NOW: time::OffsetDateTime = datetime!(2026-12-21 9:00 UTC);
+
+fn sha(c: char) -> String {
+    c.to_string().repeat(40)
+}
+
+/// The stub repo: the branch head and, per commit, its files.
+#[derive(Default)]
+struct Repo {
+    head: String,
+    files: HashMap<(String, String), String>,
+}
+
+type Shared = Arc<Mutex<Repo>>;
+
+async fn stub(repo: Shared) -> String {
+    async fn info() -> Json<Value> {
+        Json(json!({ "id": 7, "full_name": "Acme/Workspace", "default_branch": "main" }))
+    }
+    async fn commits(State(r): State<Shared>) -> Json<Value> {
+        Json(json!([{ "sha": r.lock().unwrap().head }]))
+    }
+    async fn contents(
+        State(r): State<Shared>,
+        Path((_, _, path)): Path<(String, String, String)>,
+        axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>,
+    ) -> Response {
+        let key = (q.get("ref").cloned().unwrap_or_default(), path);
+        match r.lock().unwrap().files.get(&key) {
+            Some(text) => Json(json!({
+                // The blob SHA follows the content, as git's does.
+                "sha": format!("{:x}", text.len() * 31 + text.bytes().map(usize::from).sum::<usize>()),
+                "encoding": "base64",
+                "size": text.len(),
+                "content": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, text),
+            }))
+            .into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+    let app = Router::new()
+        .route("/repos/{o}/{r}", get(info))
+        .route("/repos/{o}/{r}/commits", get(commits))
+        .route("/repos/{o}/{r}/contents/{*path}", get(contents))
+        .with_state(repo);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+
+async fn service(store: Arc<dyn Store>, repo: Shared) -> ConfigSyncService {
+    let clock = Arc::new(axle::clock::TestClock::new(NOW));
+    let forge = GithubForge::new(
+        stub(repo).await,
+        Arc::new(StaticToken(None)),
+        clock.clone(),
+        GithubForgeOptions {
+            concurrency: 2,
+            budget_percent: None,
+        },
+    );
+    ConfigSyncService::new(store, clock, Arc::new(forge))
+}
+
+/// Makes `commit` the head, holding `axle.toml` and, when given, `axle-registry.toml`.
+fn push(repo: &Shared, commit: &str, toml: &str, registry: Option<&str>) {
+    let mut r = repo.lock().unwrap();
+    r.head = commit.to_string();
+    r.files
+        .insert((commit.into(), "axle.toml".into()), toml.to_string());
+    if let Some(reg) = registry {
+        r.files.insert(
+            (commit.into(), "axle-registry.toml".into()),
+            reg.to_string(),
+        );
+    }
+}
+
+async fn effective(store: &dyn Store, key: &str) -> (Value, Source) {
+    let e = settings::effective(store, None).await.unwrap();
+    let e = e.get(key).unwrap();
+    (e.value.clone(), e.source)
+}
+
+store_matrix!(
+    binding_queue_and_finish,
+    |store: Arc<dyn Store>| async move {
+        let s = store.as_ref();
+        assert_eq!(s.get_config_binding().await.unwrap(), None);
+        assert!(
+            !s.queue_config_sync("acme/ws", "main", &sha('a'), NOW)
+                .await
+                .unwrap()
+        );
+        let write = |repo_id, branch: &str| ConfigBindingWrite {
+            repo_id,
+            repo: "acme/ws".into(),
+            branch: branch.into(),
+            trust_merges: false,
+            now: NOW,
+        };
+        let b = s.put_config_binding(&write(7, "main")).await.unwrap();
+        assert_eq!((b.repo_id, b.branch.as_str()), (7, "main"));
+        assert!(!b.trust_merges);
+        assert_eq!(b.pending_commit, None);
+        // Another branch or repo is not queued; the bound one is, in any case.
+        assert!(
+            !s.queue_config_sync("acme/ws", "dev", &sha('a'), NOW)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !s.queue_config_sync("acme/other", "main", &sha('a'), NOW)
+                .await
+                .unwrap()
+        );
+        assert!(
+            s.queue_config_sync("Acme/WS", "main", &sha('a'), NOW)
+                .await
+                .unwrap()
+        );
+        // A push that lands during a sync stays queued.
+        s.queue_config_sync("acme/ws", "main", &sha('b'), NOW)
+            .await
+            .unwrap();
+        assert!(
+            s.finish_config_sync(7, Some(&sha('a')), Some(&sha('a')), None, NOW)
+                .await
+                .unwrap()
+        );
+        let b = s.get_config_binding().await.unwrap().unwrap();
+        assert_eq!(b.pending_commit, Some(sha('b')));
+        assert_eq!(b.synced_commit, Some(sha('a')));
+        assert_eq!(b.synced_at, Some(NOW));
+        // A failure keeps the synced commit and the queue; the next good sync clears the error.
+        s.finish_config_sync(7, None, None, Some("boom"), NOW)
+            .await
+            .unwrap();
+        let b = s.get_config_binding().await.unwrap().unwrap();
+        assert_eq!(
+            (
+                b.pending_commit.as_deref(),
+                b.synced_commit.as_deref(),
+                b.last_error.as_deref()
+            ),
+            (
+                Some(sha('b').as_str()),
+                Some(sha('a').as_str()),
+                Some("boom")
+            )
+        );
+        s.finish_config_sync(7, Some(&sha('b')), Some(&sha('b')), None, NOW)
+            .await
+            .unwrap();
+        let b = s.get_config_binding().await.unwrap().unwrap();
+        assert_eq!((b.pending_commit, b.last_error), (None, None));
+        // An old repo id finds nothing.
+        assert!(
+            !s.finish_config_sync(6, None, None, None, NOW)
+                .await
+                .unwrap()
+        );
+        // Re-binding the same repo keeps the sync state; another branch starts afresh.
+        let mut trusted = write(7, "main");
+        trusted.trust_merges = true;
+        let b = s.put_config_binding(&trusted).await.unwrap();
+        assert!(b.trust_merges);
+        assert_eq!(b.synced_commit, Some(sha('b')));
+        let b = s.put_config_binding(&write(7, "dev")).await.unwrap();
+        assert_eq!((b.synced_commit, b.synced_at), (None, None));
+    }
+);
+
+store_matrix!(
+    sync_applies_refuses_and_noops,
+    |store: Arc<dyn Store>| async move {
+        let repo: Shared = Arc::default();
+        let svc = service(store.clone(), repo.clone()).await;
+        let s = store.as_ref();
+        push(
+            &repo,
+            &sha('a'),
+            "version = 1\n[settings]\nwork.stall_minutes = 45\nreview.max_rounds = 7\n",
+            None,
+        );
+        // Binding reads the repo's id and default branch, then syncs once.
+        let status = svc.bind("acme/workspace", None, false).await.unwrap();
+        let b = status.binding.unwrap();
+        assert_eq!(
+            (b.repo_id, b.repo.as_str(), b.branch.as_str()),
+            (7, "acme/workspace", "main")
+        );
+        assert_eq!(b.synced_commit, Some(sha('a')));
+        assert_eq!(status.live_commit, Some(sha('a')));
+        // The ungated key applies; the gated one waits for the owner.
+        assert_eq!(
+            effective(s, "work.stall_minutes").await,
+            (json!(45), Source::WorkspaceRepo)
+        );
+        assert_ne!(effective(s, "review.max_rounds").await.0, json!(7));
+        assert_eq!(status.pending_changes, 1);
+
+        // The same blob at a new commit is a no-op.
+        push(
+            &repo,
+            &sha('b'),
+            "version = 1\n[settings]\nwork.stall_minutes = 45\nreview.max_rounds = 7\n",
+            None,
+        );
+        assert_eq!(svc.sync().await.unwrap().outcome, "unchanged");
+
+        // A malformed file is refused whole; the last good layer stays.
+        push(
+            &repo,
+            &sha('c'),
+            "version = 1\n[settings]\nwork.stall_minutes = \"x\"\n",
+            None,
+        );
+        let out = svc.sync().await.unwrap();
+        assert_eq!(out.outcome, "refused");
+        assert!(!out.errors.is_empty());
+        let b = s.get_config_binding().await.unwrap().unwrap();
+        assert_eq!(b.synced_commit, Some(sha('c')));
+        assert!(b.last_error.is_some());
+        assert_eq!(svc.status().await.unwrap().live_commit, Some(sha('a')));
+        assert_eq!(effective(s, "work.stall_minutes").await.0, json!(45));
+
+        // A bad registry index beside a good axle.toml refuses the commit too.
+        push(
+            &repo,
+            &sha('d'),
+            "version = 1\n[settings]\nwork.stall_minutes = 50\n",
+            Some("version = 2\n"),
+        );
+        let out = svc.sync().await.unwrap();
+        assert_eq!(out.outcome, "refused");
+        assert!(out.errors[0].starts_with("axle-registry.toml: "), "{out:?}");
+        assert_eq!(effective(s, "work.stall_minutes").await.0, json!(45));
+
+        // A pushed commit is read by the next tick, and leaves the queue.
+        push(
+            &repo,
+            &sha('e'),
+            "version = 1\n[settings]\nwork.stall_minutes = 50\n",
+            Some("version = 1\n"),
+        );
+        assert_eq!(svc.tick(false).await.unwrap(), None);
+        assert!(
+            s.queue_config_sync("acme/workspace", "main", &sha('e'), NOW)
+                .await
+                .unwrap()
+        );
+        let out = svc.tick(false).await.unwrap().unwrap();
+        assert_eq!(
+            (out.commit.as_str(), out.outcome),
+            (sha('e').as_str(), "applied")
+        );
+        let b = s.get_config_binding().await.unwrap().unwrap();
+        assert_eq!((b.pending_commit, b.last_error), (None, None));
+        assert_eq!(effective(s, "work.stall_minutes").await.0, json!(50));
+        let live = s.live_config_snapshots().await.unwrap();
+        assert!(
+            live.iter()
+                .any(|x| x.path == "axle-registry.toml" && x.commit_sha == sha('e'))
+        );
+        // Removing gated review.max_rounds from the file replaced its pending change.
+        assert_eq!(svc.status().await.unwrap().pending_changes, 0);
+
+        // A missing axle.toml keeps the layer and says why.
+        repo.lock().unwrap().head = sha('f');
+        let out = svc.sync().await.unwrap();
+        assert_eq!(out.outcome, "refused");
+        assert_eq!(out.errors, vec!["axle.toml not found".to_string()]);
+        assert_eq!(effective(s, "work.stall_minutes").await.0, json!(50));
+    }
+);

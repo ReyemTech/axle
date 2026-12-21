@@ -3,6 +3,7 @@
 
 pub mod admin;
 pub mod backup;
+pub mod config_admin;
 pub mod delivery;
 pub mod embeddings_admin;
 pub mod engine;
@@ -687,6 +688,21 @@ impl AppState {
                                         service.run_refresh(term, bus).await;
                                     }
                                 })
+                            },
+                            {
+                                // The workspace config repo's sync: pushed commits, and the
+                                // hourly (or, without healthy webhooks, reconcile) re-read.
+                                let sync = Arc::new(
+                                    crate::service::config_sync::ConfigSyncService::new(
+                                        state.store.clone(),
+                                        state.clock.clone(),
+                                        Arc::new(registry_admin::read_forge(&state)),
+                                    )
+                                    .with_events(state.bus.clone()),
+                                );
+                                let every =
+                                    state.config.engine_reconcile.min(state.config.github.poll);
+                                Box::pin(sync.run(term.clone(), every))
                             },
                             Box::pin(async move {
                                 if run_engine && let Some(engine) = Engine::from_state(&state) {

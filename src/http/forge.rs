@@ -386,7 +386,7 @@ async fn apply_in_scope(
                         host,
                     );
                     let mut imported = 0;
-                    for hint in hints {
+                    for hint in &hints {
                         let source_hint = match hint {
                             WebhookHint::Issue(number) => Some(SourceHint {
                                 host: host.to_string(),
@@ -417,7 +417,25 @@ async fn apply_in_scope(
                 } else {
                     0
                 };
-                if !r.tracked && patched.patched == 0 && source_count == 0 {
+                // A push to the bound config repo's branch queues its sync (the binding row
+                // is the queue; the leader's config sync reads it).
+                let mut config_queued = false;
+                if delivery.event == "push"
+                    && let Some(branch) = hints.iter().find_map(|h| match h {
+                        WebhookHint::Branch(b) => Some(b),
+                        _ => None,
+                    })
+                    && let Some(after) = hints.iter().find_map(|h| match h {
+                        WebhookHint::Head(c) => Some(c),
+                        _ => None,
+                    })
+                {
+                    config_queued = t
+                        .store
+                        .queue_config_sync(&repo.path, branch, after, now)
+                        .await?;
+                }
+                if !r.tracked && patched.patched == 0 && source_count == 0 && !config_queued {
                     break 'decide (WebhookOutcome::Ignored, 0);
                 }
                 t.bus

@@ -3222,6 +3222,34 @@ impl Store for SqliteStore {
     ) -> StoreResult<Option<ExtensionRegistry>> {
         SqliteStore::update_extension_registry(self, id, commit_sha, state, now).await
     }
+    async fn put_config_binding(
+        &self,
+        x: &super::ConfigBindingWrite,
+    ) -> StoreResult<super::ConfigBinding> {
+        SqliteStore::put_config_binding(self, x).await
+    }
+    async fn get_config_binding(&self) -> StoreResult<Option<super::ConfigBinding>> {
+        SqliteStore::get_config_binding(self).await
+    }
+    async fn queue_config_sync(
+        &self,
+        repo: &str,
+        branch: &str,
+        commit: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        SqliteStore::queue_config_sync(self, repo, branch, commit, now).await
+    }
+    async fn finish_config_sync(
+        &self,
+        repo_id: i64,
+        seen: Option<&str>,
+        synced: Option<&str>,
+        error: Option<&str>,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        SqliteStore::finish_config_sync(self, repo_id, seen, synced, error, now).await
+    }
     async fn put_extension_approval(&self, x: &ExtensionApprovalWrite) -> StoreResult<()> {
         SqliteStore::put_extension_approval(self, x).await
     }

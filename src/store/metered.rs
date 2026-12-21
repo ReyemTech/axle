@@ -4565,6 +4565,42 @@ impl Store for MeteredStore {
         )
         .await
     }
+    async fn put_config_binding(&self, x: &ConfigBindingWrite) -> StoreResult<ConfigBinding> {
+        self.timed("put_config_binding", self.inner.put_config_binding(x))
+            .await
+    }
+    async fn get_config_binding(&self) -> StoreResult<Option<ConfigBinding>> {
+        self.timed("get_config_binding", self.inner.get_config_binding())
+            .await
+    }
+    async fn queue_config_sync(
+        &self,
+        repo: &str,
+        branch: &str,
+        commit: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "queue_config_sync",
+            self.inner.queue_config_sync(repo, branch, commit, now),
+        )
+        .await
+    }
+    async fn finish_config_sync(
+        &self,
+        repo_id: i64,
+        seen: Option<&str>,
+        synced: Option<&str>,
+        error: Option<&str>,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "finish_config_sync",
+            self.inner
+                .finish_config_sync(repo_id, seen, synced, error, now),
+        )
+        .await
+    }
     async fn put_extension_approval(&self, x: &ExtensionApprovalWrite) -> StoreResult<()> {
         self.timed(
             "put_extension_approval",

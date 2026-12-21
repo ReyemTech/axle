@@ -7,6 +7,8 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+#[path = "../config_sync.rs"]
+mod config_sync;
 #[path = "../events.rs"]
 mod events;
 #[path = "../handoff_service.rs"]

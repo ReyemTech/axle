@@ -69,6 +69,40 @@ pub struct PendingChange {
     pub created_at: OffsetDateTime,
 }
 
+/// The scope's workspace config repo as the owner binds it (`axl config bind`).
+#[derive(Debug, Clone)]
+pub struct ConfigBindingWrite {
+    /// The forge's numeric repository id.
+    pub repo_id: i64,
+    /// `owner/repo`, lower case.
+    pub repo: String,
+    pub branch: String,
+    /// Gated keys and locks from this repo apply without a pending change.
+    pub trust_merges: bool,
+    pub now: OffsetDateTime,
+}
+
+/// The scope's workspace config repo and its sync state.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct ConfigBinding {
+    pub repo_id: i64,
+    pub repo: String,
+    pub branch: String,
+    pub trust_merges: bool,
+    /// A pushed commit no sync has read yet.
+    pub pending_commit: Option<String>,
+    /// The commit the last finished sync read.
+    pub synced_commit: Option<String>,
+    /// Why the last sync failed or refused the file; `None` after a good one.
+    pub last_error: Option<String>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub synced_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
+}
+
 #[derive(Debug, Clone)]
 pub struct ExtensionRegistryWrite {
     pub id: Uuid,

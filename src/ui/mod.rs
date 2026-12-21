@@ -25,6 +25,7 @@ pub mod capabilities;
 pub mod chat;
 mod checks;
 pub mod components;
+pub mod config_repo;
 pub mod connect;
 pub mod delivery;
 mod engine;
@@ -1078,6 +1079,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/admin/health", get(admin_health::health_page))
         .route("/ui/settings", get(settings::settings_page))
         .route("/ui/settings/context", get(agent_context::page))
+        .route("/ui/settings/config-repo", get(config_repo::page))
         .route(
             "/ui/capabilities",
             get(capabilities::page).post(capabilities::save),

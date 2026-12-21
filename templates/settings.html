@@ -8,6 +8,7 @@
 {% endcall %}
 <p class="settings-capability-link">Maintain declared agent capability profiles: <a href="/ui/capabilities">Agent profiles</a>.</p>
 <p class="settings-capability-link">Inspect instruction layers and session previews: <a href="/ui/settings/context?scope={{ scope }}">Agent context</a>.</p>
+<p class="settings-capability-link">See the workspace config repo and its sync status: <a href="/ui/settings/config-repo">Config repo</a>.</p>
 <div class="settings-bar">
   <p class="settings-editing">Editing: {% if let Some((_, name)) = project %}<strong>{{ name }}</strong>{% else %}<strong>Your defaults</strong>{% endif %}<span class="muted"> · change scope in the top bar</span></p>
   <form class="list-search" method="get" action="/ui/settings" role="search" hx-boost="false">

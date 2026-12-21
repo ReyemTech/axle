@@ -621,6 +621,12 @@ pub const TABLES: &[TableSpec] = &[
         ),
     },
     TableSpec {
+        name: "config_bindings",
+        decision: Decision::Skipped(
+            "the workspace config repo is bound again on the target server, which reads it fresh",
+        ),
+    },
+    TableSpec {
         name: "config_blobs",
         decision: Decision::Skipped(
             "content-addressed config blobs are re-fetched with their registry snapshots",
