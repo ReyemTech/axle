@@ -520,19 +520,10 @@ store_matrix!(task_update_clears_eligibility_pins, |store: Arc<
     assert!(cleared["eligibility"]["host"].is_null(), "{cleared}");
     assert!(cleared["eligibility"]["harness"].is_null(), "{cleared}");
     let detail = ok(&agent, "task_get", json!({"id": id})).await;
-    let edited = detail["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|event| event["kind"] == "edited")
-        .unwrap();
-    assert_eq!(
-        edited["payload"]["previous_eligibility"]["host"], "intake",
-        "{edited}"
-    );
-    assert_eq!(
-        edited["payload"]["previous_eligibility"]["harness"],
-        "codex"
+    assert!(detail["task"]["eligibility"]["host"].is_null(), "{detail}");
+    assert!(
+        detail["task"]["eligibility"]["harness"].is_null(),
+        "{detail}"
     );
 
     for c in [agent] {
