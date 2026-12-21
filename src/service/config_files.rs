@@ -53,6 +53,20 @@ pub enum Applied {
     Applied { pending: usize },
 }
 
+/// Validate a config file with the server's registered setting metadata and project-aware
+/// references. This is the side-effect-free path used by `axl config validate` and sync.
+pub async fn validate(
+    store: &dyn Store,
+    project: Option<ProjectId>,
+    file: ConfigFile,
+    text: &str,
+) -> StoreResult<Result<ParsedConfig, Vec<String>>> {
+    match parse_config(file, text) {
+        Ok(parsed) => check_references(store, project, parsed).await,
+        Err(errors) => Ok(Err(errors)),
+    }
+}
+
 /// The file layers that apply to `project` (the workspace's alone for `None`).
 pub fn file_layers(live: &[ConfigSnapshot], project: Option<ProjectId>) -> FileLayers {
     let find = |p: Option<ProjectId>| {
@@ -166,10 +180,7 @@ async fn attempt(
         state: state.to_string(),
         created_at: now,
     };
-    let parsed = match parse_config(file, f.text) {
-        Ok(p) => check_references(store, f.project, p).await?,
-        Err(errors) => Err(errors),
-    };
+    let parsed = validate(store, f.project, file, f.text).await?;
     let parsed = match parsed {
         Ok(p) => p,
         Err(errors) => {

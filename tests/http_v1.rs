@@ -2386,6 +2386,31 @@ async fn settings_are_readable_with_a_token_and_never_writable() {
     assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
 }
 
+#[tokio::test]
+async fn config_validate_uses_registered_server_keys() {
+    let app = app().await;
+    let token = app.token().await;
+    let (status, body) = app
+        .post(
+            &token,
+            "/v1/config/validate",
+            json!({ "file": "workspace", "text": "version = 1\n[settings]\nreview.max_rounds = 4\n" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["valid"], true);
+    let (status, body) = app
+        .post(
+            &token,
+            "/v1/config/validate",
+            json!({ "file": "workspace", "text": "version = 1\n[settings]\nnot.a.setting = true\n" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["valid"], false);
+    assert!(!body["errors"].as_array().unwrap().is_empty());
+}
+
 /// `POST /v1/activity` (every `axl hook` event): a heartbeat that counts as activity, so a
 /// session working without Axle tool calls keeps its leases past the idle cap, and the
 /// delegation reports it carries.

@@ -498,6 +498,20 @@ The optional project directory is resolved before session creation, and the laun
 the TUI in that same directory. Other options are forwarded. See
 [OpenCode: start a wakeable chat](harnesses/opencode.md#start-a-wakeable-chat).
 
+## `axl config validate`
+
+Validate a local workspace or project config file using the setting registry on the connected
+Axle server:
+
+```sh
+axl config validate [path]
+```
+
+With no path, `axle.toml` in the current directory is checked. A file named `config.toml`
+is checked as `.axle/config.toml`. The command needs this machine's agent token (`axl login`).
+Validation checks registered setting names and values and project-specific references; it
+does not write a snapshot or change settings.
+
 ## `axl check`
 
 ```text

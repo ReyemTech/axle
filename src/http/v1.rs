@@ -72,6 +72,7 @@ pub fn routes() -> Router<AppState> {
         .route("/review-local", get(review_local))
         .route("/scopes", get(super::scope::list))
         .route("/settings", get(settings_get))
+        .route("/config/validate", post(config_validate))
         .route("/autonomy", get(autonomy_get))
         .route("/token/revoke", post(revoke_self))
         .route("/reservations/check", post(reservations_check))
@@ -804,6 +805,59 @@ async fn settings_get(
         }),
         "settings": effective.to_json(),
     })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ConfigValidateRequest {
+    /// `workspace` validates `axle.toml`; `repo` validates `.axle/config.toml`.
+    file: String,
+    text: String,
+    #[serde(default)]
+    project: Option<String>,
+}
+
+/// Validate a config file using the server's registry of setting keys and references.
+async fn config_validate(
+    State(state): State<AppState>,
+    Json(req): Json<ConfigValidateRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let file = match req.file.as_str() {
+        "workspace" => crate::settings::ConfigFile::Workspace,
+        "repo" => crate::settings::ConfigFile::Repo,
+        _ => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "unknown config file kind",
+            ));
+        }
+    };
+    let project = match req.project.as_deref().map(str::trim) {
+        Some(key) if !key.is_empty() => Some(
+            state
+                .store
+                .get_project_by_key(key)
+                .await
+                .map_err(ApiError::internal)?
+                .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown project"))?,
+        ),
+        _ => None,
+    };
+    let parsed = crate::service::config_files::validate(
+        &*state.store,
+        project.as_ref().map(|p| p.id),
+        file,
+        &req.text,
+    )
+    .await
+    .map_err(ApiError::internal)?;
+    match parsed {
+        Ok(parsed) => Ok(Json(
+            serde_json::json!({ "valid": true, "settings": parsed.settings, "lock": parsed.lock }),
+        )),
+        Err(errors) => Ok(Json(
+            serde_json::json!({ "valid": false, "errors": errors }),
+        )),
+    }
 }
 
 /// What autonomy does and why not, per project (`?project=<key>` for one): the mode, its
