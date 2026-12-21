@@ -5438,8 +5438,8 @@ impl TaskService {
     }
 
     /// A sanctioned task given back (`open` again) is placed again, or queued, never to the
-    /// session that created or released it, nor to an agent that asked for it from another
-    /// project (as `place_queued` does: `WakeService::exclusion`).
+    /// session that created it (until it is unblocked) or released it since, nor to an agent
+    /// that asked for it from another project (as `place_queued` does: `WakeService::exclusion`).
     async fn reroute(&self, task: &Task) {
         if task.sanctioned && task.status == TaskStatus::Open {
             self.route_queued(task, WakeTrigger::Queue).await;

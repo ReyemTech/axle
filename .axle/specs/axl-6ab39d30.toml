@@ -1,0 +1,17 @@
+# .axle/specs/axl-6ab39d30.toml: wake the creating session when its own blocked step opens up
+
+[[spec]]
+name = "unblocked-task-wakes-its-creator"
+run = "cargo nextest run -E 'test(/^wake_new_task::unblocked_task_wakes_its_creator/)'"
+
+[[spec]]
+name = "releaser-stays-excluded-after-an-earlier-unblock"
+run = "cargo nextest run -E 'test(/^wake_new_task::releaser_stays_excluded_after_an_earlier_unblock/)'"
+
+[[spec]]
+name = "creation-still-skips-the-creator"
+run = "cargo nextest run -E 'test(/^wake_new_task::the_creators_own_session_is_not_woken/)'"
+
+[[spec]]
+name = "never-blocked-queued-task-skips-its-creator"
+run = "cargo nextest run -E 'test(/^wake_new_task::same_project_self_created_task_goes_to_a_sibling_session/)'"

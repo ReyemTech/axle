@@ -1960,6 +1960,107 @@ store_matrix!(cross_project_creator_agent_stays_excluded, |store: Arc<
     assert_eq!(ex.agent, Some(asker.agent.id));
 });
 
+/// The creator holds a sanctioned parent and a step `a`, queues step `b` blocked by `a`, and
+/// blocks the parent while its steps run (a session holding a claim is not given new work);
+/// only the router acts (`work.wake_on_new_task` is off). Returns `(a, b)`.
+async fn blocked_step(env: &Env, creator: &Resolved) -> (Task, Task) {
+    env.setting(PA, "work.wake_on_new_task", serde_json::json!(false))
+        .await;
+    let parent = env
+        .create(
+            Caller::Human,
+            PA,
+            NewTask {
+                title: "parent".into(),
+                start_now: true,
+                requires_plan: Some(false),
+                ..NewTask::default()
+            },
+        )
+        .await;
+    let a = env.human_task(PA, "step a").await;
+    for t in [&parent, &a] {
+        assert!(matches!(
+            env.tasks.claim(creator, t.id).await.unwrap(),
+            ClaimOutcome::Claimed(_)
+        ));
+    }
+    let b = env
+        .create(
+            Caller::Agent(creator),
+            PA,
+            NewTask {
+                title: "step b".into(),
+                parent_id: Some(parent.id),
+                blocked_by: vec![a.id],
+                ..NewTask::default()
+            },
+        )
+        .await;
+    assert!(b.sanctioned);
+    env.tasks
+        .block_with(
+            creator,
+            parent.id,
+            axle::service::tasks::BlockInput {
+                reason: Some("steps running".into()),
+                waiting_on: None,
+                unblock: None,
+                until: None,
+            },
+        )
+        .await
+        .unwrap();
+    (a, b)
+}
+
+async fn reserved(env: &Env, s: &Resolved) -> Option<TaskId> {
+    env.store
+        .get_session(s.session.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .wake_task_id
+}
+
+store_matrix!(
+    unblocked_task_wakes_its_creator,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let creator = env.session_of(PA, "h").await;
+        let (a, b) = blocked_step(&env, &creator).await;
+        // Still blocked: the creator's own session is excluded, as at creation.
+        let ex = env.wake.exclusion(&b).await.unwrap();
+        assert_eq!(ex.sessions, vec![creator.session.id]);
+        finish(&env, &creator, a.id).await;
+        env.idle(&creator).await;
+        env.wake.place_queued().await.unwrap();
+        assert_eq!(reserved(&env, &creator).await, Some(b.id));
+        assert_eq!(env.wake.place_queued().await.unwrap(), 0);
+    }
+);
+
+store_matrix!(
+    releaser_stays_excluded_after_an_earlier_unblock,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let creator = env.session_of(PA, "h").await;
+        let (a, b) = blocked_step(&env, &creator).await;
+        finish(&env, &creator, a.id).await;
+        assert!(matches!(
+            env.tasks.claim(&creator, b.id).await.unwrap(),
+            ClaimOutcome::Claimed(_)
+        ));
+        env.tasks.release(&creator, b.id, None).await.unwrap();
+        let b = env.store.get_task(b.id).await.unwrap().unwrap();
+        let ex = env.wake.exclusion(&b).await.unwrap();
+        assert_eq!(ex.sessions, vec![creator.session.id]);
+        env.idle(&creator).await;
+        env.wake.place_queued().await.unwrap();
+        assert_eq!(reserved(&env, &creator).await, None);
+    }
+);
+
 // ---------------------------------------------------------------- claiming at the limit
 
 store_matrix!(claim_next_over_the_limit_warns_by_default, |store: Arc<

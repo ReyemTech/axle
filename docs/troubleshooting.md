@@ -108,7 +108,7 @@ session in the task's projects was passed over:
 | `other_project` (a `local/…` hint) | Live sessions on the same host registered under another project, usually `local/<host>/…` because the checkout has no git remote the project matches. | Fix the checkout's remote or `axl project` mapping, then restart those sessions. |
 | `no_wake_channel` | The session cannot be woken (see above). | Fix its wake channel; it still claims by pull. |
 | `filtered` | The task's host or harness filter excludes it. | Clear or change the filter. |
-| `creator_session` / `creator_agent` | It created or released the task, or its agent asked for it from another project. | Expected; another session takes it. |
+| `creator_session` / `creator_agent` | It created or released the task, or its agent asked for it from another project. Creating it does not count once the task has been unblocked, nor does a release before that. | Expected; another session takes it. |
 | `subscription_held` | Its account is at `work.autonomy_limit_percent`. | Wait for the window, or raise the limit. |
 | `capped`, `gave_up` | Over its wake caps, or a wake for this task already failed there. | Wait; the ticker retries capped sessions. |
 | `turn_unknown` | The session never reported a turn. | Send it any prompt. |
