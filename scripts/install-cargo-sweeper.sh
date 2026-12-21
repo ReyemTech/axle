@@ -3,6 +3,11 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "$0")/.." && pwd -P)"
+git_common_dir="$(git -C "$repo_root" rev-parse --git-common-dir)"
+if [[ "$git_common_dir" != /* ]]; then
+  git_common_dir="$repo_root/$git_common_dir"
+fi
+worktrees_dir="$(cd "$git_common_dir/.." && pwd -P)/.worktrees"
 install_root="$HOME/.local/libexec/axle-cargo-sweeper"
 cargo_config="$HOME/.cargo/config.toml"
 cache_root="${AXLE_CARGO_CACHE_ROOT:-${XDG_CACHE_HOME:-$HOME/.cache}/axle/cargo}"
@@ -38,7 +43,7 @@ EOF
 # Keep host-specific paths out of the systemd and launchd unit syntax. Bash's %q quoting
 # makes the generated user-owned launcher safe when cache or checkout paths contain spaces.
 cache_root_quoted="$(printf '%q' "$cache_root")"
-worktrees_quoted="$(printf '%q' "$repo_root/.worktrees")"
+worktrees_quoted="$(printf '%q' "$worktrees_dir")"
 sweeper_quoted="$(printf '%q' "$install_root/scripts/sweep-cargo-cache.sh")"
 cat >"$install_root/run-sweeper.sh" <<EOF
 #!/usr/bin/env bash
@@ -50,7 +55,7 @@ EOF
 chmod 0755 "$install_root/run-sweeper.sh"
 
 # Confirm the exact installed script is safe before loading its scheduler.
-AXLE_CARGO_CACHE_ROOT="$cache_root" AXLE_WORKTREES_DIR="$repo_root/.worktrees" \
+AXLE_CARGO_CACHE_ROOT="$cache_root" AXLE_WORKTREES_DIR="$worktrees_dir" \
   "$install_root/scripts/sweep-cargo-cache.sh" --dry-run
 
 case "$platform" in
