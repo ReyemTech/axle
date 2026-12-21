@@ -2531,8 +2531,25 @@ pub async fn save_section(
             crate::settings::check(scope, spec.key, &value)
                 .map_err(|e| write_error(SettingsError::Invalid(e)))
         });
-        let value = match checked {
-            Ok((_, value)) => value,
+        // The instructions editor holds the scope's own layer, not the effective value.
+        let current = match spec.kind {
+            Kind::Instructions => json!(own_layer(e, scope)),
+            _ => e.value.clone(),
+        };
+        // Checked here, before any key of the section is written, not only inside `set`.
+        let checked = match checked {
+            Ok((_, value)) if value != current => {
+                settings::check_jobs(&*state.store, scope, spec.key, &value)
+                    .await
+                    .map_err(write_error)
+                    .map(|()| Some(value))
+            }
+            Ok(_) => Ok(None),
+            Err(e) => Err(e),
+        };
+        match checked {
+            Ok(Some(value)) => writes.push((spec.key, value)),
+            Ok(None) => {}
             Err(UiError::Invalid(why)) => {
                 let echo = Echo {
                     section,
@@ -2545,14 +2562,6 @@ pub async fn save_section(
                 return page_with(&state, &session, raw, None, Some(echo)).await;
             }
             Err(e) => return Err(e),
-        };
-        // The instructions editor holds the scope's own layer, not the effective value.
-        let current = match spec.kind {
-            Kind::Instructions => json!(own_layer(e, scope)),
-            _ => e.value.clone(),
-        };
-        if value != current {
-            writes.push((spec.key, value));
         }
     }
     for (key, value) in writes {

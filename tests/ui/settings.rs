@@ -2438,6 +2438,45 @@ async fn schedule_form_picks_a_standing_job() {
     assert!(value["triage"].get("job").is_none(), "{value}");
 }
 
+/// A section save whose schedule names a job the project does not have is refused whole,
+/// before any key is written: the form comes back as typed and quiet hours stay unset.
+#[tokio::test]
+async fn a_section_save_with_an_unknown_job_saves_nothing() {
+    const KEY: &str = "work.schedules";
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let id = infra.agent.project_id.unwrap();
+    let project = id.to_string();
+    let f = |name: &str| format!("{KEY}:s0:{name}");
+    let pairs = [
+        ("scope".to_string(), project.as_str()),
+        ("section".to_string(), "work"),
+        ("work.quiet_hours:ranges".to_string(), "22:00-07:00"),
+        (f("name"), "triage"),
+        (f("title"), "Triage new issues"),
+        (f("when"), "daily 09:00"),
+        (f("if_open"), "skip"),
+        (f("priority"), "normal"),
+        (f("job"), "Nope"),
+    ];
+    let pairs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    let r = app
+        .post_form("/ui/settings/section", Some(&cookie), &form(&csrf, &pairs))
+        .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+    assert!(
+        r.body.contains("which this project does not have"),
+        "{}",
+        r.body
+    );
+    assert!(r.body.contains("22:00-07:00"), "the form keeps its input");
+    let scope = SettingScope::Project(id);
+    assert_eq!(stored(&app, scope, "work.quiet_hours").await, None);
+    assert_eq!(stored(&app, scope, KEY).await, None);
+}
+
 /// The schedule form: "Repeats" picks a preset (with its weekday, day and time) or the
 /// advanced cron field; the save composes `when` from them and keeps every other field;
 /// a bad cron is refused; each group shows its next run, which the preview recomputes.

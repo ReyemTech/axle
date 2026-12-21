@@ -142,8 +142,8 @@ pub async fn set_if(
 
 /// `work.schedules` may name only standing jobs of its project, so only in a project's
 /// settings. (A job deleted later leaves the name; the ticker then creates the task with no
-/// job.)
-async fn check_jobs(
+/// job.) `set` checks it too; a form that saves several keys calls it before writing any.
+pub async fn check_jobs(
     store: &dyn Store,
     scope: SettingScope,
     key: &'static str,
