@@ -542,14 +542,16 @@ of these (below).
 | CI turns failing on the task's PR, once per head commit ([GitHub source](delivery.md#github)) | The owner session (or one idle session of the owner's agent), outside the peer-wake budget. |
 | A sanctioned task is released or force-released | Routed again, or queued. A lease that runs out is placed by the ticker. |
 | A task a blocked task waits on (`waiting_on`) reaches the stage the wait needs | The blocked task goes back to its live owner, who is woken (`dependency_ready`): now if idle, else when its turn ends. The prompt's `Next:` line names the blocker, its stage and the version it was released as. An owner whose session ended gets the task back `open`, announced as a new task. |
-| A task's last `blocked-by` blocker is satisfied | Announced as a new task. A sanctioned one nobody was woken for is routed through the queue (`queued`), placed on the next idle session. |
+| A task's last `blocked-by` blocker is satisfied | Announced as a new task. A sanctioned one nobody was woken for is routed through the queue (`queued`), placed on the next idle session, which may be the session that created it. |
 | Project-wide mail (`send_message` to a project) | Nobody. Read at the next turn. |
 
 **Who a queued task is never routed to.** The queue, a released sanctioned task and an
 approved work request never go to the session that created the task or last released it.
 They also never go to the creator's agent when it asked from another project (a work
 request, or a home project other than the task's). An agent's task for its own project can
-go to another session of the same agent.
+go to another session of the same agent. Both session exclusions end once the task is
+unblocked: a step a session queued behind its own work goes back to that session. A release
+after that excludes the releaser again.
 
 **When nobody is woken.** A routable task that woke and reserved nobody (no session woken
 now, none given a pending wake) records a `not_routed` event once per routing episode. Its

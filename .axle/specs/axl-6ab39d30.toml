@@ -3,12 +3,10 @@
 [[spec]]
 name = "unblocked-task-wakes-its-creator"
 run = "cargo nextest run -E 'test(/^wake_new_task::unblocked_task_wakes_its_creator/)'"
-expect = "fail"
 
 [[spec]]
 name = "releaser-stays-excluded-after-an-earlier-unblock"
 run = "cargo nextest run -E 'test(/^wake_new_task::releaser_stays_excluded_after_an_earlier_unblock/)'"
-expect = "fail"
 
 [[spec]]
 name = "creation-still-skips-the-creator"

@@ -2410,8 +2410,8 @@ impl WakeService {
     }
 
     /// Routes queued tasks in FIFO order (`WakeTrigger::Queue`), never to the session that
-    /// created or last released the task, nor to the agent that asked for it from another
-    /// project (see [`Self::exclusion`]). Returns how many were routed. Does nothing while wake-ups are
+    /// created the task (until it is unblocked) or released it since, nor to the agent that
+    /// asked for it from another project (see [`Self::exclusion`]). Returns how many were routed. Does nothing while wake-ups are
     /// paused, and passes over (without logging) tasks whose project is in its quiet hours:
     /// they were logged `skipped` when they queued, and the ticker places them once the
     /// hours end.

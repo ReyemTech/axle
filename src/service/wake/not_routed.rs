@@ -29,7 +29,9 @@ const MAX_SCOPE_KEYS: usize = 4;
 /// Who a routed task is never offered to. The creator's agent only when it asked across
 /// projects (a work request, `request_depth > 0`, or its home project is not the task's);
 /// otherwise just the session that created it and the session that last released it, so a
-/// task an agent made for its own project can go to that agent's other sessions.
+/// task an agent made for its own project can go to that agent's other sessions. Both session
+/// exclusions end once the task is unblocked: a blocked step its creator queued is that
+/// session's own next step. A release after the latest unblock excludes the releaser again.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Exclusion {
     pub agent: Option<AgentId>,
@@ -257,6 +259,13 @@ impl WakeService {
     /// Who `task` is never routed to (see [`Exclusion`]).
     pub async fn exclusion(&self, task: &Task) -> StoreResult<Exclusion> {
         let mut out = Exclusion::default();
+        // Ids are v7 UUIDs, so they order events even when the clock ties `at`.
+        let unblocked = self
+            .store
+            .task_events_page(task.id, Some(TaskEventKind::Unblocked), None, 1)
+            .await?
+            .first()
+            .map(|e| e.id);
         if let Actor::Agent(agent, session) = task.created_by {
             let home = self
                 .store
@@ -265,7 +274,7 @@ impl WakeService {
                 .and_then(|a| a.project_id);
             if task.request_depth > 0 || home != Some(task.project_id) {
                 out.agent = Some(survivor(&*self.store, agent).await?);
-            } else {
+            } else if unblocked.is_none() {
                 out.sessions.push(session);
             }
         }
@@ -275,6 +284,7 @@ impl WakeService {
             .task_events_page(task.id, Some(TaskEventKind::Released), None, 1)
             .await?
             .first()
+            && unblocked.is_none_or(|u| e.id > u)
             && let Actor::Agent(_, session) = e.actor
             && !out.sessions.contains(&session)
         {
