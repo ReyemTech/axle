@@ -871,8 +871,9 @@ A card is one of:
   **Request changes** inline and a link to the full plan, and under the plan "Planned on
   &lt;model&gt;" (the model the agent reported, see `work.planning_model`) or "Model not
   reported", a flag only. A plan with [acceptance specs](specs.md) shows them below as an
-  **Acceptance specs** table (spec, given, when, then, check command), marked as
-  agent-written. When the plan offers paths (the
+  **Acceptance specs** list, marked as agent-written: each spec's name, then its labelled
+  Given, When, Then and Check command lines (a table where there is room, as on the task
+  page). When the plan offers paths (the
   agent's `options`, or lettered options in the plan such as `A)`, `Option A:` or a
   `| **A** | … |` table row, 2 to 4 of them; see
   [`task_propose_plan`](mcp-tools.md#task_propose_plan)), each path is a primary

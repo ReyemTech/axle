@@ -3328,6 +3328,21 @@ async fn a_plan_card_shows_the_acceptance_specs() {
         ]
     );
     assert!(!page.body.contains("<script>alert(1)"));
+
+    // The hooks app.css stacks each spec by in a narrow card: the name's class and each
+    // cell's label (`.plan-specs` is the size container).
+    let row =
+        Selector::parse(".need-card[data-need=plan] .plan-specs .spec-table tbody tr").unwrap();
+    let html = page.html();
+    let first = html.select(&row).next().unwrap();
+    let name = Selector::parse("th.spec-name").unwrap();
+    assert_eq!(first.select(&name).count(), 1);
+    let td = Selector::parse("td").unwrap();
+    let labels: Vec<_> = first
+        .select(&td)
+        .map(|c| c.value().attr("data-label").unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(labels, ["Given", "When", "Then", "Check command"]);
 }
 
 /// A task `by` claimed and then blocked, waiting on `on`.

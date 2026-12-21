@@ -1163,10 +1163,24 @@ p.peer-frame { margin: 0; }
 .need-plan { max-height: 8.6em; overflow: hidden; font-size: 12.5px; color: var(--muted); }
 .need-plan h3, .need-plan h4, .need-plan h5, .need-plan h6 { margin: 4px 0 2px; font-size: 12.5px; color: var(--muted); }
 .need-plan pre { padding: 4px 6px; }
-.plan-specs { margin-top: 8px; }
-.spec-table caption { text-align: left; font-weight: 600; font-size: 12.5px; padding-bottom: 2px; }
-.spec-table th, .spec-table td { white-space: normal; overflow-wrap: anywhere; vertical-align: top; }
-.spec-table tbody th.mono { font: 12.5px var(--mono); min-width: 0; }
+/* A size container, so the table never widens its card and narrow cards stack each spec.
+   `.usage-table.spec-table` outranks the later `.usage-table` cell rules (nowrap, padding). */
+.plan-specs { margin-top: 8px; container-type: inline-size; }
+.usage-table.spec-table caption { text-align: left; font-weight: 600; font-size: 12.5px; padding-bottom: 2px; }
+.usage-table.spec-table th, .usage-table.spec-table td { white-space: normal; overflow-wrap: break-word; vertical-align: top; }
+/* Names break at their hyphens, mid-word only when one part alone is too long. */
+.usage-table.spec-table tbody th.spec-name { font: 12.5px var(--mono); min-width: 14ch; }
+.usage-table.spec-table code { overflow-wrap: anywhere; }
+@container (max-width: 44rem) {
+  .usage-table.spec-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .usage-table.spec-table, .usage-table.spec-table caption, .usage-table.spec-table tbody, .usage-table.spec-table tr, .usage-table.spec-table tbody th, .usage-table.spec-table td { display: block; }
+  .usage-table.spec-table tr { padding: 6px 10px; border-bottom: 1px solid var(--rule); }
+  .usage-table.spec-table tbody tr:last-child { border-bottom: 0; }
+  .usage-table.spec-table tbody th, .usage-table.spec-table td { padding: 1px 0; border-bottom: 0; }
+  .usage-table.spec-table caption { padding: 6px 10px 2px; }
+  .usage-table.spec-table tbody th.spec-name { min-width: 0; padding-bottom: 3px; font-weight: 700; }
+  .usage-table.spec-table td::before { content: attr(data-label) " "; color: var(--muted); font-size: 12px; font-weight: 600; }
+}
 .spec-results { display: grid; gap: 6px; margin: 8px 0 0; padding: 0; list-style: none; }
 .spec-results > li { display: grid; grid-template-columns: minmax(0, auto) auto minmax(0, 1fr); align-items: baseline; gap: 4px 8px; padding: 6px 0; border-top: 1px solid var(--rule); }
 .spec-results .spec-report-meta { font-size: 12px; overflow-wrap: anywhere; }
