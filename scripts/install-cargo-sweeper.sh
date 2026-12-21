@@ -27,6 +27,49 @@ if [ -e "$cargo_config" ] && ! grep -q '^# Managed by Axle Cargo cache sweeper$'
   exit 1
 fi
 
+# Build the stable native entry point under the user's home directory before touching
+# selected cache/worktree roots. It can test access to existing ancestors without writes.
+if [ "$platform" = launchd ]; then
+  install -d "$install_root/scripts"
+  launcher="$install_root/axle-cargo-sweeper-launcher"
+  clang -Wall -Wextra -Werror "$repo_root/scripts/cargo-sweeper-launcher.c" -o "$launcher"
+  chmod 0755 "$launcher"
+  for root in "$cache_root" "$worktrees_dir"; do
+    ancestor="$root"
+    while [ ! -e "$ancestor" ]; do
+      parent="$(dirname "$ancestor")"
+      [ "$parent" != "$ancestor" ] || break
+      ancestor="$parent"
+    done
+    if ! "$launcher" --check-access "$ancestor"; then
+      case "$root" in
+        "$HOME"|"$HOME/"*)
+          echo "Cannot access $root (nearest existing path: $ancestor). Check its permissions and rerun the installer." >&2
+          ;;
+        *)
+          open 'x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles' >/dev/null 2>&1 || open -a 'System Settings' >/dev/null 2>&1 || true
+          cat >&2 <<EOF
+Cannot access the configured path before installation:
+  $root
+Nearest existing path checked:
+  $ancestor
+
+Full Disk Access setup:
+1. In System Settings > Privacy & Security > Full Disk Access, click +.
+2. Press Command-Shift-G, paste this exact executable path, and click Open:
+   $launcher
+3. Turn on the switch for “axle-cargo-sweeper-launcher”.
+4. Rerun: scripts/install-cargo-sweeper.sh
+
+Axle cannot grant Full Disk Access itself. No cache or worktree paths were changed.
+EOF
+          ;;
+      esac
+      exit 1
+    fi
+  done
+fi
+
 install -d "$HOME/.cargo" "$cache_root/slot-0/target" "$cache_root/slot-0/build" \
   "$install_root/scripts" "$HOME/.local/bin"
 install -m 0755 "$repo_root/scripts/axl-cargo" "$repo_root/scripts/sweep-cargo-cache.sh" \
@@ -77,9 +120,6 @@ case "$platform" in
     install -d "$agent_dir"
     # A stable native executable is required for macOS privacy grants. launchd and
     # TCC can then identify this exact path while it delegates to the maintained shell job.
-    launcher="$install_root/axle-cargo-sweeper-launcher"
-    clang -Wall -Wextra -Werror "$repo_root/scripts/cargo-sweeper-launcher.c" -o "$launcher"
-    chmod 0755 "$launcher"
     launcher_xml="${launcher//&/\&amp;}"
     launcher_xml="${launcher_xml//</\&lt;}"
     launcher_xml="${launcher_xml//>/\&gt;}"

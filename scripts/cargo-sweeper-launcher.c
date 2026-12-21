@@ -6,6 +6,14 @@
 #include <unistd.h>
 
 int main(int argc, char **argv) {
+  if (argc == 3 && strcmp(argv[1], "--check-access") == 0) {
+    if (access(argv[2], R_OK | W_OK | X_OK) == 0) {
+      return 0;
+    }
+    perror("axle-cargo-sweeper-launcher: path is not readable, writable, and searchable");
+    return 1;
+  }
+
   char executable[PATH_MAX];
   if (realpath(argv[0], executable) == NULL) {
     perror("axle-cargo-sweeper-launcher: resolve executable path");

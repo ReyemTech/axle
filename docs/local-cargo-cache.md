@@ -27,7 +27,8 @@ the launcher delegates to the installed shell wrapper. The macOS installer requi
 
 The job runs as the current user. When both configured roots are inside your home directory,
 Full Disk Access is not needed. For roots that need protected-file access, the installer opens
-the Full Disk Access pane. Click **+**, press **Command-Shift-G** in the file picker, paste the
+the Full Disk Access pane if its read/write/search preflight fails, before it creates cache
+directories. Click **+**, press **Command-Shift-G** in the file picker, paste the
 exact launcher path printed by the installer, click **Open**, then turn on its switch. Axle
 cannot grant Full Disk Access from a script on an unmanaged Mac. After enabling it, run the
 printed `axle-cargo-sweeper-launcher --dry-run` command to check the scheduled job's paths and
