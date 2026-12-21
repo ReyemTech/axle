@@ -15,7 +15,10 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::domain::ProjectId;
-use crate::settings::{ConfigFile, FileLayer, FileLayers, parse_config, spec};
+use crate::service::settings::{SettingsError, check_jobs};
+use crate::settings::{
+    ConfigFile, FileLayer, FileLayers, ParsedConfig, SettingScope, parse_config, spec,
+};
 use crate::store::{
     ConfigBlobWrite, ConfigSnapshot, ConfigSnapshotWrite, PendingChangeWrite, Store, StoreResult,
 };
@@ -145,6 +148,10 @@ pub async fn apply(
         created_at: now,
     };
     let parsed = match parse_config(file, f.text) {
+        Ok(p) => check_references(store, f.project, p).await?,
+        Err(errors) => Err(errors),
+    };
+    let parsed = match parsed {
         Ok(p) => p,
         Err(errors) => {
             store
@@ -209,4 +216,23 @@ pub async fn apply(
     Ok(Applied::Applied {
         pending: changes.len(),
     })
+}
+
+/// The checks a value passes on the Settings page beyond its shape: `work.schedules` may
+/// name only standing jobs of the file's own project (`settings::check_jobs`).
+async fn check_references(
+    store: &dyn Store,
+    project: Option<ProjectId>,
+    parsed: ParsedConfig,
+) -> StoreResult<Result<ParsedConfig, Vec<String>>> {
+    let scope = project.map_or(SettingScope::User, SettingScope::Project);
+    for (key, value) in &parsed.settings {
+        let Some(spec) = spec(key) else { continue };
+        match check_jobs(store, scope, spec.key, value).await {
+            Ok(()) => {}
+            Err(SettingsError::Invalid(e)) => return Ok(Err(vec![e.to_string()])),
+            Err(SettingsError::Store(e)) => return Err(e),
+        }
+    }
+    Ok(Ok(parsed))
 }

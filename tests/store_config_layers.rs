@@ -298,3 +298,54 @@ store_matrix!(a_refused_file_keeps_the_last_applied_one, |store: Arc<
     .await;
     assert_eq!(value(s, Some(p), key).await.0, json!(31));
 });
+
+store_matrix!(
+    a_file_schedule_must_name_its_own_projects_job,
+    |store: Arc<dyn Store>| async move {
+        let s = store.as_ref();
+        let p = project(s).await;
+        let saved = store
+            .create_standing_job(&axle::store::StandingJobDraft {
+                id: axle::domain::StandingJobId::new(),
+                project: p,
+                name: "Standup",
+                instructions: "Post the notes.",
+                pin_host: None,
+                pin_harness: None,
+                sources: None,
+                close_issue_on_cancel: false,
+                now: NOW,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(saved, axle::store::StandingJobWrite::Saved(_)));
+        let file = |job: &str| {
+            format!(
+                "version = 1\n[settings.work.schedules.standup]\ntitle = \"Standup notes\"\n\
+                 when = \"daily 09:00\"\njob = \"{job}\"\n"
+            )
+        };
+        let key = "work.schedules";
+        // A workspace-wide schedule may not name a project's job.
+        match push(s, None, "w1", &file("Standup"), true).await {
+            Applied::Refused(errors) => {
+                assert!(errors[0].contains("belongs to one project"), "{errors:?}")
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(store.live_config_snapshots().await.unwrap().is_empty());
+        // A project's file applies with its own job, and is refused naming one it lacks; the
+        // good one stays.
+        assert_eq!(
+            push(s, Some(p), "r1", &file("Standup"), false).await,
+            Applied::Applied { pending: 0 }
+        );
+        assert_eq!(value(s, Some(p), key).await.1, Source::RepoFile);
+        match push(s, Some(p), "r2", &file("Nope"), false).await {
+            Applied::Refused(errors) => assert!(errors[0].contains("does not have"), "{errors:?}"),
+            other => panic!("{other:?}"),
+        }
+        let live = store.live_config_snapshots().await.unwrap();
+        assert_eq!((live.len(), live[0].commit_sha.as_str()), (1, "r1"));
+    }
+);
