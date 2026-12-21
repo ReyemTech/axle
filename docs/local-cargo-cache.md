@@ -19,9 +19,28 @@ than 24 hours. It does not remove source worktrees. Active Cargo builds are skip
 with `just sweep-cargo-cache`; run the installed job manually with
 `~/.local/libexec/axle-cargo-sweeper/run-sweeper.sh --dry-run`.
 
-On Linux the scheduler is a systemd user timer. On macOS it is a launchd user agent. Both run
-as the current user and operate on that user's cache and worktrees; Full Disk Access is not
-needed for files in the user's home directory. `axl-cargo` is installed as a symlink at
+On Linux the scheduler is a systemd user timer. On macOS it is a launchd user agent with a
+small native launcher at `~/.local/libexec/axle-cargo-sweeper/axle-cargo-sweeper-launcher`.
+The fixed executable path lets macOS associate privacy permissions with the scheduled job;
+the launcher delegates to the installed shell wrapper. The macOS installer requires `clang`
+(provided by Xcode Command Line Tools).
+
+The job runs as the current user. When both configured roots are inside your home directory,
+Full Disk Access is not needed. For roots that need protected-file access, the installer opens
+the Full Disk Access pane. Click **+**, press **Command-Shift-G** in the file picker, paste the
+exact launcher path printed by the installer, click **Open**, then turn on its switch. Axle
+cannot grant Full Disk Access from a script on an unmanaged Mac. After enabling it, run the
+printed `axle-cargo-sweeper-launcher --dry-run` command to check the scheduled job's paths and
+permissions.
+Re-run the installer after moving the home directory or changing the install path, then update
+the Full Disk Access entry to the new launcher path.
+
+Linux keeps its systemd user timer setup. AppArmor is not configured by this installer: the
+sweeper only removes stale build output from explicitly configured user cache and worktree
+directories, and a machine-wide profile would need site-specific policy and review. Hosts
+without AppArmor continue to use the existing systemd setup unchanged.
+
+`axl-cargo` is installed as a symlink at
 `~/.local/bin/axl-cargo`; add that directory to `PATH` to use the wrapper directly.
 
 To disable scheduled cleanup, run the matching command:

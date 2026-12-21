@@ -14,7 +14,10 @@ cache_root="${AXLE_CARGO_CACHE_ROOT:-${XDG_CACHE_HOME:-$HOME/.cache}/axle/cargo}
 label=com.reyemtech.axle-cargo-sweep
 
 case "$(uname -s)" in
-  Darwin) platform=launchd ;;
+  Darwin)
+    platform=launchd
+    command -v clang >/dev/null || { echo "macOS sweeper setup requires Xcode Command Line Tools (clang)" >&2; exit 1; }
+    ;;
   Linux) platform=systemd ;;
   *) echo "Cargo cache installer supports macOS and Linux" >&2; exit 2 ;;
 esac
@@ -72,10 +75,48 @@ case "$platform" in
     agent_dir="$HOME/Library/LaunchAgents"
     plist="$agent_dir/$label.plist"
     install -d "$agent_dir"
-    install -m 0644 "$repo_root/deploy/launchd/$label.plist" "$plist"
+    # A stable native executable is required for macOS privacy grants. launchd and
+    # TCC can then identify this exact path while it delegates to the maintained shell job.
+    launcher="$install_root/axle-cargo-sweeper-launcher"
+    clang -Wall -Wextra -Werror "$repo_root/scripts/cargo-sweeper-launcher.c" -o "$launcher"
+    chmod 0755 "$launcher"
+    launcher_xml="${launcher//&/\&amp;}"
+    launcher_xml="${launcher_xml//</\&lt;}"
+    launcher_xml="${launcher_xml//>/\&gt;}"
+    cat >"$plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$label</string>
+  <key>ProgramArguments</key><array><string>$launcher_xml</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>StartInterval</key><integer>3600</integer>
+</dict>
+</plist>
+EOF
     plutil -lint "$plist"
     launchctl bootout "gui/$(id -u)/$label" >/dev/null 2>&1 || true
     launchctl bootstrap "gui/$(id -u)" "$plist"
     launchctl enable "gui/$(id -u)/$label"
+    if [[ "$cache_root" == "$HOME/"* && "$worktrees_dir" == "$HOME/"* ]]; then
+      echo "Both configured roots are inside your home directory; Full Disk Access is not needed for these paths."
+    else
+      if ! open 'x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles' >/dev/null 2>&1; then
+        open -a 'System Settings' >/dev/null 2>&1 || true
+      fi
+      cat <<EOF
+
+Full Disk Access setup (needed only if the configured roots require protected-file access):
+1. The Full Disk Access pane is opening now. If it did not open, use System Settings > Privacy & Security > Full Disk Access.
+2. Click +, press Command-Shift-G in the file picker, and paste this path:
+   $launcher
+3. Click Open, then turn on the switch for “axle-cargo-sweeper-launcher”.
+4. Run this check after enabling it:
+   "$launcher" --dry-run
+
+Axle cannot grant Full Disk Access itself. macOS requires you to approve this change.
+EOF
+    fi
     ;;
 esac
