@@ -2851,6 +2851,13 @@ pub trait Store: Send + Sync {
         &self,
         registry: &ExtensionRegistryWrite,
     ) -> StoreResult<ExtensionRegistry>;
+    /// This scope's extension registries, every state, oldest first.
+    async fn list_extension_registries(&self) -> StoreResult<Vec<ExtensionRegistry>>;
+    /// The newest `valid` snapshot read for `source_id` (a registry's or source's id).
+    async fn latest_config_snapshot(
+        &self,
+        source_id: uuid::Uuid,
+    ) -> StoreResult<Option<ConfigSnapshot>>;
     async fn put_extension_approval(&self, approval: &ExtensionApprovalWrite) -> StoreResult<()>;
     async fn append_extension_audit(&self, audit: &ExtensionAuditWrite) -> StoreResult<()>;
     /// Counts one delivery in its (forge, host, source, UTC day of `now`) bucket: the

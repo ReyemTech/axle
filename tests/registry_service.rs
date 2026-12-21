@@ -1,0 +1,216 @@
+//! `service::registry`: add, refresh, disable and remove against a stub GitHub, on both
+//! stores. Bad indexes, a checksum that changes under the same version and a private
+//! source address are refused.
+use std::sync::{Arc, Mutex};
+
+use axle::delivery::engine::github::{GithubForge, GithubForgeOptions};
+use axle::delivery::github::credentials::StaticToken;
+use axle::service::registry::{RegistryError, RegistryService};
+use axle::store::Store;
+use axum::extract::State;
+use axum::routing::get;
+use axum::{Json, Router};
+use serde_json::{Value, json};
+use time::macros::datetime;
+
+#[derive(Clone, Default)]
+struct Repo {
+    commit: String,
+    manifest: String,
+}
+
+type Shared = Arc<Mutex<Repo>>;
+
+/// A stub GitHub serving one repo's commit list and `axle-registry.toml`.
+async fn stub(repo: Shared) -> String {
+    async fn commits(State(r): State<Shared>) -> Json<Value> {
+        Json(json!([{ "sha": r.lock().unwrap().commit }]))
+    }
+    async fn contents(State(r): State<Shared>) -> Json<Value> {
+        let m = r.lock().unwrap().manifest.clone();
+        Json(json!({
+            "sha": "blob",
+            "encoding": "base64",
+            "size": m.len(),
+            "content": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &m),
+        }))
+    }
+    let app = Router::new()
+        .route("/repos/{o}/{r}/commits", get(commits))
+        .route("/repos/{o}/{r}/contents/{*path}", get(contents))
+        .with_state(repo);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+
+async fn service(store: Arc<dyn Store>, repo: Shared) -> RegistryService {
+    let clock = Arc::new(axle::clock::TestClock::new(datetime!(2026-12-21 9:00 UTC)));
+    let forge = GithubForge::new(
+        stub(repo).await,
+        Arc::new(StaticToken(None)),
+        clock.clone(),
+        GithubForgeOptions {
+            concurrency: 2,
+            budget_percent: None,
+        },
+    );
+    RegistryService::new(store, clock, Arc::new(forge))
+}
+
+fn manifest(version: &str, rounds: u32) -> String {
+    format!(
+        r#"version = 1
+
+[[extension]]
+name = "acme.strict-review"
+version = "{version}"
+description = "Strict review."
+kind = "settings"
+set = {{ "review.max_rounds" = {rounds} }}
+
+[[extension]]
+name = "acme.licence-scan"
+version = "0.4.0"
+kind = "fact"
+source = "https://api.acme.dev/axle/facts"
+permissions = ["pr.read_meta", "net:api.acme.dev"]
+"#
+    )
+}
+
+fn sha(c: char) -> String {
+    c.to_string().repeat(40)
+}
+
+store_matrix!(
+    add_refresh_disable_remove,
+    |store: Arc<dyn Store>| async move {
+        let repo: Shared = Arc::new(Mutex::new(Repo {
+            commit: sha('a'),
+            manifest: manifest("1.0.0", 3),
+        }));
+        let svc = service(store, repo.clone()).await;
+        let added = svc.add("Acme/Registry@v1", "owner").await.unwrap();
+        assert_eq!(added.repo, "acme/registry");
+        assert_eq!(added.rev.as_deref(), Some("v1"));
+        assert_eq!(added.commit, Some(sha('a')));
+        assert_eq!(added.state, "active");
+        assert_eq!(added.entries.len(), 2);
+        assert!(added.entries[0].checksum.starts_with("sha256:"));
+        assert_eq!(svc.list().await.unwrap(), vec![added.clone()]);
+
+        // The same version with other content is refused; the last good read stays.
+        *repo.lock().unwrap() = Repo {
+            commit: sha('b'),
+            manifest: manifest("1.0.0", 4),
+        };
+        match svc.refresh("acme/registry", "owner").await {
+            Err(RegistryError::ChecksumChanged(names)) => {
+                assert_eq!(names, vec!["acme.strict-review 1.0.0".to_string()])
+            }
+            other => panic!("expected a checksum refusal, got {other:?}"),
+        }
+        let listed = svc.list().await.unwrap();
+        assert_eq!(listed[0].commit, Some(sha('a')));
+        assert_eq!(listed[0].entries, added.entries);
+
+        // A new version is an update, accepted.
+        repo.lock().unwrap().manifest = manifest("1.1.0", 4);
+        let refreshed = svc.refresh("acme/registry", "owner").await.unwrap();
+        assert_eq!(refreshed.commit, Some(sha('b')));
+        assert_eq!(refreshed.rev.as_deref(), Some("v1"));
+        assert_eq!(refreshed.id, added.id);
+
+        let disabled = svc.disable("acme/registry", "owner").await.unwrap();
+        assert_eq!(disabled.state, "disabled");
+        assert_eq!(
+            svc.refresh("acme/registry", "owner").await.unwrap().state,
+            "disabled"
+        );
+        svc.remove("acme/registry", "owner").await.unwrap();
+        assert!(svc.list().await.unwrap().is_empty());
+        assert!(matches!(
+            svc.refresh("acme/registry", "owner").await,
+            Err(RegistryError::NotFound(_))
+        ));
+        // Adding again starts over and turns it back on.
+        let again = svc.add("acme/registry", "owner").await.unwrap();
+        assert_eq!((again.id, again.state.as_str()), (added.id, "active"));
+    }
+);
+
+store_matrix!(
+    bad_indexes_are_refused,
+    |store: Arc<dyn Store>| async move {
+        let repo: Shared = Arc::new(Mutex::new(Repo {
+            commit: sha('c'),
+            manifest: String::new(),
+        }));
+        let svc = service(store, repo.clone()).await;
+        let ext = |body: &str| format!("version = 1\n[[extension]]\n{body}\n");
+        for (bad, why) in [
+            ("not toml [".to_string(), "syntax"),
+            ("version = 2\n".to_string(), "version"),
+            (
+                ext("name = \"acme.x\"\nversion = \"1\"\nkind = \"nope\""),
+                "kind",
+            ),
+            (
+                ext("name = \"NoOwner\"\nversion = \"1\"\nkind = \"settings\""),
+                "name",
+            ),
+            (
+                format!(
+                    "{}[[extension]]\nname = \"acme.x\"\nversion = \"2\"\nkind = \"settings\"\n",
+                    ext("name = \"acme.x\"\nversion = \"1\"\nkind = \"settings\"")
+                ),
+                "duplicate",
+            ),
+            (
+                ext(
+                    "name = \"acme.x\"\nversion = \"1\"\nkind = \"fact\"\nsource = \"https://api.acme.dev/\"",
+                ),
+                "host not permitted",
+            ),
+            (
+                ext(
+                    "name = \"acme.x\"\nversion = \"1\"\nkind = \"fact\"\nsource = \"http://api.acme.dev/\"\npermissions = [\"net:api.acme.dev\"]",
+                ),
+                "http",
+            ),
+            (
+                ext(
+                    "name = \"acme.x\"\nversion = \"1\"\nkind = \"fact\"\nsource = \"https://10.0.0.1/\"\npermissions = [\"net:10.0.0.1\"]",
+                ),
+                "private host",
+            ),
+            (
+                ext(
+                    "name = \"acme.x\"\nversion = \"1\"\nkind = \"settings\"\npermissions = [\"root\"]",
+                ),
+                "permission",
+            ),
+            (
+                format!("version = 1\n# {}\n", "x".repeat(300 * 1024)),
+                "oversize",
+            ),
+        ] {
+            repo.lock().unwrap().manifest = bad;
+            let got = svc.add("acme/registry", "owner").await;
+            assert!(
+                matches!(
+                    got,
+                    Err(RegistryError::Invalid(_)) | Err(RegistryError::Forge(_))
+                ),
+                "{why}: {got:?}"
+            );
+        }
+        assert!(svc.list().await.unwrap().is_empty());
+        assert!(matches!(
+            svc.add("not-a-repo", "owner").await,
+            Err(RegistryError::BadSpec(_))
+        ));
+    }
+);

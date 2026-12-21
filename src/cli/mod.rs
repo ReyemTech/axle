@@ -18,6 +18,7 @@ pub mod login;
 pub mod move_cmd;
 pub mod opencode;
 pub mod prompt;
+pub mod registry;
 pub mod report;
 pub mod server;
 pub mod service;

@@ -200,6 +200,12 @@ Errors are `{"error": class, "detail": text}`.
 at all, or none that writes for a merge token or App): the new one is used from the next
 start.
 
+## Extension registries: `/v1/admin/registry*`
+
+The routes `axl registry` uses, behind the same owner auth as `/v1/admin/github*` (a
+`github` or `move` grant, or the admin secret). Listed in
+[Extensions and registries](extensions.md#http-routes).
+
 ## Delivery engine: `/v1/engine/*`
 
 What the Engine page shows, as JSON, plus setting a rule's owner and performing a manual

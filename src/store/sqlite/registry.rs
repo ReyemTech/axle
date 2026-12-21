@@ -239,6 +239,64 @@ impl SqliteStore {
             updated_at: x.now,
         })
     }
+    pub(super) async fn list_extension_registries(&self) -> StoreResult<Vec<ExtensionRegistry>> {
+        use sqlx::Row;
+        sqlx::query("SELECT id,forge,host,repo,commit_sha,state,created_at,updated_at FROM extension_registries WHERE scope_id = ?1 ORDER BY created_at, id")
+            .bind(self.db.scope())
+            .fetch_all(&mut *self.db.read().await?)
+            .await?
+            .iter()
+            .map(|r| {
+                Ok(ExtensionRegistry {
+                    id: Uuid::parse_str(&r.try_get::<String, _>("id")?)
+                        .map_err(|e| StoreError::Corrupt(e.to_string()))?,
+                    forge: r.try_get("forge")?,
+                    host: r.try_get("host")?,
+                    repo: r.try_get("repo")?,
+                    commit_sha: r.try_get("commit_sha")?,
+                    state: r.try_get("state")?,
+                    created_at: ts::dec(r.try_get("created_at")?)?,
+                    updated_at: ts::dec(r.try_get("updated_at")?)?,
+                })
+            })
+            .collect()
+    }
+    pub(super) async fn latest_config_snapshot(
+        &self,
+        source_id: Uuid,
+    ) -> StoreResult<Option<ConfigSnapshot>> {
+        use sqlx::Row;
+        let json = |v: Option<String>| -> StoreResult<Option<serde_json::Value>> {
+            v.map(|s| serde_json::from_str(&s))
+                .transpose()
+                .map_err(|e| StoreError::Corrupt(e.to_string()))
+        };
+        let uuid = |v: Option<String>| -> StoreResult<Option<Uuid>> {
+            v.map(|s| Uuid::parse_str(&s))
+                .transpose()
+                .map_err(|e| StoreError::Corrupt(e.to_string()))
+        };
+        let Some(r) = sqlx::query("SELECT id,project_id,source_id,commit_sha,path,blob_sha,parsed_json,errors,state,created_at FROM config_snapshots WHERE scope_id = ?1 AND source_id = ?2 AND state = 'valid' ORDER BY created_at DESC, id DESC LIMIT 1")
+            .bind(self.db.scope())
+            .bind(source_id.to_string())
+            .fetch_optional(&mut *self.db.read().await?)
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(ConfigSnapshot {
+            id: uuid(r.try_get("id")?)?.ok_or(StoreError::Corrupt("snapshot id".into()))?,
+            project_id: uuid(r.try_get("project_id")?)?,
+            source_id: uuid(r.try_get("source_id")?)?,
+            commit_sha: r.try_get("commit_sha")?,
+            path: r.try_get("path")?,
+            blob_sha: r.try_get("blob_sha")?,
+            parsed_json: json(r.try_get("parsed_json")?)?,
+            errors: json(r.try_get("errors")?)?.unwrap_or_default(),
+            state: r.try_get("state")?,
+            created_at: ts::dec(r.try_get("created_at")?)?,
+        }))
+    }
     pub(super) async fn put_extension_approval(
         &self,
         x: &ExtensionApprovalWrite,

@@ -18,6 +18,8 @@ pub mod daemon;
 pub mod delivery;
 pub mod domain;
 #[cfg(feature = "server")]
+pub mod egress;
+#[cfg(feature = "server")]
 pub mod embed;
 #[cfg(feature = "server")]
 pub mod events;

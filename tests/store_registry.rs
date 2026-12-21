@@ -118,3 +118,73 @@ store_matrix!(
             .unwrap();
     }
 );
+
+store_matrix!(registries_list_and_latest_valid_snapshot, |store: Arc<
+    dyn Store,
+>| async move {
+    let now = datetime!(2026-12-21 9:00 UTC);
+    assert!(store.list_extension_registries().await.unwrap().is_empty());
+    let mut ids = Vec::new();
+    for (i, repo) in ["b/second", "a/first"].iter().enumerate() {
+        let r = store
+            .put_extension_registry(&ExtensionRegistryWrite {
+                id: uuid::Uuid::new_v4(),
+                forge: "github".into(),
+                host: "github.com".into(),
+                repo: (*repo).into(),
+                commit_sha: None,
+                state: "active".into(),
+                now: now + time::Duration::seconds(i as i64),
+            })
+            .await
+            .unwrap();
+        ids.push(r.id);
+    }
+    let listed = store.list_extension_registries().await.unwrap();
+    assert_eq!(
+        listed.iter().map(|r| r.id).collect::<Vec<_>>(),
+        ids,
+        "oldest first"
+    );
+    let source = ids[0];
+    assert!(
+        store
+            .latest_config_snapshot(source)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let snap = |commit: &str, state: &str, at| ConfigSnapshotWrite {
+        id: uuid::Uuid::new_v4(),
+        project_id: None,
+        source_id: Some(source),
+        commit_sha: commit.into(),
+        path: "axle-registry.toml".into(),
+        blob_sha: None,
+        parsed_json: Some(json!({"entries": []})),
+        errors: json!([]),
+        state: state.into(),
+        created_at: at,
+    };
+    store
+        .put_config_snapshot(&snap("c1", "valid", now))
+        .await
+        .unwrap();
+    let newest = store
+        .put_config_snapshot(&snap("c2", "valid", now + time::Duration::seconds(1)))
+        .await
+        .unwrap();
+    store
+        .put_config_snapshot(&snap("c3", "invalid", now + time::Duration::seconds(2)))
+        .await
+        .unwrap();
+    let got = store.latest_config_snapshot(source).await.unwrap().unwrap();
+    assert_eq!(got, newest);
+    assert!(
+        store
+            .latest_config_snapshot(ids[1])
+            .await
+            .unwrap()
+            .is_none()
+    );
+});

@@ -2995,6 +2995,15 @@ impl Store for SqliteStore {
     ) -> StoreResult<ExtensionRegistry> {
         SqliteStore::put_extension_registry(self, x).await
     }
+    async fn list_extension_registries(&self) -> StoreResult<Vec<ExtensionRegistry>> {
+        SqliteStore::list_extension_registries(self).await
+    }
+    async fn latest_config_snapshot(
+        &self,
+        source_id: uuid::Uuid,
+    ) -> StoreResult<Option<ConfigSnapshot>> {
+        SqliteStore::latest_config_snapshot(self, source_id).await
+    }
     async fn put_extension_approval(&self, x: &ExtensionApprovalWrite) -> StoreResult<()> {
         SqliteStore::put_extension_approval(self, x).await
     }

@@ -298,6 +298,18 @@ enum Command {
         #[command(subcommand)]
         command: GithubCommand,
     },
+    /// Subscribe the server to extension registries (GitHub repos with an
+    /// axle-registry.toml) as the owner. Adding one installs nothing
+    Registry {
+        #[command(subcommand)]
+        command: RegistryCommand,
+        /// Print the server's answer as JSON
+        #[arg(long, global = true)]
+        json: bool,
+        /// Print the owner-approval URL instead of opening a browser
+        #[arg(long, global = true)]
+        no_browser: bool,
+    },
     /// Manage agent bearer tokens (needs DATABASE_URL)
     Token {
         #[command(subcommand)]
@@ -563,6 +575,25 @@ enum ServiceCommand {
     Status,
     /// Print the end of ~/.axl/logs/axl.log
     Logs,
+}
+
+#[derive(Subcommand)]
+enum RegistryCommand {
+    /// Subscribe to owner/repo[@rev]: read axle-registry.toml at that commit, validate it
+    /// and store its entries (untrusted until approved). Again on a subscribed registry:
+    /// read it at the new revision and turn it back on
+    Add {
+        /// owner/repo, optionally @branch, @tag or @sha (default: the default branch)
+        repo: String,
+    },
+    /// The subscribed registries, their commit and entries
+    List,
+    /// Read a registry again at the revision it was added at
+    Refresh { repo: String },
+    /// The registry's kill switch: it stays subscribed, nothing from it runs
+    Disable { repo: String },
+    /// Unsubscribe; its history stays
+    Remove { repo: String },
 }
 
 #[derive(Subcommand)]
@@ -904,6 +935,11 @@ async fn main() -> ExitCode {
         #[cfg(feature = "server")]
         Command::Token { command } => token(command).await,
         Command::Github { command } => github(command).await,
+        Command::Registry {
+            command,
+            json,
+            no_browser,
+        } => registry(command, json, no_browser).await,
         Command::Project { command } => project(command),
         Command::Server { command } => server_cmd(command),
         Command::Scope { command } => scope_cmd(command).await,
@@ -1361,6 +1397,30 @@ async fn db(command: DbCommand) -> CliResult {
             Ok(())
         }
     }
+}
+
+async fn registry(command: RegistryCommand, json: bool, no_browser: bool) -> CliResult {
+    use axle::cli::github::{GithubEnv, SystemGithubHooks};
+    use axle::cli::registry::RegistryCommand as Cmd;
+    let home = home_dir()?;
+    let mut stdout = std::io::stdout();
+    let mut stderr = std::io::stderr();
+    let mut env = GithubEnv {
+        home,
+        server_url: std::env::var("AXL_SERVER_URL").ok(),
+        out: &mut stdout,
+        err: &mut stderr,
+        hooks: &SystemGithubHooks,
+    };
+    let command = match command {
+        RegistryCommand::Add { repo } => Cmd::Add(repo),
+        RegistryCommand::List => Cmd::List,
+        RegistryCommand::Refresh { repo } => Cmd::Refresh(repo),
+        RegistryCommand::Disable { repo } => Cmd::Disable(repo),
+        RegistryCommand::Remove { repo } => Cmd::Remove(repo),
+    };
+    axle::cli::registry::run(&mut env, command, json, no_browser).await?;
+    Ok(())
 }
 
 async fn github(command: GithubCommand) -> CliResult {

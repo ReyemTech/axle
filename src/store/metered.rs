@@ -4236,6 +4236,23 @@ impl Store for MeteredStore {
         )
         .await
     }
+    async fn list_extension_registries(&self) -> StoreResult<Vec<ExtensionRegistry>> {
+        self.timed(
+            "list_extension_registries",
+            self.inner.list_extension_registries(),
+        )
+        .await
+    }
+    async fn latest_config_snapshot(
+        &self,
+        source_id: uuid::Uuid,
+    ) -> StoreResult<Option<ConfigSnapshot>> {
+        self.timed(
+            "latest_config_snapshot",
+            self.inner.latest_config_snapshot(source_id),
+        )
+        .await
+    }
     async fn put_extension_approval(&self, x: &ExtensionApprovalWrite) -> StoreResult<()> {
         self.timed(
             "put_extension_approval",

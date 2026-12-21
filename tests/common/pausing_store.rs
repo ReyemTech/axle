@@ -3496,6 +3496,17 @@ impl Store for PausingStore {
         self.before("put_extension_registry").await;
         self.inner.put_extension_registry(x).await
     }
+    async fn list_extension_registries(&self) -> StoreResult<Vec<ExtensionRegistry>> {
+        self.before("list_extension_registries").await;
+        self.inner.list_extension_registries().await
+    }
+    async fn latest_config_snapshot(
+        &self,
+        source_id: uuid::Uuid,
+    ) -> StoreResult<Option<ConfigSnapshot>> {
+        self.before("latest_config_snapshot").await;
+        self.inner.latest_config_snapshot(source_id).await
+    }
     async fn put_extension_approval(&self, x: &ExtensionApprovalWrite) -> StoreResult<()> {
         self.before("put_extension_approval").await;
         self.inner.put_extension_approval(x).await

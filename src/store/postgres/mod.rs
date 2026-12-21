@@ -3016,6 +3016,15 @@ impl Store for PostgresStore {
     ) -> StoreResult<ExtensionRegistry> {
         PostgresStore::put_extension_registry(self, x).await
     }
+    async fn list_extension_registries(&self) -> StoreResult<Vec<ExtensionRegistry>> {
+        PostgresStore::list_extension_registries(self).await
+    }
+    async fn latest_config_snapshot(
+        &self,
+        source_id: uuid::Uuid,
+    ) -> StoreResult<Option<ConfigSnapshot>> {
+        PostgresStore::latest_config_snapshot(self, source_id).await
+    }
     async fn put_extension_approval(&self, x: &ExtensionApprovalWrite) -> StoreResult<()> {
         PostgresStore::put_extension_approval(self, x).await
     }
