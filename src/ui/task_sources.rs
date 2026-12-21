@@ -62,6 +62,11 @@ pub async fn save(
                     .to_string(),
             )
         }
+        "any" => (
+            "any".to_string(),
+            String::new(),
+            serde_json::json!({"repo":repo.to_string()}).to_string(),
+        ),
         _ => return Err(UiError::Invalid("Choose a supported intake mode.".into())),
     };
     let enabled = form.enabled.as_deref() == Some("on");
@@ -92,6 +97,12 @@ pub async fn save(
                 })?;
         }
     }
+    // This form does not choose the standing job: saving keeps the one already bound.
+    let standing_job_id = state
+        .store
+        .get_task_source_config(project.id, "github", &host)
+        .await?
+        .and_then(|c| c.standing_job_id);
     state
         .store
         .set_task_source_config(&TaskSourceConfig {
@@ -103,6 +114,7 @@ pub async fn save(
             trigger,
             config_json,
             updated_at: state.clock.now(),
+            standing_job_id,
         })
         .await?;
     Ok(Redirect::to(&format!("/ui/projects/{id}#sources")).into_response())
@@ -164,10 +176,9 @@ pub async fn view(
         status_field: raw["status_field"].as_str().unwrap_or("Status").into(),
         todo_value: raw["todo_value"].as_str().unwrap_or("Todo").into(),
         enabled: config.enabled,
-        trigger: if config.trigger == "project_status" {
-            "project_status"
-        } else {
-            "label"
+        trigger: match config.trigger.as_str() {
+            t @ ("project_status" | "any") => t,
+            _ => "label",
         }
         .into(),
         pending: health.pending,

@@ -1159,3 +1159,72 @@ async fn installation_repositories_event_imports_and_retires_projects() {
     .await;
     assert_eq!(a.store.list_projects().await.unwrap().len(), before);
 }
+
+#[tokio::test]
+async fn issues_opened_with_the_any_trigger_imports_to_the_standing_job() {
+    use axle::delivery::github::credentials::{PurposeTokens, SecretToken};
+    use axle::store::{StandingJobDraft, StandingJobWrite, TaskSourceConfig};
+
+    let mut a = app().await;
+    a.auto();
+    let creds = Arc::new(PurposeTokens {
+        read: Some(SecretToken::new("ghp_read".into())),
+        merge: Some(SecretToken::new("ghp_merge".into())),
+    });
+    a.state = a.state.clone().with_github(creds.clone(), Some(creds));
+    a.listen();
+    let StandingJobWrite::Saved(job) = a
+        .store
+        .create_standing_job(&StandingJobDraft {
+            id: axle::domain::StandingJobId::new(),
+            project: a.project.id,
+            name: "Issue intake",
+            instructions: "Triage within the hour.",
+            pin_host: Some("mini"),
+            pin_harness: None,
+            now: T0,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("job not saved");
+    };
+    a.store
+        .set_task_source_config(&TaskSourceConfig {
+            project_id: a.project.id,
+            source: "github".into(),
+            host: a.host.clone(),
+            external_project_id: String::new(),
+            enabled: true,
+            trigger: "any".into(),
+            config_json: r#"{"repo":"acme/web"}"#.into(),
+            updated_at: T0,
+            standing_job_id: Some(job.id),
+        })
+        .await
+        .unwrap();
+    a.stub.get(
+        "/repos/acme/web/issues/5",
+        vec![StubResponse::ok(json!({
+            "number": 5, "node_id": "I_5", "title": "Crash on save", "body": "Steps",
+            "labels": [], "state": "open", "created_at": "2026-12-09T09:01:00Z",
+            "html_url": "https://github.com/acme/web/issues/5"
+        }))],
+    );
+    let opened = json!({
+        "action": "opened", "installation": { "id": 77 },
+        "issue": { "number": 5 }, "repository": { "full_name": "acme/web" }
+    });
+    let r = send(&a, "issues", Some("d1"), &opened).await;
+    assert_eq!(r.body["outcome"], "accepted", "{:?}", r.body);
+    let reference = a
+        .store
+        .get_external_ref("github", &a.host, "I_5")
+        .await
+        .unwrap()
+        .expect("the opened issue is imported");
+    let task = a.store.get_task(reference.task_id).await.unwrap().unwrap();
+    assert_eq!(task.project_id, a.project.id);
+    assert_eq!(task.eligibility.host.as_deref(), Some("mini"));
+    assert!(task.body.contains("Triage within the hour."));
+}

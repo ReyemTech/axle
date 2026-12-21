@@ -74,6 +74,8 @@ pub struct GithubIssue {
     pub html_url: String,
     #[serde(default)]
     pub pull_request: Option<serde_json::Value>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub created_at: Option<time::OffsetDateTime>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
@@ -912,10 +914,39 @@ impl GithubClient {
     /// Lists current Issues for a bounded reconciliation run. Reconciliation fails closed
     /// when pagination is malformed, skips a page, or exceeds the cap.
     pub async fn list_issues(&self, repo: &RepoRef) -> Result<Vec<GithubIssue>, GhError> {
+        self.list_issues_where(repo, "state=all", false).await
+    }
+
+    /// Open Issues updated at or after `since` (GitHub's `since` filter), most recently
+    /// updated first. Unlike `list_issues` it does not fail at the page cap: it returns the
+    /// pages it read and logs a warning, so a busy repository still gets its newest Issues
+    /// (imports are idempotent, and the next pass reads them again).
+    pub async fn list_open_issues_since(
+        &self,
+        repo: &RepoRef,
+        since: OffsetDateTime,
+    ) -> Result<Vec<GithubIssue>, GhError> {
+        let since = since
+            .replace_nanosecond(0)
+            .unwrap_or(since)
+            .format(&time::format_description::well_known::Rfc3339)
+            .map_err(|_| GhError::Decode)?;
+        let query = format!("state=open&since={since}&sort=updated&direction=desc");
+        self.list_issues_where(repo, &query, true).await
+    }
+
+    /// Pages through `/issues?{query}`. Malformed or skipped pagination always fails;
+    /// running past `MAX_TASK_SOURCE_PAGES` fails unless `partial_at_cap`.
+    async fn list_issues_where(
+        &self,
+        repo: &RepoRef,
+        query: &str,
+        partial_at_cap: bool,
+    ) -> Result<Vec<GithubIssue>, GhError> {
         let mut page = 1;
         let mut issues = Vec::new();
         for index in 0..MAX_TASK_SOURCE_PAGES {
-            let path = format!("/issues?state=all&per_page=100&page={page}");
+            let path = format!("/issues?{query}&per_page=100&page={page}");
             let Fetched::Fresh {
                 body, next_page, ..
             } = self.get_fresh::<Vec<GithubIssue>>(repo, &path).await?
@@ -935,6 +966,12 @@ impl GithubClient {
             match next_page {
                 None => return Ok(issues),
                 Some(next) if next == page + 1 && index + 1 < MAX_TASK_SOURCE_PAGES => page = next,
+                Some(next) if next == page + 1 && partial_at_cap => {
+                    eprintln!(
+                        "axl: github: issue scan of {repo} reached the {MAX_TASK_SOURCE_PAGES}-page cap; using the pages read"
+                    );
+                    return Ok(issues);
+                }
                 Some(_) => return Err(GhError::Decode),
             }
         }

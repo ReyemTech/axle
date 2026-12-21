@@ -1,6 +1,6 @@
 //! Neutral persistence values for task source bindings, references and outbound effects.
 //! Source supplied text and JSON are opaque data at this layer.
-use crate::domain::{ProjectId, TaskId};
+use crate::domain::{ProjectId, StandingJobId, TaskId};
 use time::Duration;
 use time::OffsetDateTime;
 
@@ -22,6 +22,10 @@ pub struct ExternalRefDraft {
     pub canonical_url: String,
     pub metadata_json: String,
     pub created_at: OffsetDateTime,
+    /// The standing job the import routes the task to, written to the task's
+    /// `standing_job_id` in the same transaction (not to the reference). Set by
+    /// `TaskSourceService::import` from the binding; adapters leave it `None`.
+    pub standing_job_id: Option<StandingJobId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +38,8 @@ pub struct TaskSourceConfig {
     pub trigger: String,
     pub config_json: String,
     pub updated_at: OffsetDateTime,
+    /// The standing job imported tasks go to; `None` routes them like any task.
+    pub standing_job_id: Option<StandingJobId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

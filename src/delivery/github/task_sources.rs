@@ -20,6 +20,8 @@ use crate::store::TaskSourceEffectClaim;
 use crate::store::{ExternalRefDraft, Store, TaskSourceConfig};
 
 const SOURCE: &str = "github";
+/// The `any` trigger's reconcile looks back at most this far (`reconcile_since`).
+const ANY_RECONCILE_WINDOW: time::Duration = time::Duration::days(7);
 
 #[derive(Debug, Deserialize)]
 struct BindingConfig {
@@ -35,7 +37,12 @@ struct BindingConfig {
 #[derive(Debug, Clone)]
 enum Trigger {
     Label(String),
-    ProjectStatus { field: String, todo: String },
+    ProjectStatus {
+        field: String,
+        todo: String,
+    },
+    /// Every issue opened since the binding was last saved (`matches_trigger`).
+    Any,
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +106,8 @@ impl GithubTaskSource {
                     continue;
                 }
                 Trigger::Label(label.to_string())
+            } else if config.trigger == "any" {
+                Trigger::Any
             } else if config.trigger == "project_status" {
                 let (Some(field), Some(todo)) = (raw.status_field, raw.todo_value) else {
                     continue;
@@ -135,13 +144,22 @@ impl GithubTaskSource {
         binding: &Binding,
     ) -> Result<Vec<Candidate>, TaskSourceError> {
         let numbers: Vec<i64> = match &binding.trigger {
-            Trigger::Label(label) => self
+            Trigger::Label(_) => self
                 .client
                 .list_issues(&binding.repo)
                 .await
                 .map_err(adapter_error)?
                 .into_iter()
-                .filter(|issue| issue_is_open(issue) && has_label(issue, label))
+                .filter(|issue| issue_is_open(issue) && matches_trigger(binding, issue))
+                .map(|issue| issue.number)
+                .collect(),
+            Trigger::Any => self
+                .client
+                .list_open_issues_since(&binding.repo, reconcile_since(binding, self.clock.now()))
+                .await
+                .map_err(adapter_error)?
+                .into_iter()
+                .filter(|issue| issue_is_open(issue) && matches_trigger(binding, issue))
                 .map(|issue| issue.number)
                 .collect(),
             Trigger::ProjectStatus { field, todo } => self
@@ -194,11 +212,7 @@ impl GithubTaskSource {
         if issue.number != number || !issue_is_open(&issue) {
             return Ok(None);
         }
-        let eligible = match &binding.trigger {
-            Trigger::Label(label) => has_label(&issue, label),
-            Trigger::ProjectStatus { .. } => true,
-        };
-        Ok(eligible.then_some(issue))
+        Ok(matches_trigger(binding, &issue).then_some(issue))
     }
 
     async fn import_candidates(
@@ -247,7 +261,7 @@ impl GithubTaskSource {
                     field.clone(),
                     todo.clone(),
                 )),
-                Trigger::Label(_) => None,
+                Trigger::Label(_) | Trigger::Any => None,
             };
             if let Some(issue) = self
                 .is_currently_eligible(
@@ -496,6 +510,30 @@ fn issue_is_open(issue: &GithubIssue) -> bool {
     issue.pull_request.is_none() && issue.state.eq_ignore_ascii_case("open")
 }
 
+/// Whether a fresh, open issue meets the binding's trigger. Projects v2 membership is
+/// checked by the caller. `any` takes only issues opened since the binding was last saved,
+/// so turning it on never imports a repository's whole backlog.
+fn matches_trigger(binding: &Binding, issue: &GithubIssue) -> bool {
+    match &binding.trigger {
+        Trigger::Label(label) => has_label(issue, label),
+        Trigger::ProjectStatus { .. } => true,
+        Trigger::Any => issue.created_at.is_some_and(|at| at >= cutoff(binding)),
+    }
+}
+
+/// How far back reconcile looks for an `any` binding: the cutoff, but at most
+/// `ANY_RECONCILE_WINDOW`. Webhooks deliver live; reconcile only recovers recent misses.
+fn reconcile_since(binding: &Binding, now: OffsetDateTime) -> OffsetDateTime {
+    cutoff(binding).max(now - ANY_RECONCILE_WINDOW)
+}
+
+/// The `any` trigger's cutoff: the binding's save time, cut to the whole second because
+/// GitHub's timestamps have no fraction (an issue opened in the same second still counts).
+fn cutoff(binding: &Binding) -> OffsetDateTime {
+    let saved = binding.config.updated_at;
+    saved.replace_nanosecond(0).unwrap_or(saved)
+}
+
 fn has_label(issue: &GithubIssue, expected: &str) -> bool {
     issue
         .labels
@@ -547,6 +585,7 @@ fn external_ref(
         canonical_url: format!("https://{host}/{}/issues/{}", binding.repo, issue.number),
         metadata_json,
         created_at: now,
+        standing_job_id: None,
     })
 }
 

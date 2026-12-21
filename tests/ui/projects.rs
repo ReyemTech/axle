@@ -632,3 +632,68 @@ async fn project_filters_keep_the_search() {
     assert!(js.contains("url.searchParams.set(\"q\", q)"));
     assert!(js.contains("htmx:oobAfterSwap\", syncSearchLinks"));
 }
+
+#[tokio::test]
+async fn source_form_saves_every_new_issue_and_keeps_the_standing_job() {
+    use axle::store::{StandingJobDraft, StandingJobWrite, TaskSourceConfig};
+    let app = app().await;
+    let cookie = app.login().await;
+    let web = app.agent(WEB, "mac", "claude-code").await;
+    let project = web.agent.project_id.unwrap();
+    let csrf = csrf_for(&app, &cookie).await;
+    let store = &app.state.store;
+    let StandingJobWrite::Saved(job) = store
+        .create_standing_job(&StandingJobDraft {
+            id: axle::domain::StandingJobId::new(),
+            project,
+            name: "Issue intake",
+            instructions: "",
+            pin_host: None,
+            pin_harness: None,
+            now: app.state.clock.now(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("job not saved");
+    };
+    let host = axle::delivery::engine::github::github_host(&app.state.config.github.api_url);
+    store
+        .set_task_source_config(&TaskSourceConfig {
+            project_id: project,
+            source: "github".into(),
+            host: host.clone(),
+            external_project_id: String::new(),
+            enabled: false,
+            trigger: "label:axle".into(),
+            config_json: r#"{"repo":"acme/web-app"}"#.into(),
+            updated_at: app.state.clock.now(),
+            standing_job_id: Some(job.id),
+        })
+        .await
+        .unwrap();
+    let body = format!(
+        "csrf={csrf}&repo=acme%2Fweb-app&mode=any&label=axle&project_node_id=&status_field=Status&todo_value=Todo"
+    );
+    let r = app
+        .post_form(
+            &format!("/ui/projects/{project}/sources"),
+            Some(&cookie),
+            &body,
+        )
+        .await;
+    assert!(r.status.is_redirection(), "{}", r.status);
+    let saved = store
+        .get_task_source_config(project, "github", &host)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.trigger, "any");
+    assert_eq!(saved.standing_job_id, Some(job.id));
+    let page = app.get(&detail(project), Some(&cookie)).await;
+    assert!(
+        page.body
+            .contains(r#"<option value="any" selected>Every new issue</option>"#),
+        "the saved mode shows as chosen"
+    );
+}

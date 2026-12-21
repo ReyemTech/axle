@@ -737,6 +737,16 @@ impl SqliteStore {
                 tx.rollback().await?;
                 return Ok(TaskInsert::ExistingSource(existing));
             }
+            if let Some(job) = r.standing_job_id {
+                sqlx::query(
+                    "UPDATE tasks SET standing_job_id = ?3 WHERE scope_id = ?1 AND id = ?2",
+                )
+                .bind(in_scope)
+                .bind(task.id.to_string())
+                .bind(job.to_string())
+                .execute(&mut *tx)
+                .await?;
+            }
             if r.source == "github" {
                 let payload = serde_json::json!({"task_id": task.id, "task_title": task.title, "url": r.canonical_url, "metadata": serde_json::from_str::<serde_json::Value>(&r.metadata_json).unwrap_or_default()}).to_string();
                 sqlx::query("INSERT OR IGNORE INTO task_source_effects (scope_id,id,source,host,external_id,effect_key,kind,payload_json,attempts,available_at,created_at) VALUES (?1,?2,'github',?3,?4,?5,'comment_accepted',?6,0,?7,?7)")

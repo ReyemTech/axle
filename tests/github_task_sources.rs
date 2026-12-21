@@ -125,6 +125,7 @@ async fn source_adapter(
             trigger: trigger.into(),
             config_json: config_json.into(),
             updated_at: T0,
+            standing_job_id: None,
         })
         .await
         .unwrap();
@@ -562,5 +563,122 @@ async fn disabled_wrong_repo_closed_and_pull_requests_are_not_imported() {
             .await
             .unwrap()
             .is_none()
+    );
+}
+
+#[tokio::test]
+async fn any_trigger_imports_only_issues_opened_since_the_binding_was_saved() {
+    let stub = GithubStub::start().await;
+    let mut new = issue_with(20, "I_20", &[], "open");
+    new["created_at"] = json!("2026-12-17T09:05:00Z");
+    let mut old = issue_with(21, "I_21", &[], "open");
+    old["created_at"] = json!("2026-12-16T09:00:00Z");
+    stub.get("/repos/acme/web/issues/20", vec![StubResponse::ok(new)]);
+    stub.get("/repos/acme/web/issues/21", vec![StubResponse::ok(old)]);
+    let (adapter, store, _db, _) =
+        source_adapter(&stub, "any", r#"{"repo":"acme/web"}"#, true).await;
+    assert_eq!(
+        adapter.observe(hint(20, None, "acme/web")).await.unwrap(),
+        1
+    );
+    assert_eq!(
+        adapter.observe(hint(21, None, "acme/web")).await.unwrap(),
+        0
+    );
+    assert!(
+        store
+            .get_external_ref("github", "github.com", "I_20")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .get_external_ref("github", "github.com", "I_21")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn any_trigger_reconcile_lists_only_issues_since_the_cutoff() {
+    let stub = GithubStub::start().await;
+    let mut new = issue_with(22, "I_22", &[], "open");
+    new["created_at"] = json!("2026-12-17T09:00:00Z");
+    stub.get(
+        "/repos/acme/web/issues?state=open&since=2026-12-17T09:00:00Z&sort=updated&direction=desc&per_page=100&page=1",
+        vec![StubResponse::ok(json!([new.clone()]))],
+    );
+    stub.get("/repos/acme/web/issues/22", vec![StubResponse::ok(new)]);
+    let (adapter, store, _db, _) =
+        source_adapter(&stub, "any", r#"{"repo":"acme/web"}"#, true).await;
+    assert_eq!(adapter.reconcile().await.unwrap(), 1);
+    assert!(
+        store
+            .get_external_ref("github", "github.com", "I_22")
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn any_trigger_reconcile_window_is_at_most_seven_days() {
+    let stub = GithubStub::start().await;
+    let (adapter, store, _db, project) =
+        source_adapter(&stub, "any", r#"{"repo":"acme/web"}"#, true).await;
+    // Saved ten days ago: reconcile looks back seven days from now (T0), not ten.
+    let mut config = store
+        .get_task_source_config(project, "github", "github.com")
+        .await
+        .unwrap()
+        .unwrap();
+    config.updated_at = T0 - time::Duration::days(10);
+    store.set_task_source_config(&config).await.unwrap();
+    stub.get(
+        "/repos/acme/web/issues?state=open&since=2026-12-10T09:00:00Z&sort=updated&direction=desc&per_page=100&page=1",
+        vec![StubResponse::ok(json!([]))],
+    );
+    assert_eq!(adapter.reconcile().await.unwrap(), 0);
+    assert_eq!(stub.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn any_trigger_reconcile_imports_the_pages_read_when_it_hits_the_cap() {
+    let stub = GithubStub::start().await;
+    let base = "/repos/acme/web/issues?state=open&since=2026-12-17T09:00:00Z&sort=updated&direction=desc&per_page=100";
+    // Every page says there is another: the scan stops at the cap (30 pages).
+    for page in 1..=30 {
+        let body = if page == 1 {
+            let mut new = issue_with(23, "I_23", &[], "open");
+            new["created_at"] = json!("2026-12-17T09:30:00Z");
+            json!([new])
+        } else {
+            json!([])
+        };
+        stub.get(
+            &format!("{base}&page={page}"),
+            vec![StubResponse::ok(body).header(
+                "link",
+                &format!(
+                    "<https://api.github.com{base}&page={}>; rel=\"next\"",
+                    page + 1
+                ),
+            )],
+        );
+    }
+    let mut new = issue_with(23, "I_23", &[], "open");
+    new["created_at"] = json!("2026-12-17T09:30:00Z");
+    stub.get("/repos/acme/web/issues/23", vec![StubResponse::ok(new)]);
+    let (adapter, store, _db, _) =
+        source_adapter(&stub, "any", r#"{"repo":"acme/web"}"#, true).await;
+    assert_eq!(adapter.reconcile().await.unwrap(), 1);
+    assert!(
+        store
+            .get_external_ref("github", "github.com", "I_23")
+            .await
+            .unwrap()
+            .is_some()
     );
 }
