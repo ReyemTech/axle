@@ -3226,3 +3226,39 @@ async fn a_full_board_render_reads_live_reservations_once() {
         );
     }
 }
+
+/// Standing jobs (step 3): a card of a task that came through a job names it in words, in
+/// both densities and in the card fragment; other cards say nothing.
+#[tokio::test]
+async fn a_card_names_the_standing_job_its_task_came_through() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let routed = app.task(&infra, "triage #42", None).await;
+    app.task(&infra, "plain work", None).await;
+    let job = standing_job(&app, &infra, "Issue intake").await;
+    through_job(&app, routed.id, &job).await;
+    let chips = |page: &Page| select_texts(page, "[data-chip='standing-job']");
+
+    let detailed = app.get("/ui/board/columns", Some(&cookie)).await;
+    assert_eq!(chips(&detailed), ["Standing job: Issue intake"]);
+    assert_eq!(
+        detailed.tips("[data-chip='standing-job']"),
+        [
+            "Came through this standing job: routed to its pinned agent with its standing instructions"
+        ]
+    );
+    let compact_set = app
+        .get("/ui/board/density?set=compact", Some(&cookie))
+        .await;
+    let compact_cookie = format!(
+        "{cookie}; {}",
+        cookie_pair(&compact_set.set_cookie.unwrap())
+    );
+    let compact = app.get("/ui/board/columns", Some(&compact_cookie)).await;
+    assert_eq!(chips(&compact), ["Standing job: Issue intake"]);
+    let card = app
+        .get(&format!("/ui/tasks/{}/card", routed.id), Some(&cookie))
+        .await;
+    assert_eq!(chips(&card), ["Standing job: Issue intake"]);
+}

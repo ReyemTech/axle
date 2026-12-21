@@ -5,8 +5,11 @@ use sqlx::postgres::PgRow;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::domain::{ProjectId, StandingJobId};
-use crate::store::{StandingJob, StandingJobDraft, StandingJobWrite, StoreResult};
+use crate::domain::{ProjectId, StandingJobId, TaskId};
+use crate::store::{
+    StandingJob, StandingJobDraft, StandingJobSource, StandingJobWrite, StoreResult,
+    TaskStandingJob,
+};
 
 use super::PostgresStore;
 use super::common::{begin, live_project};
@@ -188,5 +191,110 @@ impl PostgresStore {
             .rows_affected();
         tx.commit().await?;
         Ok(n > 0)
+    }
+
+    pub(super) async fn list_task_standing_jobs(
+        &self,
+        tasks: &[TaskId],
+    ) -> StoreResult<Vec<TaskStandingJob>> {
+        if tasks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<Uuid> = tasks.iter().map(|id| id.as_uuid()).collect();
+        let mut c = self.db.read().await?;
+        let rows = sqlx::query(
+            "SELECT t.id AS task_id, j.id AS job_id, j.project_id, j.name \
+             FROM tasks t JOIN standing_jobs j ON j.id = t.standing_job_id \
+             WHERE t.id = ANY($1) AND t.standing_job_id IS NOT NULL",
+        )
+        .bind(ids)
+        .fetch_all(&mut *c)
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(TaskStandingJob {
+                    task_id: r.try_get::<Uuid, _>("task_id")?.into(),
+                    job_id: r.try_get::<Uuid, _>("job_id")?.into(),
+                    project_id: r.try_get::<Uuid, _>("project_id")?.into(),
+                    name: r.try_get("name")?,
+                })
+            })
+            .collect()
+    }
+
+    pub(super) async fn list_pinned_standing_jobs(&self) -> StoreResult<Vec<StandingJob>> {
+        let mut c = self.db.read().await?;
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            cols!(),
+            " FROM standing_jobs WHERE enabled \
+             AND (pin_host IS NOT NULL OR pin_harness IS NOT NULL) ORDER BY name, id"
+        ))
+        .fetch_all(&mut *c)
+        .await?;
+        rows.iter().map(job_from).collect()
+    }
+
+    pub(super) async fn list_standing_job_sources(
+        &self,
+        project: ProjectId,
+    ) -> StoreResult<Vec<StandingJobSource>> {
+        let mut c = self.db.read().await?;
+        let project = live_project(&mut c, project).await?;
+        let rows = sqlx::query(
+            "SELECT source, host, standing_job_id FROM project_task_sources \
+             WHERE project_id = $1 ORDER BY source, host",
+        )
+        .bind(project.as_uuid())
+        .fetch_all(&mut *c)
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(StandingJobSource {
+                    source: r.try_get("source")?,
+                    host: r.try_get("host")?,
+                    standing_job_id: r
+                        .try_get::<Option<Uuid>, _>("standing_job_id")?
+                        .map(Into::into),
+                })
+            })
+            .collect()
+    }
+
+    pub(super) async fn set_standing_job_sources(
+        &self,
+        job: StandingJobId,
+        sources: &[(String, String)],
+    ) -> StoreResult<bool> {
+        let mut tx = begin(&self.db).await?;
+        let project: Option<Uuid> =
+            sqlx::query_scalar("SELECT project_id FROM standing_jobs WHERE id = $1")
+                .bind(job.as_uuid())
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(project) = project else {
+            return Ok(false);
+        };
+        let project = live_project(&mut tx, project.into()).await?;
+        sqlx::query(
+            "UPDATE project_task_sources SET standing_job_id = NULL WHERE standing_job_id = $1",
+        )
+        .bind(job.as_uuid())
+        .execute(&mut *tx)
+        .await?;
+        for (source, host) in sources {
+            sqlx::query(
+                "UPDATE project_task_sources SET standing_job_id = $1 \
+                 WHERE project_id = $2 AND source = $3 AND host = $4",
+            )
+            .bind(job.as_uuid())
+            .bind(project.as_uuid())
+            .bind(source)
+            .bind(host)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 }

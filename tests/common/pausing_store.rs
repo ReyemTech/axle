@@ -2211,6 +2211,36 @@ impl Store for PausingStore {
         self.inner.set_standing_job_enabled(id, enabled, now).await
     }
 
+    async fn list_task_standing_jobs(
+        &self,
+        tasks: &[axle::domain::TaskId],
+    ) -> StoreResult<Vec<axle::store::TaskStandingJob>> {
+        self.before("list_task_standing_jobs").await;
+        self.inner.list_task_standing_jobs(tasks).await
+    }
+
+    async fn list_pinned_standing_jobs(&self) -> StoreResult<Vec<axle::store::StandingJob>> {
+        self.before("list_pinned_standing_jobs").await;
+        self.inner.list_pinned_standing_jobs().await
+    }
+
+    async fn list_standing_job_sources(
+        &self,
+        project: axle::domain::ProjectId,
+    ) -> StoreResult<Vec<axle::store::StandingJobSource>> {
+        self.before("list_standing_job_sources").await;
+        self.inner.list_standing_job_sources(project).await
+    }
+
+    async fn set_standing_job_sources(
+        &self,
+        job: axle::domain::StandingJobId,
+        sources: &[(String, String)],
+    ) -> StoreResult<bool> {
+        self.before("set_standing_job_sources").await;
+        self.inner.set_standing_job_sources(job, sources).await
+    }
+
     async fn get_finding(
         &self,
         id: axle::domain::FindingId,

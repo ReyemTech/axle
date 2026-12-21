@@ -355,6 +355,8 @@ pub struct TaskView {
     pub id: String,
     pub title: String,
     pub source_link: Option<String>,
+    /// The standing job the task came through: its name and its row on Standing jobs.
+    pub standing_job: Option<(String, String)>,
     pub status: &'static str,
     pub aspect: &'static str,
     pub label: &'static str,
@@ -1245,6 +1247,15 @@ pub(super) async fn render_task_page_with(
     let view = TaskView {
         id: task.id.to_string(),
         title: task.title.clone(),
+        standing_job: store
+            .list_task_standing_jobs(std::slice::from_ref(&task.id))
+            .await?
+            .into_iter()
+            .next()
+            .map(|j| {
+                let href = format!("/ui/projects/{}/jobs#job-{}", j.project_id, j.job_id);
+                (j.name, href)
+            }),
         source_link: store
             .list_external_refs_for_task(task.id)
             .await?

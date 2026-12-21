@@ -2759,6 +2759,48 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn list_task_standing_jobs(
+        &self,
+        tasks: &[crate::domain::TaskId],
+    ) -> StoreResult<Vec<TaskStandingJob>> {
+        self.timed(
+            "list_task_standing_jobs",
+            self.inner.list_task_standing_jobs(tasks),
+        )
+        .await
+    }
+
+    async fn list_pinned_standing_jobs(&self) -> StoreResult<Vec<StandingJob>> {
+        self.timed(
+            "list_pinned_standing_jobs",
+            self.inner.list_pinned_standing_jobs(),
+        )
+        .await
+    }
+
+    async fn list_standing_job_sources(
+        &self,
+        project: ProjectId,
+    ) -> StoreResult<Vec<StandingJobSource>> {
+        self.timed(
+            "list_standing_job_sources",
+            self.inner.list_standing_job_sources(project),
+        )
+        .await
+    }
+
+    async fn set_standing_job_sources(
+        &self,
+        job: crate::domain::StandingJobId,
+        sources: &[(String, String)],
+    ) -> StoreResult<bool> {
+        self.timed(
+            "set_standing_job_sources",
+            self.inner.set_standing_job_sources(job, sources),
+        )
+        .await
+    }
+
     async fn get_finding(
         &self,
         id: FindingId,

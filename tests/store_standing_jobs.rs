@@ -1,6 +1,7 @@
 //! Standing jobs' store (`store::standing_jobs`, step 1): create, edit, list, get and enable
 //! round-trip; a name is unique per project; a folded project's jobs list under its
-//! survivor; deleting a job clears the tasks and task sources that named it.
+//! survivor; deleting a job clears the tasks and task sources that named it. Step 3 adds the
+//! reads and the write the Standing jobs page, the task chip and Agents' "handles" use.
 
 use crate::common;
 
@@ -10,7 +11,7 @@ use axle::clock::TestClock;
 use axle::domain::{Eligibility, ProjectId, SessionId, StandingJobId, TaskId};
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{Caller, NewTask, TaskService};
-use axle::store::{StandingJob, StandingJobDraft, StandingJobWrite, Store};
+use axle::store::{StandingJob, StandingJobDraft, StandingJobWrite, Store, TaskSourceConfig};
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
 
@@ -401,5 +402,148 @@ store_matrix_raw!(
                 .await
                 .unwrap(),
         );
+    }
+);
+
+store_matrix_raw!(
+    standing_job_sources_task_names_and_pins,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let clock = Arc::new(TestClock::new(T0));
+        let me = resolve(&store, &clock, "github.com/acme/jobs").await;
+        let p = me.project.as_ref().unwrap().id;
+        let intake = saved(
+            store
+                .create_standing_job(&draft(p, "Issue intake"))
+                .await
+                .unwrap(),
+        );
+        let unpinned = saved(
+            store
+                .create_standing_job(&StandingJobDraft {
+                    pin_host: None,
+                    pin_harness: None,
+                    ..draft(p, "Release captain")
+                })
+                .await
+                .unwrap(),
+        );
+        store
+            .set_task_source_config(&TaskSourceConfig {
+                project_id: p,
+                source: "github".into(),
+                host: "github.com".into(),
+                external_project_id: String::new(),
+                enabled: true,
+                trigger: "label:axle".into(),
+                config_json: "{}".into(),
+                updated_at: T0,
+                standing_job_id: None,
+            })
+            .await
+            .unwrap();
+        let routed = |store: Arc<dyn Store>| async move {
+            store
+                .list_standing_job_sources(p)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|s| (s.source, s.host, s.standing_job_id))
+                .collect::<Vec<_>>()
+        };
+        let github = |job| vec![("github".to_string(), "github.com".to_string(), job)];
+        assert_eq!(routed(store.clone()).await, github(None));
+        let source = [("github".to_string(), "github.com".to_string())];
+        assert!(
+            store
+                .set_standing_job_sources(intake.id, &source)
+                .await
+                .unwrap()
+        );
+        assert_eq!(routed(store.clone()).await, github(Some(intake.id)));
+        // A source routes to one job: attaching it elsewhere moves it.
+        assert!(
+            store
+                .set_standing_job_sources(unpinned.id, &source)
+                .await
+                .unwrap()
+        );
+        assert_eq!(routed(store.clone()).await, github(Some(unpinned.id)));
+        assert!(
+            store
+                .set_standing_job_sources(unpinned.id, &[])
+                .await
+                .unwrap()
+        );
+        assert_eq!(routed(store.clone()).await, github(None));
+        assert!(
+            !store
+                .set_standing_job_sources(StandingJobId::new(), &source)
+                .await
+                .unwrap()
+        );
+        store
+            .set_standing_job_sources(intake.id, &source)
+            .await
+            .unwrap();
+
+        // The task chip's batched read: only tasks that came through a job.
+        let tasks = TaskService::new(
+            store.clone(),
+            clock.clone(),
+            Duration::minutes(15),
+            Duration::hours(2),
+            Duration::seconds(90),
+        );
+        let mut ids = Vec::new();
+        for title in ["triage #42", "plain"] {
+            ids.push(
+                tasks
+                    .create(
+                        Caller::Agent(&me),
+                        NewTask {
+                            project_id: p,
+                            title: title.into(),
+                            ..NewTask::default()
+                        },
+                    )
+                    .await
+                    .unwrap()
+                    .id,
+            );
+        }
+        raw.execute(&format!(
+            "UPDATE tasks SET standing_job_id = '{}' WHERE id = '{}'",
+            intake.id, ids[0]
+        ))
+        .await;
+        let named = store.list_task_standing_jobs(&ids).await.unwrap();
+        assert_eq!(named.len(), 1);
+        assert_eq!(
+            (
+                named[0].task_id,
+                named[0].job_id,
+                named[0].project_id,
+                named[0].name.as_str()
+            ),
+            (ids[0], intake.id, p, "Issue intake")
+        );
+        assert!(store.list_task_standing_jobs(&[]).await.unwrap().is_empty());
+
+        // "handles": enabled jobs with a pin only.
+        let pinned = |store: Arc<dyn Store>| async move {
+            store
+                .list_pinned_standing_jobs()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|j| j.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(pinned(store.clone()).await, vec!["Issue intake"]);
+        store
+            .set_standing_job_enabled(intake.id, false, T0)
+            .await
+            .unwrap();
+        assert!(pinned(store.clone()).await.is_empty());
     }
 );

@@ -522,6 +522,8 @@ pub struct CardView {
     pub id: String,
     pub title: String,
     pub source_link: Option<String>,
+    /// The name of the standing job the task came through ("Standing job: <name>").
+    pub standing_job: Option<String>,
     pub status: &'static str,
     /// The signal aspect and the word beside it (a planning task's plan state shows here).
     pub aspect: &'static str,
@@ -1184,6 +1186,7 @@ async fn card(labels: &mut Labels<'_>, ctx: CardCtx, task: &Task) -> StoreResult
             task.title.clone()
         },
         source_link: None,
+        standing_job: None,
         status: task.status.as_str(),
         aspect,
         label,
@@ -1252,6 +1255,30 @@ async fn source_links_for_ids(
         }
     }
     Ok(links)
+}
+
+/// The names of the standing jobs `ids` came through, in one read.
+async fn standing_job_names(
+    store: &dyn Store,
+    ids: &[TaskId],
+) -> StoreResult<HashMap<TaskId, String>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    Ok(store
+        .list_task_standing_jobs(ids)
+        .await?
+        .into_iter()
+        .map(|j| (j.task_id, j.name))
+        .collect())
+}
+
+fn apply_standing_jobs(cards: &mut [CardView], names: &HashMap<TaskId, String>) {
+    for card in cards {
+        if let Ok(id) = card.id.parse::<TaskId>() {
+            card.standing_job = names.get(&id).cloned();
+        }
+    }
 }
 
 fn apply_source_links(cards: &mut [CardView], links: &HashMap<TaskId, String>) {
@@ -1481,6 +1508,9 @@ pub async fn card_fragment(
         .await?
         .get(&task.id)
         .cloned();
+    card.standing_job = standing_job_names(&*state.store, std::slice::from_ref(&task.id))
+        .await?
+        .remove(&task.id);
     card.blocked_by = blocked_by_one(&*state.store, &task).await?;
     let marks = OverlapCounts::with_nudges(&state, Some(task.project_id), ctx.now).await?;
     card.overlaps = marks.of(task.id);
@@ -2308,10 +2338,15 @@ async fn columns(
         .filter_map(|card| card.id.parse::<TaskId>().ok())
         .collect();
     let links = source_links_for_ids(&*state.store, &ids).await?;
+    // The "Standing job" chips: one batched read too.
+    let jobs = standing_job_names(&*state.store, &ids).await?;
     for column in &mut out {
         apply_source_links(&mut column.cards, &links);
         apply_source_links(&mut column.requested, &links);
         apply_source_links(&mut column.gated, &links);
+        apply_standing_jobs(&mut column.cards, &jobs);
+        apply_standing_jobs(&mut column.requested, &jobs);
+        apply_standing_jobs(&mut column.gated, &jobs);
     }
     Ok(out)
 }

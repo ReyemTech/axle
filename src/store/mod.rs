@@ -1757,6 +1757,29 @@ pub trait Store: Send + Sync {
         enabled: bool,
         now: OffsetDateTime,
     ) -> StoreResult<bool>;
+    /// The jobs `tasks` came through, one row per task that has one (a batched read for the
+    /// board's and task page's "Standing job" chip).
+    async fn list_task_standing_jobs(
+        &self,
+        tasks: &[crate::domain::TaskId],
+    ) -> StoreResult<Vec<TaskStandingJob>>;
+    /// Every enabled job of the scope with a host or harness pin (the Agents list's
+    /// "handles"), by name.
+    async fn list_pinned_standing_jobs(&self) -> StoreResult<Vec<StandingJob>>;
+    /// `project`'s task source bindings (a folded project reads as its survivor) and the job
+    /// each routes to, by source and host.
+    async fn list_standing_job_sources(
+        &self,
+        project: ProjectId,
+    ) -> StoreResult<Vec<StandingJobSource>>;
+    /// Makes `sources` (source, host) of job `job`'s project the ones that route to it: each
+    /// listed binding moves to the job (from any other job), every other binding of the job
+    /// is cleared. `false` when the job does not exist.
+    async fn set_standing_job_sources(
+        &self,
+        job: crate::domain::StandingJobId,
+        sources: &[(String, String)],
+    ) -> StoreResult<bool>;
 
     // ---- findings board (`store::knowledge` holds the rules) ----
 

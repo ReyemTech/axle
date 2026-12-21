@@ -1820,6 +1820,32 @@ impl Store for SqliteStore {
         SqliteStore::set_standing_job_enabled(self, id, enabled, now).await
     }
 
+    async fn list_task_standing_jobs(
+        &self,
+        tasks: &[crate::domain::TaskId],
+    ) -> StoreResult<Vec<super::TaskStandingJob>> {
+        SqliteStore::list_task_standing_jobs(self, tasks).await
+    }
+
+    async fn list_pinned_standing_jobs(&self) -> StoreResult<Vec<super::StandingJob>> {
+        SqliteStore::list_pinned_standing_jobs(self).await
+    }
+
+    async fn list_standing_job_sources(
+        &self,
+        project: ProjectId,
+    ) -> StoreResult<Vec<super::StandingJobSource>> {
+        SqliteStore::list_standing_job_sources(self, project).await
+    }
+
+    async fn set_standing_job_sources(
+        &self,
+        job: crate::domain::StandingJobId,
+        sources: &[(String, String)],
+    ) -> StoreResult<bool> {
+        SqliteStore::set_standing_job_sources(self, job, sources).await
+    }
+
     async fn get_finding(
         &self,
         id: crate::domain::FindingId,

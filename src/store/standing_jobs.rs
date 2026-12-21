@@ -41,3 +41,20 @@ pub enum StandingJobWrite {
     /// The job to edit does not exist.
     NotFound,
 }
+
+/// The standing job a task came through (`tasks.standing_job_id`), with the job's name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskStandingJob {
+    pub task_id: crate::domain::TaskId,
+    pub job_id: StandingJobId,
+    pub project_id: ProjectId,
+    pub name: String,
+}
+
+/// One of a project's task source bindings and the job it routes to, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StandingJobSource {
+    pub source: String,
+    pub host: String,
+    pub standing_job_id: Option<StandingJobId>,
+}
