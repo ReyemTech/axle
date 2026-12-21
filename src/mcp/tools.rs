@@ -1000,7 +1000,8 @@ impl AxleMcp {
              (its URL; creator or owner). Declare the files it touches with `paths` (globs, \
              replacing the declared set; holder only): overlaps with other live work are reported, never blocked. Set \
              its `priority` (low, normal or high; creator or holder); only the human sets or \
-             clears urgent."
+             clears urgent. Set `clear_eligibility` to `true` to remove the task's host and \
+             harness pins."
         ),
         annotations(
             read_only_hint = false,
