@@ -1855,6 +1855,15 @@ a.chip:hover { text-decoration: underline; }
 .chip[data-chip="delegation-done"] { border-color: var(--rule); background: transparent; color: var(--muted); }
 .chip[data-chip="delegation-lost"] { border-color: var(--danger); background: var(--danger-soft); color: var(--danger); }
 .agent-activity { display: block; font-size: 12px; color: var(--muted); }
+/* Standing jobs: the task's "Standing job: <name>" chip and a job's Enabled or Disabled are
+   facts, not alerts: quiet outlines, the words carry them. */
+.chip:is([data-chip="standing-job"], [data-chip="job-enabled"], [data-chip="job-disabled"]) { border-color: var(--rule-strong); background: transparent; color: var(--muted); }
+/* A job's row: its facts and Disable on one line, its instructions and Edit under them. */
+.job-row .job-instructions, .job-row .job-edit { flex: 1 1 100%; margin: 0; }
+.job-row .job-instructions { white-space: pre-wrap; overflow-wrap: anywhere; }
+.job-row .job-edit[open] > summary { margin-bottom: 10px; }
+/* "handles: Issue intake": the standing jobs that pin this agent (DESIGN.md "Counters and lists"). */
+.agent-handles { display: block; font-size: 12px; }
 /* Advisory file reservations: the task page's Paths panel (the card chip is a default warn chip). */
 .path-list { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12.5px; }
 .overlap-list .overlap-paths { grid-column: 2; font-size: 12px; overflow-wrap: anywhere; }

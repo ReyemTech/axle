@@ -2288,3 +2288,32 @@ async fn timeline_chart_is_hidden_until_scripted_and_has_labelled_controls() {
     assert!(page.body.contains(&axle::ui::assets::url("timeline.js")));
     assert!(!page.body.contains("<script>"));
 }
+
+/// Standing jobs (step 3): the task page names the job its task came through and links to
+/// the job's row on the project's Standing jobs page.
+#[tokio::test]
+async fn the_task_page_links_the_standing_job_it_came_through() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let task = app.task(&infra, "triage #42", None).await;
+    let page = |id: TaskId| format!("/ui/tasks/{id}");
+    let plain = app.get(&page(task.id), Some(&cookie)).await;
+    assert!(select_texts(&plain, "[data-chip='standing-job']").is_empty());
+
+    let job = standing_job(&app, &infra, "Issue intake").await;
+    through_job(&app, task.id, &job).await;
+    let routed = app.get(&page(task.id), Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&routed, "a[data-chip='standing-job']"),
+        ["Standing job: Issue intake"]
+    );
+    assert_eq!(
+        routed.attrs("a[data-chip='standing-job']", "href"),
+        [format!(
+            "/ui/projects/{}/jobs#job-{}",
+            infra.agent.project_id.unwrap(),
+            job.id
+        )]
+    );
+}

@@ -515,6 +515,39 @@ fn form(csrf: &str, fields: &[(&str, &str)]) -> String {
     serde_urlencoded::to_string(&all).unwrap()
 }
 
+/// A standing job named `name` in `by`'s project, pinning `by` (its host and harness).
+async fn standing_job(app: &App, by: &Resolved, name: &str) -> axle::store::StandingJob {
+    let written = app
+        .state
+        .store
+        .create_standing_job(&axle::store::StandingJobDraft {
+            id: axle::domain::StandingJobId::new(),
+            project: by.agent.project_id.unwrap(),
+            name,
+            instructions: "Triage each new issue.",
+            pin_host: Some(&by.agent.host),
+            pin_harness: Some(&by.agent.harness),
+            sources: None,
+            now: axle::clock::Clock::now(&*app.clock),
+        })
+        .await
+        .unwrap();
+    match written {
+        axle::store::StandingJobWrite::Saved(job) => job,
+        other => panic!("not saved: {other:?}"),
+    }
+}
+
+/// Marks `task` as having come through `job` (what an import through the job writes).
+async fn through_job(app: &App, task: TaskId, job: &axle::store::StandingJob) {
+    sqlx::query("UPDATE tasks SET standing_job_id = ?1 WHERE id = ?2")
+        .bind(job.id.to_string())
+        .bind(task.to_string())
+        .execute(&app.pool)
+        .await
+        .unwrap();
+}
+
 const WEB_APP: &str = "github.com/acme/web-app";
 
 /// A human-created gated task in `by`'s project, claimed by `by` and with a plan submitted.

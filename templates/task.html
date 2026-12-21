@@ -17,6 +17,7 @@
     <div class="task-meta">
       <span class="status" data-aspect="{{ task.aspect }}">{% call ui::state(task.aspect, task.label) %}{% endcall %}</span>
       {% call ui::pill(task.project) %}{% endcall %}
+      {% if let Some((name, href)) = task.standing_job %}{% call ui::chip_nav("standing-job", "Standing job: " ~ name, href, "Came through this standing job: routed to its pinned agent with its standing instructions") %}{% endcall %}{% endif %}
       <span class="task-size">size: {{ task.size }}</span>
       {% if !task.requirements.is_empty() %}<span class="task-requirements">requires: {{ task.requirements|join(", ") }}</span>{% endif %}
       {% call(tid) ui::tipped("Task priority: agents pick higher priority work first") %}<span class="priority" data-priority="{{ task.priority }}" tabindex="0" aria-describedby="{{ tid }}">priority: {{ task.priority }}</span>{% endcall %}

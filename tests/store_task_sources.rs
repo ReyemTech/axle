@@ -833,6 +833,7 @@ store_matrix_raw!(
                 instructions: "Reproduce first, then fix.",
                 pin_host: Some("mini"),
                 pin_harness: Some("codex"),
+                sources: None,
                 now: NOW,
             })
             .await

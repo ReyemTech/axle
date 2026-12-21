@@ -160,12 +160,17 @@ async fn the_page_has_every_section_and_links_out() {
         page.attrs(".project-actions a", "href"),
         [
             format!("/ui/board?project={id}"),
+            format!("/ui/projects/{id}/jobs"),
             format!("/ui/settings?scope={id}")
         ]
     );
     assert_eq!(
         select_texts(&page, ".project-actions a"),
-        ["Open board", "Settings for acme/platform-infra"]
+        [
+            "Open board",
+            "Standing jobs",
+            "Settings for acme/platform-infra"
+        ]
     );
     // The Autonomy section refreshes itself, and waits while a dialog in it is open.
     let panel = format!("#autonomy-{id}");
@@ -650,6 +655,7 @@ async fn source_form_saves_every_new_issue_and_keeps_the_standing_job() {
             instructions: "",
             pin_host: None,
             pin_harness: None,
+            sources: None,
             now: app.state.clock.now(),
         })
         .await
@@ -695,5 +701,234 @@ async fn source_form_saves_every_new_issue_and_keeps_the_standing_job() {
         page.body
             .contains(r#"<option value="any" selected>Every new issue</option>"#),
         "the saved mode shows as chosen"
+    );
+}
+
+/// Standing jobs (step 3): the project's page lists its jobs and creates, edits, disables
+/// and enables them, pinning an agent through the agent picker and attaching task sources.
+#[tokio::test]
+async fn standing_jobs_page_creates_edits_disables_and_enables() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let me = app.agent(WEB, "mac", "claude-code").await;
+    let other = app.agent(INFRA, "mac", "codex").await;
+    let id = me.agent.project_id.unwrap();
+    let store = &app.state.store;
+    store
+        .set_task_source_config(&axle::store::TaskSourceConfig {
+            project_id: id,
+            source: "github".into(),
+            host: "github.com".into(),
+            external_project_id: String::new(),
+            enabled: true,
+            trigger: "label:axle".into(),
+            config_json: "{}".into(),
+            updated_at: datetime!(2026-11-27 9:00 UTC),
+            standing_job_id: None,
+        })
+        .await
+        .unwrap();
+    let jobs = format!("/ui/projects/{id}/jobs");
+
+    // The project page links to it.
+    let detail_page = app.get(&detail(id), Some(&cookie)).await;
+    assert!(
+        detail_page
+            .attrs(".project-actions a", "href")
+            .contains(&jobs),
+        "{}",
+        detail_page.body
+    );
+
+    let page = app.get(&jobs, Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert!(page.text().contains("No standing jobs yet"));
+    assert!(page.text().contains("grants no permissions"));
+    // The pin is chosen in the agent picker, over this project's agents.
+    assert_eq!(
+        page.attrs("#job-agent-new", "data-picker-src"),
+        [format!("/ui/options/agents?project={id}&q=")]
+    );
+    assert!(select_texts(&page, "#job-agent-new option").contains(&"claude-code@mac".into()));
+    let csrf = csrf_of(&page);
+
+    // Without the CSRF field the write is refused.
+    let refused = app
+        .post_form(&jobs, Some(&cookie), "name=Issue+intake")
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+
+    let agent = me.agent.id.to_string();
+    let created = app
+        .post_form(
+            &jobs,
+            Some(&cookie),
+            &form(
+                &csrf,
+                &[
+                    ("name", " Issue intake "),
+                    ("instructions", "Label, link duplicates, or close."),
+                    ("agent", &agent),
+                    ("source", "github:github.com"),
+                ],
+            ),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::SEE_OTHER, "{}", created.body);
+    let job = store.list_standing_jobs(id).await.unwrap().remove(0);
+    assert_eq!(
+        (
+            job.name.as_str(),
+            job.pin_host.as_deref(),
+            job.pin_harness.as_deref()
+        ),
+        ("Issue intake", Some("mac"), Some("claude-code"))
+    );
+    assert_eq!(
+        created.location.as_deref(),
+        Some(format!("{jobs}#job-{}", job.id).as_str())
+    );
+    let sources = store.list_standing_job_sources(id).await.unwrap();
+    assert_eq!(sources[0].standing_job_id, Some(job.id));
+
+    let page = app.get(&jobs, Some(&cookie)).await;
+    let row = select_texts(&page, ".job-row .row-main").join(" ");
+    for words in [
+        "Issue intake",
+        "Enabled",
+        "Agent: claude-code@mac",
+        "GitHub issues (github.com)",
+    ] {
+        assert!(row.contains(words), "{words}: {row}");
+    }
+    assert_eq!(
+        select_texts(&page, ".job-row button"),
+        ["Disable Issue intake", "Save standing job"]
+    );
+
+    // A second job of the same name is refused in place, keeping what was typed.
+    let taken = app
+        .post_form(
+            &jobs,
+            Some(&cookie),
+            &form(
+                &csrf,
+                &[("name", "Issue intake"), ("instructions", "Keep me")],
+            ),
+        )
+        .await;
+    assert_eq!(taken.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        taken
+            .text()
+            .contains("already has a standing job named Issue intake")
+    );
+    assert_eq!(select_texts(&taken, "#job-instructions-new"), ["Keep me"]);
+    // So is an agent of another project, and a blank name.
+    let foreign = other.agent.id.to_string();
+    for fields in [
+        vec![("name", "Release captain"), ("agent", foreign.as_str())],
+        vec![("name", "  ")],
+    ] {
+        let page = app
+            .post_form(&jobs, Some(&cookie), &form(&csrf, &fields))
+            .await;
+        assert_eq!(page.status, StatusCode::UNPROCESSABLE_ENTITY, "{fields:?}");
+    }
+    assert_eq!(store.list_standing_jobs(id).await.unwrap().len(), 1);
+
+    // Edit: rename, unpin, detach the source.
+    let edited = app
+        .post_form(
+            &format!("{jobs}/{}", job.id),
+            Some(&cookie),
+            &form(&csrf, &[("name", "Intake"), ("agent", "")]),
+        )
+        .await;
+    assert_eq!(edited.status, StatusCode::SEE_OTHER, "{}", edited.body);
+    let job = store.get_standing_job(job.id).await.unwrap().unwrap();
+    assert_eq!(
+        (job.name.as_str(), job.pin_host.as_deref()),
+        ("Intake", None)
+    );
+    assert_eq!(
+        store.list_standing_job_sources(id).await.unwrap()[0].standing_job_id,
+        None
+    );
+
+    // Disable, then enable.
+    let toggle = format!("{jobs}/{}/enabled", job.id);
+    let off = app
+        .post_form(&toggle, Some(&cookie), &form(&csrf, &[("enabled", "off")]))
+        .await;
+    assert_eq!(off.status, StatusCode::SEE_OTHER);
+    assert!(
+        !store
+            .get_standing_job(job.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .enabled
+    );
+    let page = app.get(&jobs, Some(&cookie)).await;
+    assert!(
+        select_texts(&page, ".job-row .row-main")
+            .join(" ")
+            .contains("Disabled")
+    );
+    assert!(select_texts(&page, ".job-row button").contains(&"Enable Intake".into()));
+    app.post_form(&toggle, Some(&cookie), &form(&csrf, &[("enabled", "on")]))
+        .await;
+    assert!(
+        store
+            .get_standing_job(job.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .enabled
+    );
+
+    // A job of another project is not this page's to edit.
+    let theirs = standing_job(&app, &other, "Release captain").await;
+    let wrong = app
+        .post_form(
+            &format!("{jobs}/{}", theirs.id),
+            Some(&cookie),
+            &form(&csrf, &[("name", "Mine now")]),
+        )
+        .await;
+    assert_eq!(wrong.status, StatusCode::NOT_FOUND);
+}
+
+/// A refused save keeps the agent it pinned even when the page's capped agent list leaves it
+/// out (one picked through the picker's server search).
+#[tokio::test]
+async fn a_refused_save_keeps_an_agent_beyond_the_capped_list() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let mut agents = Vec::new();
+    for n in 0..55 {
+        agents.push(app.agent(WEB, &format!("host{n:02}"), "claude-code").await);
+    }
+    let id = agents[0].agent.project_id.unwrap();
+    let jobs = format!("/ui/projects/{id}/jobs");
+    let page = app.get(&jobs, Some(&cookie)).await;
+    let listed = page.attrs("#job-agent-new option", "value");
+    let beyond = agents
+        .iter()
+        .map(|a| a.agent.id.to_string())
+        .find(|a| !listed.contains(a))
+        .expect("an agent beyond the capped list");
+    let refused = app
+        .post_form(
+            &jobs,
+            Some(&cookie),
+            &form(&csrf_of(&page), &[("name", " "), ("agent", &beyond)]),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        refused.attrs("#job-agent-new option[selected]", "value"),
+        [beyond]
     );
 }

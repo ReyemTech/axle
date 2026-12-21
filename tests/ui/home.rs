@@ -458,3 +458,38 @@ async fn home_delivery_health_line() {
         panel.body
     );
 }
+
+/// Standing jobs (step 3): an agent row says which enabled standing jobs pin it.
+#[tokio::test]
+async fn an_agent_row_says_which_standing_jobs_it_handles() {
+    use axle::clock::Clock;
+    let app = app().await;
+    let cookie = app.login().await;
+    let pinned = app.agent(INFRA, "mac", "claude-code").await;
+    app.agent(INFRA, "mac", "codex").await;
+    standing_job(&app, &pinned, "Issue intake").await;
+    let captain = standing_job(&app, &pinned, "Release captain").await;
+    let handles = |page: &Page| select_texts(page, ".agent-handles");
+
+    let home = app.get("/ui/", Some(&cookie)).await;
+    assert_eq!(handles(&home), ["handles: Issue intake, Release captain"]);
+    // On the pinned agent's row only, not on the codex agent's beside it.
+    let rows: Vec<String> = select_texts(&home, "li.agent")
+        .into_iter()
+        .filter(|r| r.contains("handles:"))
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert!(
+        rows[0].contains("claude-code") && !rows[0].contains("codex"),
+        "{rows:?}"
+    );
+
+    // A disabled job handles nothing.
+    app.state
+        .store
+        .set_standing_job_enabled(captain.id, false, app.clock.now())
+        .await
+        .unwrap();
+    let home = app.get("/ui/home/panel", Some(&cookie)).await;
+    assert_eq!(handles(&home), ["handles: Issue intake"]);
+}

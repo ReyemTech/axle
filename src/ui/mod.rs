@@ -45,6 +45,7 @@ mod queue;
 pub mod reason;
 pub mod settings;
 pub mod signals;
+mod standing_jobs;
 pub mod task_page;
 pub mod task_sources;
 pub mod timeline;
@@ -1033,6 +1034,15 @@ pub fn routes(state: AppState) -> Router<AppState> {
         )
         .route("/ui/projects/{id}/hook", post(signals::create_hook))
         .route("/ui/projects/{id}/sources", post(task_sources::save))
+        .route(
+            "/ui/projects/{id}/jobs",
+            get(standing_jobs::page).post(standing_jobs::create),
+        )
+        .route("/ui/projects/{id}/jobs/{job}", post(standing_jobs::update))
+        .route(
+            "/ui/projects/{id}/jobs/{job}/enabled",
+            post(standing_jobs::set_enabled),
+        )
         .route("/ui/projects/{id}/hook/rotate", post(signals::rotate_hook))
         .route("/ui/projects/{id}/hook/delete", post(signals::delete_hook))
         .route("/ui/settings/wake-pause", post(actions::set_wake_paused))

@@ -740,7 +740,9 @@ async fn store_calls_per_route() {
     // it no longer reads which projects have board work.
     // Rebases 2/5: the cards' "overlaps #N (same code)" chips read every live branch's
     // hunks once per render (`live_branch_hunks`, one read).
-    budget("board, boosted", &board_boosted, 40);
+    // Standing jobs 3/5: the cards' "Standing job" chips read their jobs' names once per
+    // render (`list_task_standing_jobs`, one batched read, none without cards).
+    budget("board, boosted", &board_boosted, 41);
     // Hiding a plan card rebuilds it, with its plan's `plan_submitted` event (one read).
     budget("snooze in place", &snooze, 6);
     budget("ack in place", &ack, 7);
@@ -750,10 +752,13 @@ async fn store_calls_per_route() {
     // panel's delivery-health line adds three constant-time reads (follow-ups by day, owner
     // waits, first push to deployed). Busy-silence cards add three constant reads through
     // the shared top bar: held tasks, live sessions, and open delegations.
-    budget("home", &overview, 48);
+    // Standing jobs 3/5: the agent rows' "handles" read every enabled pinned job once
+    // (`list_pinned_standing_jobs`, none without agent rows); the boosted home stays within
+    // its budget.
+    budget("home", &overview, 49);
     budget("home, boosted", &home_boosted, 19);
     budget("home attention re-fetch", &home_attention, 4);
-    budget("home panel re-fetch", &home_panel, 18);
+    budget("home panel re-fetch", &home_panel, 19);
     // Activity: the top bar's counts plus one read per list; thread titles in one read.
     // Busy-silence cards add three constant reads to the shared top bar: held tasks, live
     // sessions, and open delegations.
@@ -765,7 +770,8 @@ async fn store_calls_per_route() {
     budget("activity finished, boosted", &finished_boosted, 4);
     // The strip's shared counts include the unread count (one read).
     // Rebases 2/5: plus the same-code chips' one `live_branch_hunks` read.
-    budget("board", &board_page, 68);
+    // Standing jobs 3/5: plus the chips' one `list_task_standing_jobs` read.
+    budget("board", &board_page, 69);
     // Projects: one read each for the projects, deliveries, settings, webhook health and
     // every project's App repository links (the filters), the task lists by state Home reads
     // too, and the top bar; nothing per project.
@@ -796,7 +802,8 @@ async fn store_calls_per_route() {
     // project (one here).
     // Guardrails: the Checks panel reads the task's `checked` events and its last push (two
     // reads).
-    budget("task page", &task, 64);
+    // Standing jobs 3/5: the "Standing job" chip reads the task's job (one read).
+    budget("task page", &task, 65);
     // The Timeline panel (a fragment): the session, the task, one children read per level of
     // its tree (one here, a leaf) and one page of spans. Nothing per span or per task.
     budget("timeline fragment", &timeline, 4);

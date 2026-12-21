@@ -1067,8 +1067,10 @@ card says "Also unblocks: &lt;title&gt;", since your decision there unblocks bot
   <img src="images/task-plan-approval.webp" width="1440" alt="A task page with a plan awaiting approval: the plan text, one Approve button per path the plan offers, Approve as written and a Request changes note field, then the task's thread, with an Actions panel (Post to the thread, Force release, Cancel task, Priority) on the right.">
 </picture>
 
-Under the title, the header names the status, the project, the priority ("priority: high";
-normal is shown too), the holder and who created the task.
+Under the title, the header names the status, the project, the
+[standing job](#standing-jobs) it came through ("Standing job: Issue intake", a link to the
+job), the priority ("priority: high"; normal is shown too), the holder and who created the
+task.
 
 Task pages are addressed by task ID and show that task and its project context regardless of
 the top-bar scope. The scope still applies when navigating to a scoped list or summary page.
@@ -1337,7 +1339,8 @@ overview update and every 30 seconds).
   its autonomy ("Autonomy: pick up", "Autonomy held · quiet hours", "Autonomy: off") and its
   delivery ("Delivery: ok", the GitHub problem, or "no GitHub source").
 - **Agents**: live agents first; the ones seen in the last 24 hours but not live wait behind
-  **Show N stale**. With none: **No agents yet. Connect a machine**. Sessions that died empty
+  **Show N stale**. An agent that enabled [standing jobs](#standing-jobs) pin adds
+  "handles: Issue intake". With none: **No agents yet. Connect a machine**. Sessions that died empty
   (a one-shot `codex review`, say) are hidden after 6 hours and deleted after 24; see
   [one-shot runs and session pruning](concepts.md#one-shot-runs-and-session-pruning).
 - **Recent**: tasks finished in the last two hours, with who finished them and their PR;
@@ -1557,7 +1560,7 @@ into; a git project has none.
 ### A project's page
 
 `/ui/projects/<id>` has the project's name, key and machine, then **Rename…** (and, for a
-local project, **Move into another project…**), **Hide** (or **Unhide**), **Open board** and **Settings for <name>** (its overrides on the [Settings page](#settings)).
+local project, **Move into another project…**), **Hide** (or **Unhide**), **Open board**, **Standing jobs** (the project's [standing jobs](#standing-jobs)) and **Settings for <name>** (its overrides on the [Settings page](#settings)).
 **Hide** takes the project out of the list's Active filter and the project pickers; its
 tasks, board and history stay as they are, and **Unhide** brings it back. Open Projects
 lists and pickers in other tabs follow at once. An
@@ -1658,6 +1661,34 @@ is read-only; there is no editor.
 When the GitHub source is unhealthy for a project with stages, a warn banner under the top
 bar says so ("GitHub token rejected since 10:02 — delivery stages are paused.") until the
 next good poll.
+
+### Standing jobs
+
+A standing job is a named, long-lived duty in a project, such as "Issue intake" or "Release
+captain": it routes a kind of task to one agent with standing instructions. It grants no
+permissions; it only says who handles that kind of task and what they are told. (It is not
+a user role.) `/ui/projects/<id>/jobs`, linked as **Standing jobs** from the project's
+page, lists the project's jobs by name, one row each: the
+name, **Enabled** or **Disabled** in words, "Agent: claude-code@mac" (or "No agent
+pinned"), the attached task sources ("Sources: GitHub issues (github.com)", or "none") and
+the standing instructions.
+
+- **Edit** opens the job's form in place; **New standing job** under the list is the same
+  form, empty. **Name** (unique in the project, at most 80 characters), **Standing
+  instructions** (at most 8,000), **Pinned agent** (the searchable agent picker over the
+  project's agents; **No agent pinned** leaves the job's tasks to any eligible agent) and
+  **Task sources** (a checkbox per source set up under the project's **Task sources**; a
+  source routes to one job, so ticking one another job has, as its hint says, moves it
+  here). **Create standing job** or **Save standing job** saves it. A name the project
+  already uses, a blank name or an agent of another project is refused on the page with
+  the reason, keeping what you typed.
+- **Disable** stops a job routing anything until **Enable** turns it back on; it keeps its
+  settings and sources.
+
+A task that came through a job carries a quiet **Standing job: Issue intake** chip on its
+board card (both densities) and on its task page, where it links to the job's row. On
+[Home](#home), an agent row adds "handles: Issue intake, Release captain" for the enabled
+jobs that pin it.
 
 ## Tokens
 

@@ -391,6 +391,9 @@ pub struct AgentRow {
     pub context: Option<super::handoff::ContextChip>,
     /// Hand off, or Cancel handoff while one is live.
     pub action: Option<ConfirmDialog>,
+    /// The enabled standing jobs that pin this agent, by name ("Issue intake, Release
+    /// captain"); `None` when none does.
+    pub handles: Option<String>,
 }
 
 /// Projects, Agents and Recent: the region that re-fetches on `overview`.
@@ -626,6 +629,8 @@ async fn agents(
     let wake_tasks: Vec<TaskId> = wakes.values().filter_map(|w| w.task_id).collect();
     labels.prefetch_titles(&wake_tasks).await?;
     let all = settings::all_effective(&*state.store).await?;
+    // One read for every row's "handles" (enabled jobs with a pin are few).
+    let jobs = state.store.list_pinned_standing_jobs().await?;
 
     let (mut live, mut stale) = (Vec::new(), Vec::new());
     for (agent, seen, session) in recent {
@@ -690,6 +695,17 @@ async fn agents(
             handoff,
             context,
             action,
+            handles: {
+                let names: Vec<&str> = jobs
+                    .iter()
+                    .filter(|j| {
+                        Some(j.project_id) == agent.project_id
+                            && super::standing_jobs::pins(j, &agent.host, &agent.harness)
+                    })
+                    .map(|j| j.name.as_str())
+                    .collect();
+                (!names.is_empty()).then(|| names.join(", "))
+            },
         };
         if is_live {
             live.push(row);

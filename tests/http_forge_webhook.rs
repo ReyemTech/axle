@@ -1182,6 +1182,7 @@ async fn issues_opened_with_the_any_trigger_imports_to_the_standing_job() {
             instructions: "Triage within the hour.",
             pin_host: Some("mini"),
             pin_harness: None,
+            sources: None,
             now: T0,
         })
         .await

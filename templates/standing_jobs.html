@@ -1,0 +1,55 @@
+{% extends "components/shell.html" %}
+{% import "components/layout.html" as layout %}
+{% import "components/ui.html" as ui %}
+{% import "components/forms.html" as forms %}
+{% import "components/picker.html" as picker %}
+{% block title %}Standing jobs · {{ project_name }}{% endblock %}
+{%- macro job_form(f, token, project_id) -%}
+<form class="stack job-form" method="post" action="{{ f.action }}">
+  {% call ui::csrf(token) %}{% endcall %}
+  {% call forms::field_row("job-name-" ~ f.key, "Name", "Unique in this project, e.g. Issue intake or Release captain.") %}<input id="job-name-{{ f.key }}" name="name" value="{{ f.name }}" maxlength="80" required>{% endcall %}
+  {% call forms::field_row("job-instructions-" ~ f.key, "Standing instructions", "What the agent does with each task this job routes to it.") %}<textarea id="job-instructions-{{ f.key }}" name="instructions" rows="4" maxlength="8000">{{ f.instructions }}</textarea>{% endcall %}
+  <div class="field">{% call picker::select("job-agent-" ~ f.key, "agent", "Pinned agent", f.agents, placeholder = "Search this project's agents", src = f.agents_src) %}{% endcall %}
+  <p class="hint">Tasks the job routes go to this agent first. No agent pinned: any eligible agent.</p></div>
+  <fieldset class="checks">
+    <legend>Task sources</legend>
+    {% for s in f.sources %}
+    {% call forms::check("source", s.value, s.label, s.checked) %}{% endcall %}{% if let Some(other) = s.elsewhere %}<p class="hint">Routes to {{ other }} now; ticking it moves it here.</p>{% endif %}
+    {% endfor %}
+    {% if f.sources.is_empty() %}<p class="hint">This project has no task source yet. <a href="/ui/projects/{{ project_id }}#sources">Set up a task source</a></p>{% endif %}
+  </fieldset>
+  <button type="submit">{{ f.submit }}</button>
+</form>
+{%- endmacro -%}
+{% block content %}
+<p class="breadcrumb"><a href="/ui/projects/{{ project_id }}">← {{ project_name }}</a></p>
+{% call layout::page_head("Standing jobs") %}
+  <p class="lede">A standing job routes a kind of task in {{ project_name }} to one agent, with standing instructions. It grants no permissions.</p>
+{% endcall %}
+{% if let Some(e) = error %}{% call ui::error_line(e) %}{% endcall %}{% endif %}
+{% if let Some(token) = shell.csrf %}
+{% call layout::section_head("jobs", "Jobs", jobs_note) %}{% endcall %}
+{% if jobs.is_empty() %}{% call ui::empty("No standing jobs yet. Create one below.") %}{% endcall %}{% else %}
+{% call layout::list("Standing jobs") %}
+  {% for j in jobs %}
+  <li class="row job-row" id="job-{{ j.id }}" data-nav tabindex="-1" data-enabled="{{ j.enabled }}">
+    <div class="row-main">
+      <span class="row-title">{{ j.name }}</span>
+      {% if j.enabled %}{% call ui::chip_quiet("job-enabled", "Enabled", "Routes its tasks to the pinned agent") %}{% endcall %}{% else %}{% call ui::chip_quiet("job-disabled", "Disabled", "Routes nothing until enabled again") %}{% endcall %}{% endif %}
+      <span class="job-agent">Agent: {% if j.pinned %}<span class="owner">{{ j.agent }}</span>{% else %}<span class="muted">{{ j.agent }}</span>{% endif %}</span>
+      <span class="muted">Sources: {% if j.sources.is_empty() %}none{% else %}{{ j.sources|join(", ") }}{% endif %}</span>
+    </div>
+    <form method="post" action="/ui/projects/{{ project_id }}/jobs/{{ j.id }}/enabled">{% call ui::csrf(token) %}{% endcall %}<input type="hidden" name="enabled" value="{% if j.enabled %}off{% else %}on{% endif %}"><button type="submit" class="secondary">{% if j.enabled %}Disable{% else %}Enable{% endif %}<span class="visually-hidden"> {{ j.name }}</span></button></form>
+    {% if !j.instructions.is_empty() %}<p class="job-instructions">{{ j.instructions }}</p>{% endif %}
+    <details class="compose job-edit"{% if j.form.open %} open{% endif %}>
+      <summary>Edit<span class="visually-hidden"> {{ j.name }}</span></summary>
+      {% call job_form(j.form, token, project_id) %}{% endcall %}
+    </details>
+  </li>
+  {% endfor %}
+{% endcall %}
+{% endif %}
+{% call layout::section_head("new-job", "New standing job") %}{% endcall %}
+{% call job_form(new_job, token, project_id) %}{% endcall %}
+{% endif %}
+{% endblock %}
