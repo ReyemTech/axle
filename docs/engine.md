@@ -225,6 +225,11 @@ pass reads (100) is read in rotation, each pass going on from where the last one
 If the observer cannot store a pass's PRs, the rotation is put back, so the next pass reads
 those pages again instead of skipping them.
 
+Merge commit ranges are stored as unique `(path, start, end)` rows. Repeated diff sections
+can contain the same range; duplicate rows are collapsed at the store boundary so one bad
+snapshot cannot roll back the observation. Store failures still fail the pass and remain
+retryable by reconciliation.
+
 **Rate budget.** Each credential has its own lane: four requests in flight at most, and a
 budget of `delivery.github_budget_percent` (default 60 %) of what GitHub reported remaining
 at the start of each rate window, for GraphQL and REST separately. When the share is spent

@@ -688,6 +688,78 @@ store_matrix!(
     }
 );
 
+store_matrix!(
+    duplicate_merge_ranges_do_not_abort_later_linked_prs,
+    |store: Arc<dyn Store>| async move {
+        link_prs(&store, &[8, 9]).await;
+        let f = fx(store.clone());
+        f.forge
+            .repos
+            .lock()
+            .unwrap()
+            .insert("acme/web".into(), Ok(vec![]));
+
+        let repeated = axle::store::DeliveryMergeHunkRange {
+            path: "src/shared.rs".into(),
+            start_line: 12,
+            end_line: 14,
+        };
+        for (number, sha) in [(8, "merge8"), (9, "merge9")] {
+            let mut merged = snap(
+                "acme/web",
+                number,
+                &format!("head{number}"),
+                CrState::Merged,
+            );
+            merged.change.merge_commit_sha = Some(sha.into());
+            merged.change.merged_at = Some(T0);
+            merged.change.files = vec![ChangedFile {
+                path: "src/shared.rs".into(),
+                additions: 3,
+                deletions: 1,
+                change: "modified".into(),
+                previous_path: None,
+            }];
+            merged.change.files_listed = true;
+            merged.change.merge_hunks = Some(if number == 8 {
+                vec![repeated.clone(), repeated.clone()]
+            } else {
+                vec![repeated.clone()]
+            });
+            f.forge.ones.lock().unwrap().insert(number, merged);
+        }
+
+        enqueue_nudge(&*store, &repo("acme/web"), WorkOrigin::Manual, T0)
+            .await
+            .unwrap();
+        assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+        assert_eq!(*f.forge.one_calls.lock().unwrap(), vec![8, 9]);
+
+        for number in [8, 9] {
+            let snapshot = store
+                .pr_snapshot(&repo("acme/web").key(number))
+                .await
+                .unwrap()
+                .expect("the merged linked PR snapshot is stored");
+            assert_eq!(snapshot.state, "merged");
+            let merge = store
+                .delivery_merge("acme/web", number)
+                .await
+                .unwrap()
+                .expect("the merge row is stored");
+            assert_eq!(
+                merge.merge_sha.as_deref(),
+                Some(if number == 8 { "merge8" } else { "merge9" })
+            );
+            let ranges = store
+                .delivery_merge_hunks("acme/web", number)
+                .await
+                .unwrap();
+            assert_eq!(ranges, vec![repeated.clone()]);
+        }
+    }
+);
+
 store_matrix!(linked_pr_failure_keeps_what_was_read, |store: Arc<
     dyn Store,
 >| async move {

@@ -103,6 +103,16 @@ pub struct DeliveryMergeHunkRange {
     pub end_line: u32,
 }
 
+/// Keep one row for each exact range key before writing the database's unique-keyed rows.
+/// Preserve first-seen order so reads remain stable for callers that supplied sorted data.
+pub fn unique_hunk_ranges(hunks: &[DeliveryMergeHunkRange]) -> Vec<&DeliveryMergeHunkRange> {
+    let mut seen = std::collections::HashSet::new();
+    hunks
+        .iter()
+        .filter(|h| seen.insert((&h.path, h.start_line, h.end_line)))
+        .collect()
+}
+
 /// Whether a write observed at `at` is older than the row's stored `seen` and so ignored.
 pub fn stale_write(seen: Option<OffsetDateTime>, at: Option<OffsetDateTime>) -> bool {
     matches!((seen, at), (Some(seen), Some(at)) if at < seen)
@@ -168,7 +178,8 @@ pub fn hunk_of(link: Option<FollowUp>) -> Option<i64> {
 
 /// The base-side ranges stored as `base_hunks` (a JSON array).
 pub fn base_hunks_text(hunks: &[DeliveryMergeHunkRange]) -> String {
-    serde_json::to_string(hunks).expect("ranges serialise")
+    let unique: Vec<_> = unique_hunk_ranges(hunks).into_iter().cloned().collect();
+    serde_json::to_string(&unique).expect("ranges serialise")
 }
 
 /// The recorded ranges of a relink window: `new` rows of `delivery_merge_hunks` and the

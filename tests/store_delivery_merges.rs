@@ -21,12 +21,39 @@ use time::{Duration, OffsetDateTime, macros::datetime};
 const T0: OffsetDateTime = datetime!(2026-11-01 12:00 UTC);
 const REPO: &str = "o/r";
 
+#[test]
+fn base_hunk_json_collapses_repeated_exact_ranges() {
+    let range = DeliveryMergeHunkRange {
+        path: "src/a.rs".into(),
+        start_line: 7,
+        end_line: 8,
+    };
+    let text = axle::store::base_hunks_text(&[
+        range.clone(),
+        range.clone(),
+        DeliveryMergeHunkRange {
+            path: "src/a.rs".into(),
+            start_line: 9,
+            end_line: 9,
+        },
+    ]);
+    let parsed: Vec<DeliveryMergeHunkRange> = serde_json::from_str(&text).unwrap();
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0], range);
+}
+
 store_matrix!(
     merge_hunk_ranges_roundtrip,
     |store: Arc<dyn Store>| async move {
         let files = vec!["src/a.rs".to_string()];
         let revert = revert_marks("change", None, REPO);
         let hunks = vec![
+            DeliveryMergeHunkRange {
+                path: "src/a.rs".into(),
+                start_line: 4,
+                end_line: 6,
+            },
+            // Repeated diff sections can report an exact range more than once.
             DeliveryMergeHunkRange {
                 path: "src/a.rs".into(),
                 start_line: 4,
@@ -84,7 +111,61 @@ store_matrix!(
             })
             .await
             .unwrap();
-        assert_eq!(store.delivery_merge_hunks(REPO, 9001).await.unwrap(), hunks);
+        assert_eq!(
+            store.delivery_merge_hunks(REPO, 9001).await.unwrap(),
+            vec![hunks[0].clone(), hunks[2].clone()]
+        );
+        // Replaying an identical snapshot remains idempotent.
+        store
+            .record_delivery_merge(&DeliveryMergeWrite {
+                repo: REPO,
+                number: 9001,
+                title: "change",
+                merge_sha: Some("abcdef01"),
+                merged_at: T0,
+                merged_by: Some(MergedByKind::Forge),
+                is_release: false,
+                revert: &revert,
+                body_read: false,
+                files: &files,
+                hunks: Some(&hunks),
+                base_hunks: None,
+                observed_at: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            store.delivery_merge_hunks(REPO, 9001).await.unwrap(),
+            vec![hunks[0].clone(), hunks[2].clone()]
+        );
+
+        let replacement = vec![DeliveryMergeHunkRange {
+            path: "src/a.rs".into(),
+            start_line: 31,
+            end_line: 33,
+        }];
+        store
+            .record_delivery_merge(&DeliveryMergeWrite {
+                repo: REPO,
+                number: 9001,
+                title: "change",
+                merge_sha: Some("abcdef01"),
+                merged_at: T0,
+                merged_by: Some(MergedByKind::Forge),
+                is_release: false,
+                revert: &revert,
+                body_read: false,
+                files: &files,
+                hunks: Some(&replacement),
+                base_hunks: None,
+                observed_at: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            store.delivery_merge_hunks(REPO, 9001).await.unwrap(),
+            replacement
+        );
     }
 );
 

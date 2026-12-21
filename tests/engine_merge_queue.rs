@@ -141,6 +141,38 @@ async fn a_removed_pr_carries_its_latest_removal() {
 }
 
 #[tokio::test]
+async fn merge_queue_removed_as_merged_still_uses_authoritative_pr_state() {
+    let stub = GithubStub::start().await;
+    stub.on_body(
+        "POST",
+        "/graphql",
+        MQ,
+        vec![one_pr(json!({
+            "mergeQueueEntry": null,
+            "queueEvents": {"nodes": [{"__typename": "RemovedFromMergeQueueEvent",
+                "id": "RFMQE_merged", "createdAt": "2026-12-09T11:30:00Z",
+                "reason": "MERGED", "beforeCommit": {"oid": "aaa111"}}]}
+        }))],
+    );
+    let f = forge(&stub, Arc::new(TestClock::new(T0)));
+    let s = f
+        .observe_one(&forge_repo(&stub), 7, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(s.change.state, CrState::Merged);
+    assert_eq!(s.change.merged_at, Some(datetime!(2026-12-09 11:00 UTC)));
+    assert_eq!(s.dequeued(), None, "merged PRs are not treated as dequeued");
+    assert_eq!(
+        s.merge_queue
+            .as_ref()
+            .and_then(|view| view.removed.as_ref())
+            .and_then(|removal| removal.reason.as_deref()),
+        Some("MERGED")
+    );
+}
+
+#[tokio::test]
 async fn a_pr_never_queued_reads_an_empty_view() {
     let stub = GithubStub::start().await;
     stub.on_body(
