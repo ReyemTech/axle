@@ -5,6 +5,7 @@ pub mod auth;
 pub mod autonomy;
 pub mod capacity;
 pub mod chat;
+pub mod config_files;
 pub mod context;
 pub mod delegations;
 pub mod delivery;

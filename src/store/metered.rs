@@ -4157,11 +4157,52 @@ impl Store for MeteredStore {
     }
 
     async fn put_config_snapshot(&self, x: &ConfigSnapshotWrite) -> StoreResult<ConfigSnapshot> {
-        self.timed("put_config_snapshot", self.inner.put_config_snapshot(x))
-            .await
+        let out = self
+            .timed("put_config_snapshot", self.inner.put_config_snapshot(x))
+            .await;
+        // A new snapshot may be a new settings layer.
+        self.clear_settings();
+        out
     }
     async fn put_config_blob(&self, x: &ConfigBlobWrite) -> StoreResult<()> {
         self.timed("put_config_blob", self.inner.put_config_blob(x))
+            .await
+    }
+    async fn apply_config_snapshot(
+        &self,
+        snapshot: &ConfigSnapshotWrite,
+        replaces: Option<uuid::Uuid>,
+        supersede: Option<&str>,
+        changes: &[PendingChangeWrite],
+    ) -> StoreResult<Option<ConfigSnapshot>> {
+        let out = self
+            .timed(
+                "apply_config_snapshot",
+                self.inner
+                    .apply_config_snapshot(snapshot, replaces, supersede, changes),
+            )
+            .await;
+        self.clear_settings();
+        out
+    }
+    async fn live_config_snapshots(&self) -> StoreResult<Vec<ConfigSnapshot>> {
+        let Some(cache) = &self.cache else {
+            return self
+                .timed("live_config_snapshots", self.inner.live_config_snapshots())
+                .await;
+        };
+        let ticket = match cache.config_layers() {
+            Ok(rows) => return Ok(rows),
+            Err(ticket) => ticket,
+        };
+        let rows = self
+            .timed("live_config_snapshots", self.inner.live_config_snapshots())
+            .await?;
+        cache.put_config_layers(rows.clone(), ticket);
+        Ok(rows)
+    }
+    async fn open_pending_changes(&self) -> StoreResult<Vec<PendingChange>> {
+        self.timed("open_pending_changes", self.inner.open_pending_changes())
             .await
     }
     async fn put_snapshot_file(&self, x: &SnapshotFileWrite) -> StoreResult<()> {

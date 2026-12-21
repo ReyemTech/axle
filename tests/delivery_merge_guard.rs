@@ -183,6 +183,44 @@ store_matrix!(over_threshold_pauses_and_notes_once, |store: Arc<
     assert_eq!(notes(&*store).await.len(), 1);
 });
 
+store_matrix!(the_guard_pauses_with_auto_merge_locked, |store: Arc<
+    dyn Store,
+>| async move {
+    // The project's own rows turn auto-merge and the guard off; the workspace locks both on.
+    let (delivery, project) = setup(&store, &[("delivery.auto_merge_guard", json!("off"))]).await;
+    store
+        .put_setting(
+            SettingScope::Project(project),
+            "delivery.auto_merge",
+            Some(&json!("off")),
+            "human",
+            T0,
+        )
+        .await
+        .unwrap();
+    let file = "version = 1\nlock = [\"delivery.auto_merge\", \"delivery.auto_merge_guard\"]\n\
+                [settings]\ndelivery.auto_merge = \"on\"\ndelivery.auto_merge_guard = \"pause\"\n";
+    let applied = axle::service::config_files::apply(
+        &*store,
+        T0,
+        &axle::service::config_files::FetchedFile {
+            project: None,
+            commit: "c1",
+            blob_sha: "c1",
+            text: file,
+            trusted: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        applied,
+        axle::service::config_files::Applied::Applied { pending: 0 }
+    );
+    assert_eq!(delivery.auto_merge_guard().await.unwrap(), vec![project]);
+    assert!(paused(&*store).await);
+});
+
 store_matrix!(guard_counts_only_linked_fixes_and_reverts, |store: Arc<
     dyn Store,
 >| async move {

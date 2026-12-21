@@ -73,12 +73,17 @@ pub struct SettingEvent {
     pub by: String,
 }
 
-/// Which layer an effective value came from.
+/// Which layer an effective value came from, lowest first. The file layers' commit is on
+/// [`EffectiveSetting::commit`] (shown as `workspace_repo@abc1234`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum Source {
     Default,
+    /// The workspace repo's `axle.toml`.
+    WorkspaceRepo,
     User,
+    /// The project repo's `.axle/config.toml`.
+    RepoFile,
     Project,
 }
 
@@ -86,7 +91,9 @@ impl Source {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Default => "default",
+            Self::WorkspaceRepo => "workspace_repo",
             Self::User => "user",
+            Self::RepoFile => "repo_file",
             Self::Project => "project",
         }
     }
@@ -154,6 +161,11 @@ pub struct KeySpec {
     /// Whether this release acts on the key. The others are stored and shown, and take
     /// effect in a later release.
     pub enforced: bool,
+    /// Whether a config file's change to it waits for the owner's approval (a pending
+    /// change) instead of applying.
+    pub gated: bool,
+    /// Whether a config file may set or lock it. `false`: a file naming it is refused whole.
+    pub from_file: bool,
     default: fn() -> Value,
 }
 
@@ -327,6 +339,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::DefaultView,
         per_project: false,
         enforced: true,
+        gated: false,
+        from_file: false,
         default: || json!({"page": "board", "layout": "full", "project": "all"}),
     },
     KeySpec {
@@ -336,6 +350,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Choice(THEMES),
         per_project: false,
         enforced: true,
+        gated: false,
+        from_file: false,
         default: || json!("system"),
     },
     KeySpec {
@@ -346,6 +362,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Int { min: 4, max: 50 },
         per_project: true,
         enforced: true,
+        gated: false,
+        from_file: true,
         default: || json!(12),
     },
     KeySpec {
@@ -356,6 +374,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Choice(DELIVERY_LAYOUTS),
         per_project: true,
         enforced: true,
+        gated: false,
+        from_file: true,
         default: || json!("single"),
     },
     KeySpec {
@@ -365,6 +385,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::UsageDisplay,
         per_project: true,
         enforced: true,
+        gated: false,
+        from_file: true,
         default: || json!({"show": "both", "currency": "USD"}),
     },
     KeySpec {
@@ -376,6 +398,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Int { min: 1, max: 20 },
         per_project: true,
         enforced: true,
+        gated: true,
+        from_file: true,
         default: || json!(5),
     },
     KeySpec {
@@ -390,6 +414,8 @@ pub static KEYS: [KeySpec; 70] = [
         },
         per_project: true,
         enforced: true,
+        gated: true,
+        from_file: true,
         default: || json!(DEFAULT_REVIEW_REQUEST_MESSAGE),
     },
     KeySpec {
@@ -404,6 +430,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Choice(REVIEW_REQUEST_AS),
         per_project: true,
         enforced: true,
+        gated: true,
+        from_file: true,
         default: || json!("app"),
     },
     KeySpec {
@@ -413,6 +441,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Choice(REVIEW_REPLY_AS),
         per_project: true,
         enforced: true,
+        gated: true,
+        from_file: true,
         default: || json!("app"),
     },
     KeySpec {
@@ -423,6 +453,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Login,
         per_project: true,
         enforced: true,
+        gated: true,
+        from_file: true,
         default: || json!(DEFAULT_REVIEWER_LOGIN),
     },
     KeySpec {
@@ -436,6 +468,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Int { min: 1, max: 240 },
         per_project: true,
         enforced: true,
+        gated: true,
+        from_file: true,
         default: || json!(15),
     },
     KeySpec {
@@ -446,6 +480,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Choice(SEVERITIES),
         per_project: true,
         enforced: true,
+        gated: true,
+        from_file: true,
         default: || json!("P2"),
     },
     KeySpec {
@@ -457,6 +493,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Bool,
         per_project: true,
         enforced: true,
+        gated: true,
+        from_file: true,
         default: || json!(true),
     },
     KeySpec {
@@ -468,6 +506,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Int { min: 1, max: 5 },
         per_project: true,
         enforced: true,
+        gated: true,
+        from_file: true,
         default: || json!(2),
     },
     KeySpec {
@@ -479,6 +519,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Choice(LOCAL_REVIEWERS),
         per_project: true,
         enforced: true,
+        gated: true,
+        from_file: true,
         default: || json!("auto"),
     },
     KeySpec {
@@ -491,6 +533,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Choice(GUARDRAIL_MODES),
         per_project: true,
         enforced: true,
+        gated: true,
+        from_file: true,
         default: || json!("off"),
     },
     KeySpec {
@@ -502,6 +546,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Bool,
         per_project: true,
         enforced: true,
+        gated: true,
+        from_file: true,
         default: || json!(false),
     },
     KeySpec {
@@ -514,6 +560,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Bool,
         per_project: true,
         enforced: true,
+        gated: true,
+        from_file: true,
         default: || json!(true),
     },
     KeySpec {
@@ -523,6 +571,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Bool,
         per_project: true,
         enforced: true,
+        gated: false,
+        from_file: true,
         default: || json!(true),
     },
     KeySpec {
@@ -537,6 +587,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Choice(AUTO_MERGE_MODES),
         per_project: true,
         enforced: true,
+        gated: true,
+        from_file: true,
         default: || json!("shadow"),
     },
     KeySpec {
@@ -549,6 +601,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Bool,
         per_project: true,
         enforced: true,
+        gated: false,
+        from_file: true,
         default: || json!(true),
     },
     KeySpec {
@@ -560,6 +614,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Choice(WRITE_CREDENTIALS),
         per_project: true,
         enforced: true,
+        gated: true,
+        from_file: true,
         default: || json!("app"),
     },
     KeySpec {
@@ -573,6 +629,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::EngineRules,
         per_project: true,
         enforced: true,
+        gated: true,
+        from_file: true,
         default: || json!({}),
     },
     KeySpec {
@@ -586,6 +644,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Int { min: 1, max: 100 },
         per_project: true,
         enforced: true,
+        gated: false,
+        from_file: true,
         default: || json!(DEFAULT_GITHUB_BUDGET_PERCENT),
     },
     KeySpec {
@@ -599,6 +659,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Choice(AUTO_MERGE_MODES),
         per_project: true,
         enforced: true,
+        gated: true,
+        from_file: true,
         default: || json!("off"),
     },
     KeySpec {
@@ -617,6 +679,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::RiskTiers,
         per_project: true,
         enforced: true,
+        gated: true,
+        from_file: true,
         default: || json!({"high": DEFAULT_HIGH_RISK_GLOBS, "low": [], "default": "high"}),
     },
     KeySpec {
@@ -631,6 +695,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::RiskPresets,
         per_project: false,
         enforced: true,
+        gated: true,
+        from_file: true,
         default: || json!({}),
     },
     KeySpec {
@@ -648,6 +714,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::LabelPolicy,
         per_project: true,
         enforced: true,
+        gated: false,
+        from_file: true,
         default: || json!({"mode": "shadow", "names": {}}),
     },
     KeySpec {
@@ -658,6 +726,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Bool,
         per_project: true,
         enforced: true,
+        gated: true,
+        from_file: true,
         default: || json!(false),
     },
     KeySpec {
@@ -670,6 +740,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Int { min: 0, max: 1000 },
         per_project: true,
         enforced: true,
+        gated: true,
+        from_file: true,
         default: || json!(25),
     },
     KeySpec {
@@ -680,6 +752,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Bool,
         per_project: false,
         enforced: true,
+        gated: false,
+        from_file: false,
         default: || json!(false),
     },
     KeySpec {
@@ -695,6 +769,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Choice(AUTO_MERGE_GUARD_MODES),
         per_project: true,
         enforced: true,
+        gated: true,
+        from_file: true,
         default: || json!("warn"),
     },
     KeySpec {
@@ -705,6 +781,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Int { min: 1, max: 1000 },
         per_project: true,
         enforced: true,
+        gated: true,
+        from_file: true,
         default: || json!(200),
     },
     KeySpec {
@@ -715,6 +793,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Int { min: 5, max: 1000 },
         per_project: true,
         enforced: true,
+        gated: true,
+        from_file: true,
         default: || json!(20),
     },
     KeySpec {
@@ -724,6 +804,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Bool,
         per_project: true,
         enforced: true,
+        gated: true,
+        from_file: true,
         default: || json!(false),
     },
     KeySpec {
@@ -736,6 +818,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Bool,
         per_project: true,
         enforced: true,
+        gated: false,
+        from_file: true,
         default: || json!(true),
     },
     KeySpec {
@@ -746,6 +830,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::QuietHours,
         per_project: true,
         enforced: true,
+        gated: false,
+        from_file: true,
         default: || json!({"ranges": [], "human_mail_only": false}),
     },
     KeySpec {
@@ -765,6 +851,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Schedules,
         per_project: true,
         enforced: false,
+        gated: false,
+        from_file: true,
         default: || json!({}),
     },
     KeySpec {
@@ -775,6 +863,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Bool,
         per_project: true,
         enforced: true,
+        gated: true,
+        from_file: true,
         default: || json!(false),
     },
     KeySpec {
@@ -789,6 +879,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::PlanningModels,
         per_project: true,
         enforced: true,
+        gated: false,
+        from_file: true,
         default: || json!({}),
     },
     KeySpec {
@@ -799,6 +891,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Int { min: 5, max: 240 },
         per_project: true,
         enforced: true,
+        gated: false,
+        from_file: true,
         default: || json!(30),
     },
     KeySpec {
@@ -811,6 +905,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Int { min: 0, max: 720 },
         per_project: true,
         enforced: true,
+        gated: false,
+        from_file: true,
         default: || json!(24),
     },
     KeySpec {
@@ -823,6 +919,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Bool,
         per_project: true,
         enforced: true,
+        gated: false,
+        from_file: true,
         default: || json!(true),
     },
     KeySpec {
@@ -833,6 +931,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Int { min: 1, max: 240 },
         per_project: true,
         enforced: true,
+        gated: false,
+        from_file: true,
         default: || json!(5),
     },
     // ------------------------------------------------------------ autonomy
@@ -849,6 +949,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Choice(AUTONOMY_MODES),
         per_project: true,
         enforced: true,
+        gated: true,
+        from_file: true,
         default: || json!("off"),
     },
     KeySpec {
@@ -858,6 +960,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Int { min: 5, max: 240 },
         per_project: true,
         enforced: true,
+        gated: true,
+        from_file: true,
         default: || json!(15),
     },
     KeySpec {
@@ -868,6 +972,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Int { min: 1, max: 10 },
         per_project: true,
         enforced: true,
+        gated: true,
+        from_file: true,
         default: || json!(3),
     },
     KeySpec {
@@ -877,6 +983,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Int { min: 1, max: 240 },
         per_project: true,
         enforced: true,
+        gated: false,
+        from_file: true,
         default: || json!(15),
     },
     KeySpec {
@@ -886,6 +994,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Int { min: 1, max: 240 },
         per_project: true,
         enforced: true,
+        gated: false,
+        from_file: true,
         default: || json!(15),
     },
     KeySpec {
@@ -896,6 +1006,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Int { min: 50, max: 100 },
         per_project: true,
         enforced: true,
+        gated: true,
+        from_file: true,
         default: || json!(80),
     },
     KeySpec {
@@ -907,6 +1019,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Choice(CLAIM_OVER_LIMIT),
         per_project: true,
         enforced: true,
+        gated: false,
+        from_file: true,
         default: || json!("warn"),
     },
     KeySpec {
@@ -918,6 +1032,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Int { min: 1, max: 10000 },
         per_project: true,
         enforced: true,
+        gated: true,
+        from_file: true,
         default: || json!(20),
     },
     KeySpec {
@@ -931,6 +1047,8 @@ pub static KEYS: [KeySpec; 70] = [
         },
         per_project: false,
         enforced: true,
+        gated: true,
+        from_file: true,
         default: || json!(0),
     },
     KeySpec {
@@ -940,6 +1058,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Int { min: 1, max: 16 },
         per_project: true,
         enforced: false,
+        gated: false,
+        from_file: true,
         default: || json!(3),
     },
     KeySpec {
@@ -950,6 +1070,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Float { min: 0.0, max: 1.0 },
         per_project: true,
         enforced: true,
+        gated: false,
+        from_file: true,
         default: || json!(crate::service::duplicates::MIN_SCORE),
     },
     KeySpec {
@@ -959,6 +1081,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Int { min: 0, max: 90 },
         per_project: true,
         enforced: true,
+        gated: false,
+        from_file: true,
         default: || json!(auto_ack_fallback().unwrap_or(DEFAULT_AUTO_ACK_DAYS)),
     },
     KeySpec {
@@ -968,6 +1092,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Choice(IMPORTANCES),
         per_project: true,
         enforced: true,
+        gated: false,
+        from_file: true,
         default: || json!("high"),
     },
     KeySpec {
@@ -979,6 +1105,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Int { min: 0, max: 168 },
         per_project: true,
         enforced: true,
+        gated: false,
+        from_file: true,
         default: || json!(6),
     },
     KeySpec {
@@ -990,6 +1118,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Int { min: 0, max: 168 },
         per_project: true,
         enforced: true,
+        gated: false,
+        from_file: true,
         default: || json!(6),
     },
     // Session handoff (docs/superpowers/specs/2026-12-01-session-handoff-design.md).
@@ -1002,6 +1132,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Bool,
         per_project: true,
         enforced: true,
+        gated: false,
+        from_file: true,
         default: || json!(false),
     },
     KeySpec {
@@ -1012,6 +1144,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Int { min: 40, max: 90 },
         per_project: true,
         enforced: true,
+        gated: false,
+        from_file: true,
         default: || json!(70),
     },
     KeySpec {
@@ -1021,6 +1155,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Bool,
         per_project: true,
         enforced: true,
+        gated: false,
+        from_file: true,
         default: || json!(true),
     },
     KeySpec {
@@ -1031,6 +1167,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Bool,
         per_project: true,
         enforced: true,
+        gated: false,
+        from_file: true,
         default: || json!(false),
     },
     KeySpec {
@@ -1040,6 +1178,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Text { max: 2000 },
         per_project: false,
         enforced: true,
+        gated: false,
+        from_file: false,
         default: || json!(crate::hook::CODEX_OPENING_PROMPT),
     },
     KeySpec {
@@ -1050,6 +1190,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Choice(HANDOFF_DRIVERS),
         per_project: true,
         enforced: true,
+        gated: false,
+        from_file: true,
         default: || json!("herdr"),
     },
     KeySpec {
@@ -1061,6 +1203,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Instructions,
         per_project: true,
         enforced: true,
+        gated: true,
+        from_file: true,
         default: || json!(""),
     },
     KeySpec {
@@ -1073,6 +1217,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Choice(crate::service::embeddings::PROVIDERS),
         per_project: false,
         enforced: true,
+        gated: false,
+        from_file: false,
         default: || {
             json!(
                 EMBEDDINGS_PROVIDER
@@ -1091,6 +1237,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Text { max: 500 },
         per_project: false,
         enforced: true,
+        gated: false,
+        from_file: false,
         default: || {
             json!(
                 EMBEDDINGS_ENDPOINT
@@ -1109,6 +1257,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Text { max: 200 },
         per_project: false,
         enforced: true,
+        gated: false,
+        from_file: false,
         default: || json!(EMBEDDINGS_MODEL.get().map(String::as_str).unwrap_or("auto")),
     },
     KeySpec {
@@ -1118,6 +1268,8 @@ pub static KEYS: [KeySpec; 70] = [
         kind: Kind::Text { max: 50 },
         per_project: false,
         enforced: true,
+        gated: false,
+        from_file: false,
         default: || json!("us-east-1"),
     },
 ];
@@ -1268,6 +1420,8 @@ pub enum SettingError {
     Invalid { key: &'static str, why: String },
     #[error("{0} is set in your defaults only, not per project")]
     UserOnly(&'static str),
+    #[error("{0} is locked by the workspace repo's axle.toml")]
+    Locked(&'static str),
 }
 
 /// Checks `value` for `key` in `scope`; returns the registered key and the canonical value.
@@ -1992,6 +2146,51 @@ pub struct EffectiveSetting {
     pub project: Option<Value>,
     /// The deprecated name the value was read under ([`RENAMED`]); saving writes the new one.
     pub legacy: Option<&'static str>,
+    /// The workspace repo's value, when its `axle.toml` sets it.
+    pub workspace: Option<Value>,
+    /// The project repo's value, when its `.axle/config.toml` sets it.
+    pub repo: Option<Value>,
+    /// `axle.toml` locks it: the value is the workspace's (or the built-in default) whatever
+    /// the other layers say, and a UI write is refused.
+    pub locked: bool,
+    /// The commit of the file layer the value came from.
+    pub commit: Option<String>,
+}
+
+impl EffectiveSetting {
+    /// `source`, with the commit for a file layer: `workspace_repo@abc1234`.
+    pub fn source_label(&self) -> String {
+        match &self.commit {
+            Some(c) => format!("{}@{}", self.source.as_str(), &c[..c.len().min(7)]),
+            None => self.source.as_str().to_string(),
+        }
+    }
+}
+
+/// One config file's applied values: what a stored snapshot holds.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FileLayer {
+    pub commit: String,
+    /// Registered key → value. Values are checked again on read, like stored rows.
+    pub settings: Map<String, Value>,
+    /// The keys `axle.toml` locks (always empty for a repo file).
+    pub lock: Vec<String>,
+}
+
+/// The two file layers around the stored rows (see [`Effective::resolve_layers`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FileLayers {
+    pub workspace: Option<FileLayer>,
+    pub repo: Option<FileLayer>,
+}
+
+impl FileLayers {
+    /// Whether the workspace repo locks `key`.
+    pub fn locks(&self, key: &str) -> bool {
+        self.workspace
+            .as_ref()
+            .is_some_and(|w| w.lock.iter().any(|k| k == key))
+    }
 }
 
 /// Every registered key resolved for the owner, or for one project.
@@ -2048,14 +2247,32 @@ impl Effective {
     /// values the registry no longer accepts are ignored, and so is a project row for a key
     /// that is set in the owner's defaults only.
     pub fn resolve(user: &[StoredSetting], project: Option<&[StoredSetting]>) -> Self {
-        Self::resolve_with_defaults(user, project, &[])
+        Self::resolve_with_defaults(user, project, &FileLayers::default(), &[])
+    }
+
+    /// [`resolve`](Self::resolve) with the config file layers, lowest to highest: default,
+    /// workspace repo, owner, project repo, project. A key the workspace locks takes the
+    /// workspace's value, or the built-in default when it sets none. A repo value for a key
+    /// that is not per project is ignored, as a project row is.
+    pub fn resolve_layers(
+        user: &[StoredSetting],
+        project: Option<&[StoredSetting]>,
+        files: &FileLayers,
+    ) -> Self {
+        Self::resolve_with_defaults(user, project, files, &[])
     }
 
     fn resolve_with_defaults(
         user: &[StoredSetting],
         project: Option<&[StoredSetting]>,
+        files: &FileLayers,
         defaults: &[(&str, Value)],
     ) -> Self {
+        let file = |layer: Option<&FileLayer>, spec: &KeySpec| {
+            let layer = layer.filter(|_| spec.from_file)?;
+            let v = spec.validate(layer.settings.get(spec.key)?).ok()?;
+            Some((v, layer.commit.clone()))
+        };
         // `(value, read under the key's old name)`.
         let valid = |rows: &[StoredSetting], spec: &KeySpec| {
             let pick = |key: &str| {
@@ -2079,18 +2296,36 @@ impl Effective {
                     _ => None,
                 };
                 let (user, project) = (user.map(|(v, _)| v), project.map(|(v, _)| v));
-                let (value, source) = match (&project, &user) {
-                    (Some(v), _) => (v.clone(), Source::Project),
-                    (None, Some(v)) => (v.clone(), Source::User),
-                    (None, None) => (
+                let workspace = file(files.workspace.as_ref(), spec);
+                let repo = file(files.repo.as_ref().filter(|_| spec.per_project), spec);
+                let locked = spec.from_file && files.locks(spec.key);
+                let picked = if locked {
+                    workspace
+                        .clone()
+                        .map(|(v, c)| (v, Source::WorkspaceRepo, Some(c)))
+                } else {
+                    project
+                        .clone()
+                        .map(|v| (v, Source::Project, None))
+                        .or_else(|| repo.clone().map(|(v, c)| (v, Source::RepoFile, Some(c))))
+                        .or_else(|| user.clone().map(|v| (v, Source::User, None)))
+                        .or_else(|| {
+                            workspace
+                                .clone()
+                                .map(|(v, c)| (v, Source::WorkspaceRepo, Some(c)))
+                        })
+                };
+                let (value, source, commit) = picked.unwrap_or_else(|| {
+                    (
                         defaults
                             .iter()
                             .find(|(key, _)| *key == spec.key)
                             .map(|(_, value)| value.clone())
                             .unwrap_or_else(|| spec.default_value()),
                         Source::Default,
-                    ),
-                };
+                        None,
+                    )
+                });
                 EffectiveSetting {
                     spec,
                     value,
@@ -2098,6 +2333,10 @@ impl Effective {
                     user,
                     project,
                     legacy,
+                    workspace: workspace.map(|(v, _)| v),
+                    repo: repo.map(|(v, _)| v),
+                    locked,
+                    commit,
                 }
             })
             .collect();
@@ -2644,12 +2883,169 @@ impl Effective {
                 e.spec.key.to_string(),
                 json!({
                     "value": e.value,
-                    "source": e.source,
+                    "source": e.source_label(),
                     "enforced": e.spec.enforced,
                 }),
             );
         }
         Value::Object(out)
+    }
+}
+
+// ---------------------------------------------------------------- config files
+
+/// A config file that sets a layer: the workspace repo's `axle.toml` or a repo's
+/// `.axle/config.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigFile {
+    Workspace,
+    Repo,
+}
+
+impl ConfigFile {
+    pub fn path(self) -> &'static str {
+        match self {
+            Self::Workspace => "axle.toml",
+            Self::Repo => ".axle/config.toml",
+        }
+    }
+}
+
+/// The largest config file read; a bigger one is refused.
+pub const MAX_CONFIG_FILE: usize = 128 * 1024;
+
+/// What a config file sets: canonical values by registered key, and the locked keys.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ParsedConfig {
+    pub settings: Map<String, Value>,
+    pub lock: Vec<String>,
+}
+
+/// Reads `text` as `file`. Any problem refuses the whole file, with every reason: a parse
+/// error, a missing or unknown `version`, an unknown key, a bad value, a key no file may set
+/// (`from_file`), and in a repo file a key that is not per project, `lock` or `[[registry]]`.
+pub fn parse_config(file: ConfigFile, text: &str) -> Result<ParsedConfig, Vec<String>> {
+    if text.len() > MAX_CONFIG_FILE {
+        return Err(vec![format!(
+            "{} is over {} KiB",
+            file.path(),
+            MAX_CONFIG_FILE / 1024
+        )]);
+    }
+    let doc: toml::Table = text
+        .parse()
+        .map_err(|e: toml::de::Error| vec![e.to_string()])?;
+    let mut errors = Vec::new();
+    let mut out = ParsedConfig::default();
+    if !doc.contains_key("version") {
+        errors.push("version is missing: start the file with version = 1".to_string());
+    }
+    for (name, v) in &doc {
+        match (name.as_str(), file) {
+            ("version", _) => {
+                if v.as_integer() != Some(1) {
+                    errors.push(format!("version {v} is not supported: use version = 1"));
+                }
+            }
+            ("settings", _) => match v.as_table() {
+                Some(t) => walk_settings(file, "", t, &mut out.settings, &mut errors),
+                None => errors.push("settings must be a table".to_string()),
+            },
+            ("lock", ConfigFile::Workspace) => {
+                out.lock = lock_list(v, &mut errors);
+            }
+            // Read by later steps (registries, extensions, sources); accepted here so a
+            // file using them is not refused.
+            ("registry", ConfigFile::Workspace) | ("extensions" | "sources", _) => {}
+            ("extension", ConfigFile::Repo) => {}
+            (other, _) => errors.push(format!("{} may not hold {other:?}", file.path())),
+        }
+    }
+    if errors.is_empty() {
+        Ok(out)
+    } else {
+        Err(errors)
+    }
+}
+
+/// `lock`'s keys. `source:` entries lock sources (a later step) and pass unchecked.
+fn lock_list(v: &toml::Value, errors: &mut Vec<String>) -> Vec<String> {
+    let Some(items) = v.as_array() else {
+        errors.push("lock must be a list of keys".to_string());
+        return vec![];
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(key) = item.as_str() else {
+            errors.push(format!("lock entry {item} is not a key"));
+            continue;
+        };
+        if key.starts_with("source:") {
+            out.push(key.to_string());
+            continue;
+        }
+        match spec(key) {
+            None => errors.push(format!("lock names an unknown setting {key:?}")),
+            Some(s) if !s.from_file => {
+                errors.push(format!("{key} can never be set or locked from a file"));
+            }
+            // The kill switch writes the project row; a lock would make it a no-op.
+            Some(s) if s.key == "work.autonomy" => errors.push(
+                "work.autonomy cannot be locked: the autonomy kill switch must always stop it"
+                    .to_string(),
+            ),
+            Some(s) if !out.iter().any(|k| k == s.key) => out.push(s.key.to_string()),
+            Some(_) => {}
+        }
+    }
+    out
+}
+
+/// Walks `[settings]`: a dotted path that equals a registered key ends the walk there, and
+/// the subtree is the value (so object-valued keys read from nested tables). No registered
+/// key is a dotted prefix of another, so this is unambiguous.
+fn walk_settings(
+    file: ConfigFile,
+    prefix: &str,
+    table: &toml::Table,
+    out: &mut Map<String, Value>,
+    errors: &mut Vec<String>,
+) {
+    for (k, v) in table {
+        let path = if prefix.is_empty() {
+            k.clone()
+        } else {
+            format!("{prefix}.{k}")
+        };
+        let Some(spec) = spec(&path) else {
+            match v.as_table() {
+                Some(t) if !t.is_empty() => walk_settings(file, &path, t, out, errors),
+                _ => errors.push(format!("unknown setting {path:?}")),
+            }
+            continue;
+        };
+        if !spec.from_file {
+            errors.push(format!("{path} can never be set from a file"));
+            continue;
+        }
+        if file == ConfigFile::Repo && !spec.per_project {
+            errors.push(format!(
+                "{path} is set for the whole workspace only, not in {}",
+                file.path()
+            ));
+            continue;
+        }
+        let checked = serde_json::to_value(v)
+            .map_err(|e| e.to_string())
+            .and_then(|v| spec.validate(&v));
+        match checked {
+            Ok(value) => {
+                if out.insert(spec.key.to_string(), value).is_some() {
+                    errors.push(format!("{path} is set twice"));
+                }
+            }
+            Err(why) => errors.push(format!("{path} {why}")),
+        }
     }
 }
 
@@ -2684,6 +3080,7 @@ mod tests {
         let defaults = Effective::resolve_with_defaults(
             &[],
             None,
+            &FileLayers::default(),
             &[
                 (
                     "knowledge.embeddings_provider",
@@ -2710,7 +3107,7 @@ mod tests {
         }
         let unset_env = embeddings_fallback_from_env(|_| None);
         assert_eq!(unset_env, [None, None, None]);
-        let unset = Effective::resolve_with_defaults(&[], None, &[]);
+        let unset = Effective::resolve_with_defaults(&[], None, &FileLayers::default(), &[]);
         for (key, value) in [
             ("knowledge.embeddings_provider", "off"),
             ("knowledge.embeddings_endpoint", "auto"),
@@ -2723,6 +3120,7 @@ mod tests {
         let saved = Effective::resolve_with_defaults(
             &[row("knowledge.embeddings_model", json!("custom-model"))],
             None,
+            &FileLayers::default(),
             &[("knowledge.embeddings_model", json!(fallback[2]))],
         );
         assert_eq!(
@@ -3219,6 +3617,10 @@ mod tests {
                 user: None,
                 project: None,
                 legacy: None,
+                workspace: None,
+                repo: None,
+                locked: false,
+                commit: None,
             }],
         };
         let read = eff.schedules();
@@ -3844,6 +4246,286 @@ mod tests {
         assert_eq!(
             e.engine_rules().into_iter().collect::<Vec<_>>(),
             vec![("review_round".to_string(), "engine".to_string())]
+        );
+    }
+
+    fn layer(commit: &str, settings: Value, lock: &[&str]) -> FileLayer {
+        FileLayer {
+            commit: commit.into(),
+            settings: settings.as_object().unwrap().clone(),
+            lock: lock.iter().map(|k| (*k).to_string()).collect(),
+        }
+    }
+
+    const KEY: &str = "review.max_rounds";
+
+    /// Each layer that sets `review.max_rounds` (1 workspace, 2 user, 3 repo, 4 project), as
+    /// the value it sets.
+    fn resolve_set(set: &[u8], lock: &[&str]) -> EffectiveSetting {
+        let has = |n: u8| set.contains(&n);
+        let files = FileLayers {
+            workspace: Some(layer(
+                "aaaaaaaaaa",
+                if has(1) { json!({KEY: 1}) } else { json!({}) },
+                lock,
+            )),
+            repo: Some(layer(
+                "bbbbbbbbbb",
+                if has(3) { json!({KEY: 3}) } else { json!({}) },
+                &[],
+            )),
+        };
+        let user: Vec<_> = has(2).then(|| row(KEY, json!(2))).into_iter().collect();
+        let project: Vec<_> = has(4).then(|| row(KEY, json!(4))).into_iter().collect();
+        Effective::resolve_layers(&user, Some(&project), &files)
+            .get(KEY)
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn every_pair_of_layers_resolves_in_order() {
+        let source = [
+            Source::WorkspaceRepo,
+            Source::User,
+            Source::RepoFile,
+            Source::Project,
+        ];
+        for lo in 1..=4u8 {
+            for hi in lo + 1..=4 {
+                let e = resolve_set(&[lo, hi], &[]);
+                assert_eq!(e.value, json!(hi), "layers {lo} and {hi}");
+                assert_eq!(
+                    e.source,
+                    source[usize::from(hi - 1)],
+                    "layers {lo} and {hi}"
+                );
+                assert!(!e.locked);
+            }
+        }
+        let e = resolve_set(&[], &[]);
+        assert_eq!((e.source, e.commit), (Source::Default, None));
+        let e = resolve_set(&[1, 2, 3], &[]);
+        assert_eq!(e.source_label(), "repo_file@bbbbbbb");
+        assert_eq!(
+            (e.workspace, e.user, e.repo, e.project),
+            (Some(json!(1)), Some(json!(2)), Some(json!(3)), None)
+        );
+        assert_eq!(
+            resolve_set(&[1], &[]).source_label(),
+            "workspace_repo@aaaaaaa"
+        );
+        // The two-layer form is the layered one with no files.
+        let rows = [row(KEY, json!(2))];
+        assert_eq!(
+            Effective::resolve(&rows, None).get(KEY).unwrap().value,
+            Effective::resolve_layers(&rows, None, &FileLayers::default())
+                .get(KEY)
+                .unwrap()
+                .value
+        );
+    }
+
+    #[test]
+    fn a_lock_beats_the_owner_the_repo_and_the_project() {
+        let e = resolve_set(&[1, 2, 3, 4], &[KEY]);
+        assert_eq!(
+            (e.value, e.source, e.locked),
+            (json!(1), Source::WorkspaceRepo, true)
+        );
+        assert_eq!(e.project, Some(json!(4)), "the row is kept, only outranked");
+        // A lock without a value locks the built-in default.
+        let e = resolve_set(&[2, 3, 4], &[KEY]);
+        assert_eq!(e.value, spec(KEY).unwrap().default_value());
+        assert_eq!((e.source, e.locked), (Source::Default, true));
+        // Other keys are untouched.
+        let files = FileLayers {
+            workspace: Some(layer("c", json!({}), &[KEY])),
+            repo: None,
+        };
+        let e = Effective::resolve_layers(&[row("review.local_rounds", json!(2))], None, &files);
+        assert!(!e.get("review.local_rounds").unwrap().locked);
+        assert_eq!(e.get("review.local_rounds").unwrap().value, json!(2));
+    }
+
+    #[test]
+    fn a_repo_value_for_a_workspace_only_key_is_dropped() {
+        let spec = KEYS
+            .iter()
+            .find(|s| !s.per_project && s.from_file && matches!(s.kind, Kind::Int { .. }))
+            .unwrap();
+        let Kind::Int { min, .. } = spec.kind else {
+            unreachable!()
+        };
+        let files = FileLayers {
+            workspace: None,
+            repo: Some(layer("r", json!({spec.key: min}), &[])),
+        };
+        let e = Effective::resolve_layers(&[], Some(&[]), &files);
+        let e = e.get(spec.key).unwrap();
+        assert_eq!((e.source, e.repo.clone()), (Source::Default, None));
+        // A file never sets a key no file may set, even if a snapshot holds it.
+        let files = FileLayers {
+            workspace: Some(layer("w", json!({"ui.theme": "dark"}), &["ui.theme"])),
+            repo: None,
+        };
+        let e = Effective::resolve_layers(&[], None, &files);
+        let theme = e.get("ui.theme").unwrap();
+        assert_eq!((theme.source, theme.locked), (Source::Default, false));
+    }
+
+    #[test]
+    fn no_registered_key_is_a_dotted_prefix_of_another() {
+        for a in &KEYS {
+            for b in &KEYS {
+                assert!(
+                    !b.key.starts_with(&format!("{}.", a.key)),
+                    "{} is a prefix of {}",
+                    a.key,
+                    b.key
+                );
+            }
+        }
+    }
+
+    /// Changing a count here means a new key was classified: gated (a file change waits for
+    /// the owner), never from a file, or applied as soon as it merges. Decide it on purpose
+    /// and update `docs/configuration.md`.
+    #[test]
+    fn every_key_is_classified_for_files() {
+        let gated = KEYS.iter().filter(|s| s.gated).count();
+        let never = KEYS.iter().filter(|s| !s.from_file).count();
+        let plain = KEYS.iter().filter(|s| s.from_file && !s.gated).count();
+        assert_eq!((gated, never, plain), (33, 8, 29));
+        assert!(KEYS.iter().all(|s| s.from_file || !s.gated));
+        for key in [
+            "delivery.auto_merge_paused",
+            "ui.theme",
+            "knowledge.embeddings_endpoint",
+        ] {
+            assert!(!spec(key).unwrap().from_file, "{key}");
+        }
+    }
+
+    #[test]
+    fn config_files_read_dotted_quoted_and_nested_keys() {
+        let text = r#"
+version = 1
+lock = ["review.blocking_severity", "source:obra/superpowers"]
+
+[settings]
+review.max_rounds = 3
+"review.local_rounds" = 2
+review.blocking_severity = "P2"
+delivery.auto_merge_tiers = { high = ["migrations/**"], low = [], default = "low" }
+
+[settings.work]
+require_plan_default = true
+
+[[registry]]
+repo = "acme/axle-registry"
+"#;
+        let p = parse_config(ConfigFile::Workspace, text).unwrap();
+        assert_eq!(p.settings["review.max_rounds"], json!(3));
+        assert_eq!(p.settings["review.local_rounds"], json!(2));
+        assert_eq!(p.settings["work.require_plan_default"], json!(true));
+        assert_eq!(
+            p.settings["delivery.auto_merge_tiers"],
+            spec("delivery.auto_merge_tiers")
+                .unwrap()
+                .validate(&json!({"high": ["migrations/**"], "low": [], "default": "low"}))
+                .unwrap()
+        );
+        assert_eq!(
+            p.lock,
+            vec!["review.blocking_severity", "source:obra/superpowers"]
+        );
+    }
+
+    #[test]
+    fn a_bad_config_file_is_refused_whole() {
+        let refused = |file: ConfigFile, text: &str, why: &str| {
+            let errors = parse_config(file, text).unwrap_err();
+            assert!(
+                errors.iter().any(|e| e.contains(why)),
+                "{text:?}: {errors:?} has no {why:?}"
+            );
+        };
+        let ws = ConfigFile::Workspace;
+        refused(ws, "version = 1\n[settings\n", "");
+        refused(
+            ws,
+            "[settings]\nreview.max_rounds = 3\n",
+            "version is missing",
+        );
+        refused(ws, "version = 2\n", "not supported");
+        refused(
+            ws,
+            "version = 1\n[settings]\nreview.nope = 1\n",
+            "unknown setting \"review.nope\"",
+        );
+        refused(
+            ws,
+            "version = 1\n[settings]\nreview.max_rounds = \"x\"\n",
+            "review.max_rounds must",
+        );
+        refused(
+            ws,
+            "version = 1\n[settings]\nui.theme = \"dark\"\n",
+            "never be set from a file",
+        );
+        refused(
+            ws,
+            "version = 1\nlock = [\"delivery.auto_merge_paused\"]\n",
+            "never be set or locked",
+        );
+        refused(
+            ws,
+            "version = 1\nlock = [\"work.autonomy\"]\n",
+            "kill switch",
+        );
+        refused(ws, "version = 1\nlock = [\"nope\"]\n", "unknown setting");
+        refused(
+            ws,
+            "version = 1\n[settings]\nreview.max_rounds = 3\n\"review.max_rounds\" = 2\n",
+            "set twice",
+        );
+        refused(ws, "version = 1\nbogus = 1\n", "may not hold \"bogus\"");
+        refused(
+            ws,
+            &format!("version = 1\n#{}\n", "x".repeat(MAX_CONFIG_FILE)),
+            "KiB",
+        );
+        let repo = ConfigFile::Repo;
+        refused(
+            repo,
+            "version = 1\nlock = [\"review.max_rounds\"]\n",
+            "may not hold \"lock\"",
+        );
+        refused(
+            repo,
+            "version = 1\n[[registry]]\nrepo = \"a/b\"\n",
+            "may not hold \"registry\"",
+        );
+        let workspace_only = KEYS
+            .iter()
+            .find(|s| !s.per_project && s.from_file && matches!(s.kind, Kind::Int { .. }))
+            .unwrap();
+        let Kind::Int { min, .. } = workspace_only.kind else {
+            unreachable!()
+        };
+        refused(
+            repo,
+            &format!("version = 1\n[settings]\n{} = {min}\n", workspace_only.key),
+            "whole workspace only",
+        );
+        // The same key is fine in the workspace file.
+        assert!(
+            parse_config(
+                ws,
+                &format!("version = 1\n[settings]\n{} = {min}\n", workspace_only.key)
+            )
+            .is_ok()
         );
     }
 }

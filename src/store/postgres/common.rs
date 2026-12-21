@@ -393,6 +393,10 @@ pub(super) const TASK_LOCK: i32 = 0x6178_6c77; // "axlw"
 /// (`scope_lock`).
 pub(super) const MERGE_LOCK: i32 = 0x6178_6c6d; // "axlm"
 
+/// Serialises writes of applied config snapshots (`apply_config_snapshot`). Keyed per scope
+/// (`scope_lock`).
+pub(super) const CONFIG_LOCK: i32 = 0x6178_6c63; // "axlc"
+
 /// Takes the advisory lock `class` for this transaction's scope, exclusively: the two-key
 /// form `(class, hashtext(scope))`, so the same class in two scopes are two locks. The scope
 /// is the one `ScopedPool` bound, read back with `current_setting`, so a lock can never name

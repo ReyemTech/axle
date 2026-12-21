@@ -3449,6 +3449,26 @@ impl Store for PausingStore {
         self.before("put_config_blob").await;
         self.inner.put_config_blob(x).await
     }
+    async fn apply_config_snapshot(
+        &self,
+        snapshot: &ConfigSnapshotWrite,
+        replaces: Option<uuid::Uuid>,
+        supersede: Option<&str>,
+        changes: &[PendingChangeWrite],
+    ) -> StoreResult<Option<ConfigSnapshot>> {
+        self.before("apply_config_snapshot").await;
+        self.inner
+            .apply_config_snapshot(snapshot, replaces, supersede, changes)
+            .await
+    }
+    async fn live_config_snapshots(&self) -> StoreResult<Vec<ConfigSnapshot>> {
+        self.before("live_config_snapshots").await;
+        self.inner.live_config_snapshots().await
+    }
+    async fn open_pending_changes(&self) -> StoreResult<Vec<PendingChange>> {
+        self.before("open_pending_changes").await;
+        self.inner.open_pending_changes().await
+    }
     async fn put_snapshot_file(&self, x: &SnapshotFileWrite) -> StoreResult<()> {
         self.before("put_snapshot_file").await;
         self.inner.put_snapshot_file(x).await

@@ -458,11 +458,20 @@ impl RowContext {
                 .then_with(|| a.key.cmp(&b.key))
         });
         let (user, projects) = stored(state).await?;
+        let files = crate::service::config_files::file_layers(
+            &state.store.live_config_snapshots().await?,
+            match scope {
+                SettingScope::User => None,
+                SettingScope::Project(p) => Some(p),
+            },
+        );
         let effective = match scope {
-            SettingScope::User => Effective::resolve(&user, None),
-            SettingScope::Project(p) => {
-                Effective::resolve(&user, Some(projects.get(&p).map_or(&[][..], Vec::as_slice)))
-            }
+            SettingScope::User => Effective::resolve_layers(&user, None, &files),
+            SettingScope::Project(p) => Effective::resolve_layers(
+                &user,
+                Some(projects.get(&p).map_or(&[][..], Vec::as_slice)),
+                &files,
+            ),
         };
         let mut overridden_in: HashMap<String, Vec<(String, String)>> = HashMap::new();
         if matches!(scope, SettingScope::User) {
@@ -1818,6 +1827,12 @@ fn row(
         (Source::User, false) => "Your default".to_string(),
         (Source::Default, true) => "Inherited: built-in default".to_string(),
         (Source::Default, false) => "Built-in default".to_string(),
+        (Source::WorkspaceRepo | Source::RepoFile, _) => format!("Set by {}", e.source_label()),
+    };
+    let source = if e.locked {
+        format!("Locked by the workspace repo's axle.toml ({source})")
+    } else {
+        source
     };
     let source = match e.legacy {
         Some(old) => format!("{source}, set under its old name {old}; saving writes the new one"),

@@ -2980,6 +2980,21 @@ impl Store for PostgresStore {
     async fn put_config_blob(&self, x: &ConfigBlobWrite) -> StoreResult<()> {
         PostgresStore::put_config_blob(self, x).await
     }
+    async fn apply_config_snapshot(
+        &self,
+        snapshot: &ConfigSnapshotWrite,
+        replaces: Option<uuid::Uuid>,
+        supersede: Option<&str>,
+        changes: &[PendingChangeWrite],
+    ) -> StoreResult<Option<ConfigSnapshot>> {
+        PostgresStore::apply_config_snapshot(self, snapshot, replaces, supersede, changes).await
+    }
+    async fn live_config_snapshots(&self) -> StoreResult<Vec<ConfigSnapshot>> {
+        PostgresStore::live_config_snapshots(self).await
+    }
+    async fn open_pending_changes(&self) -> StoreResult<Vec<PendingChange>> {
+        PostgresStore::open_pending_changes(self).await
+    }
     async fn put_snapshot_file(&self, x: &SnapshotFileWrite) -> StoreResult<()> {
         PostgresStore::put_snapshot_file(self, x).await
     }

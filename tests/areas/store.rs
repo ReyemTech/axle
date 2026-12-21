@@ -27,6 +27,8 @@ mod store_admin_grants;
 mod store_cache;
 #[path = "../store_chat.rs"]
 mod store_chat;
+#[path = "../store_config_layers.rs"]
+mod store_config_layers;
 #[path = "../store_enroll.rs"]
 mod store_enroll;
 #[path = "../store_hosts.rs"]

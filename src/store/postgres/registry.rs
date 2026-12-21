@@ -30,6 +30,96 @@ impl PostgresStore {
         tx.commit().await?;
         Ok(())
     }
+    pub(super) async fn apply_config_snapshot(
+        &self,
+        snapshot: &ConfigSnapshotWrite,
+        replaces: Option<uuid::Uuid>,
+        supersede: Option<&str>,
+        changes: &[PendingChangeWrite],
+    ) -> StoreResult<Option<ConfigSnapshot>> {
+        let x = snapshot;
+        let mut tx = self.db.write().await?;
+        if x.state == "applied" {
+            // One writer per scope at a time: the live row read here stays live.
+            super::common::scope_lock(&mut tx, super::common::CONFIG_LOCK).await?;
+            let live: Option<Uuid> = sqlx::query_scalar("SELECT id FROM config_snapshots WHERE scope_id = axl_current_scope() AND state = 'applied' AND project_id IS NOT DISTINCT FROM $1 AND path = $2 ORDER BY created_at DESC, id DESC LIMIT 1")
+                .bind(x.project_id).bind(&x.path).fetch_optional(&mut *tx).await?;
+            if live != replaces {
+                return Ok(None);
+            }
+        }
+        sqlx::query("INSERT INTO config_snapshots(scope_id,id,project_id,source_id,commit_sha,path,blob_sha,parsed_json,errors,state,created_at) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
+            .bind(x.id).bind(x.project_id).bind(x.source_id).bind(&x.commit_sha).bind(&x.path).bind(&x.blob_sha).bind(&x.parsed_json).bind(&x.errors).bind(&x.state).bind(x.created_at).execute(&mut *tx).await?;
+        if let Some(blob) = &x.blob_sha {
+            sqlx::query("INSERT INTO snapshot_files(scope_id,snapshot_id,path,blob_sha) VALUES(axl_current_scope(),$1,$2,$3) ON CONFLICT(scope_id,snapshot_id,path) DO NOTHING")
+                .bind(x.id).bind(&x.path).bind(blob).execute(&mut *tx).await?;
+        }
+        if let Some(prefix) = supersede {
+            sqlx::query("UPDATE pending_changes SET state='superseded',decided_by='axle',decided_at=$1 WHERE scope_id=axl_current_scope() AND state='open' AND starts_with(subject, $2)")
+                .bind(x.created_at).bind(prefix).execute(&mut *tx).await?;
+        }
+        for c in changes {
+            sqlx::query("INSERT INTO pending_changes(scope_id,id,kind,subject,from_value,to_value,snapshot_id,state,created_at) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,'open',$7)")
+                .bind(c.id).bind(&c.kind).bind(&c.subject).bind(&c.from_value).bind(&c.to_value).bind(c.snapshot_id).bind(c.created_at).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(Some(ConfigSnapshot {
+            id: x.id,
+            project_id: x.project_id,
+            source_id: x.source_id,
+            commit_sha: x.commit_sha.clone(),
+            path: x.path.clone(),
+            blob_sha: x.blob_sha.clone(),
+            parsed_json: x.parsed_json.clone(),
+            errors: x.errors.clone(),
+            state: x.state.clone(),
+            created_at: x.created_at,
+        }))
+    }
+    pub(super) async fn live_config_snapshots(&self) -> StoreResult<Vec<ConfigSnapshot>> {
+        use sqlx::Row;
+        let rows = sqlx::query("SELECT id,project_id,source_id,commit_sha,path,blob_sha,parsed_json AS parsed_json,errors AS errors,state,created_at FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY project_id, path ORDER BY created_at DESC, id DESC) AS rn FROM config_snapshots WHERE scope_id = axl_current_scope() AND state = 'applied') s WHERE rn = 1 ORDER BY created_at")
+            .fetch_all(&mut *self.db.read().await?)
+            .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(ConfigSnapshot {
+                    id: r.try_get("id")?,
+                    project_id: r.try_get("project_id")?,
+                    source_id: r.try_get("source_id")?,
+                    commit_sha: r.try_get("commit_sha")?,
+                    path: r.try_get("path")?,
+                    blob_sha: r.try_get("blob_sha")?,
+                    parsed_json: r.try_get("parsed_json")?,
+                    errors: r.try_get("errors")?,
+                    state: r.try_get("state")?,
+                    created_at: r.try_get("created_at")?,
+                })
+            })
+            .collect()
+    }
+    pub(super) async fn open_pending_changes(&self) -> StoreResult<Vec<PendingChange>> {
+        use sqlx::Row;
+        let rows = sqlx::query("SELECT id,kind,subject,from_value,to_value,snapshot_id,state,decided_by,decided_at,created_at FROM pending_changes WHERE scope_id = axl_current_scope() AND state = 'open' ORDER BY created_at, id")
+            .fetch_all(&mut *self.db.read().await?)
+            .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(PendingChange {
+                    id: r.try_get("id")?,
+                    kind: r.try_get("kind")?,
+                    subject: r.try_get("subject")?,
+                    from_value: r.try_get("from_value")?,
+                    to_value: r.try_get("to_value")?,
+                    snapshot_id: r.try_get("snapshot_id")?,
+                    state: r.try_get("state")?,
+                    decided_by: r.try_get("decided_by")?,
+                    decided_at: r.try_get("decided_at")?,
+                    created_at: r.try_get("created_at")?,
+                })
+            })
+            .collect()
+    }
     pub(super) async fn put_snapshot_file(&self, x: &SnapshotFileWrite) -> StoreResult<()> {
         let mut tx = self.db.write().await?;
         sqlx::query("INSERT INTO snapshot_files(scope_id,snapshot_id,path,blob_sha) VALUES(axl_current_scope(),$1,$2,$3) ON CONFLICT(scope_id,snapshot_id,path) DO NOTHING").bind(x.snapshot_id).bind(&x.path).bind(&x.blob_sha).execute(&mut *tx).await?;

@@ -2817,6 +2817,24 @@ pub trait Store: Send + Sync {
         snapshot: &ConfigSnapshotWrite,
     ) -> StoreResult<ConfigSnapshot>;
     async fn put_config_blob(&self, blob: &ConfigBlobWrite) -> StoreResult<()>;
+    /// In one transaction: stores `snapshot`, links its blob as its file, marks every open
+    /// pending change whose subject starts with `supersede` superseded (by `axle`, at the
+    /// snapshot's time), and opens `changes`. So a snapshot is never live without the
+    /// changes it asks for. An `applied` snapshot is written only while the live one of its
+    /// (project, path) is still `replaces` (`None`: none is live); otherwise nothing is
+    /// written and `None` is returned: read the live snapshots again and recompute.
+    async fn apply_config_snapshot(
+        &self,
+        snapshot: &ConfigSnapshotWrite,
+        replaces: Option<uuid::Uuid>,
+        supersede: Option<&str>,
+        changes: &[PendingChangeWrite],
+    ) -> StoreResult<Option<ConfigSnapshot>>;
+    /// The newest `applied` snapshot of each (project, path): the config file layers in
+    /// force. A refused snapshot never displaces one.
+    async fn live_config_snapshots(&self) -> StoreResult<Vec<ConfigSnapshot>>;
+    /// Every `open` pending change, oldest first.
+    async fn open_pending_changes(&self) -> StoreResult<Vec<PendingChange>>;
     async fn put_snapshot_file(&self, file: &SnapshotFileWrite) -> StoreResult<()>;
     async fn create_pending_change(
         &self,

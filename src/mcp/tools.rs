@@ -589,8 +589,9 @@ impl AxleMcp {
     #[tool(
         description = described!(
             "The owner's settings that apply to a project (default: yours): each key's value, \
-             its source (`default`, `user` for the owner's defaults, or `project` for an \
-             override) and whether this release enforces it. Read-only: only the human changes \
+             its source (`default`, `user` for the owner's defaults, `project` for an \
+             override, or `workspace_repo@<commit>` / `repo_file@<commit>` for a config file) \
+             and whether this release enforces it. Read-only: only the human changes \
              settings, in the UI. Read them at session start. When `review.request_as` is not \
              `none`, Axle requests review rounds up to `review.max_rounds` itself (do not post \
              `@codex review`). With `review.request_as = none`, it generates no request or \
