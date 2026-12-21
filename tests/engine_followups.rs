@@ -1276,3 +1276,53 @@ store_matrix!(
         assert!(f.followups().await.is_empty());
     }
 );
+
+store_matrix!(
+    a_merge_queue_round_carries_its_removal_from_its_insert,
+    |store| async move {
+        use axle::service::delivery::followup::{FollowupKind, MARK_REMOVAL};
+        let f = fx(store).await;
+        f.project(&snap(HEAD)).await;
+        f.push(HEAD, false).await;
+        let key = snap(HEAD).key();
+        let pr = f.store.task_pr(f.task).await.unwrap().unwrap();
+        // The round alone, as if its creator stopped straight after claiming it.
+        let mark = f
+            .delivery
+            .claim_round(
+                &key,
+                &[],
+                FollowupKind::MergeQueue,
+                &pr,
+                serde_json::json!({ MARK_REMOVAL: "rm1" }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let stored = f
+            .store
+            .engine_marks(&key)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|m| m.head_sha == mark.head_sha && m.rule == mark.rule)
+            .unwrap();
+        assert_eq!(stored.detail[MARK_REMOVAL], "rm1");
+
+        // The next pass recognises removal rm1: it finishes that round, opens no second one.
+        f.turn(TurnState::Busy).await;
+        f.advance(Duration::minutes(10)).await;
+        f.dequeue_noted(HEAD, "rm1").await;
+        f.project(&dequeued(HEAD, "rm1", "FAILED_CHECKS")).await;
+        let rounds = f
+            .store
+            .engine_marks(&key)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.rule == "pr_followup:merge_queue" && !m.head_sha.contains(":create"))
+            .count();
+        assert_eq!(rounds, 1);
+        assert_eq!(f.followups().await.len(), 1);
+    }
+);

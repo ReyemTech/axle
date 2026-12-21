@@ -673,20 +673,13 @@ impl DeliveryService {
         }
         for kind in wanted {
             let facts = facts(kind, snap, &marks);
-            if let Some(mark) = self.claim_round(&key, &marks, kind, pr, None, None).await? {
-                if kind == FollowupKind::MergeQueue
-                    && let Some(id) = &removal
-                {
-                    self.store
-                        .merge_engine_mark(&EngineMarkWrite {
-                            key: &key,
-                            head_sha: &mark.head_sha,
-                            rule: &mark.rule,
-                            detail: &json!({ MARK_REMOVAL: id }),
-                            now: self.clock.now(),
-                        })
-                        .await?;
-                }
+            // The removal goes in with the round's guarded insert, so a round is never
+            // without it.
+            let extra = match (kind, &removal) {
+                (FollowupKind::MergeQueue, Some(id)) => json!({ MARK_REMOVAL: id }),
+                _ => json!({}),
+            };
+            if let Some(mark) = self.claim_round(&key, &marks, kind, pr, extra).await? {
                 self.create_followup(tasks, task, pr, &key, &mark, kind, &facts)
                     .await?;
             }
@@ -779,8 +772,7 @@ impl DeliveryService {
                 &marks,
                 FollowupKind::Restack,
                 pr,
-                Some(guidance),
-                Some(onto),
+                json!({ MARK_FACTS: guidance, MARK_ONTO: onto }),
             )
             .await?
         else {
@@ -830,16 +822,16 @@ impl DeliveryService {
     }
 
     /// Opens round `round:<n>` of `kind` on the PR (`n`: one past the rounds `marks` hold),
-    /// at `pr`'s head, with `facts` kept for a subtask created later. `None` when another
-    /// caller took that round first (the guarded insert has one winner).
-    async fn claim_round(
+    /// at `pr`'s head, with `extra`'s members (an object: `MARK_FACTS` kept for a subtask
+    /// created later, `MARK_ONTO`, `MARK_REMOVAL`) written in the same guarded insert. `None`
+    /// when another caller took that round first (the guarded insert has one winner).
+    pub async fn claim_round(
         &self,
         key: &PrKey,
         marks: &[EngineMark],
         kind: FollowupKind,
         pr: &TaskPr,
-        facts: Option<&str>,
-        onto: Option<&str>,
+        mut extra: serde_json::Value,
     ) -> Result<Option<EngineMark>, DeliveryError> {
         let rule = kind.rule();
         let n = marks
@@ -848,11 +840,8 @@ impl DeliveryService {
             .count()
             + 1;
         let head = format!("{ROUND}{n}");
-        let detail = json!({
-            MARK_HEAD: pr.head_sha.as_deref().unwrap_or_default(),
-            MARK_FACTS: facts,
-            MARK_ONTO: onto,
-        });
+        extra[MARK_HEAD] = json!(pr.head_sha.as_deref().unwrap_or_default());
+        let detail = extra;
         let now = self.clock.now();
         let won = self
             .store
