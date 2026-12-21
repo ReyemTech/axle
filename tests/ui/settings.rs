@@ -2397,6 +2397,7 @@ async fn schedule_form_picks_a_standing_job() {
             pin_host: None,
             pin_harness: None,
             sources: None,
+            close_issue_on_cancel: false,
             now: datetime!(2026-12-14 12:00 UTC),
         })
         .await
