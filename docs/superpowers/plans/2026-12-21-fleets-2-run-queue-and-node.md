@@ -19,11 +19,15 @@ task reservation; run tokens with expiry; `axl node` and its service unit; per-r
 tokens and the credential helper; `local` credentials only; the Fleet page, **Run on fleet**,
 the run page, Needs you cards. Claude Code and Codex only.
 
+**Also in scope (owner decision 2026-12-21, Q3):** automatic follow-up runs and the
+pending-trigger machinery (`run_pending_triggers`), moved here from phase 5: a review, CI or
+merge-queue follow-up on a task an ended run holds dispatches a fleet run by itself, within
+the node's tier and concurrency limits. There is no **Run follow-up** card or button.
+
 **Out of scope (later phases):** the vault, API keys, subscription tokens, `/secrets`,
 `PUT …/credential`, login relay (phase 3); `run_context` and transcript excerpts (phase 4);
-automatic dispatch, automatic follow-up runs, `run_pending_triggers`, the **Run follow-up**
-card, `FleetPolicy`, `fleet_run_usage`, `RunFinished` (phase 5); hosted pools, placement,
-the k8s executor (phase 6); OpenCode, Gemini CLI and Copilot CLI.
+automatic dispatch of new work, `FleetPolicy`, `fleet_run_usage`, `RunFinished` (phase 5);
+hosted pools, placement, the k8s executor (phase 6); OpenCode, Gemini CLI and Copilot CLI.
 
 ## 0. What the tree looks like now (2026-12-21, `origin/main` at 48170dffb)
 
@@ -115,6 +119,10 @@ cd $d/clone && claude -p "Call the axle whoami tool, print the agent label it re
 # having registered it (sqlite3 $d/axl.db 'select count(*) from sessions'); (d) last line has
 # "type":"result"; (e) auto mode accepted headless. Repeat without --verbose (is it required?)
 # and with --permission-mode acceptEdits --allowedTools "Bash(git:*) Bash(gh:*) Bash(axl:*)".
+# (f) Q4: repeat with `--settings <cfg>/settings.json` holding the sandbox block of 9.3 and
+# check the sandbox applies under `claude -p`: a write outside allowWrite and a fetch to a
+# domain outside allowedDomains are denied, not prompted (failIfUnavailable makes a missing
+# sandbox an error, not a silent pass).
 
 # S6 push path with the credential helper and the gh shim (Claude)
 mkdir $d/bin; printf '#!/bin/sh\necho "$@" >> %s/gh.log\nexec %s "$@"\n' $d "$(command -v gh)" > $d/bin/gh; chmod +x $d/bin/gh
@@ -159,7 +167,7 @@ sqlite3 $d/axl.db 'select harness, count(*) from usage_records join sessions on 
 | `--verbose` required with `-p --output-format stream-json` | S5 | Always pass it. |
 | Plugin MCP suppressed by `--strict-mcp-config` | S5 (b) | If not: pass `--settings '{"enabledPlugins":{"axle@…":false}}'` for the run. |
 | Hooks fire under `claude -p` | S5 (c) | Fall back to the executor's usage flush and heartbeat-free run. |
-| Claude `sandboxed` profile | S5 (e) | `acceptEdits` + `--allowedTools` from `node.toml` `allow`. |
+| Claude `sandboxed` profile (Q4) | S5 (e), (f) | None: the sandbox must apply under `claude -p` (`failIfUnavailable`); if it does not, Claude Code is offered only with `full` until it does. |
 | Codex profile merge and `env_vars` | S7 (a) | `-c 'mcp_servers.axle.env_vars=[…]'`. |
 | Codex hooks see the run env | S7 (b) | Hooks detect the run from the Codex argv (`-p axl-fleet`). |
 | Network in the Codex sandbox | S7 (c) | `full` profile is the only working one; Codex is offered only with `full` and the Fleet page says so. |
@@ -247,16 +255,11 @@ without a SQLite rebuild.
   `fleet_nodes` in "Referenced only by the tables above". `PURGE_SELF_REFS` gains
   `("fleet_runs", &["retry_of"])`. A purge already revokes tokens left with no grant, so a
   purged scope's node and run tokens die with it.
-- `src/store/archive.rs` `TABLES`: `fleet_runs` and `fleet_run_events` **exported**
-  (history; `node_id` and `run_token_id` left out as generated, `node_name` kept);
-  `fleet_nodes`, `fleet_run_logs`, `fleet_run_github_tokens` **skipped** with reasons
-  ("nodes re-enroll on the target", "logs age out", "sealed short-lived tokens"). The
-  `tokens` export gains `kind` and `expires_at`.
-- `src/store/archive/merge.rs`: reference entries `fleet_runs.task_id → tasks`,
-  `project_id → projects`, `session_id → sessions`, `retry_of → fleet_runs` (deferred),
-  `fleet_run_events.run_id → fleet_runs`, and both tables in the id-carrying list.
-- Project folds (`merge_project` in `store/{sqlite,postgres}/projects.rs`) move
-  `fleet_runs.project_id` like tasks.
+- `src/store/archive.rs` `TABLES`: all five fleet tables **skipped** with reasons (as built
+  in PR 1: runs are tied to the source server's nodes and run tokens, so exporting their
+  history is left for a follow-up). The `tokens` export gains `kind` and `expires_at`.
+- Project folds need nothing: fleet runs exist only for GitHub projects, and only local
+  projects fold.
 - These are enforced by existing tests: `store_scope`, `pg_rls`
   (`catalogue_rls_forced`, `catalogue_fks_are_composite`, `purge_order_matches_catalogue`,
   `every_scoped_table_has_scope_index`), `migrations`, `store_archive`, and
@@ -596,11 +599,31 @@ argv element (`claude -p <prompt>`, `codex exec … <prompt>`): it holds no secr
 
 | Harness | `sandboxed` (default) | `full` (opt-in per node) | Summary | Assumed until spike |
 |---|---|---|---|---|
-| Claude Code | `claude -p <prompt> --output-format stream-json --verbose --mcp-config <cfg>/mcp.json --strict-mcp-config --permission-mode auto --permission-prompts none --add-dir <run dir> -n run-<short>` | same with `--dangerously-skip-permissions` instead of the two permission flags | last `{"type":"result"}` line's `result` | `auto` headless; plugin MCP suppressed; `--verbose` needed |
+| Claude Code | `claude -p <prompt> --output-format stream-json --verbose --mcp-config <cfg>/mcp.json --strict-mcp-config --permission-mode auto --permission-prompts none --settings <cfg>/settings.json --add-dir <run dir> -n run-<short>` (Q4; `settings.json` below) | same with `--dangerously-skip-permissions` instead of the two permission flags and no sandbox block | last `{"type":"result"}` line's `result` | `auto` headless; sandbox applies under `-p`; plugin MCP suppressed; `--verbose` needed |
 | Codex | `codex exec --json -C <clone> --add-dir <run dir> -s workspace-write -p axl-fleet -o <tmp>/last.txt <prompt>` | `--dangerously-bypass-approvals-and-sandbox` instead of `-s` | `<tmp>/last.txt` | profile merges `env_vars`; sandbox network on via the profile |
 
 `<cfg>/mcp.json` names the absolute `axl` path and `["bridge","--harness","claude-code"]`;
 no secret is written to it (the env carries the token).
+
+**Claude Code `sandboxed` profile (owner decision Q4).** Needs Claude Code 2.1.259 or newer
+(`shared::fleet::MIN_VERSIONS`, set in PR 1). `<cfg>/settings.json`:
+
+```json
+{
+  "permissions": { "denyInsteadOfPrompting": true },
+  "sandbox": {
+    "enabled": true,
+    "failIfUnavailable": true,
+    "allowUnsandboxedCommands": false,
+    "filesystem": { "allowWrite": ["<run dir>", "<CARGO_HOME>", "<CARGO_TARGET_DIR>"] },
+    "network": { "allowedDomains": ["github.com", "api.github.com", "*.githubusercontent.com",
+      "<Axle server host>", "crates.io", "static.crates.io", "index.crates.io",
+      "registry.npmjs.org", "pypi.org", "files.pythonhosted.org"] }
+  }
+}
+```
+
+The spike (S5 f) confirms the sandbox applies under `claude -p` before PR 2 ships the profile.
 
 ### 9.4 Environment and session mode
 
@@ -723,6 +746,10 @@ schema change and can never gate a release on a migration.
    PR 1 docs. Releasable: nothing can enroll a node yet (the Connect choice is in PR 3), so
    the release only adds empty tables, two columns and unreachable routes; the reservation
    guard is a no-op without runs.
+1b. **`feat: automatic fleet follow-ups`** (server, owner decision Q3). A review, CI or
+   merge-queue follow-up on a task an ended run holds queues a `followup` run (within the
+   node's tier and concurrency limits), with the pending-trigger store it needs as its own
+   additive migration. Stacked on PR 1; lands before PR 3.
 2. **`feat: axl node daemon`** (client half). After the spike. `src/node/`, `src/cli/node.rs`,
    `shared::fleet` wire types (moved there in PR 1 if PR 1 needs them first), session-mode
    fleet override, unit generalisation and `--node`, uninstall, man pages, node tests,
@@ -761,9 +788,12 @@ merged last. Hot files: PR 1 touches `store/{sqlite,postgres}/tasks.rs` and `ses
   hook in the MCP layer.
 - **D4. Reservation through the run's token** (`run_token_id`), not its session, so the run's
   harness can claim before its session is bound.
-- **D5. Manual follow-ups only.** **Run on fleet** on a task held by an ended run's session
-  queues a `followup` run that takes the task over. Automatic follow-ups, pending triggers
-  and the **Run follow-up** card ship with phase 5 (owner question 3).
+- **D5. Follow-ups are automatic (owner decision Q3, superseding the manual-only draft).**
+  A review, CI or merge-queue follow-up on a task an ended run's session holds queues a
+  `followup` run by itself (within the node's tier and concurrency limits) that takes the task
+  over; **Run on fleet** on such a task does the same by hand. No **Run follow-up** card. PR 1
+  ships the takeover (the claim branch and `followup` queueing); the trigger machinery is the
+  server-side PR 1b.
 - **D6. No bare mirror and no affinity.** `git clone --filter=blob:none` is cheap; the
   mirror's GC hazards and the 20 s affinity window are not worth it yet.
 - **D7. Lease renewed by the heartbeat only**, not by the run's MCP traffic.
@@ -771,7 +801,7 @@ merged last. Hot files: PR 1 touches `store/{sqlite,postgres}/tasks.rs` and `ses
 - **D9. Run tokens are revoked, never deleted**: sessions keep referencing them (the spec's
   7-day prune would break that foreign key).
 - **D10. Without `AXL_SECRET_KEY` fleets still work** on tenant nodes with machine git
-  credentials, instead of being off (owner question 2).
+  credentials, instead of being off, and the Fleet page shows a banner (owner decision Q2).
 - **D11. `local` runs use the global harness config**; per-run `CLAUDE_CONFIG_DIR` /
   `CODEX_HOME` would sign the harness out (verified, 1.1).
 - **D12. Auth detection = re-probe first, patterns second.**
@@ -785,25 +815,24 @@ merged last. Hot files: PR 1 touches `store/{sqlite,postgres}/tasks.rs` and `ses
 - **D17. Extra read permissions on the run's GitHub token** (`checks`, `actions`,
   `statuses`), when granted, so a run can fix CI.
 
-## 16. Questions only the owner can answer
+## 16. Owner decisions (2026-12-21)
 
-1. **PR author on fleet runs.** With the per-run App token, `gh pr create` makes the GitHub
-   App bot the PR author; commits stay authored by the machine's git identity. The
-   alternative is the machine's own `gh` login (the owner), as interactive sessions do today,
-   at the cost of a token Axle cannot revoke per run. **Recommended: the App bot.** It is
-   revocable, the owner can then approve the PR under branch rules that forbid self-approval,
-   and the delivery rules that read the author still hold (9.7).
-2. **No `AXL_SECRET_KEY`.** The spec turns fleets off without it. This plan lets tenant
-   nodes fall back to their own machine credentials (the spec's existing fallback for a PAT
-   write credential) and shows a banner. **Recommended: fall back**, so a zero-config
-   self-hosted owner can use fleets; hosted runners (phase 6) will require the key.
-3. **Follow-ups in phase 2.** Owner's decision 8 says that, with autonomy off, Axle asks with
-   a **Run follow-up** card. That card depends on the pending-trigger machinery planned with
-   automatic follow-ups. **Recommended:** phase 2 ships the manual follow-up only (the task
-   page button relabels to **Run follow-up**). The card and automatic follow-ups ship
-   together in phase 5.
-4. **Claude Code's `sandboxed` profile.** Owner's decision 9 says to use the harness's own
-   sandbox. Claude Code has no OS sandbox flag. It has `--permission-mode auto`, a
-   classifier that approves safe actions, and with `--permission-prompts none` everything
-   else is denied. **Recommended:** `auto` as Claude's `sandboxed` profile if the spike
-   confirms it works headless; otherwise `acceptEdits` plus a per-node allow-list.
+1. **PR author on fleet runs: the GitHub App bot**, with a token minted per run (§6). Commits
+   stay authored by the machine's git identity; the delivery rules that read the PR author
+   hold (9.7).
+2. **No `AXL_SECRET_KEY`: fall back** to the node machine's own git and `gh` credentials
+   (`git-token` answers 409 `no_app`), and the Fleet page shows a banner saying so. Hosted
+   runners (phase 6) will require the key.
+3. **Follow-ups are automatic in phase 2.** A review, CI or merge-queue follow-up dispatches a
+   fleet run by itself, within the node's tier and concurrency limits; there is no **Run
+   follow-up** card or button. The pending-trigger machinery planned for phase 5 moves into
+   this phase. PR 1 carries the takeover (the claim's follow-up branch, `followup` runs and
+   their queueing); the trigger dispatch lands in PR 1b (server side, stacked on PR 1, before
+   PR 3), because it hangs off the delivery engine's follow-up path rather than the
+   scheduler's lease pass.
+4. **Claude Code's `sandboxed` profile:** `--permission-mode auto --permission-prompts none`
+   (Claude Code 2.1.259 or newer, pinned in `MIN_VERSIONS`), `permissions.denyInsteadOfPrompting:
+   true`, `sandbox.enabled`, `sandbox.failIfUnavailable: true`,
+   `sandbox.allowUnsandboxedCommands: false`, `allowWrite` covering the worktree and the cargo
+   directories, and `allowedDomains` covering GitHub, the Axle server and the package
+   registries (9.3). The spike must confirm the sandbox applies under `claude -p` (S5 f).
