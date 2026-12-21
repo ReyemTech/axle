@@ -10,8 +10,10 @@ use axle::delivery::github::task_sources::GithubTaskSource;
 use axle::delivery::links::RepoRef;
 use axle::domain::{Priority, ProjectId};
 use axle::service::task_sources::{SourceHint, TaskSourceAdapter, TaskSourceService};
-use axle::service::tasks::TaskService;
-use axle::store::{NewTaskSourceEffect, Store, TaskSourceConfig, TaskSourceEffectClaim};
+use axle::service::tasks::{NewTask, TaskService};
+use axle::store::{
+    ExternalRefDraft, NewTaskSourceEffect, Store, TaskSourceConfig, TaskSourceEffectClaim,
+};
 use common::github_stub::{GithubStub, StubResponse};
 use serde_json::json;
 use time::OffsetDateTime;
@@ -121,8 +123,34 @@ async fn cancellation_effect_comments_with_reason_and_closes_the_issue() {
         "/repos/acme/web/issues/9",
         vec![StubResponse::ok(json!({"state":"closed"}))],
     );
-    let (adapter, store, _db, _) =
+    let (adapter, store, _db, project_id) =
         source_adapter(&stub, "label:axle", r#"{"repo":"acme/web"}"#, true).await;
+    let task_service = TaskService::new(
+        store.clone(),
+        Arc::new(TestClock::new(T0)),
+        time::Duration::minutes(15),
+        time::Duration::hours(2),
+        time::Duration::seconds(90),
+    );
+    let task = task_service
+        .create_from_source(
+            NewTask {
+                project_id,
+                title: "Cancelled imported issue".into(),
+                ..Default::default()
+            },
+            ExternalRefDraft {
+                source: "github".into(),
+                host: "github.com".into(),
+                external_id: "I_9".into(),
+                canonical_url: "https://github.com/acme/web/issues/9".into(),
+                metadata_json: json!({"repository":"acme/web","number":9}).to_string(),
+                created_at: T0,
+                standing_job_id: None,
+            },
+        )
+        .await
+        .unwrap();
     store
         .enqueue_task_source_effect(&NewTaskSourceEffect {
             id: uuid::Uuid::now_v7(),
@@ -132,7 +160,7 @@ async fn cancellation_effect_comments_with_reason_and_closes_the_issue() {
             effect_key: "task:test:cancelled:github.com:I_9".into(),
             kind: "comment_cancelled_close".into(),
             payload_json: json!({
-                "task_id":"task-id",
+                "task_id":task.id.to_string(),
                 "reason":"not a supported request",
                 "metadata":{"repository":"acme/web","number":9}
             })
