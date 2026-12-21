@@ -7,6 +7,56 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.3.2](https://github.com/ReyemTech/axle/compare/v0.3.1...v0.3.2) - 2026-12-21
+
+### Added
+
+- open a follow-up when the merge queue fails a PR's checks
+- configure issue closure on standing jobs
+- close cancelled standing job issues
+- *(ui)* list each standing job's schedules on the jobs page
+- recurring schedules can belong to a standing job
+- leader ticker creates recurring tasks through the external_refs ledger
+- *(ui)* Standing jobs page, job chip on tasks, "handles" on Agents
+- route imported issues to a task source's standing job, add the 'any' trigger
+
+### Fixed
+
+- let the store judge PR-less parents in the released sweep
+- sweep tasks whose final stage is In PR
+- complete live tasks whose delivery finished
+- *(wake)* announce requested plans
+- keep the merge-queue failure facts with the follow-up round
+- record the merge-queue removal with its follow-up round
+- note failed-checks merge-queue removals at the PR head
+- scope standing job cancellation lookups
+- use task eligibility schema columns
+- read close_issue_on_cancel for pinned standing jobs
+- satisfy clippy for eligibility edit history
+- expose task eligibility clearing in MCP catalog
+- clear a herdr pane whose only work is background subagents
+- check schedule job names before saving any setting in the section
+- read the stored engine pass before saying Off
+- scheduled tasks carry no standing job until a schedule names one
+- keep this process's budgets when its engine is stale; stale chip via ui::chip
+- if_open skip waits while the last run is open, then catches up once
+- skip decision reads the cancel time, not updated_at
+- *(ui)* keep a refused save's agent; folded jobs count for handles
+- *(store)* save a standing job and its sources in one write
+- judge this process's engine by the same freshness rule
+- Health says whether any engine runs in the deployment, and where
+- judge the leader's pass against the configured reconcile interval
+- Health shows the leader's engine, not this process's
+- bound the 'any' reconcile to 7 days and import what it read at the page cap
+- offer every-new-issue intake in the source form, cut the cutoff to the second
+
+### Other
+
+- skip released-sweep candidates below the project's last stage
+- Merge pull request #674 from ReyemTech/fix/axl-b9235768-standing-triage
+- Merge pull request #672 from ReyemTech/fix/axl-de237cbb-leader-engine-health
+- Merge pull request #667 from ReyemTech/feat/axl-6c166716-schedule-ticker
+
 ## [0.3.1](https://github.com/ReyemTech/axle/compare/v0.3.0...v0.3.1) - 2026-12-21
 
 ### Added
