@@ -275,6 +275,9 @@ UPDATE fleet_runs SET session_id = ?session, status = 'running', started_at = ?n
 ```
 
 and records a `session_bound` run event when it matched. No new header, no identity argument.
+The session bind is the **only** transition to `running`: the phase endpoint accepts `preparing`
+alone, so a run can never be `running` without its session bound, and settlement and follow-up
+ownership checks always find `session_id`.
 
 ## 3. Tokens and enrollment
 
@@ -315,7 +318,7 @@ an ended run is **409 `run_lost`** and the node kills the run.
 | `GET /v1/fleet/stream` | node | SSE, keep-alive 15 s: `run_queued {run}`, `run_cancel {run}`, `node_drain {drain}`. Hints only; no replay. |
 | `POST /v1/fleet/heartbeat` | node | `{harnesses:[{name,version,login}], capacity, free, labels, active:[{run,epoch,phase}], version, os, arch, permission_profile, drain?}` → `{drain, cancel:[run], keep_workdir_hours, log_cap_bytes}`. Renews the listed runs' leases (guarded on node and epoch). |
 | `POST /v1/fleet/claim` | node | `{free, harnesses}` → 200 `ClaimedRun` or 204. |
-| `POST /v1/fleet/runs/{id}/phase` | run | `{phase: preparing\|running, detail}` → 204. |
+| `POST /v1/fleet/runs/{id}/phase` | run | `{phase: preparing, detail}` → 204 (`running` is set only by the session bind, 2.4). |
 | `POST /v1/fleet/runs/{id}/log` | run | `{chunks:[{seq, stream, text}]}` (≤ 64 KiB body) → `{accepted, capped}`. |
 | `POST /v1/fleet/runs/{id}/git-token` | run | → `{token, expires_at}`, or 409 `no_app` with a reason (use the machine's git credentials). |
 | `POST /v1/fleet/runs/{id}/finish` | run | `{exit_code, summary, branch, head_sha, error, log_tail, auth_failed}` → 204. |
@@ -526,8 +529,9 @@ snapshots in `tests/daemon.rs` must not change for the server unit.
 1. `work_root/<run>/` (0700) with `clone/`, `tmp/` (0700), `cfg/`. Phase `preparing`.
 2. `git clone --filter=blob:none [--branch <base>] <repo_url> clone` with the helper env
    (or the machine's credentials after `no_app`). No mirror in phase 2 (D6).
-3. Spawn the harness in `clone/` with the env in 9.4 and the command in 9.3. Phase
-   `running`.
+3. Spawn the harness in `clone/` with the env in 9.4 and the command in 9.3. The run
+   turns `running` when the harness's bridge creates its session (2.4); the executor reports no
+   `running` phase itself, so the bind can never lose a race with it.
 4. Read stdout/stderr line by line: truncate lines to 8 KiB, mask the run token and any
    GitHub token issued, batch to the server every 2 s or 32 KiB, stop sending when the
    reply says `capped` (keep the last 16 KiB in memory for the tail).
