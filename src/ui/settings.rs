@@ -1644,19 +1644,16 @@ fn next_run(when: &str, now: time::OffsetDateTime) -> (String, bool) {
     let Some(next) = when.next_after(at) else {
         return ("No run in the next eight years".into(), false);
     };
-    let (h, m, _) = now.offset().as_hms();
-    let sign = if now.offset().is_negative() { '-' } else { '+' };
+    // No UTC offset: today's could be wrong for a run across a daylight-saving change.
     (
         format!(
-            "Next run: {} {} {} {}, {:02}:{:02}, in the server's time zone (UTC{sign}{:02}:{:02})",
+            "Next run: {} {} {} {}, {:02}:{:02}, in the server's time zone",
             next.weekday(),
             next.day(),
             next.month(),
             next.year(),
             next.hour(),
             next.minute(),
-            h.abs(),
-            m.abs(),
         ),
         false,
     )

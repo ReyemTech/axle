@@ -2433,7 +2433,7 @@ async fn schedule_form_presets_cron_and_next_run() {
     // The test clock is Friday 27 November 2026, 09:00 UTC.
     assert_eq!(
         select_texts(&page, &format!("{r} .setting-next-run")),
-        ["Next run: Saturday 28 November 2026, 09:00, in the server's time zone (UTC+00:00)"]
+        ["Next run: Saturday 28 November 2026, 09:00, in the server's time zone"]
     );
 
     // A weekly preset saves as `weekly mon 09:00`, every other field kept.
@@ -2457,7 +2457,7 @@ async fn schedule_form_presets_cron_and_next_run() {
     );
     assert_eq!(
         select_texts(&page, &format!("{r} .setting-next-run"))[0],
-        "Next run: Monday 30 November 2026, 09:00, in the server's time zone (UTC+00:00)"
+        "Next run: Monday 30 November 2026, 09:00, in the server's time zone"
     );
 
     // Monthly, then a cron expression; the cron form shows it back in the cron field.
