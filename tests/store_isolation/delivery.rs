@@ -72,6 +72,7 @@ pg_scope_matrix!(
                 transition: w.finish(),
                 link: None,
                 push_head: None,
+                released_only: false,
             })
             .await
             .unwrap()

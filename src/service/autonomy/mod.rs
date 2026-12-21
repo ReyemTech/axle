@@ -249,6 +249,9 @@ pub struct AutonomyService {
     wake: Option<Arc<WakeService>>,
     /// The Axle block goes through it; without it a pass does nothing.
     tasks: Option<Arc<TaskService>>,
+    /// Each pass completes released tasks through it (`complete_released`), so a server
+    /// without the delivery engine (no GitHub credential) still runs the sweep.
+    delivery: Option<Arc<crate::service::delivery::DeliveryService>>,
     /// One pass at a time: an overrunning pass makes the next one skip.
     pass: tokio::sync::Mutex<()>,
     /// When `account_limits` was last swept (once a day).
@@ -271,6 +274,7 @@ impl AutonomyService {
             presence_stale: cfg.presence_stale,
             wake: None,
             tasks: None,
+            delivery: None,
             pass: tokio::sync::Mutex::new(()),
             swept: std::sync::Mutex::new(None),
             metrics: Arc::new(crate::metrics::Metrics::new()),
@@ -307,6 +311,15 @@ impl AutonomyService {
     /// The Axle block goes through `tasks`.
     pub fn with_tasks(mut self, tasks: Arc<TaskService>) -> Self {
         self.tasks = Some(tasks);
+        self
+    }
+
+    /// Each pass runs `delivery.complete_released()`.
+    pub fn with_delivery(
+        mut self,
+        delivery: Arc<crate::service::delivery::DeliveryService>,
+    ) -> Self {
+        self.delivery = Some(delivery);
         self
     }
 
@@ -388,6 +401,12 @@ impl AutonomyService {
         // A session stuck `busy` (its turn end lost) would never be nudged again.
         wake.release_stuck_turns().await?;
         tasks.sweep_closed_parents().await?;
+        // Logged, not fatal: the rest of the pass does not depend on it.
+        if let Some(delivery) = &self.delivery
+            && let Err(e) = delivery.complete_released().await
+        {
+            eprintln!("axl: complete released tasks failed: {e}");
+        }
         let all = settings::all_effective(&*self.store).await?;
         let paused = self.store.server_settings().await?.wake_paused;
         let mut report = TickReport::default();

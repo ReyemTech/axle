@@ -875,6 +875,35 @@ impl PostgresStore {
         .collect()
     }
 
+    pub(super) async fn released_stranded(&self) -> StoreResult<Vec<(Task, bool)>> {
+        sqlx::query(concat!(
+            "SELECT ",
+            task_cols!(),
+            ", EXISTS (SELECT 1 FROM task_prs p WHERE p.task_id = tasks.id) AS has_pr
+             FROM tasks
+             WHERE scope_id = axl_current_scope()
+               AND status IN ('open', 'claimed', 'blocked', 'review')
+               AND EXISTS (SELECT 1 FROM project_delivery d
+                            WHERE d.project_id = tasks.project_id AND d.stages <> '[]'::jsonb)
+               AND (EXISTS (SELECT 1 FROM task_stages s
+                             WHERE s.task_id = tasks.id
+                               AND s.stage IN ('in_pr', 'merged', 'released', 'deployed'))
+                    OR (NOT EXISTS (SELECT 1 FROM task_prs p WHERE p.task_id = tasks.id)
+                        AND EXISTS (SELECT 1 FROM tasks c WHERE c.parent_id = tasks.id)))
+               AND NOT EXISTS (SELECT 1 FROM task_prs p
+                                WHERE p.task_id = tasks.id AND p.state = 'open')
+               AND NOT EXISTS (SELECT 1 FROM tasks c
+                                WHERE c.parent_id = tasks.id
+                                  AND c.status NOT IN ('done', 'cancelled'))
+             ORDER BY created_at, id"
+        ))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(|r| Ok((task_from(r)?, r.try_get::<bool, _>("has_pr")?)))
+        .collect()
+    }
+
     pub(super) async fn complete_task(
         &self,
         req: &CompleteRequest,
@@ -947,6 +976,28 @@ impl PostgresStore {
             own = own.max(Some(DeliveryStage::InPr));
         }
         let children = child_states(&mut tx, task.id).await?;
+        if req.released_only {
+            let open: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM task_prs
+                                 WHERE scope_id = axl_current_scope() AND task_id = $1
+                                   AND state = 'open')",
+            )
+            .bind(task.id.as_uuid())
+            .fetch_one(&mut *tx)
+            .await?;
+            if !crate::store::released_complete(
+                &stages,
+                own,
+                has_pr,
+                open,
+                &children,
+                task.requires_plan,
+                task.plan_state,
+            ) {
+                tx.rollback().await?;
+                return Ok(None);
+            }
+        }
         let target = completion_target(&stages, own, has_pr, &children);
         let (to, stage) = match target {
             CompletionTarget::Done => (TaskStatus::Done, linked.and(own)),

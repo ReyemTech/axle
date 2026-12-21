@@ -720,6 +720,9 @@ word changed; GitHub source), `stage_reached`, `delivered`, the work-request eve
 `request_created`, `request_approved`, `request_declined`, and Axle's wake-up notes `queued`,
 `routed`, `wake_sent`, `wake_failed`, and `autonomy_nudged` (autonomy woke the owner to carry
 on; payload `session_id`, `nudge`, `of`).
+A `done` event Axle's [auto-complete](delivery.md#auto-complete) wrote has `auto` in its
+payload: `clean_pr`, `merged`, or `released` (a live task whose delivery finished; with
+`stage`, the project's last stage).
 Axle writes those five itself (they show `"by": "human"`, as Axle has no actor of its own);
 their note is at most the outcome word (`failed`, `held` or `refused`), never text a bridge
 or agent supplied.

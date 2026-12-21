@@ -376,11 +376,19 @@ impl AppState {
                 .with_throttle(throttle.clone())
                 .with_lifecycle(lifecycle.clone()),
         );
+        let delivery = Arc::new(
+            DeliveryService::from_config(store.clone(), clock.clone(), &config)
+                .with_events(bus.clone())
+                .with_wake(wake.clone())
+                .with_throttle(throttle.clone())
+                .with_lifecycle(lifecycle.clone()),
+        );
         let autonomy = Arc::new(
             crate::service::autonomy::AutonomyService::new(store.clone(), clock.clone(), &config)
                 .with_events(bus.clone())
                 .with_wake(wake.clone())
                 .with_tasks(tasks.clone())
+                .with_delivery(delivery.clone())
                 .with_metrics(metrics.clone())
                 .with_lifecycle(lifecycle.clone()),
         );
@@ -395,13 +403,7 @@ impl AppState {
             ),
             tasks,
             autonomy,
-            delivery: Arc::new(
-                DeliveryService::from_config(store.clone(), clock.clone(), &config)
-                    .with_events(bus.clone())
-                    .with_wake(wake.clone())
-                    .with_throttle(throttle.clone())
-                    .with_lifecycle(lifecycle.clone()),
-            ),
+            delivery,
             enroll: Arc::new(EnrollService::new(
                 store.clone(),
                 clock.clone(),

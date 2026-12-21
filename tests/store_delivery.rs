@@ -964,6 +964,7 @@ impl Fx {
             },
             link,
             push_head: None,
+            released_only: false,
         }
     }
 

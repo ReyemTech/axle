@@ -8,6 +8,10 @@
 //! - **Merged stack.** A `claimed` or `blocked` task whose last open PR was merged into the
 //!   default branch (every other PR merged or closed) is completed whatever its review said:
 //!   the merge is the owner's decision.
+//! - **Released.** A live task (`open`, `claimed`, `blocked` or `review`) whose delivery
+//!   finished anyway (its PR reached the last enabled stage with none open, or every child
+//!   is done and one delivered) is completed by `complete_released`, a sweep that also
+//!   backfills tasks a skipped state change left behind.
 //! - **Reverse.** A `delivering` task before Merged whose open PR (any of them) gets a review
 //!   thread after the completion that is unresolved and not outdated goes back to `claimed`
 //!   for its owner, who is woken as for any review. A merge never reopens anything.
@@ -176,6 +180,9 @@ pub fn reopen_note(pr: &TaskPr, number: i64, found: &ReopenFindings) -> (String,
 /// How often a merge's completion is tried again after its guard lost a race.
 const MERGE_RETRIES: usize = 3;
 
+/// The most completions one `complete_released` pass writes.
+const RELEASED_PER_PASS: usize = 50;
+
 /// What `apply_pr_verdict` did.
 #[derive(Debug, Clone)]
 pub enum AutoOutcome {
@@ -264,6 +271,7 @@ impl DeliveryService {
                 summary,
                 serde_json::json!({ "auto": "clean_pr", "head_sha": head, "prs": numbers }),
                 &links,
+                false,
             )
             .await?;
         Ok(done.map_or(AutoOutcome::Missed, AutoOutcome::Completed))
@@ -311,6 +319,7 @@ impl DeliveryService {
                     format!("Auto-completed by Axle: PR #{number} was merged. {url}"),
                     serde_json::json!({ "auto": "merged", "merge_commit_sha": merge_sha }),
                     &links,
+                    false,
                 )
                 .await?
             {
@@ -330,6 +339,71 @@ impl DeliveryService {
         Err(TaskError::LeaseLost.into())
     }
 
+    /// Completes live tasks whose delivery finished while they were not `delivering` (see
+    /// `Store::released_stranded`), in projects with `delivery.auto_complete` on: at most
+    /// `RELEASED_PER_PASS` per pass, oldest first. Each write is `complete_task` with
+    /// `released_only`, so the store re-checks the rule under the task's lock and a task
+    /// that moved since it was read is left alone. Returns how many it completed.
+    pub async fn complete_released(&self) -> Result<usize, DeliveryError> {
+        let mut on = std::collections::HashMap::new();
+        let mut done = 0;
+        for (task, has_pr) in self.store.released_stranded().await? {
+            if done >= RELEASED_PER_PASS {
+                break;
+            }
+            let (enabled, last) = match on.get(&task.project_id) {
+                Some(v) => *v,
+                None => {
+                    let last = self
+                        .store
+                        .get_project_delivery(task.project_id)
+                        .await?
+                        .and_then(|d| crate::delivery::stages::last_enabled(&d.stages));
+                    let v = (self.auto_complete_on(&task).await?, last);
+                    on.insert(task.project_id, v);
+                    v
+                }
+            };
+            // A task's own PR not there yet (at Merged waiting for a release): no write to
+            // refuse. A PR-less parent shows its children's stage, which may stop short of
+            // this project's last one, so the store judges it. The store re-checks every write.
+            let short = task
+                .delivery_stage
+                .is_some_and(|s| last.is_some_and(|l| s < l));
+            if !enabled || (has_pr && short) {
+                continue;
+            }
+            let stage = last.map(|s| s.as_str());
+            let label = last.map_or("its last delivery stage", |s| s.label());
+            if self
+                .system_complete(
+                    &task,
+                    &[
+                        TaskStatus::Open,
+                        TaskStatus::Claimed,
+                        TaskStatus::Blocked,
+                        TaskStatus::Review,
+                    ],
+                    "Auto-completed: released".into(),
+                    format!(
+                        "Auto-completed: released. This task's delivery reached {label} while \
+                         it was still {}, with no PR left open, so Axle completed it.",
+                        task.status
+                    ),
+                    format!("Auto-completed by Axle: delivery reached {label}."),
+                    serde_json::json!({ "auto": "released", "stage": stage }),
+                    &[],
+                    true,
+                )
+                .await?
+                .is_some()
+            {
+                done += 1;
+            }
+        }
+        Ok(done)
+    }
+
     /// `task_complete`'s write on the owner's behalf: guarded by `from`, the owner session
     /// and the version read, with the thread note in the same transaction. `None` when the
     /// guard missed (the task moved since it was read).
@@ -343,6 +417,7 @@ impl DeliveryService {
         summary: String,
         extra: serde_json::Value,
         links: &[String],
+        released_only: bool,
     ) -> Result<Option<Task>, DeliveryError> {
         let now = self.clock.now();
         let note = self.system_note(task, subject, body, false);
@@ -387,6 +462,7 @@ impl DeliveryService {
             },
             link: None,
             push_head: None,
+            released_only,
         };
         let Some(done) = self.store.complete_task(&req).await? else {
             return Ok(None);

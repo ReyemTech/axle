@@ -628,6 +628,10 @@ impl Store for SqliteStore {
         SqliteStore::complete_task(self, req).await
     }
 
+    async fn released_stranded(&self) -> StoreResult<Vec<(Task, bool)>> {
+        SqliteStore::released_stranded(self).await
+    }
+
     async fn advance_stage(&self, m: &StageMove) -> StoreResult<Option<StageMoved>> {
         SqliteStore::advance_stage(self, m).await
     }

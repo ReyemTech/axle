@@ -216,6 +216,18 @@ impl Engine {
         done
     }
 
+    /// Completes live tasks whose delivery finished (`DeliveryService::complete_released`);
+    /// a failure is logged. How many it completed.
+    pub async fn complete_released(&self) -> usize {
+        match Box::pin(self.delivery.complete_released()).await {
+            Ok(n) => n,
+            Err(e) => {
+                (self.log)(format!("engine: complete released tasks: {e}"));
+                0
+            }
+        }
+    }
+
     /// How long until the next reconcile: `AXL_ENGINE_RECONCILE_SECS` while this scope's
     /// webhooks are healthy, else at most `AXL_GITHUB_POLL_SECS`
     /// (`service::forge_webhooks::reconcile_interval`). A failed health read counts as not
@@ -283,6 +295,10 @@ impl Engine {
             if let Err(e) = self.store.record_engine_pass(&pass).await {
                 errored = true;
                 (self.log)(format!("engine: record pass: {e}"));
+            }
+            if let Err(e) = Box::pin(self.delivery.complete_released()).await {
+                errored = true;
+                (self.log)(format!("engine: complete released tasks: {e}"));
             }
         }
         for repo in self.handle.take_nudges() {
@@ -487,6 +503,7 @@ impl Engine {
         });
         self.handle.set_running(true);
         self.repair_final_stages().await;
+        self.complete_released().await;
         // What a pre-0.2.0 server's poller already did (its review marks, its notes),
         // before the first pass may act.
         let backfilled = self.rules.backfill_all().await.backfilled;

@@ -1,0 +1,33 @@
+# .axle/specs/axl-c645622f.toml: complete tasks whose delivery finished
+
+[[spec]]
+name = "store_auto_complete::released_completes_review_task"
+run = "cargo nextest run -E 'test(/^store_auto_complete::released_completes_review_task/)'"
+
+[[spec]]
+name = "store_auto_complete::released_completes_any_live_status"
+run = "cargo nextest run -E 'test(/^store_auto_complete::released_completes_any_live_status/)'"
+
+[[spec]]
+name = "store_auto_complete::released_parent_waits_for_children"
+run = "cargo nextest run -E 'test(/^store_auto_complete::released_parent_waits_for_children/)'"
+
+[[spec]]
+name = "store_auto_complete::released_skips_open_pr"
+run = "cargo nextest run -E 'test(/^store_auto_complete::released_skips_open_pr/)'"
+
+[[spec]]
+name = "store_auto_complete::released_skips_unapproved_plan_and_cancelled"
+run = "cargo nextest run -E 'test(/^store_auto_complete::released_skips_unapproved_plan_and_cancelled/)'"
+
+[[spec]]
+name = "store_auto_complete::released_uses_last_enabled_stage"
+run = "cargo nextest run -E 'test(/^store_auto_complete::released_uses_last_enabled_stage/)'"
+
+[[spec]]
+name = "store_auto_complete::released_races_manual_complete"
+run = "cargo nextest run -E 'test(/^store_auto_complete::released_races_manual_complete/)'"
+
+[[spec]]
+name = "engine_release_effects::complete_released_is_bounded_and_gated"
+run = "cargo nextest run -E 'test(/^engine_release_effects::complete_released_is_bounded_and_gated/)'"

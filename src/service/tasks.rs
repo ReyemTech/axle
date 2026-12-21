@@ -2930,6 +2930,7 @@ impl TaskService {
                 },
                 link: link.clone(),
                 push_head: push_head.clone(),
+                released_only: false,
             };
             if let Some(completed) = self.store.complete_task(&req).await? {
                 self.after_transition(
