@@ -66,6 +66,35 @@ async fn name_in_use(
     Ok(taken)
 }
 
+/// Makes `sources` of `project` the bindings that route to `job`, inside the caller's write
+/// transaction, which holds the job's row: every other binding of the job is cleared.
+async fn bind_sources(
+    c: &mut sqlx::PgConnection,
+    job: StandingJobId,
+    project: ProjectId,
+    sources: &[(String, String)],
+) -> StoreResult<()> {
+    sqlx::query(
+        "UPDATE project_task_sources SET standing_job_id = NULL WHERE standing_job_id = $1",
+    )
+    .bind(job.as_uuid())
+    .execute(&mut *c)
+    .await?;
+    for (source, host) in sources {
+        sqlx::query(
+            "UPDATE project_task_sources SET standing_job_id = $1 \
+             WHERE project_id = $2 AND source = $3 AND host = $4",
+        )
+        .bind(job.as_uuid())
+        .bind(project.as_uuid())
+        .bind(source)
+        .bind(host)
+        .execute(&mut *c)
+        .await?;
+    }
+    Ok(())
+}
+
 impl PostgresStore {
     pub(super) async fn create_standing_job(
         &self,
@@ -97,6 +126,9 @@ impl PostgresStore {
             Err(e) if name_taken(&e) => return Ok(StandingJobWrite::NameTaken),
             Err(e) => return Err(e.into()),
         };
+        if let Some(sources) = d.sources {
+            bind_sources(&mut tx, job.id, project, sources).await?;
+        }
         tx.commit().await?;
         Ok(StandingJobWrite::Saved(job))
     }
@@ -137,6 +169,9 @@ impl PostgresStore {
             Err(e) if name_taken(&e) => return Ok(StandingJobWrite::NameTaken),
             Err(e) => return Err(e.into()),
         };
+        if let Some(sources) = d.sources {
+            bind_sources(&mut tx, job.id, project, sources).await?;
+        }
         tx.commit().await?;
         Ok(StandingJobWrite::Saved(job))
     }
@@ -268,7 +303,7 @@ impl PostgresStore {
     ) -> StoreResult<bool> {
         let mut tx = begin(&self.db).await?;
         let project: Option<Uuid> =
-            sqlx::query_scalar("SELECT project_id FROM standing_jobs WHERE id = $1")
+            sqlx::query_scalar("SELECT project_id FROM standing_jobs WHERE id = $1 FOR UPDATE")
                 .bind(job.as_uuid())
                 .fetch_optional(&mut *tx)
                 .await?;
@@ -276,24 +311,7 @@ impl PostgresStore {
             return Ok(false);
         };
         let project = live_project(&mut tx, project.into()).await?;
-        sqlx::query(
-            "UPDATE project_task_sources SET standing_job_id = NULL WHERE standing_job_id = $1",
-        )
-        .bind(job.as_uuid())
-        .execute(&mut *tx)
-        .await?;
-        for (source, host) in sources {
-            sqlx::query(
-                "UPDATE project_task_sources SET standing_job_id = $1 \
-                 WHERE project_id = $2 AND source = $3 AND host = $4",
-            )
-            .bind(job.as_uuid())
-            .bind(project.as_uuid())
-            .bind(source)
-            .bind(host)
-            .execute(&mut *tx)
-            .await?;
-        }
+        bind_sources(&mut tx, job, project, sources).await?;
         tx.commit().await?;
         Ok(true)
     }

@@ -1774,7 +1774,8 @@ pub trait Store: Send + Sync {
     ) -> StoreResult<Vec<StandingJobSource>>;
     /// Makes `sources` (source, host) of job `job`'s project the ones that route to it: each
     /// listed binding moves to the job (from any other job), every other binding of the job
-    /// is cleared. `false` when the job does not exist.
+    /// is cleared. `false` when the job does not exist. (`StandingJobDraft::sources` does the
+    /// same inside a job's create or edit.)
     async fn set_standing_job_sources(
         &self,
         job: crate::domain::StandingJobId,

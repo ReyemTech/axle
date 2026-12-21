@@ -386,6 +386,14 @@ async fn save(
             Ok(pin) => pin,
             Err(error) => return render(state, session, project, Some(refuse(error, sent))).await,
         };
+    // Only this project's sources can be attached; anything else in the form is ignored.
+    let known = state.store.list_standing_job_sources(project.id).await?;
+    let attach: Vec<(String, String)> = known
+        .iter()
+        .filter(|s| sent.sources.contains(&source_value(s)))
+        .map(|s| (s.source.clone(), s.host.clone()))
+        .collect();
+    // The job and its sources are one write: a failed save changes neither.
     let draft = StandingJobDraft {
         id: current.as_ref().map_or_else(StandingJobId::new, |j| j.id),
         project: project.id,
@@ -393,6 +401,7 @@ async fn save(
         instructions: &instructions,
         pin_host: pin_host.as_deref(),
         pin_harness: pin_harness.as_deref(),
+        sources: Some(&attach),
         now: state.clock.now(),
     };
     let written = match current {
@@ -410,17 +419,6 @@ async fn save(
         }
         StandingJobWrite::NotFound => return Err(UiError::NotFound("No such standing job.")),
     };
-    // Only this project's sources can be attached; anything else in the form is ignored.
-    let known = state.store.list_standing_job_sources(project.id).await?;
-    let attach: Vec<(String, String)> = known
-        .iter()
-        .filter(|s| sent.sources.contains(&source_value(s)))
-        .map(|s| (s.source.clone(), s.host.clone()))
-        .collect();
-    state
-        .store
-        .set_standing_job_sources(job.id, &attach)
-        .await?;
     Ok(Redirect::to(&format!("/ui/projects/{}/jobs#job-{}", project.id, job.id)).into_response())
 }
 

@@ -29,6 +29,10 @@ pub struct StandingJobDraft<'a> {
     pub instructions: &'a str,
     pub pin_host: Option<&'a str>,
     pub pin_harness: Option<&'a str>,
+    /// The task sources (source, host) of the job's project that route to it, written in
+    /// the same transaction as the job (as `Store::set_standing_job_sources` does); `None`
+    /// leaves its sources as they are.
+    pub sources: Option<&'a [(String, String)]>,
     pub now: OffsetDateTime,
 }
 

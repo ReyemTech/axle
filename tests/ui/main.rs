@@ -527,6 +527,7 @@ async fn standing_job(app: &App, by: &Resolved, name: &str) -> axle::store::Stan
             instructions: "Triage each new issue.",
             pin_host: Some(&by.agent.host),
             pin_harness: Some(&by.agent.harness),
+            sources: None,
             now: axle::clock::Clock::now(&*app.clock),
         })
         .await

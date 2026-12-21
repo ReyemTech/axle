@@ -47,6 +47,7 @@ fn draft(project: ProjectId, name: &str) -> StandingJobDraft<'_> {
         instructions: "Triage each new issue.",
         pin_host: Some("mac"),
         pin_harness: Some("claude-code"),
+        sources: None,
         now: T0,
     }
 }
@@ -545,5 +546,80 @@ store_matrix_raw!(
             .await
             .unwrap();
         assert!(pinned(store.clone()).await.is_empty());
+    }
+);
+
+store_matrix!(
+    a_job_save_writes_its_sources_in_the_same_write,
+    |store: Arc<dyn Store>| async move {
+        let p = project(&store, "github.com/acme/jobs").await;
+        store
+            .set_task_source_config(&TaskSourceConfig {
+                project_id: p,
+                source: "github".into(),
+                host: "github.com".into(),
+                external_project_id: String::new(),
+                enabled: true,
+                trigger: "label:axle".into(),
+                config_json: "{}".into(),
+                updated_at: T0,
+            })
+            .await
+            .unwrap();
+        let routed = |store: Arc<dyn Store>| async move {
+            store.list_standing_job_sources(p).await.unwrap()[0].standing_job_id
+        };
+        let github = [("github".to_string(), "github.com".to_string())];
+        let job = saved(
+            store
+                .create_standing_job(&StandingJobDraft {
+                    sources: Some(&github),
+                    ..draft(p, "Issue intake")
+                })
+                .await
+                .unwrap(),
+        );
+        assert_eq!(routed(store.clone()).await, Some(job.id));
+        // `None` leaves them; `Some(&[])` clears them.
+        saved(
+            store
+                .update_standing_job(&StandingJobDraft {
+                    id: job.id,
+                    ..draft(p, "Intake")
+                })
+                .await
+                .unwrap(),
+        );
+        assert_eq!(routed(store.clone()).await, Some(job.id));
+        saved(
+            store
+                .update_standing_job(&StandingJobDraft {
+                    id: job.id,
+                    sources: Some(&[]),
+                    ..draft(p, "Intake")
+                })
+                .await
+                .unwrap(),
+        );
+        assert_eq!(routed(store.clone()).await, None);
+        // A refused save (the name is taken) binds nothing.
+        let other = saved(
+            store
+                .create_standing_job(&draft(p, "Release captain"))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            store
+                .update_standing_job(&StandingJobDraft {
+                    id: other.id,
+                    sources: Some(&github),
+                    ..draft(p, "Intake")
+                })
+                .await
+                .unwrap(),
+            StandingJobWrite::NameTaken
+        );
+        assert_eq!(routed(store.clone()).await, None);
     }
 );

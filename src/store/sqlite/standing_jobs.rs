@@ -62,6 +62,39 @@ async fn name_in_use(
     Ok(n > 0)
 }
 
+/// Makes `sources` of `project` the bindings that route to `job`, inside the caller's write
+/// transaction: every other binding of the job is cleared.
+async fn bind_sources(
+    c: &mut sqlx::SqliteConnection,
+    in_scope: &str,
+    job: StandingJobId,
+    project: ProjectId,
+    sources: &[(String, String)],
+) -> StoreResult<()> {
+    sqlx::query(
+        "UPDATE project_task_sources SET standing_job_id = NULL \
+         WHERE scope_id = ?1 AND standing_job_id = ?2",
+    )
+    .bind(in_scope)
+    .bind(job.to_string())
+    .execute(&mut *c)
+    .await?;
+    for (source, host) in sources {
+        sqlx::query(
+            "UPDATE project_task_sources SET standing_job_id = ?2 \
+             WHERE scope_id = ?1 AND project_id = ?3 AND source = ?4 AND host = ?5",
+        )
+        .bind(in_scope)
+        .bind(job.to_string())
+        .bind(project.to_string())
+        .bind(source)
+        .bind(host)
+        .execute(&mut *c)
+        .await?;
+    }
+    Ok(())
+}
+
 impl SqliteStore {
     pub(super) async fn create_standing_job(
         &self,
@@ -94,6 +127,9 @@ impl SqliteStore {
             Err(e) if name_taken(&e) => return Ok(StandingJobWrite::NameTaken),
             Err(e) => return Err(e.into()),
         };
+        if let Some(sources) = d.sources {
+            bind_sources(&mut tx, in_scope, job.id, project, sources).await?;
+        }
         tx.commit().await?;
         Ok(StandingJobWrite::Saved(job))
     }
@@ -138,6 +174,9 @@ impl SqliteStore {
             Err(e) if name_taken(&e) => return Ok(StandingJobWrite::NameTaken),
             Err(e) => return Err(e.into()),
         };
+        if let Some(sources) = d.sources {
+            bind_sources(&mut tx, in_scope, job.id, project, sources).await?;
+        }
         tx.commit().await?;
         Ok(StandingJobWrite::Saved(job))
     }
@@ -293,27 +332,7 @@ impl SqliteStore {
             return Ok(false);
         };
         let project = live_project(&mut tx, in_scope, uuid_of(&project)?).await?;
-        sqlx::query(
-            "UPDATE project_task_sources SET standing_job_id = NULL \
-             WHERE scope_id = ?1 AND standing_job_id = ?2",
-        )
-        .bind(in_scope)
-        .bind(job.to_string())
-        .execute(&mut *tx)
-        .await?;
-        for (source, host) in sources {
-            sqlx::query(
-                "UPDATE project_task_sources SET standing_job_id = ?2 \
-                 WHERE scope_id = ?1 AND project_id = ?3 AND source = ?4 AND host = ?5",
-            )
-            .bind(in_scope)
-            .bind(job.to_string())
-            .bind(project.to_string())
-            .bind(source)
-            .bind(host)
-            .execute(&mut *tx)
-            .await?;
-        }
+        bind_sources(&mut tx, in_scope, job, project, sources).await?;
         tx.commit().await?;
         Ok(true)
     }
