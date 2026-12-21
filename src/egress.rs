@@ -40,7 +40,7 @@ pub enum EgressError {
 /// Checks `url` against the scheme, port and `net:` rules, without resolving it. Returns
 /// the URL and its host (lower case, IPv6 without brackets).
 pub fn check_url(url: &str, permissions: &[String]) -> Result<(Url, String), EgressError> {
-    let url = Url::parse(url).map_err(|_| EgressError::BadUrl)?;
+    let mut url = Url::parse(url).map_err(|_| EgressError::BadUrl)?;
     if url.scheme() != "https"
         || url.port_or_known_default() != Some(443)
         || !url.username().is_empty()
@@ -54,6 +54,11 @@ pub fn check_url(url: &str, permissions: &[String]) -> Result<(Url, String), Egr
         Some(url::Host::Ipv6(ip)) => ip.to_string(),
         None => return Err(EgressError::BadUrl),
     };
+    // The request must name exactly the host that is checked and pinned: the DNS override
+    // is keyed by name, so `api.acme.dev.` would miss it and resolve again, unchecked.
+    if url.host_str() != Some(host.as_str()) && url.domain().is_some() {
+        url.set_host(Some(&host)).map_err(|_| EgressError::BadUrl)?;
+    }
     let permitted = permissions.iter().any(|p| {
         p.strip_prefix("net:").is_some_and(|h| {
             h.trim_end_matches('.')
@@ -236,7 +241,14 @@ mod tests {
     fn scheme_port_and_host_rules() {
         let p = net("api.acme.dev");
         assert!(check_url("https://api.acme.dev/x", &p).is_ok());
-        assert!(check_url("https://API.acme.dev./x", &p).is_ok());
+        // A trailing dot or upper case is normalized in the URL the request uses, so it
+        // names the pinned host and never misses the DNS override.
+        let (url, host) = check_url("https://API.acme.dev./x", &p).unwrap();
+        assert_eq!(
+            (url.host_str(), host.as_str()),
+            (Some("api.acme.dev"), "api.acme.dev")
+        );
+        assert_eq!(url.as_str(), "https://api.acme.dev/x");
         assert_eq!(
             check_url("http://api.acme.dev/x", &p).unwrap_err(),
             EgressError::Scheme

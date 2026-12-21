@@ -7,6 +7,8 @@ use axle::delivery::engine::github::{GithubForge, GithubForgeOptions};
 use axle::delivery::github::credentials::StaticToken;
 use axle::service::registry::{RegistryError, RegistryService};
 use axle::store::Store;
+
+use crate::common::pausing_store::PausingStore;
 use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
@@ -217,5 +219,93 @@ store_matrix!(
             svc.add("not-a-repo", "owner").await,
             Err(RegistryError::BadSpec(_))
         ));
+    }
+);
+
+store_matrix!(
+    a_dropped_version_republished_with_other_content_is_refused,
+    |store: Arc<dyn Store>| async move {
+        let repo: Shared = Arc::new(Mutex::new(Repo {
+            commit: sha('a'),
+            manifest: manifest("1.0.0", 3),
+        }));
+        let svc = service(store, repo.clone()).await;
+        svc.add("acme/registry", "owner").await.unwrap();
+        // 1.0.0 is dropped for 1.1.0 ...
+        *repo.lock().unwrap() = Repo {
+            commit: sha('b'),
+            manifest: manifest("1.1.0", 4),
+        };
+        let good = svc.refresh("acme/registry", "owner").await.unwrap();
+        // ... then 1.0.0 comes back (a rollback) with other content than it first had.
+        *repo.lock().unwrap() = Repo {
+            commit: sha('c'),
+            manifest: manifest("1.0.0", 9),
+        };
+        match svc.refresh("acme/registry", "owner").await {
+            Err(RegistryError::ChecksumChanged(names)) => {
+                assert_eq!(names, vec!["acme.strict-review 1.0.0".to_string()])
+            }
+            other => panic!("expected a checksum refusal, got {other:?}"),
+        }
+        assert_eq!(svc.list().await.unwrap(), vec![good]);
+    }
+);
+
+store_matrix!(a_failed_re_add_keeps_the_recorded_revision, |store: Arc<
+    dyn Store,
+>| async move {
+    let paused = PausingStore::new(store);
+    let repo: Shared = Arc::new(Mutex::new(Repo {
+        commit: sha('a'),
+        manifest: manifest("1.0.0", 3),
+    }));
+    let svc = service(paused.clone(), repo.clone()).await;
+    let first = svc.add("acme/registry@v1", "owner").await.unwrap();
+    // v2 resolves to the same commit, and to a new one: the registry write fails both times.
+    for commit in ['a', 'b'] {
+        repo.lock().unwrap().commit = sha(commit);
+        paused.fail_once("put_extension_registry");
+        assert!(svc.add("acme/registry@v2", "owner").await.is_err());
+        let listed = svc.list().await.unwrap();
+        assert_eq!(
+            listed,
+            vec![first.clone()],
+            "after a failed add at {commit}"
+        );
+        let refreshed = svc.refresh("acme/registry", "owner").await.unwrap();
+        assert_eq!(refreshed.rev.as_deref(), Some("v1"));
+    }
+    let second = svc.add("acme/registry@v2", "owner").await.unwrap();
+    assert_eq!(second.rev.as_deref(), Some("v2"));
+});
+
+store_matrix!(
+    racing_first_adds_file_the_read_under_the_winning_id,
+    |store: Arc<dyn Store>| async move {
+        let paused = PausingStore::new(store);
+        let repo: Shared = Arc::new(Mutex::new(Repo {
+            commit: sha('a'),
+            manifest: manifest("1.0.0", 3),
+        }));
+        let svc = Arc::new(service(paused.clone(), repo.clone()).await);
+        // A reads commit a and is held at its registry write ...
+        let mut held = paused.pause_at("put_extension_registry");
+        let a = tokio::spawn({
+            let svc = svc.clone();
+            async move { svc.add("acme/registry", "owner").await }
+        });
+        held.reached().await;
+        // ... while B, also a first add, reads commit b and inserts the row.
+        repo.lock().unwrap().commit = sha('b');
+        let b = svc.add("acme/registry", "owner").await.unwrap();
+        held.resume();
+        let a = a.await.unwrap().unwrap();
+        assert_eq!(a.id, b.id, "the upsert keeps the first row");
+        assert_eq!(a.commit, Some(sha('a')));
+        let listed = svc.list().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].commit, Some(sha('a')));
+        assert_eq!(listed[0].entries.len(), 2, "the winning id has A's read");
     }
 );

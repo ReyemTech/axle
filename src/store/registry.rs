@@ -76,6 +76,8 @@ pub struct ExtensionRegistryWrite {
     pub host: String,
     pub repo: String,
     pub commit_sha: Option<String>,
+    /// The revision it was added at (`owner/repo@rev`); `None`: the default branch.
+    pub rev: Option<String>,
     pub state: String,
     pub now: OffsetDateTime,
 }
@@ -87,6 +89,7 @@ pub struct ExtensionRegistry {
     pub host: String,
     pub repo: String,
     pub commit_sha: Option<String>,
+    pub rev: Option<String>,
     pub state: String,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,

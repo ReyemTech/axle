@@ -175,7 +175,7 @@ impl PostgresStore {
         x: &ExtensionRegistryWrite,
     ) -> StoreResult<ExtensionRegistry> {
         let mut tx = self.db.write().await?;
-        let r=sqlx::query("INSERT INTO extension_registries(scope_id,id,forge,host,repo,commit_sha,state,created_at,updated_at) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$7) ON CONFLICT(scope_id,forge,host,repo) DO UPDATE SET commit_sha=excluded.commit_sha,state=excluded.state,updated_at=excluded.updated_at RETURNING id,forge,host,repo,commit_sha,state,created_at,updated_at").bind(x.id).bind(&x.forge).bind(&x.host).bind(&x.repo).bind(&x.commit_sha).bind(&x.state).bind(x.now).fetch_one(&mut *tx).await?;
+        let r=sqlx::query("INSERT INTO extension_registries(scope_id,id,forge,host,repo,commit_sha,state,created_at,updated_at,rev) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$7,$8) ON CONFLICT(scope_id,forge,host,repo) DO UPDATE SET commit_sha=excluded.commit_sha,state=excluded.state,updated_at=excluded.updated_at,rev=excluded.rev RETURNING id,forge,host,repo,commit_sha,rev,state,created_at,updated_at").bind(x.id).bind(&x.forge).bind(&x.host).bind(&x.repo).bind(&x.commit_sha).bind(&x.state).bind(x.now).bind(&x.rev).fetch_one(&mut *tx).await?;
         tx.commit().await?;
         use sqlx::Row;
         Ok(ExtensionRegistry {
@@ -184,6 +184,7 @@ impl PostgresStore {
             host: r.try_get("host")?,
             repo: r.try_get("repo")?,
             commit_sha: r.try_get("commit_sha")?,
+            rev: r.try_get("rev")?,
             state: r.try_get("state")?,
             created_at: r.try_get("created_at")?,
             updated_at: r.try_get("updated_at")?,
@@ -191,7 +192,7 @@ impl PostgresStore {
     }
     pub(super) async fn list_extension_registries(&self) -> StoreResult<Vec<ExtensionRegistry>> {
         use sqlx::Row;
-        sqlx::query("SELECT id,forge,host,repo,commit_sha,state,created_at,updated_at FROM extension_registries WHERE scope_id = axl_current_scope() ORDER BY created_at, id")
+        sqlx::query("SELECT id,forge,host,repo,commit_sha,rev,state,created_at,updated_at FROM extension_registries WHERE scope_id = axl_current_scope() ORDER BY created_at, id")
             .fetch_all(&mut *self.db.read().await?)
             .await?
             .iter()
@@ -202,6 +203,7 @@ impl PostgresStore {
                     host: r.try_get("host")?,
                     repo: r.try_get("repo")?,
                     commit_sha: r.try_get("commit_sha")?,
+                    rev: r.try_get("rev")?,
                     state: r.try_get("state")?,
                     created_at: r.try_get("created_at")?,
                     updated_at: r.try_get("updated_at")?,
@@ -214,27 +216,27 @@ impl PostgresStore {
         source_id: Uuid,
         commit_sha: &str,
     ) -> StoreResult<Option<ConfigSnapshot>> {
-        use sqlx::Row;
-        let Some(r) = sqlx::query("SELECT id,project_id,source_id,commit_sha,path,blob_sha,parsed_json,errors,state,created_at FROM config_snapshots WHERE scope_id = axl_current_scope() AND source_id = $1 AND commit_sha = $2 AND state = 'valid' ORDER BY created_at DESC, id DESC LIMIT 1")
+        sqlx::query("SELECT id,project_id,source_id,commit_sha,path,blob_sha,parsed_json,errors,state,created_at FROM config_snapshots WHERE scope_id = axl_current_scope() AND source_id = $1 AND commit_sha = $2 AND state = 'valid' ORDER BY created_at DESC, id DESC LIMIT 1")
             .bind(source_id)
             .bind(commit_sha)
             .fetch_optional(&mut *self.db.read().await?)
             .await?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(ConfigSnapshot {
-            id: r.try_get("id")?,
-            project_id: r.try_get("project_id")?,
-            source_id: r.try_get("source_id")?,
-            commit_sha: r.try_get("commit_sha")?,
-            path: r.try_get("path")?,
-            blob_sha: r.try_get("blob_sha")?,
-            parsed_json: r.try_get("parsed_json")?,
-            errors: r.try_get("errors")?,
-            state: r.try_get("state")?,
-            created_at: r.try_get("created_at")?,
-        }))
+            .map(|r| snapshot_of(&r))
+            .transpose()
+    }
+    pub(super) async fn config_snapshots_for_source(
+        &self,
+        source_id: Uuid,
+        limit: u32,
+    ) -> StoreResult<Vec<ConfigSnapshot>> {
+        sqlx::query("SELECT id,project_id,source_id,commit_sha,path,blob_sha,parsed_json,errors,state,created_at FROM config_snapshots WHERE scope_id = axl_current_scope() AND source_id = $1 AND state = 'valid' ORDER BY created_at DESC, id DESC LIMIT $2")
+            .bind(source_id)
+            .bind(i64::from(limit))
+            .fetch_all(&mut *self.db.read().await?)
+            .await?
+            .iter()
+            .map(snapshot_of)
+            .collect()
     }
     pub(super) async fn update_extension_registry(
         &self,
@@ -245,7 +247,7 @@ impl PostgresStore {
     ) -> StoreResult<Option<ExtensionRegistry>> {
         use sqlx::Row;
         let mut tx = self.db.write().await?;
-        let r = sqlx::query("UPDATE extension_registries SET commit_sha=COALESCE($2,commit_sha),state=COALESCE($3,state),updated_at=$4 WHERE scope_id = axl_current_scope() AND id=$1 AND state <> 'removed' RETURNING id,forge,host,repo,commit_sha,state,created_at,updated_at")
+        let r = sqlx::query("UPDATE extension_registries SET commit_sha=COALESCE($2,commit_sha),state=COALESCE($3,state),updated_at=$4 WHERE scope_id = axl_current_scope() AND id=$1 AND state <> 'removed' RETURNING id,forge,host,repo,commit_sha,rev,state,created_at,updated_at")
             .bind(id).bind(commit_sha).bind(state).bind(now)
             .fetch_optional(&mut *tx).await?;
         tx.commit().await?;
@@ -256,6 +258,7 @@ impl PostgresStore {
             host: r.try_get("host")?,
             repo: r.try_get("repo")?,
             commit_sha: r.try_get("commit_sha")?,
+            rev: r.try_get("rev")?,
             state: r.try_get("state")?,
             created_at: r.try_get("created_at")?,
             updated_at: r.try_get("updated_at")?,
@@ -276,4 +279,20 @@ impl PostgresStore {
         tx.commit().await?;
         Ok(())
     }
+}
+
+fn snapshot_of(r: &sqlx::postgres::PgRow) -> StoreResult<ConfigSnapshot> {
+    use sqlx::Row;
+    Ok(ConfigSnapshot {
+        id: r.try_get("id")?,
+        project_id: r.try_get("project_id")?,
+        source_id: r.try_get("source_id")?,
+        commit_sha: r.try_get("commit_sha")?,
+        path: r.try_get("path")?,
+        blob_sha: r.try_get("blob_sha")?,
+        parsed_json: r.try_get("parsed_json")?,
+        errors: r.try_get("errors")?,
+        state: r.try_get("state")?,
+        created_at: r.try_get("created_at")?,
+    })
 }

@@ -3494,6 +3494,7 @@ impl Store for PausingStore {
         x: &ExtensionRegistryWrite,
     ) -> StoreResult<ExtensionRegistry> {
         self.before("put_extension_registry").await;
+        self.maybe_fail("put_extension_registry")?;
         self.inner.put_extension_registry(x).await
     }
     async fn list_extension_registries(&self) -> StoreResult<Vec<ExtensionRegistry>> {
@@ -3508,6 +3509,16 @@ impl Store for PausingStore {
         self.before("latest_config_snapshot").await;
         self.inner
             .latest_config_snapshot(source_id, commit_sha)
+            .await
+    }
+    async fn config_snapshots_for_source(
+        &self,
+        source_id: uuid::Uuid,
+        limit: u32,
+    ) -> StoreResult<Vec<ConfigSnapshot>> {
+        self.before("config_snapshots_for_source").await;
+        self.inner
+            .config_snapshots_for_source(source_id, limit)
             .await
     }
     async fn update_extension_registry(

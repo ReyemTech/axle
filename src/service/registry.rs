@@ -320,13 +320,11 @@ pub fn changed_checksums(before: &[Entry], after: &[Entry]) -> Vec<String> {
         .collect()
 }
 
-// shortcut: the revision lives in the snapshot, so a failed re-add at another revision that
-// resolves to the same commit can change it; give extension_registries a rev column if that
-// matters (the entries are the same either way: they come from the commit).
+/// How many earlier reads of a registry a new read is checked against.
+pub const HISTORY_READS: u32 = 200;
+
 #[derive(Serialize, Deserialize, Default)]
 struct Parsed {
-    #[serde(default)]
-    rev: Option<String>,
     #[serde(default)]
     entries: Vec<Entry>,
 }
@@ -407,7 +405,7 @@ impl RegistryService {
             id: r.id,
             host: r.host,
             repo: r.repo,
-            rev: p.rev,
+            rev: r.rev,
             commit: r.commit_sha,
             state: r.state,
             entries: p.entries,
@@ -427,7 +425,7 @@ impl RegistryService {
     pub async fn refresh(&self, spec: &str, actor: &str) -> Result<RegistryView, RegistryError> {
         let current = self.live(spec).await?;
         let (repo, _) = parse_spec(spec)?;
-        let rev = self.parsed(&current).await?.rev;
+        let rev = current.rev.clone();
         self.read(&repo, rev, Some(current), true, actor).await
     }
 
@@ -467,11 +465,25 @@ impl RegistryService {
                 return Err(e);
             }
         };
-        // A removed subscription starts over; a live one may not change a published version.
-        // shortcut: compared with the current read only, so a version dropped and later
-        // republished with other content passes; approvals (step 8) pin their own checksum.
-        if let Some(r) = existing.as_ref().filter(|r| r.state != "removed") {
-            let changed = changed_checksums(&self.parsed(r).await?.entries, &entries);
+        // A published version never changes: check every earlier read of this registry,
+        // so a version dropped and later republished with other content is refused too.
+        if existing.is_some() {
+            let mut changed = Vec::new();
+            for s in self
+                .store
+                .config_snapshots_for_source(id, HISTORY_READS)
+                .await?
+            {
+                let before: Parsed = s
+                    .parsed_json
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                for c in changed_checksums(&before.entries, &entries) {
+                    if !changed.contains(&c) {
+                        changed.push(c);
+                    }
+                }
+            }
             if !changed.is_empty() {
                 self.audit(audit_id, action, "checksum_changed", actor)
                     .await?;
@@ -487,29 +499,8 @@ impl RegistryService {
                 created_at: now,
             })
             .await?;
-        let parsed = Parsed { rev, entries };
-        let snapshot = self
-            .store
-            .put_config_snapshot(&ConfigSnapshotWrite {
-                id: Uuid::new_v4(),
-                project_id: None,
-                source_id: Some(id),
-                commit_sha: commit.clone(),
-                path: MANIFEST.into(),
-                blob_sha: Some(blob_sha.clone()),
-                parsed_json: Some(serde_json::to_value(&parsed).unwrap_or_default()),
-                errors: serde_json::json!([]),
-                state: "valid".into(),
-                created_at: now,
-            })
-            .await?;
-        self.store
-            .put_snapshot_file(&SnapshotFileWrite {
-                snapshot_id: snapshot.id,
-                path: MANIFEST.into(),
-                blob_sha,
-            })
-            .await?;
+        let parsed = Parsed { entries };
+        self.snapshot(id, &commit, &blob_sha, &parsed, now).await?;
         // The snapshot is written first and found by the registry's commit, so it is used
         // only once the registry points at it.
         let registry = if refresh {
@@ -529,14 +520,56 @@ impl RegistryService {
                     forge: "github".into(),
                     host: self.forge.host().to_string(),
                     repo: repo.to_string(),
-                    commit_sha: Some(commit),
+                    commit_sha: Some(commit.clone()),
+                    // Written only here, once the read succeeded, with the commit it resolved.
+                    rev,
                     state: "active".into(),
                     now,
                 })
                 .await?
         };
+        // Two first adds of one repo race with their own provisional ids, and the upsert
+        // keeps the first row's: file this read under the id that won too.
+        if registry.id != id {
+            self.snapshot(registry.id, &commit, &blob_sha, &parsed, now)
+                .await?;
+        }
         self.audit(Some(registry.id), action, "ok", actor).await?;
         Ok(Self::view(registry, parsed))
+    }
+
+    /// Stores one read of the index as a `valid` snapshot of registry `id`.
+    async fn snapshot(
+        &self,
+        id: Uuid,
+        commit: &str,
+        blob_sha: &str,
+        parsed: &Parsed,
+        now: OffsetDateTime,
+    ) -> Result<(), RegistryError> {
+        let snapshot = self
+            .store
+            .put_config_snapshot(&ConfigSnapshotWrite {
+                id: Uuid::new_v4(),
+                project_id: None,
+                source_id: Some(id),
+                commit_sha: commit.to_string(),
+                path: MANIFEST.into(),
+                blob_sha: Some(blob_sha.to_string()),
+                parsed_json: Some(serde_json::to_value(parsed).unwrap_or_default()),
+                errors: serde_json::json!([]),
+                state: "valid".into(),
+                created_at: now,
+            })
+            .await?;
+        self.store
+            .put_snapshot_file(&SnapshotFileWrite {
+                snapshot_id: snapshot.id,
+                path: MANIFEST.into(),
+                blob_sha: blob_sha.to_string(),
+            })
+            .await?;
+        Ok(())
     }
 
     /// Every subscription but removed ones, with the entries of its last good read.

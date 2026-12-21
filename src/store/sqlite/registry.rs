@@ -223,8 +223,8 @@ impl SqliteStore {
     ) -> StoreResult<ExtensionRegistry> {
         let mut tx = self.db.write().await?;
         let now = ts::enc(x.now);
-        let row = sqlx::query("INSERT INTO extension_registries(scope_id,id,forge,host,repo,commit_sha,state,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(scope_id,forge,host,repo) DO UPDATE SET commit_sha=excluded.commit_sha,state=excluded.state,updated_at=excluded.updated_at RETURNING id,created_at")
-            .bind(self.db.scope()).bind(x.id.to_string()).bind(&x.forge).bind(&x.host).bind(&x.repo).bind(&x.commit_sha).bind(&x.state).bind(&now).bind(&now).fetch_one(&mut *tx).await?;
+        let row = sqlx::query("INSERT INTO extension_registries(scope_id,id,forge,host,repo,commit_sha,state,created_at,updated_at,rev) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(scope_id,forge,host,repo) DO UPDATE SET commit_sha=excluded.commit_sha,state=excluded.state,updated_at=excluded.updated_at,rev=excluded.rev RETURNING id,created_at")
+            .bind(self.db.scope()).bind(x.id.to_string()).bind(&x.forge).bind(&x.host).bind(&x.repo).bind(&x.commit_sha).bind(&x.state).bind(&now).bind(&now).bind(&x.rev).fetch_one(&mut *tx).await?;
         tx.commit().await?;
         use sqlx::Row;
         Ok(ExtensionRegistry {
@@ -234,6 +234,7 @@ impl SqliteStore {
             host: x.host.clone(),
             repo: x.repo.clone(),
             commit_sha: x.commit_sha.clone(),
+            rev: x.rev.clone(),
             state: x.state.clone(),
             created_at: ts::dec(row.try_get("created_at")?)?,
             updated_at: x.now,
@@ -241,7 +242,7 @@ impl SqliteStore {
     }
     pub(super) async fn list_extension_registries(&self) -> StoreResult<Vec<ExtensionRegistry>> {
         use sqlx::Row;
-        sqlx::query("SELECT id,forge,host,repo,commit_sha,state,created_at,updated_at FROM extension_registries WHERE scope_id = ?1 ORDER BY created_at, id")
+        sqlx::query("SELECT id,forge,host,repo,commit_sha,rev,state,created_at,updated_at FROM extension_registries WHERE scope_id = ?1 ORDER BY created_at, id")
             .bind(self.db.scope())
             .fetch_all(&mut *self.db.read().await?)
             .await?
@@ -254,6 +255,7 @@ impl SqliteStore {
                     host: r.try_get("host")?,
                     repo: r.try_get("repo")?,
                     commit_sha: r.try_get("commit_sha")?,
+                    rev: r.try_get("rev")?,
                     state: r.try_get("state")?,
                     created_at: ts::dec(r.try_get("created_at")?)?,
                     updated_at: ts::dec(r.try_get("updated_at")?)?,
@@ -266,38 +268,29 @@ impl SqliteStore {
         source_id: Uuid,
         commit_sha: &str,
     ) -> StoreResult<Option<ConfigSnapshot>> {
-        use sqlx::Row;
-        let json = |v: Option<String>| -> StoreResult<Option<serde_json::Value>> {
-            v.map(|s| serde_json::from_str(&s))
-                .transpose()
-                .map_err(|e| StoreError::Corrupt(e.to_string()))
-        };
-        let uuid = |v: Option<String>| -> StoreResult<Option<Uuid>> {
-            v.map(|s| Uuid::parse_str(&s))
-                .transpose()
-                .map_err(|e| StoreError::Corrupt(e.to_string()))
-        };
-        let Some(r) = sqlx::query("SELECT id,project_id,source_id,commit_sha,path,blob_sha,parsed_json,errors,state,created_at FROM config_snapshots WHERE scope_id = ?1 AND source_id = ?2 AND commit_sha = ?3 AND state = 'valid' ORDER BY created_at DESC, id DESC LIMIT 1")
+        sqlx::query("SELECT id,project_id,source_id,commit_sha,path,blob_sha,parsed_json,errors,state,created_at FROM config_snapshots WHERE scope_id = ?1 AND source_id = ?2 AND commit_sha = ?3 AND state = 'valid' ORDER BY created_at DESC, id DESC LIMIT 1")
             .bind(self.db.scope())
             .bind(source_id.to_string())
             .bind(commit_sha)
             .fetch_optional(&mut *self.db.read().await?)
             .await?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(ConfigSnapshot {
-            id: uuid(r.try_get("id")?)?.ok_or(StoreError::Corrupt("snapshot id".into()))?,
-            project_id: uuid(r.try_get("project_id")?)?,
-            source_id: uuid(r.try_get("source_id")?)?,
-            commit_sha: r.try_get("commit_sha")?,
-            path: r.try_get("path")?,
-            blob_sha: r.try_get("blob_sha")?,
-            parsed_json: json(r.try_get("parsed_json")?)?,
-            errors: json(r.try_get("errors")?)?.unwrap_or_default(),
-            state: r.try_get("state")?,
-            created_at: ts::dec(r.try_get("created_at")?)?,
-        }))
+            .map(|r| snapshot_of(&r))
+            .transpose()
+    }
+    pub(super) async fn config_snapshots_for_source(
+        &self,
+        source_id: Uuid,
+        limit: u32,
+    ) -> StoreResult<Vec<ConfigSnapshot>> {
+        sqlx::query("SELECT id,project_id,source_id,commit_sha,path,blob_sha,parsed_json,errors,state,created_at FROM config_snapshots WHERE scope_id = ?1 AND source_id = ?2 AND state = 'valid' ORDER BY created_at DESC, id DESC LIMIT ?3")
+            .bind(self.db.scope())
+            .bind(source_id.to_string())
+            .bind(i64::from(limit))
+            .fetch_all(&mut *self.db.read().await?)
+            .await?
+            .iter()
+            .map(snapshot_of)
+            .collect()
     }
     pub(super) async fn update_extension_registry(
         &self,
@@ -308,7 +301,7 @@ impl SqliteStore {
     ) -> StoreResult<Option<ExtensionRegistry>> {
         use sqlx::Row;
         let mut tx = self.db.write().await?;
-        let r = sqlx::query("UPDATE extension_registries SET commit_sha=COALESCE(?3,commit_sha),state=COALESCE(?4,state),updated_at=?5 WHERE scope_id = ?1 AND id=?2 AND state <> 'removed' RETURNING forge,host,repo,commit_sha,state,created_at")
+        let r = sqlx::query("UPDATE extension_registries SET commit_sha=COALESCE(?3,commit_sha),state=COALESCE(?4,state),updated_at=?5 WHERE scope_id = ?1 AND id=?2 AND state <> 'removed' RETURNING forge,host,repo,commit_sha,rev,state,created_at")
             .bind(self.db.scope()).bind(id.to_string()).bind(commit_sha).bind(state).bind(ts::enc(now))
             .fetch_optional(&mut *tx).await?;
         tx.commit().await?;
@@ -319,6 +312,7 @@ impl SqliteStore {
             host: r.try_get("host")?,
             repo: r.try_get("repo")?,
             commit_sha: r.try_get("commit_sha")?,
+            rev: r.try_get("rev")?,
             state: r.try_get("state")?,
             created_at: ts::dec(r.try_get("created_at")?)?,
             updated_at: now,
@@ -342,4 +336,30 @@ impl SqliteStore {
         tx.commit().await?;
         Ok(())
     }
+}
+
+fn snapshot_of(r: &sqlx::sqlite::SqliteRow) -> StoreResult<ConfigSnapshot> {
+    use sqlx::Row;
+    let json = |v: Option<String>| -> StoreResult<Option<serde_json::Value>> {
+        v.map(|s| serde_json::from_str(&s))
+            .transpose()
+            .map_err(|e| StoreError::Corrupt(e.to_string()))
+    };
+    let uuid = |v: Option<String>| -> StoreResult<Option<Uuid>> {
+        v.map(|s| Uuid::parse_str(&s))
+            .transpose()
+            .map_err(|e| StoreError::Corrupt(e.to_string()))
+    };
+    Ok(ConfigSnapshot {
+        id: uuid(r.try_get("id")?)?.ok_or(StoreError::Corrupt("snapshot id".into()))?,
+        project_id: uuid(r.try_get("project_id")?)?,
+        source_id: uuid(r.try_get("source_id")?)?,
+        commit_sha: r.try_get("commit_sha")?,
+        path: r.try_get("path")?,
+        blob_sha: r.try_get("blob_sha")?,
+        parsed_json: json(r.try_get("parsed_json")?)?,
+        errors: json(r.try_get("errors")?)?.unwrap_or_default(),
+        state: r.try_get("state")?,
+        created_at: ts::dec(r.try_get("created_at")?)?,
+    })
 }

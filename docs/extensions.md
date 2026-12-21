@@ -25,9 +25,12 @@ axl registry remove acme/axle-extensions
 - **Adding installs nothing.** Every entry is listed as *untrusted · from owner/repo* until
   it is approved (a later release).
 - **Checksums.** Axle computes a checksum for each entry from its fields (the key order in
-  the file does not matter); the index does not carry one. A refresh in which an entry
-  keeps its name and version but its checksum changes is refused, and the last good read
-  stays. Publish a new version instead.
+  the file does not matter); the index does not carry one. A published version never
+  changes: a read in which an entry's name and version match any earlier read of the
+  registry (the last 200) but its checksum differs is refused, even if that version was
+  dropped in between, and the last good read stays. Publish a new version instead.
+- **The revision** given to `add` is recorded only when the read succeeds; `refresh` reads
+  that revision again.
 - **Refresh never undoes the kill switch.** A `disable` or `remove` that lands while a
   refresh is reading wins; the refresh only moves the commit.
 - **Reads go through the forge.** The server reads the repository with the scope's GitHub

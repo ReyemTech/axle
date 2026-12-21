@@ -4254,6 +4254,17 @@ impl Store for MeteredStore {
         )
         .await
     }
+    async fn config_snapshots_for_source(
+        &self,
+        source_id: uuid::Uuid,
+        limit: u32,
+    ) -> StoreResult<Vec<ConfigSnapshot>> {
+        self.timed(
+            "config_snapshots_for_source",
+            self.inner.config_snapshots_for_source(source_id, limit),
+        )
+        .await
+    }
     async fn update_extension_registry(
         &self,
         id: uuid::Uuid,

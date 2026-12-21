@@ -67,6 +67,7 @@ store_matrix!(
                 host: "github.com".into(),
                 repo: "owner/repo".into(),
                 commit_sha: Some("deadbeef".into()),
+                rev: None,
                 state: "active".into(),
                 now,
             })
@@ -79,6 +80,7 @@ store_matrix!(
                 host: "github.com".into(),
                 repo: "owner/repo".into(),
                 commit_sha: Some("cafebabe".into()),
+                rev: Some("v2".into()),
                 state: "disabled".into(),
                 now: now + time::Duration::seconds(5),
             })
@@ -89,6 +91,7 @@ store_matrix!(
         assert_eq!(refreshed.updated_at, now + time::Duration::seconds(5));
         assert_eq!(refreshed.commit_sha.as_deref(), Some("cafebabe"));
         assert_eq!(refreshed.state, "disabled");
+        assert_eq!(refreshed.rev.as_deref(), Some("v2"));
         store
             .put_extension_approval(&ExtensionApprovalWrite {
                 project_id: uuid::Uuid::new_v4(),
@@ -133,6 +136,7 @@ store_matrix!(registries_list_and_latest_valid_snapshot, |store: Arc<
                 host: "github.com".into(),
                 repo: (*repo).into(),
                 commit_sha: None,
+                rev: None,
                 state: "active".into(),
                 now: now + time::Duration::seconds(i as i64),
             })
@@ -186,9 +190,32 @@ store_matrix!(registries_list_and_latest_valid_snapshot, |store: Arc<
         let store = store.clone();
         async move { store.latest_config_snapshot(source, commit).await.unwrap() }
     };
-    assert_eq!(at("c2").await, Some(newest), "newest at that commit");
+    assert_eq!(
+        at("c2").await,
+        Some(newest.clone()),
+        "newest at that commit"
+    );
     assert_eq!(at("c1").await.unwrap().commit_sha, "c1");
     assert!(at("c3").await.is_none(), "an invalid read is never used");
+    let history = store.config_snapshots_for_source(source, 10).await.unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .map(|s| s.commit_sha.as_str())
+            .collect::<Vec<_>>(),
+        vec!["c1", "c2", "c2"],
+        "valid reads, newest first"
+    );
+    assert_eq!(history[1], newest);
+    assert_eq!(
+        store
+            .config_snapshots_for_source(source, 1)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "bounded"
+    );
     assert!(
         store
             .latest_config_snapshot(ids[1], "c2")
@@ -205,6 +232,7 @@ store_matrix!(registries_list_and_latest_valid_snapshot, |store: Arc<
         host: "github.com".into(),
         repo: "b/second".into(),
         commit_sha: Some(commit.into()),
+        rev: Some("v1".into()),
         state: state.into(),
         now,
     };
@@ -233,8 +261,12 @@ store_matrix!(registries_list_and_latest_valid_snapshot, |store: Arc<
         .unwrap()
         .unwrap();
     assert_eq!(
-        (switched.commit_sha.as_deref(), switched.state.as_str()),
-        (Some("c4"), "active")
+        (
+            switched.commit_sha.as_deref(),
+            switched.state.as_str(),
+            switched.rev.as_deref()
+        ),
+        (Some("c4"), "active", Some("v1"))
     );
     store
         .put_extension_registry(&put("c4", "removed"))
