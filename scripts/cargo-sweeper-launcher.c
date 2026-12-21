@@ -7,7 +7,11 @@
 #include <unistd.h>
 
 int main(int argc, char **argv) {
-  if (argc == 4 && strcmp(argv[1], "--installer-child") == 0) {
+  if (argc > 1 && strcmp(argv[1], "--installer-child") == 0) {
+    if (argc != 4) {
+      fputs("usage: axle-cargo-sweeper-launcher --installer-child SCRIPT STATUS_PATH\n", stderr);
+      return 2;
+    }
     pid_t child = fork();
     if (child < 0) {
       perror("axle-cargo-sweeper-launcher: fork installer");
@@ -53,7 +57,11 @@ int main(int argc, char **argv) {
     return exit_code;
   }
 
-  if (argc == 3 && strcmp(argv[1], "--check-access") == 0) {
+  if (argc > 1 && strcmp(argv[1], "--check-access") == 0) {
+    if (argc != 3) {
+      fputs("usage: axle-cargo-sweeper-launcher --check-access PATH\n", stderr);
+      return 2;
+    }
     if (access(argv[2], R_OK | W_OK | X_OK) == 0) {
       return 0;
     }
@@ -61,7 +69,11 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  if (argc >= 3 && strcmp(argv[1], "--mkdir") == 0) {
+  if (argc > 1 && strcmp(argv[1], "--mkdir") == 0) {
+    if (argc < 4 || strcmp(argv[2], "-p") != 0) {
+      fputs("usage: axle-cargo-sweeper-launcher --mkdir -p PATH...\n", stderr);
+      return 2;
+    }
     char **arguments = calloc((size_t)argc, sizeof(char *));
     if (arguments == NULL) {
       perror("axle-cargo-sweeper-launcher: allocate mkdir arguments");
@@ -74,6 +86,11 @@ int main(int argc, char **argv) {
     execv(arguments[0], arguments);
     perror("axle-cargo-sweeper-launcher: exec /bin/mkdir");
     return 1;
+  }
+
+  if (argc > 1 && (argc != 2 || strcmp(argv[1], "--dry-run") != 0)) {
+    fputs("usage: axle-cargo-sweeper-launcher [--dry-run]\n", stderr);
+    return 2;
   }
 
   char executable[PATH_MAX];

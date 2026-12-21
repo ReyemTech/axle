@@ -22,9 +22,12 @@ with `just sweep-cargo-cache`; run the installed job manually with
 On Linux the scheduler is a systemd user timer. On macOS it is a launchd user agent with a
 small native launcher at `~/.local/libexec/axle-cargo-sweeper/axle-cargo-sweeper-launcher`.
 The fixed executable path lets macOS associate privacy permissions with the scheduled job;
-the launcher delegates to the installed shell wrapper. The macOS installer requires `clang`
-(provided by Xcode Command Line Tools). The installer runs its protected-path preflight and
-setup as a temporary one-shot launchd agent, then reports the child result in the terminal.
+the launcher delegates to the installed shell wrapper. It uses a fixed ad-hoc signing
+identifier so repeated installer runs do not replace an identical launcher with a different
+code identity and invalidate its Full Disk Access grant. The macOS installer requires `clang`
+and `codesign` (provided by Xcode Command Line Tools). The installer runs its protected-path
+preflight and setup as a temporary one-shot launchd agent, then reports the child result in
+the terminal.
 
 The job runs as the current user. When both configured roots are inside your home directory,
 Full Disk Access is not needed. For roots that need protected-file access, the installer opens

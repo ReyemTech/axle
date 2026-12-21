@@ -43,6 +43,10 @@ if [ "$platform" = launchd ]; then
   if [ "${AXLE_CARGO_SWEEPER_LAUNCHD_CHILD:-0}" != 1 ]; then
     launcher_tmp="$launcher.tmp.$$"
     clang -Wall -Wextra -Werror "$repo_root/scripts/cargo-sweeper-launcher.c" -o "$launcher_tmp"
+    # Keep the ad-hoc code-signing identifier stable across temporary build paths.
+    # macOS Full Disk Access is associated with this code identity, so signing the
+    # random temp filename would invalidate the grant on every installer run.
+    codesign -s - -f -i axle-cargo-sweeper-launcher "$launcher_tmp"
     chmod 0755 "$launcher_tmp"
     if ! cmp -s "$launcher_tmp" "$launcher" 2>/dev/null; then
       mv -f "$launcher_tmp" "$launcher"
@@ -123,6 +127,8 @@ EOF
       echo "The launchd installer child exited with status $status_code. See $setup_log and $setup_err." >&2
       exit "$status_code"
     fi
+    cat "$setup_log"
+    cat "$setup_err" >&2
     echo "Installed hourly Cargo cache sweeper. Launchd logs: $HOME/Library/Logs/axle-cargo-sweeper.log and $HOME/Library/Logs/axle-cargo-sweeper.err"
     exit 0
   else
