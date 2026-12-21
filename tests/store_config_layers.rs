@@ -134,12 +134,14 @@ store_matrix!(
             ("lock", "workspace/lock")
         );
         assert_eq!(open[0].to_value, Some(json!([key])));
-        // Trusted, it applies: the workspace value beats the owner, the repo and the project.
-        let ws2 = format!("{ws}# trusted\n");
+        // The same blob again is a no-op until the binding trusts merges; then it applies:
+        // the workspace value beats the owner, the repo and the project.
+        assert_eq!(push(s, None, "w1", ws, false).await, Applied::Unchanged);
         assert_eq!(
-            push(s, None, "w2", &ws2, true).await,
+            push(s, None, "w1", ws, true).await,
             Applied::Applied { pending: 0 }
         );
+        assert_eq!(push(s, None, "w1", ws, true).await, Applied::Unchanged);
         let e = settings::effective(s, Some(p)).await.unwrap();
         let e = e.get(key).unwrap();
         assert_eq!(

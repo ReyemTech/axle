@@ -111,7 +111,18 @@ pub async fn apply(
     let prev = live
         .iter()
         .find(|s| s.project_id == f.project.map(|p| p.as_uuid()) && s.path == file.path());
-    if prev.is_some_and(|s| s.blob_sha.as_deref() == Some(f.blob_sha)) {
+    let trusted = f.trusted && file == ConfigFile::Workspace;
+    // The same blob under the same trust is a no-op; newly trusted, its held-back changes
+    // apply.
+    let trusted_then = |s: &ConfigSnapshot| {
+        s.parsed_json
+            .as_ref()
+            .and_then(|p| p.get("trusted"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    };
+    if prev.is_some_and(|s| s.blob_sha.as_deref() == Some(f.blob_sha) && trusted_then(s) == trusted)
+    {
         return Ok(Applied::Unchanged);
     }
     store
@@ -143,7 +154,6 @@ pub async fn apply(
         }
     };
     let prev = prev.map(layer_of).unwrap_or_default();
-    let trusted = f.trusted && file == ConfigFile::Workspace;
     // (kind, key, from, to) of each change that waits for the owner.
     let mut pending: Vec<(&str, String, Option<Value>, Option<Value>)> = Vec::new();
     let mut applied = Map::new();
@@ -176,7 +186,7 @@ pub async fn apply(
     };
     let s = snapshot(
         APPLIED,
-        Some(json!({"settings": applied, "lock": lock})),
+        Some(json!({"settings": applied, "lock": lock, "trusted": trusted})),
         json!([]),
     );
     let layer = layer_name(f.project);
