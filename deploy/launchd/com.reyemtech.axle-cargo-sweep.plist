@@ -6,15 +6,10 @@
 	<string>com.reyemtech.axle-cargo-sweep</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>@HOME@/.local/libexec/axle-cargo-sweeper/scripts/sweep-cargo-cache.sh</string>
+		<string>/bin/bash</string>
+		<string>-c</string>
+		<string>exec "$HOME/.local/libexec/axle-cargo-sweeper/run-sweeper.sh"</string>
 	</array>
-	<key>EnvironmentVariables</key>
-	<dict>
-		<key>AXLE_CARGO_CACHE_ROOT</key>
-		<string>@CACHE_ROOT@</string>
-		<key>AXLE_WORKTREES_DIR</key>
-		<string>@WORKTREES@</string>
-	</dict>
 	<key>RunAtLoad</key>
 	<true/>
 	<key>StartInterval</key>

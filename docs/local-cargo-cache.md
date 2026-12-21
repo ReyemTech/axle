@@ -17,7 +17,7 @@ ran the installer. It sweeps Axle's stale package build units and incremental ca
 hours. It also removes an entire per-worktree `target` directory only when every file is older
 than 24 hours. It does not remove source worktrees. Active Cargo builds are skipped. Preview the work
 with `just sweep-cargo-cache`; run the installed job manually with
-`~/.local/libexec/axle-cargo-sweeper/scripts/sweep-cargo-cache.sh --dry-run`.
+`~/.local/libexec/axle-cargo-sweeper/run-sweeper.sh --dry-run`.
 
 On Linux the scheduler is a systemd user timer. On macOS it is a launchd user agent. Both run
 as the current user and operate on that user's cache and worktrees; Full Disk Access is not

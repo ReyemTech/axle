@@ -35,6 +35,20 @@ target-dir = "$cache_root/slot-0/target"
 build-dir = "$cache_root/slot-0/build"
 EOF
 
+# Keep host-specific paths out of the systemd and launchd unit syntax. Bash's %q quoting
+# makes the generated user-owned launcher safe when cache or checkout paths contain spaces.
+cache_root_quoted="$(printf '%q' "$cache_root")"
+worktrees_quoted="$(printf '%q' "$repo_root/.worktrees")"
+sweeper_quoted="$(printf '%q' "$install_root/scripts/sweep-cargo-cache.sh")"
+cat >"$install_root/run-sweeper.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+export AXLE_CARGO_CACHE_ROOT=$cache_root_quoted
+export AXLE_WORKTREES_DIR=$worktrees_quoted
+exec $sweeper_quoted "\$@"
+EOF
+chmod 0755 "$install_root/run-sweeper.sh"
+
 # Confirm the exact installed script is safe before loading its scheduler.
 AXLE_CARGO_CACHE_ROOT="$cache_root" AXLE_WORKTREES_DIR="$repo_root/.worktrees" \
   "$install_root/scripts/sweep-cargo-cache.sh" --dry-run
@@ -43,11 +57,8 @@ case "$platform" in
   systemd)
     unit_dir="$HOME/.config/systemd/user"
     install -d "$unit_dir"
-    sed -e "s|@CACHE_ROOT@|$cache_root|g" -e "s|@WORKTREES@|$repo_root/.worktrees|g" \
-      "$repo_root/deploy/systemd/user/axle-cargo-sweep.service" \
-      >"$unit_dir/axle-cargo-sweep.service"
-    chmod 0644 "$unit_dir/axle-cargo-sweep.service"
-    install -m 0644 "$repo_root/deploy/systemd/user/axle-cargo-sweep.timer" "$unit_dir/"
+    install -m 0644 "$repo_root/deploy/systemd/user/axle-cargo-sweep.service" \
+      "$repo_root/deploy/systemd/user/axle-cargo-sweep.timer" "$unit_dir/"
     systemctl --user daemon-reload
     systemctl --user enable --now axle-cargo-sweep.timer
     systemctl --user list-timers --all --no-pager axle-cargo-sweep.timer
@@ -56,9 +67,7 @@ case "$platform" in
     agent_dir="$HOME/Library/LaunchAgents"
     plist="$agent_dir/$label.plist"
     install -d "$agent_dir"
-    sed -e "s|@HOME@|$HOME|g" -e "s|@CACHE_ROOT@|$cache_root|g" \
-      -e "s|@WORKTREES@|$repo_root/.worktrees|g" \
-      "$repo_root/deploy/launchd/$label.plist" >"$plist"
+    install -m 0644 "$repo_root/deploy/launchd/$label.plist" "$plist"
     plutil -lint "$plist"
     launchctl bootout "gui/$(id -u)/$label" >/dev/null 2>&1 || true
     launchctl bootstrap "gui/$(id -u)" "$plist"
