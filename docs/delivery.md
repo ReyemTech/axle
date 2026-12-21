@@ -201,7 +201,7 @@ A set cut short (more than 300 files or 64 KiB) compares only the files it kept.
 
 ### Follow-ups any agent can claim
 
-Review feedback, failing CI, a conflict and a restack on a PR are noted in its task's thread
+Review feedback, failing CI, failed merge-queue checks, a conflict and a restack on a PR are noted in its task's thread
 and wake the owner, as before. When the owner is not there to act, the fix can go to another
 agent: on each observation of a **handoff-ready** PR whose owner session has been busy (since
 its turn started), quiet (no turn reports and no tool call) or offline (no heartbeat) for
@@ -212,6 +212,7 @@ opens a subtask of the task for each fix it needs:
 |---|---|
 | has open review feedback (as the review note counts it; a re-raised thread does not count) | **Fix review on PR #N** |
 | fails CI (not while the failure is held as "main is red") | **Fix CI on PR #N** |
+| was removed from the merge queue because its merge-group checks failed (`failed_checks`), once its dequeue note went out; the body names the failing jobs and the merge-group run. A `merge_conflict` removal opens none (the conflict path covers it) | **Fix merge-queue CI on PR #N** |
 | conflicts with its base (task claimed or delivering) | **Resolve conflicts on PR #N** |
 | gets a restack note (its stacked parent was force-pushed) | **Restack PR #N** |
 
@@ -227,8 +228,11 @@ commands fetch and push `origin`).
 
 At most one follow-up per PR and kind is open at a time (each is a round recorded as an engine
 mark on the PR, one winner per race; a problem that comes back later, even on the same head,
-opens a new round). The engine completes it once the PR is clean again for its kind: no open
-feedback, CI passing, no conflict, or for a restack a new head that contains the rewritten
+opens a new round; a merge-queue round also records the removal it is for, so one removal
+opens at most one). The engine completes it once the PR is clean again for its kind: no open
+feedback, CI passing, no conflict, for merge-queue CI the PR back in the queue with a passing
+merge group (or a push since the removal with the PR's own CI passing at the new head; a
+merge-group failure never shows in the PR's own checks), or for a restack a new head that contains the rewritten
 parent's tip (by its commits, or GitHub's comparison for a child that still targets its
 parent's branch) and does not conflict. It marks every open one done when the PR merges, and
 cancels them when it closes unmerged; a round still open on a merged or closed PR (its

@@ -1121,3 +1121,158 @@ store_matrix!(
         );
     }
 );
+
+/// PR #9 at `head`, removed from the merge queue (removal `id`, for `reason`) at that head.
+fn dequeued(head: &str, id: &str, reason: &str) -> PrSnapshot {
+    let mut s = snap(head);
+    s.checks.rollup = CheckRollup::Passing;
+    s.merge_queue = Some(
+        serde_json::from_value(serde_json::json!({
+            "entry": null,
+            "removed": {
+                "id": id, "at": "2026-12-09T09:00:00Z", "reason": reason, "head_sha": head,
+                "group_sha": "9999999999999999999999999999999999999999",
+                "failed_jobs": ["integration (ubuntu)"],
+                "run_url": "https://github.com/acme/web/actions/runs/77"
+            }
+        }))
+        .unwrap(),
+    );
+    s
+}
+
+/// PR #9 back in the merge queue, its merge group in `state`.
+fn requeued(head: &str, state: &str) -> PrSnapshot {
+    let mut s = passing(head);
+    s.merge_queue = Some(
+        serde_json::from_value(serde_json::json!({
+            "entry": {"state": state, "position": 1, "enqueued_at": "2026-12-09T09:30:00Z"}
+        }))
+        .unwrap(),
+    );
+    s
+}
+
+impl Fx {
+    /// The dequeue note for removal `id` went out, as the rule pass sends it.
+    async fn dequeue_noted(&self, head: &str, id: &str) {
+        let key = snap(head).key();
+        let idem = format!("dequeue_note:github.com/acme/web#9@{id}:task:{}", self.task);
+        self.store
+            .record_engine_action(&axle::store::EngineActionWrite {
+                key: &key,
+                head_sha: head,
+                rule: "dequeue_note",
+                task_id: Some(self.task.as_uuid()),
+                decision: axle::store::DecisionKind::Action,
+                action_kind: Some("note_dequeued"),
+                idempotency_key: Some(&idem),
+                reason: "dequeued",
+                mode: axle::store::ActionMode::Live,
+                outcome: axle::store::ActionOutcome::Done,
+                error_class: None,
+                credential: None,
+                detail: &serde_json::json!({}),
+                source: None,
+                now: self.clock.now(),
+            })
+            .await
+            .unwrap();
+    }
+
+    /// A busy owner who pushed `HEAD` in full, past the grace, with removal `rm1` noted.
+    async fn away_and_dequeued(&self, reason: &str) {
+        self.project(&snap(HEAD)).await;
+        self.push(HEAD, false).await;
+        self.turn(TurnState::Busy).await;
+        self.advance(Duration::minutes(10)).await;
+        self.dequeue_noted(HEAD, "rm1").await;
+        self.project(&dequeued(HEAD, "rm1", reason)).await;
+    }
+}
+
+store_matrix!(failed_merge_group_opens_one_followup, |store| async move {
+    let f = fx(store).await;
+    f.project(&snap(HEAD)).await;
+    f.push(HEAD, false).await;
+    f.turn(TurnState::Busy).await;
+    f.advance(Duration::minutes(10)).await;
+    // Not before its dequeue note went out.
+    f.project(&dequeued(HEAD, "rm1", "FAILED_CHECKS")).await;
+    assert!(f.followups().await.is_empty(), "waits for the dequeue note");
+
+    f.dequeue_noted(HEAD, "rm1").await;
+    f.project(&dequeued(HEAD, "rm1", "FAILED_CHECKS")).await;
+    let subs = f.followups().await;
+    assert_eq!(subs.len(), 1);
+    let sub = &subs[0];
+    assert_eq!(sub.title, "Fix merge-queue CI on PR #9");
+    assert_eq!(sub.status, TaskStatus::Open);
+    assert!(sub.body.contains("integration (ubuntu)"), "{}", sub.body);
+    assert!(
+        sub.body
+            .contains("https://github.com/acme/web/actions/runs/77")
+    );
+    assert!(sub.body.contains("git push origin HEAD:feat/x"));
+    assert!(sub.body.contains("pr_followup:merge_queue"));
+    let t = f.store.get_task(f.task).await.unwrap().unwrap();
+    assert_eq!(t.owner_session_id, Some(f.owner.session.id));
+
+    // Another pass of the same removal opens no second one.
+    f.project(&dequeued(HEAD, "rm1", "FAILED_CHECKS")).await;
+    assert_eq!(f.followups().await.len(), 1);
+});
+
+store_matrix!(
+    merge_queue_followup_waits_for_the_grace,
+    |store| async move {
+        let f = fx(store).await;
+        f.project(&snap(HEAD)).await;
+        f.push(HEAD, false).await;
+        f.turn(TurnState::Busy).await;
+        f.advance(Duration::minutes(2)).await;
+        f.dequeue_noted(HEAD, "rm1").await;
+        f.project(&dequeued(HEAD, "rm1", "FAILED_CHECKS")).await;
+        assert!(f.followups().await.is_empty(), "still within the grace");
+        f.advance(Duration::minutes(4)).await;
+        f.project(&dequeued(HEAD, "rm1", "FAILED_CHECKS")).await;
+        assert_eq!(f.followups().await.len(), 1);
+    }
+);
+
+store_matrix!(
+    merge_queue_followup_closes_on_a_passing_merge_group,
+    |store| async move {
+        let f = fx(store).await;
+        f.away_and_dequeued("FAILED_CHECKS").await;
+        assert_eq!(f.followups().await.len(), 1);
+        // Back in the queue, its merge group still running: not clean yet.
+        f.project(&requeued(HEAD, "awaiting_checks")).await;
+        assert_eq!(f.followups().await[0].status, TaskStatus::Open);
+        f.project(&requeued(HEAD, "mergeable")).await;
+        assert_eq!(f.followups().await[0].status, TaskStatus::Done);
+    }
+);
+
+store_matrix!(
+    merge_queue_followup_closes_on_a_green_push,
+    |store| async move {
+        let f = fx(store).await;
+        f.away_and_dequeued("FAILED_CHECKS").await;
+        assert_eq!(f.followups().await.len(), 1);
+        // A push drops the removal; the PR's own CI is not green yet at the new head.
+        f.project(&snap(HEAD2)).await;
+        assert_eq!(f.followups().await[0].status, TaskStatus::Open);
+        f.project(&passing(HEAD2)).await;
+        assert_eq!(f.followups().await[0].status, TaskStatus::Done);
+    }
+);
+
+store_matrix!(
+    merge_conflict_removal_opens_no_merge_queue_followup,
+    |store| async move {
+        let f = fx(store).await;
+        f.away_and_dequeued("MERGE_CONFLICT").await;
+        assert!(f.followups().await.is_empty());
+    }
+);
