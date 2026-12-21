@@ -79,7 +79,7 @@ async fn nav_has_six_primary_items_and_more_with_insights_and_admin() {
     );
     assert_eq!(
         select_texts(&page, "ul[aria-labelledby=more-admin] a"),
-        ["Projects", "Tokens", "Settings", "Approve a code"]
+        ["Projects", "Fleet", "Tokens", "Settings", "Approve a code"]
     );
     assert_eq!(
         select_texts(&page, ".more-menu .logout button"),

@@ -1,0 +1,99 @@
+{#- The Fleet page (src/ui/fleet.rs): enrolled nodes, live and recent runs, Connect a node. -#}
+{% extends "components/shell.html" %}
+{% import "components/confirm.html" as confirm %}
+{% import "components/forms.html" as forms %}
+{% import "components/layout.html" as layout %}
+{% import "components/ui.html" as ui %}
+{% block title %}Fleet{% endblock %}
+{% block content %}
+{% call layout::page_head("Fleet") %}
+  <p class="muted">Machines that run tasks for you without a terminal: each node takes queued runs for the harnesses it offers. Queue one with <strong>Run on fleet</strong> on a task page.</p>
+{% endcall %}
+{% if no_secret_key %}
+<p class="callout" id="fleet-no-key">{% call ui::state_with("stale") %}Runs use each machine's own GitHub credentials: set <code>AXL_SECRET_KEY</code> to give runs short-lived App tokens.{% endcall %}</p>
+{% endif %}
+<div id="fleet-live" data-keep-drafts hx-get="/ui/fleet" hx-select="#fleet-live" hx-trigger="every 10s" hx-swap="outerHTML" hx-disinherit="*">
+<section class="fleet-section" aria-labelledby="fleet-nodes">
+{% let nodes_note = "{} enrolled"|format(nodes.len()) %}{% call layout::section_head("fleet-nodes", "Nodes", nodes_note) %}{% endcall %}
+{% if nodes.is_empty() %}
+{% call ui::empty("No node is enrolled yet. Connect one below.") %}{% endcall %}
+{% else %}
+<ul class="rows fleet-nodes">
+{% for n in nodes %}
+  <li class="row fleet-node" data-node="{{ n.id }}" data-nav tabindex="-1">
+    <div class="fleet-node-head">
+      <strong class="mono">{{ n.name }}</strong>
+      <span class="state node-state">{% call ui::state(n.aspect, n.state) %}{% endcall %}</span>
+      <span class="node-capacity">{{ n.capacity }}</span>
+    </div>
+    <div class="fleet-node-meta">
+      {% for h in n.harnesses %}<span class="node-harness">{{ h.name }} <span class="mono muted">{{ h.version }}</span> {% if h.signed_in %}{% call ui::chip("fleet-ok", "Signed in") %}{% endcall %}{% else %}{% call ui::chip("fleet-warn", "Needs sign-in", "Sign in to this harness on the node; until then it runs nothing with it") %}{% endcall %}{% endif %}</span>{% endfor %}
+      {% if n.harnesses.is_empty() %}<span class="muted">No harness reported yet</span>{% endif %}
+    </div>
+    <div class="fleet-node-meta muted">
+      <span>{{ n.profile }}</span>
+      <span>Last heartbeat {% if let Some(s) = n.last_seen %}<time datetime="{{ s.iso }}" title="{{ s.text }}">{{ s.ago }}</time>{% else %}never{% endif %}</span>
+      {% if !n.version.is_empty() %}<span>axl <span class="mono">{{ n.version }}</span></span>{% endif %}
+      {% if !n.platform.is_empty() %}<span>{{ n.platform }}</span>{% endif %}
+    </div>
+    {% if let Some(token) = shell.csrf %}
+    <div class="button-row">
+      {% if n.draining %}{% call forms::action_form("/ui/fleet/nodes/" ~ n.id ~ "/undrain", token, "Undrain", "secondary") %}{% endcall %}{% else %}{% call forms::action_form("/ui/fleet/nodes/" ~ n.id ~ "/drain", token, "Drain", "secondary") %}{% endcall %}{% endif %}
+      {% call confirm::dialog("node-remove-" ~ n.id, "Remove…", "Remove " ~ n.name ~ "?", "Its token is revoked: the node stops taking runs at once, and a run it holds is lost. Enroll it again with a new code to bring it back.", "/ui/fleet/nodes/" ~ n.id ~ "/remove", "Remove node", token, true) %}{% endcall %}
+    </div>
+    {% endif %}
+  </li>
+{% endfor %}
+</ul>
+{% endif %}
+</section>
+<section class="fleet-section" aria-labelledby="fleet-live-runs">
+{% let live_note = "{} live"|format(live.len()) %}{% call layout::section_head("fleet-live-runs", "Queued and running", live_note) %}{% endcall %}
+{% if live.is_empty() %}
+{% call ui::empty("Nothing is queued or running.") %}{% endcall %}
+{% else %}
+{% let runs = live %}{% let caption = "Queued and running runs" %}{% let with_task = true %}{% include "_run_rows.html" %}
+{% endif %}
+</section>
+<section class="fleet-section" aria-labelledby="fleet-recent-runs">
+{% call layout::section_head("fleet-recent-runs", "Recent runs", "the last 50 that ended") %}{% endcall %}
+{% if recent.is_empty() %}
+{% call ui::empty("No run has ended yet.") %}{% endcall %}
+{% else %}
+{% let runs = recent %}{% let caption = "Recent runs" %}{% let with_task = true %}{% include "_run_rows.html" %}
+{% endif %}
+</section>
+</div>
+<section class="panel connect" id="connect-node" aria-labelledby="connect-node-title">
+  <h2 class="panel-title" id="connect-node-title">Connect a node</h2>
+{% if let Some(hint) = connect.hint %}
+  <p class="callout">{% call ui::state_with("stale") %}{{ hint }} Until then the enroll command would point at an address the node cannot reach, so none is offered.{% endcall %}</p>
+{% else %}
+{% if let Some(issued) = connect.issued %}
+<div class="result" id="connect-result" role="status">
+  <p>{% call ui::state_with("done") %}<strong>Code for {{ issued.name }}</strong>{% endcall %}</p>
+  <p class="code-line"><code class="code-big" id="connect-code">{{ issued.code }}</code> <button type="button" class="secondary" data-copy="connect-code" aria-label="Copy code">Copy</button></p>
+  <p class="muted">Shown once, valid for 15 minutes, works once. <span data-countdown="{{ issued.left }}" data-expires-at="{{ issued.expires_iso }}" data-expire-scope="connect-result">{{ issued.left_text }}</span>. Run these on the node, in order:</p>
+  <div class="cmd">
+    <span class="muted">1. Enroll the node</span>
+    <code id="cmd-node-enroll">{{ issued.enroll_cmd }}</code>
+    <button type="button" class="secondary" data-copy="cmd-node-enroll" aria-label="Copy enroll command">Copy</button>
+  </div>
+  <div class="cmd">
+    <span class="muted">2. Run it as a service</span>
+    <code id="cmd-node-service">{{ issued.service_cmd }}</code>
+    <button type="button" class="secondary" data-copy="cmd-node-service" aria-label="Copy service command">Copy</button>
+  </div>
+</div>
+{% endif %}
+  <form class="stack" method="post" action="/ui/fleet/connect">
+    {% if let Some(token) = shell.csrf %}{% call ui::csrf(token) %}{% endcall %}{% endif %}
+    <label for="node-name">Name this node</label>
+    <input id="node-name" name="name" type="text" maxlength="64" value="{{ connect.name }}" placeholder="macmini" autocomplete="off" required pattern="[A-Za-z0-9._\-]+">
+    <p class="hint">Letters, digits, dots, dashes or underscores. The node needs <code>axl</code> installed and its harnesses signed in.</p>
+    {% if let Some(message) = connect.error %}{% call ui::error_line(message) %}{% endcall %}{% endif %}
+    <button type="submit">Create node code</button>
+  </form>
+{% endif %}
+</section>
+{% endblock %}

@@ -277,13 +277,15 @@ pub struct RunLogLine {
     pub text: String,
 }
 
-/// Which runs `fleet_runs` lists, newest first.
+/// Which runs `fleet_runs` lists, newest first (`ended_only`: latest-ended first).
 #[derive(Debug, Clone, Default)]
 pub struct RunFilter {
     pub task: Option<TaskId>,
     pub live_only: bool,
     /// Only runs that ended and have no outcome yet: settlements to retry.
     pub unsettled: bool,
+    /// Only runs that ended, the latest-ended first.
+    pub ended_only: bool,
     pub limit: u32,
 }
 

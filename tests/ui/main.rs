@@ -43,6 +43,7 @@ mod delegations;
 mod delivery_panel;
 mod delivery_signals;
 mod engine;
+mod fleet;
 mod github_source;
 mod handoff;
 mod home;

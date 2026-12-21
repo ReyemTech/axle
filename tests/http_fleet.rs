@@ -384,6 +384,7 @@ async fn node_and_run_tokens_reach_their_routes_only() {
             task: Some(task.id),
             live_only: true,
             unsettled: false,
+            ended_only: false,
             limit: 5,
         })
         .await

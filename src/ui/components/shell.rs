@@ -28,6 +28,8 @@ pub enum Nav {
     Metrics,
     Engine,
     Projects,
+    /// Fleet nodes and runs.
+    Fleet,
     Tokens,
     Settings,
     /// Approve a code (connect a machine, move grant).
@@ -61,7 +63,7 @@ const fn item(nav: Nav, href: &'static str, label: &'static str, group: NavGroup
 
 /// Every destination (spec C.1): six primary items, then More's Insights and Admin.
 /// Activity is Inbox and History merged (spec D.2); their old URLs redirect to it.
-pub const NAV_ITEMS: [NavItem; 13] = [
+pub const NAV_ITEMS: [NavItem; 14] = [
     item(Nav::Home, "/ui/", "Home", NavGroup::Primary),
     item(Nav::Needs, "/ui/needs", "Needs you", NavGroup::Primary),
     item(Nav::Board, "/ui/board", "Board", NavGroup::Primary),
@@ -72,6 +74,7 @@ pub const NAV_ITEMS: [NavItem; 13] = [
     item(Nav::Metrics, "/ui/metrics", "Metrics", NavGroup::Insights),
     item(Nav::Engine, "/ui/engine", "Engine", NavGroup::Insights),
     item(Nav::Projects, "/ui/projects", "Projects", NavGroup::Admin),
+    item(Nav::Fleet, "/ui/fleet", "Fleet", NavGroup::Admin),
     item(Nav::Tokens, "/ui/tokens", "Tokens", NavGroup::Admin),
     item(Nav::Settings, "/ui/settings", "Settings", NavGroup::Admin),
     item(
