@@ -277,7 +277,7 @@
     var disabled = requestAs.value === "none";
     document.querySelectorAll("[data-review-request-dependent]").forEach(function (row) {
       row.setAttribute("aria-disabled", disabled ? "true" : "false");
-      row.querySelectorAll("input, select, textarea, button").forEach(function (control) {
+      row.querySelectorAll("input, select, textarea, button:not([data-pending-action])").forEach(function (control) {
         control.disabled = disabled;
       });
       var reason = row.querySelector("[data-review-request-disabled]");

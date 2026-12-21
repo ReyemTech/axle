@@ -2974,6 +2974,18 @@ impl Store for SqliteStore {
     async fn open_pending_changes(&self) -> StoreResult<Vec<PendingChange>> {
         SqliteStore::open_pending_changes(self).await
     }
+    async fn approve_pending_change(
+        &self,
+        id: uuid::Uuid,
+        actor: &str,
+        snapshot: &ConfigSnapshotWrite,
+        replaces: uuid::Uuid,
+    ) -> StoreResult<bool> {
+        SqliteStore::approve_pending_change(self, id, actor, snapshot, replaces).await
+    }
+    async fn refused_config_snapshots(&self) -> StoreResult<Vec<ConfigSnapshot>> {
+        SqliteStore::refused_config_snapshots(self).await
+    }
     async fn put_snapshot_file(&self, x: &SnapshotFileWrite) -> StoreResult<()> {
         SqliteStore::put_snapshot_file(self, x).await
     }

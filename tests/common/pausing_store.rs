@@ -3469,6 +3469,22 @@ impl Store for PausingStore {
         self.before("open_pending_changes").await;
         self.inner.open_pending_changes().await
     }
+    async fn approve_pending_change(
+        &self,
+        id: uuid::Uuid,
+        actor: &str,
+        snapshot: &ConfigSnapshotWrite,
+        replaces: uuid::Uuid,
+    ) -> StoreResult<bool> {
+        self.before("approve_pending_change").await;
+        self.inner
+            .approve_pending_change(id, actor, snapshot, replaces)
+            .await
+    }
+    async fn refused_config_snapshots(&self) -> StoreResult<Vec<ConfigSnapshot>> {
+        self.before("refused_config_snapshots").await;
+        self.inner.refused_config_snapshots().await
+    }
     async fn put_snapshot_file(&self, x: &SnapshotFileWrite) -> StoreResult<()> {
         self.before("put_snapshot_file").await;
         self.inner.put_snapshot_file(x).await

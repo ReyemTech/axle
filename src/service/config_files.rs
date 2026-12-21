@@ -20,8 +20,8 @@ use crate::settings::{
     ConfigFile, FileLayer, FileLayers, ParsedConfig, SettingScope, parse_config, spec,
 };
 use crate::store::{
-    ConfigBlobWrite, ConfigSnapshot, ConfigSnapshotWrite, PendingChangeWrite, Store, StoreError,
-    StoreResult,
+    ConfigBlobWrite, ConfigSnapshot, ConfigSnapshotWrite, PendingChange, PendingChangeWrite, Store,
+    StoreError, StoreResult,
 };
 
 /// A snapshot in force.
@@ -157,9 +157,34 @@ async fn attempt(
             .and_then(Value::as_bool)
             .unwrap_or(false)
     };
-    if prev.is_some_and(|s| s.blob_sha.as_deref() == Some(f.blob_sha) && trusted_then(s) == trusted)
+    if let Some(prev) =
+        prev.filter(|s| s.blob_sha.as_deref() == Some(f.blob_sha) && trusted_then(s) == trusted)
     {
-        return Ok(Some(Applied::Unchanged));
+        // The good file is back after a refused one (a revert): record it at its commit, so
+        // the file error clears. Its values are the live ones already.
+        let refused = store.refused_config_snapshots().await?;
+        if !refused
+            .iter()
+            .any(|r| r.project_id == prev.project_id && r.path == prev.path)
+        {
+            return Ok(Some(Applied::Unchanged));
+        }
+        let again = ConfigSnapshotWrite {
+            id: Uuid::now_v7(),
+            project_id: prev.project_id,
+            source_id: None,
+            commit_sha: f.commit.to_string(),
+            path: prev.path.clone(),
+            blob_sha: prev.blob_sha.clone(),
+            parsed_json: prev.parsed_json.clone(),
+            errors: json!([]),
+            state: APPLIED.to_string(),
+            created_at: now,
+        };
+        let written = store
+            .apply_config_snapshot(&again, Some(prev.id), None, &[])
+            .await?;
+        return Ok(written.map(|_| Applied::Unchanged));
     }
     store
         .put_config_blob(&ConfigBlobWrite {
@@ -247,6 +272,102 @@ async fn attempt(
     Ok(written.map(|_| Applied::Applied {
         pending: changes.len(),
     }))
+}
+
+/// Where a pending change's subject (`workspace/<key>` or `<project id>/<key>`) points: the
+/// layer's project (`None`: the workspace repo) and the key (`lock` for the lock list).
+pub fn subject_of(subject: &str) -> Option<(Option<ProjectId>, &str)> {
+    let (layer, key) = subject.split_once('/')?;
+    let project = match layer {
+        "workspace" => None,
+        p => Some(p.parse().ok()?),
+    };
+    Some((project, key))
+}
+
+/// The owner's decision on the open pending change `id`: approving writes its value into a
+/// new applied snapshot of its layer (a copy of the live one, so the same file stays a
+/// no-op on the next sync) and marks it approved in one transaction; rejecting marks it
+/// rejected and keeps the value in force. `None` when it is not open (decided already, or
+/// superseded by a newer file). The caller publishes `SettingsChanged` after an approval.
+pub async fn decide(
+    store: &dyn Store,
+    now: OffsetDateTime,
+    id: Uuid,
+    approve: bool,
+    actor: &str,
+) -> StoreResult<Option<PendingChange>> {
+    for _ in 0..ATTEMPTS {
+        let open = store.open_pending_changes().await?;
+        let Some(change) = open.into_iter().find(|c| c.id == id) else {
+            return Ok(None);
+        };
+        if !approve {
+            return match store
+                .decide_pending_change(id, "rejected", actor, now)
+                .await
+            {
+                Ok(c) => Ok(Some(c)),
+                Err(StoreError::NotFound(_)) => Ok(None),
+                Err(e) => Err(e),
+            };
+        }
+        let Some((project, key)) = subject_of(&change.subject) else {
+            return Err(StoreError::Corrupt(format!(
+                "pending change subject {}",
+                change.subject
+            )));
+        };
+        let path = if project.is_some() {
+            ConfigFile::Repo
+        } else {
+            ConfigFile::Workspace
+        }
+        .path();
+        let live = store.live_config_snapshots().await?;
+        let Some(prev) = live
+            .iter()
+            .find(|s| s.project_id == project.map(|p| p.as_uuid()) && s.path == path)
+        else {
+            return Ok(None);
+        };
+        let mut parsed = prev.parsed_json.clone().unwrap_or_else(|| json!({}));
+        let to = change.to_value.clone();
+        if change.kind == "lock" {
+            parsed["lock"] = to.unwrap_or_else(|| json!([]));
+        } else {
+            if !parsed["settings"].is_object() {
+                parsed["settings"] = json!({});
+            }
+            if let Some(settings) = parsed["settings"].as_object_mut() {
+                match to {
+                    Some(v) => settings.insert(key.to_string(), v),
+                    None => settings.remove(key),
+                };
+            }
+        }
+        let s = ConfigSnapshotWrite {
+            id: Uuid::now_v7(),
+            project_id: prev.project_id,
+            // The change it applies: an approval, not a fetched file (a refused newer file
+            // stays a file error).
+            source_id: Some(id),
+            commit_sha: prev.commit_sha.clone(),
+            path: path.to_string(),
+            blob_sha: prev.blob_sha.clone(),
+            parsed_json: Some(parsed),
+            errors: json!([]),
+            state: APPLIED.to_string(),
+            created_at: now,
+        };
+        match store.approve_pending_change(id, actor, &s, prev.id).await {
+            Ok(true) => return Ok(Some(change)),
+            Ok(false) => continue,
+            Err(StoreError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(StoreError::LockTimedOut)
 }
 
 /// The checks a value passes on the Settings page beyond its shape: `work.schedules` may

@@ -2995,6 +2995,18 @@ impl Store for PostgresStore {
     async fn open_pending_changes(&self) -> StoreResult<Vec<PendingChange>> {
         PostgresStore::open_pending_changes(self).await
     }
+    async fn approve_pending_change(
+        &self,
+        id: uuid::Uuid,
+        actor: &str,
+        snapshot: &ConfigSnapshotWrite,
+        replaces: uuid::Uuid,
+    ) -> StoreResult<bool> {
+        PostgresStore::approve_pending_change(self, id, actor, snapshot, replaces).await
+    }
+    async fn refused_config_snapshots(&self) -> StoreResult<Vec<ConfigSnapshot>> {
+        PostgresStore::refused_config_snapshots(self).await
+    }
     async fn put_snapshot_file(&self, x: &SnapshotFileWrite) -> StoreResult<()> {
         PostgresStore::put_snapshot_file(self, x).await
     }

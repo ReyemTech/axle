@@ -4205,6 +4205,30 @@ impl Store for MeteredStore {
         self.timed("open_pending_changes", self.inner.open_pending_changes())
             .await
     }
+    async fn approve_pending_change(
+        &self,
+        id: uuid::Uuid,
+        actor: &str,
+        snapshot: &ConfigSnapshotWrite,
+        replaces: uuid::Uuid,
+    ) -> StoreResult<bool> {
+        let out = self
+            .timed(
+                "approve_pending_change",
+                self.inner
+                    .approve_pending_change(id, actor, snapshot, replaces),
+            )
+            .await;
+        self.clear_settings();
+        out
+    }
+    async fn refused_config_snapshots(&self) -> StoreResult<Vec<ConfigSnapshot>> {
+        self.timed(
+            "refused_config_snapshots",
+            self.inner.refused_config_snapshots(),
+        )
+        .await
+    }
     async fn put_snapshot_file(&self, x: &SnapshotFileWrite) -> StoreResult<()> {
         self.timed("put_snapshot_file", self.inner.put_snapshot_file(x))
             .await

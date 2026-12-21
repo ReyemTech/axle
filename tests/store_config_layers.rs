@@ -406,3 +406,177 @@ store_matrix!(an_applied_snapshot_has_one_race_winner, |store: Arc<
         "c"
     );
 });
+
+store_matrix!(approving_a_change_puts_its_value_in_force, |store: Arc<
+    dyn Store,
+>| async move {
+    use axle::service::config_files::decide;
+    let s = store.as_ref();
+    let p = project(s).await;
+    let key = "review.max_rounds";
+    let file = "version = 1\n[settings]\nreview.max_rounds = 3\nwork.stall_minutes = 20\n";
+    push(s, Some(p), "c1", file, false).await;
+    let open = store.open_pending_changes().await.unwrap();
+    assert_eq!(open.len(), 1);
+    let id = open[0].id;
+    assert_eq!(value(s, Some(p), key).await.1, Source::Default);
+    let got = decide(s, NOW, id, true, "owner").await.unwrap().unwrap();
+    assert_eq!(got.subject, format!("{p}/{key}"));
+    assert_eq!(value(s, Some(p), key).await, (json!(3), Source::RepoFile));
+    // The ungated value beside it stays, and the change is decided once.
+    assert_eq!(value(s, Some(p), "work.stall_minutes").await.0, json!(20));
+    assert!(store.open_pending_changes().await.unwrap().is_empty());
+    assert!(decide(s, NOW, id, true, "owner").await.unwrap().is_none());
+    assert!(decide(s, NOW, id, false, "owner").await.unwrap().is_none());
+    // The same file again is a no-op: no change reopens.
+    assert_eq!(
+        push(s, Some(p), "c1", file, false).await,
+        Applied::Unchanged
+    );
+    assert!(store.open_pending_changes().await.unwrap().is_empty());
+    // Approving a removal drops the value.
+    push(s, Some(p), "c2", "version = 1\n", false).await;
+    let id = store.open_pending_changes().await.unwrap()[0].id;
+    decide(s, NOW, id, true, "owner").await.unwrap().unwrap();
+    assert_eq!(value(s, Some(p), key).await.1, Source::Default);
+});
+
+store_matrix!(rejecting_a_change_keeps_the_value_in_force, |store: Arc<
+    dyn Store,
+>| async move {
+    use axle::service::config_files::decide;
+    let s = store.as_ref();
+    let key = "review.max_rounds";
+    let ws = |n: u32| format!("version = 1\n[settings]\nreview.max_rounds = {n}\n");
+    push(s, None, "w1", &ws(3), true).await;
+    push(s, None, "w2", &ws(5), false).await;
+    let id = store.open_pending_changes().await.unwrap()[0].id;
+    let got = decide(s, NOW, id, false, "owner").await.unwrap().unwrap();
+    assert_eq!(got.state, "rejected");
+    assert_eq!(got.decided_by.as_deref(), Some("owner"));
+    assert_eq!(value(s, None, key).await, (json!(3), Source::WorkspaceRepo));
+    assert!(store.open_pending_changes().await.unwrap().is_empty());
+    assert!(decide(s, NOW, id, true, "owner").await.unwrap().is_none());
+    assert_eq!(value(s, None, key).await.0, json!(3));
+});
+
+store_matrix!(
+    an_approval_has_one_winner_against_the_live_snapshot,
+    |store: Arc<dyn Store>| async move {
+        let s = store.as_ref();
+        push(
+            s,
+            None,
+            "w1",
+            "version = 1\n[settings]\nreview.max_rounds = 3\n",
+            false,
+        )
+        .await;
+        let live = store.live_config_snapshots().await.unwrap()[0].clone();
+        let id = store.open_pending_changes().await.unwrap()[0].id;
+        let snap = |parsed: serde_json::Value| axle::store::ConfigSnapshotWrite {
+            id: uuid::Uuid::now_v7(),
+            project_id: None,
+            source_id: None,
+            commit_sha: "w1".into(),
+            path: "axle.toml".into(),
+            blob_sha: live.blob_sha.clone(),
+            parsed_json: Some(parsed),
+            errors: json!([]),
+            state: "applied".into(),
+            created_at: NOW,
+        };
+        let approved = snap(json!({"settings": {"review.max_rounds": 3}, "lock": []}));
+        // A stale `replaces` writes nothing and leaves the change open.
+        assert!(
+            !store
+                .approve_pending_change(id, "owner", &approved, uuid::Uuid::now_v7())
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.open_pending_changes().await.unwrap().len(), 1);
+        assert_eq!(store.live_config_snapshots().await.unwrap()[0].id, live.id);
+        assert!(
+            store
+                .approve_pending_change(id, "owner", &approved, live.id)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.live_config_snapshots().await.unwrap()[0].id,
+            approved.id
+        );
+        // A second approval of the same change is refused whole: no snapshot is written.
+        let again = snap(json!({"settings": {}, "lock": []}));
+        assert!(matches!(
+            store
+                .approve_pending_change(id, "owner", &again, approved.id)
+                .await,
+            Err(axle::store::StoreError::NotFound(_))
+        ));
+        assert_eq!(
+            store.live_config_snapshots().await.unwrap()[0].id,
+            approved.id
+        );
+    }
+);
+
+store_matrix!(
+    the_newest_refused_file_is_a_file_error_until_one_applies,
+    |store: Arc<dyn Store>| async move {
+        let s = store.as_ref();
+        let p = project(s).await;
+        assert!(store.refused_config_snapshots().await.unwrap().is_empty());
+        push(s, Some(p), "good", "version = 1\n", false).await;
+        push(s, Some(p), "bad1", "version = 1\n[settings\n", false).await;
+        push(s, Some(p), "bad2", "version = 1\n[settings\n#\n", false).await;
+        push(s, None, "wgood", "version = 1\n", false).await;
+        let refused = store.refused_config_snapshots().await.unwrap();
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert_eq!(refused[0].commit_sha, "bad2");
+        assert_eq!(refused[0].project_id, Some(p.as_uuid()));
+        assert!(!refused[0].errors.as_array().unwrap().is_empty());
+        // The live layer is still the good file.
+        let live = store.live_config_snapshots().await.unwrap();
+        assert!(live.iter().any(|l| l.commit_sha == "good"));
+        // A fixed file clears the error.
+        push(s, Some(p), "fixed", "version = 1\n#\n", false).await;
+        assert!(store.refused_config_snapshots().await.unwrap().is_empty());
+        // Approving an older file's change while a newer one is refused keeps the error.
+        push(
+            s,
+            None,
+            "w2",
+            "version = 1\n[settings]\nreview.max_rounds = 3\n",
+            false,
+        )
+        .await;
+        push(s, None, "w3", "version = 1\n[settings\n", false).await;
+        let id = store.open_pending_changes().await.unwrap()[0].id;
+        axle::service::config_files::decide(s, NOW, id, true, "owner")
+            .await
+            .unwrap()
+            .unwrap();
+        let refused = store.refused_config_snapshots().await.unwrap();
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert_eq!(refused[0].commit_sha, "w3");
+        // Resetting to the applied commit clears it, and changes nothing in force.
+        let revert = axle::service::config_files::apply(
+            s,
+            NOW,
+            &FetchedFile {
+                project: None,
+                commit: "w2",
+                blob_sha: "w2",
+                text: "version = 1\n[settings]\nreview.max_rounds = 3\n",
+                trusted: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(revert, Applied::Unchanged);
+        assert!(store.refused_config_snapshots().await.unwrap().is_empty());
+        assert_eq!(value(s, None, "review.max_rounds").await.0, json!(3));
+        assert!(store.open_pending_changes().await.unwrap().is_empty());
+    }
+);

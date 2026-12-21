@@ -40,6 +40,31 @@ impl PostgresStore {
         supersede: Option<&str>,
         changes: &[PendingChangeWrite],
     ) -> StoreResult<Option<ConfigSnapshot>> {
+        self.write_config_snapshot(snapshot, replaces, supersede, changes, None)
+            .await
+    }
+    pub(super) async fn approve_pending_change(
+        &self,
+        id: Uuid,
+        actor: &str,
+        snapshot: &ConfigSnapshotWrite,
+        replaces: Uuid,
+    ) -> StoreResult<bool> {
+        Ok(self
+            .write_config_snapshot(snapshot, Some(replaces), None, &[], Some((id, actor)))
+            .await?
+            .is_some())
+    }
+    /// `apply_config_snapshot`, and with `approve` the open change it names approved in the
+    /// same transaction (`NotFound` when it is not open).
+    async fn write_config_snapshot(
+        &self,
+        snapshot: &ConfigSnapshotWrite,
+        replaces: Option<uuid::Uuid>,
+        supersede: Option<&str>,
+        changes: &[PendingChangeWrite],
+        approve: Option<(Uuid, &str)>,
+    ) -> StoreResult<Option<ConfigSnapshot>> {
         let x = snapshot;
         let mut tx = self.db.write().await?;
         if x.state == "applied" {
@@ -49,6 +74,13 @@ impl PostgresStore {
                 .bind(x.project_id).bind(&x.path).fetch_optional(&mut *tx).await?;
             if live != replaces {
                 return Ok(None);
+            }
+        }
+        if let Some((id, actor)) = approve {
+            let r = sqlx::query("UPDATE pending_changes SET state='approved',decided_by=$1,decided_at=$2 WHERE scope_id=axl_current_scope() AND id=$3 AND state='open'")
+                .bind(actor).bind(x.created_at).bind(id).execute(&mut *tx).await?;
+            if r.rows_affected() != 1 {
+                return Err(StoreError::NotFound("pending change"));
             }
         }
         sqlx::query("INSERT INTO config_snapshots(scope_id,id,project_id,source_id,commit_sha,path,blob_sha,parsed_json,errors,state,created_at) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
@@ -80,8 +112,20 @@ impl PostgresStore {
         }))
     }
     pub(super) async fn live_config_snapshots(&self) -> StoreResult<Vec<ConfigSnapshot>> {
+        self.config_snapshots_where("SELECT id,project_id,source_id,commit_sha,path,blob_sha,parsed_json AS parsed_json,errors AS errors,state,created_at FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY project_id, path ORDER BY created_at DESC, id DESC) AS rn FROM config_snapshots WHERE scope_id = axl_current_scope() AND state = 'applied') s WHERE rn = 1 ORDER BY created_at")
+            .await
+    }
+    pub(super) async fn refused_config_snapshots(&self) -> StoreResult<Vec<ConfigSnapshot>> {
+        // The newest refused snapshot of each (project, path), unless a fetched file applied
+        // after it (an approval's snapshot names its change as `source_id`, so it does not
+        // count: the newer file is still refused).
+        self.config_snapshots_where("SELECT id,project_id,source_id,commit_sha,path,blob_sha,parsed_json AS parsed_json,errors AS errors,state,created_at FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY project_id, path ORDER BY created_at DESC, id DESC) AS rn FROM config_snapshots WHERE scope_id = axl_current_scope() AND state = 'refused') r WHERE rn = 1 AND NOT EXISTS (SELECT 1 FROM config_snapshots a WHERE a.scope_id = axl_current_scope() AND a.state = 'applied' AND a.source_id IS NULL AND a.project_id IS NOT DISTINCT FROM r.project_id AND a.path = r.path AND (a.created_at > r.created_at OR (a.created_at = r.created_at AND a.id > r.id))) ORDER BY created_at")
+            .await
+    }
+    /// The snapshots `sql` selects.
+    async fn config_snapshots_where(&self, sql: &'static str) -> StoreResult<Vec<ConfigSnapshot>> {
         use sqlx::Row;
-        let rows = sqlx::query("SELECT id,project_id,source_id,commit_sha,path,blob_sha,parsed_json AS parsed_json,errors AS errors,state,created_at FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY project_id, path ORDER BY created_at DESC, id DESC) AS rn FROM config_snapshots WHERE scope_id = axl_current_scope() AND state = 'applied') s WHERE rn = 1 ORDER BY created_at")
+        let rows = sqlx::query(sql)
             .fetch_all(&mut *self.db.read().await?)
             .await?;
         rows.iter()

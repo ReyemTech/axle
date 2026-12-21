@@ -14,7 +14,7 @@ use std::collections::HashMap;
 
 use askama::Template;
 use axum::Extension;
-use axum::extract::{Form, Query, State};
+use axum::extract::{Form, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use serde::Deserialize;
@@ -25,6 +25,7 @@ use super::views::{UiError, UiResult, html};
 use crate::domain::{Project, ProjectId};
 use crate::events::Event;
 use crate::http::AppState;
+use crate::service::config_files::{self, subject_of};
 use crate::service::settings::{self, SettingsError};
 use crate::settings::{
     CURRENCIES, Effective, EffectiveSetting, KeySpec, Kind, LAYOUTS, PAGES, SettingScope, Source,
@@ -70,6 +71,10 @@ pub struct SettingsQuery {
     /// search; with script the box filters as you type).
     #[serde(default)]
     pub q: Option<String>,
+    /// After a decision on a config file change: `approved`, `rejected` or `gone` (it was no
+    /// longer open).
+    #[serde(default)]
+    pub decided: Option<String>,
 }
 
 pub struct Choice {
@@ -205,6 +210,48 @@ pub struct SettingRow {
     /// The planning-model row: the models each machine's harness reported, one line per
     /// host and harness, in words; empty elsewhere.
     pub reported: Vec<String>,
+    /// Why the row cannot be edited when the workspace repo's `axle.toml` locks it.
+    pub lock: Option<String>,
+    /// Config file changes to this key waiting for the owner.
+    pub pending: Vec<PendingRow>,
+}
+
+impl SettingRow {
+    /// Extra attributes of a `picker-multi` field's select: disabled with the row.
+    pub fn picker_attrs(&self) -> &'static str {
+        if self.disabled_reason.is_some() {
+            "disabled"
+        } else {
+            ""
+        }
+    }
+}
+
+/// A config file's change to a gated key, waiting for the owner's Approve or Reject.
+pub struct PendingRow {
+    pub id: String,
+    /// The file in words: "the workspace repo's axle.toml".
+    pub file: &'static str,
+    /// The file's commit, short.
+    pub commit: String,
+    /// The value in force (the last approved) and the file's, as compact JSON; `None`: not
+    /// set.
+    pub from: Option<String>,
+    pub to: Option<String>,
+}
+
+/// The file of a config layer in words.
+fn file_words(project: Option<ProjectId>) -> &'static str {
+    if project.is_some() {
+        "this project's .axle/config.toml"
+    } else {
+        "the workspace repo's axle.toml"
+    }
+}
+
+/// The first 7 characters of a commit.
+fn short(commit: &str) -> &str {
+    &commit[..commit.len().min(7)]
 }
 
 /// What a `delivery.auto_merge_tiers` value covers: each preset it names, then its own
@@ -379,6 +426,21 @@ struct SettingsPage {
     instance_admin: bool,
     /// A refused no-script save: why, and the anchor of the row it names.
     error: Option<(String, String)>,
+    /// Config files whose newest version was refused, while the last good one stays.
+    file_errors: Vec<FileError>,
+    /// Changes to the workspace repo's lock list waiting for the owner.
+    lock_pending: Vec<PendingRow>,
+    /// The line that confirms a decision on a config file change; blank for none.
+    decided: &'static str,
+}
+
+/// A config file whose newest version was refused.
+struct FileError {
+    /// "The workspace repo's axle.toml @ abc1234 was refused:".
+    head: String,
+    reasons: Vec<String>,
+    /// What applies instead, in words.
+    in_use: String,
 }
 
 /// A no-script section save the registry refused: the page shows the section as typed, the
@@ -445,6 +507,11 @@ struct RowContext {
     /// The project's standing job names, for a schedule's "Standing job" (none on your
     /// defaults).
     jobs: Vec<String>,
+    /// Open config file changes to the layers this scope reads: the workspace repo's, and on
+    /// a project its repo's.
+    pending: Vec<crate::store::PendingChange>,
+    /// The live snapshot of each config file layer, for a pending change's commit.
+    live: Vec<crate::store::ConfigSnapshot>,
 }
 
 impl RowContext {
@@ -458,13 +525,17 @@ impl RowContext {
                 .then_with(|| a.key.cmp(&b.key))
         });
         let (user, projects) = stored(state).await?;
-        let files = crate::service::config_files::file_layers(
-            &state.store.live_config_snapshots().await?,
-            match scope {
-                SettingScope::User => None,
-                SettingScope::Project(p) => Some(p),
-            },
-        );
+        let live = state.store.live_config_snapshots().await?;
+        let files = config_files::file_layers(&live, project_of(scope));
+        let pending = state
+            .store
+            .open_pending_changes()
+            .await?
+            .into_iter()
+            .filter(|c| {
+                subject_of(&c.subject).is_some_and(|(p, _)| p.is_none() || p == project_of(scope))
+            })
+            .collect();
         let effective = match scope {
             SettingScope::User => Effective::resolve_layers(&user, None, &files),
             SettingScope::Project(p) => Effective::resolve_layers(
@@ -505,6 +576,8 @@ impl RowContext {
             overridden_in,
             effective,
             jobs,
+            pending,
+            live,
             now: state.clock.local_now(),
             reported: if reported {
                 state.store.reported_models().await?
@@ -551,6 +624,7 @@ impl RowContext {
         if matches!(e.spec.kind, Kind::PlanningModels) {
             r.reported = reported_lines(&self.reported);
         }
+        r.pending = self.pending_rows(Some(key));
         if matches!(e.spec.kind, Kind::RiskTiers) && r.editable {
             r.cover = Some(cover(&e.value, custom, test));
             if let Some(f) = r.fields.iter_mut().find(|f| f.name == TEST_PATH) {
@@ -564,6 +638,37 @@ impl RowContext {
             refresh: false,
             scope: self.scope.db_key(),
         })
+    }
+}
+
+impl RowContext {
+    /// The open changes to `key` (`None`: to the lock list) as rows.
+    fn pending_rows(&self, key: Option<&str>) -> Vec<PendingRow> {
+        let text = |v: &Option<Value>| v.as_ref().map(Value::to_string);
+        self.pending
+            .iter()
+            .filter_map(|c| {
+                let (project, k) = subject_of(&c.subject)?;
+                if (c.kind == "lock") != key.is_none() || key.is_some_and(|key| key != k) {
+                    return None;
+                }
+                // The layer's live snapshot: a newer file would have superseded the change.
+                let layer = config_files::file_layers(&self.live, project);
+                let layer = if project.is_some() {
+                    layer.repo
+                } else {
+                    layer.workspace
+                };
+                let commit = layer.map_or(String::new(), |l| short(&l.commit).to_string());
+                Some(PendingRow {
+                    id: c.id.to_string(),
+                    file: file_words(project),
+                    commit,
+                    from: text(&c.from_value),
+                    to: text(&c.to_value),
+                })
+            })
+            .collect()
     }
 }
 
@@ -619,7 +724,27 @@ pub async fn settings_page(
         Some(s) => Some(s),
         None => super::nav::scoped_project(&state, &session, None).await?,
     };
-    page_with(&state, &session, raw, q.q, None).await
+    page_with(
+        &state,
+        &session,
+        raw,
+        q.q,
+        None,
+        decided_line(q.decided.as_deref()),
+    )
+    .await
+}
+
+/// The confirmation for `?decided=`; blank for none.
+fn decided_line(decided: Option<&str>) -> &'static str {
+    match decided {
+        Some("approved") => "Change approved: the file's value is in force now.",
+        Some("rejected") => "Change rejected: the value in force stays.",
+        Some("gone") => {
+            "That change was no longer waiting: it was decided already, or a newer file replaced it."
+        }
+        _ => "",
+    }
 }
 
 /// The page for the scope `raw` names (see [`scope_of`]), narrowed by the search `q`.
@@ -629,8 +754,13 @@ async fn page_with(
     raw: Option<String>,
     q: Option<String>,
     echo: Option<Echo>,
+    decided: &'static str,
 ) -> UiResult<Response> {
-    let q = SettingsQuery { scope: None, q };
+    let q = SettingsQuery {
+        scope: None,
+        q,
+        decided: None,
+    };
     let (scope, project) = scope_of(state, raw.as_deref()).await?;
     let ctx = RowContext::load(state, scope, true).await?;
     let needle = q.q.as_deref().unwrap_or_default().trim().to_lowercase();
@@ -696,8 +826,57 @@ async fn page_with(
             )
         }
     };
+    let file_errors = state
+        .store
+        .refused_config_snapshots()
+        .await?
+        .into_iter()
+        .filter_map(|f| {
+            let project = f.project_id.map(ProjectId::from);
+            let path = if project.is_some() {
+                crate::settings::ConfigFile::Repo
+            } else {
+                crate::settings::ConfigFile::Workspace
+            }
+            .path();
+            if f.source_id.is_some() || f.path != path || project.is_some_and(|p| Some(p) != project_of(scope)) {
+                return None;
+            }
+            let files = config_files::file_layers(&ctx.live, project);
+            let good = if project.is_some() { files.repo } else { files.workspace };
+            let file = file_words(project);
+            Some(FileError {
+                head: format!(
+                    "{}{} @ {} was refused:",
+                    file[..1].to_uppercase(),
+                    &file[1..],
+                    short(&f.commit_sha)
+                ),
+                reasons: f
+                    .errors
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|e| e.as_str().map_or_else(|| e.to_string(), str::to_string))
+                    .collect(),
+                in_use: match good {
+                    Some(g) => format!(
+                        "The last good version, @ {}, is still in use until a fixed file is merged.",
+                        short(&g.commit)
+                    ),
+                    None => "No earlier version was applied, so this file sets nothing until a \
+                             fixed one is merged."
+                        .to_string(),
+                },
+            })
+        })
+        .collect();
+    let lock_pending = ctx.pending_rows(None);
     let refused = echo.is_some();
     let mut res = html(&SettingsPage {
+        file_errors,
+        lock_pending,
+        decided,
         error: echo.map(|e| (e.page_why, format!("setting-{}", e.key))),
         shell: Shell::load(state, session, Nav::Settings).await?,
         moved_anchor: super::github_credentials::ANCHOR,
@@ -1811,14 +1990,15 @@ fn row(
 ) -> SettingRow {
     let on_project = matches!(scope, SettingScope::Project(_));
     let editable = !on_project || e.spec.per_project;
-    let disabled_reason = (review_requests_off
-        && matches!(
-            e.spec.key,
-            "review.request_message"
-                | "review.reviewer_login"
-                | "review.max_rounds"
-                | "review.first_round_wait"
-        ))
+    let disabled_reason = (e.locked
+        || review_requests_off
+            && matches!(
+                e.spec.key,
+                "review.request_message"
+                    | "review.reviewer_login"
+                    | "review.max_rounds"
+                    | "review.first_round_wait"
+            ))
     .then_some("Off because Post review requests is None");
     let source = match (e.source, on_project) {
         (_, true) if !e.spec.per_project => "Set in your defaults only".to_string(),
@@ -1827,10 +2007,32 @@ fn row(
         (Source::User, false) => "Your default".to_string(),
         (Source::Default, true) => "Inherited: built-in default".to_string(),
         (Source::Default, false) => "Built-in default".to_string(),
-        (Source::WorkspaceRepo | Source::RepoFile, _) => format!("Set by {}", e.source_label()),
+        (Source::WorkspaceRepo, _) => format!(
+            "Set by the workspace repo's axle.toml @ {}",
+            short(e.commit.as_deref().unwrap_or_default())
+        ),
+        (Source::RepoFile, _) => format!(
+            "Set by this project's .axle/config.toml @ {}",
+            short(e.commit.as_deref().unwrap_or_default())
+        ),
     };
+    // A row's own value hides a file's: say so, since Reset brings the file's back.
+    let source = match (e.source, &e.repo, &e.workspace) {
+        (Source::Project, Some(_), _) => format!("{source}; overrides .axle/config.toml"),
+        (Source::User | Source::Project, _, Some(_)) => format!("{source}; overrides axle.toml"),
+        _ => source,
+    };
+    let lock = e.locked.then(|| match e.source {
+        Source::WorkspaceRepo => format!(
+            "Locked by the workspace repo's axle.toml @ {}: change it there, not here.",
+            short(e.commit.as_deref().unwrap_or_default())
+        ),
+        _ => "Locked by the workspace repo's axle.toml, which sets no value, so the built-in \
+              default applies: change it there, not here."
+            .to_string(),
+    });
     let source = if e.locked {
-        format!("Locked by the workspace repo's axle.toml ({source})")
+        format!("Locked: {source}")
     } else {
         source
     };
@@ -1902,6 +2104,8 @@ fn row(
         error: None,
         cover: None,
         reported: Vec::new(),
+        lock,
+        pending: Vec::new(),
     }
 }
 
@@ -2480,6 +2684,51 @@ pub async fn reset_setting(
     answer(&state, &session, &headers, scope, "Reset", done, None).await
 }
 
+/// `POST /ui/settings/pending/{decision}` (`approve` or `reject`): the owner's decision on
+/// the open config file change `id`, then back to its row on the page `scope` names, with a
+/// line that says what happened. Only the owner's UI session reaches it (CSRF checked).
+pub async fn decide_pending(
+    State(state): State<AppState>,
+    Path(decision): Path<String>,
+    Form(form): Form<HashMap<String, String>>,
+) -> UiResult<Response> {
+    let approve = match decision.as_str() {
+        "approve" => true,
+        "reject" => false,
+        _ => return Err(UiError::NotFound("No such decision.")),
+    };
+    let id: uuid::Uuid = form
+        .get("id")
+        .and_then(|s| s.trim().parse().ok())
+        .ok_or(UiError::BadRequest("Which change? The form named none."))?;
+    let (scope, _) = scope_of(&state, form.get("scope").map(String::as_str)).await?;
+    let decided =
+        config_files::decide(&*state.store, state.clock.now(), id, approve, "owner").await?;
+    let (word, anchor) = match decided
+        .as_ref()
+        .and_then(|c| Some((c, subject_of(&c.subject)?)))
+    {
+        None => ("gone", "config-files".to_string()),
+        Some((c, (project, key))) => {
+            if approve {
+                let layer = project.map_or(SettingScope::User, SettingScope::Project);
+                state.bus.emit(Event::settings_changed(layer, key)).await;
+            }
+            let anchor = if c.kind == "lock" {
+                "config-files".to_string()
+            } else {
+                format!("setting-{key}")
+            };
+            (if approve { "approved" } else { "rejected" }, anchor)
+        }
+    };
+    Ok(Redirect::to(&format!(
+        "/ui/settings?scope={}&decided={word}#{anchor}",
+        scope.db_key()
+    ))
+    .into_response())
+}
+
 /// `POST /ui/settings/undo`: `scope`, `key` and `previous`, the scope's own value before
 /// the write being undone (JSON; blank: it set none, so this resets). Validated like any
 /// write, and recorded in the log as one.
@@ -2574,7 +2823,7 @@ pub async fn save_section(
                     form: form.clone(),
                 };
                 let raw = form.get("scope").cloned();
-                return page_with(&state, &session, raw, None, Some(echo)).await;
+                return page_with(&state, &session, raw, None, Some(echo), "").await;
             }
             Err(e) => return Err(e),
         }

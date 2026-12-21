@@ -4,14 +4,23 @@
     names are `<key>:<field>` so one form holds a whole section. -#}
 {% import "components/ui.html" as ui %}
 {% import "components/picker.html" as picker %}
-<li class="row setting{% if r.wide %} setting-wide{% endif %}" id="setting-{{ r.key }}" data-scope="{{ scope }}" data-source="{{ r.source_kind }}" data-nav tabindex="-1" data-search="{{ r.search }}" aria-disabled="{% if r.disabled_reason.is_some() %}true{% else %}false{% endif %}"{% if r.key == "review.request_message" || r.key == "review.reviewer_login" || r.key == "review.max_rounds" || r.key == "review.first_round_wait" %} data-review-request-dependent{% endif %}{% if r.editable && !token.is_empty() %} hx-post="/ui/settings/set" hx-trigger="change delay:400ms" hx-vals='{"key": "{{ r.key }}"}' hx-swap="none"{% endif %}{% if refresh %} data-setting-refresh{% endif %}{% if oob %} hx-swap-oob="outerHTML:[id='setting-{{ r.key }}'][data-scope='{{ scope }}']"{% endif %}>
+<li class="row setting{% if r.wide %} setting-wide{% endif %}" id="setting-{{ r.key }}" data-scope="{{ scope }}" data-source="{{ r.source_kind }}" data-nav tabindex="-1" data-search="{{ r.search }}" aria-disabled="{% if r.disabled_reason.is_some() %}true{% else %}false{% endif %}"{% if r.lock.is_none() && (r.key == "review.request_message" || r.key == "review.reviewer_login" || r.key == "review.max_rounds" || r.key == "review.first_round_wait") %} data-review-request-dependent{% endif %}{% if r.lock.is_some() %} data-locked{% endif %}{% if r.editable && r.lock.is_none() && !token.is_empty() %} hx-post="/ui/settings/set" hx-trigger="change delay:400ms" hx-vals='{"key": "{{ r.key }}"}' hx-swap="none"{% endif %}{% if refresh %} data-setting-refresh{% endif %}{% if oob %} hx-swap-oob="outerHTML:[id='setting-{{ r.key }}'][data-scope='{{ scope }}']"{% endif %}>
   <div class="setting-main">
     <span class="row-title"{% if !r.tip.is_empty() %} title="{{ r.tip }}"{% endif %}>{{ r.label }}</span>
     <code class="row-key">{{ r.key }}</code>
     <p class="setting-help">{{ r.help }}</p>
-    {% if r.key == "review.request_message" || r.key == "review.reviewer_login" || r.key == "review.max_rounds" || r.key == "review.first_round_wait" %}<p class="setting-disabled-reason" data-review-request-disabled{% if r.disabled_reason.is_none() %} hidden{% endif %}>Off because Post review requests is None</p>{% endif %}
+    {% if let Some(why) = r.lock %}<p class="setting-disabled-reason setting-lock" data-setting-lock>{{ why }}</p>{% endif %}
+    {% if r.lock.is_none() && (r.key == "review.request_message" || r.key == "review.reviewer_login" || r.key == "review.max_rounds" || r.key == "review.first_round_wait") %}<p class="setting-disabled-reason" data-review-request-disabled{% if r.disabled_reason.is_none() %} hidden{% endif %}>Off because Post review requests is None</p>{% endif %}
     {% if !r.more.is_empty() %}<details class="setting-more"><summary>More…</summary><p class="setting-help">{{ r.more }}</p>{% if !r.more_link.0.is_empty() %}<p class="setting-help"><a class="setting-more-link" href="{{ r.more_link.0 }}">{{ r.more_link.1 }}</a></p>{% endif %}</details>{% endif %}
     {% if r.later %}<p class="setting-later">Stored now; takes effect in a later release.</p>{% endif %}
+    {#- A config file's change to this key waiting for you. The buttons post the section's
+        form (which carries the CSRF token) to their own action. -#}
+    {% for c in r.pending %}
+    <div class="setting-pending" data-pending-change="{{ c.id }}">
+      <p><strong>Waiting for you:</strong> {{ c.file }}{% if !c.commit.is_empty() %} @ <code>{{ c.commit }}</code>{% endif %} changes this from {% if let Some(v) = c.from %}<code>{{ v }}</code>{% else %}not set{% endif %} to {% if let Some(v) = c.to %}<code>{{ v }}</code>{% else %}not set{% endif %}. Until you approve, the current value stays in force.</p>
+      {% if !token.is_empty() %}<div class="button-row"><button type="submit" formaction="/ui/settings/pending/approve" formnovalidate name="id" value="{{ c.id }}" data-pending-action>Approve change</button><button type="submit" class="secondary" formaction="/ui/settings/pending/reject" formnovalidate name="id" value="{{ c.id }}" data-pending-action>Reject change</button></div>{% endif %}
+    </div>
+    {% endfor %}
   </div>
   <div class="setting-state">
     <span class="setting-value">{{ r.value }}</span>
@@ -33,7 +42,7 @@
       {#- A schedule's "Next run": the preview swaps its text in as you edit. -#}
       <p class="setting-next-run" id="{{ r.key }}-{{ f.name }}" aria-live="polite"><span{% if f.bad %} class="setting-error"{% endif %}>{{ f.value }}</span></p>
       {% else if f.control == "picker-multi" %}
-      <span class="field">{% call picker::select(r.key ~ "-" ~ f.name, r.key ~ ":" ~ f.name, f.label, f.picker(), multiple = true, placeholder = f.placeholder) %}{% endcall %}</span>
+      <span class="field">{% call picker::select(r.key ~ "-" ~ f.name, r.key ~ ":" ~ f.name, f.label, f.picker(), multiple = true, placeholder = f.placeholder, attrs = r.picker_attrs()) %}{% endcall %}</span>
       {% else %}
       <span class="field"{% if !f.show_for.is_empty() %} data-show-for="{{ f.show_for }}"{% endif %}>
         <label for="{{ r.key }}-{{ f.name }}">{{ f.label }}</label>

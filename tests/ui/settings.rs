@@ -2609,3 +2609,354 @@ async fn schedule_form_presets_cron_and_next_run() {
     );
     assert_eq!(stored_when().await["when"], "30 9 * * mon-fri");
 }
+
+// ---------------------------------------------------------------- config files
+
+/// Applies `text` as the workspace's `axle.toml` (`project` `None`) or a project's
+/// `.axle/config.toml` at `commit` (also its blob SHA).
+async fn config_file(
+    app: &App,
+    project: Option<axle::domain::ProjectId>,
+    commit: &str,
+    text: &str,
+    trusted: bool,
+) -> axle::service::config_files::Applied {
+    axle::service::config_files::apply(
+        &*app.state.store,
+        app.state.clock.now(),
+        &axle::service::config_files::FetchedFile {
+            project,
+            commit,
+            blob_sha: commit,
+            text,
+            trusted,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_row_names_its_config_file_and_a_lock_disables_it() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let now = app.state.clock.now();
+    let p = app
+        .state
+        .store
+        .upsert_project("github.com/acme/web", "web", now)
+        .await
+        .unwrap()
+        .id;
+    config_file(
+        &app,
+        None,
+        "w1aaaaaaaa",
+        "version = 1\nlock = [\"work.stall_minutes\", \"delivery.auto_merge_tiers\"]\n[settings]\nwork.stall_minutes = 30\nwork.stall_release_hours = 12\n",
+        true,
+    )
+    .await;
+    config_file(
+        &app,
+        Some(p),
+        "r1bbbbbbbb",
+        "version = 1\n[settings]\nwork.followup_owner_grace = 45\n",
+        false,
+    )
+    .await;
+    axle::service::settings::set(
+        &*app.state.store,
+        now,
+        SettingScope::User,
+        "work.stall_release_hours",
+        &json!(24),
+    )
+    .await
+    .unwrap();
+    let page = app.get("/ui/settings?scope=user", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let source = |page: &Page, key: &str| {
+        select_texts(page, &format!("{} .setting-source", row(key))).join(" ")
+    };
+    // A locked row: its source and why, its controls disabled and not saved on change.
+    let locked = row("work.stall_minutes");
+    assert_eq!(
+        source(&page, "work.stall_minutes"),
+        "Locked: Set by the workspace repo's axle.toml @ w1aaaaa"
+    );
+    assert_eq!(
+        select_texts(&page, &format!("{locked} [data-setting-lock]")),
+        ["Locked by the workspace repo's axle.toml @ w1aaaaa: change it there, not here."]
+    );
+    assert_eq!(page.attrs(&format!("{locked} input"), "disabled"), [""]);
+    assert!(page.attrs(&locked, "hx-post").is_empty());
+    assert_eq!(page.attrs(&locked, "data-locked"), [""]);
+    // A picker is disabled too.
+    assert_eq!(
+        page.attrs(
+            &format!("{} select[multiple]", row("delivery.auto_merge_tiers")),
+            "disabled"
+        ),
+        [""]
+    );
+    // Your own value hides the workspace file's, and says so.
+    assert_eq!(
+        source(&page, "work.stall_release_hours"),
+        "Your default; overrides axle.toml"
+    );
+    assert!(
+        page.attrs(
+            &format!("{} input", row("work.stall_release_hours")),
+            "disabled"
+        )
+        .is_empty()
+    );
+    // On the project: the repo file's value, and the lock still applies.
+    let tab = app
+        .get(&format!("/ui/settings?scope={p}"), Some(&cookie))
+        .await;
+    assert_eq!(
+        source(&tab, "work.followup_owner_grace"),
+        "Set by this project's .axle/config.toml @ r1bbbbb"
+    );
+    assert_eq!(
+        select_texts(&tab, &format!("{locked} [data-setting-lock]")).len(),
+        1
+    );
+    // A write to the locked key is refused (a warning toast; nothing stored).
+    let csrf = csrf_for(&app, &cookie).await;
+    let (_, headers, _) = hx_post(
+        &app,
+        &cookie,
+        "/ui/settings/set",
+        form(
+            &csrf,
+            &[
+                ("scope", "user"),
+                ("key", "work.stall_minutes"),
+                ("work.stall_minutes:value", "60"),
+            ],
+        ),
+    )
+    .await;
+    assert!(
+        format!("{headers:?}").to_lowercase().contains("lock"),
+        "{headers:?}"
+    );
+    assert_eq!(
+        stored(&app, SettingScope::User, "work.stall_minutes").await,
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_refused_config_file_shows_its_reasons_and_what_stays() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let page = app.get("/ui/settings?scope=user", Some(&cookie)).await;
+    assert!(select_texts(&page, "[data-config-error]").is_empty());
+    config_file(
+        &app,
+        None,
+        "good111111",
+        "version = 1\n[settings]\nwork.stall_minutes = 30\n",
+        false,
+    )
+    .await;
+    config_file(
+        &app,
+        None,
+        "bad2222222",
+        "version = 1\n[settings]\nwork.stall_minutes = 1\n",
+        false,
+    )
+    .await;
+    let page = app.get("/ui/settings?scope=user", Some(&cookie)).await;
+    let error = select_texts(&page, "[data-config-error]").join(" ");
+    assert!(
+        error.contains("The workspace repo's axle.toml @ bad2222 was refused:"),
+        "{error}"
+    );
+    assert!(error.contains("work.stall_minutes"), "{error}");
+    assert!(
+        error.contains("The last good version, @ good111, is still in use"),
+        "{error}"
+    );
+    // The value in force is still the good file's.
+    assert_eq!(
+        select_texts(
+            &page,
+            &format!("{} .setting-source", row("work.stall_minutes"))
+        ),
+        ["Set by the workspace repo's axle.toml @ good111"]
+    );
+    // A fixed file clears the error.
+    config_file(
+        &app,
+        None,
+        "fix3333333",
+        "version = 1\n[settings]\nwork.stall_minutes = 40\n",
+        false,
+    )
+    .await;
+    let page = app.get("/ui/settings?scope=user", Some(&cookie)).await;
+    assert!(select_texts(&page, "[data-config-error]").is_empty());
+}
+
+#[tokio::test]
+async fn a_pending_change_is_approved_or_rejected_on_its_row() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let key = "review.max_rounds";
+    config_file(
+        &app,
+        None,
+        "w1aaaaaaaa",
+        "version = 1\n[settings]\nreview.max_rounds = 3\n",
+        false,
+    )
+    .await;
+    let page = app.get("/ui/settings?scope=user", Some(&cookie)).await;
+    let pending = format!("{} [data-pending-change]", row(key));
+    let text = select_texts(&page, &pending).join(" ");
+    assert!(
+        text.contains("the workspace repo's axle.toml @ w1aaaaa changes this from not set to 3"),
+        "{text}"
+    );
+    assert_eq!(
+        select_texts(&page, &format!("{pending} button")),
+        ["Approve change", "Reject change"]
+    );
+    assert_eq!(
+        page.attrs(&format!("{pending} button"), "formaction"),
+        [
+            "/ui/settings/pending/approve",
+            "/ui/settings/pending/reject"
+        ]
+    );
+    let id = page.attrs(&format!("{pending} button"), "value")[0].clone();
+    // Without the CSRF token nothing is decided.
+    let refused = app
+        .post_form(
+            "/ui/settings/pending/approve",
+            Some(&cookie),
+            &serde_urlencoded::to_string([("scope", "user"), ("id", id.as_str())]).unwrap(),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        app.state.store.open_pending_changes().await.unwrap().len(),
+        1
+    );
+    // Approved: the file's value is in force, and the page says so.
+    let csrf = csrf_for(&app, &cookie).await;
+    let done = app
+        .post_form(
+            "/ui/settings/pending/approve",
+            Some(&cookie),
+            &form(&csrf, &[("scope", "user"), ("id", &id)]),
+        )
+        .await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    assert_eq!(
+        done.location.as_deref(),
+        Some(format!("/ui/settings?scope=user&decided=approved#setting-{key}").as_str())
+    );
+    let page = app
+        .get("/ui/settings?scope=user&decided=approved", Some(&cookie))
+        .await;
+    assert!(select_texts(&page, &pending).is_empty());
+    assert_eq!(
+        select_texts(&page, &format!("{} .setting-source", row(key))),
+        ["Set by the workspace repo's axle.toml @ w1aaaaa"]
+    );
+    assert!(page.text().contains("Change approved"));
+    // Deciding it again says it is gone.
+    let again = app
+        .post_form(
+            "/ui/settings/pending/reject",
+            Some(&cookie),
+            &form(&csrf, &[("scope", "user"), ("id", &id)]),
+        )
+        .await;
+    assert_eq!(
+        again.location.as_deref(),
+        Some("/ui/settings?scope=user&decided=gone#config-files")
+    );
+    // A newer file's change, rejected: the approved value stays.
+    config_file(
+        &app,
+        None,
+        "w2cccccccc",
+        "version = 1\n[settings]\nreview.max_rounds = 9\n",
+        false,
+    )
+    .await;
+    let page = app.get("/ui/settings?scope=user", Some(&cookie)).await;
+    let id = page.attrs(&format!("{pending} button"), "value")[0].clone();
+    let done = app
+        .post_form(
+            "/ui/settings/pending/reject",
+            Some(&cookie),
+            &form(&csrf, &[("scope", "user"), ("id", &id)]),
+        )
+        .await;
+    assert_eq!(
+        done.location.as_deref(),
+        Some(format!("/ui/settings?scope=user&decided=rejected#setting-{key}").as_str())
+    );
+    let e = axle::service::settings::effective(&*app.state.store, None)
+        .await
+        .unwrap();
+    assert_eq!(e.get(key).unwrap().value, json!(3));
+    assert!(
+        app.state
+            .store
+            .open_pending_changes()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_lock_list_change_waits_at_the_top_of_the_page() {
+    let app = app().await;
+    let cookie = app.login().await;
+    config_file(
+        &app,
+        None,
+        "w1aaaaaaaa",
+        "version = 1\nlock = [\"work.stall_minutes\"]\n",
+        false,
+    )
+    .await;
+    let page = app.get("/ui/settings?scope=user", Some(&cookie)).await;
+    let pending = "#config-files [data-pending-change]";
+    let text = select_texts(&page, pending).join(" ");
+    assert!(
+        text.contains("changes the locked settings from [] to [\"work.stall_minutes\"]"),
+        "{text}"
+    );
+    // Not locked until approved.
+    assert!(
+        page.attrs(&row("work.stall_minutes"), "data-locked")
+            .is_empty()
+    );
+    let id = page.attrs(&format!("{pending} input[name=id]"), "value")[0].clone();
+    let csrf = csrf_for(&app, &cookie).await;
+    let done = app
+        .post_form(
+            "/ui/settings/pending/approve",
+            Some(&cookie),
+            &form(&csrf, &[("scope", "user"), ("id", &id)]),
+        )
+        .await;
+    assert_eq!(
+        done.location.as_deref(),
+        Some("/ui/settings?scope=user&decided=approved#config-files")
+    );
+    let page = app.get("/ui/settings?scope=user", Some(&cookie)).await;
+    assert_eq!(page.attrs(&row("work.stall_minutes"), "data-locked"), [""]);
+    assert!(select_texts(&page, pending).is_empty());
+}
