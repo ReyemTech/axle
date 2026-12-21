@@ -1768,7 +1768,7 @@ impl PostgresStore {
     pub(super) async fn edit_task(&self, req: &EditRequest<'_>) -> StoreResult<Option<Task>> {
         let mut tx = begin(&self.db).await?;
         let previous: Option<PreviousTaskEdit> =
-            sqlx::query_as("SELECT title, body, docs, eligibility_host, eligibility_harness FROM tasks WHERE id = $1 FOR UPDATE")
+            sqlx::query_as("SELECT title, body, docs, eligible_host, eligible_harness FROM tasks WHERE id = $1 FOR UPDATE")
                 .bind(req.task.as_uuid())
                 .fetch_optional(&mut *tx)
                 .await?;
@@ -1779,8 +1779,8 @@ impl PostgresStore {
             "UPDATE tasks
                 SET title = COALESCE($1::text, title), body = COALESCE($2::text, body),
                     docs = COALESCE($7::jsonb, docs),
-                    eligibility_host = CASE WHEN $8 THEN NULL ELSE eligibility_host END,
-                    eligibility_harness = CASE WHEN $8 THEN NULL ELSE eligibility_harness END,
+                    eligible_host = CASE WHEN $8 THEN NULL ELSE eligible_host END,
+                    eligible_harness = CASE WHEN $8 THEN NULL ELSE eligible_harness END,
                     version = version + 1, updated_at = $3
               WHERE id = $4
                 AND status NOT IN ('done', 'cancelled')

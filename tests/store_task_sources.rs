@@ -953,6 +953,22 @@ store_matrix!(
         bind_job(&store, project, Some(job.id)).await;
         let (new, source_ref) = import_input(project, false, "cancelled");
         let task = sources.import(new, source_ref).await.unwrap();
+        let accepted = store
+            .claim_task_source_effects(TaskSourceEffectClaim {
+                now: NOW,
+                lease: Duration::minutes(1),
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0].kind, "comment_accepted");
+        assert!(
+            store
+                .complete_task_source_effect(accepted[0].id, accepted[0].attempts, NOW)
+                .await
+                .unwrap()
+        );
         let transition = TransitionRequest {
             task: task.id,
             from: vec![TaskStatus::Open],

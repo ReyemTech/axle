@@ -1895,7 +1895,7 @@ impl SqliteStore {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let previous: Option<PreviousTaskEdit> =
-            sqlx::query_as("SELECT title, body, docs, eligibility_host, eligibility_harness FROM tasks WHERE scope_id = ?1 AND id = ?2")
+            sqlx::query_as("SELECT title, body, docs, eligible_host, eligible_harness FROM tasks WHERE scope_id = ?1 AND id = ?2")
                 .bind(in_scope)
                 .bind(req.task.to_string())
                 .fetch_optional(&mut *tx)
@@ -1909,8 +1909,8 @@ impl SqliteStore {
             "UPDATE tasks
                 SET title = COALESCE(?2, title), body = COALESCE(?3, body),
                     docs = COALESCE(?8, docs),
-                    eligibility_host = CASE WHEN ?9 THEN NULL ELSE eligibility_host END,
-                    eligibility_harness = CASE WHEN ?9 THEN NULL ELSE eligibility_harness END,
+                    eligible_host = CASE WHEN ?9 THEN NULL ELSE eligible_host END,
+                    eligible_harness = CASE WHEN ?9 THEN NULL ELSE eligible_harness END,
                     version = version + 1, updated_at = ?4
               WHERE scope_id = ?1 AND id = ?5
                 AND status NOT IN ('done', 'cancelled')
