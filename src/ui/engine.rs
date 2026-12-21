@@ -850,7 +850,9 @@ impl HealthPanel {
 
     fn mode_text(&self) -> String {
         match &self.h.mode {
-            EngineMode::Off => "Off: no GitHub credential, so no server can run the engine".into(),
+            EngineMode::Off => {
+                "Off here: this process has no GitHub credential; no engine pass recorded".into()
+            }
             EngineMode::Running(p) => format!(
                 "Running on {} ({}), last pass {} · acts for every applicable delivery rule",
                 p.host,

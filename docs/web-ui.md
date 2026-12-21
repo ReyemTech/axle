@@ -606,8 +606,8 @@ It has two tabs:
     engine stored: `Running on axl-worker-0 (worker), last pass 2m ago · acts for every
     applicable delivery rule` while that pass is within 3 × `AXL_ENGINE_RECONCILE_SECS`;
     `No engine pass since 3h ago (expected every 600s; …)` with a **stale** chip when it is
-    older; `No engine pass recorded yet` before the first; or `Off: no GitHub credential, so
-    no server can run the engine`. A muted `(this page: web process)` names the server's
+    older; `No engine pass recorded yet` before the first; or `Off here: this process has no
+    GitHub credential; no engine pass recorded` (only when no engine pass is stored). A muted `(this page: web process)` names the server's
     role. **Reconcile** (the interval in use and
     whether [webhooks](delivery.md#webhooks) are healthy: while they are not, it is at most
     `AXL_GITHUB_POLL_SECS`), **Last reconcile** (when, how many repos, when the next is due),

@@ -591,10 +591,22 @@ store_matrix!(
             role: "all".into(),
         };
         store.record_engine_pass(&later).await.unwrap();
-        assert_eq!(at(T0 + every * 3).await.mode, EngineMode::Running(later));
-        // Without a credential, and no engine here, it is off.
-        let h = health(&*store, &on(), false, &web, HealthWindow::Day, T0).await;
-        assert_eq!(h.mode, EngineMode::Off);
+        assert_eq!(
+            at(T0 + every * 3).await.mode,
+            EngineMode::Running(later.clone())
+        );
+        // Without a credential here, the stored pass still answers: a web process beside a
+        // worker that has one.
+        let h = health(
+            &*store,
+            &on(),
+            false,
+            &web,
+            HealthWindow::Day,
+            T0 + every * 3,
+        )
+        .await;
+        assert_eq!(h.mode, EngineMode::Running(later.clone()));
         // The engine in this process counts when its own start is newer than the stored pass,
         // and goes stale like any other.
         let late = T0 + every * 99;

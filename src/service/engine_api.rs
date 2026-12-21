@@ -800,7 +800,10 @@ fn section<T>(s: &std::result::Result<T, &'static str>, f: impl FnOnce(&T) -> Va
 pub fn health_json(h: &EngineHealth) -> Value {
     let pass = |p: &crate::store::EnginePass| json!({ "last_pass": rfc3339(p.at), "host": p.host, "role": p.role });
     let mut mode = match &h.mode {
-        EngineMode::Off => json!({ "state": "off", "reason": "no GitHub credential" }),
+        EngineMode::Off => json!({
+            "state": "off",
+            "reason": "this process has no GitHub credential; no engine pass recorded",
+        }),
         EngineMode::Running(p) => json!({ "state": "running", "pass": pass(p) }),
         EngineMode::Stale(p) => json!({
             "state": "not_running",

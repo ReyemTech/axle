@@ -86,7 +86,7 @@ impl HealthWindow {
 /// gives the same answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineMode {
-    /// No GitHub credential: no server can run the engine.
+    /// No engine pass recorded, and this process has no GitHub credential.
     Off,
     /// An engine stored a pass within `FRESH_PASSES` configured reconcile intervals.
     Running(EnginePass),
@@ -541,25 +541,24 @@ pub async fn health(
         host: crate::bridge::short_hostname(),
         role: config.role.name().to_string(),
     });
-    let mode = if !has_github && local.is_none() {
-        EngineMode::Off
-    } else {
-        let fresh = time::Duration::try_from(reconcile.configured.saturating_mul(FRESH_PASSES))
-            .unwrap_or(time::Duration::MAX);
-        let (stored, failed) = match logged(
-            "could not read the last engine pass",
-            store.last_engine_pass().await,
-        ) {
-            Ok(p) => (p, false),
-            Err(_) => (None, true),
-        };
-        // The newer of the stored pass and this process's own, judged alike.
-        match [stored, local].into_iter().flatten().max_by_key(|p| p.at) {
-            Some(pass) if now - pass.at <= fresh => EngineMode::Running(pass),
-            Some(pass) => EngineMode::Stale(pass),
-            None if failed => EngineMode::Unknown,
-            None => EngineMode::NoPass,
-        }
+    // The stored pass first, whatever this process's own credential: a web process without
+    // one can sit beside a worker that runs the engine.
+    let fresh = time::Duration::try_from(reconcile.configured.saturating_mul(FRESH_PASSES))
+        .unwrap_or(time::Duration::MAX);
+    let (stored, failed) = match logged(
+        "could not read the last engine pass",
+        store.last_engine_pass().await,
+    ) {
+        Ok(p) => (p, false),
+        Err(_) => (None, true),
+    };
+    // The newer of the stored pass and this process's own, judged alike.
+    let mode = match [stored, local].into_iter().flatten().max_by_key(|p| p.at) {
+        Some(pass) if now - pass.at <= fresh => EngineMode::Running(pass),
+        Some(pass) => EngineMode::Stale(pass),
+        None if failed => EngineMode::Unknown,
+        None if !has_github => EngineMode::Off,
+        None => EngineMode::NoPass,
     };
     let queue = logged(
         "could not read the work queue",

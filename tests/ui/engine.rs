@@ -853,7 +853,7 @@ async fn engine_without_a_credential_says_why() {
     let cookie = app.login().await;
     let text = app.get("/ui/engine", Some(&cookie)).await.text();
     assert!(
-        text.contains("Off: no GitHub credential, so no server can run the engine"),
+        text.contains("Off here: this process has no GitHub credential; no engine pass recorded"),
         "{text}"
     );
     assert!(text.contains("AXL_GITHUB_TOKEN"));
