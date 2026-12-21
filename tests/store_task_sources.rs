@@ -941,6 +941,7 @@ store_matrix!(
                 instructions: "Triage each new issue.",
                 pin_host: None,
                 pin_harness: None,
+                sources: None,
                 close_issue_on_cancel: true,
                 now: NOW,
             })

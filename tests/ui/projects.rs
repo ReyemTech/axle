@@ -809,7 +809,8 @@ async fn standing_jobs_page_creates_edits_disables_and_enables() {
             &format!("#job-{} input[name='close_issue_on_cancel']", job.id),
             "checked"
         ),
-        ["checked"]
+        [""],
+        "a bare `checked` reads as an empty value; unchecked reads as none"
     );
     assert_eq!(
         select_texts(&page, ".job-row button"),

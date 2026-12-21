@@ -265,7 +265,7 @@ impl PostgresStore {
         // A folded project's jobs read as its survivor's, as `list_standing_jobs` lists them.
         let rows = sqlx::query(
             "SELECT j.id, COALESCE(p.merged_into, j.project_id) AS project_id, j.name, \
-             j.instructions, j.pin_host, j.pin_harness, j.enabled, j.created_at, j.updated_at \
+             j.instructions, j.pin_host, j.pin_harness, j.enabled, j.close_issue_on_cancel, j.created_at, j.updated_at \
              FROM standing_jobs j LEFT JOIN projects p ON p.id = j.project_id \
              WHERE j.enabled AND (j.pin_host IS NOT NULL OR j.pin_harness IS NOT NULL) \
              ORDER BY j.name, j.id",
