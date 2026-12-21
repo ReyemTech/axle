@@ -17,6 +17,8 @@ mod engine_decide;
 mod engine_effects;
 #[path = "../engine_etags.rs"]
 mod engine_etags;
+#[path = "../engine_fleet_followups.rs"]
+mod engine_fleet_followups;
 #[path = "../engine_health.rs"]
 mod engine_health;
 #[path = "../engine_hints.rs"]

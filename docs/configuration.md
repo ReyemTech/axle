@@ -415,6 +415,9 @@ Fleet runs read these settings (Settings page, **Work and wake-ups** section):
 | `fleet.keep_workdir_hours` | 0 to 720, default 24 | How long a node keeps a finished run's clone. |
 | `fleet.log_retention_days` | 1 to 365, default 14 | How long run logs are kept; the scheduler prunes them hourly. |
 
+Follow-ups on a task a fleet run held queue a `followup` run by themselves; they have no
+setting of their own (see [Follow-ups on a fleet run's task](delivery.md#follow-ups-on-a-fleet-runs-task)).
+
 A run's GitHub token is an App installation token only when `AXL_SECRET_KEY` is set (the token
 is sealed so it can be revoked after a restart); otherwise runs use the node machine's own git
 and `gh` credentials.
