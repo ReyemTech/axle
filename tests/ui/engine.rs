@@ -2158,6 +2158,15 @@ async fn registry_pack_shows_diff_and_requires_gated_confirmation() {
 /// Seeds a live config snapshot of `project`'s file (the workspace's when `None`) that
 /// declares `registries`, as an approved earlier review would have left it.
 async fn registry_layer(app: &App, project: Option<uuid::Uuid>, registries: serde_json::Value) {
+    config_layer(app, project, registries, serde_json::json!({})).await;
+}
+
+async fn config_layer(
+    app: &App,
+    project: Option<uuid::Uuid>,
+    registries: serde_json::Value,
+    extensions: serde_json::Value,
+) {
     let snapshot = axle::store::ConfigSnapshotWrite {
         id: uuid::Uuid::now_v7(),
         project_id: project,
@@ -2172,7 +2181,7 @@ async fn registry_layer(app: &App, project: Option<uuid::Uuid>, registries: serd
         blob_sha: None,
         parsed_json: Some(serde_json::json!({
             "settings": {}, "lock": [], "trusted": false,
-            "registries": registries, "extensions": {},
+            "registries": registries, "extensions": extensions,
         })),
         errors: serde_json::json!([]),
         state: "applied".into(),
@@ -2363,4 +2372,88 @@ async fn approving_extension_choices_reviewed_before_a_registry_change_is_refuse
         id,
         "still open"
     );
+}
+
+#[tokio::test]
+async fn config_review_disables_an_extension_its_registry_no_longer_lists() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let now = app.state.clock.now();
+    let p = app
+        .state
+        .store
+        .upsert_project("github.com/acme/web", "web", now)
+        .await
+        .unwrap()
+        .id;
+    // The registry no longer lists "gone", but the project still has it approved and on.
+    let registry = app
+        .state
+        .store
+        .put_extension_registry(&axle::store::ExtensionRegistryWrite {
+            id: uuid::Uuid::now_v7(),
+            forge: "github".into(),
+            host: "github.com".into(),
+            repo: "acme/registry".into(),
+            commit_sha: None,
+            rev: None,
+            state: "active".into(),
+            now,
+        })
+        .await
+        .unwrap();
+    app.state
+        .store
+        .put_extension_approval(&axle::store::ExtensionApprovalWrite {
+            project_id: p.as_uuid(),
+            registry_id: registry.id,
+            name: "gone".into(),
+            version: "1.0.0".into(),
+            checksum: "sha256-old".into(),
+            permissions: serde_json::json!([]),
+            mode: "shadow".into(),
+            state: "enabled".into(),
+            now,
+            clears_pin: true,
+        })
+        .await
+        .unwrap();
+    config_layer(
+        &app,
+        Some(p.as_uuid()),
+        serde_json::json!([]),
+        serde_json::json!({"enable": ["gone"]}),
+    )
+    .await;
+    config_text(
+        &app,
+        Some(p),
+        "p2aaaaaaaa",
+        "version = 1\n[extensions]\ndisable = [\"gone\"]\n",
+    )
+    .await;
+    let id = open_change(&app, "extension_enable").await;
+    let page = app.get("/ui/engine/registry", Some(&cookie)).await;
+    let token = page.attrs(
+        "form[action='/ui/engine/registry/review-pending'] input[name=reviewed]",
+        "value",
+    )[0]
+    .clone();
+    let body = form(
+        &csrf,
+        &[("id", &id), ("reviewed", &token), ("decision", "approve")],
+    );
+    let done = app
+        .post_form("/ui/engine/registry/review-pending", Some(&cookie), &body)
+        .await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    let approvals = app
+        .state
+        .store
+        .extension_approvals(p.as_uuid())
+        .await
+        .unwrap();
+    assert_eq!(approvals.len(), 1, "{approvals:?}");
+    assert_eq!(approvals[0].state, "disabled");
 }

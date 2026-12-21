@@ -655,14 +655,20 @@ async fn apply_extension_config_change_atomic(
         ));
     }
 
-    // Resolve every name unambiguously before preparing any writes.
+    // Resolve every enabled name unambiguously before preparing any writes. A disable acts
+    // on the existing approvals, so it needs no current registry entry: an extension removed
+    // from its registry can still be switched off.
     let service = registry_admin::service(state);
     let registries = service
         .list()
         .await
         .map_err(|e| UiError::Internal(e.to_string()))?;
     let mut entries = BTreeMap::new();
-    for name in actions.keys() {
+    for name in actions
+        .iter()
+        .filter(|(_, enabled)| **enabled)
+        .map(|(name, _)| name)
+    {
         let matching = registries
             .iter()
             .flat_map(|registry| {
@@ -691,14 +697,11 @@ async fn apply_extension_config_change_atomic(
     for project_id in project_ids {
         let existing = state.store.extension_approvals(project_id).await?;
         for (name, enabled) in &actions {
-            let (registry, entry) = entries[name];
             if !enabled {
-                for old in existing.iter().filter(|approval| {
-                    approval.registry_id == registry.id && approval.name == *name
-                }) {
+                for old in existing.iter().filter(|approval| approval.name == *name) {
                     approval_writes.push(ExtensionApprovalWrite {
                         project_id,
-                        registry_id: registry.id,
+                        registry_id: old.registry_id,
                         name: old.name.clone(),
                         version: old.version.clone(),
                         checksum: old.checksum.clone(),
@@ -711,7 +714,7 @@ async fn apply_extension_config_change_atomic(
                     audit_writes.push(ExtensionAuditWrite {
                         id: Uuid::now_v7(),
                         project_id: Some(project_id),
-                        registry_id: Some(registry.id),
+                        registry_id: Some(old.registry_id),
                         extension_name: Some(old.name.clone()),
                         action: "extension.disabled_from_config".into(),
                         outcome: Some("ok".into()),
@@ -721,6 +724,7 @@ async fn apply_extension_config_change_atomic(
                 }
                 continue;
             }
+            let (registry, entry) = entries[name];
             let old = existing.iter().find(|approval| {
                 approval.registry_id == registry.id
                     && approval.name == *name
