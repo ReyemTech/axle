@@ -2860,12 +2860,11 @@ pub trait Store: Send + Sync {
         source_id: uuid::Uuid,
         commit_sha: &str,
     ) -> StoreResult<Option<ConfigSnapshot>>;
-    /// The newest `valid` snapshots read for `source_id`, at most `limit`, newest first.
-    async fn config_snapshots_for_source(
+    /// Publishes one read of a registry index atomically (`RegistryReadWrite`).
+    async fn publish_registry_read(
         &self,
-        source_id: uuid::Uuid,
-        limit: u32,
-    ) -> StoreResult<Vec<ConfigSnapshot>>;
+        read: &RegistryReadWrite,
+    ) -> StoreResult<RegistryReadOutcome>;
     /// Sets a registry's commit, its state, or both (`None` keeps the value), unless it is
     /// `removed`. A refresh moves only the commit and a disable only the state, so neither
     /// undoes the other when they race. `None`: unknown or removed.

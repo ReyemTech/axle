@@ -8,7 +8,7 @@
 //! the same revision and refuses an entry whose checksum changed under the same version.
 //! Every change appends an `extension_audit` row.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -21,8 +21,8 @@ use crate::delivery::engine::ObserveError;
 use crate::delivery::engine::github::GithubForge;
 use crate::shared::links::RepoRef;
 use crate::store::{
-    ConfigBlobWrite, ConfigSnapshotWrite, ExtensionAuditWrite, ExtensionRegistry,
-    ExtensionRegistryWrite, SnapshotFileWrite, Store, StoreError,
+    ConfigBlobWrite, ExtensionAuditWrite, ExtensionRegistry, ExtensionRegistryWrite,
+    RegistryReadOutcome, RegistryReadWrite, Store, StoreError,
 };
 
 /// The index file at a registry repository's root.
@@ -304,22 +304,6 @@ pub fn parse_index(bytes: &[u8]) -> Result<Vec<Entry>, RegistryError> {
     }
 }
 
-/// Entries that keep a name and version but whose checksum moved.
-pub fn changed_checksums(before: &[Entry], after: &[Entry]) -> Vec<String> {
-    let old: HashMap<(&str, &str), &str> = before
-        .iter()
-        .map(|e| ((e.name.as_str(), e.version.as_str()), e.checksum.as_str()))
-        .collect();
-    after
-        .iter()
-        .filter(|e| {
-            old.get(&(e.name.as_str(), e.version.as_str()))
-                .is_some_and(|c| *c != e.checksum)
-        })
-        .map(|e| format!("{} {}", e.name, e.version))
-        .collect()
-}
-
 /// How many earlier reads of a registry a new read is checked against.
 pub const HISTORY_READS: u32 = 200;
 
@@ -465,111 +449,51 @@ impl RegistryService {
                 return Err(e);
             }
         };
-        // A published version never changes: check every earlier read of this registry,
-        // so a version dropped and later republished with other content is refused too.
-        if existing.is_some() {
-            let mut changed = Vec::new();
-            for s in self
-                .store
-                .config_snapshots_for_source(id, HISTORY_READS)
-                .await?
-            {
-                let before: Parsed = s
-                    .parsed_json
-                    .and_then(|v| serde_json::from_value(v).ok())
-                    .unwrap_or_default();
-                for c in changed_checksums(&before.entries, &entries) {
-                    if !changed.contains(&c) {
-                        changed.push(c);
-                    }
-                }
-            }
-            if !changed.is_empty() {
-                self.audit(audit_id, action, "checksum_changed", actor)
-                    .await?;
-                return Err(RegistryError::ChecksumChanged(changed));
-            }
-        }
         let now = self.clock.now();
-        let blob_sha = format!("sha256:{}", sha256_hex(&file.bytes));
-        self.store
-            .put_config_blob(&ConfigBlobWrite {
-                sha: blob_sha.clone(),
-                content: file.bytes,
-                created_at: now,
-            })
-            .await?;
         let parsed = Parsed { entries };
-        self.snapshot(id, &commit, &blob_sha, &parsed, now).await?;
-        // The snapshot is written first and found by the registry's commit, so it is used
-        // only once the registry points at it.
-        let registry = if refresh {
-            // Keeps the state: a disable or remove that landed during the read wins.
-            match self
-                .store
-                .update_extension_registry(id, Some(&commit), None, now)
-                .await?
-            {
-                Some(r) => r,
-                None => return Err(RegistryError::NotFound(repo.to_string())),
-            }
-        } else {
-            self.store
-                .put_extension_registry(&ExtensionRegistryWrite {
+        // One transaction checks the entries against every earlier read (a published
+        // version never changes), stores the read and moves the registry: a failed or
+        // racing read leaves nothing behind. A refresh moves only the commit, so a disable
+        // that lands meanwhile wins; the revision is written only by a successful add.
+        let outcome = self
+            .store
+            .publish_registry_read(&RegistryReadWrite {
+                registry: ExtensionRegistryWrite {
                     id,
                     forge: "github".into(),
                     host: self.forge.host().to_string(),
                     repo: repo.to_string(),
-                    commit_sha: Some(commit.clone()),
-                    // Written only here, once the read succeeded, with the commit it resolved.
+                    commit_sha: Some(commit),
                     rev,
                     state: "active".into(),
                     now,
-                })
-                .await?
+                },
+                refresh,
+                blob: ConfigBlobWrite {
+                    sha: format!("sha256:{}", sha256_hex(&file.bytes)),
+                    content: file.bytes,
+                    created_at: now,
+                },
+                snapshot_id: Uuid::new_v4(),
+                path: MANIFEST.into(),
+                parsed_json: serde_json::to_value(&parsed).unwrap_or_default(),
+                history: HISTORY_READS,
+            })
+            .await?;
+        let registry = match outcome {
+            RegistryReadOutcome::Published(r) => r,
+            RegistryReadOutcome::ChecksumChanged(changed) => {
+                self.audit(audit_id, action, "checksum_changed", actor)
+                    .await?;
+                return Err(RegistryError::ChecksumChanged(changed));
+            }
+            RegistryReadOutcome::NotFound => {
+                self.audit(audit_id, action, "not_found", actor).await?;
+                return Err(RegistryError::NotFound(repo.to_string()));
+            }
         };
-        // Two first adds of one repo race with their own provisional ids, and the upsert
-        // keeps the first row's: file this read under the id that won too.
-        if registry.id != id {
-            self.snapshot(registry.id, &commit, &blob_sha, &parsed, now)
-                .await?;
-        }
         self.audit(Some(registry.id), action, "ok", actor).await?;
         Ok(Self::view(registry, parsed))
-    }
-
-    /// Stores one read of the index as a `valid` snapshot of registry `id`.
-    async fn snapshot(
-        &self,
-        id: Uuid,
-        commit: &str,
-        blob_sha: &str,
-        parsed: &Parsed,
-        now: OffsetDateTime,
-    ) -> Result<(), RegistryError> {
-        let snapshot = self
-            .store
-            .put_config_snapshot(&ConfigSnapshotWrite {
-                id: Uuid::new_v4(),
-                project_id: None,
-                source_id: Some(id),
-                commit_sha: commit.to_string(),
-                path: MANIFEST.into(),
-                blob_sha: Some(blob_sha.to_string()),
-                parsed_json: Some(serde_json::to_value(parsed).unwrap_or_default()),
-                errors: serde_json::json!([]),
-                state: "valid".into(),
-                created_at: now,
-            })
-            .await?;
-        self.store
-            .put_snapshot_file(&SnapshotFileWrite {
-                snapshot_id: snapshot.id,
-                path: MANIFEST.into(),
-                blob_sha: blob_sha.to_string(),
-            })
-            .await?;
-        Ok(())
     }
 
     /// Every subscription but removed ones, with the entries of its last good read.
@@ -638,6 +562,12 @@ mod tests {
         assert_eq!(a[0].checksum, b[0].checksum);
         let c = parse_index(b"version = 1\n[[extension]]\nname = \"a.b\"\nversion = \"1\"\nkind = \"settings\"\nset = { x = 2 }\n").unwrap();
         assert_ne!(a[0].checksum, c[0].checksum);
-        assert_eq!(changed_checksums(&a, &c), vec!["a.b 1".to_string()]);
+        let mut changed = Vec::new();
+        crate::store::checksums_changed(
+            &serde_json::json!({ "entries": a }),
+            &serde_json::json!({ "entries": c }),
+            &mut changed,
+        );
+        assert_eq!(changed, vec!["a.b 1".to_string()]);
     }
 }

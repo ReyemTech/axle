@@ -197,25 +197,6 @@ store_matrix!(registries_list_and_latest_valid_snapshot, |store: Arc<
     );
     assert_eq!(at("c1").await.unwrap().commit_sha, "c1");
     assert!(at("c3").await.is_none(), "an invalid read is never used");
-    let history = store.config_snapshots_for_source(source, 10).await.unwrap();
-    assert_eq!(
-        history
-            .iter()
-            .map(|s| s.commit_sha.as_str())
-            .collect::<Vec<_>>(),
-        vec!["c1", "c2", "c2"],
-        "valid reads, newest first"
-    );
-    assert_eq!(history[1], newest);
-    assert_eq!(
-        store
-            .config_snapshots_for_source(source, 1)
-            .await
-            .unwrap()
-            .len(),
-        1,
-        "bounded"
-    );
     assert!(
         store
             .latest_config_snapshot(ids[1], "c2")
@@ -287,3 +268,120 @@ store_matrix!(registries_list_and_latest_valid_snapshot, |store: Arc<
             .is_none()
     );
 });
+
+store_matrix!(
+    publish_registry_read_is_one_guarded_transaction,
+    |store: Arc<dyn Store>| async move {
+        let now = datetime!(2026-12-21 9:00 UTC);
+        let read = |id: uuid::Uuid, commit: &str, sum: &str, refresh: bool, history: u32| {
+            RegistryReadWrite {
+                registry: ExtensionRegistryWrite {
+                    id,
+                    forge: "github".into(),
+                    host: "github.com".into(),
+                    repo: "acme/registry".into(),
+                    commit_sha: Some(commit.into()),
+                    rev: if refresh { None } else { Some("v1".into()) },
+                    state: "active".into(),
+                    now,
+                },
+                refresh,
+                blob: ConfigBlobWrite {
+                    sha: format!("sha256:{commit}"),
+                    content: commit.as_bytes().to_vec(),
+                    created_at: now,
+                },
+                snapshot_id: uuid::Uuid::new_v4(),
+                path: "axle-registry.toml".into(),
+                parsed_json: json!({"entries": [
+                    {"name": "acme.x", "version": "1", "checksum": sum}
+                ]}),
+                history,
+            }
+        };
+        // A refresh of an unknown registry writes nothing.
+        let first = uuid::Uuid::new_v4();
+        assert_eq!(
+            store
+                .publish_registry_read(&read(first, "c0", "s1", true, 10))
+                .await
+                .unwrap(),
+            RegistryReadOutcome::NotFound
+        );
+        let RegistryReadOutcome::Published(r) = store
+            .publish_registry_read(&read(first, "c1", "s1", false, 10))
+            .await
+            .unwrap()
+        else {
+            panic!("published")
+        };
+        assert_eq!((r.id, r.rev.as_deref()), (first, Some("v1")));
+        assert!(
+            store
+                .latest_config_snapshot(first, "c1")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        // Another provisional id lands on the existing row, and its read with it.
+        let RegistryReadOutcome::Published(r) = store
+            .publish_registry_read(&read(uuid::Uuid::new_v4(), "c2", "s1", false, 10))
+            .await
+            .unwrap()
+        else {
+            panic!("published")
+        };
+        assert_eq!(r.id, first);
+        assert!(
+            store
+                .latest_config_snapshot(first, "c2")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        // The same version with another checksum is refused, and nothing is written.
+        assert_eq!(
+            store
+                .publish_registry_read(&read(first, "c3", "s2", true, 10))
+                .await
+                .unwrap(),
+            RegistryReadOutcome::ChecksumChanged(vec!["acme.x 1".into()])
+        );
+        assert!(
+            store
+                .latest_config_snapshot(first, "c3")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let listed = store.list_extension_registries().await.unwrap();
+        assert_eq!(listed[0].commit_sha.as_deref(), Some("c2"));
+        // A refresh keeps the revision and the state; the history is bounded.
+        store
+            .update_extension_registry(first, None, Some("disabled"), now)
+            .await
+            .unwrap();
+        let RegistryReadOutcome::Published(r) = store
+            .publish_registry_read(&read(first, "c4", "s2", true, 0))
+            .await
+            .unwrap()
+        else {
+            panic!("published")
+        };
+        assert_eq!(
+            (r.commit_sha.as_deref(), r.rev.as_deref(), r.state.as_str()),
+            (Some("c4"), Some("v1"), "disabled")
+        );
+        store
+            .update_extension_registry(first, None, Some("removed"), now)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .publish_registry_read(&read(first, "c5", "s2", true, 0))
+                .await
+                .unwrap(),
+            RegistryReadOutcome::NotFound
+        );
+    }
+);

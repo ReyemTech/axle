@@ -2,6 +2,9 @@ use super::PostgresStore;
 use crate::store::*;
 use uuid::Uuid;
 
+/// The advisory-lock class of a registry's reads (two-key form, apart from every other class).
+const REGISTRY_LOCK_CLASS: i32 = 0x7265_6773; // "regs"
+
 impl PostgresStore {
     pub(super) async fn put_config_snapshot(
         &self,
@@ -224,19 +227,69 @@ impl PostgresStore {
             .map(|r| snapshot_of(&r))
             .transpose()
     }
-    pub(super) async fn config_snapshots_for_source(
+    pub(super) async fn publish_registry_read(
         &self,
-        source_id: Uuid,
-        limit: u32,
-    ) -> StoreResult<Vec<ConfigSnapshot>> {
-        sqlx::query("SELECT id,project_id,source_id,commit_sha,path,blob_sha,parsed_json,errors,state,created_at FROM config_snapshots WHERE scope_id = axl_current_scope() AND source_id = $1 AND state = 'valid' ORDER BY created_at DESC, id DESC LIMIT $2")
-            .bind(source_id)
-            .bind(i64::from(limit))
-            .fetch_all(&mut *self.db.read().await?)
-            .await?
-            .iter()
-            .map(snapshot_of)
-            .collect()
+        w: &RegistryReadWrite,
+    ) -> StoreResult<RegistryReadOutcome> {
+        use sqlx::Row;
+        let x = &w.registry;
+        let mut tx = self.db.write().await?;
+        // One read per registry at a time, first adds included (no row to lock yet). Takes
+        // no other advisory lock.
+        sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext(current_setting('axl.scope_id') || '/' || $2 || '/' || $3 || '/' || $4))")
+            .bind(REGISTRY_LOCK_CLASS).bind(&x.forge).bind(&x.host).bind(&x.repo)
+            .execute(&mut *tx).await?;
+        let existing = sqlx::query("SELECT id,state FROM extension_registries WHERE scope_id = axl_current_scope() AND forge=$1 AND host=$2 AND repo=$3")
+            .bind(&x.forge).bind(&x.host).bind(&x.repo)
+            .fetch_optional(&mut *tx).await?
+            .map(|r| Ok::<_, StoreError>((r.try_get::<Uuid, _>("id")?, r.try_get::<String, _>("state")?)))
+            .transpose()?;
+        if w.refresh && existing.as_ref().is_none_or(|(_, s)| s == "removed") {
+            return Ok(RegistryReadOutcome::NotFound);
+        }
+        let id = existing.as_ref().map(|(id, _)| *id).unwrap_or(x.id);
+        let mut changed = Vec::new();
+        for r in sqlx::query("SELECT parsed_json FROM config_snapshots WHERE scope_id = axl_current_scope() AND source_id = $1 AND state = 'valid' ORDER BY created_at DESC, id DESC LIMIT $2")
+            .bind(id).bind(i64::from(w.history))
+            .fetch_all(&mut *tx).await?
+        {
+            if let Some(earlier) = r.try_get::<Option<serde_json::Value>, _>("parsed_json")? {
+                checksums_changed(&earlier, &w.parsed_json, &mut changed);
+            }
+        }
+        if !changed.is_empty() {
+            return Ok(RegistryReadOutcome::ChecksumChanged(changed));
+        }
+        sqlx::query("INSERT INTO config_blobs(scope_id,sha,content,size,created_at) VALUES(axl_current_scope(),$1,$2,$3,$4) ON CONFLICT(scope_id,sha) DO NOTHING")
+            .bind(&w.blob.sha).bind(&w.blob.content).bind(w.blob.content.len() as i64).bind(x.now)
+            .execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO config_snapshots(scope_id,id,project_id,source_id,commit_sha,path,blob_sha,parsed_json,errors,state,created_at) VALUES(axl_current_scope(),$1,NULL,$2,$3,$4,$5,$6,'[]','valid',$7)")
+            .bind(w.snapshot_id).bind(id).bind(&x.commit_sha).bind(&w.path).bind(&w.blob.sha).bind(&w.parsed_json).bind(x.now)
+            .execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO snapshot_files(scope_id,snapshot_id,path,blob_sha) VALUES(axl_current_scope(),$1,$2,$3)")
+            .bind(w.snapshot_id).bind(&w.path).bind(&w.blob.sha)
+            .execute(&mut *tx).await?;
+        let r = if w.refresh {
+            sqlx::query("UPDATE extension_registries SET commit_sha=$2,updated_at=$3 WHERE scope_id = axl_current_scope() AND id=$1 RETURNING id,forge,host,repo,commit_sha,rev,state,created_at,updated_at")
+                .bind(id).bind(&x.commit_sha).bind(x.now)
+                .fetch_one(&mut *tx).await?
+        } else {
+            sqlx::query("INSERT INTO extension_registries(scope_id,id,forge,host,repo,commit_sha,state,created_at,updated_at,rev) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$7,$8) ON CONFLICT(scope_id,forge,host,repo) DO UPDATE SET commit_sha=excluded.commit_sha,state=excluded.state,updated_at=excluded.updated_at,rev=excluded.rev RETURNING id,forge,host,repo,commit_sha,rev,state,created_at,updated_at")
+                .bind(id).bind(&x.forge).bind(&x.host).bind(&x.repo).bind(&x.commit_sha).bind(&x.state).bind(x.now).bind(&x.rev)
+                .fetch_one(&mut *tx).await?
+        };
+        tx.commit().await?;
+        Ok(RegistryReadOutcome::Published(ExtensionRegistry {
+            id: r.try_get("id")?,
+            forge: r.try_get("forge")?,
+            host: r.try_get("host")?,
+            repo: r.try_get("repo")?,
+            commit_sha: r.try_get("commit_sha")?,
+            rev: r.try_get("rev")?,
+            state: r.try_get("state")?,
+            created_at: r.try_get("created_at")?,
+            updated_at: r.try_get("updated_at")?,
+        }))
     }
     pub(super) async fn update_extension_registry(
         &self,

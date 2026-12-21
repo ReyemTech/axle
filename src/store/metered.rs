@@ -4254,14 +4254,13 @@ impl Store for MeteredStore {
         )
         .await
     }
-    async fn config_snapshots_for_source(
+    async fn publish_registry_read(
         &self,
-        source_id: uuid::Uuid,
-        limit: u32,
-    ) -> StoreResult<Vec<ConfigSnapshot>> {
+        read: &RegistryReadWrite,
+    ) -> StoreResult<RegistryReadOutcome> {
         self.timed(
-            "config_snapshots_for_source",
-            self.inner.config_snapshots_for_source(source_id, limit),
+            "publish_registry_read",
+            self.inner.publish_registry_read(read),
         )
         .await
     }

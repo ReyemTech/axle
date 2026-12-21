@@ -262,10 +262,10 @@ store_matrix!(a_failed_re_add_keeps_the_recorded_revision, |store: Arc<
     }));
     let svc = service(paused.clone(), repo.clone()).await;
     let first = svc.add("acme/registry@v1", "owner").await.unwrap();
-    // v2 resolves to the same commit, and to a new one: the registry write fails both times.
+    // v2 resolves to the same commit, and to a new one: the publish fails both times.
     for commit in ['a', 'b'] {
         repo.lock().unwrap().commit = sha(commit);
-        paused.fail_once("put_extension_registry");
+        paused.fail_once("publish_registry_read");
         assert!(svc.add("acme/registry@v2", "owner").await.is_err());
         let listed = svc.list().await.unwrap();
         assert_eq!(
@@ -290,7 +290,7 @@ store_matrix!(
         }));
         let svc = Arc::new(service(paused.clone(), repo.clone()).await);
         // A reads commit a and is held at its registry write ...
-        let mut held = paused.pause_at("put_extension_registry");
+        let mut held = paused.pause_at("publish_registry_read");
         let a = tokio::spawn({
             let svc = svc.clone();
             async move { svc.add("acme/registry", "owner").await }

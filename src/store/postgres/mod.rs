@@ -3026,12 +3026,11 @@ impl Store for PostgresStore {
     ) -> StoreResult<Option<ConfigSnapshot>> {
         PostgresStore::latest_config_snapshot(self, source_id, commit_sha).await
     }
-    async fn config_snapshots_for_source(
+    async fn publish_registry_read(
         &self,
-        source_id: uuid::Uuid,
-        limit: u32,
-    ) -> StoreResult<Vec<ConfigSnapshot>> {
-        PostgresStore::config_snapshots_for_source(self, source_id, limit).await
+        read: &super::RegistryReadWrite,
+    ) -> StoreResult<super::RegistryReadOutcome> {
+        PostgresStore::publish_registry_read(self, read).await
     }
     async fn update_extension_registry(
         &self,
