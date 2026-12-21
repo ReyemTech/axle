@@ -29,6 +29,8 @@ use super::common::{
     transition_in, ts, unsatisfied_in, uuid_of, write_task_rows,
 };
 
+type PreviousTaskEdit = (String, String, String, Option<String>, Option<String>);
+
 pub(super) async fn enqueue_source_lifecycle_in(
     tx: &mut SqliteConnection,
     in_scope: &str,
@@ -1892,7 +1894,7 @@ impl SqliteStore {
     pub(super) async fn edit_task(&self, req: &EditRequest<'_>) -> StoreResult<Option<Task>> {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        let previous: Option<(String, String, String, Option<String>, Option<String>)> =
+        let previous: Option<PreviousTaskEdit> =
             sqlx::query_as("SELECT title, body, docs, eligibility_host, eligibility_harness FROM tasks WHERE scope_id = ?1 AND id = ?2")
                 .bind(in_scope)
                 .bind(req.task.to_string())

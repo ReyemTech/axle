@@ -30,6 +30,14 @@ use super::common::{
     task_lock, task_locked, transition_in, unsatisfied_in, write_task_rows,
 };
 
+type PreviousTaskEdit = (
+    String,
+    String,
+    sqlx::types::Json<Vec<String>>,
+    Option<String>,
+    Option<String>,
+);
+
 pub(super) async fn enqueue_source_lifecycle_in(
     tx: &mut PgConnection,
     task: &Task,
@@ -1759,13 +1767,7 @@ impl PostgresStore {
 
     pub(super) async fn edit_task(&self, req: &EditRequest<'_>) -> StoreResult<Option<Task>> {
         let mut tx = begin(&self.db).await?;
-        let previous: Option<(
-            String,
-            String,
-            sqlx::types::Json<Vec<String>>,
-            Option<String>,
-            Option<String>,
-        )> =
+        let previous: Option<PreviousTaskEdit> =
             sqlx::query_as("SELECT title, body, docs, eligibility_host, eligibility_harness FROM tasks WHERE id = $1 FOR UPDATE")
                 .bind(req.task.as_uuid())
                 .fetch_optional(&mut *tx)
