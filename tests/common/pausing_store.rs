@@ -3704,6 +3704,13 @@ impl Store for PausingStore {
             .approve_extension_config_change(review, replaces)
             .await
     }
+    async fn approve_registry_config_change(
+        &self,
+        review: &RegistryConfigReviewWrite,
+    ) -> StoreResult<()> {
+        self.before("approve_registry_config_change").await;
+        self.inner.approve_registry_config_change(review).await
+    }
     async fn put_extension_registry(
         &self,
         x: &ExtensionRegistryWrite,

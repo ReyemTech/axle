@@ -224,6 +224,7 @@ impl PostgresStore {
         replaces: Uuid,
     ) -> StoreResult<()> {
         let mut tx = self.db.write().await?;
+        super::common::scope_lock(&mut tx, super::common::CONFIG_LOCK).await?;
         let pending: Option<String> = sqlx::query_scalar(
             "SELECT kind FROM pending_changes WHERE scope_id=axl_current_scope() AND id=$1 AND state='open'",
         )
@@ -257,6 +258,69 @@ impl PostgresStore {
             .bind(&review.actor).bind(review.now).bind(review.pending_id).execute(&mut *tx).await?.rows_affected();
         if decided != 1 {
             return Err(StoreError::NotFound("pending extension config change"));
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+    pub(super) async fn approve_registry_config_change(
+        &self,
+        review: &RegistryConfigReviewWrite,
+    ) -> StoreResult<()> {
+        use sqlx::Row;
+        let mut tx = self.db.write().await?;
+        super::common::scope_lock(&mut tx, super::common::CONFIG_LOCK).await?;
+        let pending: Option<String> = sqlx::query_scalar("SELECT kind FROM pending_changes WHERE scope_id=axl_current_scope() AND id=$1 AND state='open'")
+            .bind(review.pending_id).fetch_optional(&mut *tx).await?;
+        if pending.as_deref() != Some("registry_subscription") {
+            return Err(StoreError::NotFound("pending registry config change"));
+        }
+        let s = &review.snapshot;
+        let live: Option<Uuid> = sqlx::query_scalar("SELECT id FROM config_snapshots WHERE scope_id=axl_current_scope() AND state='applied' AND project_id IS NOT DISTINCT FROM $1 AND path=$2 ORDER BY created_at DESC,id DESC LIMIT 1")
+            .bind(s.project_id).bind(&s.path).fetch_optional(&mut *tx).await?;
+        if live != Some(review.replaces) {
+            return Err(StoreError::NotFound("active config snapshot"));
+        }
+        for read in &review.reads {
+            let x = &read.registry;
+            sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext(current_setting('axl.scope_id') || '/' || $2 || '/' || $3 || '/' || $4))")
+                .bind(REGISTRY_LOCK_CLASS).bind(&x.forge).bind(&x.host).bind(&x.repo).execute(&mut *tx).await?;
+            let existing: Option<Uuid> = sqlx::query_scalar("SELECT id FROM extension_registries WHERE scope_id=axl_current_scope() AND forge=$1 AND host=$2 AND repo=$3")
+                .bind(&x.forge).bind(&x.host).bind(&x.repo).fetch_optional(&mut *tx).await?;
+            let id = existing.unwrap_or(x.id);
+            let mut changed = Vec::new();
+            for row in sqlx::query("SELECT parsed_json FROM config_snapshots WHERE scope_id=axl_current_scope() AND source_id=$1 AND state='valid' ORDER BY created_at DESC,id DESC LIMIT $2")
+                .bind(id).bind(i64::from(read.history)).fetch_all(&mut *tx).await? {
+                if let Some(old) = row.try_get::<Option<serde_json::Value>, _>("parsed_json")? { checksums_changed(&old, &read.parsed_json, &mut changed); }
+            }
+            if !changed.is_empty() {
+                return Err(StoreError::Conflict("registry checksum changed".into()));
+            }
+            sqlx::query("INSERT INTO config_blobs(scope_id,sha,content,size,created_at) VALUES(axl_current_scope(),$1,$2,$3,$4) ON CONFLICT(scope_id,sha) DO NOTHING")
+                .bind(&read.blob.sha).bind(&read.blob.content).bind(read.blob.content.len() as i64).bind(x.now).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO config_snapshots(scope_id,id,project_id,source_id,commit_sha,path,blob_sha,parsed_json,errors,state,created_at) VALUES(axl_current_scope(),$1,NULL,$2,$3,$4,$5,$6,'[]','valid',$7)")
+                .bind(read.snapshot_id).bind(id).bind(&x.commit_sha).bind(&read.path).bind(&read.blob.sha).bind(&read.parsed_json).bind(x.now).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO snapshot_files(scope_id,snapshot_id,path,blob_sha) VALUES(axl_current_scope(),$1,$2,$3)")
+                .bind(read.snapshot_id).bind(&read.path).bind(&read.blob.sha).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO extension_registries(scope_id,id,forge,host,repo,commit_sha,state,created_at,updated_at,rev) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,'active',$6,$6,$7) ON CONFLICT(scope_id,forge,host,repo) DO UPDATE SET commit_sha=excluded.commit_sha,state='active',updated_at=excluded.updated_at,rev=excluded.rev")
+                .bind(id).bind(&x.forge).bind(&x.host).bind(&x.repo).bind(&x.commit_sha).bind(x.now).bind(&x.rev).execute(&mut *tx).await?;
+        }
+        for id in &review.removals {
+            sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext(current_setting('axl.scope_id') || '/' || forge || '/' || host || '/' || repo)) FROM extension_registries WHERE scope_id=axl_current_scope() AND id=$2")
+                .bind(REGISTRY_LOCK_CLASS).bind(id).fetch_optional(&mut *tx).await?;
+            sqlx::query("UPDATE extension_registries SET state='removed',updated_at=$2 WHERE scope_id=axl_current_scope() AND id=$1 AND state <> 'removed'")
+                .bind(id).bind(review.now).execute(&mut *tx).await?;
+        }
+        sqlx::query("INSERT INTO config_snapshots(scope_id,id,project_id,source_id,commit_sha,path,blob_sha,parsed_json,errors,state,created_at) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$8,'applied',$9)")
+            .bind(s.id).bind(s.project_id).bind(s.source_id).bind(&s.commit_sha).bind(&s.path).bind(&s.blob_sha).bind(&s.parsed_json).bind(&s.errors).bind(s.created_at).execute(&mut *tx).await?;
+        if let Some(blob) = &s.blob_sha {
+            sqlx::query("INSERT INTO snapshot_files(scope_id,snapshot_id,path,blob_sha) VALUES(axl_current_scope(),$1,$2,$3) ON CONFLICT(scope_id,snapshot_id,path) DO NOTHING").bind(s.id).bind(&s.path).bind(blob).execute(&mut *tx).await?;
+        }
+        for audit in &review.audits {
+            sqlx::query("INSERT INTO extension_audit(scope_id,id,project_id,registry_id,extension_name,action,outcome,actor,created_at) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$8)").bind(audit.id).bind(audit.project_id).bind(audit.registry_id).bind(&audit.extension_name).bind(&audit.action).bind(&audit.outcome).bind(&audit.actor).bind(audit.created_at).execute(&mut *tx).await?;
+        }
+        let done = sqlx::query("UPDATE pending_changes SET state='approved',decided_by=$1,decided_at=$2 WHERE scope_id=axl_current_scope() AND id=$3 AND state='open'").bind(&review.actor).bind(review.now).bind(review.pending_id).execute(&mut *tx).await?.rows_affected();
+        if done != 1 {
+            return Err(StoreError::NotFound("pending registry config change"));
         }
         tx.commit().await?;
         Ok(())

@@ -16,7 +16,7 @@ use super::{
 use crate::http::{AppState, registry_admin};
 use crate::store::{
     ConfigSnapshotWrite, ExtensionApprovalWrite, ExtensionAuditWrite, ExtensionConfigReviewWrite,
-    PendingChange,
+    PendingChange, RegistryConfigReviewWrite,
 };
 
 #[derive(Debug)]
@@ -452,6 +452,7 @@ pub(super) async fn review_pending(
             return Ok(Redirect::to("/ui/engine/registry").into_response());
         }
         apply_registry_config_change(&state, &pending).await?;
+        return Ok(Redirect::to("/ui/engine/registry").into_response());
     }
     state
         .store
@@ -484,22 +485,24 @@ async fn apply_extension_config_change_atomic(
         .from_value
         .as_ref()
         .and_then(serde_json::Value::as_object);
-    let names = |value: Option<&serde_json::Value>| {
+    let names = |value: Option<&serde_json::Value>| -> Vec<String> {
         value
             .and_then(serde_json::Value::as_array)
             .into_iter()
             .flatten()
             .filter_map(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .collect()
     };
     let mut actions = BTreeMap::<String, bool>::new();
     for name in names(target.get("enable")) {
-        actions.insert(name.to_string(), true);
+        actions.insert(name, true);
     }
     for name in names(target.get("disable")) {
-        actions.insert(name.to_string(), false);
+        actions.insert(name, false);
     }
     for name in names(previous.and_then(|old| old.get("enable"))) {
-        actions.entry(name.to_string()).or_insert(false);
+        actions.entry(name).or_insert(false);
     }
     let layer = change
         .subject
@@ -568,16 +571,40 @@ async fn apply_extension_config_change_atomic(
         let existing = state.store.extension_approvals(project_id).await?;
         for (name, enabled) in &actions {
             let (registry, entry) = entries[name];
+            if !enabled {
+                for old in existing.iter().filter(|approval| {
+                    approval.registry_id == registry.id && approval.name == *name
+                }) {
+                    approval_writes.push(ExtensionApprovalWrite {
+                        project_id,
+                        registry_id: registry.id,
+                        name: old.name.clone(),
+                        version: old.version.clone(),
+                        checksum: old.checksum.clone(),
+                        permissions: old.permissions.clone(),
+                        mode: old.mode.clone(),
+                        state: "disabled".into(),
+                        now,
+                    });
+                    audit_writes.push(ExtensionAuditWrite {
+                        id: Uuid::now_v7(),
+                        project_id: Some(project_id),
+                        registry_id: Some(registry.id),
+                        extension_name: Some(old.name.clone()),
+                        action: "extension.disabled_from_config".into(),
+                        outcome: Some("ok".into()),
+                        actor: Some("owner".into()),
+                        created_at: now,
+                    });
+                }
+                continue;
+            }
             let old = existing.iter().find(|approval| {
                 approval.registry_id == registry.id
                     && approval.name == *name
                     && approval.version == entry.version
                     && approval.checksum == entry.checksum
             });
-            if !enabled && old.is_none() {
-                continue;
-            }
-            let state_value = if *enabled { "enabled" } else { "disabled" };
             approval_writes.push(ExtensionApprovalWrite {
                 project_id,
                 registry_id: registry.id,
@@ -586,7 +613,7 @@ async fn apply_extension_config_change_atomic(
                 checksum: entry.checksum.clone(),
                 permissions: serde_json::json!(entry.permissions),
                 mode: old.map_or_else(|| "shadow".into(), |approval| approval.mode.clone()),
-                state: state_value.into(),
+                state: "enabled".into(),
                 now,
             });
             audit_writes.push(ExtensionAuditWrite {
@@ -594,11 +621,7 @@ async fn apply_extension_config_change_atomic(
                 project_id: Some(project_id),
                 registry_id: Some(registry.id),
                 extension_name: Some(entry.name.clone()),
-                action: if *enabled {
-                    "extension.approved_from_config".into()
-                } else {
-                    "extension.disabled_from_config".into()
-                },
+                action: "extension.approved_from_config".into(),
                 outcome: Some("ok".into()),
                 actor: Some("owner".into()),
                 created_at: now,
@@ -717,6 +740,7 @@ async fn apply_registry_config_change(state: &AppState, change: &PendingChange) 
         .collect::<UiResult<_>>()?;
     let service = registry_admin::service(state);
     let mut desired = Vec::new();
+    let mut reads = Vec::new();
     for sub in subscriptions {
         let repo = sub
             .get("repo")
@@ -731,28 +755,50 @@ async fn apply_registry_config_change(state: &AppState, change: &PendingChange) 
         let repo = crate::service::registry::parse_spec(repo)
             .map(|(repo, _)| repo.to_string())
             .map_err(|e| UiError::Invalid(e.to_string()))?;
-        service
-            .add(&format!("{repo}@{rev}"), "owner")
+        let read = service
+            .prepare_config_subscription(&format!("{repo}@{rev}"))
             .await
             .map_err(|e| UiError::Invalid(e.to_string()))?;
         desired.push(repo);
+        reads.push(read);
     }
-    for existing in service
-        .list()
-        .await
-        .map_err(|e| UiError::Internal(e.to_string()))?
+    let existing = state.store.list_extension_registries().await?;
+    let mut removals = Vec::new();
+    let mut audits = Vec::new();
+    for registry in existing
+        .iter()
+        .filter(|registry| registry.state != "removed")
     {
-        let existing_repo = crate::service::registry::parse_spec(&existing.repo)
+        let existing_repo = crate::service::registry::parse_spec(&registry.repo)
             .map(|(repo, _)| repo.to_string())
             .map_err(|e| UiError::Invalid(e.to_string()))?;
         if previous_repos.iter().any(|repo| repo == &existing_repo)
             && !desired.iter().any(|repo| repo == &existing_repo)
         {
-            service
-                .remove(&existing_repo, "owner")
-                .await
-                .map_err(|e| UiError::Invalid(e.to_string()))?;
+            removals.push(registry.id);
+            audits.push(ExtensionAuditWrite {
+                id: Uuid::now_v7(),
+                project_id: None,
+                registry_id: Some(registry.id),
+                extension_name: None,
+                action: "registry.removed_from_config".into(),
+                outcome: Some("ok".into()),
+                actor: Some("owner".into()),
+                created_at: state.clock.now(),
+            });
         }
+    }
+    for read in &reads {
+        audits.push(ExtensionAuditWrite {
+            id: Uuid::now_v7(),
+            project_id: None,
+            registry_id: Some(read.registry.id),
+            extension_name: None,
+            action: "registry.added_from_config".into(),
+            outcome: Some("ok".into()),
+            actor: Some("owner".into()),
+            created_at: state.clock.now(),
+        });
     }
     let mut parsed = snapshot
         .parsed_json
@@ -776,10 +822,21 @@ async fn apply_registry_config_change(state: &AppState, change: &PendingChange) 
     };
     state
         .store
-        .apply_config_snapshot(&write, Some(snapshot.id), None, &[])
-        .await?
-        .ok_or_else(|| {
-            UiError::Conflict("The config snapshot changed before approval was applied.".into())
+        .approve_registry_config_change(&RegistryConfigReviewWrite {
+            pending_id: change.id,
+            actor: "owner".into(),
+            now: state.clock.now(),
+            snapshot: write,
+            replaces: snapshot.id,
+            reads,
+            removals,
+            audits,
+        })
+        .await
+        .map_err(|error| {
+            UiError::Conflict(format!(
+                "The config proposal could not be applied atomically: {error}"
+            ))
         })?;
     Ok(())
 }

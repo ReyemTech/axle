@@ -136,6 +136,8 @@ pub enum StoreError {
     NotFound(&'static str),
     #[error("database error: {0}")]
     Database(#[from] sqlx::Error),
+    #[error("conflict: {0}")]
+    Conflict(String),
     #[error("migration failed: {0}")]
     Migrate(#[from] sqlx::migrate::MigrateError),
     /// `Store::cluster_lock` could not take its locks within the wait it allows: another
@@ -2989,6 +2991,10 @@ pub trait Store: Send + Sync {
         &self,
         review: &ExtensionConfigReviewWrite,
         replaces: uuid::Uuid,
+    ) -> StoreResult<()>;
+    async fn approve_registry_config_change(
+        &self,
+        review: &RegistryConfigReviewWrite,
     ) -> StoreResult<()>;
     async fn put_extension_registry(
         &self,

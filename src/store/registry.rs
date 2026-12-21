@@ -145,7 +145,7 @@ pub struct ExtensionConfigReviewWrite {
     pub audits: Vec<ExtensionAuditWrite>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct ExtensionAudit {
     pub id: Uuid,
     pub project_id: Option<Uuid>,
@@ -174,6 +174,19 @@ pub struct RegistryReadWrite {
     pub parsed_json: serde_json::Value,
     /// How many earlier `valid` reads of the registry the entries are checked against.
     pub history: u32,
+}
+
+/// Applies a reviewed config subscription change and decides its pending row atomically.
+#[derive(Debug, Clone)]
+pub struct RegistryConfigReviewWrite {
+    pub pending_id: Uuid,
+    pub actor: String,
+    pub now: OffsetDateTime,
+    pub snapshot: ConfigSnapshotWrite,
+    pub replaces: Uuid,
+    pub reads: Vec<RegistryReadWrite>,
+    pub removals: Vec<Uuid>,
+    pub audits: Vec<ExtensionAuditWrite>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

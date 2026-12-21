@@ -409,6 +409,52 @@ impl RegistryService {
         self.read(&repo, rev, existing, false, actor).await
     }
 
+    /// Reads and validates a pinned subscription without publishing it. Config review uses
+    /// this to finish every remote read before the pending proposal is transactionally applied.
+    pub async fn prepare_config_subscription(
+        &self,
+        spec: &str,
+    ) -> Result<RegistryReadWrite, RegistryError> {
+        let (repo, rev) = parse_spec(spec)?;
+        let existing = self.find(&repo).await?;
+        let commit = crate::delivery::github::registry::resolve_commit(
+            self.forge.transport(),
+            &repo,
+            rev.as_deref(),
+        )
+        .await?;
+        let file = self
+            .forge
+            .read_file_at(&repo, &commit, MANIFEST, MAX_MANIFEST_BYTES)
+            .await?;
+        let parsed = Parsed {
+            entries: parse_index(&file.bytes)?,
+        };
+        let now = self.clock.now();
+        Ok(RegistryReadWrite {
+            registry: ExtensionRegistryWrite {
+                id: existing.map(|row| row.id).unwrap_or_else(Uuid::new_v4),
+                forge: "github".into(),
+                host: self.forge.host().to_string(),
+                repo: repo.to_string(),
+                commit_sha: Some(commit),
+                rev,
+                state: "active".into(),
+                now,
+            },
+            refresh: false,
+            blob: ConfigBlobWrite {
+                sha: format!("sha256:{}", sha256_hex(&file.bytes)),
+                content: file.bytes,
+                created_at: now,
+            },
+            snapshot_id: Uuid::now_v7(),
+            path: MANIFEST.into(),
+            parsed_json: serde_json::to_value(parsed).unwrap_or_default(),
+            history: HISTORY_READS,
+        })
+    }
+
     /// Reads a subscribed registry again at the revision it was added at.
     pub async fn refresh(&self, spec: &str, actor: &str) -> Result<RegistryView, RegistryError> {
         let current = self.live(spec).await?;
