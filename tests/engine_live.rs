@@ -135,6 +135,7 @@ fn kind(rule: &str) -> ActionKind {
             failed_lower_pr: None,
             failed_jobs: vec![],
             failed_test: None,
+            run_url: None,
         },
         _ => ActionKind::Custom {
             kind: CUSTOM.into(),

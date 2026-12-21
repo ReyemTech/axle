@@ -2549,6 +2549,8 @@ store_matrix!(
                 head_sha: Some("aaaa1111".into()),
                 failed_jobs: vec![],
                 failed_test: None,
+                group_sha: None,
+                run_url: None,
             }),
         });
         stored(removed.clone()).await;

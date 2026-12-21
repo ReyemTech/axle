@@ -714,6 +714,11 @@ pub fn gate(p: &GateInput, ctx: &RuleContext) -> Gate {
                 "GitHub shows PR #{n} blocked; only a merge queue may hold it then"
             ))
         }),
+        MergeState::Unknown => {
+            return fail(format!(
+                "GitHub is still computing whether PR #{n} can merge"
+            ));
+        }
         other => return fail(format!("PR #{n} is {} on GitHub", other.as_str())),
     };
     // A carried review is named in the decision, so the audit says why no round was spent.
@@ -1570,6 +1575,8 @@ mod tests {
                 head_sha: Some(head(7)),
                 failed_jobs: vec![],
                 failed_test: None,
+                group_sha: None,
+                run_url: None,
             }),
         });
         fails(
@@ -1621,6 +1628,8 @@ mod tests {
                 head_sha: Some(old.into()),
                 failed_jobs: vec![],
                 failed_test: None,
+                group_sha: None,
+                run_url: None,
             }),
         });
         // The author rebases onto main: a new head, the same patch.
@@ -2690,6 +2699,8 @@ mod tests {
                 head_sha: Some(head(1)),
                 failed_jobs: vec![],
                 failed_test: None,
+                group_sha: None,
+                run_url: None,
             }),
         });
         // A removal that was not Axle's: held.
@@ -3058,6 +3069,8 @@ mod tests {
                     head_sha: Some(head(1)),
                     failed_jobs: vec![],
                     failed_test: None,
+                    group_sha: None,
+                    run_url: None,
                 }),
             });
             s

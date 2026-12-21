@@ -105,6 +105,22 @@ async fn a_queued_pr_carries_its_entry() {
     assert_eq!(s.dequeued(), None);
 }
 
+/// A removal of PR #7 (head `aaa111`) whose merge group was `ggg222`, with `last_push`
+/// as the PR's latest removal, force push or commit.
+fn removed_pr(reason: &str, last_push: Value) -> StubResponse {
+    one_pr(json!({
+        "mergeQueueEntry": null,
+        "queueEvents": {"nodes": [{"__typename": "RemovedFromMergeQueueEvent",
+            "id": "RFMQE_kwDOA9", "createdAt": "2026-12-09T11:30:00Z",
+            "reason": reason, "beforeCommit": {"oid": "ggg222"}}]},
+        "lastPush": {"nodes": [last_push]}
+    }))
+}
+
+fn no_push_since() -> Value {
+    json!({"__typename": "RemovedFromMergeQueueEvent", "id": "RFMQE_kwDOA9"})
+}
+
 #[tokio::test]
 async fn a_removed_pr_carries_its_latest_removal() {
     let stub = GithubStub::start().await;
@@ -112,12 +128,7 @@ async fn a_removed_pr_carries_its_latest_removal() {
         "POST",
         "/graphql",
         MQ,
-        vec![one_pr(json!({
-            "mergeQueueEntry": null,
-            "queueEvents": {"nodes": [{"__typename": "RemovedFromMergeQueueEvent",
-                "id": "RFMQE_kwDOA9", "createdAt": "2026-12-09T11:30:00Z",
-                "reason": "CI_FAILURE", "beforeCommit": {"oid": "aaa111"}}]}
-        }))],
+        vec![removed_pr("MERGE_CONFLICT", no_push_since())],
     );
     let f = forge(&stub, Arc::new(TestClock::new(T0)));
     let mut s = f
@@ -132,12 +143,106 @@ async fn a_removed_pr_carries_its_latest_removal() {
         Some(&QueueRemoval {
             id: "RFMQE_kwDOA9".into(),
             at: datetime!(2026-12-09 11:30 UTC),
-            reason: Some("CI_FAILURE".into()),
+            reason: Some("MERGE_CONFLICT".into()),
             head_sha: Some("aaa111".into()),
+            group_sha: Some("ggg222".into()),
             failed_jobs: vec![],
             failed_test: None,
+            run_url: None,
         })
     );
+}
+
+#[tokio::test]
+async fn a_failed_checks_removal_keeps_the_pr_head() {
+    let stub = GithubStub::start().await;
+    stub.on_body(
+        "POST",
+        "/graphql",
+        MQ,
+        vec![removed_pr("failed_checks", no_push_since())],
+    );
+    let f = forge(&stub, Arc::new(TestClock::new(T0)));
+    let s = f
+        .observe_one(&forge_repo(&stub), 7, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let removed = s.merge_queue.unwrap().removed.expect("removed");
+    // The PR's head, not the merge-group commit GitHub names in `beforeCommit`.
+    assert_eq!(removed.head_sha.as_deref(), Some("aaa111"));
+    assert_eq!(removed.group_sha.as_deref(), Some("ggg222"));
+}
+
+#[tokio::test]
+async fn failed_checks_reads_jobs_from_the_group_commit() {
+    let stub = GithubStub::start().await;
+    stub.on_body(
+        "POST",
+        "/graphql",
+        MQ,
+        vec![removed_pr("failed_checks", no_push_since())],
+    );
+    let run = "https://github.com/acme/web/actions/runs/50723073657";
+    stub.on_body(
+        "POST",
+        "/graphql",
+        "object(oid:$sha)",
+        vec![StubResponse::ok(json!({"data": {"repository": {"object": {
+            "statusCheckRollup": {"contexts": {"nodes": [
+                {"__typename": "CheckRun", "name": "lint", "conclusion": "FAILURE",
+                    "checkSuite": {"workflowRun": {"url": run}}},
+                {"__typename": "CheckRun", "name": "test", "conclusion": "SUCCESS",
+                    "checkSuite": {"workflowRun": {"url": run}}},
+                {"__typename": "CheckRun", "name": "msrv", "conclusion": "FAILURE",
+                    "checkSuite": {"workflowRun": {"url": run}}}
+            ]}}
+        }}}}))],
+    );
+    let f = forge(&stub, Arc::new(TestClock::new(T0)));
+    let s = f
+        .observe_one(&forge_repo(&stub), 7, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let removed = s.merge_queue.unwrap().removed.expect("removed");
+    assert_eq!(removed.reason.as_deref(), Some("failed_checks"));
+    assert_eq!(removed.failed_jobs, vec!["lint", "msrv"]);
+    assert_eq!(removed.run_url.as_deref(), Some(run));
+    let checks = bodies(&stub)
+        .into_iter()
+        .find(|b| b.contains("object(oid:$sha)"))
+        .expect("the group commit's checks were read");
+    assert!(checks.contains("ggg222"), "{checks}");
+}
+
+#[tokio::test]
+async fn a_push_after_removal_drops_it() {
+    for push in [
+        json!({"__typename": "HeadRefForcePushedEvent"}),
+        json!({"__typename": "PullRequestCommit"}),
+    ] {
+        let stub = GithubStub::start().await;
+        stub.on_body(
+            "POST",
+            "/graphql",
+            MQ,
+            vec![removed_pr("failed_checks", push.clone())],
+        );
+        let f = forge(&stub, Arc::new(TestClock::new(T0)));
+        let mut s = f
+            .observe_one(&forge_repo(&stub), 7, None)
+            .await
+            .unwrap()
+            .unwrap();
+        s.change.state = CrState::Open;
+        assert_eq!(s.merge_queue.as_ref().unwrap().removed, None, "{push}");
+        assert_eq!(s.dequeued(), None, "{push}");
+        assert!(
+            !bodies(&stub).iter().any(|b| b.contains("object(oid:$sha)")),
+            "a dropped removal reads no checks"
+        );
+    }
 }
 
 #[tokio::test]

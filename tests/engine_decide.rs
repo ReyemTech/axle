@@ -2371,6 +2371,8 @@ store_matrix!(
                 head_sha: Some("aaaaaaaa1".into()),
                 failed_jobs: vec![],
                 failed_test: None,
+                group_sha: None,
+                run_url: None,
             }),
         });
         store_snapshot(&store, &read).await;
@@ -2378,6 +2380,143 @@ store_matrix!(
         pass(&store, &clock).run().await;
         let (kind, reason) = latest(&store, "dequeue_note").await;
         assert_eq!(kind, DecisionKind::Action, "{reason}");
+    }
+);
+
+// GitHub removed PR #9 from its merge queue because the merge group's checks failed: the
+// claimed task's owner gets one note naming the reason, the failed jobs and the run.
+store_matrix!(failed_checks_dequeue_notes_run_and_jobs, |store: Arc<
+    dyn Store,
+>| async move {
+    use axle::delivery::engine::merge_queue::{MergeQueueView, QueueRemoval};
+    use axle::delivery::engine::perform::ServicePerformer;
+    use axle::delivery::engine::registry::ActionHandlers;
+    let clock = Arc::new(TestClock::new(T0));
+    let (task, _, _, delivery) = linked_with(&store, &clock).await;
+    // Axle's PR row at the head the removal names: the live note checks it.
+    store
+        .update_pr_snapshot(
+            &axle::store::PrSnapshot {
+                repo: "acme/web".into(),
+                number: 9,
+                state: axle::domain::PrState::Open,
+                title: "t".into(),
+                head_ref: "feat".into(),
+                head_sha: "aaaaaaaa1".into(),
+                base_ref: "main".into(),
+                default_branch: Some("main".into()),
+                merged_at: None,
+                merge_commit_sha: None,
+                mergeable: Some("clean".into()),
+                opened_at: None,
+            },
+            T0,
+        )
+        .await
+        .unwrap();
+    let run = "https://github.com/acme/web/actions/runs/50723073657";
+    let mut s = snapshot("passing");
+    s.merge_queue = Some(MergeQueueView {
+        entry: None,
+        removed: Some(QueueRemoval {
+            id: "RFMQE_673".into(),
+            at: T0,
+            reason: Some("failed_checks".into()),
+            head_sha: Some("aaaaaaaa1".into()),
+            group_sha: Some("083044e".into()),
+            failed_jobs: vec!["lint".into(), "msrv".into()],
+            failed_test: None,
+            run_url: Some(run.into()),
+        }),
+    });
+    store_snapshot(&store, &s).await;
+    let performer = Arc::new(ServicePerformer::new(
+        Arc::new(delivery),
+        None,
+        Arc::new(ActionHandlers::new()),
+    ));
+    clock.advance(Duration::minutes(1));
+    pass(&store, &clock)
+        .with_live(performer.clone())
+        .run()
+        .await;
+    let (kind, reason) = latest(&store, "dequeue_note").await;
+    assert_eq!(kind, DecisionKind::Action, "{reason}");
+    // Decided again: no second note.
+    clock.advance(Duration::minutes(1));
+    pass(&store, &clock)
+        .with_live(performer.clone())
+        .run()
+        .await;
+    let notes: Vec<_> = store
+        .task_thread(task)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.subject.as_deref() == Some("PR #9 removed from the merge queue"))
+        .collect();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let body = &notes[0].body;
+    assert!(body.contains("removed from its merge queue"), "{body}");
+    assert!(body.contains("GitHub's reason: failed_checks."), "{body}");
+    assert!(
+        body.contains("Failed merge-group jobs: lint, msrv."),
+        "{body}"
+    );
+    assert!(body.contains(&format!("Merge-group run: {run}.")), "{body}");
+});
+
+// The auto-merge gate names a removal at the PR's head (whatever the reason), and an
+// unknown merge state as GitHub still computing it, never "unknown on GitHub".
+store_matrix_raw!(
+    auto_merge_names_dequeue_not_unknown,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        use crate::engine_auto_merge as am;
+        use axle::delivery::engine::merge_queue::{MergeQueueView, QueueRemoval};
+        use axle::delivery::engine::model::MergeState;
+        let clock = Arc::new(TestClock::new(am::T0));
+        let (project, _) = am::stacked(&store, &raw, &clock, &[9]).await;
+        am::shadow_on(&store, am::T0, project).await;
+        let mut s = am::snapshot(9, "feat-a", "main", "aaaaaaaa1");
+        s.change.merge_state = MergeState::Unknown;
+        am::store_snapshot(&store, &s).await;
+        am::pass(&store, &clock).run().await;
+        let row = am::newest(&store, 9).await;
+        assert!(
+            row.reason
+                .contains("GitHub is still computing whether PR #9 can merge"),
+            "{}",
+            row.reason
+        );
+        clock.advance(Duration::minutes(1));
+        s.taken_at = am::T0 + Duration::minutes(1);
+        s.merge_queue = Some(MergeQueueView {
+            entry: None,
+            removed: Some(QueueRemoval {
+                id: "RFMQE_673".into(),
+                at: am::T0,
+                reason: Some("failed_checks".into()),
+                head_sha: Some("aaaaaaaa1".into()),
+                group_sha: Some("083044e".into()),
+                failed_jobs: vec![],
+                failed_test: None,
+                run_url: None,
+            }),
+        });
+        am::store_snapshot(&store, &s).await;
+        am::pass(&store, &clock).run().await;
+        let row = am::newest(&store, 9).await;
+        assert!(
+            row.reason
+                .contains("PR #9 was removed from the merge queue at this head"),
+            "{}",
+            row.reason
+        );
+        assert!(
+            !row.reason.contains("is unknown on GitHub"),
+            "{}",
+            row.reason
+        );
     }
 );
 

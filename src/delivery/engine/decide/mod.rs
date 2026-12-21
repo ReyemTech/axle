@@ -168,6 +168,8 @@ pub enum ActionKind {
         failed_jobs: Vec<String>,
         /// A failed test/panic line from the check-run summary, when available.
         failed_test: Option<String>,
+        /// The merge-group Actions run of the first failing job, when available.
+        run_url: Option<String>,
     },
     /// No note and no wake: every check failing on the PR's head also fails on `branch`'s
     /// head `main_sha` ("main is red"). Leaves a hold mark on the PR's head.
@@ -352,6 +354,8 @@ struct NoteDequeuedDetail {
     failed_jobs: Vec<String>,
     #[serde(default)]
     failed_test: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run_url: Option<String>,
 }
 
 /// The built-in action-kind words; a custom kind may not reuse one.
@@ -564,12 +568,14 @@ impl ActionKind {
                 failed_lower_pr,
                 failed_jobs,
                 failed_test,
+                run_url,
             } => serde_json::to_value(NoteDequeuedDetail {
                 reason: reason.clone(),
                 at: *at,
                 failed_lower_pr: *failed_lower_pr,
                 failed_jobs: failed_jobs.clone(),
                 failed_test: failed_test.clone(),
+                run_url: run_url.clone(),
             })
             .expect("the dequeue action detail serializes"),
             Self::HoldCiMainRed {
@@ -1593,6 +1599,7 @@ pub(crate) mod tests {
         assert_eq!(detail.failed_lower_pr, None);
         assert!(detail.failed_jobs.is_empty());
         assert_eq!(detail.failed_test, None);
+        assert_eq!(detail.run_url, None);
     }
 
     #[test]
@@ -1697,6 +1704,8 @@ pub(crate) mod tests {
             head_sha: Some(head.clone()),
             failed_jobs: vec![],
             failed_test: None,
+            group_sha: None,
+            run_url: None,
         };
         let thread = Thread {
             resolved: false,

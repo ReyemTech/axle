@@ -178,11 +178,19 @@ pub fn rule(s: &PrSnapshot, ctx: &RuleContext, now: time::OffsetDateTime) -> Dec
     let attribution = failed_lower_pr
         .map(|number| format!("; lower PR #{number} failed merge-group checks"))
         .unwrap_or_default();
+    let run_url = removed
+        .run_url
+        .as_deref()
+        .map(|url| defuse(&cap_chars(url, 300)));
+    let run_detail = run_url
+        .as_deref()
+        .map(|url| format!("; merge-group run: {url}"))
+        .unwrap_or_default();
     Decision::Act(Action {
         rule: RuleId::DEQUEUE_NOTE,
         idempotency_key: format!("dequeue_note:{}@{}", pr_label(s), removed.id),
         reason: format!(
-            "removed from the merge queue at head {}: {words}{job_detail}{test_detail}{attribution}",
+            "removed from the merge queue at head {}: {words}{job_detail}{test_detail}{run_detail}{attribution}",
             short(head)
         ),
         kind: ActionKind::NoteDequeued {
@@ -191,6 +199,7 @@ pub fn rule(s: &PrSnapshot, ctx: &RuleContext, now: time::OffsetDateTime) -> Dec
             failed_lower_pr,
             failed_jobs,
             failed_test,
+            run_url,
         },
     })
 }
@@ -270,6 +279,8 @@ mod tests {
             head_sha: Some("aaaaaaaa1".into()),
             failed_jobs: vec![],
             failed_test: None,
+            group_sha: None,
+            run_url: None,
         }
     }
 
@@ -377,6 +388,7 @@ mod tests {
                 failed_lower_pr: None,
                 failed_jobs: vec![],
                 failed_test: None,
+                run_url: None,
             }
         );
         assert!(a.reason.contains("merge conflict"), "{}", a.reason);
@@ -511,6 +523,7 @@ mod tests {
                 failed_lower_pr: Some(6),
                 failed_jobs: vec![],
                 failed_test: None,
+                run_url: None,
             }
         );
         assert!(a.reason.contains("lower PR #6 failed merge-group checks"));
@@ -716,6 +729,13 @@ mod tests {
             .as_mut()
             .unwrap()
             .failed_test = Some("test example::fails ... FAILED".into());
+        s.merge_queue
+            .as_mut()
+            .unwrap()
+            .removed
+            .as_mut()
+            .unwrap()
+            .run_url = Some("https://github.com/acme/web/actions/runs/7".into());
         let a = act(rule(&s, &ctx(TaskStatus::Delivering), NOW));
         assert!(
             a.reason
@@ -725,14 +745,23 @@ mod tests {
             a.reason
                 .contains("first failed test/panic: test example::fails ... FAILED")
         );
+        assert!(
+            a.reason
+                .contains("merge-group run: https://github.com/acme/web/actions/runs/7")
+        );
         let ActionKind::NoteDequeued {
             failed_jobs,
             failed_test,
+            run_url,
             ..
         } = a.kind
         else {
             panic!("{:?}", a.kind);
         };
+        assert_eq!(
+            run_url.as_deref(),
+            Some("https://github.com/acme/web/actions/runs/7")
+        );
         assert_eq!(failed_jobs, ["test (1/4)", "sqlite_scope_lint"]);
         assert_eq!(
             failed_test.as_deref(),

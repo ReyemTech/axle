@@ -1223,7 +1223,7 @@ sends nothing. Once those decisions look right, set it to `on`. `delivery.auto_m
 **The gates**, checked on every pass for each PR, the first failing one being the reason:
 `delivery.auto_merge` is not off and nothing pauses it; the task is `delivering` with no open
 subtasks; the PR is open, not a draft, at the head Axle's row shows and not removed from the
-merge queue at that head; the configured reviewer (`review.reviewer_login`) has a clean round
+merge queue at that head (for any reason GitHub gives); the configured reviewer (`review.reviewer_login`) has a clean round
 on that head, or one [carried](#review-rounds-and-findings) to it by a rebase-only push (the
 same patch), and the PR is otherwise
 clean (no unresolved threads, whatever head they were raised on: a clean round on a newer
@@ -1232,7 +1232,8 @@ head does not settle an older thread; no change request, no unanswered request);
 `delivery.auto_merge_tiers` with the presets it names merged in (a renamed file counts with both paths, an incomplete file list is
 high risk); it is not a release PR (`release-plz-*`) unless
 `delivery.auto_merge_release_prs`; and GitHub's merge state is clean, or blocked only because
-the base has a merge queue. A high-risk PR stops at gate 6 until you approve its current
+the base has a merge queue. While GitHub has not computed the merge state yet (`unknown`), the
+PR waits with "GitHub is still computing whether PR #N can merge". A high-risk PR stops at gate 6 until you approve its current
 head on the task page. That approval is scoped to its changed files and declared task paths;
 a follow-up push within `delivery.approval_max_growth` (or the 20-line floor) keeps it, while
 an out-of-scope or larger change asks for approval again. You can withdraw an approval there
@@ -1433,7 +1434,11 @@ the PR's snapshot:
   in words: waiting, awaiting checks, ready to merge, cannot merge, locked). An entry read
   at an earlier head is not shown: a push takes a PR out of the queue.
 - **dequeued**: the open PR is out of the queue and its latest queue event is a removal,
-  with GitHub's reason and the head it was removed at.
+  with GitHub's reason and the head it was removed at. GitHub's removal names only the
+  merge-group commit it tested, so the engine also reads the PR's latest removal, force push
+  or commit: when that is the removal itself, the PR's current head is the head it was
+  removed at; when a push came after it, the removal no longer applies and the PR does not
+  count as dequeued.
 
 While a PR is queued the engine sends no review requests (nor the note asking the owner to
 request one, nor the cap comment) and no rebase or restack nudges (`conflict_note`, the
@@ -1447,10 +1452,12 @@ conflict: rebase, never merge the base in) and push; with auto-merge on, Axle qu
 again once the new head passes the gates, otherwise the owner decides. GitHub's removal
 event does not say who removed a PR by hand, so the comment does not name them. The comment follows the note; when it fails, the note and wake
 still stand and Engine Activity names the failure (`the PR comment failed (<class>)`); a
-retried attempt that finds the note already posted posts no comment. For a failed-check removal, Axle also looks for
-the matching synthetic merge-group ref and names its failed check runs when GitHub exposes
-them. If a check's output summary includes a failed-test or panic line, Axle includes its
-first such line. When GitHub reports a stack invalidation and a lower PR in the same task or forge
+retried attempt that finds the note already posted posts no comment. For a failed-check removal (`failed_checks` or
+`CI_FAILURE`, in any case), Axle also reads the check runs of the merge-group commit the queue
+tested (GitHub deletes the `gh-readonly-queue/…` branch, not the commit) and names up to five
+failed jobs and the merge-group Actions run of the first, for example "Failed merge-group
+jobs: lint, msrv. Merge-group run: https://github.com/…/actions/runs/…". If a check's output
+summary includes a failed-test or panic line, Axle includes its first such line. When GitHub reports a stack invalidation and a lower PR in the same task or forge
 stack has a recorded failed-check removal, the note and Engine Activity identify that lower
 PR as the cause.
 
@@ -1540,7 +1547,7 @@ for a task that just left the in-flight set (done, or at its last stage):
 | `review_round` | Codex has a round and the head is unreviewed with no review carried forward from its newest round, every thread is settled and no request is pending (a request lapses after 30 minutes); this includes a changed head after a clean round. A same-head review or same-patch rebase/restack needs no new round. Or Codex has no round yet and replied without reviewing, or posted nothing within `review.first_round_wait` | comments `review.request_message` with Axle's attribution line (with a write credential, or your token under `review.request_as = pat`), or tells the owner to (without one); at `review.max_rounds`, the cap note |
 | `stack_retarget` | the PR's stacked parent merged (a chain of merged parents is followed to the first branch still open) | retargets the PR (with `delivery.retarget_stacked` and a write credential), or tells the owner the `gh pr edit` command, with restack guidance from the chain's merge methods |
 | `conflict_note` | the PR conflicts with its base while the task is `claimed` or `delivering` (once per head) | notes it and wakes the owner; a PR on an open stacked parent is told to restack |
-| `dequeue_note` | the open PR was removed from its merge queue while the task is `claimed` or `delivering`, at its current head, within the last 24 hours (once per removal) | notes it with GitHub's reason and wakes the owner (`dequeued`) to fix it and push; auto-merge, or the human owner, queues it again |
+| `dequeue_note` | the open PR was removed from its merge queue while the task is `claimed` or `delivering`, at its current head, within the last 24 hours (once per removal), with no push since | notes it with GitHub's reason (and, for failed checks, the failed jobs and the merge-group run) and wakes the owner (`dequeued`) to fix it and push; auto-merge, or the human owner, queues it again |
 | `auto_complete` | `delivery.auto_complete`: (never for a parent with a subtask not `done` or `cancelled`) every open PR of a `claimed` task is clean; or the stack merged into the default branch while the task is `claimed` or `blocked`; or new unresolved threads appear on a `delivering` task before Merged | completes the task, or sends it back to `claimed` |
 | `stage_merged` | the PR merged into the default branch (or through merged stacked parents) and no PR of the stack is open | records Merged |
 | `release_stage` | a GitHub release (or tag, per the release source) that is not a draft or prerelease and matches the tag pattern contains the merge commit | records Released with that version (a released task that waits for Deployed is recorded in later versions that contain it too) |

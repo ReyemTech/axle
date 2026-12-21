@@ -104,7 +104,8 @@ pub const ONE_PR_QUERY: &str = concat!(
     fragment!()
 );
 
-/// The `Mq` fragment: the PR's merge-queue entry and its latest merge-queue event. Kept out
+/// The `Mq` fragment: the PR's merge-queue entry, its latest merge-queue event, and whether a
+/// push came after it (`lastPush`: the latest removal, force push or commit). Kept out
 /// of `Cr` so a credential that cannot read merge queues still reads everything else: the
 /// observer sends the `*_QUEUE_QUERY` variants and falls back to the plain ones when GitHub
 /// refuses these fields (`GithubForge::queue_refused`).
@@ -114,7 +115,9 @@ macro_rules! queue_fragment {
     "fragment Mq on PullRequest { mergeQueueEntry { state position enqueuedAt } ",
     "queueEvents: timelineItems(last: 1, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT]) { ",
     "nodes { __typename ... on RemovedFromMergeQueueEvent { id createdAt reason beforeCommit { oid } } ",
-    "... on AddedToMergeQueueEvent { id createdAt } } } }"
+    "... on AddedToMergeQueueEvent { id createdAt } } } ",
+    "lastPush: timelineItems(last: 1, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT, HEAD_REF_FORCE_PUSHED_EVENT, PULL_REQUEST_COMMIT]) { ",
+    "nodes { __typename ... on RemovedFromMergeQueueEvent { id } } } }"
         )
     };
 }
@@ -382,6 +385,10 @@ pub(crate) struct GqlPr {
     pub merge_queue_entry: Option<GqlQueueEntry>,
     #[serde(default)]
     pub queue_events: Option<Conn<GqlQueueEvent>>,
+    /// The latest removal, force push or commit: a removal that is not this one was
+    /// followed by a push.
+    #[serde(default)]
+    pub last_push: Option<Conn<GqlQueueEvent>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -669,6 +676,7 @@ mod tests {
             assert!(queue.contains("...Cr ...Mq"));
             assert!(queue.contains("mergeQueueEntry { state position enqueuedAt }"));
             assert!(queue.contains("RemovedFromMergeQueueEvent { id createdAt reason"));
+            assert!(queue.contains("lastPush: timelineItems(last: 1, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT, HEAD_REF_FORCE_PUSHED_EVENT, PULL_REQUEST_COMMIT])"));
             assert_eq!(
                 queue
                     .replace(" ...Mq", "")

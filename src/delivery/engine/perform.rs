@@ -480,6 +480,7 @@ impl ServicePerformer {
                 failed_lower_pr,
                 failed_jobs,
                 failed_test,
+                run_url,
             } => {
                 let note = QueueRemovalNote {
                     reason: reason.as_deref(),
@@ -487,6 +488,7 @@ impl ServicePerformer {
                     failed_lower_pr: *failed_lower_pr,
                     failed_jobs,
                     failed_test: failed_test.as_deref(),
+                    run_url: run_url.as_deref(),
                     since,
                 };
                 let effect = d.engine_dequeue_note(task, pr, head, note).await?;
