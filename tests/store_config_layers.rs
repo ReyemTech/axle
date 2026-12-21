@@ -571,6 +571,7 @@ store_matrix!(
                 blob_sha: "w2",
                 text: "version = 1\n[settings]\nreview.max_rounds = 3\n",
                 trusted: false,
+                fence: None,
             },
         )
         .await
@@ -640,6 +641,7 @@ store_matrix!(
                     blob_sha: commit,
                     text,
                     trusted: false,
+                    fence: None,
                 },
             )
             .await

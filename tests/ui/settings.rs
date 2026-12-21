@@ -2630,6 +2630,7 @@ pub(super) async fn config_file(
             blob_sha: commit,
             text,
             trusted,
+            fence: None,
         },
     )
     .await

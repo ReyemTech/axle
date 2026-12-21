@@ -41,7 +41,7 @@ impl PostgresStore {
         changes: &[PendingChangeWrite],
         fence: Option<&str>,
     ) -> StoreResult<Option<ConfigSnapshot>> {
-        self.write_config_snapshot(snapshot, replaces, supersede, changes, None)
+        self.write_config_snapshot(snapshot, replaces, supersede, changes, None, fence)
             .await
     }
     pub(super) async fn approve_pending_change(
@@ -52,7 +52,7 @@ impl PostgresStore {
         replaces: Uuid,
     ) -> StoreResult<bool> {
         Ok(self
-            .write_config_snapshot(snapshot, Some(replaces), None, &[], Some((id, actor)))
+            .write_config_snapshot(snapshot, Some(replaces), None, &[], Some((id, actor)), None)
             .await?
             .is_some())
     }
@@ -65,6 +65,7 @@ impl PostgresStore {
         supersede: Option<&str>,
         changes: &[PendingChangeWrite],
         approve: Option<(Uuid, &str)>,
+        fence: Option<&str>,
     ) -> StoreResult<Option<ConfigSnapshot>> {
         let x = snapshot;
         let mut tx = self.db.write().await?;

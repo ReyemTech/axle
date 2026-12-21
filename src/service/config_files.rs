@@ -183,7 +183,7 @@ async fn attempt(
             created_at: at,
         };
         let written = store
-            .apply_config_snapshot(&again, Some(prev.id), None, &[])
+            .apply_config_snapshot(&again, Some(prev.id), None, &[], f.fence)
             .await?;
         return Ok(written.map(|_| Applied::Unchanged));
     }
