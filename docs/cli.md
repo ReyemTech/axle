@@ -508,7 +508,10 @@ axl config validate [path]
 ```
 
 With no path, `axle.toml` in the current directory is checked. A file named `config.toml`
-is checked as `.axle/config.toml`. The command needs this machine's agent token (`axl login`).
+is checked as `.axle/config.toml`, against the project its directory belongs to (`AXL_PROJECT`,
+the nearest `.axl`, else the git `origin`), so its schedules may name that project's standing
+jobs. The command needs this machine's agent token (`axl login`) and talks to the configured
+server, or to `AXL_SERVER_URL` when it is set.
 Validation checks registered setting names and values and project-specific references; it
 does not write a snapshot or change settings.
 

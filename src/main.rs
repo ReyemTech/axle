@@ -2042,11 +2042,20 @@ async fn engine_cmd(command: EngineCommand) -> ExitCode {
 }
 
 async fn config_cmd(command: ConfigCommand) -> ExitCode {
+    let env = axle::cli::config::ConfigEnv {
+        vars: axle::bridge::project::Env::from_process(),
+        cwd: std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+        home: home_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+        host: axle::client::host_from_process(),
+    };
     let result = match command {
-        ConfigCommand::Validate { path } => axle::cli::config::validate(path).await,
+        ConfigCommand::Validate { path } => axle::cli::config::validate(path, &env).await,
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(line) => {
+            println!("{line}");
+            ExitCode::SUCCESS
+        }
         Err(error) => {
             eprintln!("axl: {error}");
             ExitCode::FAILURE

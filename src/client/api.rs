@@ -317,13 +317,14 @@ impl Api {
         token: &str,
         file: &str,
         text: &str,
+        project: Option<&str>,
     ) -> Result<Value, ClientError> {
         let res = self
             .send(
                 self.client
                     .post(self.url("/v1/config/validate"))
                     .bearer_auth(token)
-                    .json(&json!({ "file": file, "text": text })),
+                    .json(&json!({ "file": file, "text": text, "project": project })),
             )
             .await?;
         ok_body(res).await
