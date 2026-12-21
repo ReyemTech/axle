@@ -1,0 +1,31 @@
+[[spec]]
+name = "partial-pr-count-keeps-task-open"
+given = "A blocked task declares expected_prs=3 and has one linked PR that is merged on the default branch."
+when = "The merge handler and released sweep both observe that first landed PR."
+then = "The task does not advance to Merged or complete; its waiting_on remains and dependencies gated on Merged/done stay blocked."
+run = "cargo test --test engine_effects --test engine_release_effects --test store_dependency_until"
+expect = "fail"
+
+[[spec]]
+name = "expected-pr-count-completes"
+given = "A task declares expected_prs=3 and has two distinct linked PRs landed."
+when = "The third distinct linked PR lands."
+then = "Normal configured stage ordering resumes and each dependency unblocks at its requested stage exactly once."
+run = "cargo test --test engine_effects --test engine_release_effects --test store_dependency_until"
+expect = "fail"
+
+[[spec]]
+name = "nonmerged-and-duplicate-prs-do-not-count"
+given = "A task declares an expected PR count; one linked PR is closed-unmerged and another is observed repeatedly."
+when = "Merge and release-sweep evidence is evaluated."
+then = "Only distinct linked PRs verified landed on the default branch count; repeated observations and closed-unmerged PRs do not count."
+run = "cargo test --test engine_effects --test engine_release_effects"
+expect = "fail"
+
+[[spec]]
+name = "legacy-and-stale-state"
+given = "A task has no expected PR count, or a declared count changes while merge evidence is being applied."
+when = "The legacy task merges or a stale decision reaches the store."
+then = "Legacy behavior remains unchanged; stale stage/completion writes are rejected and reevaluated against current count and linked-PR evidence."
+run = "cargo test --test store_auto_complete --test store_dependency_until --test migrations"
+expect = "fail"
