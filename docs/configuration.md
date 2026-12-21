@@ -426,7 +426,8 @@ again with another repository or branch starts its sync afresh.
   One sync runs at a time per workspace, so an older read never lands after a newer one;
   a sync that was reading when the repo was re-bound applies nothing.
 - **What is read.** `axle.toml` at that commit and, if present, `axle-registry.toml` beside
-  it (checked like a registry index, `docs/extensions.md`). A file that fails any check,
+  it (checked like a registry index, `docs/extensions.md`; its extensions are not offered
+  yet, so for now it is only validated). A file that fails any check,
   either of the two, or a missing `axle.toml`, refuses the commit whole: the last good layer
   stays and the error shows in `axl config status` and on Settings › *Config repo*.
 - **Applying.** Ungated values apply at once; gated ones open pending changes. A sync that

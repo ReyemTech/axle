@@ -18,14 +18,11 @@ use crate::clock::Clock;
 use crate::delivery::engine::ObserveError;
 use crate::delivery::engine::github::GithubForge;
 use crate::events::{Event, EventBus};
-use crate::service::config_files::{self, APPLIED, Applied, FetchedFile};
+use crate::service::config_files::{self, Applied, FetchedFile};
 use crate::service::registry::{self, MANIFEST, MAX_MANIFEST_BYTES};
 use crate::settings::{ConfigFile, MAX_CONFIG_FILE, SettingScope};
 use crate::shared::links::RepoRef;
-use crate::store::{
-    ConfigBinding, ConfigBindingWrite, ConfigBlobWrite, ConfigSnapshotWrite, LEASE_LOST, Store,
-    StoreError,
-};
+use crate::store::{ConfigBinding, ConfigBindingWrite, LEASE_LOST, Store, StoreError};
 
 /// How long one sync may hold the binding before another may take over.
 pub const LEASE: time::Duration = time::Duration::minutes(2);
@@ -289,13 +286,15 @@ impl ConfigSyncService {
             let errors = vec![format!("{} is not UTF-8", ConfigFile::Workspace.path())];
             return self.refused(b, commit, seen, errors).await;
         };
-        // Both files are checked before either applies: a bad index refuses the commit.
-        let entries = match manifest
+        // The index is checked before the config applies: a bad one refuses the commit.
+        // shortcut: a valid index is not stored yet; Registry 13+14 store it, in the same
+        // fenced transaction as the config snapshot, when they give it a reader.
+        match manifest
             .as_ref()
             .map(|m| registry::parse_index(&m.bytes))
             .transpose()
         {
-            Ok(e) => e,
+            Ok(_) => {}
             Err(registry::RegistryError::Invalid(errors)) => {
                 let errors = errors.into_iter().map(|e| format!("{MANIFEST}: {e}"));
                 return self.refused(b, commit, seen, errors.collect()).await;
@@ -335,26 +334,14 @@ impl ConfigSyncService {
             Err(e) if lost(&e) => return Ok(superseded),
             r => r?,
         };
-        let mut changed = matches!(applied, Applied::Applied { .. });
-        let mut index_lost = false;
-        if let (Applied::Applied { .. } | Applied::Unchanged, Some(m), Some(entries)) =
-            (&applied, &manifest, entries)
+        if matches!(applied, Applied::Applied { .. })
+            && let Some(bus) = &self.bus
         {
-            match self.apply_index(commit, m, entries, fence).await {
-                Ok(c) => changed |= c,
-                Err(e) if lost(&e) => index_lost = true,
-                Err(e) => return Err(e.into()),
-            }
-        }
-        if changed && let Some(bus) = &self.bus {
             bus.emit(Event::settings_changed(
                 SettingScope::User,
                 ConfigFile::Workspace.path(),
             ))
             .await;
-        }
-        if index_lost {
-            return Ok(superseded);
         }
         let (outcome, pending, errors) = match applied {
             Applied::Unchanged => ("unchanged", 0, Vec::new()),
@@ -387,55 +374,6 @@ impl ConfigSyncService {
             pending: 0,
             errors,
         })
-    }
-
-    /// Stores the workspace repo's registry index as the live `axle-registry.toml` snapshot
-    /// of the scope, unless that blob is already live. Whether it changed.
-    async fn apply_index(
-        &self,
-        commit: &str,
-        file: &crate::delivery::github::registry::ForgeFile,
-        entries: Vec<registry::Entry>,
-        fence: Option<&str>,
-    ) -> Result<bool, StoreError> {
-        let now = self.clock.now();
-        for _ in 0..5 {
-            let live = self.store.live_config_snapshots().await?;
-            let prev = live
-                .iter()
-                .find(|s| s.project_id.is_none() && s.path == MANIFEST);
-            if prev.is_some_and(|s| s.blob_sha.as_deref() == Some(file.blob_sha.as_str())) {
-                return Ok(false);
-            }
-            self.store
-                .put_config_blob(&ConfigBlobWrite {
-                    sha: file.blob_sha.clone(),
-                    content: file.bytes.clone(),
-                    created_at: now,
-                })
-                .await?;
-            let snapshot = ConfigSnapshotWrite {
-                id: uuid::Uuid::now_v7(),
-                project_id: None,
-                source_id: None,
-                commit_sha: commit.to_string(),
-                path: MANIFEST.to_string(),
-                blob_sha: Some(file.blob_sha.clone()),
-                parsed_json: Some(serde_json::json!({ "entries": entries })),
-                errors: serde_json::json!([]),
-                state: APPLIED.to_string(),
-                created_at: now,
-            };
-            if self
-                .store
-                .apply_config_snapshot(&snapshot, prev.map(|s| s.id), None, &[], fence)
-                .await?
-                .is_some()
-            {
-                return Ok(true);
-            }
-        }
-        Err(StoreError::LockTimedOut)
     }
 }
 

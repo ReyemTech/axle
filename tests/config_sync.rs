@@ -337,11 +337,6 @@ store_matrix!(
         let b = s.get_config_binding().await.unwrap().unwrap();
         assert_eq!((b.pending_commit, b.last_error), (None, None));
         assert_eq!(effective(s, "work.stall_minutes").await.0, json!(50));
-        let live = s.live_config_snapshots().await.unwrap();
-        assert!(
-            live.iter()
-                .any(|x| x.path == "axle-registry.toml" && x.commit_sha == sha('e'))
-        );
         // A late webhook for an older commit only nudges: the head is what applies.
         s.queue_config_sync("acme/workspace", "main", &sha('a'), NOW)
             .await
