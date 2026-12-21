@@ -275,12 +275,15 @@ impl SqliteStore {
 
     pub(super) async fn list_pinned_standing_jobs(&self) -> StoreResult<Vec<StandingJob>> {
         let mut c = self.db.read().await?;
-        let rows = sqlx::query(concat!(
-            "SELECT ",
-            cols!(),
-            " FROM standing_jobs WHERE scope_id = ?1 AND enabled = 1 \
-             AND (pin_host IS NOT NULL OR pin_harness IS NOT NULL) ORDER BY name, id"
-        ))
+        // A folded project's jobs read as its survivor's, as `list_standing_jobs` lists them.
+        let rows = sqlx::query(
+            "SELECT j.id, COALESCE(p.merged_into, j.project_id) AS project_id, j.name, \
+             j.instructions, j.pin_host, j.pin_harness, j.enabled, j.created_at, j.updated_at \
+             FROM standing_jobs j \
+             LEFT JOIN projects p ON p.scope_id = ?1 AND p.id = j.project_id \
+             WHERE j.scope_id = ?1 AND j.enabled = 1 \
+             AND (j.pin_host IS NOT NULL OR j.pin_harness IS NOT NULL) ORDER BY j.name, j.id",
+        )
         .bind(self.db.scope())
         .fetch_all(&mut *c)
         .await?;

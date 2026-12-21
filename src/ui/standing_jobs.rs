@@ -211,7 +211,17 @@ async fn render(
 ) -> UiResult<Response> {
     let jobs = state.store.list_standing_jobs(project.id).await?;
     let sources = state.store.list_standing_job_sources(project.id).await?;
-    let agents = project_agents(state, project).await?;
+    let mut agents = project_agents(state, project).await?;
+    // A refused save keeps its chosen agent even when the capped list leaves it out (one
+    // picked through the server search): a picker always renders its chosen value.
+    if let Some(id) = refused
+        .as_ref()
+        .and_then(|r| r.sent.agent.trim().parse::<AgentId>().ok())
+        && !agents.iter().any(|a| a.id == id)
+        && let Some(agent) = state.store.get_agent(id).await?
+    {
+        agents.push(agent);
+    }
     let names: HashMap<StandingJobId, &str> =
         jobs.iter().map(|j| (j.id, j.name.as_str())).collect();
     let id = project.id.to_string();

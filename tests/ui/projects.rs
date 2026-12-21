@@ -898,3 +898,36 @@ async fn standing_jobs_page_creates_edits_disables_and_enables() {
         .await;
     assert_eq!(wrong.status, StatusCode::NOT_FOUND);
 }
+
+/// A refused save keeps the agent it pinned even when the page's capped agent list leaves it
+/// out (one picked through the picker's server search).
+#[tokio::test]
+async fn a_refused_save_keeps_an_agent_beyond_the_capped_list() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let mut agents = Vec::new();
+    for n in 0..55 {
+        agents.push(app.agent(WEB, &format!("host{n:02}"), "claude-code").await);
+    }
+    let id = agents[0].agent.project_id.unwrap();
+    let jobs = format!("/ui/projects/{id}/jobs");
+    let page = app.get(&jobs, Some(&cookie)).await;
+    let listed = page.attrs("#job-agent-new option", "value");
+    let beyond = agents
+        .iter()
+        .map(|a| a.agent.id.to_string())
+        .find(|a| !listed.contains(a))
+        .expect("an agent beyond the capped list");
+    let refused = app
+        .post_form(
+            &jobs,
+            Some(&cookie),
+            &form(&csrf_of(&page), &[("name", " "), ("agent", &beyond)]),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        refused.attrs("#job-agent-new option[selected]", "value"),
+        [beyond]
+    );
+}

@@ -623,3 +623,43 @@ store_matrix!(
         assert_eq!(routed(store.clone()).await, None);
     }
 );
+
+store_matrix_raw!(
+    a_folded_projects_pinned_job_reads_as_its_survivors,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let clock = TestClock::new(T0);
+        // The pinned agent (mac / claude-code) lives in the survivor.
+        let me = resolve(&store, &clock, "github.com/acme/jobs").await;
+        let survivor = me.project.as_ref().unwrap().id;
+        let folded = project(&store, "github.com/acme/old-jobs").await;
+        let job = saved(
+            store
+                .create_standing_job(&draft(folded, "Issue intake"))
+                .await
+                .unwrap(),
+        );
+        raw.execute(&format!(
+            "UPDATE projects SET merged_into = '{survivor}' WHERE id = '{folded}'"
+        ))
+        .await;
+        let pinned = store.list_pinned_standing_jobs().await.unwrap();
+        assert_eq!(
+            pinned
+                .iter()
+                .map(|j| (j.id, j.project_id))
+                .collect::<Vec<_>>(),
+            vec![(job.id, survivor)]
+        );
+        // Home's "handles" matches on the agent's project and pin: it still lists the job.
+        let handles: Vec<_> = pinned
+            .iter()
+            .filter(|j| {
+                Some(j.project_id) == me.agent.project_id
+                    && j.pin_host.as_deref() == Some(me.agent.host.as_str())
+                    && j.pin_harness.as_deref() == Some(me.agent.harness.as_str())
+            })
+            .map(|j| j.name.as_str())
+            .collect();
+        assert_eq!(handles, ["Issue intake"]);
+    }
+);

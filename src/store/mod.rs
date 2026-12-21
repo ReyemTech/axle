@@ -1764,7 +1764,7 @@ pub trait Store: Send + Sync {
         tasks: &[crate::domain::TaskId],
     ) -> StoreResult<Vec<TaskStandingJob>>;
     /// Every enabled job of the scope with a host or harness pin (the Agents list's
-    /// "handles"), by name.
+    /// "handles"), by name; a folded project's job carries its survivor's `project_id`.
     async fn list_pinned_standing_jobs(&self) -> StoreResult<Vec<StandingJob>>;
     /// `project`'s task source bindings (a folded project reads as its survivor) and the job
     /// each routes to, by source and host.
