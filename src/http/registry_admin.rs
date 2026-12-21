@@ -31,6 +31,9 @@ pub fn routes() -> Router<AppState> {
         .route("/admin/registry/refresh", post(refresh))
         .route("/admin/registry/disable", post(disable))
         .route("/admin/registry/remove", post(remove))
+        .route("/admin/registry/approval", post(approve))
+        .route("/admin/registry/extension-state", post(extension_state))
+        .route("/admin/registry/audit", get(audit))
         .layer(DefaultBodyLimit::max(4 * 1024))
 }
 
@@ -39,9 +42,26 @@ struct RepoBody {
     repo: String,
 }
 
+#[derive(Deserialize)]
+struct ApprovalBody {
+    project_id: uuid::Uuid,
+    registry_id: uuid::Uuid,
+    name: String,
+    version: String,
+    mode: Option<String>,
+}
+#[derive(Deserialize)]
+struct ExtensionStateBody {
+    project_id: uuid::Uuid,
+    registry_id: uuid::Uuid,
+    name: String,
+    version: String,
+    state: String,
+}
+
 /// The service over a forge with the scope's read credential, or none: a public registry
 /// is read anonymously.
-fn service(state: &AppState) -> RegistryService {
+pub(crate) fn service(state: &AppState) -> RegistryService {
     let read: Arc<dyn GithubCredentials> = match &state.github {
         Some(g) => g.read.clone(),
         None => Arc::new(StaticToken(None)),
@@ -98,4 +118,66 @@ async fn disable(State(state): State<AppState>, Json(b): Json<RepoBody>) -> Resp
 
 async fn remove(State(state): State<AppState>, Json(b): Json<RepoBody>) -> Response {
     answer(service(&state).remove(&b.repo, ACTOR).await)
+}
+
+async fn approve(State(state): State<AppState>, Json(b): Json<ApprovalBody>) -> Response {
+    let service = service(&state);
+    let listed = match service.list().await {
+        Ok(v) => v,
+        Err(e) => return answer::<()>(Err(e)),
+    };
+    let entry = listed.iter().find(|r| r.id == b.registry_id).and_then(|r| {
+        r.entries
+            .iter()
+            .find(|e| e.name == b.name && e.version == b.version)
+    });
+    let Some(entry) = entry else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":"entry_not_found"})),
+        )
+            .into_response();
+    };
+    answer(
+        service
+            .approve(
+                b.project_id,
+                b.registry_id,
+                entry,
+                b.mode.as_deref().unwrap_or("shadow"),
+                ACTOR,
+            )
+            .await
+            .map(|_| ()),
+    )
+}
+
+async fn extension_state(
+    State(state): State<AppState>,
+    Json(b): Json<ExtensionStateBody>,
+) -> Response {
+    if !["enabled", "disabled"].contains(&b.state.as_str()) {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"error":"bad_state"})),
+        )
+            .into_response();
+    }
+    answer(
+        service(&state)
+            .set_extension_state(
+                b.project_id,
+                b.registry_id,
+                &b.name,
+                &b.version,
+                &b.state,
+                ACTOR,
+            )
+            .await
+            .map(|_| ()),
+    )
+}
+
+async fn audit(State(state): State<AppState>) -> Response {
+    answer(service(&state).list_audit(200).await)
 }

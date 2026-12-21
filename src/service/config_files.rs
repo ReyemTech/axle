@@ -228,6 +228,18 @@ async fn attempt(
             return Ok(Some(Applied::Refused(errors)));
         }
     };
+    let old_registries = prev
+        .as_ref()
+        .and_then(|s| s.parsed_json.as_ref())
+        .and_then(|p| p.get("registries"))
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let old_extensions = prev
+        .as_ref()
+        .and_then(|s| s.parsed_json.as_ref())
+        .and_then(|p| p.get("extensions"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
     let replaces = prev.map(|s| s.id);
     let prev = prev.map(layer_of).unwrap_or_default();
     // (kind, key, from, to) of each change that waits for the owner.
@@ -260,9 +272,41 @@ async fn attempt(
     } else {
         parsed.lock
     };
+    let registry_value = json!(parsed.registries);
+    let extension_value = parsed.extensions.clone();
+    // Registry subscriptions and extension enables always need the owner's explicit review;
+    // trusting workspace setting merges does not grant executable extension trust.
+    let (applied_registries, applied_extensions) =
+        if old_registries != registry_value || old_extensions != extension_value {
+            if old_registries != registry_value {
+                pending.push((
+                    "registry_subscription",
+                    "registry".to_string(),
+                    Some(old_registries.clone()),
+                    Some(registry_value),
+                ));
+            }
+            if old_extensions != extension_value {
+                pending.push((
+                    "extension_enable",
+                    "extensions".to_string(),
+                    Some(old_extensions.clone()),
+                    Some(extension_value),
+                ));
+            }
+            (old_registries, old_extensions)
+        } else {
+            (registry_value, extension_value)
+        };
     let s = snapshot(
         APPLIED,
-        Some(json!({"settings": applied, "lock": lock, "trusted": trusted})),
+        Some(json!({
+            "settings": applied,
+            "lock": lock,
+            "trusted": trusted,
+            "registries": applied_registries,
+            "extensions": applied_extensions,
+        })),
         json!([]),
     );
     let layer = layer_name(f.project);

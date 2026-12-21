@@ -580,9 +580,23 @@ decided and did (it runs whenever a GitHub credential is configured, see
 a pull request. Engine status and history are server-wide, regardless of the selected project
 scope, because the engine runs and reconciles across the server.
 
-The **Registry** tab lists built-in rules, their descriptions, settings keys and project
-configuration. Each entry is marked **built-in** and shows whether the engine acts for it.
-`GET /v1/engine/rules` returns the same description and settings metadata with each rule.
+The **Registry** tab lists third-party registry subscriptions. Entries are labelled
+**untrusted · from owner/repo**; **From** filters by registry origin. Choose a project scope
+before approving or switching an extension. The page spells out each permission in plain
+language. An update with unchanged permissions can be approved in one click; if permissions
+changed, the full list and added/removed permissions appear for review first. Registry and
+extension kill switches stop their selected scope, and the audit view records subscriptions,
+refreshes, approvals and switches. Every form submission includes the session CSRF token.
+Registry subscriptions and extension enable/disable choices can also come from `axle.toml` and
+`.axle/config.toml`; new subscriptions and unapproved enables wait as pending changes. The
+Registry tab lets you approve and apply or reject these changes; approval appends an active
+config snapshot, while rejection leaves the previous values in effect. Workspace extension choices
+apply across projects in the scope; project-file choices apply to that project. A workspace
+change that has no project capable of receiving the requested state remains pending with an
+actionable explanation. See [Extensions and registries](extensions.md).
+
+Built-in rule descriptions, settings keys and project configuration are returned by
+`GET /v1/engine/rules`.
 
 On the **Health** tab, under its panel, **Auto-merge follow-up guard** lists each project
 whose auto-merge and [follow-up guard](delivery.md#the-follow-up-guard) are on: the guard's

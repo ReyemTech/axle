@@ -108,8 +108,45 @@ pub struct ExtensionApprovalWrite {
     pub now: OffsetDateTime,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtensionApproval {
+    pub project_id: Uuid,
+    pub registry_id: Uuid,
+    pub name: String,
+    pub version: String,
+    pub checksum: String,
+    pub permissions: serde_json::Value,
+    pub mode: String,
+    pub state: String,
+    pub updated_at: OffsetDateTime,
+}
+
 #[derive(Debug, Clone)]
 pub struct ExtensionAuditWrite {
+    pub id: Uuid,
+    pub project_id: Option<Uuid>,
+    pub registry_id: Option<Uuid>,
+    pub extension_name: Option<String>,
+    pub action: String,
+    pub outcome: Option<String>,
+    pub actor: Option<String>,
+    pub created_at: OffsetDateTime,
+}
+
+/// Atomic approval of an extension config change: approval states, their audits, the active
+/// config snapshot and the pending decision either all land or none do.
+#[derive(Debug, Clone)]
+pub struct ExtensionConfigReviewWrite {
+    pub pending_id: Uuid,
+    pub actor: String,
+    pub now: OffsetDateTime,
+    pub snapshot: ConfigSnapshotWrite,
+    pub approvals: Vec<ExtensionApprovalWrite>,
+    pub audits: Vec<ExtensionAuditWrite>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtensionAudit {
     pub id: Uuid,
     pub project_id: Option<Uuid>,
     pub registry_id: Option<Uuid>,

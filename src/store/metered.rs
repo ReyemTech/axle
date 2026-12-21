@@ -4467,6 +4467,17 @@ impl Store for MeteredStore {
         )
         .await
     }
+    async fn approve_extension_config_change(
+        &self,
+        review: &ExtensionConfigReviewWrite,
+        replaces: uuid::Uuid,
+    ) -> StoreResult<()> {
+        self.timed(
+            "approve_extension_config_change",
+            self.inner.approve_extension_config_change(review, replaces),
+        )
+        .await
+    }
     async fn put_extension_registry(
         &self,
         x: &ExtensionRegistryWrite,
@@ -4526,12 +4537,26 @@ impl Store for MeteredStore {
         )
         .await
     }
+    async fn extension_approvals(
+        &self,
+        project_id: uuid::Uuid,
+    ) -> StoreResult<Vec<ExtensionApproval>> {
+        self.timed(
+            "extension_approvals",
+            self.inner.extension_approvals(project_id),
+        )
+        .await
+    }
     async fn append_extension_audit(&self, x: &ExtensionAuditWrite) -> StoreResult<()> {
         self.timed(
             "append_extension_audit",
             self.inner.append_extension_audit(x),
         )
         .await
+    }
+    async fn extension_audit(&self, limit: u32) -> StoreResult<Vec<ExtensionAudit>> {
+        self.timed("extension_audit", self.inner.extension_audit(limit))
+            .await
     }
 }
 

@@ -2,10 +2,9 @@
 
 Axle can list extensions published in **registries**: GitHub repositories with an
 `axle-registry.toml` at their root. This page covers what exists today: subscribing to a
-registry with [`axl registry`](cli.md#axl-registry), the index format, and the egress guard
-every remote extension call will go through. Approving and enabling extensions, and the
-Registry tab in the web UI, come in later releases; until then a subscribed registry's
-entries are listed and nothing from them runs.
+registry with [`axl registry`](cli.md#axl-registry), reviewing and approving entries in the
+Registry tab, and the egress guard every remote extension call will go through. Adding a
+registry installs nothing; an extension needs an explicit approval for each project.
 
 The design is in
 [`docs/superpowers/specs/2026-12-19-config-as-code-and-registry.md`](superpowers/specs/2026-12-19-config-as-code-and-registry.md).
@@ -22,8 +21,8 @@ axl registry remove acme/axle-extensions
 
 - **A registry is a repository read at one commit.** `add` resolves the revision to a commit
   and stores that commit with the subscription; `refresh` resolves the same revision again.
-- **Adding installs nothing.** Every entry is listed as *untrusted · from owner/repo* until
-  it is approved (a later release).
+- **Adding installs nothing.** Entries are labelled *untrusted · from owner/repo*. An
+  approval applies only to the selected project and the reviewed version and checksum.
 - **Checksums.** Axle computes a checksum for each entry from its fields (the key order in
   the file does not matter); the index does not carry one. A published version never
   changes: a read in which an entry's name and version match any earlier read of the
@@ -110,6 +109,9 @@ The owner routes behind `axl registry`. They take the admin secret
 | `POST /v1/admin/registry/refresh` | `{"repo": "owner/repo"}` | Read again at the stored revision |
 | `POST /v1/admin/registry/disable` | `{"repo": "owner/repo"}` | Kill switch |
 | `POST /v1/admin/registry/remove` | `{"repo": "owner/repo"}` | Unsubscribe |
+| `POST /v1/admin/registry/approval` | `{"project_id": "…", "registry_id": "…", "name": "…", "version": "…", "mode": "shadow"}` | Approve the current manifest entry for one project |
+| `POST /v1/admin/registry/extension-state` | project, registry, name, version and `state` | Enable or disable an approved entry |
+| `GET /v1/admin/registry/audit` | | The latest 200 registry audit records |
 
 A registry answers as `{id, host, repo, rev, commit, state, entries, updated_at}`, each entry
 as `{name, version, description, kind, source, permissions, checksum}` plus the kind's own
@@ -117,3 +119,52 @@ fields as written (`set`, `when`, …). Errors answer
 `{"error": class, "detail": text}`: `bad_spec` or `invalid_index` (422), `not_found` (404),
 `checksum_changed` or `superseded` (409: the registry was added again at another revision
 while a refresh read it), `forge` (502).
+
+## Registry tab and approvals
+
+Open **Engine → Registry** at `/ui/engine/registry`. The **From** filter narrows third-party
+entries by their registry repository. Select a project scope in the top bar before approving
+or changing an extension's state. The page spells permissions out (for example, “Post comments
+on pull requests” and “Read pull request changes”) and shows the entry's source, version and
+current state.
+
+When an entry has an update, the page compares its current permissions with the last approval.
+If the permissions are unchanged, **Approve update** approves the update with one click. When
+they differ, the page shows the full current permission list plus added and removed permissions
+before the owner approves. Approval records the exact version and checksum.
+
+**Disable registry** stops every extension from that registry. The per-extension switch
+stops one approved entry while preserving its approval. **Audit history** lists recent
+subscriptions, refreshes, approvals and switch changes. All UI forms use the session CSRF
+token.
+
+## Config files
+
+The workspace `axle.toml` and project `.axle/config.toml` can declare pinned subscriptions and
+extension state:
+
+```toml
+version = 1
+
+[[registry]]
+repo = "acme/axle-extensions"
+rev = "0123456789abcdef0123456789abcdef01234567"
+
+[extensions]
+enable = ["acme.strict-review"]
+disable = ["acme.old-check"]
+```
+
+Subscriptions must pin a full commit revision. File declarations cannot approve an extension.
+A new subscription or an enable without an existing approval is recorded as a pending change;
+the previous active declaration stays in effect until the owner reviews it. The Registry tab
+shows these declarations with **Approve and apply** and **Reject** actions. Approval applies
+the pinned registry subscriptions or extension choices and records a new active snapshot;
+rejection keeps the prior snapshot active. Project config applies extension choices to that
+project; workspace config applies them across the scope's projects. The review shows the
+permissions before it creates or updates project approvals. If no project can receive a
+requested state change, the owner gets an actionable error and the snapshot remains pending.
+
+The Registry 13+14 task explicitly accepts `[[registry]]` in both `axle.toml` and
+`.axle/config.toml`. This expands the earlier design text in section 3, which restricted
+registry declarations to the workspace file.

@@ -3167,6 +3167,13 @@ impl Store for SqliteStore {
     ) -> StoreResult<PendingChange> {
         SqliteStore::decide_pending_change(self, id, state, actor, now).await
     }
+    async fn approve_extension_config_change(
+        &self,
+        review: &ExtensionConfigReviewWrite,
+        replaces: uuid::Uuid,
+    ) -> StoreResult<()> {
+        SqliteStore::approve_extension_config_change(self, review, replaces).await
+    }
     async fn put_extension_registry(
         &self,
         x: &ExtensionRegistryWrite,
@@ -3201,8 +3208,17 @@ impl Store for SqliteStore {
     async fn put_extension_approval(&self, x: &ExtensionApprovalWrite) -> StoreResult<()> {
         SqliteStore::put_extension_approval(self, x).await
     }
+    async fn extension_approvals(
+        &self,
+        project_id: uuid::Uuid,
+    ) -> StoreResult<Vec<ExtensionApproval>> {
+        SqliteStore::extension_approvals(self, project_id).await
+    }
     async fn append_extension_audit(&self, x: &ExtensionAuditWrite) -> StoreResult<()> {
         SqliteStore::append_extension_audit(self, x).await
+    }
+    async fn extension_audit(&self, limit: u32) -> StoreResult<Vec<ExtensionAudit>> {
+        SqliteStore::extension_audit(self, limit).await
     }
 
     async fn claim_webhook_delivery(

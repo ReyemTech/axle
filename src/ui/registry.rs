@@ -1,0 +1,785 @@
+//! Owner-facing registry subscriptions and per-project extension approvals.
+use askama::Template;
+use axum::{
+    Extension,
+    extract::{Form, State},
+    response::{IntoResponse, Redirect, Response},
+};
+use serde::Deserialize;
+use uuid::Uuid;
+
+use super::{
+    SessionCtx,
+    components::{Nav, Shell},
+    views::{UiError, UiResult, html},
+};
+use crate::http::{AppState, registry_admin};
+use crate::store::{
+    ConfigSnapshotWrite, ExtensionApprovalWrite, ExtensionAuditWrite, ExtensionConfigReviewWrite,
+    PendingChange,
+};
+
+#[derive(Debug)]
+pub(super) struct PermissionDiff {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub unchanged: Vec<String>,
+}
+#[derive(Debug)]
+pub(super) struct ExtensionRow {
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub permissions: Vec<String>,
+    pub permission_diff: Option<PermissionDiff>,
+    pub approved: bool,
+    pub update_available: bool,
+    pub enabled: bool,
+    pub checksum_changed: bool,
+    pub next_state: String,
+}
+#[derive(Debug)]
+pub(super) struct RegistryRow {
+    pub id: String,
+    pub repo: String,
+    pub origin: String,
+    pub state: String,
+    pub commit: String,
+    pub entries: Vec<ExtensionRow>,
+}
+#[derive(Debug)]
+pub(super) struct AuditRow {
+    pub when: String,
+    pub action: String,
+    pub subject: String,
+    pub actor: String,
+    pub outcome: String,
+}
+#[derive(Debug)]
+pub(super) struct PendingRow {
+    pub id: String,
+    pub kind: String,
+    pub subject: String,
+    pub from: String,
+    pub to: String,
+    pub permissions: Vec<String>,
+}
+
+#[derive(Template)]
+#[template(path = "registry.html")]
+struct RegistryPage {
+    shell: Shell,
+    rows: Vec<RegistryRow>,
+    audit: Vec<AuditRow>,
+    pending: Vec<PendingRow>,
+    from: String,
+    no_project: bool,
+}
+
+fn permission_words(s: &str) -> String {
+    match s {
+        "pr.read_meta" => "Read pull request titles, labels and status".into(),
+        "pr.read_files" => "Read files in pull requests".into(),
+        "pr.read_diff" => "Read pull request changes".into(),
+        "pr.comment" => "Post comments on pull requests".into(),
+        "pr.label" => "Add and remove pull request labels".into(),
+        "task.note" => "Add notes to Axle tasks".into(),
+        x if x.starts_with("net:") => format!("Connect to {} over HTTPS", &x[4..]),
+        _ => format!("Additional permission: {s}"),
+    }
+}
+
+fn diff(current: &[String], old: &[String]) -> PermissionDiff {
+    PermissionDiff {
+        added: current
+            .iter()
+            .filter(|p| !old.contains(p))
+            .map(|p| permission_words(p))
+            .collect(),
+        removed: old
+            .iter()
+            .filter(|p| !current.contains(p))
+            .map(|p| permission_words(p))
+            .collect(),
+        unchanged: current
+            .iter()
+            .filter(|p| old.contains(p))
+            .map(|p| permission_words(p))
+            .collect(),
+    }
+}
+
+pub(super) async fn page(
+    State(state): State<AppState>,
+    Extension(session): Extension<SessionCtx>,
+    axum::extract::Query(q): axum::extract::Query<Filter>,
+) -> UiResult<Response> {
+    let service = registry_admin::service(&state);
+    let registries = service
+        .list()
+        .await
+        .map_err(|e| UiError::Internal(e.to_string()))?;
+    let pending_registries = registries.clone();
+    let project_id = session.scope.map(|p| p.as_uuid());
+    let approvals = if let Some(id) = project_id {
+        state.store.extension_approvals(id).await?
+    } else {
+        vec![]
+    };
+    let filter = q.from.unwrap_or_default();
+    let mut rows = vec![];
+    for r in registries {
+        let origin = r.repo.clone();
+        if !filter.is_empty() && !origin.to_lowercase().contains(&filter.to_lowercase()) {
+            continue;
+        }
+        let mut entries = vec![];
+        for e in r.entries {
+            let prior_approval = approvals
+                .iter()
+                .filter(|a| a.registry_id == r.id && a.name == e.name)
+                .max_by_key(|a| a.updated_at);
+            let current_approval = approvals.iter().find(|a| {
+                a.registry_id == r.id
+                    && a.name == e.name
+                    && a.version == e.version
+                    && a.checksum == e.checksum
+            });
+            let current = e.permissions.clone();
+            let old_permissions = prior_approval
+                .and_then(|a| a.permissions.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let changed =
+                prior_approval.is_some_and(|a| a.permissions != serde_json::json!(current));
+            let update_available = prior_approval.is_some() && current_approval.is_none();
+            entries.push(ExtensionRow {
+                name: e.name,
+                version: e.version,
+                description: e.description,
+                permissions: current.iter().map(|p| permission_words(p)).collect(),
+                permission_diff: if changed {
+                    Some(diff(&current, &old_permissions))
+                } else {
+                    None
+                },
+                approved: current_approval.is_some(),
+                update_available,
+                enabled: current_approval.is_some_and(|a| a.state == "enabled"),
+                checksum_changed: prior_approval.is_some_and(|a| a.checksum != e.checksum),
+                next_state: if current_approval.is_some_and(|a| a.state == "enabled") {
+                    "enabled".into()
+                } else {
+                    "disabled".into()
+                },
+            });
+        }
+        rows.push(RegistryRow {
+            id: r.id.to_string(),
+            repo: r.repo,
+            origin,
+            state: r.state,
+            commit: r.commit.unwrap_or_else(|| "not read".into()),
+            entries,
+        });
+    }
+    let audit = service
+        .list_audit(100)
+        .await
+        .map_err(|e| UiError::Internal(e.to_string()))?
+        .into_iter()
+        .map(|a| AuditRow {
+            when: a
+                .created_at
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap_or_default(),
+            action: a.action,
+            subject: a
+                .extension_name
+                .or_else(|| a.registry_id.map(|id| id.to_string()))
+                .unwrap_or_else(|| "Registry".into()),
+            actor: a.actor.unwrap_or_else(|| "system".into()),
+            outcome: a.outcome.unwrap_or_default(),
+        })
+        .collect();
+    let pending = state
+        .store
+        .open_pending_changes()
+        .await?
+        .into_iter()
+        .filter(is_registry_config_change)
+        .map(|change| pending_row(change, &pending_registries))
+        .collect();
+    html(&RegistryPage {
+        shell: Shell::load(&state, &session, Nav::Engine).await?,
+        rows,
+        audit,
+        pending,
+        from: filter,
+        no_project: project_id.is_none(),
+    })
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct Filter {
+    from: Option<String>,
+}
+#[derive(Deserialize)]
+struct RepoForm {
+    repo: String,
+}
+#[derive(Deserialize)]
+struct RegistryForm {
+    id: Uuid,
+}
+#[derive(Deserialize)]
+struct EntryForm {
+    registry_id: Uuid,
+    name: String,
+    version: String,
+    mode: Option<String>,
+}
+#[derive(Deserialize)]
+struct EntrySwitchForm {
+    registry_id: Uuid,
+    name: String,
+    version: String,
+    state: String,
+}
+#[derive(Deserialize)]
+struct PendingForm {
+    id: Uuid,
+    decision: String,
+}
+
+pub(super) async fn add(
+    State(state): State<AppState>,
+    Form(f): Form<RepoForm>,
+) -> UiResult<Response> {
+    registry_admin::service(&state)
+        .add(&f.repo, "owner")
+        .await
+        .map_err(|e| UiError::Invalid(e.to_string()))?;
+    Ok(Redirect::to("/ui/engine/registry").into_response())
+}
+pub(super) async fn refresh(
+    State(state): State<AppState>,
+    Form(f): Form<RegistryForm>,
+) -> UiResult<Response> {
+    let service = registry_admin::service(&state);
+    let list = service
+        .list()
+        .await
+        .map_err(|e| UiError::Internal(e.to_string()))?;
+    let r = list
+        .iter()
+        .find(|r| r.id == f.id)
+        .ok_or(UiError::NotFound("registry"))?;
+    service
+        .refresh(&r.repo, "owner")
+        .await
+        .map_err(|e| UiError::Invalid(e.to_string()))?;
+    Ok(Redirect::to("/ui/engine/registry").into_response())
+}
+pub(super) async fn registry_switch(
+    State(state): State<AppState>,
+    Form(f): Form<RegistryForm>,
+) -> UiResult<Response> {
+    let service = registry_admin::service(&state);
+    let list = service
+        .list()
+        .await
+        .map_err(|e| UiError::Internal(e.to_string()))?;
+    let r = list
+        .iter()
+        .find(|r| r.id == f.id)
+        .ok_or(UiError::NotFound("registry"))?;
+    let spec = r.repo.clone();
+    if r.state == "disabled" {
+        service.enable(&spec, "owner").await
+    } else {
+        service.disable(&spec, "owner").await
+    }
+    .map_err(|e| UiError::Invalid(e.to_string()))?;
+    Ok(Redirect::to("/ui/engine/registry").into_response())
+}
+pub(super) async fn approve(
+    State(state): State<AppState>,
+    Extension(session): Extension<SessionCtx>,
+    Form(f): Form<EntryForm>,
+) -> UiResult<Response> {
+    let project = session.scope.ok_or(UiError::BadRequest(
+        "Choose a project scope to approve an extension.",
+    ))?;
+    let service = registry_admin::service(&state);
+    let list = service
+        .list()
+        .await
+        .map_err(|e| UiError::Internal(e.to_string()))?;
+    let r = list
+        .iter()
+        .find(|r| r.id == f.registry_id)
+        .ok_or(UiError::NotFound("registry"))?;
+    let e = r
+        .entries
+        .iter()
+        .find(|e| e.name == f.name && e.version == f.version)
+        .ok_or(UiError::NotFound("extension"))?;
+    service
+        .approve(
+            project.as_uuid(),
+            r.id,
+            e,
+            f.mode.as_deref().unwrap_or("shadow"),
+            "owner",
+        )
+        .await
+        .map_err(|e| UiError::Invalid(e.to_string()))?;
+    Ok(Redirect::to("/ui/engine/registry").into_response())
+}
+pub(super) async fn extension_switch(
+    State(state): State<AppState>,
+    Extension(session): Extension<SessionCtx>,
+    Form(f): Form<EntrySwitchForm>,
+) -> UiResult<Response> {
+    let project = session.scope.ok_or(UiError::BadRequest(
+        "Choose a project scope to manage extensions.",
+    ))?;
+    let next_state = if f.state == "enabled" {
+        "disabled"
+    } else {
+        "enabled"
+    };
+    registry_admin::service(&state)
+        .set_extension_state(
+            project.as_uuid(),
+            f.registry_id,
+            &f.name,
+            &f.version,
+            next_state,
+            "owner",
+        )
+        .await
+        .map_err(|e| UiError::Invalid(e.to_string()))?;
+    Ok(Redirect::to("/ui/engine/registry").into_response())
+}
+
+fn is_registry_config_change(change: &PendingChange) -> bool {
+    matches!(
+        change.kind.as_str(),
+        "registry_subscription" | "extension_enable"
+    )
+}
+
+fn pending_row(
+    change: PendingChange,
+    registries: &[crate::service::registry::RegistryView],
+) -> PendingRow {
+    let permissions = if change.kind == "extension_enable" {
+        change
+            .to_value
+            .as_ref()
+            .and_then(|v| v.get("enable"))
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .filter_map(|name| {
+                registries.iter().find_map(|r| {
+                    r.entries.iter().find(|e| e.name == name).map(|e| {
+                        format!(
+                            "{}: {}",
+                            name,
+                            e.permissions
+                                .iter()
+                                .map(|p| permission_words(p))
+                                .collect::<Vec<_>>()
+                                .join("; ")
+                        )
+                    })
+                })
+            })
+            .collect()
+    } else {
+        vec![]
+    };
+    PendingRow {
+        id: change.id.to_string(),
+        kind: if change.kind == "registry_subscription" {
+            "Registry subscriptions".into()
+        } else {
+            "Extension enable and disable choices".into()
+        },
+        subject: change.subject,
+        from: change
+            .from_value
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "(none)".into()),
+        to: change
+            .to_value
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "(none)".into()),
+        permissions,
+    }
+}
+
+pub(super) async fn review_pending(
+    State(state): State<AppState>,
+    Form(f): Form<PendingForm>,
+) -> UiResult<Response> {
+    if !["approve", "reject"].contains(&f.decision.as_str()) {
+        return Err(UiError::Invalid("Choose approve or reject.".into()));
+    }
+    let pending = state
+        .store
+        .open_pending_changes()
+        .await?
+        .into_iter()
+        .find(|c| c.id == f.id)
+        .ok_or(UiError::NotFound("pending config change"))?;
+    if !is_registry_config_change(&pending) {
+        return Err(UiError::Invalid(
+            "This review action is only for registry config changes.".into(),
+        ));
+    }
+    if f.decision == "approve" {
+        if pending.kind == "extension_enable" {
+            apply_extension_config_change_atomic(&state, &pending).await?;
+            return Ok(Redirect::to("/ui/engine/registry").into_response());
+        }
+        apply_registry_config_change(&state, &pending).await?;
+    }
+    state
+        .store
+        .decide_pending_change(
+            f.id,
+            if f.decision == "approve" {
+                "approved"
+            } else {
+                "rejected"
+            },
+            "owner",
+            state.clock.now(),
+        )
+        .await?;
+    Ok(Redirect::to("/ui/engine/registry").into_response())
+}
+
+async fn apply_extension_config_change_atomic(
+    state: &AppState,
+    change: &PendingChange,
+) -> UiResult<()> {
+    use std::collections::BTreeMap;
+
+    let target = change
+        .to_value
+        .as_ref()
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| UiError::Invalid("The proposed extension choices are invalid.".into()))?;
+    let previous = change
+        .from_value
+        .as_ref()
+        .and_then(serde_json::Value::as_object);
+    let names = |value: Option<&serde_json::Value>| {
+        value
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+    };
+    let mut actions = BTreeMap::<String, bool>::new();
+    for name in names(target.get("enable")) {
+        actions.insert(name.to_string(), true);
+    }
+    for name in names(target.get("disable")) {
+        actions.insert(name.to_string(), false);
+    }
+    for name in names(previous.and_then(|old| old.get("enable"))) {
+        actions.entry(name.to_string()).or_insert(false);
+    }
+    let layer = change
+        .subject
+        .split_once('/')
+        .map(|(layer, _)| layer)
+        .ok_or_else(|| UiError::Invalid("The pending change has no config layer.".into()))?;
+    let config_project = if layer == "workspace" {
+        None
+    } else {
+        Some(Uuid::parse_str(layer).map_err(|_| {
+            UiError::Invalid("The pending change has an invalid project scope.".into())
+        })?)
+    };
+    let project_ids = if let Some(project_id) = config_project {
+        vec![project_id]
+    } else {
+        state
+            .store
+            .list_projects()
+            .await?
+            .into_iter()
+            .map(|project| project.id.as_uuid())
+            .collect::<Vec<_>>()
+    };
+    let has_enable = actions.values().any(|enabled| *enabled);
+    if project_ids.is_empty() && has_enable {
+        return Err(UiError::Invalid(
+            "This workspace enables extensions, but there are no projects to receive the per-project approvals. Create or register a project, then review this change again.".into(),
+        ));
+    }
+
+    // Resolve every name unambiguously before preparing any writes.
+    let service = registry_admin::service(state);
+    let registries = service
+        .list()
+        .await
+        .map_err(|e| UiError::Internal(e.to_string()))?;
+    let mut entries = BTreeMap::new();
+    for name in actions.keys() {
+        let matching = registries
+            .iter()
+            .flat_map(|registry| {
+                registry
+                    .entries
+                    .iter()
+                    .filter(move |entry| entry.name == *name)
+                    .map(move |entry| (registry, entry))
+            })
+            .collect::<Vec<_>>();
+        if matching.len() != 1 {
+            return Err(UiError::Invalid(if matching.is_empty() {
+                format!("Extension {name} is not in a subscribed registry.")
+            } else {
+                format!(
+                    "Extension {name} appears in more than one subscribed registry; resolve the duplicate before applying this change."
+                )
+            }));
+        }
+        entries.insert(name.clone(), matching[0]);
+    }
+
+    let now = state.clock.now();
+    let mut approval_writes = Vec::<ExtensionApprovalWrite>::new();
+    let mut audit_writes = Vec::<ExtensionAuditWrite>::new();
+    for project_id in project_ids {
+        let existing = state.store.extension_approvals(project_id).await?;
+        for (name, enabled) in &actions {
+            let (registry, entry) = entries[name];
+            let old = existing.iter().find(|approval| {
+                approval.registry_id == registry.id
+                    && approval.name == *name
+                    && approval.version == entry.version
+                    && approval.checksum == entry.checksum
+            });
+            if !enabled && old.is_none() {
+                continue;
+            }
+            let state_value = if *enabled { "enabled" } else { "disabled" };
+            approval_writes.push(ExtensionApprovalWrite {
+                project_id,
+                registry_id: registry.id,
+                name: entry.name.clone(),
+                version: entry.version.clone(),
+                checksum: entry.checksum.clone(),
+                permissions: serde_json::json!(entry.permissions),
+                mode: old.map_or_else(|| "shadow".into(), |approval| approval.mode.clone()),
+                state: state_value.into(),
+                now,
+            });
+            audit_writes.push(ExtensionAuditWrite {
+                id: Uuid::now_v7(),
+                project_id: Some(project_id),
+                registry_id: Some(registry.id),
+                extension_name: Some(entry.name.clone()),
+                action: if *enabled {
+                    "extension.approved_from_config".into()
+                } else {
+                    "extension.disabled_from_config".into()
+                },
+                outcome: Some("ok".into()),
+                actor: Some("owner".into()),
+                created_at: now,
+            });
+        }
+    }
+    if approval_writes.is_empty() && has_enable {
+        return Err(UiError::Invalid(
+            "No project has an approval for an extension in this change. Approve an extension for a project in the Registry tab first, or reject this change.".into(),
+        ));
+    }
+
+    let snapshot = state
+        .store
+        .live_config_snapshots()
+        .await?
+        .into_iter()
+        .find(|snapshot| {
+            snapshot.project_id == config_project
+                && snapshot.path
+                    == if config_project.is_some() {
+                        ".axle/config.toml"
+                    } else {
+                        "axle.toml"
+                    }
+        })
+        .ok_or(UiError::Conflict(
+            "The config file changed while this review was open. Refresh and review again.".into(),
+        ))?;
+    let mut parsed = snapshot
+        .parsed_json
+        .clone()
+        .unwrap_or_else(|| serde_json::json!({}));
+    parsed
+        .as_object_mut()
+        .ok_or_else(|| UiError::Invalid("The stored config snapshot is not an object.".into()))?
+        .insert(
+            "extensions".into(),
+            change.to_value.clone().unwrap_or_default(),
+        );
+    let write = ConfigSnapshotWrite {
+        id: Uuid::now_v7(),
+        project_id: snapshot.project_id,
+        source_id: snapshot.source_id,
+        commit_sha: snapshot.commit_sha,
+        path: snapshot.path,
+        blob_sha: snapshot.blob_sha,
+        parsed_json: Some(parsed),
+        errors: snapshot.errors,
+        state: "applied".into(),
+        created_at: now,
+    };
+    state
+        .store
+        .approve_extension_config_change(
+            &ExtensionConfigReviewWrite {
+                pending_id: change.id,
+                actor: "owner".into(),
+                now,
+                snapshot: write,
+                approvals: approval_writes,
+                audits: audit_writes,
+            },
+            snapshot.id,
+        )
+        .await?;
+    Ok(())
+}
+
+async fn apply_registry_config_change(state: &AppState, change: &PendingChange) -> UiResult<()> {
+    let target = change
+        .to_value
+        .clone()
+        .ok_or_else(|| UiError::Invalid("The pending change has no proposed value.".into()))?;
+    let subscriptions = target.as_array().ok_or_else(|| {
+        UiError::Invalid("The proposed registry subscriptions are invalid.".into())
+    })?;
+    let layer = change
+        .subject
+        .split_once('/')
+        .map(|(layer, _)| layer)
+        .ok_or_else(|| UiError::Invalid("The pending change has no config layer.".into()))?;
+    let project_id = if layer == "workspace" {
+        None
+    } else {
+        Some(Uuid::parse_str(layer).map_err(|_| {
+            UiError::Invalid("The pending change has an invalid project scope.".into())
+        })?)
+    };
+    let file_path = if project_id.is_some() {
+        ".axle/config.toml"
+    } else {
+        "axle.toml"
+    };
+    let snapshot = state
+        .store
+        .live_config_snapshots()
+        .await?
+        .into_iter()
+        .find(|s| s.project_id == project_id && s.path == file_path)
+        .ok_or(UiError::Conflict(
+            "The config file changed while this review was open. Refresh and review again.".into(),
+        ))?;
+    let previous_repos: Vec<String> = change
+        .from_value
+        .as_ref()
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|sub| sub.get("repo").and_then(serde_json::Value::as_str))
+        .map(|repo| {
+            crate::service::registry::parse_spec(repo)
+                .map(|(repo, _)| repo.to_string())
+                .map_err(|e| UiError::Invalid(e.to_string()))
+        })
+        .collect::<UiResult<_>>()?;
+    let service = registry_admin::service(state);
+    let mut desired = Vec::new();
+    for sub in subscriptions {
+        let repo = sub
+            .get("repo")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| UiError::Invalid("A registry subscription has no repository.".into()))?;
+        let rev = sub
+            .get("rev")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                UiError::Invalid("A registry subscription has no pinned revision.".into())
+            })?;
+        let repo = crate::service::registry::parse_spec(repo)
+            .map(|(repo, _)| repo.to_string())
+            .map_err(|e| UiError::Invalid(e.to_string()))?;
+        service
+            .add(&format!("{repo}@{rev}"), "owner")
+            .await
+            .map_err(|e| UiError::Invalid(e.to_string()))?;
+        desired.push(repo);
+    }
+    for existing in service
+        .list()
+        .await
+        .map_err(|e| UiError::Internal(e.to_string()))?
+    {
+        let existing_repo = crate::service::registry::parse_spec(&existing.repo)
+            .map(|(repo, _)| repo.to_string())
+            .map_err(|e| UiError::Invalid(e.to_string()))?;
+        if previous_repos.iter().any(|repo| repo == &existing_repo)
+            && !desired.iter().any(|repo| repo == &existing_repo)
+        {
+            service
+                .remove(&existing_repo, "owner")
+                .await
+                .map_err(|e| UiError::Invalid(e.to_string()))?;
+        }
+    }
+    let mut parsed = snapshot
+        .parsed_json
+        .clone()
+        .unwrap_or_else(|| serde_json::json!({}));
+    parsed
+        .as_object_mut()
+        .ok_or_else(|| UiError::Invalid("The stored config snapshot is not an object.".into()))?
+        .insert("registries".into(), target);
+    let write = ConfigSnapshotWrite {
+        id: Uuid::now_v7(),
+        project_id: snapshot.project_id,
+        source_id: snapshot.source_id,
+        commit_sha: snapshot.commit_sha,
+        path: snapshot.path,
+        blob_sha: snapshot.blob_sha,
+        parsed_json: Some(parsed),
+        errors: snapshot.errors,
+        state: "applied".into(),
+        created_at: state.clock.now(),
+    };
+    state
+        .store
+        .apply_config_snapshot(&write, Some(snapshot.id), None, &[])
+        .await?
+        .ok_or_else(|| {
+            UiError::Conflict("The config snapshot changed before approval was applied.".into())
+        })?;
+    Ok(())
+}
