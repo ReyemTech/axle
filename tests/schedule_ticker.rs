@@ -121,6 +121,7 @@ store_matrix!(
                     canonical_url: String::new(),
                     metadata_json: "{}".into(),
                     created_at: clock.now(),
+                    standing_job_id: None,
                 },
             )
             .await

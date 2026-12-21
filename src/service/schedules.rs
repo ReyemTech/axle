@@ -125,6 +125,7 @@ impl ScheduleService {
                     external_id,
                     canonical_url: String::new(),
                     created_at: now,
+                    standing_job_id: None,
                 },
             )
             .await?;
