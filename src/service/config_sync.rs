@@ -3,9 +3,9 @@
 //! optional `axle-registry.toml`) at the bound branch's head become the workspace layer.
 //!
 //! A push to the bound branch sets the binding's pending commit (`http::forge`); the
-//! leader's loop reads that commit within [`POLL`]. Every [`FULL_EVERY`], and on the engine's
-//! reconcile interval while webhooks are unhealthy, it reads the branch head instead, the
-//! same way (a PAT-only setup has no webhook). Both go through
+//! per-scope job reads the branch head within [`POLL`]. Every [`FULL_EVERY`], and on the
+//! engine's reconcile interval while webhooks are unhealthy, it reads the head anyway (a
+//! PAT-only setup has no webhook). Both go through
 //! [`config_files::apply`]: an unchanged blob is a no-op, a file that fails any check is
 //! refused whole and the last good snapshot stays, gated values wait as pending changes.
 
@@ -18,7 +18,6 @@ use crate::clock::Clock;
 use crate::delivery::engine::ObserveError;
 use crate::delivery::engine::github::GithubForge;
 use crate::events::{Event, EventBus};
-use crate::http::Shutdown;
 use crate::service::config_files::{self, APPLIED, Applied, FetchedFile};
 use crate::service::registry::{self, MANIFEST, MAX_MANIFEST_BYTES};
 use crate::settings::{ConfigFile, MAX_CONFIG_FILE, SettingScope};
@@ -60,7 +59,7 @@ impl ConfigSyncError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SyncOutcome {
     pub commit: String,
-    /// `unchanged`, `applied` or `refused`.
+    /// `unchanged`, `applied`, `refused`, or `superseded` (rebound while it read).
     pub outcome: &'static str,
     /// Changes the sync left waiting for the owner.
     pub pending: usize,
@@ -182,50 +181,31 @@ impl ConfigSyncService {
         self.sync_at(&b, &head, b.pending_commit.as_deref()).await
     }
 
-    /// One pass of the leader's loop: the head when `full`, else a pushed commit if any.
-    pub async fn tick(&self, full: bool) -> Result<Option<SyncOutcome>, ConfigSyncError> {
+    /// One pass of the per-scope job (every [`POLL`]): syncs the branch head when a push is
+    /// queued, or when the last sync is older than [`FULL_EVERY`] (`unhealthy_every` while
+    /// webhooks are unhealthy). A push is a nudge, never the commit to read: webhooks can
+    /// arrive out of order, so the head is always what is applied.
+    pub async fn tick(
+        &self,
+        unhealthy_every: Duration,
+    ) -> Result<Option<SyncOutcome>, ConfigSyncError> {
         let Some(b) = self.store.get_config_binding().await? else {
             return Ok(None);
         };
-        if full {
-            return self.sync().await.map(Some);
+        let now = self.clock.now();
+        let healthy = crate::service::forge_webhooks::summary(&*self.store, "github", now)
+            .await
+            .is_ok_and(|s| s.healthy);
+        let every = crate::service::forge_webhooks::reconcile_interval(
+            FULL_EVERY,
+            unhealthy_every,
+            healthy,
+        );
+        let due = b.synced_at.is_none_or(|t| now - t >= every);
+        if b.pending_commit.is_none() && !due {
+            return Ok(None);
         }
-        match b.pending_commit.clone() {
-            Some(commit) => self.sync_at(&b, &commit, Some(&commit)).await.map(Some),
-            None => Ok(None),
-        }
-    }
-
-    /// Runs [`tick`](Self::tick) every [`POLL`], fully every [`FULL_EVERY`] (startup
-    /// included), or every `unhealthy_every` while webhooks are unhealthy, until `shutdown`.
-    /// On the leader only; a failure is logged and the next pass tries again.
-    pub async fn run(self: Arc<Self>, shutdown: Shutdown, unhealthy_every: Duration) {
-        let mut next_full = tokio::time::Instant::now();
-        loop {
-            let full = tokio::time::Instant::now() >= next_full;
-            if let Err(e) = self.tick(full).await {
-                eprintln!("axl: config sync: {}: {e}", e.class());
-            }
-            if full {
-                let healthy = crate::service::forge_webhooks::summary(
-                    &*self.store,
-                    "github",
-                    self.clock.now(),
-                )
-                .await
-                .is_ok_and(|s| s.healthy);
-                next_full = tokio::time::Instant::now()
-                    + crate::service::forge_webhooks::reconcile_interval(
-                        FULL_EVERY,
-                        unhealthy_every,
-                        healthy,
-                    );
-            }
-            tokio::select! {
-                _ = tokio::time::sleep(POLL) => {}
-                _ = shutdown.wait() => return,
-            }
-        }
+        self.sync().await.map(Some)
     }
 
     async fn finish(
@@ -236,7 +216,7 @@ impl ConfigSyncService {
         error: Option<&str>,
     ) -> Result<(), StoreError> {
         self.store
-            .finish_config_sync(b.repo_id, seen, synced, error, self.clock.now())
+            .finish_config_sync(b.repo_id, &b.branch, seen, synced, error, self.clock.now())
             .await
             .map(|_| ())
     }
@@ -301,6 +281,20 @@ impl ConfigSyncService {
                     .await;
             }
         };
+        // A rebind while this read ran: the new binding's sync applies, not this one.
+        let same = |c: &Option<ConfigBinding>| {
+            c.as_ref().is_some_and(|c| {
+                (c.repo_id, &c.branch, c.trust_merges) == (b.repo_id, &b.branch, b.trust_merges)
+            })
+        };
+        if !same(&self.store.get_config_binding().await?) {
+            return Ok(SyncOutcome {
+                commit: commit.to_string(),
+                outcome: "superseded",
+                pending: 0,
+                errors: Vec::new(),
+            });
+        }
         let now = self.clock.now();
         let applied = config_files::apply(
             &*self.store,
@@ -314,6 +308,15 @@ impl ConfigSyncService {
             },
         )
         .await?;
+        // Rebound between the check and the write: queue the new binding, whose sync then
+        // replaces this layer (its blob differs).
+        if let Some(c) = self.store.get_config_binding().await?
+            && !same(&Some(c.clone()))
+        {
+            self.store
+                .queue_config_sync(&c.repo, &c.branch, commit, now)
+                .await?;
+        }
         let mut changed = matches!(applied, Applied::Applied { .. });
         if let (Applied::Applied { .. } | Applied::Unchanged, Some(m), Some(entries)) =
             (&applied, &manifest, entries)

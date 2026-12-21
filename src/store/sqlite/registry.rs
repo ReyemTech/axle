@@ -583,14 +583,15 @@ impl SqliteStore {
     pub(super) async fn finish_config_sync(
         &self,
         repo_id: i64,
+        branch: &str,
         seen: Option<&str>,
         synced: Option<&str>,
         error: Option<&str>,
         now: time::OffsetDateTime,
     ) -> StoreResult<bool> {
         let mut tx = self.db.write().await?;
-        let n = sqlx::query("UPDATE config_bindings SET pending_commit=CASE WHEN pending_commit IS ?3 THEN NULL ELSE pending_commit END,synced_commit=COALESCE(?4,synced_commit),last_error=?5,synced_at=?6 WHERE scope_id = ?1 AND repo_id = ?2")
-            .bind(self.db.scope()).bind(repo_id).bind(seen).bind(synced).bind(error).bind(ts::enc(now))
+        let n = sqlx::query("UPDATE config_bindings SET pending_commit=CASE WHEN pending_commit IS ?3 THEN NULL ELSE pending_commit END,synced_commit=COALESCE(?4,synced_commit),last_error=?5,synced_at=?6 WHERE scope_id = ?1 AND repo_id = ?2 AND branch = ?7")
+            .bind(self.db.scope()).bind(repo_id).bind(seen).bind(synced).bind(error).bind(ts::enc(now)).bind(branch)
             .execute(&mut *tx).await?.rows_affected();
         tx.commit().await?;
         Ok(n > 0)

@@ -3243,12 +3243,13 @@ impl Store for SqliteStore {
     async fn finish_config_sync(
         &self,
         repo_id: i64,
+        branch: &str,
         seen: Option<&str>,
         synced: Option<&str>,
         error: Option<&str>,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
-        SqliteStore::finish_config_sync(self, repo_id, seen, synced, error, now).await
+        SqliteStore::finish_config_sync(self, repo_id, branch, seen, synced, error, now).await
     }
     async fn put_extension_approval(&self, x: &ExtensionApprovalWrite) -> StoreResult<()> {
         SqliteStore::put_extension_approval(self, x).await

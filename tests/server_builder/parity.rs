@@ -39,6 +39,7 @@ async fn axl_serve_starts_what_it_started_before() {
             "job:lifecycle-stalls",
             "job:fleet-scheduler",
             "job:task-spans-backfill",
+            "job:config-sync",
             "task:leader"
         ]
     );
@@ -57,6 +58,7 @@ async fn with_a_secret_key_the_app_check_and_webhook_prune_run_too() {
             "job:lifecycle-stalls",
             "job:fleet-scheduler",
             "job:task-spans-backfill",
+            "job:config-sync",
             "task:metrics",
             "task:leader",
         ]

@@ -46,8 +46,11 @@ const FLEET_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
 /// How often a scheduler prunes fleet logs.
 const FLEET_PRUNE_EVERY: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
+/// Syncs the workspace config repo (`service::config_sync`).
+pub(crate) const CONFIG_SYNC: &str = "config-sync";
+
 /// Names an extension cannot register.
-pub(crate) const RESERVED: [&str; 11] = [
+pub(crate) const RESERVED: [&str; 12] = [
     HANDOFF,
     SETTINGS_CACHE,
     GITHUB_APP_CHECKS,
@@ -59,6 +62,7 @@ pub(crate) const RESERVED: [&str; 11] = [
     LIFECYCLE_STALLS,
     TASK_SPANS_BACKFILL,
     FLEET_SCHEDULER,
+    CONFIG_SYNC,
 ];
 
 /// The built-in subscribers, registered by `ServerBuilder::new`.
@@ -201,6 +205,33 @@ impl PruneClock {
     }
 }
 
+/// Per scope, on workers: a queued push, else the hourly re-read (`ConfigSyncService::tick`).
+struct ConfigSync;
+
+#[async_trait::async_trait]
+impl Job for ConfigSync {
+    async fn run(&self, ctx: JobContext) -> Result<(), JobError> {
+        let Some(scope) = ctx.scope else {
+            return Ok(());
+        };
+        let s = &scope.state;
+        let service = crate::service::config_sync::ConfigSyncService::new(
+            s.store.clone(),
+            s.clock.clone(),
+            Arc::new(crate::http::registry_admin::read_forge(s)),
+        )
+        .with_events(s.bus.clone());
+        // A failed read is recorded on the binding; the next run tries again.
+        if let Err(e) = service
+            .tick(s.config.engine_reconcile.min(s.config.github.poll))
+            .await
+        {
+            eprintln!("axl: config sync: {}: {e}", e.class());
+        }
+        Ok(())
+    }
+}
+
 /// Per scope, on workers, in the background: never holds up startup. Each batch's writes
 /// are idempotent, so workers that run it together write each span once; progress is
 /// stored, so a restart resumes.
@@ -290,6 +321,17 @@ pub(crate) async fn startup(state: &AppState) -> Startup {
             TASK_SPANS_BACKFILL,
             SPANS_BACKFILL_EVERY,
             Arc::new(SpansBackfill),
+        )
+        .on_workers()
+        .per_scope(),
+    );
+    // Every worker runs it: a sync holds the binding's lease, and an unchanged blob is a
+    // no-op.
+    jobs.push(
+        JobSpec::every(
+            CONFIG_SYNC,
+            crate::service::config_sync::POLL,
+            Arc::new(ConfigSync),
         )
         .on_workers()
         .per_scope(),

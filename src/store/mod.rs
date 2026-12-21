@@ -3047,13 +3047,14 @@ pub trait Store: Send + Sync {
         commit: &str,
         now: OffsetDateTime,
     ) -> StoreResult<bool>;
-    /// Records a sync of the binding of repository `repo_id`: `synced` (when it read a
+    /// Records a sync of the binding of repository `repo_id` and `branch`: `synced` (when it read a
     /// commit) and `error` (`None` clears it). The pending commit is cleared only while it is
     /// still `seen`, so a push that lands during the sync stays queued. Whether the binding
-    /// still names that repository.
+    /// still names that repository and branch.
     async fn finish_config_sync(
         &self,
         repo_id: i64,
+        branch: &str,
         seen: Option<&str>,
         synced: Option<&str>,
         error: Option<&str>,

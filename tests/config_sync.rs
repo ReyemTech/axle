@@ -1,5 +1,5 @@
 //! The workspace config repo: the binding's store rules and `service::config_sync` against a
-//! stub GitHub, on both stores. A push queues a sync, an unchanged blob is a no-op, a bad
+//! stub GitHub, on both stores. A push queues a sync of the branch head, an unchanged blob is a no-op, a bad
 //! file (or a bad `axle-registry.toml` beside it) is refused whole and the last good layer
 //! stays, and gated keys wait as pending changes.
 use std::collections::HashMap;
@@ -19,6 +19,8 @@ use axum::{Json, Router};
 use serde_json::{Value, json};
 use time::macros::datetime;
 
+/// The re-read interval while webhooks are unhealthy (no webhook is recorded here).
+const EVERY: std::time::Duration = std::time::Duration::from_secs(300);
 const NOW: time::OffsetDateTime = datetime!(2026-12-21 9:00 UTC);
 
 fn sha(c: char) -> String {
@@ -146,7 +148,7 @@ store_matrix!(
             .await
             .unwrap();
         assert!(
-            s.finish_config_sync(7, Some(&sha('a')), Some(&sha('a')), None, NOW)
+            s.finish_config_sync(7, "main", Some(&sha('a')), Some(&sha('a')), None, NOW)
                 .await
                 .unwrap()
         );
@@ -155,7 +157,7 @@ store_matrix!(
         assert_eq!(b.synced_commit, Some(sha('a')));
         assert_eq!(b.synced_at, Some(NOW));
         // A failure keeps the synced commit and the queue; the next good sync clears the error.
-        s.finish_config_sync(7, None, None, Some("boom"), NOW)
+        s.finish_config_sync(7, "main", None, None, Some("boom"), NOW)
             .await
             .unwrap();
         let b = s.get_config_binding().await.unwrap().unwrap();
@@ -171,14 +173,14 @@ store_matrix!(
                 Some("boom")
             )
         );
-        s.finish_config_sync(7, Some(&sha('b')), Some(&sha('b')), None, NOW)
+        s.finish_config_sync(7, "main", Some(&sha('b')), Some(&sha('b')), None, NOW)
             .await
             .unwrap();
         let b = s.get_config_binding().await.unwrap().unwrap();
         assert_eq!((b.pending_commit, b.last_error), (None, None));
         // An old repo id finds nothing.
         assert!(
-            !s.finish_config_sync(6, None, None, None, NOW)
+            !s.finish_config_sync(6, "main", None, None, None, NOW)
                 .await
                 .unwrap()
         );
@@ -266,13 +268,13 @@ store_matrix!(
             "version = 1\n[settings]\nwork.stall_minutes = 50\n",
             Some("version = 1\n"),
         );
-        assert_eq!(svc.tick(false).await.unwrap(), None);
+        assert_eq!(svc.tick(EVERY).await.unwrap(), None);
         assert!(
             s.queue_config_sync("acme/workspace", "main", &sha('e'), NOW)
                 .await
                 .unwrap()
         );
-        let out = svc.tick(false).await.unwrap().unwrap();
+        let out = svc.tick(EVERY).await.unwrap().unwrap();
         assert_eq!(
             (out.commit.as_str(), out.outcome),
             (sha('e').as_str(), "applied")
@@ -285,6 +287,24 @@ store_matrix!(
             live.iter()
                 .any(|x| x.path == "axle-registry.toml" && x.commit_sha == sha('e'))
         );
+        // A late webhook for an older commit only nudges: the head is what applies.
+        s.queue_config_sync("acme/workspace", "main", &sha('a'), NOW)
+            .await
+            .unwrap();
+        let out = svc.tick(EVERY).await.unwrap().unwrap();
+        assert_eq!(
+            (out.commit.as_str(), out.outcome),
+            (sha('e').as_str(), "unchanged")
+        );
+        assert_eq!(
+            s.get_config_binding()
+                .await
+                .unwrap()
+                .unwrap()
+                .pending_commit,
+            None
+        );
+        assert_eq!(effective(s, "work.stall_minutes").await.0, json!(50));
         // Removing gated review.max_rounds from the file replaced its pending change.
         assert_eq!(svc.status().await.unwrap().pending_changes, 0);
 

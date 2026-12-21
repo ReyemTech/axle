@@ -4589,6 +4589,7 @@ impl Store for MeteredStore {
     async fn finish_config_sync(
         &self,
         repo_id: i64,
+        branch: &str,
         seen: Option<&str>,
         synced: Option<&str>,
         error: Option<&str>,
@@ -4597,7 +4598,7 @@ impl Store for MeteredStore {
         self.timed(
             "finish_config_sync",
             self.inner
-                .finish_config_sync(repo_id, seen, synced, error, now),
+                .finish_config_sync(repo_id, branch, seen, synced, error, now),
         )
         .await
     }

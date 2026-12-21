@@ -32,6 +32,7 @@ async fn config_repo_page_shows_the_binding_and_its_sync_state() {
         .store
         .finish_config_sync(
             7,
+            "main",
             None,
             Some(&"a".repeat(40)),
             Some("axle.toml not found"),
