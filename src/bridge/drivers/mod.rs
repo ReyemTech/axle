@@ -91,6 +91,10 @@ pub trait Driver: Send + Sync {
     async fn verify_idle(&self, expect: Option<&str>) -> Verify;
     /// Waits up to `limit` for the pane's agent to be idle; whether it is.
     async fn wait_idle(&self, limit: Duration) -> bool;
+    /// What the pane showed when it did not go idle, for the refusal (herdr's status).
+    async fn idle_detail(&self) -> Option<String> {
+        None
+    }
     /// Submits the fixed `text` as a prompt in the pane.
     async fn prompt(&self, text: &str) -> ResetOutcome;
     /// Types `/clear` into the pane.
@@ -150,21 +154,31 @@ impl Locator {
         })
     }
 
-    /// The driver for this locator, for the harness process `harness_pid`.
-    pub fn driver(&self, home: Option<&Path>, harness_pid: u32) -> Box<dyn Driver> {
+    /// The driver for this locator, for the harness process `harness_pid`. `background_ok`:
+    /// the harness's subagents survive a `/clear` (Claude Code), so a herdr pane `working`
+    /// only on them counts as ready once the main turn is idle.
+    pub fn driver(
+        &self,
+        home: Option<&Path>,
+        harness_pid: u32,
+        background_ok: bool,
+    ) -> Box<dyn Driver> {
+        let turn_file = home.map(|h| crate::bridge::session_file::turn_path(h, harness_pid));
         match self.driver {
             PaneDriver::Herdr => Box::new(herdr::Herdr {
                 bin: self.bin.clone().unwrap_or_else(|| PathBuf::from("herdr")),
                 pane: self.pane_id.clone(),
                 socket: self.socket.clone(),
                 limit: COMMAND_LIMIT,
+                turn_file,
+                background_ok,
             }),
             PaneDriver::Tmux => Box::new(tmux::Tmux {
                 bin: PathBuf::from("tmux"),
                 pane: self.pane_id.clone(),
                 socket: self.socket.clone(),
                 harness_pid,
-                turn_file: home.map(|h| crate::bridge::session_file::turn_path(h, harness_pid)),
+                turn_file,
                 limit: COMMAND_LIMIT,
             }),
         }
@@ -191,8 +205,9 @@ pub fn detect(
     home: Option<&Path>,
     harness_pid: u32,
     env: &dyn Fn(&str) -> Option<String>,
+    background_ok: bool,
 ) -> Option<Box<dyn Driver>> {
-    locate(home, harness_pid, Locator::from_env(env))
+    locate(home, harness_pid, Locator::from_env(env), background_ok)
 }
 
 /// The driver for this harness: the hook's `pane.json`, else `fallback` (the pane the
@@ -201,12 +216,13 @@ pub fn locate(
     home: Option<&Path>,
     harness_pid: u32,
     fallback: Option<Locator>,
+    background_ok: bool,
 ) -> Option<Box<dyn Driver>> {
     let from_file = home.and_then(|h| {
         crate::bridge::session_file::read_json::<Locator>(&pane_path(h, harness_pid))
     });
     let locator = from_file.or(fallback)?;
-    Some(locator.driver(home, harness_pid))
+    Some(locator.driver(home, harness_pid, background_ok))
 }
 
 /// Verifies the pane, waits for it to be idle, verifies it again, asks the server whether
@@ -244,8 +260,13 @@ pub async fn run_reset(
         return no;
     }
     if !d.wait_idle(idle_wait).await {
+        let seen = d
+            .idle_detail()
+            .await
+            .map(|s| format!(" ({s})"))
+            .unwrap_or_default();
         return ResetOutcome::Refused(format!(
-            "the {} pane {} did not go idle within {} s",
+            "the {} pane {} did not go idle within {} s{seen}",
             d.kind(),
             d.pane(),
             idle_wait.as_secs()
@@ -274,6 +295,19 @@ pub async fn run_reset(
         }
         _ => cleared,
     }
+}
+
+/// Whether the hooks' turn file `file` says the main turn is idle, settled for
+/// `IDLE_SETTLE`. Subagents do not count: Stop reports idle while they run.
+pub(crate) fn turn_idle(file: Option<&Path>) -> bool {
+    let Some(file) = file else {
+        return false;
+    };
+    matches!(
+        crate::bridge::session_file::read_turn_at(file),
+        Some((crate::domain::TurnState::Idle, Some(at)))
+            if time::OffsetDateTime::now_utc() - at >= crate::shared::protocol::IDLE_SETTLE
+    )
 }
 
 /// Runs `bin args`, with `envs` added, in its own process group (so it finishes even if

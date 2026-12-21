@@ -1061,9 +1061,9 @@ impl HandoffService {
         Ok(None)
     }
 
-    /// Whether the resetting `h` may still be typed: not when its session started a turn or
-    /// was woken since the reset began (`rules::turned_since_reset`); it is then cancelled
-    /// as outdated and asked again.
+    /// Whether the resetting `h` may still be typed: not when its session started a turn,
+    /// was woken, or had a subagent finish since the reset began or the save
+    /// (`rules::turned_since_reset`); it is then cancelled as outdated and asked again.
     async fn still_wanted(&self, h: Handoff) -> StoreResult<bool> {
         let (Some(reset_at), Some(saved_at)) = (h.reset_at, h.saved_at) else {
             return Ok(true);
@@ -1072,7 +1072,19 @@ impl HandoffService {
             return Ok(true);
         };
         let wakes = self.wakes_since(h.session_id, saved_at).await?;
-        if !rules::turned_since_reset(reset_at, s.turn_state_at, wakes) {
+        let finished = self
+            .store
+            .list_delegations(
+                &DelegationQuery {
+                    session: Some(s.id),
+                    ..DelegationQuery::default()
+                },
+                self.clock.now(),
+            )
+            .await?
+            .iter()
+            .any(|d| d.finished_at.is_some_and(|at| at > saved_at));
+        if !rules::turned_since_reset(reset_at, s.turn_state_at, wakes, finished) {
             return Ok(true);
         }
         self.cancel_outdated(&h, &[HandoffState::Resetting], &s, true)
@@ -1613,7 +1625,7 @@ impl HandoffService {
             .store
             .get_agent(s.agent_id)
             .await?
-            .is_some_and(|a| harness_subagents_survive_clear(&a.harness)))
+            .is_some_and(|a| text::harness_subagents_survive_clear(&a.harness)))
     }
 
     /// `Store::transition_handoff`, counting a move that happened.
@@ -1647,12 +1659,6 @@ impl HandoffService {
 /// daemon), so a pid cannot identify the session that continues a handoff.
 fn shares_harness_pid(harness: &str) -> bool {
     harness == "codex"
-}
-
-/// Whether subagents of `harness` keep running through a `/clear` and hand back to the fresh
-/// session (Claude Code), so a handoff need not wait for them.
-fn harness_subagents_survive_clear(harness: &str) -> bool {
-    harness == "claude-code"
 }
 
 /// The compose text for `h`: its trigger, context reading and finished task, and whether

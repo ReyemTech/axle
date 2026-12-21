@@ -11,7 +11,8 @@ use axle::bridge::drivers::{
     Authorize, Driver, Locator, ResetOutcome, Verify, detect, pane_path, run_reset,
 };
 use axle::bridge::natives::hash_native;
-use axle::domain::PaneDriver;
+use axle::bridge::session_file::write_turn;
+use axle::domain::{PaneDriver, TurnState};
 
 const FAKE_HERDR: &str = r#"#!/bin/sh
 d=$(dirname "$0")
@@ -68,6 +69,22 @@ fn herdr(dir: &Dir, status: &str) -> Herdr {
         pane: "w1:p1".into(),
         socket: Some("/tmp/herdr-test.sock".into()),
         limit: Duration::from_secs(5),
+        turn_file: None,
+        background_ok: false,
+    }
+}
+
+/// [`herdr`] for a Claude Code pane (`background_ok`) whose hooks' turn file says `state`,
+/// reported `ago` (no file with `None`).
+fn claude(dir: &Dir, status: &str, turn: Option<(TurnState, Duration)>) -> Herdr {
+    let file = dir.0.join("turn");
+    if let Some((state, ago)) = turn {
+        write_turn(&file, state, time::OffsetDateTime::now_utc() - ago).unwrap();
+    }
+    Herdr {
+        turn_file: Some(file),
+        background_ok: true,
+        ..herdr(dir, status)
     }
 }
 
@@ -130,10 +147,10 @@ async fn codex_reset_clears_then_submits_the_follow_up() {
         argv(&dir),
         [
             format!("pane get w1:p1{socket}"),
-            format!("agent wait w1:p1 --until idle --timeout 2000{socket}"),
+            format!("agent wait w1:p1 --until idle --until done --timeout 2000{socket}"),
             format!("pane get w1:p1{socket}"),
             format!("agent prompt w1:p1 /clear{socket}"),
-            format!("agent wait w1:p1 --until idle --timeout 5000{socket}"),
+            format!("agent wait w1:p1 --until idle --until done --timeout 5000{socket}"),
             format!("agent prompt w1:p1 {CLEAR_FOLLOW_UP}{socket}"),
         ]
     );
@@ -161,13 +178,15 @@ async fn codex_follow_up_skipped_when_the_pane_stays_busy() {
     assert!(prompts[0].starts_with("agent prompt w1:p1 /clear"));
 }
 
-/// Wants the reset, and from then on makes the fake's idle wait in `.0` fail (`wait.rc`).
+/// Wants the reset, and from then on makes the fake's idle wait in `.0` fail (`wait.rc`)
+/// and its pane read `working` (the cleared pane stays busy).
 struct WaitOnce(PathBuf);
 
 #[async_trait::async_trait]
 impl Authorize for WaitOnce {
     async fn still_wanted(&self) -> bool {
         std::fs::write(self.0.join("wait.rc"), "1").unwrap();
+        std::fs::write(self.0.join("pane.after.json"), fixture("working")).unwrap();
         true
     }
 }
@@ -183,7 +202,7 @@ async fn verify_match_clears() {
         argv(&dir),
         [
             format!("pane get w1:p1{socket}"),
-            format!("agent wait w1:p1 --until idle --timeout 2000{socket}"),
+            format!("agent wait w1:p1 --until idle --until done --timeout 2000{socket}"),
             format!("pane get w1:p1{socket}"),
             format!("agent prompt w1:p1 /clear{socket}"),
         ]
@@ -239,6 +258,8 @@ async fn herdr_missing_unavailable() {
         pane: "w1:p1".into(),
         socket: None,
         limit: Duration::from_secs(5),
+        turn_file: None,
+        background_ok: false,
     };
     assert!(!h.usable().await);
     assert!(matches!(
@@ -349,9 +370,9 @@ fn tmux_socket_from_env_value() {
 fn detect_prefers_the_hooks_pane_file() {
     let dir = Dir::new();
     let none = |_: &str| None;
-    assert!(detect(Some(&dir.0), 4242, &none).is_none());
+    assert!(detect(Some(&dir.0), 4242, &none, true).is_none());
     let from_env = |k: &str| (k == "TMUX_PANE").then(|| "%9".to_string());
-    let d = detect(Some(&dir.0), 4242, &from_env).unwrap();
+    let d = detect(Some(&dir.0), 4242, &from_env, true).unwrap();
     assert_eq!((d.kind(), d.pane()), (PaneDriver::Tmux, "%9"));
     axle::bridge::session_file::write_private_json(
         &pane_path(&dir.0, 4242),
@@ -363,7 +384,7 @@ fn detect_prefers_the_hooks_pane_file() {
         },
     )
     .unwrap();
-    let d = detect(Some(&dir.0), 4242, &from_env).unwrap();
+    let d = detect(Some(&dir.0), 4242, &from_env, true).unwrap();
     assert_eq!((d.kind(), d.pane()), (PaneDriver::Herdr, "w2:p1"));
 }
 
@@ -395,6 +416,8 @@ async fn stalled_command_times_out() {
         pane: "w1:p1".into(),
         socket: None,
         limit: Duration::from_millis(300),
+        turn_file: None,
+        background_ok: false,
     };
     let started = std::time::Instant::now();
     match h.verify(Some(&hash_native(CLAUDE_SESSION))).await {
@@ -423,4 +446,129 @@ async fn busy_again_after_the_wait_types_nothing() {
         other => panic!("expected Refused, got {other:?}"),
     }
     assert!(!typed(&dir), "{:?}", argv(&dir));
+}
+
+const SESSION_OK: fn() -> String = || hash_native(CLAUDE_SESSION);
+
+// A Claude Code pane whose main turn is idle but a background subagent runs: herdr says
+// `working`, the hooks' turn file says idle (settled). The subagent survives the clear, so
+// `/clear` is typed at once, without herdr's idle wait.
+#[tokio::test]
+async fn working_with_idle_main_turn_is_cleared() {
+    let dir = Dir::new();
+    let h = claude(
+        &dir,
+        "working",
+        Some((TurnState::Idle, Duration::from_secs(10))),
+    );
+    let started = std::time::Instant::now();
+    let out = run_reset(&h, Some(&SESSION_OK()), Duration::from_secs(30), &Yes, None).await;
+    assert_eq!(out, ResetOutcome::Sent);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    let log = argv(&dir);
+    assert!(log.iter().all(|l| !l.starts_with("agent wait")), "{log:?}");
+    assert!(
+        log.last().unwrap().starts_with("agent prompt w1:p1 /clear"),
+        "{log:?}"
+    );
+}
+
+// `working` with the main turn busy, idle but not settled, or no turn file: a turn may be
+// under way, so nothing is typed.
+#[tokio::test]
+async fn working_with_busy_main_turn_is_refused() {
+    for turn in [
+        Some((TurnState::Busy, Duration::from_secs(10))),
+        Some((TurnState::Idle, Duration::from_secs(1))),
+        None,
+    ] {
+        let dir = Dir::new();
+        let h = claude(&dir, "working", turn);
+        std::fs::write(dir.0.join("wait.rc"), "1").unwrap();
+        let out = run_reset(&h, Some(&SESSION_OK()), WAIT, &Yes, None).await;
+        match out {
+            ResetOutcome::Refused(d) => {
+                assert!(d.contains("did not go idle"), "{d}");
+                assert!(d.contains("(herdr: working)"), "{d}");
+            }
+            other => panic!("{turn:?}: expected Refused, got {other:?}"),
+        }
+        assert!(!typed(&dir), "{turn:?}: {:?}", argv(&dir));
+    }
+}
+
+// A harness whose subagents end with the session (Codex): `working` is never ready, even with
+// the main turn idle.
+#[tokio::test]
+async fn working_is_refused_when_subagents_do_not_survive() {
+    let dir = Dir::new();
+    let h = Herdr {
+        background_ok: false,
+        ..claude(
+            &dir,
+            "working",
+            Some((TurnState::Idle, Duration::from_secs(10))),
+        )
+    };
+    std::fs::write(dir.0.join("wait.rc"), "1").unwrap();
+    let out = run_reset(&h, Some(&SESSION_OK()), WAIT, &Yes, None).await;
+    assert!(matches!(out, ResetOutcome::Refused(_)), "{out:?}");
+    assert!(!typed(&dir), "{:?}", argv(&dir));
+}
+
+// A pane waiting on a prompt is never typed into, whatever the turn file says.
+#[tokio::test]
+async fn blocked_is_refused_with_background_ok() {
+    let dir = Dir::new();
+    let h = claude(
+        &dir,
+        "blocked",
+        Some((TurnState::Idle, Duration::from_secs(10))),
+    );
+    assert_eq!(h.verify(Some(&SESSION_OK())).await, Verify::Blocked);
+    assert_eq!(h.verify_idle(Some(&SESSION_OK())).await, Verify::Blocked);
+    match run_reset(&h, Some(&SESSION_OK()), WAIT, &Yes, None).await {
+        ResetOutcome::Refused(d) => assert!(d.contains("waiting on a prompt"), "{d}"),
+        other => panic!("expected Refused, got {other:?}"),
+    }
+    // Blocked only after the wait: refused at the last check.
+    let dir = Dir::new();
+    let h = claude(
+        &dir,
+        "idle",
+        Some((TurnState::Idle, Duration::from_secs(10))),
+    );
+    std::fs::write(dir.0.join("pane.after.json"), fixture("blocked")).unwrap();
+    let h = Herdr {
+        background_ok: false,
+        ..h
+    };
+    match run_reset(&h, Some(&SESSION_OK()), WAIT, &Yes, None).await {
+        ResetOutcome::Refused(d) => assert!(d.contains("waiting on a prompt"), "{d}"),
+        other => panic!("expected Refused, got {other:?}"),
+    }
+    assert!(!typed(&dir), "{:?}", argv(&dir));
+}
+
+// herdr's `done` (a turn finished, unseen) is ready for input, like `idle`.
+#[tokio::test]
+async fn done_counts_as_idle() {
+    let dir = Dir::new();
+    let h = herdr(&dir, "done");
+    let out = run_reset(&h, Some(&SESSION_OK()), WAIT, &Yes, None).await;
+    assert_eq!(out, ResetOutcome::Sent);
+    let socket = " | socket=/tmp/herdr-test.sock";
+    assert_eq!(
+        argv(&dir),
+        [
+            format!("pane get w1:p1{socket}"),
+            format!("agent wait w1:p1 --until idle --until done --timeout 2000{socket}"),
+            format!("pane get w1:p1{socket}"),
+            format!("agent prompt w1:p1 /clear{socket}"),
+        ]
+    );
 }

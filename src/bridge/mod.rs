@@ -566,6 +566,7 @@ impl Bridge {
             config.home.as_deref(),
             config.state_pid(),
             config.pane.clone(),
+            crate::shared::handoff_text::harness_subagents_survive_clear(&config.harness),
         )
     }
 

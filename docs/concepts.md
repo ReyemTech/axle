@@ -811,7 +811,13 @@ types "continue". The flow, one record per handoff, visible in the UI:
      it in place: it checks that the pane still holds this exact Claude session (`herdr pane
      get`, the session id compared hashed) and is not waiting on a prompt, waits for the pane
      to be idle, checks again (the agent must be idle right then), then runs `herdr agent prompt
-     <pane> /clear`. The SessionStart
+     <pane> /clear`. herdr's `idle` and `done` both count as idle; `blocked` (a prompt or
+     question) never does. herdr shows `working` while a Claude Code background subagent runs,
+     even with the main turn over; since those subagents survive the clear, a Claude Code pane
+     that is `working` counts as idle when the hooks report its own turn idle for at least
+     5 seconds. A pane that stays busy is refused with herdr's status, e.g. "did not go idle
+     within 30 s (herdr: working)". A subagent that finishes after the save, before the clear,
+     cancels the handoff as outdated and asks for it again, like a new turn. The SessionStart
      of the clear confirms it. Codex fires its SessionStart hook only with the next prompt,
      so for a Codex pane the driver then waits up to 5 seconds for the pane to be idle and
      submits the fixed prompt **Axle: continue from the session handoff. Start with its Next
