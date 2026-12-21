@@ -143,21 +143,32 @@ store_matrix!(
                 .await
                 .unwrap()
         );
+        let later = NOW + time::Duration::minutes(2);
         // A push that lands during a sync stays queued.
+        let claimed = s
+            .claim_config_sync("t1", later, NOW)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.sync_lease.as_deref(), Some("t1"));
         s.queue_config_sync("acme/ws", "main", &sha('b'), NOW)
             .await
             .unwrap();
         assert!(
-            s.finish_config_sync(7, "main", Some(&sha('a')), Some(&sha('a')), None, NOW)
+            s.finish_config_sync("t1", Some(&sha('a')), Some(&sha('a')), None, NOW)
                 .await
                 .unwrap()
         );
         let b = s.get_config_binding().await.unwrap().unwrap();
         assert_eq!(b.pending_commit, Some(sha('b')));
         assert_eq!(b.synced_commit, Some(sha('a')));
-        assert_eq!(b.synced_at, Some(NOW));
+        assert_eq!((b.synced_at, b.sync_lease), (Some(NOW), None));
         // A failure keeps the synced commit and the queue; the next good sync clears the error.
-        s.finish_config_sync(7, "main", None, None, Some("boom"), NOW)
+        s.claim_config_sync("t2", later, NOW)
+            .await
+            .unwrap()
+            .unwrap();
+        s.finish_config_sync("t2", None, None, Some("boom"), NOW)
             .await
             .unwrap();
         let b = s.get_config_binding().await.unwrap().unwrap();
@@ -173,29 +184,61 @@ store_matrix!(
                 Some("boom")
             )
         );
-        s.finish_config_sync(7, "main", Some(&sha('b')), Some(&sha('b')), None, NOW)
+        s.claim_config_sync("t3", later, NOW)
+            .await
+            .unwrap()
+            .unwrap();
+        s.finish_config_sync("t3", Some(&sha('b')), Some(&sha('b')), None, NOW)
             .await
             .unwrap();
         let b = s.get_config_binding().await.unwrap().unwrap();
         assert_eq!((b.pending_commit, b.last_error), (None, None));
-        // An old repo id finds nothing.
+        // One sync holds the binding at a time, until it finishes or its lease ends; a sync
+        // whose lease ended and was taken writes nothing.
         assert!(
-            !s.finish_config_sync(6, "main", None, None, None, NOW)
+            s.claim_config_sync("t4", later, NOW)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(s.claim_config_sync("t5", later, NOW).await.unwrap(), None);
+        assert!(
+            s.claim_config_sync("t6", later, later)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            !s.finish_config_sync("t4", None, Some(&sha('c')), None, NOW)
                 .await
                 .unwrap()
         );
-        // One sync holds the binding at a time, until it finishes or its lease ends.
-        let later = NOW + time::Duration::minutes(2);
-        assert!(s.claim_config_sync(later, NOW).await.unwrap().is_some());
-        assert_eq!(s.claim_config_sync(later, NOW).await.unwrap(), None);
-        assert!(s.claim_config_sync(later, later).await.unwrap().is_some());
-        s.finish_config_sync(7, "main", None, None, None, NOW)
+        assert_eq!(
+            s.get_config_binding().await.unwrap().unwrap().synced_commit,
+            Some(sha('b'))
+        );
+        assert!(
+            s.finish_config_sync("t6", None, None, None, NOW)
+                .await
+                .unwrap()
+        );
+        // A re-bind releases the lease and fences its holder.
+        s.claim_config_sync("t7", later, NOW)
             .await
+            .unwrap()
             .unwrap();
-        assert!(s.claim_config_sync(later, NOW).await.unwrap().is_some());
-        // A re-bind releases it.
         s.put_config_binding(&write(7, "main")).await.unwrap();
-        assert!(s.claim_config_sync(later, NOW).await.unwrap().is_some());
+        assert!(
+            !s.finish_config_sync("t7", None, None, None, NOW)
+                .await
+                .unwrap()
+        );
+        assert!(
+            s.claim_config_sync("t8", later, NOW)
+                .await
+                .unwrap()
+                .is_some()
+        );
         // Re-binding the same repo keeps the sync state; another branch starts afresh.
         let mut trusted = write(7, "main");
         trusted.trust_merges = true;
@@ -321,12 +364,12 @@ store_matrix!(
         assert_eq!(svc.status().await.unwrap().pending_changes, 0);
 
         // While another sync holds the binding, a sync says so and reads nothing.
-        s.claim_config_sync(NOW + time::Duration::minutes(2), NOW)
+        s.claim_config_sync("other", NOW + time::Duration::minutes(2), NOW)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(svc.sync().await.unwrap().outcome, "busy");
-        s.finish_config_sync(7, "main", None, None, None, NOW)
+        s.finish_config_sync("other", None, None, None, NOW)
             .await
             .unwrap();
         // A missing axle.toml keeps the layer and says why.

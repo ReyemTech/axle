@@ -30,9 +30,13 @@ async fn config_repo_page_shows_the_binding_and_its_sync_state() {
         .unwrap();
     app.state
         .store
+        .claim_config_sync("t", now + time::Duration::minutes(2), now)
+        .await
+        .unwrap();
+    app.state
+        .store
         .finish_config_sync(
-            7,
-            "main",
+            "t",
             None,
             Some(&"a".repeat(40)),
             Some("axle.toml not found"),

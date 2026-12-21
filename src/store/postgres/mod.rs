@@ -3263,21 +3263,21 @@ impl Store for PostgresStore {
     }
     async fn claim_config_sync(
         &self,
+        token: &str,
         until: OffsetDateTime,
         now: OffsetDateTime,
     ) -> StoreResult<Option<super::ConfigBinding>> {
-        PostgresStore::claim_config_sync(self, until, now).await
+        PostgresStore::claim_config_sync(self, token, until, now).await
     }
     async fn finish_config_sync(
         &self,
-        repo_id: i64,
-        branch: &str,
+        token: &str,
         seen: Option<&str>,
         synced: Option<&str>,
         error: Option<&str>,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
-        PostgresStore::finish_config_sync(self, repo_id, branch, seen, synced, error, now).await
+        PostgresStore::finish_config_sync(self, token, seen, synced, error, now).await
     }
     async fn put_extension_approval(&self, x: &ExtensionApprovalWrite) -> StoreResult<()> {
         PostgresStore::put_extension_approval(self, x).await

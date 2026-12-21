@@ -166,7 +166,12 @@ impl ConfigSyncService {
     /// outcome is `busy`.
     pub async fn sync(&self) -> Result<SyncOutcome, ConfigSyncError> {
         let now = self.clock.now();
-        let Some(b) = self.store.claim_config_sync(now + LEASE, now).await? else {
+        let token = uuid::Uuid::new_v4().to_string();
+        let Some(b) = self
+            .store
+            .claim_config_sync(&token, now + LEASE, now)
+            .await?
+        else {
             self.store
                 .get_config_binding()
                 .await?
@@ -229,7 +234,13 @@ impl ConfigSyncService {
         error: Option<&str>,
     ) -> Result<(), StoreError> {
         self.store
-            .finish_config_sync(b.repo_id, &b.branch, seen, synced, error, self.clock.now())
+            .finish_config_sync(
+                b.sync_lease.as_deref().unwrap_or_default(),
+                seen,
+                synced,
+                error,
+                self.clock.now(),
+            )
             .await
             .map(|_| ())
     }
@@ -294,11 +305,11 @@ impl ConfigSyncService {
                     .await;
             }
         };
-        // A rebind while this read ran: the new binding's sync applies, not this one.
+        // The lease was lost while this read ran (it expired and another sync took it, or
+        // the repo was re-bound): that sync applies, not this one.
         let same = |c: &Option<ConfigBinding>| {
-            c.as_ref().is_some_and(|c| {
-                (c.repo_id, &c.branch, c.trust_merges) == (b.repo_id, &b.branch, b.trust_merges)
-            })
+            c.as_ref()
+                .is_some_and(|c| c.sync_lease.is_some() && c.sync_lease == b.sync_lease)
         };
         if !same(&self.store.get_config_binding().await?) {
             return Ok(SyncOutcome {
@@ -321,8 +332,8 @@ impl ConfigSyncService {
             },
         )
         .await?;
-        // Rebound between the check and the write: queue the new binding, whose sync then
-        // replaces this layer (its blob differs).
+        // Lost between the check and the write: queue another sync, which reads the head
+        // again and replaces this layer if it differs.
         if let Some(c) = self.store.get_config_binding().await?
             && !same(&Some(c.clone()))
         {

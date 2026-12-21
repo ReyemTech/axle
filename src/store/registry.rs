@@ -101,6 +101,9 @@ pub struct ConfigBinding {
     pub created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
     pub updated_at: OffsetDateTime,
+    /// The token of the sync holding the binding (`Store::claim_config_sync`).
+    #[serde(skip)]
+    pub sync_lease: Option<String>,
 }
 
 #[derive(Debug, Clone)]

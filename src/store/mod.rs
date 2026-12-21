@@ -3047,22 +3047,22 @@ pub trait Store: Send + Sync {
         commit: &str,
         now: OffsetDateTime,
     ) -> StoreResult<bool>;
-    /// Takes the binding's sync lease until `until` when no other sync holds it (its lease
-    /// is unset or ended by `now`): the binding as claimed, else `None` (none bound, or
-    /// busy). `finish_config_sync` and a re-bind release it.
+    /// Takes the binding's sync lease as `token` until `until` when no other sync holds it
+    /// (its lease is unset or ended by `now`): the binding as claimed, else `None` (none
+    /// bound, or busy). `finish_config_sync` and a re-bind release it.
     async fn claim_config_sync(
         &self,
+        token: &str,
         until: OffsetDateTime,
         now: OffsetDateTime,
     ) -> StoreResult<Option<ConfigBinding>>;
-    /// Records a sync of the binding of repository `repo_id` and `branch`: `synced` (when it read a
-    /// commit) and `error` (`None` clears it). The pending commit is cleared only while it is
-    /// still `seen`, so a push that lands during the sync stays queued. Whether the binding
-    /// still names that repository and branch.
+    /// Records the sync holding lease `token`: `synced` (when it read a commit) and `error`
+    /// (`None` clears it), and releases the lease. The pending commit is cleared only while
+    /// it is still `seen`, so a push that lands during the sync stays queued. `false`: the
+    /// lease was lost (expired and taken, or a re-bind), and nothing was written.
     async fn finish_config_sync(
         &self,
-        repo_id: i64,
-        branch: &str,
+        token: &str,
         seen: Option<&str>,
         synced: Option<&str>,
         error: Option<&str>,

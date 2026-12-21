@@ -950,4 +950,11 @@ pub async fn seed_registry(raw: &RawDb) {
         ts(44)
     ))
     .await;
+    raw.execute(&format!(
+        "INSERT INTO config_bindings (repo_id, repo, branch, trust_merges, created_at, \
+         updated_at) VALUES (9, 'acme/workspace', 'main', FALSE, {}, {})",
+        ts(45),
+        ts(45)
+    ))
+    .await;
 }

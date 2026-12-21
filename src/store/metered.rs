@@ -4588,19 +4588,19 @@ impl Store for MeteredStore {
     }
     async fn claim_config_sync(
         &self,
+        token: &str,
         until: OffsetDateTime,
         now: OffsetDateTime,
     ) -> StoreResult<Option<ConfigBinding>> {
         self.timed(
             "claim_config_sync",
-            self.inner.claim_config_sync(until, now),
+            self.inner.claim_config_sync(token, until, now),
         )
         .await
     }
     async fn finish_config_sync(
         &self,
-        repo_id: i64,
-        branch: &str,
+        token: &str,
         seen: Option<&str>,
         synced: Option<&str>,
         error: Option<&str>,
@@ -4609,7 +4609,7 @@ impl Store for MeteredStore {
         self.timed(
             "finish_config_sync",
             self.inner
-                .finish_config_sync(repo_id, branch, seen, synced, error, now),
+                .finish_config_sync(token, seen, synced, error, now),
         )
         .await
     }
