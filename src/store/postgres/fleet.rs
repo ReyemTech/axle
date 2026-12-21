@@ -523,6 +523,7 @@ impl PostgresStore {
             let renewed = sqlx::query(concat!(
                 "UPDATE fleet_runs SET lease_expires_at = $1
                   WHERE id = $2 AND node_id = $3 AND lease_epoch = $4
+                    AND lease_expires_at >= $5
                     AND (deadline_at IS NULL OR deadline_at > $5) AND status IN ",
                 held!()
             ))
@@ -1006,23 +1007,30 @@ impl PostgresStore {
     pub(super) async fn fleet_put_github_token(
         &self,
         t: &RunGithubToken,
+        epoch: i64,
         now: OffsetDateTime,
-    ) -> StoreResult<()> {
+    ) -> StoreResult<bool> {
         let mut tx = begin(&self.db).await?;
-        sqlx::query(
-            "INSERT INTO fleet_run_github_tokens (id, run_id, sealed, key_id, expires_at, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6)",
-        )
+        let stored = sqlx::query(concat!(
+            "INSERT INTO fleet_run_github_tokens
+                 (id, run_id, sealed, key_id, expires_at, created_at)
+             SELECT $1, r.id, $3, $4, $5, $6 FROM fleet_runs r
+              WHERE r.id = $2 AND r.lease_epoch = $7 AND r.status IN ",
+            held!()
+        ))
         .bind(t.id)
         .bind(t.run_id.as_uuid())
         .bind(&t.sealed)
         .bind(&t.key_id)
         .bind(t.expires_at)
         .bind(now)
+        .bind(epoch)
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected()
+            == 1;
         tx.commit().await?;
-        Ok(())
+        Ok(stored)
     }
 
     pub(super) async fn fleet_github_token(

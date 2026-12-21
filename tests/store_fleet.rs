@@ -716,7 +716,9 @@ store_matrix!(
         let env = Env::new(store);
         let creator = env.agent("mac").await;
         let task = env.task(&creator, None).await;
-        let run = env.queue(&task, "claude-code", 1).await;
+        env.queue(&task, "claude-code", 1).await;
+        let node = env.node("macmini", 1).await;
+        let (run, _) = env.claim(&node).await.unwrap();
         let row = RunGithubToken {
             id: uuid::Uuid::now_v7(),
             run_id: run.id,
@@ -724,10 +726,21 @@ store_matrix!(
             key_id: "k1".into(),
             expires_at: env.now() + Duration::hours(1),
         };
-        env.store
-            .fleet_put_github_token(&row, env.now())
-            .await
-            .unwrap();
+        let mut stale = row.clone();
+        stale.id = uuid::Uuid::now_v7();
+        assert!(
+            !env.store
+                .fleet_put_github_token(&stale, run.lease_epoch + 1, env.now())
+                .await
+                .unwrap(),
+            "not for another epoch"
+        );
+        assert!(
+            env.store
+                .fleet_put_github_token(&row, run.lease_epoch, env.now())
+                .await
+                .unwrap()
+        );
         assert_eq!(
             env.store
                 .fleet_github_token(run.id, env.now() + Duration::minutes(5))
@@ -761,6 +774,14 @@ store_matrix!(
                 .await
                 .unwrap(),
             vec![row.clone()]
+        );
+        stale.id = uuid::Uuid::now_v7();
+        assert!(
+            !env.store
+                .fleet_put_github_token(&stale, run.lease_epoch, env.now())
+                .await
+                .unwrap(),
+            "not once the run ended"
         );
         env.store
             .fleet_mark_github_token_revoked(row.id, env.now())
@@ -918,5 +939,24 @@ store_matrix!(
         assert_eq!(after.status, TaskStatus::Claimed);
         assert_eq!(after.block, None);
         assert_eq!(after.owner_session_id, Some(harness2.session.id));
+    }
+);
+
+store_matrix!(
+    a_lapsed_lease_is_not_renewed,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let creator = env.agent("mac").await;
+        let task = env.task(&creator, None).await;
+        env.queue(&task, "claude-code", 1).await;
+        let node = env.node("macmini", 1).await;
+        let (run, _) = env.claim(&node).await.unwrap();
+        // The node wakes after its lease lapsed, before the scheduler marked the run lost.
+        env.clock.advance(Duration::minutes(3));
+        let out = env.beat(&node, 1, &[(run.id, run.lease_epoch)], None).await;
+        assert_eq!(out.cancel, vec![run.id]);
+        let expired = env.store.fleet_expire(env.now()).await.unwrap();
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].run.status, RunStatus::Lost);
     }
 );

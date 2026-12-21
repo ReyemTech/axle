@@ -2011,9 +2011,10 @@ impl Store for PostgresStore {
     async fn fleet_put_github_token(
         &self,
         token: &crate::store::RunGithubToken,
+        epoch: i64,
         now: time::OffsetDateTime,
-    ) -> StoreResult<()> {
-        PostgresStore::fleet_put_github_token(self, token, now).await
+    ) -> StoreResult<bool> {
+        PostgresStore::fleet_put_github_token(self, token, epoch, now).await
     }
 
     async fn fleet_github_token(

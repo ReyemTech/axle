@@ -2977,11 +2977,12 @@ impl Store for MeteredStore {
     async fn fleet_put_github_token(
         &self,
         token: &crate::store::RunGithubToken,
+        epoch: i64,
         now: time::OffsetDateTime,
-    ) -> StoreResult<()> {
+    ) -> StoreResult<bool> {
         self.timed(
             "fleet_put_github_token",
-            self.inner.fleet_put_github_token(token, now),
+            self.inner.fleet_put_github_token(token, epoch, now),
         )
         .await
     }

@@ -2401,10 +2401,11 @@ impl Store for PausingStore {
     async fn fleet_put_github_token(
         &self,
         token: &axle::store::RunGithubToken,
+        epoch: i64,
         now: time::OffsetDateTime,
-    ) -> StoreResult<()> {
+    ) -> StoreResult<bool> {
         self.before("fleet_put_github_token").await;
-        self.inner.fleet_put_github_token(token, now).await
+        self.inner.fleet_put_github_token(token, epoch, now).await
     }
 
     async fn fleet_github_token(

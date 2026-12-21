@@ -531,7 +531,10 @@ impl FleetService {
             .map_err(FleetError::NoApp)?;
         let plain = minted.token.expose().to_string();
         let sealed = seal::seal_credential(key, &token_aad(run.id), &plain);
-        self.store
+        // Stored only while the run is still live at its epoch: a run that ended while the
+        // token was being minted gets nothing, and the token is revoked at once.
+        let stored = self
+            .store
             .fleet_put_github_token(
                 &RunGithubToken {
                     id: uuid::Uuid::now_v7(),
@@ -540,9 +543,19 @@ impl FleetService {
                     key_id: sealed.key_id,
                     expires_at: minted.expires_at,
                 },
+                run.lease_epoch,
                 now,
             )
             .await?;
+        if !stored {
+            if let Err(e) = resolver.revoke_run_token(&minted.token).await {
+                eprintln!(
+                    "axl: fleet: revoking a GitHub token of ended {}: {e}",
+                    run.id
+                );
+            }
+            return Err(FleetError::RunLost);
+        }
         Ok(wire::GitToken {
             token: plain,
             expires_at: minted.expires_at,

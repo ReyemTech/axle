@@ -1990,9 +1990,10 @@ impl Store for SqliteStore {
     async fn fleet_put_github_token(
         &self,
         token: &crate::store::RunGithubToken,
+        epoch: i64,
         now: time::OffsetDateTime,
-    ) -> StoreResult<()> {
-        SqliteStore::fleet_put_github_token(self, token, now).await
+    ) -> StoreResult<bool> {
+        SqliteStore::fleet_put_github_token(self, token, epoch, now).await
     }
 
     async fn fleet_github_token(

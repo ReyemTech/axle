@@ -574,6 +574,7 @@ impl SqliteStore {
             let renewed = sqlx::query(concat!(
                 "UPDATE fleet_runs SET lease_expires_at = ?2
                   WHERE scope_id = ?1 AND id = ?3 AND node_id = ?4 AND lease_epoch = ?5
+                    AND lease_expires_at >= ?6
                     AND (deadline_at IS NULL OR deadline_at > ?6) AND status IN ",
                 held!()
             ))
@@ -1092,14 +1093,17 @@ impl SqliteStore {
     pub(super) async fn fleet_put_github_token(
         &self,
         t: &RunGithubToken,
+        epoch: i64,
         now: OffsetDateTime,
-    ) -> StoreResult<()> {
+    ) -> StoreResult<bool> {
         let mut tx = self.db.write().await?;
-        sqlx::query(
+        let stored = sqlx::query(concat!(
             "INSERT INTO fleet_run_github_tokens
                  (scope_id, id, run_id, sealed, key_id, expires_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        )
+             SELECT ?1, ?2, r.id, ?4, ?5, ?6, ?7 FROM fleet_runs r
+              WHERE r.scope_id = ?1 AND r.id = ?3 AND r.lease_epoch = ?8 AND r.status IN ",
+            held!()
+        ))
         .bind(self.db.scope())
         .bind(t.id.to_string())
         .bind(t.run_id.to_string())
@@ -1107,10 +1111,13 @@ impl SqliteStore {
         .bind(&t.key_id)
         .bind(ts::enc(t.expires_at))
         .bind(ts::enc(now))
+        .bind(epoch)
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected()
+            == 1;
         tx.commit().await?;
-        Ok(())
+        Ok(stored)
     }
 
     pub(super) async fn fleet_github_token(

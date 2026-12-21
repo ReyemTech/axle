@@ -1891,12 +1891,14 @@ pub trait Store: Send + Sync {
         after_seq: i64,
         limit: u32,
     ) -> StoreResult<Vec<RunLogLine>>;
-    /// Stores a sealed per-run GitHub token.
+    /// Stores a sealed per-run GitHub token while its run is live at `epoch`; `false` (and
+    /// nothing stored) once the run ended or moved on, so the caller revokes the token.
     async fn fleet_put_github_token(
         &self,
         token: &RunGithubToken,
+        epoch: i64,
         now: OffsetDateTime,
-    ) -> StoreResult<()>;
+    ) -> StoreResult<bool>;
     /// The run's newest unrevoked GitHub token that expires after `fresh_until`.
     async fn fleet_github_token(
         &self,
