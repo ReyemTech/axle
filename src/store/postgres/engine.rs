@@ -1497,29 +1497,43 @@ impl PostgresStore {
         Ok(())
     }
 
-    pub(super) async fn record_engine_pass(&self, at: OffsetDateTime) -> StoreResult<()> {
+    pub(super) async fn record_engine_pass(
+        &self,
+        pass: &crate::store::EnginePass,
+    ) -> StoreResult<()> {
         let mut tx = begin(&self.db).await?;
         sqlx::query(
-            "INSERT INTO rollup_state (domain, version, cursor, rebuilt_at)
-             VALUES ($1, 1, NULL, $2)
-             ON CONFLICT (scope_id, domain) DO UPDATE SET rebuilt_at = excluded.rebuilt_at",
+            "INSERT INTO rollup_state (domain, version, cursor, rebuilt_at, host, role)
+             VALUES ($1, 1, NULL, $2, $3, $4)
+             ON CONFLICT (scope_id, domain) DO UPDATE SET rebuilt_at = excluded.rebuilt_at,
+                 host = excluded.host, role = excluded.role",
         )
         .bind(crate::store::ENGINE_PASS)
-        .bind(at)
+        .bind(pass.at)
+        .bind(&pass.host)
+        .bind(&pass.role)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
         Ok(())
     }
 
-    pub(super) async fn last_engine_pass(&self) -> StoreResult<Option<OffsetDateTime>> {
-        Ok(sqlx::query_scalar(
-            "SELECT rebuilt_at FROM rollup_state
+    pub(super) async fn last_engine_pass(&self) -> StoreResult<Option<crate::store::EnginePass>> {
+        let row = sqlx::query(
+            "SELECT rebuilt_at, host, role FROM rollup_state
               WHERE scope_id = axl_current_scope() AND domain = $1",
         )
         .bind(crate::store::ENGINE_PASS)
         .fetch_optional(&mut *self.db.read().await?)
-        .await?)
+        .await?;
+        row.map(|r| {
+            Ok(crate::store::EnginePass {
+                at: r.try_get("rebuilt_at")?,
+                host: r.try_get::<Option<String>, _>("host")?.unwrap_or_default(),
+                role: r.try_get::<Option<String>, _>("role")?.unwrap_or_default(),
+            })
+        })
+        .transpose()
     }
 
     pub(super) async fn latest_engine_observations(&self) -> StoreResult<Vec<EngineObservation>> {

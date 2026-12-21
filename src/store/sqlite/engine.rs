@@ -1587,31 +1587,44 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub(super) async fn record_engine_pass(&self, at: OffsetDateTime) -> StoreResult<()> {
+    pub(super) async fn record_engine_pass(
+        &self,
+        pass: &crate::store::EnginePass,
+    ) -> StoreResult<()> {
         let mut tx = self.db.write().await?;
         sqlx::query(
-            "INSERT INTO rollup_state (scope_id, domain, version, cursor, rebuilt_at)
-             VALUES (?1, ?2, 1, NULL, ?3)
-             ON CONFLICT (scope_id, domain) DO UPDATE SET rebuilt_at = excluded.rebuilt_at",
+            "INSERT INTO rollup_state (scope_id, domain, version, cursor, rebuilt_at, host, role)
+             VALUES (?1, ?2, 1, NULL, ?3, ?4, ?5)
+             ON CONFLICT (scope_id, domain) DO UPDATE SET rebuilt_at = excluded.rebuilt_at,
+                 host = excluded.host, role = excluded.role",
         )
         .bind(self.db.scope())
         .bind(crate::store::ENGINE_PASS)
-        .bind(ts::enc(at))
+        .bind(ts::enc(pass.at))
+        .bind(&pass.host)
+        .bind(&pass.role)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
         Ok(())
     }
 
-    pub(super) async fn last_engine_pass(&self) -> StoreResult<Option<OffsetDateTime>> {
-        let at: Option<String> = sqlx::query_scalar(
-            "SELECT rebuilt_at FROM rollup_state WHERE scope_id = ?1 AND domain = ?2",
+    pub(super) async fn last_engine_pass(&self) -> StoreResult<Option<crate::store::EnginePass>> {
+        let row = sqlx::query(
+            "SELECT rebuilt_at, host, role FROM rollup_state WHERE scope_id = ?1 AND domain = ?2",
         )
         .bind(self.db.scope())
         .bind(crate::store::ENGINE_PASS)
         .fetch_optional(&mut *self.db.read().await?)
         .await?;
-        at.as_deref().map(ts::dec).transpose()
+        row.map(|r| {
+            Ok(crate::store::EnginePass {
+                at: ts::dec(r.try_get("rebuilt_at")?)?,
+                host: r.try_get::<Option<String>, _>("host")?.unwrap_or_default(),
+                role: r.try_get::<Option<String>, _>("role")?.unwrap_or_default(),
+            })
+        })
+        .transpose()
     }
 
     pub(super) async fn latest_engine_observations(&self) -> StoreResult<Vec<EngineObservation>> {

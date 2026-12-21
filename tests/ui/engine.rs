@@ -852,7 +852,10 @@ async fn engine_without_a_credential_says_why() {
     let app = app().await;
     let cookie = app.login().await;
     let text = app.get("/ui/engine", Some(&cookie)).await.text();
-    assert!(text.contains("off: no GitHub credential"), "{text}");
+    assert!(
+        text.contains("Off: no GitHub credential, so no server can run the engine"),
+        "{text}"
+    );
     assert!(text.contains("AXL_GITHUB_TOKEN"));
 }
 
@@ -942,7 +945,7 @@ async fn health_shows_queue_repos_failures_and_budget() {
     assert_eq!(page.status, StatusCode::OK, "{}", page.body);
     let text = page.text();
     for want in [
-        "running · acts for every applicable delivery rule",
+        "acts for every applicable delivery rule",
         "this server",
         "Work queue",
         "retrying",
@@ -1227,10 +1230,57 @@ async fn health_says_the_engine_acts_for_every_applicable_rule() {
     let cookie = app.login().await;
     let status = |page: &Page| select_texts(page, "dl.engine-status div:first-child dd");
     let page = app.get("/ui/engine", Some(&cookie)).await;
-    assert_eq!(
-        status(&page),
-        ["running · acts for every applicable delivery rule"]
+    let line = status(&page).join(" ");
+    assert!(line.starts_with("Running on "), "{line}");
+    assert!(
+        line.contains("· acts for every applicable delivery rule (this page: "),
+        "{line}"
     );
+}
+
+#[tokio::test]
+async fn health_reports_a_worker_engine_on_a_server_without_one() {
+    // A credential, but no engine in this process (a web pod or a non-leader replica).
+    let app = app_with(|c| {
+        c.github.token = Some(axle::delivery::github::credentials::SecretToken::new(
+            "ghp_READ".into(),
+        ))
+    })
+    .await;
+    let cookie = app.login().await;
+    let status = |page: &Page| select_texts(page, "dl.engine-status div:first-child dd").join(" ");
+    let line = status(&app.get("/ui/engine", Some(&cookie)).await);
+    assert!(line.starts_with("No engine pass recorded yet"), "{line}");
+    assert!(!line.contains("not started in this process"), "{line}");
+    // The worker's engine stored a pass a minute ago.
+    let pass = |at| axle::store::EnginePass {
+        at,
+        host: "axl-worker-0".into(),
+        role: "worker".into(),
+    };
+    app.state
+        .store
+        .record_engine_pass(&pass(NOW - time::Duration::minutes(1)))
+        .await
+        .unwrap();
+    let line = status(&app.get("/ui/engine", Some(&cookie)).await);
+    assert!(
+        line.starts_with("Running on axl-worker-0 (worker), last pass 1m ago"),
+        "{line}"
+    );
+    assert!(line.contains("(this page: all process)"), "{line}");
+    // A day old: stale, said in words.
+    app.state
+        .store
+        .record_engine_pass(&pass(NOW - time::Duration::days(1)))
+        .await
+        .unwrap();
+    let line = status(&app.get("/ui/engine", Some(&cookie)).await);
+    assert!(
+        line.starts_with("stale No engine pass since 1d ago (expected every "),
+        "{line}"
+    );
+    assert!(line.contains("last on axl-worker-0 (worker)"), "{line}");
 }
 
 /// A project, with its delivery stages set when `stages` is `Some`.

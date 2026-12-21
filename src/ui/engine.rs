@@ -850,20 +850,28 @@ impl HealthPanel {
 
     fn mode_text(&self) -> String {
         match &self.h.mode {
-            EngineMode::Off => "off: no GitHub credential".into(),
-            EngineMode::Running => "running · acts for every applicable delivery rule".into(),
-            EngineMode::OnLeader { last_pass } => format!(
-                "running on the leader · last pass {} · acts for every applicable delivery rule",
-                self.ago(last_pass)
+            EngineMode::Off => "Off: no GitHub credential, so no server can run the engine".into(),
+            EngineMode::Running(p) => format!(
+                "Running on {} ({}), last pass {} · acts for every applicable delivery rule",
+                p.host,
+                p.role,
+                self.ago(&p.at)
             ),
-            EngineMode::NotSeen { last_pass } => format!(
-                "not seen since {} (no pass in {} × AXL_ENGINE_RECONCILE_SECS)",
-                self.ago(last_pass),
-                crate::service::engine_health::FRESH_PASSES
+            EngineMode::Stale(p) => format!(
+                "No engine pass since {} (expected every {}s; last on {} ({}))",
+                self.ago(&p.at),
+                self.h.reconcile.effective.as_secs(),
+                p.host,
+                p.role
             ),
-            EngineMode::NoPass => "no engine pass recorded yet".into(),
-            EngineMode::Unknown => "unknown: could not read the last engine pass".into(),
+            EngineMode::NoPass => "No engine pass recorded yet".into(),
+            EngineMode::Unknown => "Unknown: could not read the last engine pass".into(),
         }
+    }
+
+    /// The last pass is too old: the status line carries a `stale` chip.
+    fn stale(&self) -> bool {
+        matches!(self.h.mode, EngineMode::Stale(_))
     }
 
     fn webhooks_text(&self) -> &'static str {

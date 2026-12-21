@@ -10,7 +10,7 @@ use axle::delivery::engine::status::{BudgetSource, CredentialBudget, EngineRunti
 use axle::domain::{DeliveryStage, ProjectDelivery};
 use axle::service::engine_health::{EngineMode, HealthWindow, QueueState, RepoNote, health};
 use axle::store::{
-    ActionMode, ActionOutcome, DecisionKind, EngineActionWrite, NewEngineObservation,
+    ActionMode, ActionOutcome, DecisionKind, EngineActionWrite, EnginePass, NewEngineObservation,
     NewEngineWork, ObserveOutcome, PrKey, SnapshotWrite, Store, WorkEnd, WorkReason,
 };
 use time::macros::datetime;
@@ -231,7 +231,12 @@ store_matrix!(health_not_running_names_the_token, |store: Arc<
     let rt = EngineRuntime::default();
     rt.attach(T0, "github.com".into(), Arc::new(NoBudget));
     let h = health(&*store, &on(), true, &rt, HealthWindow::Day, T0).await;
-    assert_eq!(h.mode, EngineMode::Running);
+    // The engine in this process counts before it stores a pass.
+    assert!(
+        matches!(&h.mode, EngineMode::Running(p) if p.at == T0),
+        "{:?}",
+        h.mode
+    );
     assert_eq!(h.runtime.unwrap().started_at, T0);
     // No webhooks yet: the engine reconciles at the poll interval, at most.
     assert_eq!(h.reconcile.webhooks_healthy, Some(false));
@@ -547,53 +552,50 @@ async fn one_failed_read_leaves_the_other_sections() {
     assert!(h.repos.is_ok());
 }
 
+fn pass(at: OffsetDateTime) -> EnginePass {
+    EnginePass {
+        at,
+        host: "axl-worker-0".into(),
+        role: "worker".into(),
+    }
+}
+
 store_matrix!(
-    health_reports_the_leaders_engine_from_its_last_pass,
+    health_reports_any_engine_from_its_last_pass,
     |store: Arc<dyn Store>| async move {
+        // A web pod, or a replica that is not the leader: no engine in this process.
         let web = EngineRuntime::default();
         let config = on();
         let at = |now| health(&*store, &config, true, &web, HealthWindow::Day, now);
+        assert_eq!(at(T0).await.mode, EngineMode::NoPass);
         let every = Duration::try_from(at(T0).await.reconcile.configured).unwrap();
-        store.record_engine_pass(T0 - every).await.unwrap();
-        assert_eq!(store.last_engine_pass().await.unwrap(), Some(T0 - every));
-        // A web pod (or a replica that is not the leader) sees the leader's fresh pass.
-        let h = at(T0).await;
+        store.record_engine_pass(&pass(T0 - every)).await.unwrap();
         assert_eq!(
-            h.mode,
-            EngineMode::OnLeader {
-                last_pass: T0 - every
-            }
+            store.last_engine_pass().await.unwrap(),
+            Some(pass(T0 - every))
         );
+        // The worker's fresh pass, with its host and role.
+        let h = at(T0).await;
+        assert_eq!(h.mode, EngineMode::Running(pass(T0 - every)));
         assert!(h.mode.running());
         // Still fresh at three intervals; stale after.
         let h = at(T0 + every * 2).await;
-        assert_eq!(
-            h.mode,
-            EngineMode::OnLeader {
-                last_pass: T0 - every
-            }
-        );
+        assert_eq!(h.mode, EngineMode::Running(pass(T0 - every)));
         let h = at(T0 + every * 2 + Duration::seconds(1)).await;
-        assert_eq!(
-            h.mode,
-            EngineMode::NotSeen {
-                last_pass: T0 - every
-            }
-        );
+        assert_eq!(h.mode, EngineMode::Stale(pass(T0 - every)));
         assert!(!h.mode.running());
-        // A later pass replaces the earlier one.
-        store.record_engine_pass(T0 + every * 3).await.unwrap();
-        let h = at(T0 + every * 3).await;
-        assert_eq!(
-            h.mode,
-            EngineMode::OnLeader {
-                last_pass: T0 + every * 3
-            }
-        );
-        // Without a credential it stays off, whatever is stored.
+        // A later pass replaces the earlier one, host and role too.
+        let later = EnginePass {
+            at: T0 + every * 3,
+            host: "axl-1".into(),
+            role: "all".into(),
+        };
+        store.record_engine_pass(&later).await.unwrap();
+        assert_eq!(at(T0 + every * 3).await.mode, EngineMode::Running(later));
+        // Without a credential, and no engine here, it is off.
         let h = health(&*store, &on(), false, &web, HealthWindow::Day, T0).await;
         assert_eq!(h.mode, EngineMode::Off);
-        // The engine in this process wins over the stored pass.
+        // The engine in this process counts even when the stored pass is stale.
         let rt = EngineRuntime::default();
         rt.attach(T0, "github.com".into(), Arc::new(NoBudget));
         let h = health(
@@ -605,6 +607,6 @@ store_matrix!(
             T0 + every * 99,
         )
         .await;
-        assert_eq!(h.mode, EngineMode::Running);
+        assert!(h.mode.running(), "{:?}", h.mode);
     }
 );

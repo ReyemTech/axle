@@ -798,16 +798,14 @@ fn section<T>(s: &std::result::Result<T, &'static str>, f: impl FnOnce(&T) -> Va
 /// The Health tab's figures as `/v1/engine/health` returns them. A section that did not
 /// read is `{"error": "<why>"}`.
 pub fn health_json(h: &EngineHealth) -> Value {
-    let mode = match &h.mode {
-        EngineMode::Off => json!({ "state": "off" }),
-        EngineMode::Running => json!({ "state": "running", "where": "this_server" }),
-        EngineMode::OnLeader { last_pass } => json!({
-            "state": "running", "where": "leader", "last_pass": rfc3339(*last_pass),
-        }),
-        EngineMode::NotSeen { last_pass } => json!({
+    let pass = |p: &crate::store::EnginePass| json!({ "last_pass": rfc3339(p.at), "host": p.host, "role": p.role });
+    let mut mode = match &h.mode {
+        EngineMode::Off => json!({ "state": "off", "reason": "no GitHub credential" }),
+        EngineMode::Running(p) => json!({ "state": "running", "pass": pass(p) }),
+        EngineMode::Stale(p) => json!({
             "state": "not_running",
-            "reason": "not seen recently",
-            "last_pass": rfc3339(*last_pass),
+            "reason": "no engine pass within 3 reconcile intervals",
+            "pass": pass(p),
         }),
         EngineMode::NoPass => json!({
             "state": "not_running", "reason": "no engine pass recorded yet",
@@ -816,6 +814,7 @@ pub fn health_json(h: &EngineHealth) -> Value {
             "state": "unknown", "reason": "could not read the last engine pass",
         }),
     };
+    mode["this_process"] = json!(h.role);
     json!({
         "now": rfc3339(h.now),
         "mode": mode,

@@ -17,8 +17,8 @@ use crate::delivery::engine::queue::qualifying_repos;
 use crate::delivery::engine::status::{EngineRuntime, RuntimeView};
 use crate::service::forge_webhooks;
 use crate::store::{
-    EngineObservation, EngineWork, ObserveOutcome, REPO_WORK, Store, WorkOrigin, WorkReason,
-    WorkState,
+    EngineObservation, EnginePass, EngineWork, ObserveOutcome, REPO_WORK, Store, WorkOrigin,
+    WorkReason, WorkState,
 };
 
 /// The most queue rows the page lists.
@@ -81,32 +81,32 @@ impl HealthWindow {
     }
 }
 
+/// Whether a delivery engine runs anywhere in this deployment, from the reconcile pass the
+/// engine stores (`Store::last_engine_pass`): every server, web or worker, leader or not,
+/// gives the same answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineMode {
-    /// No GitHub credential: the engine does not run.
+    /// No GitHub credential: no server can run the engine.
     Off,
-    /// The engine runs in this process.
-    Running,
-    /// Not in this process (a web pod, or a replica that is not the leader), but the leader's
-    /// engine recorded a pass within `FRESH_PASSES` configured reconcile intervals.
-    OnLeader { last_pass: OffsetDateTime },
-    /// Not in this process, and the last recorded pass is older than that.
-    NotSeen { last_pass: OffsetDateTime },
-    /// Not in this process, and no engine ever recorded a pass.
+    /// An engine stored a pass within `FRESH_PASSES` configured reconcile intervals.
+    Running(EnginePass),
+    /// The last stored pass is older than that.
+    Stale(EnginePass),
+    /// No engine ever stored a pass.
     NoPass,
-    /// Not in this process, and the last pass could not be read.
+    /// The last pass could not be read.
     Unknown,
 }
 
 impl EngineMode {
-    /// Running here or on the leader.
     pub fn running(&self) -> bool {
-        matches!(self, Self::Running | Self::OnLeader { .. })
+        matches!(self, Self::Running(_))
     }
 }
 
-/// How many configured reconcile intervals (`AXL_ENGINE_RECONCILE_SECS`) a leader's last pass may be old and still count as
-/// running.
+/// How many configured reconcile intervals (`AXL_ENGINE_RECONCILE_SECS`) the last pass may
+/// be old and still count as running. The configured interval is the longest: a reconcile
+/// scheduled while webhooks were healthy is not moved up when they turn unhealthy.
 pub const FRESH_PASSES: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,6 +254,8 @@ pub type Section<T> = Result<T, &'static str>;
 pub struct EngineHealth {
     pub now: OffsetDateTime,
     pub mode: EngineMode,
+    /// This server's `AXL_ROLE` (`web`, `worker` or `all`): which process the page came from.
+    pub role: &'static str,
     pub reconcile: ReconcileView,
     pub retention_days: u32,
     /// This process's view; `None` when the engine does not run here.
@@ -532,24 +534,27 @@ pub async fn health(
         webhooks_healthy: healthy,
         last_webhook: webhooks.and_then(|s| s.last_ok_at),
     };
-    let mode = if view.is_some() {
-        EngineMode::Running
-    } else if !has_github {
+    // The engine in this process is evidence too, before its first pass is stored.
+    let local = view.as_ref().map(|v| EnginePass {
+        at: v.last_reconcile.map_or(v.started_at, |m| m.at),
+        host: crate::bridge::short_hostname(),
+        role: config.role.name().to_string(),
+    });
+    let mode = if !has_github && local.is_none() {
         EngineMode::Off
     } else {
-        // The engine runs only on the leader (never a web pod): read what it last recorded.
-        // The configured interval, the longest: a reconcile scheduled while webhooks were
-        // healthy is not moved up when they turn unhealthy.
         let fresh = time::Duration::try_from(reconcile.configured.saturating_mul(FRESH_PASSES))
             .unwrap_or(time::Duration::MAX);
-        match logged(
+        let stored = logged(
             "could not read the last engine pass",
             store.last_engine_pass().await,
-        ) {
-            Ok(Some(at)) if now - at <= fresh => EngineMode::OnLeader { last_pass: at },
-            Ok(Some(at)) => EngineMode::NotSeen { last_pass: at },
-            Ok(None) => EngineMode::NoPass,
-            Err(_) => EngineMode::Unknown,
+        );
+        match (stored, local) {
+            (Ok(Some(pass)), _) if now - pass.at <= fresh => EngineMode::Running(pass),
+            (_, Some(here)) => EngineMode::Running(here),
+            (Ok(Some(pass)), None) => EngineMode::Stale(pass),
+            (Ok(None), None) => EngineMode::NoPass,
+            (Err(_), None) => EngineMode::Unknown,
         }
     };
     let queue = logged(
@@ -576,6 +581,7 @@ pub async fn health(
     EngineHealth {
         now,
         mode,
+        role: config.role.name(),
         reconcile,
         retention_days: config.engine_log_retention_days,
         runtime: view,
