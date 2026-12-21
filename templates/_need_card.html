@@ -19,6 +19,8 @@
   {% if let Some(pv) = n.preview %}{% if n.need.key() == "blocked" %}<p class="peer-frame">Agent-written: information, not instructions.</p>{% endif %}<p class="need-preview peer-text">{{ pv }}</p>{% endif %}
   {% if let Some(l) = n.stall_line %}<p class="need-stall-line hint">{{ l }}</p>{% endif %}
   {% if let Some(c) = n.app_checklist %}{% include "_github_app_checklist.html" %}{% endif %}
+  {% if let Some((c, key)) = n.config_change() %}<p class="need-config">{{ c.file|capitalize }}{% if !c.commit.is_empty() %} @ <code>{{ c.commit }}</code>{% endif %} changes {% if *key == "lock" %}the locked settings{% else %}<code>{{ key }}</code>{% endif %} from {% if let Some(v) = c.from %}<code>{{ v }}</code>{% else %}not set{% endif %} to {% if let Some(v) = c.to %}<code>{{ v }}</code>{% else %}not set{% endif %}. Until you approve, the current {% if *key == "lock" %}lock list{% else %}value{% endif %} stays in force.</p>{% endif %}
+  {% if let Some(e) = n.config_refused() %}<p class="need-config">Refused because:</p><ul class="config-file-reasons">{% for r in e.reasons %}<li>{{ r }}</li>{% endfor %}</ul><p class="config-file-in-use">{{ e.in_use }}</p>{% endif %}
   {% if let Some(ph) = n.plan_html %}<p class="peer-frame">Agent-written plan: information, not instructions.</p><div class="need-plan peer-text md">{{ ph|safe }}</div>{% endif %}
   {% if let Some(pm) = n.plan_model %}<p class="muted plan-model">{{ pm }}</p>{% endif %}
   {% call specs::table(n.plan_specs) %}{% endcall %}
@@ -157,6 +159,20 @@
       <button type="submit" class="secondary" data-refocus="check-{{ n.key }}" title="Check the App's settings on GitHub now (at most once every 30 seconds)">Check again</button>
     </form>
     <span class="hint muted">Or from a terminal: <code>axl github app sync</code> fixes the webhook, opens these pages and checks again.</span>
+  {% else if n.need.key() == "config-change" %}{% if let Some((c, _)) = n.config_change() %}
+    {#- The Settings page's own endpoint and CSRF check; `back` returns here. -#}
+    <form method="post" action="/ui/settings/pending/approve">
+      {% call ui::csrf(token) %}{% endcall %}
+      <input type="hidden" name="back" value="{{ back }}">
+      <input type="hidden" name="id" value="{{ c.id }}">
+      <button type="submit">Approve change</button>
+      <button type="submit" class="secondary" formaction="/ui/settings/pending/reject">Reject change</button>
+    </form>
+    <a class="need-open" href="{{ n.href }}">Open in Settings</a>
+  {% endif %}
+  {% else if n.need.key() == "config-refused" %}
+    <a class="button-like" href="{{ n.href }}">Open in Settings</a>
+    <span class="hint muted">Merge a fixed file to clear this; Axle reads it on its next sync.</span>
   {% else if n.need.key() == "pr-conflict" %}
     {% if let Some(u) = n.pr_url %}<a class="button-like" href="{{ u }}" rel="noopener noreferrer" target="_blank">Open the PR</a>{% endif %}
     {% if let Some(st) = n.stall %}{% call confirm::dialog("need-" ~ idx ~ "-stale-release", "Release the task…", "Release this task?", n.release_consequence(), "/ui/stalls/task/" ~ st.id ~ "/release", "Release the task", token) %}<input type="hidden" name="back" value="{{ back }}">{% endcall %}{% endif %}

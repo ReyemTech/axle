@@ -124,6 +124,11 @@ pub enum Need {
     NodeNeedsLogin,
     /// A node is offline while runs wait.
     NodeOffline,
+    /// A config file changes a gated setting (or the lock list); the value in force stays
+    /// until the owner approves (`service::config_files`).
+    ConfigChange,
+    /// A config file's newest version was refused; the last good one stays in force.
+    ConfigRefused,
 }
 
 impl Need {
@@ -142,7 +147,9 @@ impl Need {
             | Need::ReviewCap
             | Need::RepeatedDequeue
             | Need::ReviewRound
-            | Need::NodeNeedsLogin => Class::Decision,
+            | Need::NodeNeedsLogin
+            | Need::ConfigChange
+            | Need::ConfigRefused => Class::Decision,
             Need::CiFailing
             | Need::PrClosedUnmerged
             | Need::MergedElsewhere
@@ -187,6 +194,8 @@ impl Need {
             Need::RunUnclaimed => "run-unclaimed",
             Need::NodeNeedsLogin => "node-login",
             Need::NodeOffline => "node-offline",
+            Need::ConfigChange => "config-change",
+            Need::ConfigRefused => "config-refused",
         }
     }
 
@@ -218,6 +227,8 @@ impl Need {
             Need::RunUnclaimed => "Fleet run waiting",
             Need::NodeNeedsLogin => "Node needs sign-in",
             Need::NodeOffline => "Node offline",
+            Need::ConfigChange => "Config change",
+            Need::ConfigRefused => "Config file refused",
         }
     }
 
@@ -251,6 +262,8 @@ impl Need {
             Need::RunUnclaimed => ("fleet run waiting", "fleet runs waiting"),
             Need::NodeNeedsLogin => ("node needs sign-in", "node sign-ins needed"),
             Need::NodeOffline => ("node offline", "nodes offline"),
+            Need::ConfigChange => ("config change", "config changes"),
+            Need::ConfigRefused => ("config file refused", "config files refused"),
         };
         format!("{n} {}", if n == 1 { one } else { many })
     }
@@ -548,6 +561,8 @@ pub struct NeedCard {
     pub handoff_id: Option<String>,
     /// For GitHub App cards: what to change, grouped by where (`ui::github_app`).
     pub app_checklist: Option<super::github_app::AppChecklist>,
+    /// For config change and config file refused cards: the change or the refusal.
+    pub config: Option<ConfigCard>,
     /// For cards about a task: its priority (a chip unless normal; orders cards of one kind).
     pub priority: Option<Priority>,
     /// For No progress cards: the project whose autonomy the card can turn off.
@@ -588,6 +603,31 @@ impl NeedCard {
         self.priority_chip()
             .map(|(k, _)| format!("priority-{k}"))
             .unwrap_or_default()
+    }
+}
+
+/// What a config card shows (`config_needs`).
+pub enum ConfigCard {
+    /// A change waiting for Approve or Reject, and the key it changes (`lock`: the lock list).
+    Change(super::settings::PendingRow, String),
+    Refused(super::settings::FileError),
+}
+
+impl NeedCard {
+    /// For a config change card: the change and its key.
+    pub fn config_change(&self) -> Option<(&super::settings::PendingRow, &str)> {
+        match &self.config {
+            Some(ConfigCard::Change(r, key)) => Some((r, key)),
+            _ => None,
+        }
+    }
+
+    /// For a config file refused card: the refusal.
+    pub fn config_refused(&self) -> Option<&super::settings::FileError> {
+        match &self.config {
+            Some(ConfigCard::Refused(e)) => Some(e),
+            _ => None,
+        }
     }
 }
 
@@ -721,10 +761,11 @@ enum Source {
     GithubApp,
     WaitingOnAgents,
     Fleet,
+    Config,
     Replies,
 }
 
-const EVERY_SOURCE: [Source; 19] = [
+const EVERY_SOURCE: [Source; 20] = [
     Source::Requests,
     Source::Plans,
     Source::Blocked,
@@ -743,6 +784,7 @@ const EVERY_SOURCE: [Source; 19] = [
     Source::GithubApp,
     Source::WaitingOnAgents,
     Source::Fleet,
+    Source::Config,
     Source::Replies,
 ];
 
@@ -804,6 +846,7 @@ pub(super) async fn card_by_key(state: &AppState, key: &str) -> StoreResult<Opti
         "run-failed" | "run-unclaimed" | "node-login" | "node-offline" => {
             (&[Source::Fleet], Vec::new())
         }
+        "config-change" | "config-refused" => (&[Source::Config], Vec::new()),
         "reply" => return reply_card(state, subject).await,
         _ => return Ok(None),
     };
@@ -870,6 +913,7 @@ async fn reply_card(state: &AppState, id: &str) -> StoreResult<Option<NeedCard>>
         stall: None,
         handoff_id: None,
         app_checklist: None,
+        config: None,
         key: format!("reply:{}", m.id),
         fingerprint: fingerprint(&[&m.id.to_string()]),
         about: None,
@@ -942,6 +986,7 @@ async fn cards_from(
                 stall: None,
                 handoff_id: None,
                 app_checklist: None,
+                config: None,
                 key: format!("request:{}", t.id),
                 fingerprint: fingerprint(&[&t.version.to_string()]),
                 about: Some(t.id),
@@ -1038,6 +1083,7 @@ async fn cards_from(
                 stall: None,
                 handoff_id: None,
                 app_checklist: None,
+                config: None,
                 key: format!("plan:{}", t.id),
                 fingerprint: plan_fp,
                 about: Some(t.id),
@@ -1112,6 +1158,7 @@ async fn cards_from(
                 stall: None,
                 handoff_id: None,
                 app_checklist: None,
+                config: None,
                 key: format!("review:{}", t.id),
                 fingerprint: fingerprint(&[&since(at)]),
                 about: Some(t.id),
@@ -1192,6 +1239,9 @@ async fn cards_from(
     if want(Source::Fleet) {
         cards.extend(fleet_needs(state, labels, &all, now).await?);
     }
+    if want(Source::Config) {
+        cards.extend(config_needs(state, labels, now).await?);
+    }
 
     if want(Source::Replies) {
         // A read-only peek: showing the strip must not mark anything delivered. Each message
@@ -1255,6 +1305,7 @@ async fn cards_from(
                 stall: None,
                 handoff_id: None,
                 app_checklist: None,
+                config: None,
                 key: format!("reply:{}", m.id),
                 fingerprint: fingerprint(&[&m.id.to_string()]),
                 about: None,
@@ -1484,6 +1535,7 @@ async fn repeated_dequeue_needs(
             stall: None,
             handoff_id: None,
             app_checklist: None,
+            config: None,
             priority: Some(task.priority),
             also_unblocks: Vec::new(),
             stall_line: None,
@@ -1605,6 +1657,7 @@ async fn fixer_needs(
             stall: None,
             handoff_id: None,
             app_checklist: None,
+            config: None,
             key: format!("{}:{}", Need::PrFixer.key(), t.id),
             fingerprint: fingerprint(&[&t.id.to_string()]),
             about: Some(t.id),
@@ -1781,6 +1834,7 @@ async fn delivery_needs(
             stall: None,
             handoff_id: None,
             app_checklist: None,
+            config: None,
             key: format!("{}:{}", need.key(), t.id),
             fingerprint: delivery_fp,
             about: Some(t.id),
@@ -1943,6 +1997,7 @@ async fn conflict_needs(
             stall: None,
             handoff_id: None,
             app_checklist: None,
+            config: None,
             key: format!("pr-conflict:{}", t.id),
             fingerprint: pr_fp(&pr),
             about: Some(t.id),
@@ -2158,6 +2213,7 @@ async fn overlap_needs(
             stall: None,
             handoff_id: None,
             app_checklist: None,
+            config: None,
             key: format!("pr-overlap:{}:{}", a.id, o.task.id),
             fingerprint: overlap_fp,
             about: Some(a.id),
@@ -2224,6 +2280,7 @@ async fn github_app_needs(state: &AppState, now: OffsetDateTime) -> Vec<NeedCard
         stall: None,
         handoff_id: None,
         app_checklist: Some(list),
+        config: None,
         key,
         fingerprint: fingerprint(&[&sig]),
         about: None,
@@ -2261,6 +2318,116 @@ async fn github_app_needs(state: &AppState, now: OffsetDateTime) -> Vec<NeedCard
         ));
     }
     cards
+}
+
+/// "Config change" cards, one per open change a config file made to a gated setting or the
+/// lock list, oldest first; then "Config file refused" cards, one per config file whose
+/// newest version was refused. The open changes and the refusals are one read each; the
+/// layers in force (for the commit and the last good version) come from the settings cache.
+async fn config_needs(
+    state: &AppState,
+    labels: &Labels<'_>,
+    now: OffsetDateTime,
+) -> StoreResult<Vec<NeedCard>> {
+    use super::settings::{file_error, pending_row};
+    let pending = state.store.open_pending_changes().await?;
+    let refused = state.store.refused_config_snapshots().await?;
+    if pending.is_empty() && refused.is_empty() {
+        return Ok(Vec::new());
+    }
+    let live = state.store.live_config_snapshots().await?;
+    // The Settings page of a layer: its project's, or your defaults.
+    let settings = |p: Option<ProjectId>| {
+        format!(
+            "/ui/settings?scope={}",
+            p.map_or_else(|| "user".to_string(), |p| p.to_string())
+        )
+    };
+    let card = |need: Need,
+                project: Option<ProjectId>,
+                title: String,
+                href: String,
+                at: OffsetDateTime,
+                id: uuid::Uuid,
+                config: ConfigCard| NeedCard {
+        need,
+        class: need.class(),
+        aspect: if need == Need::ConfigChange {
+            "plan-submitted"
+        } else {
+            "blocked"
+        },
+        title,
+        href,
+        project: project.map(|p| labels.project(p)),
+        agent: None,
+        task_title: None,
+        preview: None,
+        plan_html: None,
+        plan_only: false,
+        plan_model: None,
+        plan_specs: Vec::new(),
+        waited: waited(now, at),
+        since: at.format(&Rfc3339).unwrap_or_default(),
+        task_id: None,
+        plan_id: None,
+        message_id: None,
+        importance: "high",
+        options: Vec::new(),
+        reply: None,
+        reply_task: None,
+        request_head: None,
+        request_version: None,
+        pr_url: None,
+        autonomy_project: None,
+        stall: None,
+        handoff_id: None,
+        app_checklist: None,
+        config: Some(config),
+        key: format!("{}:{id}", need.key()),
+        fingerprint: fingerprint(&[&id.to_string()]),
+        about: None,
+        also_unblocks: Vec::new(),
+        stall_line: None,
+        lost_work: None,
+        subject: None,
+        priority: None,
+    };
+    let mut cards = Vec::new();
+    for c in &pending {
+        let Some((project, key, row)) = pending_row(c, &live) else {
+            continue;
+        };
+        let (title, anchor) = if c.kind == "lock" {
+            ("Locked settings".to_string(), "config-files".to_string())
+        } else {
+            (key.to_string(), format!("setting-{key}"))
+        };
+        cards.push(card(
+            Need::ConfigChange,
+            project,
+            title,
+            format!("{}#{anchor}", settings(project)),
+            c.created_at,
+            c.id,
+            ConfigCard::Change(row, key.to_string()),
+        ));
+    }
+    for f in &refused {
+        let Some((project, e)) = file_error(f, &live) else {
+            continue;
+        };
+        cards.push(card(
+            Need::ConfigRefused,
+            project,
+            e.head.trim_end_matches(':').to_string(),
+            format!("{}#config-files", settings(project)),
+            f.created_at,
+            f.id,
+            ConfigCard::Refused(e),
+        ));
+    }
+    Ok(cards)
 }
 
 /// "Review cap reached" cards: open tasks whose open PR has as many review rounds as its
@@ -2370,6 +2537,7 @@ async fn review_cap_needs(
             stall: None,
             handoff_id: None,
             app_checklist: None,
+            config: None,
             key: format!("review-cap:{}", t.id),
             fingerprint: fingerprint(&[&number.to_string(), &pr.review_rounds.to_string()]),
             about: Some(t.id),
@@ -2421,6 +2589,7 @@ async fn review_cap_needs(
             stall: None,
             handoff_id: None,
             app_checklist: None,
+            config: None,
             key: format!("review-round:{}", t.id),
             fingerprint: fingerprint(&[&number.to_string(), &head]),
             about: Some(t.id),
@@ -2509,7 +2678,7 @@ async fn busy_silence_needs(
             task_id: Some(task.id.to_string()), plan_id: None, message_id: None, importance: "normal",
             options: Vec::new(), reply: None, reply_task: None, request_head: None, request_version: None,
             pr_url: None, autonomy_project: None, stall: None, stall_line: None, lost_work: None,
-            handoff_id: None, app_checklist: None, priority: Some(task.priority), also_unblocks: Vec::new(),
+            handoff_id: None, app_checklist: None, config: None, priority: Some(task.priority), also_unblocks: Vec::new(),
             subject: None, key: format!("busy-silence:{}", task.id),
             fingerprint: fingerprint(&[&silent_since.format(&Rfc3339).unwrap_or_default()]), about: Some(task.id),
         });
@@ -2605,6 +2774,7 @@ async fn stalled_needs(
             }),
             handoff_id: None,
             app_checklist: None,
+            config: None,
             key: format!("stalled:{}:{}", st.kind.as_str(), st.id),
             fingerprint: fingerprint(&[&st.since.format(&Rfc3339).unwrap_or_default()]),
             about: st.task.as_ref().map(|t| t.id),
@@ -2756,6 +2926,7 @@ async fn stale_holder_needs(
             }),
             handoff_id: None,
             app_checklist: None,
+            config: None,
             key: format!("stale-holder:{}", t.id),
             fingerprint: fingerprint(&[&since, t.status.as_str()]),
             about: Some(t.id),
@@ -2861,6 +3032,7 @@ async fn handoff_needs(
             stall: None,
             handoff_id: Some(h.id.to_string()),
             app_checklist: None,
+            config: None,
             key: format!("handoff-ready:{}", h.id),
             fingerprint: fingerprint(&[&h.id.to_string()]),
             about: None,
@@ -2921,6 +3093,7 @@ async fn handoff_needs(
             stall: None,
             handoff_id: Some(h.id.to_string()),
             app_checklist: None,
+            config: None,
             key: format!("handoff-loaded:{}", h.id),
             fingerprint: fingerprint(&[&h.id.to_string()]),
             about: None,
@@ -3018,6 +3191,7 @@ async fn blocked_on_you(
             stall: None,
             handoff_id: None,
             app_checklist: None,
+            config: None,
             key: format!("{}:{}", need.key(), t.id),
             fingerprint: fingerprint(&[&block.reason, &at.format(&Rfc3339).unwrap_or_default()]),
             about: Some(t.id),
@@ -3085,6 +3259,7 @@ async fn waiting_needs(
             stall: None,
             handoff_id: None,
             app_checklist: None,
+            config: None,
             key: format!("waiting-on-agents:{}", w.project),
             fingerprint: fingerprint(&[&w.count.to_string(), &w.reason]),
             about: None,
@@ -3142,6 +3317,7 @@ fn fleet_card(
         stall: None,
         handoff_id: None,
         app_checklist: None,
+        config: None,
         key,
         fingerprint: fingerprint(fingerprint_of),
         about,
@@ -3375,6 +3551,7 @@ async fn planning_stops(
             stall: None,
             handoff_id: None,
             app_checklist: None,
+            config: None,
             key: format!("no-progress:{}", n.task),
             fingerprint: fingerprint(&[
                 &n.nudge.to_string(),

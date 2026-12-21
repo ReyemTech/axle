@@ -435,12 +435,94 @@ struct SettingsPage {
 }
 
 /// A config file whose newest version was refused.
-struct FileError {
+pub struct FileError {
     /// "The workspace repo's axle.toml @ abc1234 was refused:".
-    head: String,
-    reasons: Vec<String>,
+    pub head: String,
+    pub reasons: Vec<String>,
     /// What applies instead, in words.
-    in_use: String,
+    pub in_use: String,
+}
+
+/// The refused config file `f` in words, with its layer's project (`None`: the workspace
+/// repo's); `None` for a registry's or source's snapshot. `live`: the layers in force, for
+/// the last good version. Settings and Needs you both show it.
+pub(super) fn file_error(
+    f: &crate::store::ConfigSnapshot,
+    live: &[crate::store::ConfigSnapshot],
+) -> Option<(Option<ProjectId>, FileError)> {
+    let project = f.project_id.map(ProjectId::from);
+    let path = if project.is_some() {
+        crate::settings::ConfigFile::Repo
+    } else {
+        crate::settings::ConfigFile::Workspace
+    }
+    .path();
+    if f.source_id.is_some() || f.path != path {
+        return None;
+    }
+    let files = config_files::file_layers(live, project);
+    let good = if project.is_some() {
+        files.repo
+    } else {
+        files.workspace
+    };
+    let file = file_words(project);
+    Some((
+        project,
+        FileError {
+            head: format!(
+                "{}{} @ {} was refused:",
+                file[..1].to_uppercase(),
+                &file[1..],
+                short(&f.commit_sha)
+            ),
+            reasons: f
+                .errors
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|e| e.as_str().map_or_else(|| e.to_string(), str::to_string))
+                .collect(),
+            in_use: match good {
+                Some(g) => format!(
+                    "The last good version, @ {}, is still in use until a fixed file is merged.",
+                    short(&g.commit)
+                ),
+                None => "No earlier version was applied, so this file sets nothing until a \
+                         fixed one is merged."
+                    .to_string(),
+            },
+        },
+    ))
+}
+
+/// The open change `c` as a row, with its layer's project and its key (`lock` for the lock
+/// list); `None` for a subject it cannot read. `live`: the layers in force, for the commit
+/// (a newer file would have superseded the change). Settings and Needs you both show it.
+pub(super) fn pending_row<'a>(
+    c: &'a crate::store::PendingChange,
+    live: &[crate::store::ConfigSnapshot],
+) -> Option<(Option<ProjectId>, &'a str, PendingRow)> {
+    let text = |v: &Option<Value>| v.as_ref().map(Value::to_string);
+    let (project, key) = subject_of(&c.subject)?;
+    let layer = config_files::file_layers(live, project);
+    let layer = if project.is_some() {
+        layer.repo
+    } else {
+        layer.workspace
+    };
+    let commit = layer.map_or(String::new(), |l| short(&l.commit).to_string());
+    Some((
+        project,
+        key,
+        PendingRow {
+            id: c.id.to_string(),
+            file: file_words(project),
+            commit,
+            from: text(&c.from_value),
+            to: text(&c.to_value),
+        },
+    ))
 }
 
 /// A no-script section save the registry refused: the page shows the section as typed, the
@@ -644,30 +726,12 @@ impl RowContext {
 impl RowContext {
     /// The open changes to `key` (`None`: to the lock list) as rows.
     fn pending_rows(&self, key: Option<&str>) -> Vec<PendingRow> {
-        let text = |v: &Option<Value>| v.as_ref().map(Value::to_string);
         self.pending
             .iter()
-            .filter_map(|c| {
-                let (project, k) = subject_of(&c.subject)?;
-                if (c.kind == "lock") != key.is_none() || key.is_some_and(|key| key != k) {
-                    return None;
-                }
-                // The layer's live snapshot: a newer file would have superseded the change.
-                let layer = config_files::file_layers(&self.live, project);
-                let layer = if project.is_some() {
-                    layer.repo
-                } else {
-                    layer.workspace
-                };
-                let commit = layer.map_or(String::new(), |l| short(&l.commit).to_string());
-                Some(PendingRow {
-                    id: c.id.to_string(),
-                    file: file_words(project),
-                    commit,
-                    from: text(&c.from_value),
-                    to: text(&c.to_value),
-                })
-            })
+            .filter(|c| (c.kind == "lock") == key.is_none())
+            .filter_map(|c| pending_row(c, &self.live))
+            .filter(|(_, k, _)| key.is_none_or(|key| key == *k))
+            .map(|(_, _, r)| r)
             .collect()
     }
 }
@@ -830,46 +894,10 @@ async fn page_with(
         .store
         .refused_config_snapshots()
         .await?
-        .into_iter()
-        .filter_map(|f| {
-            let project = f.project_id.map(ProjectId::from);
-            let path = if project.is_some() {
-                crate::settings::ConfigFile::Repo
-            } else {
-                crate::settings::ConfigFile::Workspace
-            }
-            .path();
-            if f.source_id.is_some() || f.path != path || project.is_some_and(|p| Some(p) != project_of(scope)) {
-                return None;
-            }
-            let files = config_files::file_layers(&ctx.live, project);
-            let good = if project.is_some() { files.repo } else { files.workspace };
-            let file = file_words(project);
-            Some(FileError {
-                head: format!(
-                    "{}{} @ {} was refused:",
-                    file[..1].to_uppercase(),
-                    &file[1..],
-                    short(&f.commit_sha)
-                ),
-                reasons: f
-                    .errors
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|e| e.as_str().map_or_else(|| e.to_string(), str::to_string))
-                    .collect(),
-                in_use: match good {
-                    Some(g) => format!(
-                        "The last good version, @ {}, is still in use until a fixed file is merged.",
-                        short(&g.commit)
-                    ),
-                    None => "No earlier version was applied, so this file sets nothing until a \
-                             fixed one is merged."
-                        .to_string(),
-                },
-            })
-        })
+        .iter()
+        .filter_map(|f| file_error(f, &ctx.live))
+        .filter(|(p, _)| p.is_none_or(|p| Some(p) == project_of(scope)))
+        .map(|(_, e)| e)
         .collect();
     let lock_pending = ctx.pending_rows(None);
     let refused = echo.is_some();
@@ -2686,7 +2714,8 @@ pub async fn reset_setting(
 
 /// `POST /ui/settings/pending/{decision}` (`approve` or `reject`): the owner's decision on
 /// the open config file change `id`, then back to its row on the page `scope` names, with a
-/// line that says what happened. Only the owner's UI session reaches it (CSRF checked).
+/// line that says what happened; from a Needs you card (`back`), back there. Only the
+/// owner's UI session reaches it (CSRF checked).
 pub async fn decide_pending(
     State(state): State<AppState>,
     Path(decision): Path<String>,
@@ -2710,10 +2739,9 @@ pub async fn decide_pending(
     {
         None => ("gone", "config-files".to_string()),
         Some((c, (project, key))) => {
-            if approve {
-                let layer = project.map_or(SettingScope::User, SettingScope::Project);
-                state.bus.emit(Event::settings_changed(layer, key)).await;
-            }
+            // A rejection changes no value, but the event still refreshes Needs you's counts.
+            let layer = project.map_or(SettingScope::User, SettingScope::Project);
+            state.bus.emit(Event::settings_changed(layer, key)).await;
             let anchor = if c.kind == "lock" {
                 "config-files".to_string()
             } else {
@@ -2722,6 +2750,12 @@ pub async fn decide_pending(
             (if approve { "approved" } else { "rejected" }, anchor)
         }
     };
+    // Decided from a Needs you card: back to it, where the card is gone.
+    if let Some(back) = form.get("back")
+        && super::actions::needs_return(back).is_some()
+    {
+        return Ok(super::actions::back_to_needs(back));
+    }
     Ok(Redirect::to(&format!(
         "/ui/settings?scope={}&decided={word}#{anchor}",
         scope.db_key()

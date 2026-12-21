@@ -835,6 +835,8 @@ the title (a link), the project, the agent, how long it has waited and one prima
 | Handoff loaded | **View handoff** |
 | Waiting on agents | **Wake now** |
 | PR needs a fixer | **Open the follow-up** |
+| Config change | **See the change**, to its card on the Needs you page |
+| Config file refused | **Open in Settings** |
 | Anything else | **Open the task** |
 
 Every row also has **Snooze** and, except a Reply, **Dismiss** (see
@@ -1012,6 +1014,16 @@ CI escalation applies using the configured delay.
   github app sync` does the same from a terminal and also pushes the webhook. Dismissing
   one installation's card leaves the others
   ([keeping the App in sync](delivery.md#keeping-the-app-in-sync)).
+- **Config change**: a config file (the workspace repo's `axle.toml` or a project's
+  `.axle/config.toml`) changes a gated setting or the lock list, and the value in force stays
+  until you decide (see [Settings](#settings)). One card per change, titled with the key: "The
+  workspace repo's axle.toml @ abc1234 changes review.max_rounds from not set to 3", with
+  **Approve change**, **Reject change** (the same actions as on the setting's row in Settings,
+  and you come back to Needs you) and **Open in Settings**.
+- **Config file refused**: a config file's newest version was refused ("The workspace repo's
+  axle.toml @ abc1234 was refused"), with each reason and what stays in force ("The last good
+  version, @ 1a2b3c4, is still in use until a fixed file is merged") and **Open in
+  Settings**. It goes away when a fixed file is read.
 - **Handoff ready**: a session saved its [session handoff](concepts.md#session-handoff) and
   waits for you to type `/clear` in it ("Handoff ready — type /clear in claude-code on mac",
   with the herdr or tmux pane when known). **Cancel handoff** keeps the session as it is.
@@ -1076,7 +1088,7 @@ Each card kind is one of two classes:
 
 - **Decisions** show at once and are never held back: Approve plan, Work request, Blocked on
   you, No progress, Waiting on agents, Reply, Handoff ready, Handoff loaded, Review cap
-  reached, and a Review of a task you created.
+  reached, Config change, Config file refused, and a Review of a task you created.
 - **Problems** are an agent's to fix first (its agent is told at once, in the thread): CI
   failing, PR closed unmerged, Merged elsewhere, PR conflict, PR overlap, PR needs a fixer,
   Stalled, Stale holder, and a Review of a task an agent created. A problem shows only once it has lasted its project's
