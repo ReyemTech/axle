@@ -842,10 +842,10 @@ impl HealthPanel {
         self.h.mode == EngineMode::Unknown
     }
 
-    /// Off, or not running here, with nothing stored: only the status and how to turn it
-    /// on.
+    /// Not running, no engine in this process and nothing stored: only the status and how
+    /// to turn it on.
     fn bare(&self) -> bool {
-        !self.running() && !self.h.has_stored()
+        !self.running() && self.h.runtime.is_none() && !self.h.has_stored()
     }
 
     fn mode_text(&self) -> String {

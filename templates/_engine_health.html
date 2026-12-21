@@ -1,7 +1,7 @@
 {% import "components/ui.html" as ui %}
 {% import "components/layout.html" as layout %}
 <dl class="counters engine-status">
-  <div class="counter"><dt class="label">Engine</dt><dd class="value">{% if self.stale() %}<span class="chip" data-chip="check-stale">stale</span> {% endif %}{{ self.mode_text() }} <span class="muted">(this page: {{ h.role }} process)</span></dd></div>
+  <div class="counter"><dt class="label">Engine</dt><dd class="value">{% if self.stale() %}{% call ui::chip("check-stale", "stale") %}{% endcall %} {% endif %}{{ self.mode_text() }} <span class="muted">(this page: {{ h.role }} process)</span></dd></div>
   {% if !self.off() %}
   <div class="counter"><dt class="label">Reconcile</dt><dd class="value">every {{ self.every() }} ({{ self.webhooks_text() }}{% if let Some(t) = h.reconcile.last_webhook %}; last delivery <time datetime="{{ self.iso(t) }}" title="{{ self.iso(t) }}">{{ self.ago(t) }}</time>{% endif %})</dd></div>
   {% endif %}
