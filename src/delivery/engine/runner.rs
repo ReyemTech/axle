@@ -269,6 +269,11 @@ impl Engine {
                 errored = true;
                 (self.log)(format!("engine: reconcile task sources: {e}"));
             }
+            // Stored, so a replica that does not run the engine (a web pod) can tell it runs.
+            if let Err(e) = self.store.record_engine_pass(now).await {
+                errored = true;
+                (self.log)(format!("engine: record pass: {e}"));
+            }
         }
         for repo in self.handle.take_nudges() {
             let repo = ForgeRepo {

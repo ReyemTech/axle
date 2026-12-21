@@ -842,3 +842,7 @@ pub fn claim_step(row: Option<&EngineSend>, max_attempts: i64, now: OffsetDateTi
         SendState::Failed => ClaimStep::Take { resumed_from: None },
     }
 }
+
+/// The `rollup_state.domain` that holds the engine's last reconcile pass
+/// (`Store::record_engine_pass`); not a rollup, like `SPAN_BACKFILL`.
+pub const ENGINE_PASS: &str = "engine_pass";

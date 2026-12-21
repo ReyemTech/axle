@@ -2687,6 +2687,12 @@ pub trait Store: Send + Sync {
     /// The newest observation (by `finished_at`, then `id`) of each repo-level item
     /// (`number = REPO_WORK`) per (forge, host, repo_path), ordered by `repo_path`.
     async fn latest_engine_observations(&self) -> StoreResult<Vec<EngineObservation>>;
+    /// Records that the engine ran a reconcile pass at `at`: one row per scope (the
+    /// `rollup_state` row `ENGINE_PASS`), so every replica's Health tab sees the leader's
+    /// engine, not only the process that runs it.
+    async fn record_engine_pass(&self, at: OffsetDateTime) -> StoreResult<()>;
+    /// When an engine last recorded a reconcile pass, if one ever did.
+    async fn last_engine_pass(&self) -> StoreResult<Option<OffsetDateTime>>;
     /// Observations with `finished_at >= since` by (outcome, error class), most first, then
     /// by outcome and error class.
     async fn engine_observation_tally(

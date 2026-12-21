@@ -2832,6 +2832,14 @@ impl Store for SqliteStore {
         SqliteStore::latest_engine_observations(self).await
     }
 
+    async fn record_engine_pass(&self, at: OffsetDateTime) -> StoreResult<()> {
+        SqliteStore::record_engine_pass(self, at).await
+    }
+
+    async fn last_engine_pass(&self) -> StoreResult<Option<OffsetDateTime>> {
+        SqliteStore::last_engine_pass(self).await
+    }
+
     async fn engine_observation_tally(
         &self,
         since: OffsetDateTime,

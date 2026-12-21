@@ -3928,6 +3928,16 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn record_engine_pass(&self, at: OffsetDateTime) -> StoreResult<()> {
+        self.timed("record_engine_pass", self.inner.record_engine_pass(at))
+            .await
+    }
+
+    async fn last_engine_pass(&self) -> StoreResult<Option<OffsetDateTime>> {
+        self.timed("last_engine_pass", self.inner.last_engine_pass())
+            .await
+    }
+
     async fn engine_observation_tally(
         &self,
         since: OffsetDateTime,

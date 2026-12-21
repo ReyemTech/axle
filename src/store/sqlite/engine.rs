@@ -1587,6 +1587,33 @@ impl SqliteStore {
         Ok(())
     }
 
+    pub(super) async fn record_engine_pass(&self, at: OffsetDateTime) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
+        sqlx::query(
+            "INSERT INTO rollup_state (scope_id, domain, version, cursor, rebuilt_at)
+             VALUES (?1, ?2, 1, NULL, ?3)
+             ON CONFLICT (scope_id, domain) DO UPDATE SET rebuilt_at = excluded.rebuilt_at",
+        )
+        .bind(self.db.scope())
+        .bind(crate::store::ENGINE_PASS)
+        .bind(ts::enc(at))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(super) async fn last_engine_pass(&self) -> StoreResult<Option<OffsetDateTime>> {
+        let at: Option<String> = sqlx::query_scalar(
+            "SELECT rebuilt_at FROM rollup_state WHERE scope_id = ?1 AND domain = ?2",
+        )
+        .bind(self.db.scope())
+        .bind(crate::store::ENGINE_PASS)
+        .fetch_optional(&mut *self.db.read().await?)
+        .await?;
+        at.as_deref().map(ts::dec).transpose()
+    }
+
     pub(super) async fn latest_engine_observations(&self) -> StoreResult<Vec<EngineObservation>> {
         let in_scope = self.db.scope();
         let rows = sqlx::query(concat!(

@@ -212,7 +212,7 @@ an agent token is a **viewer** in the scopes it is granted, and the admin secret
 
 | Route | Role | Returns |
 |---|---|---|
-| `GET /v1/engine/health?window=1h\|24h\|7d` | viewer | mode, reconcile, runtime, queue, repositories, failures and queue removals; a section that could not be read is `{"error": …}` |
+| `GET /v1/engine/health?window=1h\|24h\|7d` | viewer | mode, reconcile, runtime, queue, repositories, failures and queue removals; a section that could not be read is `{"error": …}`. `mode` is `{"state": "off"}`, `{"state": "running", "where": "this_server"}`, `{"state": "running", "where": "leader", "last_pass"}` (another replica's engine passed within 3 reconcile intervals), `{"state": "not_running", "reason", "last_pass"?}` (its last pass is older, or none is recorded) or `{"state": "unknown", "reason"}` |
 | `GET /v1/engine/activity?repo=&pr=&rule=&outcome=&credential=&source=&task=&include_terminal_skips=&cursor=&limit=` | viewer | `{rows, next_cursor}`: the decision log, newest first |
 | `GET /v1/engine/shadow?rule=&repo=&verdict=&cursor=&limit=` | viewer | `{rows, next_cursor}`: shadow comparisons against what was done |
 | `GET /v1/engine/rules?project=<key>` | viewer | `{rules: [{id, label, builtin, owner, owner_label, why}]}` under the owner's defaults or that project's settings |

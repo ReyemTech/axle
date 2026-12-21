@@ -601,8 +601,12 @@ It has two tabs:
 - **Health** (`/ui/engine`, also `/ui/engine/health`): one status line, then the Work queue,
   Repos, Failures, Observes by origin, Queue removals, Webhook patches, Budget, and (when
   applicable) **Stage rules not used** sections.
-  - The status line: **Engine** (`off: no GitHub credential`; `not running: not started in
-    this process`; or `running · acts for every applicable delivery rule`), **Reconcile** (the interval in use and
+  - The status line: **Engine** (`off: no GitHub credential`; `running · acts for every
+    applicable delivery rule` when this server runs it; and on a server that does not (a web
+    pod, or a replica that is not the leader), what the leader's engine last stored:
+    `running on the leader · last pass 2 minutes ago` while its last reconcile pass is
+    within 3 reconcile intervals, `not seen since …` when it is older, or `no engine pass
+    recorded yet`), **Reconcile** (the interval in use and
     whether [webhooks](delivery.md#webhooks) are healthy: while they are not, it is at most
     `AXL_GITHUB_POLL_SECS`), **Last reconcile** (when, how many repos, when the next is due),
     **Started**, **App settings** (once the server has checked its GitHub App: `in sync` or
@@ -668,8 +672,9 @@ It has two tabs:
     key) narrows the section to one project, which may be a hidden one; an unknown project
     is a 404. Changing the failure window keeps the filter.
 
-  Off with nothing stored, it says how to turn the engine on. Off or not running with rows
-  stored, it shows them under "Not running. Showing what it stored before." A section that
+  Off with nothing stored, it says how to turn the engine on. Off, not seen recently or with
+  no pass recorded, with rows stored, it shows them under "Not running. Showing what it
+  stored before." A section that
   cannot be read says so and leaves the others. The observe log (`engine_observations`)
   follows `AXL_ENGINE_LOG_RETENTION_DAYS`. The panel re-renders when an engine tick did work
   and every 30 seconds.

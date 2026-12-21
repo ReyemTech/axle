@@ -3250,6 +3250,18 @@ impl Store for PausingStore {
         self.inner.latest_engine_observations().await
     }
 
+    async fn record_engine_pass(&self, at: OffsetDateTime) -> StoreResult<()> {
+        self.before("record_engine_pass").await;
+        self.maybe_fail("record_engine_pass")?;
+        self.inner.record_engine_pass(at).await
+    }
+
+    async fn last_engine_pass(&self) -> StoreResult<Option<OffsetDateTime>> {
+        self.before("last_engine_pass").await;
+        self.maybe_fail("last_engine_pass")?;
+        self.inner.last_engine_pass().await
+    }
+
     async fn engine_observation_tally(
         &self,
         since: OffsetDateTime,

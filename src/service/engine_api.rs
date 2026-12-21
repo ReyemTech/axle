@@ -800,8 +800,21 @@ fn section<T>(s: &std::result::Result<T, &'static str>, f: impl FnOnce(&T) -> Va
 pub fn health_json(h: &EngineHealth) -> Value {
     let mode = match &h.mode {
         EngineMode::Off => json!({ "state": "off" }),
-        EngineMode::NotRunning { reason } => json!({ "state": "not_running", "reason": reason }),
-        EngineMode::Running => json!({ "state": "running" }),
+        EngineMode::Running => json!({ "state": "running", "where": "this_server" }),
+        EngineMode::OnLeader { last_pass } => json!({
+            "state": "running", "where": "leader", "last_pass": rfc3339(*last_pass),
+        }),
+        EngineMode::NotSeen { last_pass } => json!({
+            "state": "not_running",
+            "reason": "not seen recently",
+            "last_pass": rfc3339(*last_pass),
+        }),
+        EngineMode::NoPass => json!({
+            "state": "not_running", "reason": "no engine pass recorded yet",
+        }),
+        EngineMode::Unknown => json!({
+            "state": "unknown", "reason": "could not read the last engine pass",
+        }),
     };
     json!({
         "now": rfc3339(h.now),

@@ -380,8 +380,11 @@ no counterpart for those rules, Axle does not write comparison rows for them to
 the reconcile says `webhooks healthy` (if you set them up), the work queue is short with no
 **retrying** or **lease expired** rows that stay, every repository's last observe is **ok**,
 and Failures is near zero for the last 24 hours. `off: no GitHub credential` means no
-credential is configured; `not running: not started in this process` means this process did
-not start the engine.
+credential is configured. Only the leader runs the engine (never a `web` pod), so on another
+replica the line reports the leader's engine from the last reconcile pass it stored:
+`running on the leader · last pass …` while that pass is within 3 reconcile intervals,
+`not seen since …` when it is older (the leader's engine stopped, or no replica holds the
+leader lease), and `no engine pass recorded yet` before the first.
 
 Elsewhere: a warn banner under the top bar and a health line in each project's **Delivery**
 panel ([Health](delivery.md#health)), `axl github status` per repository, and the metric

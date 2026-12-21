@@ -187,8 +187,11 @@ async fn engine_tick_observes_projects_and_decides() {
     );
     let engine = Engine::from_state(&f.state).expect("engine on");
     let before = counts(&f.raw).await;
+    assert_eq!(f.store.last_engine_pass().await.unwrap(), None);
     let r = engine.tick_once(true).await;
     assert_eq!((r.enqueued, r.finished, r.failed), (1, 1, 0));
+    // The reconcile pass is stored, so other replicas' Health tabs see it.
+    assert!(f.store.last_engine_pass().await.unwrap().is_some());
     // The linked PR #7 went through the rules: one decision per rule.
     assert_eq!(r.decided, 1);
     assert_eq!(
@@ -289,6 +292,8 @@ async fn nudge_enqueues_without_reconcile() {
     assert_eq!(posts(&f), 1);
     engine.tick_once(false).await;
     assert_eq!(posts(&f), 1);
+    // Only a reconcile records a pass.
+    assert_eq!(f.store.last_engine_pass().await.unwrap(), None);
 }
 
 #[tokio::test]

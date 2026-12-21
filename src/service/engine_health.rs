@@ -85,12 +85,29 @@ impl HealthWindow {
 pub enum EngineMode {
     /// No GitHub credential: the engine does not run.
     Off,
-    /// A credential exists, but this process does not run it.
-    NotRunning {
-        reason: &'static str,
-    },
+    /// The engine runs in this process.
     Running,
+    /// Not in this process (a web pod, or a replica that is not the leader), but the leader's
+    /// engine recorded a pass within `FRESH_PASSES` reconcile intervals.
+    OnLeader { last_pass: OffsetDateTime },
+    /// Not in this process, and the last recorded pass is older than that.
+    NotSeen { last_pass: OffsetDateTime },
+    /// Not in this process, and no engine ever recorded a pass.
+    NoPass,
+    /// Not in this process, and the last pass could not be read.
+    Unknown,
 }
+
+impl EngineMode {
+    /// Running here or on the leader.
+    pub fn running(&self) -> bool {
+        matches!(self, Self::Running | Self::OnLeader { .. })
+    }
+}
+
+/// How many effective reconcile intervals a leader's last pass may be old and still count as
+/// running.
+pub const FRESH_PASSES: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueueState {
@@ -498,15 +515,6 @@ pub async fn health(
     now: OffsetDateTime,
 ) -> EngineHealth {
     let view = runtime.view();
-    let mode = if view.is_some() {
-        EngineMode::Running
-    } else if !has_github {
-        EngineMode::Off
-    } else {
-        EngineMode::NotRunning {
-            reason: "not started in this process",
-        }
-    };
     let host = view
         .as_ref()
         .map(|v| v.host.clone())
@@ -523,6 +531,24 @@ pub async fn health(
         ),
         webhooks_healthy: healthy,
         last_webhook: webhooks.and_then(|s| s.last_ok_at),
+    };
+    let mode = if view.is_some() {
+        EngineMode::Running
+    } else if !has_github {
+        EngineMode::Off
+    } else {
+        // The engine runs only on the leader (never a web pod): read what it last recorded.
+        let fresh = time::Duration::try_from(reconcile.effective.saturating_mul(FRESH_PASSES))
+            .unwrap_or(time::Duration::MAX);
+        match logged(
+            "could not read the last engine pass",
+            store.last_engine_pass().await,
+        ) {
+            Ok(Some(at)) if now - at <= fresh => EngineMode::OnLeader { last_pass: at },
+            Ok(Some(at)) => EngineMode::NotSeen { last_pass: at },
+            Ok(None) => EngineMode::NoPass,
+            Err(_) => EngineMode::Unknown,
+        }
     };
     let queue = logged(
         "could not read the work queue",

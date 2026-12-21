@@ -832,8 +832,14 @@ impl HealthPanel {
         self.h.mode == EngineMode::Off
     }
 
+    /// Running here or on the leader.
     fn running(&self) -> bool {
-        self.h.mode == EngineMode::Running
+        self.h.mode.running()
+    }
+
+    /// The leader's last pass could not be read: neither running nor not.
+    fn unknown(&self) -> bool {
+        self.h.mode == EngineMode::Unknown
     }
 
     /// Off, or not running here, with nothing stored: only the status and how to turn it
@@ -845,8 +851,18 @@ impl HealthPanel {
     fn mode_text(&self) -> String {
         match &self.h.mode {
             EngineMode::Off => "off: no GitHub credential".into(),
-            EngineMode::NotRunning { reason } => format!("not running: {reason}"),
             EngineMode::Running => "running · acts for every applicable delivery rule".into(),
+            EngineMode::OnLeader { last_pass } => format!(
+                "running on the leader · last pass {} · acts for every applicable delivery rule",
+                self.ago(last_pass)
+            ),
+            EngineMode::NotSeen { last_pass } => format!(
+                "not seen since {} (no pass in {} reconcile intervals)",
+                self.ago(last_pass),
+                crate::service::engine_health::FRESH_PASSES
+            ),
+            EngineMode::NoPass => "no engine pass recorded yet".into(),
+            EngineMode::Unknown => "unknown: could not read the last engine pass".into(),
         }
     }
 
