@@ -117,6 +117,7 @@ pub async fn set(
     value: &Value,
 ) -> Result<bool, SettingsError> {
     let (spec, value) = check(scope, key, value)?;
+    check_jobs(store, scope, spec.key, &value).await?;
     Ok(store
         .put_setting(scope, spec.key, Some(&value), HUMAN, now)
         .await?)
@@ -133,9 +134,52 @@ pub async fn set_if(
     value: &Value,
 ) -> Result<Option<bool>, SettingsError> {
     let (spec, value) = check(scope, key, value)?;
+    check_jobs(store, scope, spec.key, &value).await?;
     Ok(store
         .put_setting_if(scope, spec.key, expected, Some(&value), HUMAN, now)
         .await?)
+}
+
+/// `work.schedules` may name only standing jobs of its project, so only in a project's
+/// settings. (A job deleted later leaves the name; the ticker then creates the task with no
+/// job.)
+async fn check_jobs(
+    store: &dyn Store,
+    scope: SettingScope,
+    key: &'static str,
+    value: &Value,
+) -> Result<(), SettingsError> {
+    if key != "work.schedules" {
+        return Ok(());
+    }
+    let named: Vec<(&String, &str)> = value
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, s)| Some((name, s.get("job")?.as_str()?)))
+        .collect();
+    let Some((name, job)) = named.first() else {
+        return Ok(());
+    };
+    let why = match scope {
+        SettingScope::User => Some(format!(
+            "schedule {name} names job {job:?}, but a standing job belongs to one project: \
+             set the schedule in that project's settings"
+        )),
+        SettingScope::Project(p) => {
+            let jobs = store.list_standing_jobs(p).await?;
+            named
+                .iter()
+                .find(|(_, job)| !jobs.iter().any(|j| j.name == *job))
+                .map(|(name, job)| {
+                    format!("schedule {name} names job {job:?}, which this project does not have")
+                })
+        }
+    };
+    match why {
+        Some(why) => Err(SettingError::Invalid { key, why }.into()),
+        None => Ok(()),
+    }
 }
 
 /// Clears `key` in `scope`, so it inherits again. Returns whether it changed.

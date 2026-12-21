@@ -15,6 +15,7 @@ use crate::domain::{Project, Task, TaskStatus};
 use crate::http::Shutdown;
 use crate::schedule::{Schedule, due_slot};
 use crate::service::settings;
+use crate::service::task_sources::route_to_job;
 use crate::service::tasks::{NewTask, TaskService};
 use crate::store::{ExternalRefDraft, Store, StoreError};
 
@@ -104,31 +105,38 @@ impl ScheduleService {
             return Ok(None);
         }
         let external_id = slot.format(SLOT)?;
+        let mut new = NewTask {
+            project_id: project.id,
+            title: schedule.title.clone(),
+            body: schedule.body.clone(),
+            start_now: schedule.start_now,
+            priority: Some(schedule.priority),
+            ..NewTask::default()
+        };
+        let mut source_ref = ExternalRefDraft {
+            source: SOURCE.into(),
+            host,
+            metadata_json: serde_json::json!({"schedule": schedule.name, "slot": external_id})
+                .to_string(),
+            external_id,
+            canonical_url: String::new(),
+            created_at: now,
+            standing_job_id: None,
+        };
+        // The schedule's job routes the task as a task source's does; a disabled or
+        // deleted job creates it with none.
+        let job = match &schedule.job {
+            Some(name) => self
+                .store
+                .list_standing_jobs(project.id)
+                .await?
+                .into_iter()
+                .find(|j| &j.name == name),
+            None => None,
+        };
+        route_to_job(job.as_ref(), &mut new, &mut source_ref);
         // A ref that is already there (another replica fired the slot) returns its task.
-        let task = self
-            .tasks
-            .create_from_source(
-                NewTask {
-                    project_id: project.id,
-                    title: schedule.title.clone(),
-                    body: schedule.body.clone(),
-                    start_now: schedule.start_now,
-                    priority: Some(schedule.priority),
-                    ..NewTask::default()
-                },
-                ExternalRefDraft {
-                    source: SOURCE.into(),
-                    host,
-                    metadata_json:
-                        serde_json::json!({"schedule": schedule.name, "slot": external_id})
-                            .to_string(),
-                    external_id,
-                    canonical_url: String::new(),
-                    created_at: now,
-                    standing_job_id: None,
-                },
-            )
-            .await?;
+        let task = self.tasks.create_from_source(new, source_ref).await?;
         Ok(Some(task))
     }
 

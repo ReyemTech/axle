@@ -106,8 +106,8 @@ start and excludes its end, and one whose end is earlier than its start runs pas
 
 <a id="recurring-tasks"></a>**Recurring tasks use the server's local time too.** `work.schedules`
 (per project) maps a schedule name (lowercase letters, digits, `-` and `_`) to
-`{"title", "body", "when", "if_open", "start_now", "priority"}`; only `title` and `when` are
-required:
+`{"title", "body", "when", "if_open", "start_now", "priority", "job"}`; only `title` and
+`when` are required:
 
 ```json
 {"standup": {"title": "Write the standup notes", "when": "weekly mon 09:00",
@@ -125,6 +125,14 @@ otherwise it is announced like any new open task. `priority` is `low`, `normal` 
 default), `high` or `urgent`. Slots missed while the server was down make one task. A new
 schedule fires only from its next slot (one up to 10 minutes past still counts). Across a
 daylight-saving change a run can be an hour off.
+
+`job` (optional) names a [standing job](task-sources.md#standing-jobs) of the project, so the
+schedule belongs to it: while the job is enabled, each task the schedule creates gets the
+job's host or harness pin as its eligibility, records the job, and carries the job's
+instructions after the body, as a task source's imports do. A disabled or deleted job creates
+the task with no job. Saving refuses a name the project has no job of, and any `job` in your
+defaults (a job belongs to one project). The form shows it as **Standing job**, a choice of the
+project's jobs, **None** by default.
 
 **Plans are written on the best model.** `work.planning_model` maps a harness to the model
 its agents write a [plan-gated](concepts.md#the-plan-gate) task's plan on, in a subagent,

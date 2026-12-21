@@ -318,7 +318,10 @@ transaction, and a slot already recorded is never created again, across restarts
 replicas. `if_open: skip` (the default) waits while the schedule's last task is open (not
 done or cancelled) and, once it is closed, creates one task for the latest due slot; `stack`
 creates each slot's task even while the last one is open. Slots missed while the
-server was down make one task, for the latest of them, not one each.
+server was down make one task, for the latest of them, not one each. A schedule may belong
+to a standing job of the project (its `job`): while the job is enabled, its tasks get the
+job's pin as eligibility, the job's id and its instructions after the body, as a task
+source's imports do; a disabled or deleted job creates the task with no job.
 
 ## Claims, leases and takeover
 

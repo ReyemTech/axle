@@ -43,6 +43,8 @@ pub struct Schedule {
     pub stack: bool,
     pub start_now: bool,
     pub priority: crate::domain::Priority,
+    /// The standing job (by name) that owns the schedule's tasks, if any.
+    pub job: Option<String>,
 }
 
 /// The local minutes a schedule fires at. A preset parses into the same form as cron.
