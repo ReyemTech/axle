@@ -4616,6 +4616,7 @@ require_plan_default = true
 
 [[registry]]
 repo = "acme/axle-registry"
+rev = "0123456789abcdef0123456789abcdef01234567"
 "#;
         let p = parse_config(ConfigFile::Workspace, text).unwrap();
         assert_eq!(p.settings["review.max_rounds"], json!(3));
@@ -4694,10 +4695,18 @@ repo = "acme/axle-registry"
             "version = 1\nlock = [\"review.max_rounds\"]\n",
             "may not hold \"lock\"",
         );
+        // A registry entry, allowed in either file, must pin a full revision.
         refused(
             repo,
             "version = 1\n[[registry]]\nrepo = \"a/b\"\n",
-            "may not hold \"registry\"",
+            "a full pinned rev",
+        );
+        assert!(
+            parse_config(
+                repo,
+                "version = 1\n[[registry]]\nrepo = \"a/b\"\nrev = \"0123456789abcdef0123456789abcdef01234567\"\n"
+            )
+            .is_ok()
         );
         let workspace_only = KEYS
             .iter()

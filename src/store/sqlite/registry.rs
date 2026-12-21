@@ -269,7 +269,7 @@ impl SqliteStore {
     ) -> StoreResult<()> {
         let mut tx = self.db.write().await?;
         let pending: Option<String> = sqlx::query_scalar(
-            "SELECT kind FROM pending_changes WHERE scope_id=?1 AND id=?2 AND state='open'",
+            "SELECT kind FROM pending_changes WHERE scope_id = ?1 AND id=?2 AND state='open'",
         )
         .bind(self.db.scope())
         .bind(review.pending_id.to_string())
@@ -279,7 +279,7 @@ impl SqliteStore {
             return Err(StoreError::NotFound("pending extension config change"));
         }
         let snapshot = &review.snapshot;
-        let live: Option<String> = sqlx::query_scalar("SELECT id FROM config_snapshots WHERE scope_id=?1 AND state='applied' AND project_id IS ?2 AND path=?3 ORDER BY created_at DESC,id DESC LIMIT 1")
+        let live: Option<String> = sqlx::query_scalar("SELECT id FROM config_snapshots WHERE scope_id = ?1 AND state='applied' AND project_id IS ?2 AND path=?3 ORDER BY created_at DESC,id DESC LIMIT 1")
             .bind(self.db.scope()).bind(snapshot.project_id.map(|v| v.to_string())).bind(&snapshot.path).fetch_optional(&mut *tx).await?;
         if live != Some(replaces.to_string()) {
             return Err(StoreError::NotFound("active config snapshot"));
@@ -298,7 +298,7 @@ impl SqliteStore {
             sqlx::query("INSERT INTO extension_audit(scope_id,id,project_id,registry_id,extension_name,action,outcome,actor,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)")
                 .bind(self.db.scope()).bind(audit.id.to_string()).bind(audit.project_id.map(|v|v.to_string())).bind(audit.registry_id.map(|v|v.to_string())).bind(&audit.extension_name).bind(&audit.action).bind(&audit.outcome).bind(&audit.actor).bind(ts::enc(audit.created_at)).execute(&mut *tx).await?;
         }
-        let decided = sqlx::query("UPDATE pending_changes SET state='approved',decided_by=?3,decided_at=?4 WHERE scope_id=?1 AND id=?2 AND state='open'")
+        let decided = sqlx::query("UPDATE pending_changes SET state='approved',decided_by=?3,decided_at=?4 WHERE scope_id = ?1 AND id=?2 AND state='open'")
             .bind(self.db.scope()).bind(review.pending_id.to_string()).bind(&review.actor).bind(ts::enc(review.now)).execute(&mut *tx).await?.rows_affected();
         if decided != 1 {
             return Err(StoreError::NotFound("pending extension config change"));
@@ -312,11 +312,11 @@ impl SqliteStore {
     ) -> StoreResult<()> {
         use sqlx::Row;
         let mut tx = self.db.write().await?;
-        let scope = self.db.scope();
+        let in_scope = self.db.scope();
         let pending: Option<String> = sqlx::query_scalar(
-            "SELECT kind FROM pending_changes WHERE scope_id=?1 AND id=?2 AND state='open'",
+            "SELECT kind FROM pending_changes WHERE scope_id = ?1 AND id=?2 AND state='open'",
         )
-        .bind(scope)
+        .bind(in_scope)
         .bind(review.pending_id.to_string())
         .fetch_optional(&mut *tx)
         .await?;
@@ -324,42 +324,42 @@ impl SqliteStore {
             return Err(StoreError::NotFound("pending registry config change"));
         }
         let s = &review.snapshot;
-        let live: Option<String> = sqlx::query_scalar("SELECT id FROM config_snapshots WHERE scope_id=?1 AND state='applied' AND project_id IS ?2 AND path=?3 ORDER BY created_at DESC,id DESC LIMIT 1")
-            .bind(scope).bind(s.project_id.map(|id| id.to_string())).bind(&s.path).fetch_optional(&mut *tx).await?;
+        let live: Option<String> = sqlx::query_scalar("SELECT id FROM config_snapshots WHERE scope_id = ?1 AND state='applied' AND project_id IS ?2 AND path=?3 ORDER BY created_at DESC,id DESC LIMIT 1")
+            .bind(in_scope).bind(s.project_id.map(|id| id.to_string())).bind(&s.path).fetch_optional(&mut *tx).await?;
         if live.as_deref() != Some(&review.replaces.to_string()) {
             return Err(StoreError::NotFound("active config snapshot"));
         }
         for read in &review.reads {
             let x = &read.registry;
-            let existing: Option<String> = sqlx::query_scalar("SELECT id FROM extension_registries WHERE scope_id=?1 AND forge=?2 AND host=?3 AND repo=?4")
-                .bind(scope).bind(&x.forge).bind(&x.host).bind(&x.repo).fetch_optional(&mut *tx).await?;
+            let existing: Option<String> = sqlx::query_scalar("SELECT id FROM extension_registries WHERE scope_id = ?1 AND forge=?2 AND host=?3 AND repo=?4")
+                .bind(in_scope).bind(&x.forge).bind(&x.host).bind(&x.repo).fetch_optional(&mut *tx).await?;
             let id = existing.unwrap_or_else(|| x.id.to_string());
             let mut changed = Vec::new();
-            for row in sqlx::query("SELECT parsed_json FROM config_snapshots WHERE scope_id=?1 AND source_id=?2 AND state='valid' ORDER BY created_at DESC,id DESC LIMIT ?3")
-                .bind(scope).bind(&id).bind(i64::from(read.history)).fetch_all(&mut *tx).await? {
+            for row in sqlx::query("SELECT parsed_json FROM config_snapshots WHERE scope_id = ?1 AND source_id=?2 AND state='valid' ORDER BY created_at DESC,id DESC LIMIT ?3")
+                .bind(in_scope).bind(&id).bind(i64::from(read.history)).fetch_all(&mut *tx).await? {
                 if let Some(raw) = row.try_get::<Option<String>, _>("parsed_json")? && let Ok(old) = serde_json::from_str(&raw) { checksums_changed(&old, &read.parsed_json, &mut changed); }
             }
             if !changed.is_empty() {
                 return Err(StoreError::Conflict("registry checksum changed".into()));
             }
             let now = ts::enc(x.now);
-            sqlx::query("INSERT OR IGNORE INTO config_blobs(scope_id,sha,content,size,created_at) VALUES(?1,?2,?3,?4,?5)").bind(scope).bind(&read.blob.sha).bind(&read.blob.content).bind(read.blob.content.len() as i64).bind(&now).execute(&mut *tx).await?;
-            sqlx::query("INSERT INTO config_snapshots(scope_id,id,project_id,source_id,commit_sha,path,blob_sha,parsed_json,errors,state,created_at) VALUES(?1,?2,NULL,?3,?4,?5,?6,?7,'[]','valid',?8)").bind(scope).bind(read.snapshot_id.to_string()).bind(&id).bind(&x.commit_sha).bind(&read.path).bind(&read.blob.sha).bind(read.parsed_json.to_string()).bind(&now).execute(&mut *tx).await?;
-            sqlx::query("INSERT INTO snapshot_files(scope_id,snapshot_id,path,blob_sha) VALUES(?1,?2,?3,?4)").bind(scope).bind(read.snapshot_id.to_string()).bind(&read.path).bind(&read.blob.sha).execute(&mut *tx).await?;
-            sqlx::query("INSERT INTO extension_registries(scope_id,id,forge,host,repo,commit_sha,state,created_at,updated_at,rev) VALUES(?1,?2,?3,?4,?5,?6,'active',?7,?7,?8) ON CONFLICT(scope_id,forge,host,repo) DO UPDATE SET commit_sha=excluded.commit_sha,state='active',updated_at=excluded.updated_at,rev=excluded.rev").bind(scope).bind(&id).bind(&x.forge).bind(&x.host).bind(&x.repo).bind(&x.commit_sha).bind(&now).bind(&x.rev).execute(&mut *tx).await?;
+            sqlx::query("INSERT OR IGNORE INTO config_blobs(scope_id,sha,content,size,created_at) VALUES(?1,?2,?3,?4,?5)").bind(in_scope).bind(&read.blob.sha).bind(&read.blob.content).bind(read.blob.content.len() as i64).bind(&now).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO config_snapshots(scope_id,id,project_id,source_id,commit_sha,path,blob_sha,parsed_json,errors,state,created_at) VALUES(?1,?2,NULL,?3,?4,?5,?6,?7,'[]','valid',?8)").bind(in_scope).bind(read.snapshot_id.to_string()).bind(&id).bind(&x.commit_sha).bind(&read.path).bind(&read.blob.sha).bind(read.parsed_json.to_string()).bind(&now).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO snapshot_files(scope_id,snapshot_id,path,blob_sha) VALUES(?1,?2,?3,?4)").bind(in_scope).bind(read.snapshot_id.to_string()).bind(&read.path).bind(&read.blob.sha).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO extension_registries(scope_id,id,forge,host,repo,commit_sha,state,created_at,updated_at,rev) VALUES(?1,?2,?3,?4,?5,?6,'active',?7,?7,?8) ON CONFLICT(scope_id,forge,host,repo) DO UPDATE SET commit_sha=excluded.commit_sha,state='active',updated_at=excluded.updated_at,rev=excluded.rev").bind(in_scope).bind(&id).bind(&x.forge).bind(&x.host).bind(&x.repo).bind(&x.commit_sha).bind(&now).bind(&x.rev).execute(&mut *tx).await?;
         }
         for id in &review.removals {
-            sqlx::query("UPDATE extension_registries SET state='removed',updated_at=?3 WHERE scope_id=?1 AND id=?2 AND state <> 'removed'").bind(scope).bind(id.to_string()).bind(ts::enc(review.now)).execute(&mut *tx).await?;
+            sqlx::query("UPDATE extension_registries SET state='removed',updated_at=?3 WHERE scope_id = ?1 AND id=?2 AND state <> 'removed'").bind(in_scope).bind(id.to_string()).bind(ts::enc(review.now)).execute(&mut *tx).await?;
         }
         let now = ts::enc(s.created_at);
-        sqlx::query("INSERT INTO config_snapshots(scope_id,id,project_id,source_id,commit_sha,path,blob_sha,parsed_json,errors,state,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'applied',?10)").bind(scope).bind(s.id.to_string()).bind(s.project_id.map(|id| id.to_string())).bind(s.source_id.map(|id| id.to_string())).bind(&s.commit_sha).bind(&s.path).bind(&s.blob_sha).bind(s.parsed_json.as_ref().map(serde_json::Value::to_string)).bind(s.errors.to_string()).bind(&now).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO config_snapshots(scope_id,id,project_id,source_id,commit_sha,path,blob_sha,parsed_json,errors,state,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'applied',?10)").bind(in_scope).bind(s.id.to_string()).bind(s.project_id.map(|id| id.to_string())).bind(s.source_id.map(|id| id.to_string())).bind(&s.commit_sha).bind(&s.path).bind(&s.blob_sha).bind(s.parsed_json.as_ref().map(serde_json::Value::to_string)).bind(s.errors.to_string()).bind(&now).execute(&mut *tx).await?;
         if let Some(blob) = &s.blob_sha {
-            sqlx::query("INSERT OR IGNORE INTO snapshot_files(scope_id,snapshot_id,path,blob_sha) VALUES(?1,?2,?3,?4)").bind(scope).bind(s.id.to_string()).bind(&s.path).bind(blob).execute(&mut *tx).await?;
+            sqlx::query("INSERT OR IGNORE INTO snapshot_files(scope_id,snapshot_id,path,blob_sha) VALUES(?1,?2,?3,?4)").bind(in_scope).bind(s.id.to_string()).bind(&s.path).bind(blob).execute(&mut *tx).await?;
         }
         for audit in &review.audits {
-            sqlx::query("INSERT INTO extension_audit(scope_id,id,project_id,registry_id,extension_name,action,outcome,actor,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)").bind(scope).bind(audit.id.to_string()).bind(audit.project_id.map(|id| id.to_string())).bind(audit.registry_id.map(|id| id.to_string())).bind(&audit.extension_name).bind(&audit.action).bind(&audit.outcome).bind(&audit.actor).bind(ts::enc(audit.created_at)).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO extension_audit(scope_id,id,project_id,registry_id,extension_name,action,outcome,actor,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)").bind(in_scope).bind(audit.id.to_string()).bind(audit.project_id.map(|id| id.to_string())).bind(audit.registry_id.map(|id| id.to_string())).bind(&audit.extension_name).bind(&audit.action).bind(&audit.outcome).bind(&audit.actor).bind(ts::enc(audit.created_at)).execute(&mut *tx).await?;
         }
-        let done = sqlx::query("UPDATE pending_changes SET state='approved',decided_by=?3,decided_at=?4 WHERE scope_id=?1 AND id=?2 AND state='open'").bind(scope).bind(review.pending_id.to_string()).bind(&review.actor).bind(ts::enc(review.now)).execute(&mut *tx).await?.rows_affected();
+        let done = sqlx::query("UPDATE pending_changes SET state='approved',decided_by=?3,decided_at=?4 WHERE scope_id = ?1 AND id=?2 AND state='open'").bind(in_scope).bind(review.pending_id.to_string()).bind(&review.actor).bind(ts::enc(review.now)).execute(&mut *tx).await?.rows_affected();
         if done != 1 {
             return Err(StoreError::NotFound("pending registry config change"));
         }
@@ -548,7 +548,7 @@ impl SqliteStore {
         project_id: Uuid,
     ) -> StoreResult<Vec<ExtensionApproval>> {
         use sqlx::Row;
-        sqlx::query("SELECT project_id,registry_id,name,version,checksum,permissions,mode,state,updated_at FROM extension_approvals WHERE scope_id=?1 AND project_id=?2 ORDER BY registry_id,name,version")
+        sqlx::query("SELECT project_id,registry_id,name,version,checksum,permissions,mode,state,updated_at FROM extension_approvals WHERE scope_id = ?1 AND project_id=?2 ORDER BY registry_id,name,version")
             .bind(self.db.scope()).bind(project_id.to_string())
             .fetch_all(&mut *self.db.read().await?).await?.iter().map(|r| {
                 Ok(ExtensionApproval {
@@ -569,7 +569,7 @@ impl SqliteStore {
     }
     pub(super) async fn extension_audit(&self, limit: u32) -> StoreResult<Vec<ExtensionAudit>> {
         use sqlx::Row;
-        sqlx::query("SELECT id,project_id,registry_id,extension_name,action,outcome,actor,created_at FROM extension_audit WHERE scope_id=?1 ORDER BY created_at DESC,id DESC LIMIT ?2")
+        sqlx::query("SELECT id,project_id,registry_id,extension_name,action,outcome,actor,created_at FROM extension_audit WHERE scope_id = ?1 ORDER BY created_at DESC,id DESC LIMIT ?2")
             .bind(self.db.scope()).bind(limit.min(500) as i64).fetch_all(&mut *self.db.read().await?).await?.iter().map(|r| {
                 let uuid = |v: Option<String>| v.map(|s| Uuid::parse_str(&s).map_err(|e| StoreError::Corrupt(e.to_string()))).transpose();
                 Ok(ExtensionAudit { id: uuid(Some(r.try_get("id")?))?.ok_or_else(|| StoreError::Corrupt("audit id".into()))?, project_id: uuid(r.try_get("project_id")?)?, registry_id: uuid(r.try_get("registry_id")?)?, extension_name: r.try_get("extension_name")?, action: r.try_get("action")?, outcome: r.try_get("outcome")?, actor: r.try_get("actor")?, created_at: ts::dec(r.try_get("created_at")?)? })

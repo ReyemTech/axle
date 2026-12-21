@@ -35,7 +35,7 @@
 {% if pending.is_empty() %}<p class="muted">No registry or extension config changes need review.</p>{% else %}
 {% for p in pending %}<article class="notice warning"><h3>{{ p.kind }} · {{ p.subject }}</h3><p>Current: <code>{{ p.from }}</code></p><p>Proposed: <code>{{ p.to }}</code></p>
 {% if !p.permissions.is_empty() %}<h4>Permissions for enabled extensions</h4><ul>{% for permission in p.permissions %}<li>{{ permission }}</li>{% endfor %}</ul>{% endif %}
-<form method="post" action="/ui/engine/registry/review-pending">{% call ui::csrf(csrf) %}{% endcall %}<input type="hidden" name="id" value="{{ p.id }}"><input type="hidden" name="decision" value="approve"><button type="submit">Approve and apply</button></form>
+<form method="post" action="/ui/engine/registry/review-pending">{% call ui::csrf(csrf) %}{% endcall %}<input type="hidden" name="id" value="{{ p.id }}"><input type="hidden" name="reviewed" value="{{ p.reviewed }}"><input type="hidden" name="decision" value="approve"><button type="submit">Approve and apply</button></form>
 <form method="post" action="/ui/engine/registry/review-pending">{% call ui::csrf(csrf) %}{% endcall %}<input type="hidden" name="id" value="{{ p.id }}"><input type="hidden" name="decision" value="reject"><button class="secondary" type="submit">Reject</button></form></article>{% endfor %}
 {% endif %}
 </section>

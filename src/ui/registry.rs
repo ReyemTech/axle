@@ -55,6 +55,8 @@ pub(super) struct PendingRow {
     pub from: String,
     pub to: String,
     pub permissions: Vec<String>,
+    /// [`reviewed_entries`] when the page was rendered; approval refuses a change since.
+    pub reviewed: String,
 }
 
 #[derive(Template)]
@@ -260,6 +262,8 @@ pub(super) struct EntrySwitchForm {
 pub(super) struct PendingForm {
     id: Uuid,
     decision: String,
+    #[serde(default)]
+    reviewed: String,
 }
 
 pub(super) async fn add(
@@ -381,10 +385,41 @@ fn is_registry_config_change(change: &PendingChange) -> bool {
     )
 }
 
+/// The registry entries an `extension_enable` change would approve, as
+/// `registry:name:version:checksum` lines, so an approval can tell that a refresh changed
+/// them after the owner reviewed the page.
+fn reviewed_entries(
+    change: &PendingChange,
+    registries: &[crate::service::registry::RegistryView],
+) -> String {
+    if change.kind != "extension_enable" {
+        return String::new();
+    }
+    change
+        .to_value
+        .as_ref()
+        .and_then(|v| v.get("enable"))
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .flat_map(|name| {
+            registries.iter().flat_map(move |r| {
+                r.entries
+                    .iter()
+                    .filter(move |e| e.name == name)
+                    .map(move |e| format!("{}:{}:{}:{}", r.id, e.name, e.version, e.checksum))
+            })
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn pending_row(
     change: PendingChange,
     registries: &[crate::service::registry::RegistryView],
 ) -> PendingRow {
+    let reviewed = reviewed_entries(&change, registries);
     let permissions = if change.kind == "extension_enable" {
         change
             .to_value
@@ -430,6 +465,7 @@ fn pending_row(
             .map(|v| v.to_string())
             .unwrap_or_else(|| "(none)".into()),
         permissions,
+        reviewed,
     }
 }
 
@@ -454,6 +490,15 @@ pub(super) async fn review_pending(
     }
     if f.decision == "approve" {
         if pending.kind == "extension_enable" {
+            let registries = registry_admin::service(&state)
+                .list()
+                .await
+                .map_err(|e| UiError::Internal(e.to_string()))?;
+            if reviewed_entries(&pending, &registries) != f.reviewed {
+                return Err(UiError::Invalid(
+                    "A registry changed since you opened this review. Reload the Registry tab and review the change again.".into(),
+                ));
+            }
             apply_extension_config_change_atomic(&state, &pending).await?;
             return Ok(Redirect::to("/ui/engine/registry").into_response());
         }

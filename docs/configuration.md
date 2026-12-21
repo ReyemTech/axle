@@ -370,7 +370,8 @@ delivery.auto_merge_tiers = { high = ["migrations/**"], low = [], default = "low
   its controls disabled. `work.autonomy` cannot be
   locked, so the autonomy kill switch always stops it.
 - **A repo file** (`.axle/config.toml`) may set only per-project keys, and may not hold
-  `lock` or `[[registry]]`.
+  `lock`. Either file may declare `[[registry]]` subscriptions, each pinned to a full
+  commit `rev` (see [Extensions and registries](extensions.md)).
 - **Refused whole.** A file that does not parse, has no `version = 1`, names an unknown key,
   has a bad value, sets a key twice, names a key no file may set, or is over 128 KiB is
   refused as a whole. The last file that passed stays in force. The Settings page lists a
