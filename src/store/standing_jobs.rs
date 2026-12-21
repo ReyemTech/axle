@@ -14,6 +14,7 @@ pub struct StandingJob {
     pub instructions: String,
     pub pin_host: Option<String>,
     pub pin_harness: Option<String>,
+    pub close_issue_on_cancel: bool,
     pub enabled: bool,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
@@ -33,6 +34,7 @@ pub struct StandingJobDraft<'a> {
     /// the same transaction as the job (as `Store::set_standing_job_sources` does); `None`
     /// leaves its sources as they are.
     pub sources: Option<&'a [(String, String)]>,
+    pub close_issue_on_cancel: bool,
     pub now: OffsetDateTime,
 }
 

@@ -157,6 +157,7 @@ async fn job(store: &Arc<dyn Store>, project: ProjectId, name: &str) -> Standing
             pin_host: Some("mini"),
             pin_harness: Some("codex"),
             sources: None,
+            close_issue_on_cancel: false,
             now: START,
         })
         .await

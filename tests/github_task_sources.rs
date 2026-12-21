@@ -10,8 +10,10 @@ use axle::delivery::github::task_sources::GithubTaskSource;
 use axle::delivery::links::RepoRef;
 use axle::domain::{Priority, ProjectId};
 use axle::service::task_sources::{SourceHint, TaskSourceAdapter, TaskSourceService};
-use axle::service::tasks::TaskService;
-use axle::store::{NewTaskSourceEffect, Store, TaskSourceConfig, TaskSourceEffectClaim};
+use axle::service::tasks::{NewTask, TaskService};
+use axle::store::{
+    ExternalRefDraft, NewTaskSourceEffect, Store, TaskSourceConfig, TaskSourceEffectClaim,
+};
 use common::github_stub::{GithubStub, StubResponse};
 use serde_json::json;
 use time::OffsetDateTime;
@@ -102,6 +104,102 @@ async fn linked_pr_effect_appends_non_closing_source_issue_reference() {
     assert!(requests[2].body.contains("Related to acme/web#12"));
     assert!(!requests[2].body.contains("Closes"));
     assert!(requests[2].body.contains("axle-source-pr"));
+}
+
+#[tokio::test]
+async fn cancellation_effect_comments_with_reason_and_closes_the_issue() {
+    let stub = GithubStub::start().await;
+    stub.get(
+        "/repos/acme/web/issues/9/comments?per_page=100&page=1",
+        vec![StubResponse::ok(json!([]))],
+    );
+    stub.on(
+        "POST",
+        "/repos/acme/web/issues/9/comments",
+        vec![StubResponse::ok(json!({"id":1}))],
+    );
+    stub.on(
+        "PATCH",
+        "/repos/acme/web/issues/9",
+        vec![StubResponse::ok(json!({"state":"closed"}))],
+    );
+    let (adapter, store, _db, project_id) =
+        source_adapter(&stub, "label:axle", r#"{"repo":"acme/web"}"#, true).await;
+    let task_service = TaskService::new(
+        store.clone(),
+        Arc::new(TestClock::new(T0)),
+        time::Duration::minutes(15),
+        time::Duration::hours(2),
+        time::Duration::seconds(90),
+    );
+    let task = task_service
+        .create_from_source(
+            NewTask {
+                project_id,
+                title: "Cancelled imported issue".into(),
+                ..Default::default()
+            },
+            ExternalRefDraft {
+                source: "github".into(),
+                host: "github.com".into(),
+                external_id: "I_9".into(),
+                canonical_url: "https://github.com/acme/web/issues/9".into(),
+                metadata_json: json!({"repository":"acme/web","number":9}).to_string(),
+                created_at: T0,
+                standing_job_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let accepted = store
+        .claim_task_source_effects(TaskSourceEffectClaim {
+            now: T0,
+            lease: time::Duration::minutes(1),
+            limit: 10,
+        })
+        .await
+        .unwrap();
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(accepted[0].kind, "comment_accepted");
+    assert!(
+        store
+            .complete_task_source_effect(accepted[0].id, accepted[0].attempts, T0)
+            .await
+            .unwrap()
+    );
+    store
+        .enqueue_task_source_effect(&NewTaskSourceEffect {
+            id: uuid::Uuid::now_v7(),
+            source: "github".into(),
+            host: "github.com".into(),
+            external_id: "I_9".into(),
+            effect_key: "task:test:cancelled:github.com:I_9".into(),
+            kind: "comment_cancelled_close".into(),
+            payload_json: json!({
+                "task_id":task.id.to_string(),
+                "reason":"not a supported request",
+                "metadata":{"repository":"acme/web","number":9}
+            })
+            .to_string(),
+            available_at: T0,
+            created_at: T0,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(adapter.drain_effects(10).await.unwrap(), 1);
+    let requests = stub.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[1].method, "POST");
+    assert!(requests[1].body.contains("not a supported request"));
+    assert!(requests[1].body.contains("Closes #9"));
+    assert!(
+        requests[1]
+            .body
+            .contains("axle-source:task:test:cancelled:github.com:I_9")
+    );
+    assert_eq!(requests[2].method, "PATCH");
 }
 
 async fn source_adapter(

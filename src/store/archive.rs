@@ -132,7 +132,8 @@ pub const TABLES: &[TableSpec] = &[
     export!("standing_jobs", key: ["id"], order: "created_at, id", deferred: [],
         identity: None, columns: [
         "id" => Uuid, "project_id" => Uuid, "name" => Text, "instructions" => Text,
-        "pin_host" => Text, "pin_harness" => Text, "enabled" => Bool, "created_at" => Ts,
+        "pin_host" => Text, "pin_harness" => Text, "enabled" => Bool,
+        "close_issue_on_cancel" => Bool, "created_at" => Ts,
         "updated_at" => Ts,
     ]),
     export!("project_task_sources", key: ["project_id", "source", "host"],

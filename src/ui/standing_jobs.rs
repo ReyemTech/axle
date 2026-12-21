@@ -107,6 +107,7 @@ struct JobForm {
     submit: &'static str,
     name: String,
     instructions: String,
+    close_issue_on_cancel: bool,
     agents: PickerOptions,
     /// The picker's server search over the project's agents.
     agents_src: String,
@@ -135,6 +136,7 @@ struct Refused {
 struct Sent {
     name: String,
     instructions: String,
+    close_issue_on_cancel: bool,
     agent: String,
     sources: Vec<String>,
 }
@@ -148,6 +150,7 @@ impl Sent {
             match k.as_str() {
                 "name" => sent.name = v,
                 "instructions" => sent.instructions = v,
+                "close_issue_on_cancel" => sent.close_issue_on_cancel = v == "on",
                 "agent" => sent.agent = v,
                 "source" => sent.sources.push(v),
                 _ => {}
@@ -313,6 +316,10 @@ async fn render(
                 || job.map(|j| j.instructions.clone()).unwrap_or_default(),
                 |s| s.instructions.clone(),
             ),
+            close_issue_on_cancel: sent.map_or_else(
+                || job.is_some_and(|j| j.close_issue_on_cancel),
+                |s| s.close_issue_on_cancel,
+            ),
             agents: agent_choices(&agents, job, &chosen),
             agents_src: format!("/ui/options/agents?project={id}&q="),
             sources: checks,
@@ -458,6 +465,7 @@ async fn save(
         instructions: &instructions,
         pin_host: pin_host.as_deref(),
         pin_harness: pin_harness.as_deref(),
+        close_issue_on_cancel: sent.close_issue_on_cancel,
         sources: Some(&attach),
         now: state.clock.now(),
     };

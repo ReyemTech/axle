@@ -492,6 +492,45 @@ store_matrix!(task_update_edits_and_changes_status, |store: Arc<
     }
 });
 
+store_matrix!(task_update_clears_eligibility_pins, |store: Arc<
+    dyn Store,
+>| async move {
+    let server = start(store).await;
+    let agent = server.agent("mac", "claude-code").await;
+    let created = ok(
+        &agent,
+        "task_create",
+        json!({
+            "title": "Pinned issue",
+            "body": "Imported by a standing job",
+            "eligibility": {"host": "intake", "harness": "codex"}
+        }),
+    )
+    .await;
+    let id = created["id"].as_str().unwrap();
+    assert_eq!(created["eligibility"]["host"], "intake");
+    assert_eq!(created["eligibility"]["harness"], "codex");
+
+    let cleared = ok(
+        &agent,
+        "task_update",
+        json!({"id": id, "clear_eligibility": true}),
+    )
+    .await;
+    assert!(cleared["eligibility"]["host"].is_null(), "{cleared}");
+    assert!(cleared["eligibility"]["harness"].is_null(), "{cleared}");
+    let detail = ok(&agent, "task_get", json!({"id": id})).await;
+    assert!(detail["task"]["eligibility"]["host"].is_null(), "{detail}");
+    assert!(
+        detail["task"]["eligibility"]["harness"].is_null(),
+        "{detail}"
+    );
+
+    for c in [agent] {
+        c.cancel().await.unwrap();
+    }
+});
+
 store_matrix!(stateless_client_keeps_one_session, |store: Arc<
     dyn Store,
 >| async move {

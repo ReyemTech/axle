@@ -28,7 +28,7 @@ Axle re-reads the issue before import. Webhook payloads provide identity hints o
 
 The issue title is retained in the task title with an `[Untrusted GitHub issue title]` prefix so it remains visibly source content wherever the title is shown. The body and source URL appear as clearly marked untrusted context. The normal Axle plan gate applies: an imported task that requires a plan remains in planning until approved.
 
-Task detail pages show a **GitHub issue** link. Axle queues acceptance and start comments and a completion comment as durable effects. Completion effects run only when the task reaches `done` after its configured delivery stages; cancelled tasks and intermediate delivery stages do not close the issue. Effects retry after API failures, and comment markers let retries reconcile ambiguous responses.
+Task detail pages show a **GitHub issue** link. Axle queues acceptance and start comments and a completion comment as durable effects. Completion effects run only when the task reaches `done` after its configured delivery stages. Cancelled tasks leave issues open unless their standing job enables **Close the GitHub issue when this job's task is cancelled**; then Axle comments with the cancel reason and closes the issue. Intermediate delivery stages do not close issues. Effects retry after API failures, and comment markers let retries reconcile ambiguous responses.
 
 ## Webhooks and reconciliation
 

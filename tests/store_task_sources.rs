@@ -872,6 +872,7 @@ store_matrix_raw!(
                 pin_host: Some("mini"),
                 pin_harness: Some("codex"),
                 sources: None,
+                close_issue_on_cancel: false,
                 now: NOW,
             })
             .await
@@ -925,5 +926,91 @@ store_matrix_raw!(
         source_ref.standing_job_id = Some(job.id);
         let forged = sources.import(new, source_ref).await.unwrap();
         assert_eq!(job_of(raw, forged.id).await, "-");
+    }
+);
+
+store_matrix!(
+    cancelling_a_job_task_enqueues_issue_close_when_enabled,
+    |store: Arc<dyn Store>| async move {
+        let (sources, project) = source_service(store.clone()).await;
+        let StandingJobWrite::Saved(job) = store
+            .create_standing_job(&StandingJobDraft {
+                id: StandingJobId::new(),
+                project,
+                name: "Issue intake",
+                instructions: "Triage each new issue.",
+                pin_host: None,
+                pin_harness: None,
+                sources: None,
+                close_issue_on_cancel: true,
+                now: NOW,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("job not saved");
+        };
+        bind_job(&store, project, Some(job.id)).await;
+        let (new, source_ref) = import_input(project, false, "cancelled");
+        let task = sources.import(new, source_ref).await.unwrap();
+        let accepted = store
+            .claim_task_source_effects(TaskSourceEffectClaim {
+                now: NOW,
+                lease: Duration::minutes(1),
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0].kind, "comment_accepted");
+        assert!(
+            store
+                .complete_task_source_effect(accepted[0].id, accepted[0].attempts, NOW)
+                .await
+                .unwrap()
+        );
+        let transition = TransitionRequest {
+            task: task.id,
+            from: vec![TaskStatus::Open],
+            to: Some(TaskStatus::Cancelled),
+            owner: None,
+            lease: LeaseUpdate::Keep,
+            clear_owner: true,
+            now: NOW,
+            token: None,
+            event: TaskEvent {
+                id: uuid::Uuid::now_v7(),
+                task_id: task.id,
+                at: NOW,
+                actor: Actor::Human,
+                kind: TaskEventKind::Cancelled,
+                note: Some("not a supported request".into()),
+                payload: None,
+            },
+            plan_from: None,
+            plan_to: None,
+            message: None,
+            latest_plan: None,
+            archive_plans: false,
+            block: None,
+            unblock: None,
+            version: None,
+            sanctioned: None,
+            plan_only: None,
+        };
+        store.transition_task(&transition).await.unwrap().unwrap();
+
+        let effects = store
+            .claim_task_source_effects(TaskSourceEffectClaim {
+                now: NOW,
+                lease: Duration::minutes(1),
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(effects.len(), 1);
+        assert_eq!(effects[0].kind, "comment_cancelled_close");
+        let payload: serde_json::Value = serde_json::from_str(&effects[0].payload_json).unwrap();
+        assert_eq!(payload["reason"], "not a supported request");
     }
 );

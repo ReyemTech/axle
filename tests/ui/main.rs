@@ -528,6 +528,7 @@ async fn standing_job(app: &App, by: &Resolved, name: &str) -> axle::store::Stan
             pin_host: Some(&by.agent.host),
             pin_harness: Some(&by.agent.harness),
             sources: None,
+            close_issue_on_cancel: false,
             now: axle::clock::Clock::now(&*app.clock),
         })
         .await

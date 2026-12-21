@@ -1638,7 +1638,7 @@
   },
   {
     "name": "task_update",
-    "description": "Identity is automatic; never pass ids or tokens for yourself. Set a task you own to `blocked` (with a reason, and optionally `waiting_on` and `unblock`: what it waits on and what would unblock it) or `review`, edit its title or body (creator or owner), add participating projects to a top-level task (`add_projects`; creator or owner), and/or link it to other tasks (`related`: `relates`, `follow-up`, `duplicate`, which cancels this task, `blocked-by` or `blocks`, which gate claiming until the blocker is done, cancelled or at the link's `until` stage: `merged`, `released`, `deployed` or `done`; left out, `released` for a blocker in another project that publishes releases, else `merged`; `unrelate` removes links; creator or owner), and/or move a top-level task under a parent (`parent`; creator or owner). `blocked` on a task you hold blocked updates its reason, `waiting_on` or `unblock`. A task waiting on another task is unblocked when that task is done or reaches `waiting_on.until` (same stages and default as `related`). Report the pull request you opened for it with `pr` (its URL; creator or owner). Declare the files it touches with `paths` (globs, replacing the declared set; holder only): overlaps with other live work are reported, never blocked. Set its `priority` (low, normal or high; creator or holder); only the human sets or clears urgent.",
+    "description": "Identity is automatic; never pass ids or tokens for yourself. Set a task you own to `blocked` (with a reason, and optionally `waiting_on` and `unblock`: what it waits on and what would unblock it) or `review`, edit its title or body (creator or owner), add participating projects to a top-level task (`add_projects`; creator or owner), and/or link it to other tasks (`related`: `relates`, `follow-up`, `duplicate`, which cancels this task, `blocked-by` or `blocks`, which gate claiming until the blocker is done, cancelled or at the link's `until` stage: `merged`, `released`, `deployed` or `done`; left out, `released` for a blocker in another project that publishes releases, else `merged`; `unrelate` removes links; creator or owner), and/or move a top-level task under a parent (`parent`; creator or owner). `blocked` on a task you hold blocked updates its reason, `waiting_on` or `unblock`. A task waiting on another task is unblocked when that task is done or reaches `waiting_on.until` (same stages and default as `related`). Report the pull request you opened for it with `pr` (its URL; creator or owner). Declare the files it touches with `paths` (globs, replacing the declared set; holder only): overlaps with other live work are reported, never blocked. Set its `priority` (low, normal or high; creator or holder); only the human sets or clears urgent. Set `clear_eligibility` to `true` to remove the task's host and harness pins.",
     "inputSchema": {
       "$defs": {
         "DependUntilParam": {
@@ -1815,6 +1815,13 @@
           "description": "New body (creator or owner only).",
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "clear_eligibility": {
+          "description": "Set true to clear both host and harness pins so any eligible agent can claim the task.",
+          "type": [
+            "boolean",
             "null"
           ]
         },

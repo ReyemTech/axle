@@ -6,8 +6,8 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::domain::{
-    Actor, AgentId, DependUntil, Message, ProjectId, SessionId, Task, TaskEvent, TaskEventKind,
-    TaskId, TaskStatus, TokenId,
+    Actor, AgentId, DependUntil, Eligibility, Message, ProjectId, SessionId, Task, TaskEvent,
+    TaskEventKind, TaskId, TaskStatus, TokenId,
 };
 use crate::store::requirements_editable;
 use crate::store::{
@@ -30,6 +30,14 @@ use super::common::{
     task_lock, task_locked, transition_in, unsatisfied_in, write_task_rows,
 };
 
+type PreviousTaskEdit = (
+    String,
+    String,
+    sqlx::types::Json<Vec<String>>,
+    Option<String>,
+    Option<String>,
+);
+
 pub(super) async fn enqueue_source_lifecycle_in(
     tx: &mut PgConnection,
     task: &Task,
@@ -38,7 +46,25 @@ pub(super) async fn enqueue_source_lifecycle_in(
     let (key, kind) = match task.status {
         TaskStatus::Claimed => ("started", "comment_started"),
         TaskStatus::Done => ("completed", "comment_completed_close"),
+        TaskStatus::Cancelled => ("cancelled", "comment_cancelled_close"),
         _ => return Ok(()),
+    };
+    let close = if task.status == TaskStatus::Cancelled {
+        sqlx::query_scalar::<_, bool>("SELECT COALESCE((SELECT close_issue_on_cancel FROM standing_jobs WHERE scope_id = axl_current_scope() AND id = (SELECT standing_job_id FROM tasks WHERE id = $1)), false)").bind(task.id.as_uuid()).fetch_one(&mut *tx).await?
+    } else {
+        true
+    };
+    if !close {
+        return Ok(());
+    }
+    let reason: Option<String> = if task.status == TaskStatus::Cancelled {
+        sqlx::query_scalar::<_, Option<String>>("SELECT note FROM task_events WHERE task_id = $1 AND kind IN ('cancelled', 'child_cancelled', 'request_declined') ORDER BY created_at DESC, id DESC LIMIT 1")
+            .bind(task.id.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten()
+    } else {
+        None
     };
     let refs = sqlx::query("SELECT source,host,external_id,canonical_url,metadata_json FROM external_refs WHERE task_id=$1")
         .bind(task.id.as_uuid()).fetch_all(&mut *tx).await?;
@@ -51,7 +77,7 @@ pub(super) async fn enqueue_source_lifecycle_in(
         let external_id: String = r.try_get("external_id")?;
         let url: String = r.try_get("canonical_url")?;
         let metadata: serde_json::Value = r.try_get("metadata_json")?;
-        let payload = serde_json::json!({"task_id": task.id, "task_title": task.title, "url": url, "metadata": metadata});
+        let payload = serde_json::json!({"task_id": task.id, "task_title": task.title, "url": url, "reason": reason.clone(), "metadata": metadata});
         sqlx::query("INSERT INTO task_source_effects (id,source,host,external_id,effect_key,kind,payload_json,attempts,available_at,created_at) VALUES ($1,'github',$2,$3,$4,$5,$6,0,$7,$8) ON CONFLICT (scope_id,effect_key) DO NOTHING")
             .bind(Uuid::new_v4()).bind(&host).bind(&external_id)
             .bind(format!("task:{}:{key}:{host}:{external_id}", task.id))
@@ -1741,18 +1767,20 @@ impl PostgresStore {
 
     pub(super) async fn edit_task(&self, req: &EditRequest<'_>) -> StoreResult<Option<Task>> {
         let mut tx = begin(&self.db).await?;
-        let previous: Option<(String, String, sqlx::types::Json<Vec<String>>)> =
-            sqlx::query_as("SELECT title, body, docs FROM tasks WHERE id = $1 FOR UPDATE")
+        let previous: Option<PreviousTaskEdit> =
+            sqlx::query_as("SELECT title, body, docs, eligible_host, eligible_harness FROM tasks WHERE id = $1 FOR UPDATE")
                 .bind(req.task.as_uuid())
                 .fetch_optional(&mut *tx)
                 .await?;
-        let Some((title, body, sqlx::types::Json(docs))) = previous else {
+        let Some((title, body, sqlx::types::Json(docs), host, harness)) = previous else {
             return Ok(None);
         };
         let updated = sqlx::query(concat!(
             "UPDATE tasks
                 SET title = COALESCE($1::text, title), body = COALESCE($2::text, body),
                     docs = COALESCE($7::jsonb, docs),
+                    eligible_host = CASE WHEN $8 THEN NULL ELSE eligible_host END,
+                    eligible_harness = CASE WHEN $8 THEN NULL ELSE eligible_harness END,
                     version = version + 1, updated_at = $3
               WHERE id = $4
                 AND status NOT IN ('done', 'cancelled')
@@ -1769,6 +1797,7 @@ impl PostgresStore {
         .bind(req.agent.as_uuid())
         .bind(req.session.as_uuid())
         .bind(req.docs.map(sqlx::types::Json))
+        .bind(req.clear_eligibility)
         .fetch_optional(&mut *tx)
         .await?
         .as_ref()
@@ -1776,7 +1805,13 @@ impl PostgresStore {
         .transpose()?;
         if updated.is_some() {
             let mut event = req.event.clone();
-            event.payload = Some(edit_payload(req, title, body, docs));
+            event.payload = Some(edit_payload(
+                req,
+                title,
+                body,
+                docs,
+                Eligibility { host, harness },
+            ));
             insert_event(&mut tx, &event, req.token).await?;
         }
         tx.commit().await?;

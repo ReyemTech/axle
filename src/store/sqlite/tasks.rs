@@ -5,8 +5,8 @@ use sqlx::{Row, SqliteConnection};
 use time::{Duration as TimeDuration, OffsetDateTime};
 
 use crate::domain::{
-    Actor, AgentId, DependUntil, Message, ProjectId, SessionId, Task, TaskEvent, TaskEventKind,
-    TaskId, TaskStatus, TokenId,
+    Actor, AgentId, DependUntil, Eligibility, Message, ProjectId, SessionId, Task, TaskEvent,
+    TaskEventKind, TaskId, TaskStatus, TokenId,
 };
 use crate::store::requirements_editable;
 use crate::store::{
@@ -29,6 +29,8 @@ use super::common::{
     transition_in, ts, unsatisfied_in, uuid_of, write_task_rows,
 };
 
+type PreviousTaskEdit = (String, String, String, Option<String>, Option<String>);
+
 pub(super) async fn enqueue_source_lifecycle_in(
     tx: &mut SqliteConnection,
     in_scope: &str,
@@ -38,7 +40,26 @@ pub(super) async fn enqueue_source_lifecycle_in(
     let (key, kind) = match task.status {
         TaskStatus::Claimed => ("started", "comment_started"),
         TaskStatus::Done => ("completed", "comment_completed_close"),
+        TaskStatus::Cancelled => ("cancelled", "comment_cancelled_close"),
         _ => return Ok(()),
+    };
+    let close = if task.status == TaskStatus::Cancelled {
+        sqlx::query_scalar::<_, bool>("SELECT COALESCE((SELECT close_issue_on_cancel FROM standing_jobs WHERE scope_id = ?1 AND id = (SELECT standing_job_id FROM tasks WHERE scope_id = ?1 AND id = ?2)), 0)").bind(in_scope).bind(task.id.to_string()).fetch_one(&mut *tx).await?
+    } else {
+        true
+    };
+    if !close {
+        return Ok(());
+    }
+    let reason: Option<String> = if task.status == TaskStatus::Cancelled {
+        sqlx::query_scalar::<_, Option<String>>("SELECT note FROM task_events WHERE scope_id = ?1 AND task_id = ?2 AND kind IN ('cancelled', 'child_cancelled', 'request_declined') ORDER BY created_at DESC, id DESC LIMIT 1")
+            .bind(in_scope)
+            .bind(task.id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten()
+    } else {
+        None
     };
     let refs = sqlx::query("SELECT source,host,external_id,canonical_url,metadata_json FROM external_refs WHERE scope_id = ?1 AND task_id=?2")
         .bind(in_scope).bind(task.id.to_string()).fetch_all(&mut *tx).await?;
@@ -51,7 +72,7 @@ pub(super) async fn enqueue_source_lifecycle_in(
         let external_id: String = r.try_get("external_id")?;
         let url: String = r.try_get("canonical_url")?;
         let metadata: String = r.try_get("metadata_json")?;
-        let payload = serde_json::json!({"task_id": task.id, "task_title": task.title, "url": url, "metadata": serde_json::from_str::<serde_json::Value>(&metadata).unwrap_or_default()}).to_string();
+        let payload = serde_json::json!({"task_id": task.id, "task_title": task.title, "url": url, "reason": reason.clone(), "metadata": serde_json::from_str::<serde_json::Value>(&metadata).unwrap_or_default()}).to_string();
         sqlx::query("INSERT OR IGNORE INTO task_source_effects (scope_id,id,source,host,external_id,effect_key,kind,payload_json,attempts,available_at,created_at) VALUES (?1,?2,'github',?3,?4,?5,?6,?7,0,?8,?8)")
             .bind(in_scope).bind(uuid::Uuid::new_v4().to_string()).bind(&host).bind(&external_id)
             .bind(format!("task:{}:{key}:{host}:{external_id}", task.id))
@@ -1873,13 +1894,13 @@ impl SqliteStore {
     pub(super) async fn edit_task(&self, req: &EditRequest<'_>) -> StoreResult<Option<Task>> {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        let previous: Option<(String, String, String)> =
-            sqlx::query_as("SELECT title, body, docs FROM tasks WHERE scope_id = ?1 AND id = ?2")
+        let previous: Option<PreviousTaskEdit> =
+            sqlx::query_as("SELECT title, body, docs, eligible_host, eligible_harness FROM tasks WHERE scope_id = ?1 AND id = ?2")
                 .bind(in_scope)
                 .bind(req.task.to_string())
                 .fetch_optional(&mut *tx)
                 .await?;
-        let Some((title, body, docs)) = previous else {
+        let Some((title, body, docs, host, harness)) = previous else {
             return Ok(None);
         };
         let docs: Vec<String> = serde_json::from_str(&docs)
@@ -1888,6 +1909,8 @@ impl SqliteStore {
             "UPDATE tasks
                 SET title = COALESCE(?2, title), body = COALESCE(?3, body),
                     docs = COALESCE(?8, docs),
+                    eligible_host = CASE WHEN ?9 THEN NULL ELSE eligible_host END,
+                    eligible_harness = CASE WHEN ?9 THEN NULL ELSE eligible_harness END,
                     version = version + 1, updated_at = ?4
               WHERE scope_id = ?1 AND id = ?5
                 AND status NOT IN ('done', 'cancelled')
@@ -1908,6 +1931,7 @@ impl SqliteStore {
             req.docs
                 .map(|d| serde_json::Value::from(d.to_vec()).to_string()),
         )
+        .bind(req.clear_eligibility)
         .fetch_optional(&mut *tx)
         .await?
         .as_ref()
@@ -1915,7 +1939,13 @@ impl SqliteStore {
         .transpose()?;
         if updated.is_some() {
             let mut event = req.event.clone();
-            event.payload = Some(edit_payload(req, title, body, docs));
+            event.payload = Some(edit_payload(
+                req,
+                title,
+                body,
+                docs,
+                Eligibility { host, harness },
+            ));
             insert_event(&mut tx, in_scope, &event, req.token).await?;
         }
         tx.commit().await?;

@@ -18,6 +18,8 @@
     {% endfor %}
     {% if f.sources.is_empty() %}<p class="hint">This project has no task source yet. <a href="/ui/projects/{{ project_id }}#sources">Set up a task source</a></p>{% endif %}
   </fieldset>
+  {% call forms::check("close_issue_on_cancel", "on", "Close the GitHub issue when this job's task is cancelled", f.close_issue_on_cancel) %}{% endcall %}
+  <p class="hint">Axle adds the cancellation reason, then closes the issue. Requires GitHub Issues write access.</p>
   <button type="submit">{{ f.submit }}</button>
 </form>
 {%- endmacro -%}
