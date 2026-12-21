@@ -1691,7 +1691,9 @@ schedules". The list is read-only; schedules are edited in settings.
   project's agents; **No agent pinned** leaves the job's tasks to any eligible agent) and
   **Task sources** (a checkbox per source set up under the project's **Task sources**; a
   source routes to one job, so ticking one another job has, as its hint says, moves it
-  here). **Create standing job** or **Save standing job** saves it. A name the project
+  here). **Close the GitHub issue when this job's task is cancelled** adds the cancellation
+  reason and closes the linked issue; it requires Issues write access. **Create standing job**
+  or **Save standing job** saves it. A name the project
   already uses, a blank name or an agent of another project is refused on the page with
   the reason, keeping what you typed.
 - **Disable** stops a job routing anything until **Enable** turns it back on; it keeps its

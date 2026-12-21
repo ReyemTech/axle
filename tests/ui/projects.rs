@@ -771,6 +771,7 @@ async fn standing_jobs_page_creates_edits_disables_and_enables() {
                     ("instructions", "Label, link duplicates, or close."),
                     ("agent", &agent),
                     ("source", "github:github.com"),
+                    ("close_issue_on_cancel", "on"),
                 ],
             ),
         )
@@ -781,9 +782,10 @@ async fn standing_jobs_page_creates_edits_disables_and_enables() {
         (
             job.name.as_str(),
             job.pin_host.as_deref(),
-            job.pin_harness.as_deref()
+            job.pin_harness.as_deref(),
+            job.close_issue_on_cancel,
         ),
-        ("Issue intake", Some("mac"), Some("claude-code"))
+        ("Issue intake", Some("mac"), Some("claude-code"), true)
     );
     assert_eq!(
         created.location.as_deref(),
@@ -802,6 +804,13 @@ async fn standing_jobs_page_creates_edits_disables_and_enables() {
     ] {
         assert!(row.contains(words), "{words}: {row}");
     }
+    assert_eq!(
+        page.attrs(
+            &format!("#job-{} input[name='close_issue_on_cancel']", job.id),
+            "checked"
+        ),
+        ["checked"]
+    );
     assert_eq!(
         select_texts(&page, ".job-row button"),
         ["Disable Issue intake", "Save standing job"]
@@ -852,6 +861,7 @@ async fn standing_jobs_page_creates_edits_disables_and_enables() {
         (job.name.as_str(), job.pin_host.as_deref()),
         ("Intake", None)
     );
+    assert!(!job.close_issue_on_cancel);
     assert_eq!(
         store.list_standing_job_sources(id).await.unwrap()[0].standing_job_id,
         None
