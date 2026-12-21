@@ -242,6 +242,29 @@ remembered from its note: when the owner is still within the grace then, its sub
 created by a later observation once the grace has passed, unless the PR was restacked
 meanwhile.
 
+#### Follow-ups on a fleet run's task
+
+When the task is held by the session of a [fleet run](configuration.md#fleets) and an active
+node (online, heartbeating) offers that run's harness signed in, a review, CI or merge-queue follow-up goes to the
+fleet instead of a subtask, with no button to press and no owner grace (the run's session is
+gone, or about to be):
+
+- While the run is still live, the round opens and waits; no subtask is created for it.
+- Once the run has ended, the next observation of the PR queues one `followup` run for the
+  task (reason `followup`, the ended run's harness). It claims the task and takes it over
+  where it stands. A run that has not started yet serves every round open on the task (a
+  round that opens while one is already running waits for it to end), and each round is
+  handed out once: later observations queue no more for it. The node's capacity still
+  applies, so a full node leaves the run queued.
+- If that run ends (done, cancelled, lost without a retry, or failed) with the PR still
+  unclean for the round and no run of the task live, the round goes the subtask path above,
+  never to the fleet again.
+- The round closes as any other once the PR is clean for its kind.
+
+Conflicts and restacks keep the subtask path. With no such node (none enrolled, offline, removed,
+draining or signed out of the harness), a PR from a fork, or a task an agent holds, follow-ups
+work as described above.
+
 #### One pusher at a time
 
 While another session holds a follow-up (claimed, lease live), its PR's branch is that

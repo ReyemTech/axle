@@ -122,6 +122,79 @@ pub fn run_prompt(
     p
 }
 
+/// The fleet run whose session holds `task` (plan §13, PR 1b): the task is `claimed`,
+/// `planning`, `blocked`, `review` or `delivering` under a session a run of it bound. `None`
+/// for a task an agent or nobody holds.
+pub async fn holding_run(store: &dyn Store, task: &Task) -> Result<Option<FleetRun>, StoreError> {
+    let Some(session) = task.owner_session_id else {
+        return Ok(None);
+    };
+    if !matches!(
+        task.status,
+        TaskStatus::Claimed
+            | TaskStatus::Planning
+            | TaskStatus::Blocked
+            | TaskStatus::Review
+            | TaskStatus::Delivering
+    ) {
+        return Ok(None);
+    }
+    let runs = store
+        .fleet_runs(&crate::store::RunFilter {
+            task: Some(task.id),
+            live_only: false,
+            unsettled: false,
+            limit: 50,
+        })
+        .await?;
+    Ok(runs.into_iter().find(|r| r.session_id == Some(session)))
+}
+
+/// Whether an active, online node offers `harness` signed in at an accepted version (the
+/// claim's own gate): an automatic follow-up run is queued only then (a draining, removed,
+/// offline, signed-out or outdated node would leave it waiting).
+pub async fn harness_offered(
+    store: &dyn Store,
+    harness: &str,
+    now: time::OffsetDateTime,
+) -> Result<bool, StoreError> {
+    Ok(store.fleet_nodes().await?.iter().any(|n| {
+        n.status == crate::store::NodeStatus::Active
+            && n.online(now)
+            && n.harnesses.iter().any(|h| {
+                h.name == harness && h.signed_in() && wire::version_accepted(&h.name, &h.version)
+            })
+    }))
+}
+
+/// Queues an automatic `followup` run of `task` on `harness` (owner decision Q3): the store's
+/// guarded insert admits it only while an ended run's session holds the task and no run of it
+/// is live. The node's capacity is enforced at claim, so a full node leaves it queued. `id`
+/// is the caller's (derived from the trigger), so queueing the same trigger again never
+/// inserts a second run.
+pub async fn queue_followup(
+    store: &dyn Store,
+    id: FleetRunId,
+    task: &Task,
+    harness: &str,
+    now: time::OffsetDateTime,
+) -> Result<Result<FleetRun, QueueRefusal>, StoreError> {
+    let settings = effective(store, Some(task.project_id)).await?;
+    store
+        .fleet_queue_run(&NewRun {
+            id,
+            task: task.id,
+            harness: harness.to_string(),
+            purpose: RunPurpose::Followup,
+            requested_by: "axle".to_string(),
+            reason: "followup".to_string(),
+            max_runtime_minutes: settings.fleet_max_runtime_minutes(),
+            max_retries: settings.fleet_max_retries(),
+            now,
+        })
+        .await
+}
+
 /// `https://github.com/<owner>/<name>.git` for a `github.com/<owner>/<name>` project key.
 fn repo_of(key: &str) -> Option<(RepoRef, String)> {
     let path = key.strip_prefix("github.com/")?;

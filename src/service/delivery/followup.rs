@@ -48,6 +48,9 @@ pub const MARK_FACTS: &str = "facts";
 pub const MARK_ONTO: &str = "onto";
 /// The mark member holding the forge id of the queue removal a merge-queue round is for.
 pub const MARK_REMOVAL: &str = "removal";
+/// The mark member naming the fleet run a round was handed to (an automatic follow-up run):
+/// such a round gets no subtask, and is dispatched once.
+pub const MARK_RUN: &str = "run";
 /// A round mark's head word (`round:<n>`): one per occurrence, so a problem that comes back
 /// on the same head gets a round of its own.
 const ROUND: &str = "round:";
@@ -554,6 +557,20 @@ impl DeliveryService {
                 }
                 _ => true,
             };
+            // Handed to a fleet run: closed once clean, never handed to the fleet again. Once
+            // that run ended (cancelled, lost, failed, or done) with the PR still unclean and
+            // no run of the task live, the round goes the subtask path below.
+            if r.task.is_none() && r.mark.detail[MARK_RUN].is_string() {
+                if clean_now {
+                    self.flag_closed(&key, r.mark).await?;
+                } else {
+                    open.push(r.kind);
+                    if self.fleet_run_over(task, r.mark).await? {
+                        pending.push(r.mark);
+                    }
+                }
+                continue;
+            }
             let id = match r.task {
                 Some(id) => id,
                 None if !clean_now => {
@@ -642,7 +659,7 @@ impl DeliveryService {
             }
             _ => false,
         };
-        let wanted: Vec<FollowupKind> = [
+        let mut wanted: Vec<FollowupKind> = [
             FollowupKind::Review,
             FollowupKind::Ci,
             FollowupKind::MergeQueue,
@@ -653,6 +670,24 @@ impl DeliveryService {
         .filter(|k| *k != FollowupKind::Ci || ci_noted)
         .filter(|k| *k != FollowupKind::MergeQueue || dequeue_noted)
         .collect();
+        // The removal and its facts go in with the round's guarded insert: a round is never
+        // without them, and a subtask created later (a recovered round, the PR back in the
+        // queue so the removal is gone from the snapshot) keeps them.
+        let extra = |kind: FollowupKind, facts: &str| match (kind, &removal) {
+            (FollowupKind::MergeQueue, Some(id)) => json!({ MARK_REMOVAL: id, MARK_FACTS: facts }),
+            _ => json!({}),
+        };
+        self.fleet_followups(
+            task,
+            pr,
+            snap,
+            &key,
+            &marks,
+            &mut wanted,
+            &mut pending,
+            &extra,
+        )
+        .await?;
         if (wanted.is_empty() && pending.is_empty())
             || !self
                 .may_share(task, pr, snap.change.cross_repository)
@@ -673,21 +708,189 @@ impl DeliveryService {
         }
         for kind in wanted {
             let facts = facts(kind, snap, &marks);
-            // The removal and its facts go in with the round's guarded insert: a round is
-            // never without them, and a subtask created later (a recovered round, the PR
-            // back in the queue so the removal is gone from the snapshot) keeps them.
-            let extra = match (kind, &removal) {
-                (FollowupKind::MergeQueue, Some(id)) => {
-                    json!({ MARK_REMOVAL: id, MARK_FACTS: facts })
-                }
-                _ => json!({}),
-            };
+            let extra = extra(kind, &facts);
             if let Some(mark) = self.claim_round(&key, &marks, kind, pr, extra).await? {
                 self.create_followup(tasks, task, pr, &key, &mark, kind, &facts)
                     .await?;
             }
         }
         Ok(())
+    }
+
+    /// Automatic follow-ups (fleets phase 2, owner decision Q3): when a fleet run's session
+    /// holds `task` and an active node offers that run's harness, its review, CI and
+    /// merge-queue rounds (`wanted` to open, `pending` without a subtask) go to the fleet
+    /// instead of a subtask, and are taken out of both lists. While the holding run is live
+    /// the rounds wait open (pending triggers); once it ended, each is handed to one
+    /// `followup` run that takes the task over, recorded on the round ([`MARK_RUN`]), so a
+    /// round is dispatched once. With no such node, or a PR from a fork, nothing changes.
+    #[allow(clippy::too_many_arguments)]
+    async fn fleet_followups<'m>(
+        &self,
+        task: &Task,
+        pr: &TaskPr,
+        snap: &PrSnapshot,
+        key: &PrKey,
+        marks: &[EngineMark],
+        wanted: &mut Vec<FollowupKind>,
+        pending: &mut Vec<&'m EngineMark>,
+        extra: &(dyn Fn(FollowupKind, &str) -> serde_json::Value + Sync),
+    ) -> Result<(), DeliveryError> {
+        let fleet = |k: FollowupKind| {
+            matches!(
+                k,
+                FollowupKind::Review | FollowupKind::Ci | FollowupKind::MergeQueue
+            )
+        };
+        // A round its fleet run left unserved is not handed to the fleet again.
+        let of_pending = |m: &EngineMark| {
+            m.detail[MARK_RUN].is_null() && FollowupKind::from_rule(&m.rule).is_some_and(fleet)
+        };
+        if (!wanted.iter().any(|k| fleet(*k)) && !pending.iter().any(|m| of_pending(m)))
+            || snap.change.cross_repository == Some(true)
+        {
+            return Ok(());
+        }
+        // A snapshot that does not say whether the PR comes from a fork (an older one) needs
+        // the subtask path's proof instead: the PR's head is the owner's own push.
+        if snap.change.cross_repository.is_none()
+            && !handoff_ready(task, self.store.task_push(task.id).await?.as_ref(), pr)
+        {
+            return Ok(());
+        }
+        let Some(holder) = crate::service::fleet::holding_run(&*self.store, task).await? else {
+            return Ok(());
+        };
+        if !crate::service::fleet::harness_offered(&*self.store, &holder.harness, self.clock.now())
+            .await?
+        {
+            return Ok(());
+        }
+        // The subtask path's recovery first: a round whose subtask creation is under way (a
+        // fresh creation claim) or left a subtask it never recorded stays on that path, which
+        // waits for or adopts it, so the fleet never takes a round that already has a subtask.
+        let now = self.clock.now();
+        let mut subtask_path: Vec<(String, String)> = Vec::new();
+        for m in pending.iter().filter(|m| of_pending(m)) {
+            if fresh_claim(marks, m, now) || self.unrecorded_subtask(task, key, m).await?.is_some()
+            {
+                subtask_path.push((m.rule.clone(), m.head_sha.clone()));
+            }
+        }
+        let of_fleet = |m: &EngineMark| {
+            of_pending(m)
+                && !subtask_path
+                    .iter()
+                    .any(|(r, h)| *r == m.rule && *h == m.head_sha)
+        };
+        let mut rounds: Vec<EngineMark> = pending
+            .iter()
+            .filter(|m| of_fleet(m))
+            .map(|m| (*m).clone())
+            .collect();
+        for kind in wanted.iter().copied().filter(|k| fleet(*k)) {
+            let facts = facts(kind, snap, marks);
+            if let Some(mark) = self
+                .claim_round(key, marks, kind, pr, extra(kind, &facts))
+                .await?
+            {
+                rounds.push(mark);
+            }
+        }
+        wanted.retain(|k| !fleet(*k));
+        pending.retain(|m| !of_fleet(m));
+        if holder.status.is_live() {
+            return Ok(());
+        }
+        for mark in rounds {
+            // The round's run id is derived from the round, so a pass that queued it and died
+            // before recording it is recovered here, never queued twice.
+            let id = crate::domain::FleetRunId::from(uuid::Uuid::new_v5(
+                &uuid::Uuid::NAMESPACE_URL,
+                format!(
+                    "axl/fleet-followup/{}/{}#{}/{}/{}/{}",
+                    key.host, key.repo_path, key.number, mark.rule, mark.head_sha, task.id
+                )
+                .as_bytes(),
+            ));
+            let queued = match self.store.fleet_run(id).await? {
+                Some(run) => Ok(run),
+                None => {
+                    crate::service::fleet::queue_followup(
+                        &*self.store,
+                        id,
+                        task,
+                        &holder.harness,
+                        self.clock.now(),
+                    )
+                    .await?
+                }
+            };
+            let run = match queued {
+                Ok(run) => {
+                    if let Some(bus) = &self.events {
+                        bus.emit(crate::events::Event::FleetHint {
+                            fleet_hint: "run_queued".into(),
+                            node: None,
+                            run: Some(run.id),
+                            task: None,
+                            drain: None,
+                        })
+                        .await;
+                    }
+                    run.id
+                }
+                // A run whose harness has not started yet reads the task fresh, so it serves
+                // this round too; one already running may have read it before the round
+                // opened, so the round waits for it to end (it then holds the task).
+                Err(crate::store::QueueRefusal::AlreadyLive(live)) => {
+                    match self.store.fleet_run(live).await? {
+                        Some(r) if r.status != crate::store::RunStatus::Running => live,
+                        _ => continue,
+                    }
+                }
+                // No longer held by the ended run: a later pass hands it out as before.
+                Err(_) => continue,
+            };
+            self.store
+                .merge_engine_mark(&EngineMarkWrite {
+                    key,
+                    head_sha: &mark.head_sha,
+                    rule: &mark.rule,
+                    detail: &json!({ MARK_RUN: run.to_string() }),
+                    now: self.clock.now(),
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Whether the fleet run round `mark` was handed to has ended and no run of `task` is
+    /// live (a retry of a lost run still serves the round).
+    async fn fleet_run_over(&self, task: &Task, mark: &EngineMark) -> Result<bool, DeliveryError> {
+        let assigned = mark.detail[MARK_RUN]
+            .as_str()
+            .and_then(|r| r.parse::<uuid::Uuid>().ok())
+            .map(crate::domain::FleetRunId::from);
+        if let Some(id) = assigned
+            && self
+                .store
+                .fleet_run(id)
+                .await?
+                .is_some_and(|r| r.status.is_live())
+        {
+            return Ok(false);
+        }
+        let live = self
+            .store
+            .fleet_runs(&crate::store::RunFilter {
+                task: Some(task.id),
+                live_only: true,
+                unsettled: false,
+                limit: 1,
+            })
+            .await?;
+        Ok(live.is_empty())
     }
 
     /// The leader's sweep of follow-up rounds left open on a merged or closed PR

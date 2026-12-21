@@ -748,8 +748,16 @@ schema change and can never gate a release on a migration.
    guard is a no-op without runs.
 1b. **`feat: automatic fleet follow-ups`** (server, owner decision Q3). A review, CI or
    merge-queue follow-up on a task an ended run holds queues a `followup` run (within the
-   node's tier and concurrency limits), with the pending-trigger store it needs as its own
-   additive migration. Stacked on PR 1; lands before PR 3.
+   node's tier and concurrency limits). Stacked on PR 1; lands before PR 3. **As built:** no
+   migration. The follow-up round (`pr_followup:<kind>` engine mark, `claim_round`'s guarded
+   insert) is the pending trigger: `settle_followups` opens review, CI and merge-queue rounds
+   on a task a fleet run's session holds without a subtask when an active, online node offers that
+   run's harness signed in; while the run is live they wait, and once it ended the next
+   projection queues one `followup` run (`service::fleet::queue_followup`, reason
+   `followup`, a run id derived from the round so a crash between queueing and recording cannot queue it twice) and records it on the round (`run`), so each round is dispatched once. A round whose run ended
+   with the PR still unclean and no run of the task live falls back to the subtask path. The
+   node's capacity applies at claim. No eligible node, a fork or an agent's task: the subtask
+   path is unchanged. `work.autonomy` does not gate it (owner decision Q3).
 2. **`feat: axl node daemon`** (client half). After the spike. `src/node/`, `src/cli/node.rs`,
    `shared::fleet` wire types (moved there in PR 1 if PR 1 needs them first), session-mode
    fleet override, unit generalisation and `--node`, uninstall, man pages, node tests,
