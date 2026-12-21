@@ -932,3 +932,66 @@ async fn a_refused_save_keeps_an_agent_beyond_the_capped_list() {
         [beyond]
     );
 }
+
+/// Each standing job lists the `work.schedules` entries that name it, read-only: cadence,
+/// next run and a link to the schedule editor; a job no schedule names says so.
+#[tokio::test]
+async fn standing_jobs_page_lists_each_jobs_schedules() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let me = app.agent(WEB, "mac", "claude-code").await;
+    let id = me.agent.project_id.unwrap();
+    let intake = standing_job(&app, &me, "Issue intake").await;
+    let release = standing_job(&app, &me, "Release captain").await;
+    axle::service::settings::set(
+        &*app.state.store,
+        app.state.clock.now(),
+        axle::settings::SettingScope::Project(id),
+        "work.schedules",
+        &serde_json::json!({
+            "triage": {"title": "Triage", "when": "daily 10:00", "job": "Issue intake"},
+            "sweep": {"title": "Sweep", "when": "0 6 * * mon", "job": "Issue intake"},
+            "cut": {"title": "Cut a release", "when": "weekly fri 15:00", "job": "Release captain"},
+        }),
+    )
+    .await
+    .unwrap();
+    let page = app
+        .get(&format!("/ui/projects/{id}/jobs"), Some(&cookie))
+        .await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let rows = |job: &axle::store::StandingJob| {
+        select_texts(&page, &format!("#job-{} .job-schedule", job.id))
+    };
+    let intake_rows = rows(&intake);
+    assert_eq!(intake_rows.len(), 2, "{intake_rows:?}");
+    assert!(intake_rows[0].contains("sweep"), "{intake_rows:?}");
+    assert!(intake_rows[0].contains("Cron 0 6 * * mon"));
+    assert!(intake_rows[0].contains("Next run: Monday 30 November 2026, 06:00"));
+    assert!(intake_rows[1].contains("triage"));
+    assert!(intake_rows[1].contains("Repeats daily 10:00"));
+    assert!(intake_rows[1].contains("Next run: Friday 27 November 2026, 10:00"));
+    assert!(
+        intake_rows.iter().all(|r| !r.contains("cut")),
+        "another job's schedule"
+    );
+    let links = page.attrs(&format!("#job-{} .job-schedule a", intake.id), "href");
+    assert_eq!(
+        links,
+        vec![format!("/ui/settings?scope={id}#setting-work.schedules"); 2]
+    );
+    assert!(
+        select_texts(&page, &format!("#job-{} .job-schedule a", intake.id))
+            .iter()
+            .all(|t| t.contains("Edit in settings"))
+    );
+    assert_eq!(rows(&release).len(), 1);
+
+    // A job no schedule names.
+    let idle = standing_job(&app, &me, "Docs").await;
+    let page = app
+        .get(&format!("/ui/projects/{id}/jobs"), Some(&cookie))
+        .await;
+    let schedules = select_texts(&page, &format!("#job-{} .job-schedules", idle.id)).join(" ");
+    assert!(schedules.contains("No schedules"), "{schedules}");
+}

@@ -1862,6 +1862,10 @@ a.chip:hover { text-decoration: underline; }
 .job-row .job-instructions, .job-row .job-edit { flex: 1 1 100%; margin: 0; }
 .job-row .job-instructions { white-space: pre-wrap; overflow-wrap: anywhere; }
 .job-row .job-edit[open] > summary { margin-bottom: 10px; }
+/* The schedules that name a job: one dense line each, edited in settings. */
+.job-row .job-schedules { flex: 1 1 100%; font-size: 12px; }
+.job-row .job-schedules ul { list-style: none; margin: 2px 0 0; padding: 0; }
+.job-row .job-schedule { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
 /* "handles: Issue intake": the standing jobs that pin this agent (DESIGN.md "Counters and lists"). */
 .agent-handles { display: block; font-size: 12px; }
 /* Advisory file reservations: the task page's Paths panel (the card chip is a default warn chip). */
