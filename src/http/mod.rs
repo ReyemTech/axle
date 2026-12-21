@@ -13,6 +13,7 @@ pub mod install_script;
 pub mod knowledge;
 mod process_metrics;
 pub mod rate_limit;
+pub mod registry_admin;
 pub mod scope;
 pub mod starting;
 pub mod timing;

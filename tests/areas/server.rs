@@ -49,6 +49,8 @@ mod mcp_stateless;
 mod mcp_tools;
 #[path = "../metrics.rs"]
 mod metrics;
+#[path = "../registry_service.rs"]
+mod registry_service;
 #[path = "../serve_supervisor.rs"]
 mod serve_supervisor;
 #[path = "../server_builder/main.rs"]

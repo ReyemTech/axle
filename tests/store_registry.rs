@@ -67,6 +67,7 @@ store_matrix!(
                 host: "github.com".into(),
                 repo: "owner/repo".into(),
                 commit_sha: Some("deadbeef".into()),
+                rev: None,
                 state: "active".into(),
                 now,
             })
@@ -79,6 +80,7 @@ store_matrix!(
                 host: "github.com".into(),
                 repo: "owner/repo".into(),
                 commit_sha: Some("cafebabe".into()),
+                rev: Some("v2".into()),
                 state: "disabled".into(),
                 now: now + time::Duration::seconds(5),
             })
@@ -89,6 +91,7 @@ store_matrix!(
         assert_eq!(refreshed.updated_at, now + time::Duration::seconds(5));
         assert_eq!(refreshed.commit_sha.as_deref(), Some("cafebabe"));
         assert_eq!(refreshed.state, "disabled");
+        assert_eq!(refreshed.rev.as_deref(), Some("v2"));
         store
             .put_extension_approval(&ExtensionApprovalWrite {
                 project_id: uuid::Uuid::new_v4(),
@@ -116,5 +119,282 @@ store_matrix!(
             })
             .await
             .unwrap();
+    }
+);
+
+store_matrix!(registries_list_and_latest_valid_snapshot, |store: Arc<
+    dyn Store,
+>| async move {
+    let now = datetime!(2026-12-21 9:00 UTC);
+    assert!(store.list_extension_registries().await.unwrap().is_empty());
+    let mut ids = Vec::new();
+    for (i, repo) in ["b/second", "a/first"].iter().enumerate() {
+        let r = store
+            .put_extension_registry(&ExtensionRegistryWrite {
+                id: uuid::Uuid::new_v4(),
+                forge: "github".into(),
+                host: "github.com".into(),
+                repo: (*repo).into(),
+                commit_sha: None,
+                rev: None,
+                state: "active".into(),
+                now: now + time::Duration::seconds(i as i64),
+            })
+            .await
+            .unwrap();
+        ids.push(r.id);
+    }
+    let listed = store.list_extension_registries().await.unwrap();
+    assert_eq!(
+        listed.iter().map(|r| r.id).collect::<Vec<_>>(),
+        ids,
+        "oldest first"
+    );
+    let source = ids[0];
+    assert!(
+        store
+            .latest_config_snapshot(source, "c2")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let snap = |commit: &str, state: &str, at| ConfigSnapshotWrite {
+        id: uuid::Uuid::new_v4(),
+        project_id: None,
+        source_id: Some(source),
+        commit_sha: commit.into(),
+        path: "axle-registry.toml".into(),
+        blob_sha: None,
+        parsed_json: Some(json!({"entries": []})),
+        errors: json!([]),
+        state: state.into(),
+        created_at: at,
+    };
+    store
+        .put_config_snapshot(&snap("c2", "valid", now))
+        .await
+        .unwrap();
+    let newest = store
+        .put_config_snapshot(&snap("c2", "valid", now + time::Duration::seconds(1)))
+        .await
+        .unwrap();
+    store
+        .put_config_snapshot(&snap("c1", "valid", now + time::Duration::seconds(2)))
+        .await
+        .unwrap();
+    store
+        .put_config_snapshot(&snap("c3", "invalid", now + time::Duration::seconds(3)))
+        .await
+        .unwrap();
+    let at = |commit: &'static str| {
+        let store = store.clone();
+        async move { store.latest_config_snapshot(source, commit).await.unwrap() }
+    };
+    assert_eq!(
+        at("c2").await,
+        Some(newest.clone()),
+        "newest at that commit"
+    );
+    assert_eq!(at("c1").await.unwrap().commit_sha, "c1");
+    assert!(at("c3").await.is_none(), "an invalid read is never used");
+    assert!(
+        store
+            .latest_config_snapshot(ids[1], "c2")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // A refresh moves the commit and keeps the state; a removed registry is not moved.
+    let later = now + time::Duration::seconds(9);
+    let put = |commit: &str, state: &str| ExtensionRegistryWrite {
+        id: source,
+        forge: "github".into(),
+        host: "github.com".into(),
+        repo: "b/second".into(),
+        commit_sha: Some(commit.into()),
+        rev: Some("v1".into()),
+        state: state.into(),
+        now,
+    };
+    store
+        .put_extension_registry(&put("c2", "disabled"))
+        .await
+        .unwrap();
+    let moved = store
+        .update_extension_registry(source, Some("c4"), None, later)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            moved.commit_sha.as_deref(),
+            moved.state.as_str(),
+            moved.updated_at
+        ),
+        (Some("c4"), "disabled", later)
+    );
+    assert_eq!(moved, store.list_extension_registries().await.unwrap()[0]);
+    // A state change keeps the commit.
+    let switched = store
+        .update_extension_registry(source, None, Some("active"), later)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            switched.commit_sha.as_deref(),
+            switched.state.as_str(),
+            switched.rev.as_deref()
+        ),
+        (Some("c4"), "active", Some("v1"))
+    );
+    store
+        .put_extension_registry(&put("c4", "removed"))
+        .await
+        .unwrap();
+    assert!(
+        store
+            .update_extension_registry(source, Some("c5"), None, later)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .update_extension_registry(uuid::Uuid::new_v4(), Some("c5"), None, later)
+            .await
+            .unwrap()
+            .is_none()
+    );
+});
+
+store_matrix!(
+    publish_registry_read_is_one_guarded_transaction,
+    |store: Arc<dyn Store>| async move {
+        let now = datetime!(2026-12-21 9:00 UTC);
+        let read = |id: uuid::Uuid, commit: &str, sum: &str, refresh: bool, history: u32| {
+            RegistryReadWrite {
+                registry: ExtensionRegistryWrite {
+                    id,
+                    forge: "github".into(),
+                    host: "github.com".into(),
+                    repo: "acme/registry".into(),
+                    commit_sha: Some(commit.into()),
+                    rev: Some("v1".into()),
+                    state: "active".into(),
+                    now,
+                },
+                refresh,
+                blob: ConfigBlobWrite {
+                    sha: format!("sha256:{commit}"),
+                    content: commit.as_bytes().to_vec(),
+                    created_at: now,
+                },
+                snapshot_id: uuid::Uuid::new_v4(),
+                path: "axle-registry.toml".into(),
+                parsed_json: json!({"entries": [
+                    {"name": "acme.x", "version": "1", "checksum": sum}
+                ]}),
+                history,
+            }
+        };
+        // A refresh of an unknown registry writes nothing.
+        let first = uuid::Uuid::new_v4();
+        assert_eq!(
+            store
+                .publish_registry_read(&read(first, "c0", "s1", true, 10))
+                .await
+                .unwrap(),
+            RegistryReadOutcome::NotFound
+        );
+        let RegistryReadOutcome::Published(r) = store
+            .publish_registry_read(&read(first, "c1", "s1", false, 10))
+            .await
+            .unwrap()
+        else {
+            panic!("published")
+        };
+        assert_eq!((r.id, r.rev.as_deref()), (first, Some("v1")));
+        assert!(
+            store
+                .latest_config_snapshot(first, "c1")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        // Another provisional id lands on the existing row, and its read with it.
+        let RegistryReadOutcome::Published(r) = store
+            .publish_registry_read(&read(uuid::Uuid::new_v4(), "c2", "s1", false, 10))
+            .await
+            .unwrap()
+        else {
+            panic!("published")
+        };
+        assert_eq!(r.id, first);
+        assert!(
+            store
+                .latest_config_snapshot(first, "c2")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        // The same version with another checksum is refused, and nothing is written.
+        assert_eq!(
+            store
+                .publish_registry_read(&read(first, "c3", "s2", true, 10))
+                .await
+                .unwrap(),
+            RegistryReadOutcome::ChecksumChanged(vec!["acme.x 1".into()])
+        );
+        assert!(
+            store
+                .latest_config_snapshot(first, "c3")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let listed = store.list_extension_registries().await.unwrap();
+        assert_eq!(listed[0].commit_sha.as_deref(), Some("c2"));
+        // A refresh keeps the revision and the state; the history is bounded.
+        store
+            .update_extension_registry(first, None, Some("disabled"), now)
+            .await
+            .unwrap();
+        let RegistryReadOutcome::Published(r) = store
+            .publish_registry_read(&read(first, "c4", "s2", true, 0))
+            .await
+            .unwrap()
+        else {
+            panic!("published")
+        };
+        assert_eq!(
+            (r.commit_sha.as_deref(), r.rev.as_deref(), r.state.as_str()),
+            (Some("c4"), Some("v1"), "disabled")
+        );
+        // A refresh that read another revision than the row now has moves nothing.
+        let mut stale = read(first, "c9", "s2", true, 0);
+        stale.registry.rev = Some("v0".into());
+        assert_eq!(
+            store.publish_registry_read(&stale).await.unwrap(),
+            RegistryReadOutcome::Superseded
+        );
+        assert_eq!(
+            store.list_extension_registries().await.unwrap()[0]
+                .commit_sha
+                .as_deref(),
+            Some("c4")
+        );
+        store
+            .update_extension_registry(first, None, Some("removed"), now)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .publish_registry_read(&read(first, "c5", "s2", true, 0))
+                .await
+                .unwrap(),
+            RegistryReadOutcome::NotFound
+        );
     }
 );

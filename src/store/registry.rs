@@ -76,6 +76,8 @@ pub struct ExtensionRegistryWrite {
     pub host: String,
     pub repo: String,
     pub commit_sha: Option<String>,
+    /// The revision it was added at (`owner/repo@rev`); `None`: the default branch.
+    pub rev: Option<String>,
     pub state: String,
     pub now: OffsetDateTime,
 }
@@ -87,6 +89,7 @@ pub struct ExtensionRegistry {
     pub host: String,
     pub repo: String,
     pub commit_sha: Option<String>,
+    pub rev: Option<String>,
     pub state: String,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
@@ -115,4 +118,71 @@ pub struct ExtensionAuditWrite {
     pub outcome: Option<String>,
     pub actor: Option<String>,
     pub created_at: OffsetDateTime,
+}
+
+/// One accepted read of a registry's index, published in one transaction by
+/// `Store::publish_registry_read`: the history check, the blob, the snapshot and the
+/// registry row land together or not at all, one read per registry at a time.
+#[derive(Debug, Clone)]
+pub struct RegistryReadWrite {
+    /// The registry as read; `id` is used only when no row exists for its repo yet.
+    pub registry: ExtensionRegistryWrite,
+    /// A refresh: only a registry that exists, is not `removed` and still has
+    /// `registry.rev` (the revision the refresh read), and only its commit moves.
+    pub refresh: bool,
+    pub blob: ConfigBlobWrite,
+    pub snapshot_id: Uuid,
+    pub path: String,
+    /// `{"entries": [{"name", "version", "checksum", …}]}`.
+    pub parsed_json: serde_json::Value,
+    /// How many earlier `valid` reads of the registry the entries are checked against.
+    pub history: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RegistryReadOutcome {
+    Published(ExtensionRegistry),
+    /// `name version` of each entry whose checksum differs from an earlier read's.
+    ChecksumChanged(Vec<String>),
+    /// A refresh of a registry that is unknown or removed.
+    NotFound,
+    /// A refresh whose revision an add changed while it read.
+    Superseded,
+}
+
+fn entry_keys(parsed: &serde_json::Value) -> Vec<(&str, &str, &str)> {
+    parsed["entries"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|e| {
+                    Some((
+                        e["name"].as_str()?,
+                        e["version"].as_str()?,
+                        e["checksum"].as_str()?,
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Adds to `changed` each entry of `new` whose name and version an `earlier` read has with
+/// another checksum: a published version never changes.
+pub fn checksums_changed(
+    earlier: &serde_json::Value,
+    new: &serde_json::Value,
+    changed: &mut Vec<String>,
+) {
+    let old = entry_keys(earlier);
+    for (name, version, sum) in entry_keys(new) {
+        let key = format!("{name} {version}");
+        if old
+            .iter()
+            .any(|(n, v, c)| *n == name && *v == version && *c != sum)
+            && !changed.contains(&key)
+        {
+            changed.push(key);
+        }
+    }
 }

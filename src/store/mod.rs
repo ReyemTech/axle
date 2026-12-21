@@ -2851,6 +2851,30 @@ pub trait Store: Send + Sync {
         &self,
         registry: &ExtensionRegistryWrite,
     ) -> StoreResult<ExtensionRegistry>;
+    /// This scope's extension registries, every state, oldest first.
+    async fn list_extension_registries(&self) -> StoreResult<Vec<ExtensionRegistry>>;
+    /// The newest `valid` snapshot read for `source_id` (a registry's or source's id) at
+    /// `commit_sha`.
+    async fn latest_config_snapshot(
+        &self,
+        source_id: uuid::Uuid,
+        commit_sha: &str,
+    ) -> StoreResult<Option<ConfigSnapshot>>;
+    /// Publishes one read of a registry index atomically (`RegistryReadWrite`).
+    async fn publish_registry_read(
+        &self,
+        read: &RegistryReadWrite,
+    ) -> StoreResult<RegistryReadOutcome>;
+    /// Sets a registry's commit, its state, or both (`None` keeps the value), unless it is
+    /// `removed`. A refresh moves only the commit and a disable only the state, so neither
+    /// undoes the other when they race. `None`: unknown or removed.
+    async fn update_extension_registry(
+        &self,
+        id: uuid::Uuid,
+        commit_sha: Option<&str>,
+        state: Option<&str>,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<ExtensionRegistry>>;
     async fn put_extension_approval(&self, approval: &ExtensionApprovalWrite) -> StoreResult<()>;
     async fn append_extension_audit(&self, audit: &ExtensionAuditWrite) -> StoreResult<()>;
     /// Counts one delivery in its (forge, host, source, UTC day of `now`) bucket: the

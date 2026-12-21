@@ -108,6 +108,39 @@ pub async fn read_file(
     })
 }
 
+#[derive(Deserialize)]
+struct CommitSummary {
+    sha: String,
+}
+
+/// The commit `rev` (a branch, tag or SHA; the default branch when `None`) names now.
+pub async fn resolve_commit(
+    transport: &Transport,
+    repo: &RepoRef,
+    rev: Option<&str>,
+) -> Result<String, ObserveError> {
+    // `commits?sha=` lists summaries without files, so the answer stays small.
+    let mut url = format!(
+        "/repos/{}/{}/commits?per_page=1",
+        segment(&repo.owner),
+        segment(&repo.name)
+    );
+    if let Some(rev) = rev {
+        if rev.is_empty() || rev.len() > 255 {
+            return Err(query_error("invalid revision"));
+        }
+        url.push_str("&sha=");
+        url.push_str(&segment(rev));
+    }
+    let (commits, _) = transport
+        .rest_get_public_bounded::<Vec<CommitSummary>>(repo, &url, 64 * 1024)
+        .await?;
+    match commits.into_iter().next() {
+        Some(c) if valid_commit(&c.sha) => Ok(c.sha),
+        _ => Err(query_error("revision not found")),
+    }
+}
+
 pub async fn list_tree(
     transport: &Transport,
     repo: &RepoRef,

@@ -1019,6 +1019,37 @@ credential at all), or a writing one while it started without one that writes, i
 the server's next restart; the CLI says so. Replacing a stored App or token takes effect
 without a restart.
 
+## `axl registry`
+
+```sh
+axl registry add <owner/repo[@rev]> [--json] [--no-browser]
+axl registry list [--json] [--no-browser]
+axl registry refresh <owner/repo> [--json] [--no-browser]
+axl registry disable <owner/repo> [--json] [--no-browser]
+axl registry remove <owner/repo> [--json] [--no-browser]
+```
+
+Subscribes the current server to [extension registries](extensions.md): GitHub repositories
+with an `axle-registry.toml` at their root. Like `axl github`, every command acts as the
+owner: `AXL_ADMIN_SECRET` when it is set in your shell, otherwise a `github` owner grant you
+approve in the browser.
+
+- **`add`** resolves `@rev` (a branch, tag or commit; the default branch without one) to a
+  commit, reads `axle-registry.toml` there, validates it and stores its entries, each with a
+  checksum Axle computes. It prints the registry and its entries, every one marked
+  **untrusted**: adding a registry installs nothing. Run on a registry you already have, it
+  reads it again at the new revision and turns it back on.
+- **`list`** shows each registry with its revision, commit, state and entries.
+- **`refresh`** reads the registry again at the revision it was added at. It is refused, and
+  the last good read is kept, when the index is invalid or an entry changed while keeping
+  its name and version.
+- **`disable`** is the registry's kill switch: it stays subscribed and nothing from it runs.
+  `add` turns it back on.
+- **`remove`** unsubscribes; its history and audit rows stay.
+
+`--json` prints the server's answer ([`/v1/admin/registry`](extensions.md#http-routes)).
+Every change appends a row to the extension audit log.
+
 ## `axl project`
 
 ```sh

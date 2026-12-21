@@ -223,8 +223,8 @@ impl SqliteStore {
     ) -> StoreResult<ExtensionRegistry> {
         let mut tx = self.db.write().await?;
         let now = ts::enc(x.now);
-        let row = sqlx::query("INSERT INTO extension_registries(scope_id,id,forge,host,repo,commit_sha,state,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(scope_id,forge,host,repo) DO UPDATE SET commit_sha=excluded.commit_sha,state=excluded.state,updated_at=excluded.updated_at RETURNING id,created_at")
-            .bind(self.db.scope()).bind(x.id.to_string()).bind(&x.forge).bind(&x.host).bind(&x.repo).bind(&x.commit_sha).bind(&x.state).bind(&now).bind(&now).fetch_one(&mut *tx).await?;
+        let row = sqlx::query("INSERT INTO extension_registries(scope_id,id,forge,host,repo,commit_sha,state,created_at,updated_at,rev) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(scope_id,forge,host,repo) DO UPDATE SET commit_sha=excluded.commit_sha,state=excluded.state,updated_at=excluded.updated_at,rev=excluded.rev RETURNING id,created_at")
+            .bind(self.db.scope()).bind(x.id.to_string()).bind(&x.forge).bind(&x.host).bind(&x.repo).bind(&x.commit_sha).bind(&x.state).bind(&now).bind(&now).bind(&x.rev).fetch_one(&mut *tx).await?;
         tx.commit().await?;
         use sqlx::Row;
         Ok(ExtensionRegistry {
@@ -234,10 +234,154 @@ impl SqliteStore {
             host: x.host.clone(),
             repo: x.repo.clone(),
             commit_sha: x.commit_sha.clone(),
+            rev: x.rev.clone(),
             state: x.state.clone(),
             created_at: ts::dec(row.try_get("created_at")?)?,
             updated_at: x.now,
         })
+    }
+    pub(super) async fn list_extension_registries(&self) -> StoreResult<Vec<ExtensionRegistry>> {
+        use sqlx::Row;
+        sqlx::query("SELECT id,forge,host,repo,commit_sha,rev,state,created_at,updated_at FROM extension_registries WHERE scope_id = ?1 ORDER BY created_at, id")
+            .bind(self.db.scope())
+            .fetch_all(&mut *self.db.read().await?)
+            .await?
+            .iter()
+            .map(|r| {
+                Ok(ExtensionRegistry {
+                    id: Uuid::parse_str(&r.try_get::<String, _>("id")?)
+                        .map_err(|e| StoreError::Corrupt(e.to_string()))?,
+                    forge: r.try_get("forge")?,
+                    host: r.try_get("host")?,
+                    repo: r.try_get("repo")?,
+                    commit_sha: r.try_get("commit_sha")?,
+                    rev: r.try_get("rev")?,
+                    state: r.try_get("state")?,
+                    created_at: ts::dec(r.try_get("created_at")?)?,
+                    updated_at: ts::dec(r.try_get("updated_at")?)?,
+                })
+            })
+            .collect()
+    }
+    pub(super) async fn latest_config_snapshot(
+        &self,
+        source_id: Uuid,
+        commit_sha: &str,
+    ) -> StoreResult<Option<ConfigSnapshot>> {
+        sqlx::query("SELECT id,project_id,source_id,commit_sha,path,blob_sha,parsed_json,errors,state,created_at FROM config_snapshots WHERE scope_id = ?1 AND source_id = ?2 AND commit_sha = ?3 AND state = 'valid' ORDER BY created_at DESC, id DESC LIMIT 1")
+            .bind(self.db.scope())
+            .bind(source_id.to_string())
+            .bind(commit_sha)
+            .fetch_optional(&mut *self.db.read().await?)
+            .await?
+            .map(|r| snapshot_of(&r))
+            .transpose()
+    }
+    pub(super) async fn publish_registry_read(
+        &self,
+        w: &RegistryReadWrite,
+    ) -> StoreResult<RegistryReadOutcome> {
+        use sqlx::Row;
+        let x = &w.registry;
+        // The write transaction is exclusive, so reads of one registry are serialised.
+        let mut tx = self.db.write().await?;
+        let existing = sqlx::query("SELECT id,state FROM extension_registries WHERE scope_id = ?1 AND forge=?2 AND host=?3 AND repo=?4")
+            .bind(self.db.scope()).bind(&x.forge).bind(&x.host).bind(&x.repo)
+            .fetch_optional(&mut *tx).await?
+            .map(|r| Ok::<_, StoreError>((r.try_get::<String, _>("id")?, r.try_get::<String, _>("state")?)))
+            .transpose()?;
+        if w.refresh && existing.as_ref().is_none_or(|(_, s)| s == "removed") {
+            return Ok(RegistryReadOutcome::NotFound);
+        }
+        let id = match &existing {
+            Some((id, _)) => id.clone(),
+            None => x.id.to_string(),
+        };
+        let mut changed = Vec::new();
+        for r in sqlx::query("SELECT parsed_json FROM config_snapshots WHERE scope_id = ?1 AND source_id = ?2 AND state = 'valid' ORDER BY created_at DESC, id DESC LIMIT ?3")
+            .bind(self.db.scope()).bind(&id).bind(i64::from(w.history))
+            .fetch_all(&mut *tx).await?
+        {
+            let earlier: Option<String> = r.try_get("parsed_json")?;
+            if let Some(earlier) = earlier.and_then(|s| serde_json::from_str(&s).ok()) {
+                checksums_changed(&earlier, &w.parsed_json, &mut changed);
+            }
+        }
+        if !changed.is_empty() {
+            return Ok(RegistryReadOutcome::ChecksumChanged(changed));
+        }
+        let now = ts::enc(x.now);
+        sqlx::query("INSERT OR IGNORE INTO config_blobs(scope_id,sha,content,size,created_at) VALUES(?1,?2,?3,?4,?5)")
+            .bind(self.db.scope()).bind(&w.blob.sha).bind(&w.blob.content).bind(w.blob.content.len() as i64).bind(&now)
+            .execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO config_snapshots(scope_id,id,project_id,source_id,commit_sha,path,blob_sha,parsed_json,errors,state,created_at) VALUES(?1,?2,NULL,?3,?4,?5,?6,?7,'[]','valid',?8)")
+            .bind(self.db.scope()).bind(w.snapshot_id.to_string()).bind(&id).bind(&x.commit_sha).bind(&w.path).bind(&w.blob.sha).bind(w.parsed_json.to_string()).bind(&now)
+            .execute(&mut *tx).await?;
+        sqlx::query(
+            "INSERT INTO snapshot_files(scope_id,snapshot_id,path,blob_sha) VALUES(?1,?2,?3,?4)",
+        )
+        .bind(self.db.scope())
+        .bind(w.snapshot_id.to_string())
+        .bind(&w.path)
+        .bind(&w.blob.sha)
+        .execute(&mut *tx)
+        .await?;
+        let r = if w.refresh {
+            // The write transaction already excludes a remove; guarded all the same.
+            match sqlx::query("UPDATE extension_registries SET commit_sha=?3,updated_at=?4 WHERE scope_id = ?1 AND id=?2 AND state <> 'removed' AND rev IS ?5 RETURNING id,forge,host,repo,commit_sha,rev,state,created_at,updated_at")
+                .bind(self.db.scope()).bind(&id).bind(&x.commit_sha).bind(&now).bind(&x.rev)
+                .fetch_optional(&mut *tx).await?
+            {
+                Some(r) => r,
+                None if existing.as_ref().is_some_and(|(_, s)| s != "removed") => {
+                    return Ok(RegistryReadOutcome::Superseded);
+                }
+                None => return Ok(RegistryReadOutcome::NotFound),
+            }
+        } else {
+            sqlx::query("INSERT INTO extension_registries(scope_id,id,forge,host,repo,commit_sha,state,created_at,updated_at,rev) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,?9) ON CONFLICT(scope_id,forge,host,repo) DO UPDATE SET commit_sha=excluded.commit_sha,state=excluded.state,updated_at=excluded.updated_at,rev=excluded.rev RETURNING id,forge,host,repo,commit_sha,rev,state,created_at,updated_at")
+                .bind(self.db.scope()).bind(&id).bind(&x.forge).bind(&x.host).bind(&x.repo).bind(&x.commit_sha).bind(&x.state).bind(&now).bind(&x.rev)
+                .fetch_one(&mut *tx).await?
+        };
+        tx.commit().await?;
+        Ok(RegistryReadOutcome::Published(ExtensionRegistry {
+            id: Uuid::parse_str(&r.try_get::<String, _>("id")?)
+                .map_err(|e| StoreError::Corrupt(e.to_string()))?,
+            forge: r.try_get("forge")?,
+            host: r.try_get("host")?,
+            repo: r.try_get("repo")?,
+            commit_sha: r.try_get("commit_sha")?,
+            rev: r.try_get("rev")?,
+            state: r.try_get("state")?,
+            created_at: ts::dec(r.try_get("created_at")?)?,
+            updated_at: ts::dec(r.try_get("updated_at")?)?,
+        }))
+    }
+    pub(super) async fn update_extension_registry(
+        &self,
+        id: Uuid,
+        commit_sha: Option<&str>,
+        state: Option<&str>,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<Option<ExtensionRegistry>> {
+        use sqlx::Row;
+        let mut tx = self.db.write().await?;
+        let r = sqlx::query("UPDATE extension_registries SET commit_sha=COALESCE(?3,commit_sha),state=COALESCE(?4,state),updated_at=?5 WHERE scope_id = ?1 AND id=?2 AND state <> 'removed' RETURNING forge,host,repo,commit_sha,rev,state,created_at")
+            .bind(self.db.scope()).bind(id.to_string()).bind(commit_sha).bind(state).bind(ts::enc(now))
+            .fetch_optional(&mut *tx).await?;
+        tx.commit().await?;
+        let Some(r) = r else { return Ok(None) };
+        Ok(Some(ExtensionRegistry {
+            id,
+            forge: r.try_get("forge")?,
+            host: r.try_get("host")?,
+            repo: r.try_get("repo")?,
+            commit_sha: r.try_get("commit_sha")?,
+            rev: r.try_get("rev")?,
+            state: r.try_get("state")?,
+            created_at: ts::dec(r.try_get("created_at")?)?,
+            updated_at: now,
+        }))
     }
     pub(super) async fn put_extension_approval(
         &self,
@@ -257,4 +401,30 @@ impl SqliteStore {
         tx.commit().await?;
         Ok(())
     }
+}
+
+fn snapshot_of(r: &sqlx::sqlite::SqliteRow) -> StoreResult<ConfigSnapshot> {
+    use sqlx::Row;
+    let json = |v: Option<String>| -> StoreResult<Option<serde_json::Value>> {
+        v.map(|s| serde_json::from_str(&s))
+            .transpose()
+            .map_err(|e| StoreError::Corrupt(e.to_string()))
+    };
+    let uuid = |v: Option<String>| -> StoreResult<Option<Uuid>> {
+        v.map(|s| Uuid::parse_str(&s))
+            .transpose()
+            .map_err(|e| StoreError::Corrupt(e.to_string()))
+    };
+    Ok(ConfigSnapshot {
+        id: uuid(r.try_get("id")?)?.ok_or(StoreError::Corrupt("snapshot id".into()))?,
+        project_id: uuid(r.try_get("project_id")?)?,
+        source_id: uuid(r.try_get("source_id")?)?,
+        commit_sha: r.try_get("commit_sha")?,
+        path: r.try_get("path")?,
+        blob_sha: r.try_get("blob_sha")?,
+        parsed_json: json(r.try_get("parsed_json")?)?,
+        errors: json(r.try_get("errors")?)?.unwrap_or_default(),
+        state: r.try_get("state")?,
+        created_at: ts::dec(r.try_get("created_at")?)?,
+    })
 }

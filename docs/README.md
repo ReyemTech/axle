@@ -34,6 +34,7 @@ human who runs them.
 - [Monitoring](monitoring.md): Prometheus metrics, the chart's alerts and their runbooks,
   and the Grafana dashboard.
 - [Security](security.md): what Axle protects against and what it does not.
+- [Extensions and registries](extensions.md): `axl registry`, the index format and the egress guard.
 - [Troubleshooting](troubleshooting.md) and [FAQ](faq.md).
 
 ## Reference

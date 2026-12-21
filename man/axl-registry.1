@@ -1,0 +1,41 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-registry 1  axl 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-registry \- Subscribe the server to extension registries (GitHub repos with an axle\-registry.toml) as the owner. Adding one installs nothing
+.SH SYNOPSIS
+\fBaxl registry\fR [\fB\-\-json\fR] [\fB\-\-no\-browser\fR] <\fIcommand\fR>
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Subscribe the server to extension registries (GitHub repos with an axle\-registry.toml) as the owner. Adding one installs nothing
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-json\fR
+Print the server\*(Aqs answer as JSON
+.TP
+\fB\-\-no\-browser\fR
+Print the owner\-approval URL instead of opening a browser
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH SUBCOMMANDS
+.TP
+\fBaxl\-registry\-add\fR(1)
+Subscribe to owner/repo[@rev]: read axle\-registry.toml at that commit, validate it and store its entries (untrusted until approved). Again on a subscribed registry: read it at the new revision and turn it back on
+.TP
+\fBaxl\-registry\-list\fR(1)
+The subscribed registries, their commit and entries
+.TP
+\fBaxl\-registry\-refresh\fR(1)
+Read a registry again at the revision it was added at
+.TP
+\fBaxl\-registry\-disable\fR(1)
+The registry's kill switch: it stays subscribed, nothing from it runs
+.TP
+\fBaxl\-registry\-remove\fR(1)
+Unsubscribe; its history stays
