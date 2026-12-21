@@ -382,7 +382,7 @@ the reconcile says `webhooks healthy` (if you set them up), the work queue is sh
 and Failures is near zero for the last 24 hours. `off: no GitHub credential` means no
 credential is configured. Only the leader runs the engine (never a `web` pod), so on another
 replica the line reports the leader's engine from the last reconcile pass it stored:
-`running on the leader · last pass …` while that pass is within 3 reconcile intervals,
+`running on the leader · last pass …` while that pass is within 3 × `AXL_ENGINE_RECONCILE_SECS`,
 `not seen since …` when it is older (the leader's engine stopped, or no replica holds the
 leader lease), and `no engine pass recorded yet` before the first.
 

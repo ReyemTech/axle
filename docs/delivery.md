@@ -1519,8 +1519,8 @@ repository at once.
 
 Only the leader runs the engine, never a `web` pod (with the chart's `worker.enabled`, the UI
 is served by web pods). Each reconcile pass stores its time, so the Engine page's Health tab
-on any replica says `running on the leader · last pass …` while the last pass is within 3
-reconcile intervals, `not seen since …` when it is older, and `no engine pass recorded yet`
+on any replica says `running on the leader · last pass …` while the last pass is within 3 ×
+`AXL_ENGINE_RECONCILE_SECS`, `not seen since …` when it is older, and `no engine pass recorded yet`
 before the first ([Health tab](web-ui.md)).
 
 ### The delivery engine

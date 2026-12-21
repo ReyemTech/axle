@@ -88,7 +88,7 @@ pub enum EngineMode {
     /// The engine runs in this process.
     Running,
     /// Not in this process (a web pod, or a replica that is not the leader), but the leader's
-    /// engine recorded a pass within `FRESH_PASSES` reconcile intervals.
+    /// engine recorded a pass within `FRESH_PASSES` configured reconcile intervals.
     OnLeader { last_pass: OffsetDateTime },
     /// Not in this process, and the last recorded pass is older than that.
     NotSeen { last_pass: OffsetDateTime },
@@ -105,7 +105,7 @@ impl EngineMode {
     }
 }
 
-/// How many effective reconcile intervals a leader's last pass may be old and still count as
+/// How many configured reconcile intervals (`AXL_ENGINE_RECONCILE_SECS`) a leader's last pass may be old and still count as
 /// running.
 pub const FRESH_PASSES: u32 = 3;
 
@@ -538,7 +538,9 @@ pub async fn health(
         EngineMode::Off
     } else {
         // The engine runs only on the leader (never a web pod): read what it last recorded.
-        let fresh = time::Duration::try_from(reconcile.effective.saturating_mul(FRESH_PASSES))
+        // The configured interval, the longest: a reconcile scheduled while webhooks were
+        // healthy is not moved up when they turn unhealthy.
+        let fresh = time::Duration::try_from(reconcile.configured.saturating_mul(FRESH_PASSES))
             .unwrap_or(time::Duration::MAX);
         match logged(
             "could not read the last engine pass",

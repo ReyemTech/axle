@@ -857,7 +857,7 @@ impl HealthPanel {
                 self.ago(last_pass)
             ),
             EngineMode::NotSeen { last_pass } => format!(
-                "not seen since {} (no pass in {} reconcile intervals)",
+                "not seen since {} (no pass in {} × AXL_ENGINE_RECONCILE_SECS)",
                 self.ago(last_pass),
                 crate::service::engine_health::FRESH_PASSES
             ),

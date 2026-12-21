@@ -553,7 +553,7 @@ store_matrix!(
         let web = EngineRuntime::default();
         let config = on();
         let at = |now| health(&*store, &config, true, &web, HealthWindow::Day, now);
-        let every = Duration::try_from(at(T0).await.reconcile.effective).unwrap();
+        let every = Duration::try_from(at(T0).await.reconcile.configured).unwrap();
         store.record_engine_pass(T0 - every).await.unwrap();
         assert_eq!(store.last_engine_pass().await.unwrap(), Some(T0 - every));
         // A web pod (or a replica that is not the leader) sees the leader's fresh pass.
