@@ -562,9 +562,9 @@ pub(super) async fn review_pending(
                 .list()
                 .await
                 .map_err(|e| UiError::Internal(e.to_string()))?;
-            // Native form submission normalizes hidden-field newlines to CRLF.
-            let reviewed = f.reviewed.replace("\r\n", "\n").replace('\r', "\n");
-            if reviewed_entries(&pending, &registries) != reviewed {
+            // The token is one line of hex (`reviewed_entries`), so a browser's CRLF
+            // rewrite of hidden fields cannot change it.
+            if reviewed_entries(&pending, &registries) != f.reviewed {
                 return Err(UiError::Invalid(
                     "A registry changed since you opened this review. Reload the Registry tab and review the change again.".into(),
                 ));
