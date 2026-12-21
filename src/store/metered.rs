@@ -4254,15 +4254,17 @@ impl Store for MeteredStore {
         )
         .await
     }
-    async fn refresh_extension_registry(
+    async fn update_extension_registry(
         &self,
         id: uuid::Uuid,
-        commit_sha: &str,
+        commit_sha: Option<&str>,
+        state: Option<&str>,
         now: OffsetDateTime,
     ) -> StoreResult<Option<ExtensionRegistry>> {
         self.timed(
-            "refresh_extension_registry",
-            self.inner.refresh_extension_registry(id, commit_sha, now),
+            "update_extension_registry",
+            self.inner
+                .update_extension_registry(id, commit_sha, state, now),
         )
         .await
     }

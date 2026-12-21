@@ -213,7 +213,7 @@ store_matrix!(registries_list_and_latest_valid_snapshot, |store: Arc<
         .await
         .unwrap();
     let moved = store
-        .refresh_extension_registry(source, "c4", later)
+        .update_extension_registry(source, Some("c4"), None, later)
         .await
         .unwrap()
         .unwrap();
@@ -226,20 +226,30 @@ store_matrix!(registries_list_and_latest_valid_snapshot, |store: Arc<
         (Some("c4"), "disabled", later)
     );
     assert_eq!(moved, store.list_extension_registries().await.unwrap()[0]);
+    // A state change keeps the commit.
+    let switched = store
+        .update_extension_registry(source, None, Some("active"), later)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (switched.commit_sha.as_deref(), switched.state.as_str()),
+        (Some("c4"), "active")
+    );
     store
         .put_extension_registry(&put("c4", "removed"))
         .await
         .unwrap();
     assert!(
         store
-            .refresh_extension_registry(source, "c5", later)
+            .update_extension_registry(source, Some("c5"), None, later)
             .await
             .unwrap()
             .is_none()
     );
     assert!(
         store
-            .refresh_extension_registry(uuid::Uuid::new_v4(), "c5", later)
+            .update_extension_registry(uuid::Uuid::new_v4(), Some("c5"), None, later)
             .await
             .unwrap()
             .is_none()

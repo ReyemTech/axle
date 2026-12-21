@@ -236,16 +236,17 @@ impl PostgresStore {
             created_at: r.try_get("created_at")?,
         }))
     }
-    pub(super) async fn refresh_extension_registry(
+    pub(super) async fn update_extension_registry(
         &self,
         id: Uuid,
-        commit_sha: &str,
+        commit_sha: Option<&str>,
+        state: Option<&str>,
         now: time::OffsetDateTime,
     ) -> StoreResult<Option<ExtensionRegistry>> {
         use sqlx::Row;
         let mut tx = self.db.write().await?;
-        let r = sqlx::query("UPDATE extension_registries SET commit_sha=$2,updated_at=$3 WHERE scope_id = axl_current_scope() AND id=$1 AND state <> 'removed' RETURNING id,forge,host,repo,commit_sha,state,created_at,updated_at")
-            .bind(id).bind(commit_sha).bind(now)
+        let r = sqlx::query("UPDATE extension_registries SET commit_sha=COALESCE($2,commit_sha),state=COALESCE($3,state),updated_at=$4 WHERE scope_id = axl_current_scope() AND id=$1 AND state <> 'removed' RETURNING id,forge,host,repo,commit_sha,state,created_at,updated_at")
+            .bind(id).bind(commit_sha).bind(state).bind(now)
             .fetch_optional(&mut *tx).await?;
         tx.commit().await?;
         let Some(r) = r else { return Ok(None) };

@@ -2860,12 +2860,14 @@ pub trait Store: Send + Sync {
         source_id: uuid::Uuid,
         commit_sha: &str,
     ) -> StoreResult<Option<ConfigSnapshot>>;
-    /// Moves a registry that is not `removed` to `commit_sha`, keeping its state, so a
-    /// refresh never undoes a disable that lands while it reads. `None`: unknown or removed.
-    async fn refresh_extension_registry(
+    /// Sets a registry's commit, its state, or both (`None` keeps the value), unless it is
+    /// `removed`. A refresh moves only the commit and a disable only the state, so neither
+    /// undoes the other when they race. `None`: unknown or removed.
+    async fn update_extension_registry(
         &self,
         id: uuid::Uuid,
-        commit_sha: &str,
+        commit_sha: Option<&str>,
+        state: Option<&str>,
         now: OffsetDateTime,
     ) -> StoreResult<Option<ExtensionRegistry>>;
     async fn put_extension_approval(&self, approval: &ExtensionApprovalWrite) -> StoreResult<()>;

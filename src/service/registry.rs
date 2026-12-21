@@ -320,6 +320,9 @@ pub fn changed_checksums(before: &[Entry], after: &[Entry]) -> Vec<String> {
         .collect()
 }
 
+// shortcut: the revision lives in the snapshot, so a failed re-add at another revision that
+// resolves to the same commit can change it; give extension_registries a rev column if that
+// matters (the entries are the same either way: they come from the commit).
 #[derive(Serialize, Deserialize, Default)]
 struct Parsed {
     #[serde(default)]
@@ -465,6 +468,8 @@ impl RegistryService {
             }
         };
         // A removed subscription starts over; a live one may not change a published version.
+        // shortcut: compared with the current read only, so a version dropped and later
+        // republished with other content passes; approvals (step 8) pin their own checksum.
         if let Some(r) = existing.as_ref().filter(|r| r.state != "removed") {
             let changed = changed_checksums(&self.parsed(r).await?.entries, &entries);
             if !changed.is_empty() {
@@ -511,7 +516,7 @@ impl RegistryService {
             // Keeps the state: a disable or remove that landed during the read wins.
             match self
                 .store
-                .refresh_extension_registry(id, &commit, now)
+                .update_extension_registry(id, Some(&commit), None, now)
                 .await?
             {
                 Some(r) => r,
@@ -554,18 +559,12 @@ impl RegistryService {
         actor: &str,
     ) -> Result<RegistryView, RegistryError> {
         let r = self.live(spec).await?;
+        // Only the state: a refresh that lands meanwhile keeps its commit.
         let registry = self
             .store
-            .put_extension_registry(&ExtensionRegistryWrite {
-                id: r.id,
-                forge: r.forge,
-                host: r.host,
-                repo: r.repo,
-                commit_sha: r.commit_sha,
-                state: state.into(),
-                now: self.clock.now(),
-            })
-            .await?;
+            .update_extension_registry(r.id, None, Some(state), self.clock.now())
+            .await?
+            .ok_or_else(|| RegistryError::NotFound(r.repo.clone()))?;
         self.audit(Some(registry.id), action, "ok", actor).await?;
         let p = self.parsed(&registry).await?;
         Ok(Self::view(registry, p))

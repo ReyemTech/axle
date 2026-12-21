@@ -299,16 +299,17 @@ impl SqliteStore {
             created_at: ts::dec(r.try_get("created_at")?)?,
         }))
     }
-    pub(super) async fn refresh_extension_registry(
+    pub(super) async fn update_extension_registry(
         &self,
         id: Uuid,
-        commit_sha: &str,
+        commit_sha: Option<&str>,
+        state: Option<&str>,
         now: time::OffsetDateTime,
     ) -> StoreResult<Option<ExtensionRegistry>> {
         use sqlx::Row;
         let mut tx = self.db.write().await?;
-        let r = sqlx::query("UPDATE extension_registries SET commit_sha=?3,updated_at=?4 WHERE scope_id = ?1 AND id=?2 AND state <> 'removed' RETURNING forge,host,repo,state,created_at")
-            .bind(self.db.scope()).bind(id.to_string()).bind(commit_sha).bind(ts::enc(now))
+        let r = sqlx::query("UPDATE extension_registries SET commit_sha=COALESCE(?3,commit_sha),state=COALESCE(?4,state),updated_at=?5 WHERE scope_id = ?1 AND id=?2 AND state <> 'removed' RETURNING forge,host,repo,commit_sha,state,created_at")
+            .bind(self.db.scope()).bind(id.to_string()).bind(commit_sha).bind(state).bind(ts::enc(now))
             .fetch_optional(&mut *tx).await?;
         tx.commit().await?;
         let Some(r) = r else { return Ok(None) };
@@ -317,7 +318,7 @@ impl SqliteStore {
             forge: r.try_get("forge")?,
             host: r.try_get("host")?,
             repo: r.try_get("repo")?,
-            commit_sha: Some(commit_sha.to_string()),
+            commit_sha: r.try_get("commit_sha")?,
             state: r.try_get("state")?,
             created_at: ts::dec(r.try_get("created_at")?)?,
             updated_at: now,
