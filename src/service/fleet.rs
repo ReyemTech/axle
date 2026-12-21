@@ -143,14 +143,16 @@ pub async fn holding_run(store: &dyn Store, task: &Task) -> Result<Option<FleetR
         .fleet_runs(&crate::store::RunFilter {
             task: Some(task.id),
             live_only: false,
+            unsettled: false,
             limit: 50,
         })
         .await?;
     Ok(runs.into_iter().find(|r| r.session_id == Some(session)))
 }
 
-/// Whether an active, online node offers `harness` signed in: an automatic follow-up run is
-/// queued only then (a draining, removed, offline or signed-out node would leave it waiting).
+/// Whether an active, online node offers `harness` signed in at an accepted version (the
+/// claim's own gate): an automatic follow-up run is queued only then (a draining, removed,
+/// offline, signed-out or outdated node would leave it waiting).
 pub async fn harness_offered(
     store: &dyn Store,
     harness: &str,
@@ -159,9 +161,9 @@ pub async fn harness_offered(
     Ok(store.fleet_nodes().await?.iter().any(|n| {
         n.status == crate::store::NodeStatus::Active
             && n.online(now)
-            && n.harnesses
-                .iter()
-                .any(|h| h.name == harness && h.signed_in())
+            && n.harnesses.iter().any(|h| {
+                h.name == harness && h.signed_in() && wire::version_accepted(&h.name, &h.version)
+            })
     }))
 }
 

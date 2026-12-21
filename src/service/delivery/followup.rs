@@ -759,9 +759,26 @@ impl DeliveryService {
         {
             return Ok(());
         }
+        // The subtask path's recovery first: a round whose subtask creation is under way (a
+        // fresh creation claim) or left a subtask it never recorded stays on that path, which
+        // waits for or adopts it, so the fleet never takes a round that already has a subtask.
+        let now = self.clock.now();
+        let mut subtask_path: Vec<(String, String)> = Vec::new();
+        for m in pending.iter().filter(|m| of_pending(m)) {
+            if fresh_claim(marks, m, now) || self.unrecorded_subtask(task, key, m).await?.is_some()
+            {
+                subtask_path.push((m.rule.clone(), m.head_sha.clone()));
+            }
+        }
+        let of_fleet = |m: &EngineMark| {
+            of_pending(m)
+                && !subtask_path
+                    .iter()
+                    .any(|(r, h)| *r == m.rule && *h == m.head_sha)
+        };
         let mut rounds: Vec<EngineMark> = pending
             .iter()
-            .filter(|m| of_pending(m))
+            .filter(|m| of_fleet(m))
             .map(|m| (*m).clone())
             .collect();
         for kind in wanted.iter().copied().filter(|k| fleet(*k)) {
@@ -774,7 +791,7 @@ impl DeliveryService {
             }
         }
         wanted.retain(|k| !fleet(*k));
-        pending.retain(|m| !of_pending(m));
+        pending.retain(|m| !of_fleet(m));
         if holder.status.is_live() {
             return Ok(());
         }
@@ -862,6 +879,7 @@ impl DeliveryService {
             .fleet_runs(&crate::store::RunFilter {
                 task: Some(task.id),
                 live_only: true,
+                unsettled: false,
                 limit: 1,
             })
             .await?;

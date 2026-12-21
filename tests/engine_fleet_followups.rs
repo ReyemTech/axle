@@ -150,13 +150,24 @@ async fn node(store: &dyn Store, clock: &TestClock, name: &str, capacity: u32) -
 
 /// The node's heartbeat: `claude-code` signed in, no runs reported.
 async fn beat(store: &dyn Store, node: &FleetNode, capacity: u32, now: OffsetDateTime) {
+    beat_at(store, node, capacity, now, "9.9.9").await;
+}
+
+/// `beat`, reporting `claude-code` at `version`.
+async fn beat_at(
+    store: &dyn Store,
+    node: &FleetNode,
+    capacity: u32,
+    now: OffsetDateTime,
+    version: &str,
+) {
     store
         .fleet_heartbeat(
             node.id,
             &HeartbeatReport {
                 harnesses: vec![HarnessOffer {
                     name: "claude-code".into(),
-                    version: "9.9.9".into(),
+                    version: version.into(),
                     login: "ok".into(),
                 }],
                 capacity,
@@ -289,6 +300,7 @@ impl Fx {
                     branch: Some("feat/x".into()),
                     head_sha: None,
                     error: None,
+                    log_tail: None,
                     auth_failed: false,
                     now: self.clock.now(),
                 },
@@ -303,6 +315,7 @@ impl Fx {
             .fleet_runs(&RunFilter {
                 task: Some(self.task.id),
                 live_only: false,
+                unsettled: false,
                 limit: 50,
             })
             .await
@@ -518,6 +531,7 @@ store_matrix!(
                     branch: None,
                     head_sha: None,
                     error: None,
+                    log_tail: None,
                     auth_failed: false,
                     now: f.clock.now(),
                 },
@@ -554,3 +568,77 @@ async fn queue_run(store: &dyn Store, clock: &TestClock, task: &Task) -> FleetRu
         .unwrap()
         .expect("queued")
 }
+
+store_matrix!(
+    an_outdated_harness_is_no_eligible_node,
+    |store| async move {
+        let f = fx(store, 1).await;
+        f.project_failing().await;
+        f.tasks
+            .record_push(&f.harness, "/w/x", "feat/x", HEAD, false, false, None, None)
+            .await
+            .unwrap();
+        f.end_run().await;
+        f.clock.advance(Duration::minutes(30));
+        // The only node is online and signed in, but below `MIN_VERSIONS`: it could never
+        // claim the run, so the round takes the subtask path.
+        beat_at(&*f.store, &f.node, 1, f.clock.now(), "1.0.0").await;
+        f.project_failing().await;
+        assert!(
+            f.followup_runs().await.is_empty(),
+            "no run an outdated node cannot claim"
+        );
+        let round = f.round().await;
+        assert!(round["run"].is_null());
+        assert!(
+            round["task"].is_string(),
+            "the follow-up subtask, as without a fleet"
+        );
+    }
+);
+
+store_matrix!(
+    a_round_with_an_unrecorded_subtask_stays_on_the_subtask_path,
+    |store| async move {
+        let f = fx(store, 1).await;
+        // The round opens while the run is live and waits for it.
+        f.project_failing().await;
+        f.tasks
+            .record_push(&f.harness, "/w/x", "feat/x", HEAD, false, false, None, None)
+            .await
+            .unwrap();
+        f.end_run().await;
+        f.clock.advance(Duration::minutes(30));
+        // An earlier pass created the round's subtask, then died before recording it.
+        let k = failing().key();
+        let tag = format!(
+            "Axle follow-up round: {}/{}#{} pr_followup:ci round:1",
+            k.host, k.repo_path, k.number
+        );
+        let sub = f
+            .tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: f.task.project_id,
+                    parent_id: Some(f.task.id),
+                    title: "Fix CI on PR #9".into(),
+                    body: format!("Fix CI.\n\n{tag}"),
+                    requires_plan: Some(false),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        // An eligible node is back: the round still adopts its subtask, not a fleet run.
+        beat(&*f.store, &f.node, 1, f.clock.now()).await;
+        f.project_failing().await;
+        assert!(
+            f.followup_runs().await.is_empty(),
+            "no fleet run for a round with a subtask"
+        );
+        let round = f.round().await;
+        assert!(round["run"].is_null());
+        assert_eq!(round["task"].as_str(), Some(sub.id.to_string().as_str()));
+    }
+);
