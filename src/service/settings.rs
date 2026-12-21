@@ -53,7 +53,11 @@ pub async fn effective(
         None => None,
     };
     let files = file_layers(&store.live_config_snapshots().await?, survivor);
-    Ok(Effective::resolve_layers(&user, rows.as_deref(), &files))
+    let mut effective = Effective::resolve_layers(&user, rows.as_deref(), &files);
+    if let Some(project) = survivor {
+        crate::service::registry::packs::add_presets(store, project, &mut effective).await?;
+    }
+    Ok(effective)
 }
 
 /// Refuses a write to a key the workspace repo locks.

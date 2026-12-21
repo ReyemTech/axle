@@ -23,7 +23,7 @@ axl registry remove acme/axle-extensions
   and stores that commit with the subscription; `refresh` resolves the same revision again.
 - **Adding installs nothing.** Entries are labelled *untrusted · from owner/repo*. An
   approval applies only to the selected project and the reviewed version and checksum.
-- **Checksums.** Axle computes a checksum for each entry from its fields (the key order in
+- **Checksums.** Axle computes a checksum for each entry from its fields and any referenced pack file (the key order in
   the file does not matter); the index does not carry one. A published version never
   changes: a read in which an entry's name and version match any earlier read of the
   registry (the last 200) but its checksum differs is refused, even if that version was
@@ -66,7 +66,7 @@ An index is refused whole, with every problem listed, when:
 - a `name` is not `<owner>.<name>` in lower case (letters, digits, `-`, `_`), or appears
   twice;
 - a `version` is missing, or a `kind` is not one of `tier-preset`, `settings`, `prices`,
-  `check-rules`, `instructions`, `rule`, `fact`, `action`, `mcp-tool`, `event-sink`,
+  `check-rules`, `rule`, `fact`, `action`, `mcp-tool`, `event-sink`,
   `task-source`, `link`, `source`;
 - a permission is not one of `pr.read_meta`, `pr.read_files`, `pr.read_diff`, `pr.comment`,
   `pr.label`, `task.note` or `net:<host>` (one exact host, no wildcard, no port);
@@ -77,6 +77,76 @@ An index is refused whole, with every problem listed, when:
 
 Other fields (`set`, `when`, `action`, `events`, `needs`, …) are kept with the entry as
 written and count toward the checksum.
+
+## Project packs
+
+Select a project in **Engine → Registry**, expand the entry and inspect its checksum
+and content. Subscription and refresh only read the files. Approve a version for each
+project that should use it. A change to any byte of a pack file requires a new entry
+version, even when the index still names the same file. A newly published version
+needs fresh approval. Prices and presets contribute only while the registry and the
+exact reviewed entry are active.
+
+A settings pack uses the inline `set` table shown above. The other packs name a
+repository file with `file`. For example, add these entries to the index.
+
+```toml
+[[extension]]
+name = "acme.strict"
+kind = "tier-preset"
+version = "1"
+file = "packs/strict.toml"
+
+[[extension]]
+name = "acme.rates"
+kind = "prices"
+version = "1"
+file = "packs/rates.toml"
+
+[[extension]]
+name = "acme.lint"
+kind = "check-rules"
+version = "1"
+file = "packs/checks.toml"
+```
+
+Axle reads up to 32 pack files at the index commit through the same forge client.
+Use relative paths containing letters, digits, slashes, dots, underscores or hyphens.
+Files must contain UTF-8 text and fit in 65,536 bytes.
+
+- **Settings.** The Registry tab shows each current and proposed value. Approval alone
+  changes no settings. Select **Confirm gated changes** when any key is gated, then
+  **Apply reviewed changes**. If a value changes before submission, review the refreshed
+  diff. All keys must be project settings allowed in config files. Unknown keys,
+  credentials and owner-only settings invalidate the pack. Workspace locks and
+  standing-job checks still apply. Applied overrides stay in Settings when you switch
+  off the pack. Reset them there to inherit again.
+- **Tier presets.** Use the built-in preset TOML format, for example the file below.
+  Confirm and apply it like a gated setting. The second part of the entry name supplies
+  the key, here `custom:strict`. Select it in that project's auto-merge risk tiers.
+  The preset adds to that project's view of the owner's catalog. An existing name, a
+  workspace lock or a total above 50 prevents the addition. A file's display name
+  and auto-detection hints do not select it for the project.
+- **Prices.** Use the [price file format](configuration.md#prices) with a version and
+  at least one model. The approved file overrides the server's table by model ID for
+  this project. New reports use these rates. Run `axl usage reprice` to recalculate
+  historical costs using each record's project.
+- **Check rules.** Approval creates one task per project and reviewed version, even
+  when you click twice. Its body quotes the file as untrusted data and asks for a
+  pull request that a human merges. The quoted body must fit in 65,536 bytes. Axle
+  never writes these files into your checkout. If a config file proposes enabling
+  these rules, approve the entry in the project's Registry tab first.
+
+```toml
+# packs/strict.toml
+name = "Strict"
+description = "Only documentation changes are low risk."
+high = [".github/**"]
+low = ["docs/**/*.md"]
+default = "high"
+```
+
+Use Skills sources for shared instructions. The registry rejects the `instructions` kind.
 
 ## The egress guard
 
@@ -109,7 +179,7 @@ The owner routes behind `axl registry`. They take the admin secret
 | `POST /v1/admin/registry/refresh` | `{"repo": "owner/repo"}` | Read again at the stored revision |
 | `POST /v1/admin/registry/disable` | `{"repo": "owner/repo"}` | Kill switch |
 | `POST /v1/admin/registry/remove` | `{"repo": "owner/repo"}` | Unsubscribe |
-| `POST /v1/admin/registry/approval` | `{"project_id": "…", "registry_id": "…", "name": "…", "version": "…", "mode": "shadow"}` | Approve the current manifest entry for one project |
+| `POST /v1/admin/registry/approval` | `{"project_id": "…", "registry_id": "…", "name": "…", "version": "…", "mode": "shadow"}` | Approve the current manifest entry for one project. For packs include the reviewed `checksum`. Apply settings and presets separately in the Registry tab. |
 | `POST /v1/admin/registry/extension-state` | project, registry, name, version and `state` | Enable or disable an approved entry |
 | `GET /v1/admin/registry/audit` | | The latest 200 registry audit records |
 

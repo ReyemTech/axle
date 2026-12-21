@@ -332,6 +332,10 @@ group adds one, clearing a name removes it), and the risk-tiers row can test a p
 the merged tiers and list what each chosen preset covers; see
 [Lists of globs](web-ui.md#lists-of-globs).
 
+An approved [registry preset](extensions.md#project-packs) can add a custom preset to
+one project's view without changing the shared catalog. It counts toward the same
+50-preset limit.
+
 ### Settings from config files
 
 Settings can also come from two files in git, read at a merged commit of the default branch
@@ -606,6 +610,9 @@ changes Claude Code's `crossSessionInbound` setting; see
 [Claude Code: waking an idle session](harnesses/claude-code.md#waking-an-idle-session).
 
 ### Prices
+
+A project may also approve a [registry price pack](extensions.md#project-packs). It
+uses the file format below and overlays the server's table for that project only.
 
 The server prices each reported usage record at API rates, in USD per million tokens, from a
 built-in table (version printed at start: `axl: prices: 2026-11-28, N models`). A model the

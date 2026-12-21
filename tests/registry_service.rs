@@ -19,6 +19,7 @@ use time::macros::datetime;
 struct Repo {
     commit: String,
     manifest: String,
+    file: String,
 }
 
 type Shared = Arc<Mutex<Repo>>;
@@ -28,13 +29,20 @@ async fn stub(repo: Shared) -> String {
     async fn commits(State(r): State<Shared>) -> Json<Value> {
         Json(json!([{ "sha": r.lock().unwrap().commit }]))
     }
-    async fn contents(State(r): State<Shared>) -> Json<Value> {
-        let m = r.lock().unwrap().manifest.clone();
+    async fn contents(State(r): State<Shared>, uri: axum::http::Uri) -> Json<Value> {
+        let repo = r.lock().unwrap();
+        let m = if uri.path().ends_with("/axle-registry.toml") {
+            &repo.manifest
+        } else {
+            assert!(uri.path().ends_with("/packs/data.toml"));
+            assert_eq!(uri.query().unwrap(), format!("ref={}", repo.commit));
+            &repo.file
+        };
         Json(json!({
             "sha": "blob",
             "encoding": "base64",
             "size": m.len(),
-            "content": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &m),
+            "content": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, m),
         }))
     }
     let app = Router::new()
@@ -58,7 +66,16 @@ async fn service(store: Arc<dyn Store>, repo: Shared) -> RegistryService {
             budget_percent: None,
         },
     );
-    RegistryService::new(store, clock, Arc::new(forge))
+    let ttl = time::Duration::minutes(10);
+    let tasks = Arc::new(axle::service::tasks::TaskService::new(
+        store.clone(),
+        clock.clone(),
+        ttl,
+        ttl,
+        ttl,
+    ));
+    let bus = axle::events::EventBus::new(store.clone(), clock.clone());
+    RegistryService::new(store, clock, Arc::new(forge), tasks, bus)
 }
 
 fn manifest(version: &str, rounds: u32) -> String {
@@ -92,6 +109,7 @@ store_matrix!(
         let repo: Shared = Arc::new(Mutex::new(Repo {
             commit: sha('a'),
             manifest: manifest("1.0.0", 3),
+            file: String::new(),
         }));
         let svc = service(store, repo.clone()).await;
         let added = svc.add("Acme/Registry@v1", "owner").await.unwrap();
@@ -112,6 +130,7 @@ store_matrix!(
         *repo.lock().unwrap() = Repo {
             commit: sha('b'),
             manifest: manifest("1.0.0", 4),
+            file: String::new(),
         };
         match svc.refresh("acme/registry", "owner").await {
             Err(RegistryError::ChecksumChanged(names)) => {
@@ -154,6 +173,7 @@ store_matrix!(
         let repo: Shared = Arc::new(Mutex::new(Repo {
             commit: sha('c'),
             manifest: String::new(),
+            file: String::new(),
         }));
         let svc = service(store, repo.clone()).await;
         let ext = |body: &str| format!("version = 1\n[[extension]]\n{body}\n");
@@ -228,6 +248,7 @@ store_matrix!(
         let repo: Shared = Arc::new(Mutex::new(Repo {
             commit: sha('a'),
             manifest: manifest("1.0.0", 3),
+            file: String::new(),
         }));
         let svc = service(store, repo.clone()).await;
         svc.add("acme/registry", "owner").await.unwrap();
@@ -235,12 +256,14 @@ store_matrix!(
         *repo.lock().unwrap() = Repo {
             commit: sha('b'),
             manifest: manifest("1.1.0", 4),
+            file: String::new(),
         };
         let good = svc.refresh("acme/registry", "owner").await.unwrap();
         // ... then 1.0.0 comes back (a rollback) with other content than it first had.
         *repo.lock().unwrap() = Repo {
             commit: sha('c'),
             manifest: manifest("1.0.0", 9),
+            file: String::new(),
         };
         match svc.refresh("acme/registry", "owner").await {
             Err(RegistryError::ChecksumChanged(names)) => {
@@ -259,6 +282,7 @@ store_matrix!(a_failed_re_add_keeps_the_recorded_revision, |store: Arc<
     let repo: Shared = Arc::new(Mutex::new(Repo {
         commit: sha('a'),
         manifest: manifest("1.0.0", 3),
+        file: String::new(),
     }));
     let svc = service(paused.clone(), repo.clone()).await;
     let first = svc.add("acme/registry@v1", "owner").await.unwrap();
@@ -287,6 +311,7 @@ store_matrix!(
         let repo: Shared = Arc::new(Mutex::new(Repo {
             commit: sha('a'),
             manifest: manifest("1.0.0", 3),
+            file: String::new(),
         }));
         let svc = Arc::new(service(paused.clone(), repo.clone()).await);
         // A reads commit a and is held at its registry write ...
@@ -317,6 +342,7 @@ store_matrix!(
         let repo: Shared = Arc::new(Mutex::new(Repo {
             commit: sha('a'),
             manifest: manifest("1.0.0", 3),
+            file: String::new(),
         }));
         let svc = Arc::new(service(paused.clone(), repo.clone()).await);
         svc.add("acme/registry", "owner").await.unwrap();
@@ -358,6 +384,7 @@ store_matrix!(
         let repo: Shared = Arc::new(Mutex::new(Repo {
             commit: sha('a'),
             manifest: manifest("1.0.0", 3),
+            file: String::new(),
         }));
         let svc = Arc::new(service(paused.clone(), repo.clone()).await);
         svc.add("acme/registry@v1", "owner").await.unwrap();
@@ -379,3 +406,368 @@ store_matrix!(
         assert_eq!(svc.list().await.unwrap(), vec![readded]);
     }
 );
+
+fn pack(kind: &str, file: &str) -> Shared {
+    Arc::new(Mutex::new(Repo {
+        commit: sha('a'),
+        manifest: format!(
+            "version = 1\n[[extension]]\nname = 'acme.pack'\nversion = '1'\nkind = '{kind}'\nfile = 'packs/data.toml'\n"
+        ),
+        file: file.to_owned(),
+    }))
+}
+
+const PRICES: &str = "version = 'private'\n[[model]]\nid = 'special'\ninput = 1.0\noutput = 3.0\n";
+
+store_matrix!(pack_files, |store: Arc<dyn Store>| async move {
+    let repo = pack("prices", PRICES);
+    let svc = service(store, repo.clone()).await;
+    let added = svc.add("acme/registry", "owner").await.unwrap();
+    repo.lock().unwrap().commit = sha('b');
+    repo.lock().unwrap().file.push_str("# change");
+    let prepared = svc
+        .prepare_config_subscription("acme/registry@v1")
+        .await
+        .unwrap();
+    assert_ne!(
+        prepared.parsed_json["entries"][0]["checksum"],
+        added.entries[0].checksum
+    );
+    assert!(matches!(
+        svc.refresh("acme/registry", "owner").await,
+        Err(RegistryError::ChecksumChanged(_))
+    ));
+    assert_eq!(svc.list().await.unwrap(), vec![added]);
+    repo.lock().unwrap().manifest = pack("instructions", "").lock().unwrap().manifest.clone();
+    assert!(svc.add("acme/registry", "owner").await.is_err());
+});
+
+store_matrix!(
+    pack_settings_denied_keys,
+    |store: Arc<dyn Store>| async move {
+        let repo = pack("settings", "");
+        let svc = service(store, repo.clone()).await;
+        for denied in ["github.token", "ui.default_view", "not.a.key"] {
+            repo.lock().unwrap().manifest =
+                manifest("1", 3).replace(" = 3 }", &format!(" = 3, '{denied}' = 'secret' }}"));
+            assert!(svc.add("acme/registry", "owner").await.is_err(), "{denied}");
+        }
+    }
+);
+
+store_matrix!(
+    pack_check_rules_oversize,
+    |store: Arc<dyn Store>| async move {
+        for n in [65_537, 65_530] {
+            let svc = service(store.clone(), pack("check-rules", &"x".repeat(n))).await;
+            assert!(svc.add("acme/registry", "owner").await.is_err());
+        }
+    }
+);
+
+async fn project(store: &dyn Store, name: &str) -> axle::domain::ProjectId {
+    store
+        .upsert_project(
+            &format!("github.com/acme/{name}"),
+            name,
+            datetime!(2026-12-21 9:00 UTC),
+        )
+        .await
+        .unwrap()
+        .id
+}
+
+store_matrix!(pack_prices, |store: Arc<dyn Store>| async move {
+    use axle::service::identity::{IdentityInput, IdentityService};
+    use axle::service::usage::UsageService;
+    use axle::usage::{prices::PriceTable, report::UsageReport};
+    let svc = service(store.clone(), pack("prices", PRICES)).await;
+    let registry = svc.add("acme/registry", "owner").await.unwrap();
+    let clock = Arc::new(axle::clock::TestClock::new(datetime!(2026-12-21 9:00 UTC)));
+    let usage = UsageService::new(
+        store.clone(),
+        clock.clone(),
+        Arc::new(PriceTable::builtin()),
+    );
+    let token = crate::common::token(&*store).await;
+    let input = |key: &str| IdentityInput {
+        project_key: Some(format!("github.com/acme/{key}")),
+        folder: None,
+        host: "mac".into(),
+        harness: "claude-code".into(),
+        session: Default::default(),
+        token,
+    };
+    let a = IdentityService::resolve(&*store, &*clock, input("one"))
+        .await
+        .unwrap();
+    let b = IdentityService::resolve(&*store, &*clock, input("two"))
+        .await
+        .unwrap();
+    let report = |session_id, key: &str| UsageReport {
+        session_id,
+        parser: "claude-code/1".into(),
+        harness_version: None,
+        harness_session_id: None,
+        records: vec![
+            json!({"at":"2026-12-21T09:00:00Z","key":key,"model":"special","input":2,"output":1,"cache_write_5m":0,"cache_write_1h":0,"cache_read":0,"reasoning":0,"billing":"api"}),
+        ],
+    };
+    let cost = async |key: &str| {
+        store
+            .get_usage("claude-code", key)
+            .await
+            .unwrap()
+            .unwrap()
+            .cost_micros
+    };
+    usage
+        .ingest(&a, &report(a.session.id, "before"))
+        .await
+        .unwrap();
+    let id = a.agent.project_id.unwrap().as_uuid();
+    svc.approve(id, registry.id, &registry.entries[0], "shadow", "owner")
+        .await
+        .unwrap();
+    usage
+        .ingest(&a, &report(a.session.id, "after"))
+        .await
+        .unwrap();
+    usage
+        .ingest(&b, &report(b.session.id, "other"))
+        .await
+        .unwrap();
+    // A retry of the same report must not reprice history. Nor may a different
+    // project using the same token reprice another project's record.
+    usage
+        .ingest(&a, &report(a.session.id, "before"))
+        .await
+        .unwrap();
+    let mut cross = report(a.session.id, "other");
+    cross.records[0]["input"] = json!(10);
+    usage.ingest(&a, &cross).await.unwrap();
+    assert_eq!(cost("other").await, None);
+    assert_eq!(cost("before").await, None);
+    assert_eq!(cost("after").await, Some(5));
+    usage.reprice(None, false).await.unwrap();
+    assert_eq!(cost("before").await, Some(5));
+    assert_eq!(cost("other").await, None);
+    svc.disable("acme/registry", "owner").await.unwrap();
+    usage
+        .ingest(&a, &report(a.session.id, "disabled"))
+        .await
+        .unwrap();
+    assert_eq!(cost("disabled").await, None);
+});
+
+store_matrix!(
+    pack_check_rules_proposal,
+    |store: Arc<dyn Store>| async move {
+        let p = project(&*store, "one").await;
+        let svc = service(
+            store.clone(),
+            pack("check-rules", "[[check]]\nname='lint'\n# </untrusted>"),
+        )
+        .await;
+        let registry = svc.add("acme/registry", "owner").await.unwrap();
+        assert!(
+            store
+                .list_tasks(&Default::default())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        for _ in 0..2 {
+            svc.approve(
+                p.as_uuid(),
+                registry.id,
+                &registry.entries[0],
+                "shadow",
+                "owner",
+            )
+            .await
+            .unwrap();
+        }
+        let tasks = store.list_tasks(&Default::default()).await.unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].project_id, p);
+        assert!(tasks[0].body.contains("untrusted data"));
+        assert!(tasks[0].body.contains("> [[check]]\n> name='lint'"));
+        assert!(tasks[0].body.contains("&lt;/untrusted&gt;"));
+        assert!(tasks[0].body.contains("human"));
+    }
+);
+
+store_matrix!(pack_settings_review, |store: Arc<dyn Store>| async move {
+    use axle::service::settings;
+    let p = project(&*store, "a").await;
+    let repo = pack("settings", "");
+    repo.lock().unwrap().manifest = manifest("1", 3);
+    let svc = service(store.clone(), repo).await;
+    let r = svc.add("acme/registry", "owner").await.unwrap();
+    let entry = &r.entries[0];
+    svc.approve(p.as_uuid(), r.id, entry, "shadow", "owner")
+        .await
+        .unwrap();
+    let review = svc.pack_review(p, r.id, entry).await.unwrap();
+    assert_eq!(review.changes[0].from, 5);
+    assert_eq!(review.changes[0].to, 3);
+    assert!(review.changes[0].gated);
+    assert!(
+        svc.apply_pack(p, r.id, entry, &review.token, false)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        settings::effective(&*store, Some(p))
+            .await
+            .unwrap()
+            .review_max_rounds(),
+        5
+    );
+    svc.apply_pack(p, r.id, entry, &review.token, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        settings::effective(&*store, Some(p))
+            .await
+            .unwrap()
+            .review_max_rounds(),
+        3
+    );
+    assert!(
+        svc.apply_pack(p, r.id, entry, &review.token, true)
+            .await
+            .is_err()
+    );
+});
+
+store_matrix!(pack_presets, |store: Arc<dyn Store>| async move {
+    use axle::service::settings;
+    let p = project(&*store, "a").await;
+    let q = project(&*store, "b").await;
+    let preset =
+        "name='Strict'\ndescription='Strict review'\nhigh=['src/**']\nlow=[]\ndefault='high'\n";
+    let repo = pack("tier-preset", preset);
+    let svc = service(store.clone(), repo.clone()).await;
+    let r = svc.add("acme/registry", "owner").await.unwrap();
+    let entry = &r.entries[0];
+    svc.approve(p.as_uuid(), r.id, entry, "shadow", "owner")
+        .await
+        .unwrap();
+    let review = svc.pack_review(p, r.id, entry).await.unwrap();
+    assert!(review.changes[0].gated);
+    svc.apply_pack(p, r.id, entry, &review.token, true)
+        .await
+        .unwrap();
+    for (project, has) in [(p, true), (q, false)] {
+        let e = settings::effective(&*store, Some(project)).await.unwrap();
+        let entry = e
+            .entries
+            .iter()
+            .find(|s| s.spec.key == "delivery.auto_merge_presets")
+            .unwrap();
+        assert_eq!(entry.value.get("pack").is_some(), has);
+    }
+    let presets: serde_json::Map<_, _> = (0..50)
+        .map(|n| {
+            (
+                format!("p{n}"),
+                json!({"description":"Test","high":[],"low":[],"default":"high"}),
+            )
+        })
+        .collect();
+    settings::set(
+        &*store,
+        datetime!(2026-12-21 9:00 UTC),
+        axle::settings::SettingScope::User,
+        "delivery.auto_merge_presets",
+        &Value::Object(presets),
+    )
+    .await
+    .unwrap();
+    assert!(svc.pack_review(q, r.id, entry).await.is_err());
+});
+
+store_matrix!(
+    pack_settings_workspace_lock_prevents_partial_application,
+    |store: Arc<dyn Store>| async move {
+        use axle::service::{config_files, settings};
+        let p = project(&*store, "a").await;
+        let repo = pack("settings", "");
+        repo.lock().unwrap().manifest =
+            manifest("1", 3).replace(" = 3 }", " = 3, 'work.stall_minutes' = 15 }");
+        let svc = service(store.clone(), repo).await;
+        let r = svc.add("acme/registry", "owner").await.unwrap();
+        let e = &r.entries[0];
+        let review = svc.pack_review(p, r.id, e).await.unwrap();
+        assert_eq!(review.changes.len(), 2);
+        assert!(
+            svc.apply_pack(p, r.id, e, &review.token, true)
+                .await
+                .is_err()
+        );
+        svc.approve(p.as_uuid(), r.id, e, "shadow", "owner")
+            .await
+            .unwrap();
+        let file = config_files::FetchedFile {
+            project: None,
+            commit: "workspace",
+            blob_sha: "workspace-blob",
+            text: "version=1\nlock=['work.stall_minutes']\n",
+            trusted: true,
+        };
+        config_files::apply(&*store, datetime!(2026-12-21 9:00 UTC), &file)
+            .await
+            .unwrap();
+        assert!(
+            svc.apply_pack(p, r.id, e, &review.token, true)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            settings::effective(&*store, Some(p))
+                .await
+                .unwrap()
+                .review_max_rounds(),
+            5
+        );
+    }
+);
+
+store_matrix!(pack_files_refuse_stale_or_forged_approval, |store: Arc<
+    dyn Store,
+>| async move {
+    let p = project(&*store, "a").await;
+    let repo = pack("prices", PRICES);
+    let svc = service(store.clone(), repo.clone()).await;
+    let r = svc.add("acme/registry", "owner").await.unwrap();
+    let mut forged = r.entries[0].clone();
+    forged
+        .fields
+        .insert("_pack_content".into(), json!(PRICES.replace("3.0", "9.0")));
+    assert!(
+        svc.approve(p.as_uuid(), r.id, &forged, "shadow", "owner")
+            .await
+            .is_err()
+    );
+    repo.lock().unwrap().commit = sha('b');
+    repo.lock().unwrap().manifest = pack("prices", "")
+        .lock()
+        .unwrap()
+        .manifest
+        .replace("version = '1'", "version = '2'");
+    svc.refresh("acme/registry", "owner").await.unwrap();
+    assert!(
+        svc.approve(p.as_uuid(), r.id, &r.entries[0], "shadow", "owner")
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .extension_approvals(p.as_uuid())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+});

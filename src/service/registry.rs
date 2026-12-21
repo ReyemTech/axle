@@ -33,12 +33,13 @@ pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 /// The most entries one index may list.
 pub const MAX_ENTRIES: usize = 500;
 
+pub mod packs;
+
 const KINDS: &[&str] = &[
     "tier-preset",
     "settings",
     "prices",
     "check-rules",
-    "instructions",
     "rule",
     "fact",
     "action",
@@ -275,8 +276,7 @@ pub fn parse_index(bytes: &[u8]) -> Result<Vec<Entry>, RegistryError> {
         {
             fail("a link needs an https source");
         }
-        // shortcut: the checksum covers the entry's own fields; files an entry names in the
-        // repo join it when packs (step 9) define that field.
+        // read_entries adds any pack file at this exact commit.
         let checksum = format!("sha256:{}", sha256_hex(json.to_string().as_bytes()));
         let mut fields = json.as_object().cloned().unwrap_or_default();
         for k in [
@@ -321,14 +321,24 @@ pub struct RegistryService {
     store: Arc<dyn Store>,
     clock: Arc<dyn Clock>,
     forge: Arc<GithubForge>,
+    tasks: Arc<crate::service::tasks::TaskService>,
+    bus: crate::events::EventBus,
 }
 
 impl RegistryService {
-    pub fn new(store: Arc<dyn Store>, clock: Arc<dyn Clock>, forge: Arc<GithubForge>) -> Self {
+    pub fn new(
+        store: Arc<dyn Store>,
+        clock: Arc<dyn Clock>,
+        forge: Arc<GithubForge>,
+        tasks: Arc<crate::service::tasks::TaskService>,
+        bus: crate::events::EventBus,
+    ) -> Self {
         Self {
             store,
             clock,
             forge,
+            tasks,
+            bus,
         }
     }
 
@@ -428,7 +438,7 @@ impl RegistryService {
             .read_file_at(&repo, &commit, MANIFEST, MAX_MANIFEST_BYTES)
             .await?;
         let parsed = Parsed {
-            entries: parse_index(&file.bytes)?,
+            entries: self.read_entries(&repo, &commit, &file.bytes).await?,
         };
         let now = self.clock.now();
         Ok(RegistryReadWrite {
@@ -489,7 +499,7 @@ impl RegistryService {
                 .forge
                 .read_file_at(repo, &commit, MANIFEST, MAX_MANIFEST_BYTES)
                 .await?;
-            let entries = parse_index(&file.bytes)?;
+            let entries = self.read_entries(repo, &commit, &file.bytes).await?;
             Ok::<_, RegistryError>((commit, file, entries))
         };
         let (commit, file, entries) = match read.await {
@@ -587,6 +597,17 @@ impl RegistryService {
                 "approval mode must be shadow or live".into(),
             ));
         }
+        if entry.is_pack() {
+            let r = self.current_pack(registry_id, entry).await?;
+            if entry.has_settings() && mode != "shadow" {
+                return Err(RegistryError::BadSpec(
+                    "Review settings in the Registry tab before applying.".into(),
+                ));
+            }
+            if entry.kind == "check-rules" {
+                self.propose_rules(project_id.into(), &r, entry).await?;
+            }
+        }
         self.store
             .put_extension_approval(&ExtensionApprovalWrite {
                 project_id,
@@ -626,6 +647,24 @@ impl RegistryService {
             .into_iter()
             .find(|a| a.registry_id == registry_id && a.name == name && a.version == version)
             .ok_or_else(|| RegistryError::NotFound(name.to_string()))?;
+        if state == "enabled" {
+            let list = self.list().await?;
+            let entry = list
+                .iter()
+                .find(|r| r.id == registry_id && r.state == "active")
+                .and_then(|r| {
+                    r.entries.iter().find(|e| {
+                        e.name == name && e.version == version && e.checksum == old.checksum
+                    })
+                })
+                .ok_or_else(|| {
+                    RegistryError::BadSpec("Review this extension again before enabling.".into())
+                })?;
+            if entry.kind == "check-rules" {
+                let r = self.current_pack(registry_id, entry).await?;
+                self.propose_rules(project_id.into(), &r, entry).await?;
+            }
+        }
         self.store
             .put_extension_approval(&ExtensionApprovalWrite {
                 project_id,

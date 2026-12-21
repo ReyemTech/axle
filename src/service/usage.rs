@@ -98,6 +98,12 @@ impl UsageService {
             }
         }
         if !records.is_empty() {
+            let prices = crate::service::registry::packs::prices(
+                &*self.store,
+                r.agent.project_id,
+                &self.prices,
+            )
+            .await?;
             let written = self
                 .store
                 .insert_usage(
@@ -110,7 +116,7 @@ impl UsageService {
                         records: &records,
                         now,
                     },
-                    &*self.prices,
+                    &*prices,
                 )
                 .await?;
             outcome.accepted = written.inserted;
@@ -156,6 +162,7 @@ impl UsageService {
         unpriced_only: bool,
     ) -> StoreResult<Repriced> {
         let mut out = Repriced::default();
+        let mut tables = std::collections::HashMap::new();
         let mut after = None;
         loop {
             let page = self
@@ -164,12 +171,24 @@ impl UsageService {
                 .await?;
             let Some(last) = page.last() else { break };
             after = Some(last.id);
+            for row in &page {
+                if let std::collections::hash_map::Entry::Vacant(v) = tables.entry(row.project) {
+                    v.insert(
+                        crate::service::registry::packs::prices(
+                            &*self.store,
+                            row.project,
+                            &self.prices,
+                        )
+                        .await?,
+                    );
+                }
+            }
             let costs: Vec<_> = page
                 .iter()
                 .map(|r| {
                     (
                         r.id,
-                        self.prices.price(&r.model, r.speed.as_deref(), &r.counts),
+                        tables[&r.project].price(&r.model, r.speed.as_deref(), &r.counts),
                     )
                 })
                 .collect();

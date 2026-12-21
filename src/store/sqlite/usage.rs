@@ -178,6 +178,13 @@ impl SqliteStore {
                      reasoning_tokens = MAX(usage_records.reasoning_tokens,
                                             excluded.reasoning_tokens)
                  WHERE usage_records.token_id = excluded.token_id
+                   AND usage_records.project_id IS excluded.project_id
+                   AND (usage_records.input_tokens < excluded.input_tokens
+                     OR usage_records.output_tokens < excluded.output_tokens
+                     OR usage_records.cache_write_5m_tokens < excluded.cache_write_5m_tokens
+                     OR usage_records.cache_write_1h_tokens < excluded.cache_write_1h_tokens
+                     OR usage_records.cache_read_tokens < excluded.cache_read_tokens
+                     OR usage_records.reasoning_tokens < excluded.reasoning_tokens)
                  RETURNING id, model, speed, input_tokens, output_tokens, cache_write_5m_tokens,
                            cache_write_1h_tokens, cache_read_tokens, reasoning_tokens",
             )
@@ -206,7 +213,8 @@ impl SqliteStore {
             .bind(ts::enc(batch.now))
             .fetch_optional(&mut *tx)
             .await?;
-            // No row: another token already holds this key. Its counts are not ours to merge.
+            // No row: another token/project owns this key or no counts grew.
+            // A retry with the same counts must not silently reprice history.
             let Some(row) = row else {
                 written.duplicate += 1;
                 continue;
@@ -377,7 +385,7 @@ impl SqliteStore {
     ) -> StoreResult<Vec<RepriceRow>> {
         let in_scope = self.db.scope();
         sqlx::query(
-            "SELECT id, model, speed, input_tokens, output_tokens, cache_write_5m_tokens,
+            "SELECT id, project_id, model, speed, input_tokens, output_tokens, cache_write_5m_tokens,
                     cache_write_1h_tokens, cache_read_tokens, reasoning_tokens
              FROM usage_records
              WHERE scope_id = ?1 AND (?2 IS NULL OR occurred_at >= ?2)
@@ -395,6 +403,7 @@ impl SqliteStore {
         .iter()
         .map(|r| {
             Ok(RepriceRow {
+                project: opt_uuid(r,"project_id")?,
                 id: uuid_of(r.try_get("id")?)?,
                 model: r.try_get("model")?,
                 speed: r.try_get("speed")?,

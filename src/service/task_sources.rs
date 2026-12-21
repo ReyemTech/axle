@@ -117,7 +117,7 @@ pub(crate) fn route_to_job(
     source_ref.standing_job_id = Some(job.id);
 }
 
-fn escape_source_text(text: &str) -> String {
+pub(crate) fn escape_source_text(text: &str) -> String {
     text.lines()
         .map(|line| {
             let escaped = line

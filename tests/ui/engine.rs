@@ -2063,3 +2063,94 @@ async fn engine_activity_lists_dependency_notices() {
         .await;
     assert!(select_texts(&page, "table.engine-notices").is_empty());
 }
+
+#[tokio::test]
+async fn registry_pack_shows_diff_and_requires_gated_confirmation() {
+    use axle::store::{ConfigSnapshotWrite, ExtensionRegistryWrite};
+    let app = app().await;
+    let cookie = app.login().await;
+    let p = app
+        .agent("github.com/acme/infra", "mac", "claude-code")
+        .await
+        .agent
+        .project_id
+        .unwrap();
+    let csrf = csrf_for(&app, &cookie).await;
+    let (_, cookies) = super::nav::post_cookies(
+        &app,
+        "/ui/scope",
+        &cookie,
+        &form(&csrf, &[("project", &p.to_string())]),
+        "http://localhost/ui/engine/registry",
+    )
+    .await;
+    let cookie = format!("{cookie}; {}", super::nav::scope_pair(&cookies));
+    let id = uuid::Uuid::new_v4();
+    let commit = "a".repeat(40);
+    app.state
+        .store
+        .put_extension_registry(&ExtensionRegistryWrite {
+            id,
+            forge: "github".into(),
+            host: "github.com".into(),
+            repo: "acme/packs".into(),
+            commit_sha: Some(commit.clone()),
+            rev: None,
+            state: "active".into(),
+            now: NOW,
+        })
+        .await
+        .unwrap();
+    let entries = axle::service::registry::parse_index(b"version=1\n[[extension]]\nname='acme.review'\nversion='1'\nkind='settings'\nset={'review.max_rounds'=3}").unwrap();
+    app.state
+        .store
+        .put_config_snapshot(&ConfigSnapshotWrite {
+            id: uuid::Uuid::new_v4(),
+            project_id: None,
+            source_id: Some(id),
+            commit_sha: commit,
+            path: "axle-registry.toml".into(),
+            blob_sha: None,
+            parsed_json: Some(serde_json::json!({"entries":entries})),
+            errors: serde_json::json!([]),
+            state: "valid".into(),
+            created_at: NOW,
+        })
+        .await
+        .unwrap();
+    let reg = id.to_string();
+    let project = p.to_string();
+    let mut fields = vec![
+        ("registry_id", reg.as_str()),
+        ("name", "acme.review"),
+        ("version", "1"),
+        ("checksum", entries[0].checksum.as_str()),
+        ("project", project.as_str()),
+    ];
+    let path = "/ui/engine/registry/approve";
+    let post = app
+        .post_form(path, Some(&cookie), &form(&csrf, &fields))
+        .await;
+    assert_eq!(post.status, StatusCode::SEE_OTHER, "{}", post.body);
+    let page = app.get("/ui/engine/registry", Some(&cookie)).await;
+    assert!(page.body.contains("review.max_rounds"));
+    assert!(page.body.contains("Confirm gated changes"));
+    let tokens = page.attrs("input[name=pack_review]", "value");
+    fields.push(("pack_review", &tokens[0]));
+    let denied = app
+        .post_form(path, Some(&cookie), &form(&csrf, &fields))
+        .await;
+    assert!(denied.status.is_client_error(), "{}", denied.body);
+    fields.push(("confirm_gated", "true"));
+    let accepted = app
+        .post_form(path, Some(&cookie), &form(&csrf, &fields))
+        .await;
+    assert_eq!(accepted.status, StatusCode::SEE_OTHER, "{}", accepted.body);
+    assert_eq!(
+        axle::service::settings::effective(&*app.state.store, Some(p))
+            .await
+            .unwrap()
+            .review_max_rounds(),
+        3
+    );
+}
