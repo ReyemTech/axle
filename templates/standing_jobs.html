@@ -41,6 +41,16 @@
     </div>
     <form method="post" action="/ui/projects/{{ project_id }}/jobs/{{ j.id }}/enabled">{% call ui::csrf(token) %}{% endcall %}<input type="hidden" name="enabled" value="{% if j.enabled %}off{% else %}on{% endif %}"><button type="submit" class="secondary">{% if j.enabled %}Disable{% else %}Enable{% endif %}<span class="visually-hidden"> {{ j.name }}</span></button></form>
     {% if !j.instructions.is_empty() %}<p class="job-instructions">{{ j.instructions }}</p>{% endif %}
+    <div class="job-schedules">
+      <span class="muted">Schedules:</span>
+      {% if j.schedules.is_empty() %}<span class="muted">No schedules</span>{% else %}
+      <ul>
+        {% for s in j.schedules %}
+        <li class="job-schedule"><span class="row-title">{{ s.name }}</span> <span>{{ s.cadence }}</span> <span class="muted">{{ s.next }}</span> <a href="/ui/settings?scope={{ project_id }}#setting-work.schedules">Edit in settings<span class="visually-hidden"> ({{ s.name }})</span></a></li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+    </div>
     <details class="compose job-edit"{% if j.form.open %} open{% endif %}>
       <summary>Edit<span class="visually-hidden"> {{ j.name }}</span></summary>
       {% call job_form(j.form, token, project_id) %}{% endcall %}

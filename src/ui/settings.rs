@@ -1675,7 +1675,7 @@ fn posted_when(form: &HashMap<String, String>, key: &str, i: usize) -> String {
 }
 
 /// The "Next run" line for `when` from `now` (local), and whether it is a refusal instead.
-fn next_run(when: &str, now: time::OffsetDateTime) -> (String, bool) {
+pub(super) fn next_run(when: &str, now: time::OffsetDateTime) -> (String, bool) {
     let when = match crate::schedule::When::parse(when) {
         Ok(w) => w,
         Err(why) => return (format!("Not valid, not saved: {why}"), true),

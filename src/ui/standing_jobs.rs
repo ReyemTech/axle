@@ -52,7 +52,52 @@ struct JobRow {
     /// The attached sources' labels.
     sources: Vec<String>,
     instructions: String,
+    /// The `work.schedules` entries that name this job, by name.
+    schedules: Vec<JobSchedule>,
     form: JobForm,
+}
+
+/// A recurring schedule that names a job, read-only here (edited in settings).
+struct JobSchedule {
+    name: String,
+    /// "Repeats daily 09:00", or "Cron 0 9 * * mon-fri".
+    cadence: String,
+    /// The settings editor's "Next run" line.
+    next: String,
+}
+
+/// The project's `work.schedules` grouped by the job name each names: one settings read
+/// per render, none per job.
+async fn schedules_by_job(
+    state: &AppState,
+    project: &Project,
+) -> UiResult<HashMap<String, Vec<JobSchedule>>> {
+    let effective = crate::service::settings::effective(&*state.store, Some(project.id)).await?;
+    let now = state.clock.local_now();
+    let mut out: HashMap<String, Vec<JobSchedule>> = HashMap::new();
+    let value = effective.get("work.schedules").map(|e| &e.value);
+    for (name, s) in value.and_then(|v| v.as_object()).into_iter().flatten() {
+        let Some(job) = s.get("job").and_then(|j| j.as_str()) else {
+            continue;
+        };
+        let when = s.get("when").and_then(|w| w.as_str()).unwrap_or_default();
+        let preset = matches!(
+            when.split_whitespace()
+                .next()
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("daily" | "weekly" | "monthly")
+        );
+        out.entry(job.to_string()).or_default().push(JobSchedule {
+            name: name.clone(),
+            cadence: format!("{} {when}", if preset { "Repeats" } else { "Cron" }),
+            next: super::settings::next_run(when, now).0,
+        });
+    }
+    for list in out.values_mut() {
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+    Ok(out)
 }
 
 struct JobForm {
@@ -211,6 +256,7 @@ async fn render(
 ) -> UiResult<Response> {
     let jobs = state.store.list_standing_jobs(project.id).await?;
     let sources = state.store.list_standing_job_sources(project.id).await?;
+    let mut schedules = schedules_by_job(state, project).await?;
     let mut agents = project_agents(state, project).await?;
     // A refused save keeps its chosen agent even when the capped list leaves it out (one
     // picked through the server search): a picker always renders its chosen value.
@@ -289,6 +335,7 @@ async fn render(
                 .map(source_label)
                 .collect(),
             instructions: j.instructions.clone(),
+            schedules: schedules.remove(&j.name).unwrap_or_default(),
             form: form(Some(j)),
         })
         .collect::<Vec<_>>();

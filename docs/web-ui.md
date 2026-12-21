@@ -1677,8 +1677,13 @@ permissions; it only says who handles that kind of task and what they are told. 
 a user role.) `/ui/projects/<id>/jobs`, linked as **Standing jobs** from the project's
 page, lists the project's jobs by name, one row each: the
 name, **Enabled** or **Disabled** in words, "Agent: claude-code@mac" (or "No agent
-pinned"), the attached task sources ("Sources: GitHub issues (github.com)", or "none") and
-the standing instructions.
+pinned"), the attached task sources ("Sources: GitHub issues (github.com)", or "none"),
+the standing instructions, and under **Schedules:** the recurring schedules
+(`work.schedules`) that name the job, by name: each line gives the cadence ("Repeats daily
+09:00" for a preset, "Cron 0 6 * * mon" for a cron expression), the **Next run** in the
+server's time zone, as the schedule editor computes it, and an **Edit in settings** link to
+the project's schedules on the [Settings page](#settings). A job no schedule names shows "No
+schedules". The list is read-only; schedules are edited in settings.
 
 - **Edit** opens the job's form in place; **New standing job** under the list is the same
   form, empty. **Name** (unique in the project, at most 80 characters), **Standing
