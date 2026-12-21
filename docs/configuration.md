@@ -423,7 +423,8 @@ again with another repository or branch starts its sync afresh.
   Every hour, and on the engine's reconcile interval while webhooks are unhealthy (a
   PAT-only setup has none), the head is read the same way. `axl config sync` reads it at
   once. A blob that has not changed is a no-op, so a doubled or missed webhook is harmless.
-  A sync that was reading when the repo was re-bound applies nothing.
+  One sync runs at a time per workspace, so an older read never lands after a newer one;
+  a sync that was reading when the repo was re-bound applies nothing.
 - **What is read.** `axle.toml` at that commit and, if present, `axle-registry.toml` beside
   it (checked like a registry index, `docs/extensions.md`). A file that fails any check,
   either of the two, or a missing `axle.toml`, refuses the commit whole: the last good layer

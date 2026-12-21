@@ -26,9 +26,11 @@ use crate::store::{
     ConfigBinding, ConfigBindingWrite, ConfigBlobWrite, ConfigSnapshotWrite, Store, StoreError,
 };
 
-/// How often the leader looks for a pushed commit.
+/// How long one sync may hold the binding before another may take over.
+pub const LEASE: time::Duration = time::Duration::minutes(2);
+/// How often the job looks for a pushed commit.
 pub const POLL: Duration = Duration::from_secs(30);
-/// How often the leader reads the bound branch's head while webhooks are healthy.
+/// How often the job reads the bound branch's head while webhooks are healthy.
 pub const FULL_EVERY: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, thiserror::Error)]
@@ -59,7 +61,8 @@ impl ConfigSyncError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SyncOutcome {
     pub commit: String,
-    /// `unchanged`, `applied`, `refused`, or `superseded` (rebound while it read).
+    /// `unchanged`, `applied`, `refused`, `superseded` (rebound while it read) or `busy`
+    /// (another sync holds the binding; `commit` is empty).
     pub outcome: &'static str,
     /// Changes the sync left waiting for the owner.
     pub pending: usize,
@@ -158,13 +161,23 @@ impl ConfigSyncService {
         })
     }
 
-    /// Reads the bound branch's head now.
+    /// Reads the bound branch's head now. One sync runs at a time per binding (a lease of
+    /// [`LEASE`]), so an older read never lands after a newer one; while another runs, the
+    /// outcome is `busy`.
     pub async fn sync(&self) -> Result<SyncOutcome, ConfigSyncError> {
-        let b = self
-            .store
-            .get_config_binding()
-            .await?
-            .ok_or(ConfigSyncError::NotBound)?;
+        let now = self.clock.now();
+        let Some(b) = self.store.claim_config_sync(now + LEASE, now).await? else {
+            self.store
+                .get_config_binding()
+                .await?
+                .ok_or(ConfigSyncError::NotBound)?;
+            return Ok(SyncOutcome {
+                commit: String::new(),
+                outcome: "busy",
+                pending: 0,
+                errors: Vec::new(),
+            });
+        };
         let head = crate::delivery::github::registry::resolve_commit(
             self.forge.transport(),
             &repo_of(&b)?,

@@ -3033,8 +3033,8 @@ pub trait Store: Send + Sync {
         state: Option<&str>,
         now: OffsetDateTime,
     ) -> StoreResult<Option<ExtensionRegistry>>;
-    /// Binds the scope's workspace config repo, or changes the binding. A new repo or
-    /// branch starts its sync state afresh; the same one keeps it.
+    /// Binds the scope's workspace config repo, or changes the binding, and releases its
+    /// sync lease. A new repo or branch starts its sync state afresh; the same one keeps it.
     async fn put_config_binding(&self, binding: &ConfigBindingWrite) -> StoreResult<ConfigBinding>;
     /// The scope's workspace config repo, if one is bound.
     async fn get_config_binding(&self) -> StoreResult<Option<ConfigBinding>>;
@@ -3047,6 +3047,14 @@ pub trait Store: Send + Sync {
         commit: &str,
         now: OffsetDateTime,
     ) -> StoreResult<bool>;
+    /// Takes the binding's sync lease until `until` when no other sync holds it (its lease
+    /// is unset or ended by `now`): the binding as claimed, else `None` (none bound, or
+    /// busy). `finish_config_sync` and a re-bind release it.
+    async fn claim_config_sync(
+        &self,
+        until: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<ConfigBinding>>;
     /// Records a sync of the binding of repository `repo_id` and `branch`: `synced` (when it read a
     /// commit) and `error` (`None` clears it). The pending commit is cleared only while it is
     /// still `seen`, so a push that lands during the sync stays queued. Whether the binding

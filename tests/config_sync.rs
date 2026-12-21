@@ -184,6 +184,18 @@ store_matrix!(
                 .await
                 .unwrap()
         );
+        // One sync holds the binding at a time, until it finishes or its lease ends.
+        let later = NOW + time::Duration::minutes(2);
+        assert!(s.claim_config_sync(later, NOW).await.unwrap().is_some());
+        assert_eq!(s.claim_config_sync(later, NOW).await.unwrap(), None);
+        assert!(s.claim_config_sync(later, later).await.unwrap().is_some());
+        s.finish_config_sync(7, "main", None, None, None, NOW)
+            .await
+            .unwrap();
+        assert!(s.claim_config_sync(later, NOW).await.unwrap().is_some());
+        // A re-bind releases it.
+        s.put_config_binding(&write(7, "main")).await.unwrap();
+        assert!(s.claim_config_sync(later, NOW).await.unwrap().is_some());
         // Re-binding the same repo keeps the sync state; another branch starts afresh.
         let mut trusted = write(7, "main");
         trusted.trust_merges = true;
@@ -308,6 +320,15 @@ store_matrix!(
         // Removing gated review.max_rounds from the file replaced its pending change.
         assert_eq!(svc.status().await.unwrap().pending_changes, 0);
 
+        // While another sync holds the binding, a sync says so and reads nothing.
+        s.claim_config_sync(NOW + time::Duration::minutes(2), NOW)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(svc.sync().await.unwrap().outcome, "busy");
+        s.finish_config_sync(7, "main", None, None, None, NOW)
+            .await
+            .unwrap();
         // A missing axle.toml keeps the layer and says why.
         repo.lock().unwrap().head = sha('f');
         let out = svc.sync().await.unwrap();

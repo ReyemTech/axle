@@ -3785,6 +3785,14 @@ impl Store for PausingStore {
             .queue_config_sync(repo, branch, commit, now)
             .await
     }
+    async fn claim_config_sync(
+        &self,
+        until: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<ConfigBinding>> {
+        self.before("claim_config_sync").await;
+        self.inner.claim_config_sync(until, now).await
+    }
     async fn finish_config_sync(
         &self,
         repo_id: i64,

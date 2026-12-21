@@ -4586,6 +4586,17 @@ impl Store for MeteredStore {
         )
         .await
     }
+    async fn claim_config_sync(
+        &self,
+        until: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<ConfigBinding>> {
+        self.timed(
+            "claim_config_sync",
+            self.inner.claim_config_sync(until, now),
+        )
+        .await
+    }
     async fn finish_config_sync(
         &self,
         repo_id: i64,

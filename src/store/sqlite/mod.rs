@@ -3240,6 +3240,13 @@ impl Store for SqliteStore {
     ) -> StoreResult<bool> {
         SqliteStore::queue_config_sync(self, repo, branch, commit, now).await
     }
+    async fn claim_config_sync(
+        &self,
+        until: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<super::ConfigBinding>> {
+        SqliteStore::claim_config_sync(self, until, now).await
+    }
     async fn finish_config_sync(
         &self,
         repo_id: i64,

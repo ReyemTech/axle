@@ -531,7 +531,8 @@ axl config sync [--json] [--no-browser]
 `bind` reads the repository's id and default branch, stores the binding and syncs it once;
 `status` shows the repo, branch, trust, the commit in force, the last synced commit, a queued
 push, the last sync's error and how many changes wait for approval; `sync` reads the bound
-branch's head now and prints `applied`, `unchanged` or `refused` with the reasons. See
+branch's head now and prints `applied`, `unchanged` or `refused` with the reasons (`busy`
+while another sync runs). See
 [Configuration](configuration.md#the-workspace-config-repo).
 
 ## `axl check`

@@ -224,7 +224,7 @@ The routes `axl config bind|status|sync` use, behind the same owner auth as
 |---|---|
 | `GET /v1/admin/config` | `{binding, live_commit, pending_changes}`: `binding` is `null` or `{repo_id, repo, branch, trust_merges, pending_commit, synced_commit, last_error, synced_at, created_at, updated_at}` |
 | `POST /v1/admin/config/bind` `{"repo": "owner/repo", "branch"?, "trust_merges"?}` | the same, after binding and one sync; `422 bad_spec` for a bad name, `502 forge` when the repository cannot be read |
-| `POST /v1/admin/config/sync` | `{commit, outcome, pending, errors}` (`outcome`: `applied`, `unchanged`, `refused`, or `superseded` when the repo was re-bound during the read); `404 not_bound` without a binding, `502 forge` when the read fails |
+| `POST /v1/admin/config/sync` | `{commit, outcome, pending, errors}` (`outcome`: `applied`, `unchanged`, `refused`, `superseded` when the repo was re-bound during the read, or `busy` with an empty `commit` while another sync runs); `404 not_bound` without a binding, `502 forge` when the read fails |
 
 ## Delivery engine: `/v1/engine/*`
 

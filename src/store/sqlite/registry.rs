@@ -552,7 +552,7 @@ impl SqliteStore {
     ) -> StoreResult<ConfigBinding> {
         let mut tx = self.db.write().await?;
         // Another repo or branch starts afresh; the same one keeps its sync state.
-        let row = sqlx::query("INSERT INTO config_bindings(scope_id,repo_id,repo,branch,trust_merges,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?6) ON CONFLICT(scope_id) DO UPDATE SET pending_commit=CASE WHEN config_bindings.repo_id <> excluded.repo_id OR config_bindings.branch <> excluded.branch THEN NULL ELSE config_bindings.pending_commit END,synced_commit=CASE WHEN config_bindings.repo_id <> excluded.repo_id OR config_bindings.branch <> excluded.branch THEN NULL ELSE config_bindings.synced_commit END,last_error=CASE WHEN config_bindings.repo_id <> excluded.repo_id OR config_bindings.branch <> excluded.branch THEN NULL ELSE config_bindings.last_error END,synced_at=CASE WHEN config_bindings.repo_id <> excluded.repo_id OR config_bindings.branch <> excluded.branch THEN NULL ELSE config_bindings.synced_at END,repo_id=excluded.repo_id,repo=excluded.repo,branch=excluded.branch,trust_merges=excluded.trust_merges,updated_at=excluded.updated_at RETURNING repo_id,repo,branch,trust_merges,pending_commit,synced_commit,last_error,synced_at,created_at,updated_at")
+        let row = sqlx::query("INSERT INTO config_bindings(scope_id,repo_id,repo,branch,trust_merges,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?6) ON CONFLICT(scope_id) DO UPDATE SET pending_commit=CASE WHEN config_bindings.repo_id <> excluded.repo_id OR config_bindings.branch <> excluded.branch THEN NULL ELSE config_bindings.pending_commit END,synced_commit=CASE WHEN config_bindings.repo_id <> excluded.repo_id OR config_bindings.branch <> excluded.branch THEN NULL ELSE config_bindings.synced_commit END,last_error=CASE WHEN config_bindings.repo_id <> excluded.repo_id OR config_bindings.branch <> excluded.branch THEN NULL ELSE config_bindings.last_error END,synced_at=CASE WHEN config_bindings.repo_id <> excluded.repo_id OR config_bindings.branch <> excluded.branch THEN NULL ELSE config_bindings.synced_at END,repo_id=excluded.repo_id,repo=excluded.repo,branch=excluded.branch,trust_merges=excluded.trust_merges,updated_at=excluded.updated_at,sync_lease_until=NULL RETURNING repo_id,repo,branch,trust_merges,pending_commit,synced_commit,last_error,synced_at,created_at,updated_at")
             .bind(self.db.scope()).bind(x.repo_id).bind(&x.repo).bind(&x.branch).bind(x.trust_merges).bind(ts::enc(x.now))
             .fetch_one(&mut *tx).await?;
         tx.commit().await?;
@@ -580,6 +580,18 @@ impl SqliteStore {
         tx.commit().await?;
         Ok(n > 0)
     }
+    pub(super) async fn claim_config_sync(
+        &self,
+        until: time::OffsetDateTime,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<Option<ConfigBinding>> {
+        let mut tx = self.db.write().await?;
+        let row = sqlx::query("UPDATE config_bindings SET sync_lease_until=?2 WHERE scope_id = ?1 AND (sync_lease_until IS NULL OR sync_lease_until <= ?3) RETURNING repo_id,repo,branch,trust_merges,pending_commit,synced_commit,last_error,synced_at,created_at,updated_at")
+            .bind(self.db.scope()).bind(ts::enc(until)).bind(ts::enc(now))
+            .fetch_optional(&mut *tx).await?;
+        tx.commit().await?;
+        row.map(|r| binding_of(&r)).transpose()
+    }
     pub(super) async fn finish_config_sync(
         &self,
         repo_id: i64,
@@ -590,7 +602,7 @@ impl SqliteStore {
         now: time::OffsetDateTime,
     ) -> StoreResult<bool> {
         let mut tx = self.db.write().await?;
-        let n = sqlx::query("UPDATE config_bindings SET pending_commit=CASE WHEN pending_commit IS ?3 THEN NULL ELSE pending_commit END,synced_commit=COALESCE(?4,synced_commit),last_error=?5,synced_at=?6 WHERE scope_id = ?1 AND repo_id = ?2 AND branch = ?7")
+        let n = sqlx::query("UPDATE config_bindings SET pending_commit=CASE WHEN pending_commit IS ?3 THEN NULL ELSE pending_commit END,synced_commit=COALESCE(?4,synced_commit),last_error=?5,synced_at=?6,sync_lease_until=NULL WHERE scope_id = ?1 AND repo_id = ?2 AND branch = ?7")
             .bind(self.db.scope()).bind(repo_id).bind(seen).bind(synced).bind(error).bind(ts::enc(now)).bind(branch)
             .execute(&mut *tx).await?.rows_affected();
         tx.commit().await?;
