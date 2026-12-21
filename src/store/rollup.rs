@@ -23,8 +23,9 @@
 //! [`TaskFlowFacts`](crate::store::TaskFlowFacts)) and `ci_episodes` (fact rows only, one
 //! per CI failure episode; see `store::process_metrics::episodes`).
 //!
-//! `rollup_state` also holds one row that is not a rollup: the task spans backfill's
-//! progress (`store::SPAN_BACKFILL`), outside `RollupDomain`.
+//! `rollup_state` also holds rows that are not rollups, outside `RollupDomain`: the task
+//! spans backfill's progress (`store::SPAN_BACKFILL`) and the delivery engine's last
+//! reconcile pass (`store::ENGINE_PASS`).
 
 use time::{Duration, OffsetDateTime, Time, UtcOffset};
 

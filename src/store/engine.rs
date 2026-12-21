@@ -842,3 +842,17 @@ pub fn claim_step(row: Option<&EngineSend>, max_attempts: i64, now: OffsetDateTi
         SendState::Failed => ClaimStep::Take { resumed_from: None },
     }
 }
+
+/// The `rollup_state.domain` that holds the engine's last reconcile pass
+/// (`Store::record_engine_pass`); not a rollup, like `SPAN_BACKFILL`.
+pub const ENGINE_PASS: &str = "engine_pass";
+
+/// The engine's last reconcile pass and the server that ran it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnginePass {
+    pub at: OffsetDateTime,
+    /// The server's host name (a pod's name on Kubernetes).
+    pub host: String,
+    /// Its `AXL_ROLE`: `all` or `worker` (a `web` server never runs the engine).
+    pub role: String,
+}

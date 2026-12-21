@@ -2886,6 +2886,14 @@ impl Store for PostgresStore {
         PostgresStore::latest_engine_observations(self).await
     }
 
+    async fn record_engine_pass(&self, pass: &super::EnginePass) -> StoreResult<()> {
+        PostgresStore::record_engine_pass(self, pass).await
+    }
+
+    async fn last_engine_pass(&self) -> StoreResult<Option<super::EnginePass>> {
+        PostgresStore::last_engine_pass(self).await
+    }
+
     async fn engine_observation_tally(
         &self,
         since: OffsetDateTime,

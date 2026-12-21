@@ -59,6 +59,9 @@ pub struct Engine {
     observer: Observer,
     rules: RulePass,
     host: String,
+    /// This server's host name and `AXL_ROLE`, stored with each reconcile pass.
+    server_host: String,
+    role: &'static str,
     reconcile: Duration,
     /// The reconcile interval while webhooks are not healthy (`AXL_GITHUB_POLL_SECS`).
     fallback: Duration,
@@ -170,6 +173,8 @@ impl Engine {
             forge,
             observer,
             host,
+            server_host: crate::bridge::short_hostname(),
+            role: state.config.role.name(),
             reconcile: state.config.engine_reconcile,
             fallback: state.config.github.poll,
             retention_days: state.config.engine_log_retention_days,
@@ -268,6 +273,16 @@ impl Engine {
             if let Err(e) = self.task_source.reconcile().await {
                 errored = true;
                 (self.log)(format!("engine: reconcile task sources: {e}"));
+            }
+            // Stored, so a replica that does not run the engine (a web pod) can tell it runs.
+            let pass = crate::store::EnginePass {
+                at: now,
+                host: self.server_host.clone(),
+                role: self.role.to_string(),
+            };
+            if let Err(e) = self.store.record_engine_pass(&pass).await {
+                errored = true;
+                (self.log)(format!("engine: record pass: {e}"));
             }
         }
         for repo in self.handle.take_nudges() {

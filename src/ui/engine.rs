@@ -832,22 +832,48 @@ impl HealthPanel {
         self.h.mode == EngineMode::Off
     }
 
+    /// Running here or on the leader.
     fn running(&self) -> bool {
-        self.h.mode == EngineMode::Running
+        self.h.mode.running()
     }
 
-    /// Off, or not running here, with nothing stored: only the status and how to turn it
-    /// on.
+    /// The leader's last pass could not be read: neither running nor not.
+    fn unknown(&self) -> bool {
+        self.h.mode == EngineMode::Unknown
+    }
+
+    /// Not running, no engine in this process and nothing stored: only the status and how
+    /// to turn it on.
     fn bare(&self) -> bool {
-        !self.running() && !self.h.has_stored()
+        !self.running() && self.h.runtime.is_none() && !self.h.has_stored()
     }
 
     fn mode_text(&self) -> String {
         match &self.h.mode {
-            EngineMode::Off => "off: no GitHub credential".into(),
-            EngineMode::NotRunning { reason } => format!("not running: {reason}"),
-            EngineMode::Running => "running · acts for every applicable delivery rule".into(),
+            EngineMode::Off => {
+                "Off here: this process has no GitHub credential; no engine pass recorded".into()
+            }
+            EngineMode::Running(p) => format!(
+                "Running on {} ({}), last pass {} · acts for every applicable delivery rule",
+                p.host,
+                p.role,
+                self.ago(&p.at)
+            ),
+            EngineMode::Stale(p) => format!(
+                "No engine pass since {} (expected every {}s; last on {} ({}))",
+                self.ago(&p.at),
+                self.h.reconcile.effective.as_secs(),
+                p.host,
+                p.role
+            ),
+            EngineMode::NoPass => "No engine pass recorded yet".into(),
+            EngineMode::Unknown => "Unknown: could not read the last engine pass".into(),
         }
+    }
+
+    /// The last pass is too old: the status line carries a `stale` chip.
+    fn stale(&self) -> bool {
+        matches!(self.h.mode, EngineMode::Stale(_))
     }
 
     fn webhooks_text(&self) -> &'static str {
