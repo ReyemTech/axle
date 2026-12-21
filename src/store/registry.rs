@@ -127,8 +127,8 @@ pub struct ExtensionAuditWrite {
 pub struct RegistryReadWrite {
     /// The registry as read; `id` is used only when no row exists for its repo yet.
     pub registry: ExtensionRegistryWrite,
-    /// A refresh: only a registry that exists and is not `removed`, and only its commit
-    /// moves (its state and revision stay).
+    /// A refresh: only a registry that exists, is not `removed` and still has
+    /// `registry.rev` (the revision the refresh read), and only its commit moves.
     pub refresh: bool,
     pub blob: ConfigBlobWrite,
     pub snapshot_id: Uuid,
@@ -146,6 +146,8 @@ pub enum RegistryReadOutcome {
     ChecksumChanged(Vec<String>),
     /// A refresh of a registry that is unknown or removed.
     NotFound,
+    /// A refresh whose revision an add changed while it read.
+    Superseded,
 }
 
 fn entry_keys(parsed: &serde_json::Value) -> Vec<(&str, &str, &str)> {

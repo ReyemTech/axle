@@ -272,11 +272,14 @@ impl PostgresStore {
         let r = if w.refresh {
             // Guarded too: a remove that committed after the lookup above wins, and the
             // dropped transaction takes the snapshot with it.
-            match sqlx::query("UPDATE extension_registries SET commit_sha=$2,updated_at=$3 WHERE scope_id = axl_current_scope() AND id=$1 AND state <> 'removed' RETURNING id,forge,host,repo,commit_sha,rev,state,created_at,updated_at")
-                .bind(id).bind(&x.commit_sha).bind(x.now)
+            match sqlx::query("UPDATE extension_registries SET commit_sha=$2,updated_at=$3 WHERE scope_id = axl_current_scope() AND id=$1 AND state <> 'removed' AND rev IS NOT DISTINCT FROM $4 RETURNING id,forge,host,repo,commit_sha,rev,state,created_at,updated_at")
+                .bind(id).bind(&x.commit_sha).bind(x.now).bind(&x.rev)
                 .fetch_optional(&mut *tx).await?
             {
                 Some(r) => r,
+                None if existing.as_ref().is_some_and(|(_, s)| s != "removed") => {
+                    return Ok(RegistryReadOutcome::Superseded);
+                }
                 None => return Ok(RegistryReadOutcome::NotFound),
             }
         } else {

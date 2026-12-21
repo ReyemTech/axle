@@ -281,7 +281,7 @@ store_matrix!(
                     host: "github.com".into(),
                     repo: "acme/registry".into(),
                     commit_sha: Some(commit.into()),
-                    rev: if refresh { None } else { Some("v1".into()) },
+                    rev: Some("v1".into()),
                     state: "active".into(),
                     now,
                 },
@@ -371,6 +371,19 @@ store_matrix!(
         assert_eq!(
             (r.commit_sha.as_deref(), r.rev.as_deref(), r.state.as_str()),
             (Some("c4"), Some("v1"), "disabled")
+        );
+        // A refresh that read another revision than the row now has moves nothing.
+        let mut stale = read(first, "c9", "s2", true, 0);
+        stale.registry.rev = Some("v0".into());
+        assert_eq!(
+            store.publish_registry_read(&stale).await.unwrap(),
+            RegistryReadOutcome::Superseded
+        );
+        assert_eq!(
+            store.list_extension_registries().await.unwrap()[0]
+                .commit_sha
+                .as_deref(),
+            Some("c4")
         );
         store
             .update_extension_registry(first, None, Some("removed"), now)

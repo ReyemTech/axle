@@ -115,4 +115,5 @@ A registry answers as `{id, host, repo, rev, commit, state, entries, updated_at}
 as `{name, version, description, kind, source, permissions, checksum}` plus the kind's own
 fields as written (`set`, `when`, …). Errors answer
 `{"error": class, "detail": text}`: `bad_spec` or `invalid_index` (422), `not_found` (404),
-`checksum_changed` (409), `forge` (502).
+`checksum_changed` or `superseded` (409: the registry was added again at another revision
+while a refresh read it), `forge` (502).

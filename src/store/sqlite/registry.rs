@@ -328,11 +328,14 @@ impl SqliteStore {
         .await?;
         let r = if w.refresh {
             // The write transaction already excludes a remove; guarded all the same.
-            match sqlx::query("UPDATE extension_registries SET commit_sha=?3,updated_at=?4 WHERE scope_id = ?1 AND id=?2 AND state <> 'removed' RETURNING id,forge,host,repo,commit_sha,rev,state,created_at,updated_at")
-                .bind(self.db.scope()).bind(&id).bind(&x.commit_sha).bind(&now)
+            match sqlx::query("UPDATE extension_registries SET commit_sha=?3,updated_at=?4 WHERE scope_id = ?1 AND id=?2 AND state <> 'removed' AND rev IS ?5 RETURNING id,forge,host,repo,commit_sha,rev,state,created_at,updated_at")
+                .bind(self.db.scope()).bind(&id).bind(&x.commit_sha).bind(&now).bind(&x.rev)
                 .fetch_optional(&mut *tx).await?
             {
                 Some(r) => r,
+                None if existing.as_ref().is_some_and(|(_, s)| s != "removed") => {
+                    return Ok(RegistryReadOutcome::Superseded);
+                }
                 None => return Ok(RegistryReadOutcome::NotFound),
             }
         } else {

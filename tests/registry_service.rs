@@ -350,3 +350,32 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(
+    a_refresh_superseded_by_a_re_add_moves_nothing,
+    |store: Arc<dyn Store>| async move {
+        let paused = PausingStore::new(store.clone());
+        let repo: Shared = Arc::new(Mutex::new(Repo {
+            commit: sha('a'),
+            manifest: manifest("1.0.0", 3),
+        }));
+        let svc = Arc::new(service(paused.clone(), repo.clone()).await);
+        svc.add("acme/registry@v1", "owner").await.unwrap();
+        // The refresh reads v1 at commit b and is held; meanwhile an add moves to v2 at c.
+        repo.lock().unwrap().commit = sha('b');
+        let mut held = paused.pause_at("publish_registry_read");
+        let refresh = tokio::spawn({
+            let svc = svc.clone();
+            async move { svc.refresh("acme/registry", "owner").await }
+        });
+        held.reached().await;
+        repo.lock().unwrap().commit = sha('c');
+        let readded = svc.add("acme/registry@v2", "owner").await.unwrap();
+        held.resume();
+        assert!(matches!(
+            refresh.await.unwrap(),
+            Err(RegistryError::Superseded)
+        ));
+        assert_eq!(svc.list().await.unwrap(), vec![readded]);
+    }
+);

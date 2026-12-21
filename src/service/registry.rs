@@ -103,6 +103,8 @@ pub enum RegistryError {
     Forge(#[from] ObserveError),
     #[error("{MANIFEST} is invalid: {}", .0.join("; "))]
     Invalid(Vec<String>),
+    #[error("the registry was added again at another revision while it was refreshed")]
+    Superseded,
     #[error("entries changed without a new version: {}", .0.join(", "))]
     ChecksumChanged(Vec<String>),
     #[error(transparent)]
@@ -118,6 +120,7 @@ impl RegistryError {
             Self::Forge(_) => "forge",
             Self::Invalid(_) => "invalid_index",
             Self::ChecksumChanged(_) => "checksum_changed",
+            Self::Superseded => "superseded",
             Self::Store(_) => "store",
         }
     }
@@ -486,6 +489,10 @@ impl RegistryService {
                 self.audit(audit_id, action, "checksum_changed", actor)
                     .await?;
                 return Err(RegistryError::ChecksumChanged(changed));
+            }
+            RegistryReadOutcome::Superseded => {
+                self.audit(audit_id, action, "superseded", actor).await?;
+                return Err(RegistryError::Superseded);
             }
             RegistryReadOutcome::NotFound => {
                 self.audit(audit_id, action, "not_found", actor).await?;

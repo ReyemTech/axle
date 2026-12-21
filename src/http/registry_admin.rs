@@ -66,7 +66,9 @@ fn answer<T: serde::Serialize>(r: Result<T, RegistryError>) -> Response {
             let status = match &e {
                 RegistryError::NotFound(_) => StatusCode::NOT_FOUND,
                 RegistryError::Forge(_) => StatusCode::BAD_GATEWAY,
-                RegistryError::ChecksumChanged(_) => StatusCode::CONFLICT,
+                RegistryError::ChecksumChanged(_) | RegistryError::Superseded => {
+                    StatusCode::CONFLICT
+                }
                 _ => StatusCode::UNPROCESSABLE_ENTITY,
             };
             (
