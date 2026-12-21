@@ -15,6 +15,7 @@ use crate::store::{
     RunFilter, RunFinish, RunGithubToken, RunLogLine, RunOutcome, RunStatus, ScopeKeyKind,
     StoreError, StoreResult, run_token_label,
 };
+use crate::store::{LOG_TAIL_MAX, tail_of};
 
 use super::PostgresStore;
 use super::common::{begin, drop_scope_key, opt_id, parse_text, write_token_scope};
@@ -24,7 +25,7 @@ macro_rules! run_cols {
         "id, task_id, project_id, node_id, node_name, slot, session_id, harness, purpose, \
          status, outcome, attempt, retry_of, requested_by, reason, max_runtime_minutes, \
          max_retries, lease_expires_at, lease_epoch, deadline_at, queued_at, claimed_at, \
-         started_at, ended_at, exit_code, branch, head_sha, summary, error, run_token_id, \
+         started_at, ended_at, exit_code, branch, head_sha, summary, error, log_tail, run_token_id, \
          log_bytes"
     };
 }
@@ -80,6 +81,7 @@ fn run_from(r: &PgRow) -> StoreResult<FleetRun> {
         head_sha: r.try_get("head_sha")?,
         summary: r.try_get("summary")?,
         error: r.try_get("error")?,
+        log_tail: r.try_get("log_tail")?,
         run_token_id: opt_id(r, "run_token_id")?,
         log_bytes: r.try_get("log_bytes")?,
     })
@@ -275,6 +277,24 @@ pub(super) async fn reserving_run_in(
     .await?;
     row.map(|r| Ok((r.try_get::<Uuid, _>("id")?.into(), r.try_get("node_name")?)))
         .transpose()
+}
+
+/// Whether `token` is the run token of a live, claimed run of `task`.
+pub(super) async fn holds_live_run_in(
+    c: &mut PgConnection,
+    task: TaskId,
+    token: TokenId,
+) -> StoreResult<bool> {
+    Ok(sqlx::query_scalar(concat!(
+        "SELECT EXISTS (SELECT 1 FROM fleet_runs
+                         WHERE task_id = $1 AND run_token_id = $2 AND status IN ",
+        held!(),
+        ")"
+    ))
+    .bind(task.as_uuid())
+    .bind(token.as_uuid())
+    .fetch_one(&mut *c)
+    .await?)
 }
 
 async fn run_in(c: &mut PgConnection, run: FleetRunId) -> StoreResult<Option<FleetRun>> {
@@ -648,7 +668,7 @@ impl PostgresStore {
         let ended = sqlx::query(concat!(
             "UPDATE fleet_runs
                 SET status = $1, ended_at = $2, exit_code = $3, summary = $4, branch = $5,
-                    head_sha = $6, error = $7
+                    head_sha = $6, error = $7, log_tail = $10
               WHERE id = $8 AND lease_epoch = $9 AND status IN ",
             held!(),
             " RETURNING ",
@@ -663,6 +683,7 @@ impl PostgresStore {
         .bind(&error)
         .bind(run.as_uuid())
         .bind(epoch)
+        .bind(f.log_tail.as_deref().map(|t| tail_of(t, LOG_TAIL_MAX)))
         .fetch_optional(&mut *tx)
         .await?;
         let Some(ended) = ended else {

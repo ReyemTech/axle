@@ -69,6 +69,7 @@ CREATE TABLE fleet_runs (
     head_sha TEXT,
     summary TEXT,
     error TEXT,
+    log_tail TEXT,
     run_token_id TEXT REFERENCES tokens(id),
     log_bytes INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY (scope_id, task_id) REFERENCES tasks(scope_id, id),

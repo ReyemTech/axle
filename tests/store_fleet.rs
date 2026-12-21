@@ -9,10 +9,12 @@ use std::sync::Arc;
 use axle::clock::{Clock, TestClock};
 use axle::domain::{
     EnrollmentId, EnrollmentKind, EnrollmentPurpose, FleetRunId, Priority, ProjectId, SessionId,
-    Task, TaskStatus, TokenId, TokenKind,
+    Task, TaskStatus, TokenId, TokenKind, WaitingOn,
 };
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
-use axle::service::tasks::{Caller, ClaimOutcome, NewTask, TaskError, TaskService};
+use axle::service::tasks::{
+    BlockInput, Caller, ClaimOutcome, DoneScope, NewTask, TaskError, TaskService,
+};
 use axle::store::{
     ClaimOffer, FleetNode, FleetRun, HarnessOffer, HeartbeatReport, LogChunk, NewEnrollment,
     NewRun, NewToken, NodeStatus, QueueRefusal, RunFilter, RunFinish, RunGithubToken, RunPurpose,
@@ -223,6 +225,7 @@ impl Env {
             branch: Some("axl-1".into()),
             head_sha: None,
             error: None,
+            log_tail: Some(format!("{}last line", "x".repeat(20_000))),
             auth_failed: false,
             now: self.now(),
         }
@@ -517,6 +520,10 @@ store_matrix!(
             .unwrap()
             .unwrap();
         assert_eq!(ended.status, RunStatus::Finished);
+        // The tail is kept, cut to its last 16 KiB, though the log itself was capped.
+        let tail = env.run(run.id).await.log_tail.unwrap();
+        assert_eq!(tail.len(), axle::store::LOG_TAIL_MAX);
+        assert!(tail.ends_with("last line"));
         assert!(
             env.store
                 .fleet_finish(run.id, e, &env.finish(0))
@@ -852,3 +859,63 @@ store_matrix!(node_enrollment_mints_a_node_token_and_row, |store: Arc<
         "the replaced node's token is revoked"
     );
 });
+
+store_matrix!(
+    a_follow_up_keeps_what_a_blocked_task_waits_on,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let creator = env.agent("mac").await;
+        let blocker = env.task(&creator, None).await;
+        let task = env.task(&creator, None).await;
+        env.queue(&task, "claude-code", 1).await;
+        let node = env.node("macmini", 1).await;
+        let (first, token) = env.claim(&node).await.unwrap();
+        let harness = env.session("macmini.f1", token).await;
+        assert!(matches!(
+            env.svc.claim(&harness, task.id).await.unwrap(),
+            ClaimOutcome::Claimed(_)
+        ));
+        env.svc
+            .block_with(
+                &harness,
+                task.id,
+                BlockInput {
+                    reason: Some("needs the api".into()),
+                    waiting_on: Some(WaitingOn::Task(blocker.id)),
+                    unblock: None,
+                    until: None,
+                },
+            )
+            .await
+            .unwrap();
+        env.store
+            .fleet_finish(first.id, first.lease_epoch, &env.finish(0))
+            .await
+            .unwrap()
+            .unwrap();
+
+        // A follow-up run takes the blocked task over: still blocked, on the same task.
+        let mut followup = env.new_run(&task, "claude-code", 1);
+        followup.purpose = RunPurpose::Followup;
+        env.store.fleet_queue_run(&followup).await.unwrap().unwrap();
+        let (_, token2) = env.claim(&node).await.unwrap();
+        let harness2 = env.session("macmini.f1", token2).await;
+        let taken = match env.svc.claim(&harness2, task.id).await.unwrap() {
+            ClaimOutcome::Claimed(t) => t,
+            other => panic!("expected the takeover, got {other:?}"),
+        };
+        assert_eq!(taken.status, TaskStatus::Blocked);
+        assert_eq!(taken.owner_session_id, Some(harness2.session.id));
+        assert!(taken.block.is_some(), "the block survives the takeover");
+
+        // The blocker finishing unblocks it for the follow-up's session.
+        env.svc
+            .mark_done_by_human(blocker.id, None, DoneScope::Only)
+            .await
+            .unwrap();
+        let after = env.store.get_task(task.id).await.unwrap().unwrap();
+        assert_eq!(after.status, TaskStatus::Claimed);
+        assert_eq!(after.block, None);
+        assert_eq!(after.owner_session_id, Some(harness2.session.id));
+    }
+);

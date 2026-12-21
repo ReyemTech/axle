@@ -13,6 +13,7 @@ use crate::store::{
     RunFilter, RunFinish, RunGithubToken, RunLogLine, RunOutcome, RunStatus, ScopeKeyKind,
     StoreError, StoreResult, run_token_label,
 };
+use crate::store::{LOG_TAIL_MAX, tail_of};
 
 use super::SqliteStore;
 use super::common::{drop_scope_key, opt_uuid, parse_text, ts, uuid_of, write_token_scope};
@@ -22,7 +23,7 @@ macro_rules! run_cols {
         "id, task_id, project_id, node_id, node_name, slot, session_id, harness, purpose, \
          status, outcome, attempt, retry_of, requested_by, reason, max_runtime_minutes, \
          max_retries, lease_expires_at, lease_epoch, deadline_at, queued_at, claimed_at, \
-         started_at, ended_at, exit_code, branch, head_sha, summary, error, run_token_id, \
+         started_at, ended_at, exit_code, branch, head_sha, summary, error, log_tail, run_token_id, \
          log_bytes"
     };
 }
@@ -84,6 +85,7 @@ fn run_from(r: &SqliteRow) -> StoreResult<FleetRun> {
         head_sha: r.try_get("head_sha")?,
         summary: r.try_get("summary")?,
         error: r.try_get("error")?,
+        log_tail: r.try_get("log_tail")?,
         run_token_id: opt_uuid(r, "run_token_id")?,
         log_bytes: r.try_get("log_bytes")?,
     })
@@ -297,6 +299,27 @@ pub(super) async fn reserving_run_in(
     .await?;
     row.map(|r| Ok((uuid_of(r.try_get("id")?)?, r.try_get("node_name")?)))
         .transpose()
+}
+
+/// Whether `token` is the run token of a live, claimed run of `task`.
+pub(super) async fn holds_live_run_in(
+    c: &mut SqliteConnection,
+    in_scope: &str,
+    task: TaskId,
+    token: TokenId,
+) -> StoreResult<bool> {
+    Ok(sqlx::query_scalar(concat!(
+        "SELECT EXISTS (SELECT 1 FROM fleet_runs
+                         WHERE scope_id = ?1 AND task_id = ?2 AND run_token_id = ?3
+                           AND status IN ",
+        held!(),
+        ")"
+    ))
+    .bind(in_scope)
+    .bind(task.to_string())
+    .bind(token.to_string())
+    .fetch_one(&mut *c)
+    .await?)
 }
 
 async fn run_in(
@@ -706,7 +729,7 @@ impl SqliteStore {
         let ended = sqlx::query(concat!(
             "UPDATE fleet_runs
                 SET status = ?2, ended_at = ?3, exit_code = ?4, summary = ?5, branch = ?6,
-                    head_sha = ?7, error = ?8
+                    head_sha = ?7, error = ?8, log_tail = ?11
               WHERE scope_id = ?1 AND id = ?9 AND lease_epoch = ?10 AND status IN ",
             held!(),
             " RETURNING ",
@@ -722,6 +745,7 @@ impl SqliteStore {
         .bind(&error)
         .bind(run.to_string())
         .bind(epoch)
+        .bind(f.log_tail.as_deref().map(|t| tail_of(t, LOG_TAIL_MAX)))
         .fetch_optional(&mut *tx)
         .await?;
         let Some(ended) = ended else {

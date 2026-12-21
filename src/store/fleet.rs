@@ -13,6 +13,8 @@ pub const RUN_LEASE: Duration = Duration::minutes(2);
 pub const NODE_OFFLINE_AFTER: Duration = Duration::seconds(90);
 /// Most log bytes one run keeps.
 pub const LOG_CAP_BYTES: i64 = 2 * 1024 * 1024;
+/// Most bytes of a finished run's log tail kept on its row.
+pub const LOG_TAIL_MAX: usize = 16 * 1024;
 /// A run token outlives its run's deadline by this much (the harness may still be ending).
 pub const RUN_TOKEN_GRACE: Duration = Duration::minutes(15);
 /// The statuses of a live run: it holds its task's reservation.
@@ -149,6 +151,9 @@ pub struct FleetRun {
     pub head_sha: Option<String>,
     pub summary: Option<String>,
     pub error: Option<String>,
+    /// The last output lines the node kept (`LOG_TAIL_MAX`), stored with `finish`: what a
+    /// capped log no longer holds.
+    pub log_tail: Option<String>,
     pub run_token_id: Option<TokenId>,
     pub log_bytes: i64,
 }
@@ -229,6 +234,8 @@ pub struct RunFinish {
     pub branch: Option<String>,
     pub head_sha: Option<String>,
     pub error: Option<String>,
+    /// The node's last output lines; stored cut to `LOG_TAIL_MAX`.
+    pub log_tail: Option<String>,
     pub auth_failed: bool,
     pub now: OffsetDateTime,
 }
@@ -297,4 +304,29 @@ pub fn run_short(run: FleetRunId) -> String {
 /// The label of a run token.
 pub fn run_token_label(run: FleetRunId) -> String {
     format!("fleet {}", run_short(run))
+}
+
+/// The last at most `max` bytes of `text`, starting on a character boundary.
+pub fn tail_of(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut start = text.len() - max;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tails_keep_the_end_on_a_character_boundary() {
+        assert_eq!(tail_of("hello", 10), "hello");
+        assert_eq!(tail_of("hello", 3), "llo");
+        assert_eq!(tail_of("aé", 1), "");
+        assert_eq!(tail_of("aéb", 2), "b");
+    }
 }

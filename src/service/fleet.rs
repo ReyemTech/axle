@@ -444,6 +444,7 @@ impl FleetService {
             branch: report.branch,
             head_sha: report.head_sha,
             error: report.error.map(|s| cut(&s, 2000).to_string()),
+            log_tail: report.log_tail,
             auth_failed: report.auth_failed,
             now: self.clock.now(),
         };

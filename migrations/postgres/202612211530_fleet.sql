@@ -68,6 +68,7 @@ CREATE TABLE fleet_runs (
     head_sha text,
     summary text,
     error text,
+    log_tail text,
     run_token_id uuid REFERENCES tokens(id),
     log_bytes bigint NOT NULL DEFAULT 0,
     PRIMARY KEY (scope_id, id),

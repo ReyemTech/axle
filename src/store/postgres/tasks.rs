@@ -293,6 +293,36 @@ async fn requirements_met(
     Ok(incapable_requirements(requirements, &profile).is_empty())
 }
 
+/// `clear_block!`, except where `$keep` (a bound boolean) holds: a fleet follow-up that keeps
+/// a `blocked` task blocked keeps why and on what it waits, so its blocker still unblocks it.
+macro_rules! claim_block {
+    ($keep:literal) => {
+        concat!(
+            "block_reason = CASE WHEN ",
+            $keep,
+            " THEN block_reason END, ",
+            "blocked_at = CASE WHEN ",
+            $keep,
+            " THEN blocked_at END, ",
+            "waiting_kind = CASE WHEN ",
+            $keep,
+            " THEN waiting_kind END, ",
+            "waiting_task_id = CASE WHEN ",
+            $keep,
+            " THEN waiting_task_id END, ",
+            "waiting_text = CASE WHEN ",
+            $keep,
+            " THEN waiting_text END, ",
+            "unblock_text = CASE WHEN ",
+            $keep,
+            " THEN unblock_text END, ",
+            "waiting_until = CASE WHEN ",
+            $keep,
+            " THEN waiting_until END"
+        )
+    };
+}
+
 /// The guarded claim inside an open transaction. A `requires_plan` task is claimed into
 /// `planning`; a planning task stays planning on a takeover, and a submitted plan (waiting
 /// on the human) keeps having no lease. Locks the row first so `previous` is
@@ -342,6 +372,12 @@ async fn claim_locked(
         });
     }
 
+    // A fleet follow-up takes a blocked, review or delivering task over where it stands
+    // (plan §5.2): read once here, under the task's row lock.
+    let keep = matches!(
+        previous.status,
+        TaskStatus::Blocked | TaskStatus::Review | TaskStatus::Delivering
+    ) && super::fleet::holds_live_run_in(conn, task, c.token).await?;
     let claimed = sqlx::query(concat!(
         "UPDATE tasks
             SET owner_session_id = $2, owner_agent_id = $3,
@@ -351,10 +387,8 @@ async fn claim_locked(
                                    THEN 'planning'
                               WHEN status = 'planning' THEN 'planning'
                               -- A fleet follow-up takes the task over where it stands.
-                              WHEN status IN ('blocked', 'review', 'delivering')
-                                   AND EXISTS (SELECT 1 FROM fleet_runs lr
-                                                WHERE lr.task_id = tasks.id
-                                                  AND lr.run_token_id = $7) THEN status
+                              WHEN status IN ('blocked', 'review', 'delivering') AND $8
+                                   THEN status
                               ELSE 'claimed' END,
                 plan_state = CASE WHEN status = 'open'
                                        AND (plan_only
@@ -364,13 +398,11 @@ async fn claim_locked(
                 lease_expires_at = CASE WHEN status = 'planning' AND plan_state = 'submitted'
                                         THEN NULL
                                         WHEN status IN ('blocked', 'review', 'delivering')
-                                             AND EXISTS (SELECT 1 FROM fleet_runs lr
-                                                          WHERE lr.task_id = tasks.id
-                                                            AND lr.run_token_id = $7)
+                                             AND $8
                                         THEN lease_expires_at
                                         ELSE $4 END,
                 lease_epoch = lease_epoch + 1, version = version + 1, updated_at = $5, ",
-        clear_block!(),
+        claim_block!("$8::boolean"),
         "
           WHERE id = $1 AND ",
         unreserved!("$7"),
@@ -407,6 +439,7 @@ async fn claim_locked(
     .bind(req.now)
     .bind(req.live_since)
     .bind(c.token.as_uuid())
+    .bind(keep)
     .fetch_optional(&mut *conn)
     .await?
     .as_ref()

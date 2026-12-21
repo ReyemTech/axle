@@ -158,9 +158,10 @@ impl Job for Stalls {
 }
 
 /// Every 15 s per scope, on workers; the writes are guarded on status and epoch, so workers
-/// that run it together change each run once. Logs are pruned at most hourly per process.
+/// that run it together change each run once. Logs are pruned at most hourly per scope and
+/// process.
 struct FleetScheduler {
-    pruned: std::sync::Mutex<Option<std::time::Instant>>,
+    prunes: PruneClock,
 }
 
 #[async_trait::async_trait]
@@ -169,18 +170,34 @@ impl Job for FleetScheduler {
         let Some(scope) = ctx.scope else {
             return Ok(());
         };
-        let prune = {
-            let mut last = self.pruned.lock().unwrap_or_else(|p| p.into_inner());
-            let due = last.is_none_or(|t| t.elapsed() >= FLEET_PRUNE_EVERY);
-            if due {
-                *last = Some(std::time::Instant::now());
-            }
-            due
-        };
+        let prune = self.prunes.due(scope.id(), std::time::Instant::now());
         if let Err(e) = crate::http::fleet::service(&scope.state).pass(prune).await {
             eprintln!("axl: fleet scheduler: {e}");
         }
         Ok(())
+    }
+}
+
+/// When each scope last pruned its fleet logs: one job instance serves every scope, so the
+/// hourly interval is kept per scope, not shared.
+#[derive(Default)]
+struct PruneClock {
+    last: std::sync::Mutex<
+        std::collections::HashMap<Option<crate::domain::ScopeId>, std::time::Instant>,
+    >,
+}
+
+impl PruneClock {
+    /// Whether `scope`'s prune is due at `now`; recorded as done when it is.
+    fn due(&self, scope: Option<crate::domain::ScopeId>, now: std::time::Instant) -> bool {
+        let mut last = self.last.lock().unwrap_or_else(|p| p.into_inner());
+        let due = last
+            .get(&scope)
+            .is_none_or(|t| now.duration_since(*t) >= FLEET_PRUNE_EVERY);
+        if due {
+            last.insert(scope, now);
+        }
+        due
     }
 }
 
@@ -262,7 +279,7 @@ pub(crate) async fn startup(state: &AppState) -> Startup {
             FLEET_SCHEDULER,
             FLEET_EVERY,
             Arc::new(FleetScheduler {
-                pruned: std::sync::Mutex::new(None),
+                prunes: PruneClock::default(),
             }),
         )
         .on_workers()
@@ -420,4 +437,24 @@ async fn forge_webhooks(state: &AppState) -> bool {
         }
     );
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_scope_prunes_on_its_own_hour() {
+        let clock = PruneClock::default();
+        let (a, b) = (
+            Some(crate::domain::ScopeId::new()),
+            Some(crate::domain::ScopeId::new()),
+        );
+        let t0 = std::time::Instant::now();
+        assert!(clock.due(a, t0));
+        assert!(clock.due(b, t0), "another scope still prunes");
+        assert!(!clock.due(a, t0 + std::time::Duration::from_secs(60)));
+        assert!(clock.due(a, t0 + FLEET_PRUNE_EVERY));
+        assert!(!clock.due(b, t0 + std::time::Duration::from_secs(60)));
+    }
 }

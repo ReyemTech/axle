@@ -510,13 +510,14 @@ async fn settling_reads_the_outcome_from_the_task_and_only_no_progress_releases(
             &path,
             Some(claimed["token"].as_str().unwrap()),
             claimed["epoch"].as_i64(),
-            Some(json!({"exit_code": 0, "summary": "blocked on the human"})),
+            Some(json!({"exit_code": 0, "summary": "blocked on the human", "log_tail": "last words"})),
         )
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     let ended = app.state.store.fleet_run(run.id).await.unwrap().unwrap();
     assert_eq!(ended.status, RunStatus::Finished);
     assert_eq!(ended.outcome, Some(RunOutcome::Blocked));
+    assert_eq!(ended.log_tail.as_deref(), Some("last words"));
     let task = app.state.store.get_task(blocked.id).await.unwrap().unwrap();
     assert_eq!(task.status, TaskStatus::Blocked);
 
