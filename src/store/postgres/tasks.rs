@@ -50,7 +50,7 @@ pub(super) async fn enqueue_source_lifecycle_in(
         _ => return Ok(()),
     };
     let close = if task.status == TaskStatus::Cancelled {
-        sqlx::query_scalar::<_, bool>("SELECT COALESCE((SELECT close_issue_on_cancel FROM standing_jobs WHERE id = (SELECT standing_job_id FROM tasks WHERE id = $1)), false)").bind(task.id.as_uuid()).fetch_one(&mut *tx).await?
+        sqlx::query_scalar::<_, bool>("SELECT COALESCE((SELECT close_issue_on_cancel FROM standing_jobs WHERE scope_id = axl_current_scope() AND id = (SELECT standing_job_id FROM tasks WHERE id = $1)), false)").bind(task.id.as_uuid()).fetch_one(&mut *tx).await?
     } else {
         true
     };

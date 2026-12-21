@@ -151,6 +151,22 @@ async fn cancellation_effect_comments_with_reason_and_closes_the_issue() {
         )
         .await
         .unwrap();
+    let accepted = store
+        .claim_task_source_effects(TaskSourceEffectClaim {
+            now: T0,
+            lease: time::Duration::minutes(1),
+            limit: 10,
+        })
+        .await
+        .unwrap();
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(accepted[0].kind, "comment_accepted");
+    assert!(
+        store
+            .complete_task_source_effect(accepted[0].id, accepted[0].attempts, T0)
+            .await
+            .unwrap()
+    );
     store
         .enqueue_task_source_effect(&NewTaskSourceEffect {
             id: uuid::Uuid::now_v7(),

@@ -526,7 +526,10 @@ store_matrix!(task_update_clears_eligibility_pins, |store: Arc<
         .iter()
         .find(|event| event["kind"] == "edited")
         .unwrap();
-    assert_eq!(edited["payload"]["previous_eligibility"]["host"], "intake");
+    assert_eq!(
+        edited["payload"]["previous_eligibility"]["host"], "intake",
+        "{edited}"
+    );
     assert_eq!(
         edited["payload"]["previous_eligibility"]["harness"],
         "codex"
