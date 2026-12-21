@@ -29,10 +29,13 @@
       {% if !f.group.is_empty() %}<fieldset class="setting-group"><legend>{{ f.group }}</legend>{% endif %}
       {% if f.control == "check" %}
       <label class="check"><input type="checkbox" name="{{ r.key }}:{{ f.name }}" value="{{ f.value }}"{% if f.checked %} checked{% endif %}{% if r.disabled_reason.is_some() %} disabled{% endif %}> {{ f.label }}</label>
+      {% else if f.control == "note" %}
+      {#- A schedule's "Next run": the preview swaps its text in as you edit. -#}
+      <p class="setting-next-run" id="{{ r.key }}-{{ f.name }}" aria-live="polite"><span{% if f.bad %} class="setting-error"{% endif %}>{{ f.value }}</span></p>
       {% else if f.control == "picker-multi" %}
       <span class="field">{% call picker::select(r.key ~ "-" ~ f.name, r.key ~ ":" ~ f.name, f.label, f.picker(), multiple = true, placeholder = f.placeholder) %}{% endcall %}</span>
       {% else %}
-      <span class="field">
+      <span class="field"{% if !f.show_for.is_empty() %} data-show-for="{{ f.show_for }}"{% endif %}>
         <label for="{{ r.key }}-{{ f.name }}">{{ f.label }}</label>
         {% if f.control == "select" %}
         <select id="{{ r.key }}-{{ f.name }}" name="{{ r.key }}:{{ f.name }}"{% if r.disabled_reason.is_some() %} disabled{% endif %}>
@@ -48,6 +51,8 @@
         <textarea id="{{ r.key }}-{{ f.name }}" class="list-editor" name="{{ r.key }}:{{ f.name }}" rows="{{ f.rows }}" wrap="off" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="{{ f.placeholder }}" data-list-editor="{{ f.label }}"{% if !f.options.is_empty() %} data-list-keys="{% for o in f.options %}{{ o.value }}{% if !loop.last %} {% endif %}{% endfor %}"{% endif %} aria-describedby="{{ r.key }}-{{ f.name }}-check"{% if r.disabled_reason.is_some() %} disabled{% endif %}>
 {{ f.value }}</textarea>
         <span class="list-editor-check" id="{{ r.key }}-{{ f.name }}-check" data-list-editor-check aria-live="polite" hidden></span>
+        {% else if f.control == "time" %}
+        <input id="{{ r.key }}-{{ f.name }}" type="time" name="{{ r.key }}:{{ f.name }}" value="{{ f.value }}"{% if r.disabled_reason.is_some() %} disabled{% endif %}>
         {% else if f.control == "textarea" %}
         <textarea id="{{ r.key }}-{{ f.name }}" name="{{ r.key }}:{{ f.name }}" rows="{% if f.rows > 0 %}{{ f.rows }}{% else %}3{% endif %}" placeholder="{{ f.placeholder }}"{% if r.disabled_reason.is_some() %} disabled{% endif %}>{{ f.value }}</textarea>
         {% else %}

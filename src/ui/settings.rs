@@ -108,6 +108,11 @@ pub struct Field {
     /// the group is a fieldset up to the field marked `group_end`.
     pub group: String,
     pub group_end: bool,
+    /// Shown only while the group's `:repeat` select holds one of these words (CSS, no
+    /// script); blank: always shown.
+    pub show_for: &'static str,
+    /// A `note`'s text is a reason the group would be refused.
+    pub bad: bool,
 }
 
 impl Field {
@@ -435,6 +440,8 @@ struct RowContext {
     effective: crate::settings::Effective,
     /// What each host's harnesses reported they can run (the planning-model row).
     reported: Vec<crate::store::HarnessModels>,
+    /// The server's local time, for the schedules' "Next run".
+    now: time::OffsetDateTime,
 }
 
 impl RowContext {
@@ -475,6 +482,7 @@ impl RowContext {
             all,
             overridden_in,
             effective,
+            now: state.clock.local_now(),
             reported: if reported {
                 state.store.reported_models().await?
             } else {
@@ -515,7 +523,7 @@ impl RowContext {
             let order: Vec<&str> = (0..)
                 .map_while(|i| posted.and_then(|f| form_field(f, key, &format!("s{i}:name"))))
                 .collect();
-            r.fields = schedule_fields(&e.value, &order);
+            r.fields = schedule_fields(&e.value, &order, self.now);
         }
         if matches!(e.spec.kind, Kind::PlanningModels) {
             r.reported = reported_lines(&self.reported);
@@ -701,6 +709,17 @@ pub(crate) fn label_of(key: &str, value: &str) -> String {
         ("ui.theme", "system") => "Follow the system",
         ("ui.board_delivery_layout", "single") => "One Shipping column",
         ("ui.board_delivery_layout", "stages") => "A column per stage",
+        ("work.schedules.repeat", "daily") => "Every day",
+        ("work.schedules.repeat", "weekly") => "Every week",
+        ("work.schedules.repeat", "monthly") => "Every month",
+        ("work.schedules.repeat", "cron") => "Advanced: cron expression",
+        ("work.schedules.weekday", "mon") => "Monday",
+        ("work.schedules.weekday", "tue") => "Tuesday",
+        ("work.schedules.weekday", "wed") => "Wednesday",
+        ("work.schedules.weekday", "thu") => "Thursday",
+        ("work.schedules.weekday", "fri") => "Friday",
+        ("work.schedules.weekday", "sat") => "Saturday",
+        ("work.schedules.weekday", "sun") => "Sunday",
         ("work.schedules.if_open", "skip") => "Skip this run",
         ("work.schedules.if_open", "stack") => "Create another task",
         ("work.autonomy", "resume") => "Resume held tasks",
@@ -1287,8 +1306,9 @@ fn fields(e: &EffectiveSetting, all: &[Project], custom: &Value) -> Vec<Field> {
         // One group per preset, then an empty one: naming it adds a preset, clearing a
         // preset's name removes it.
         Kind::RiskPresets => preset_fields(v, &[]),
-        // One group per schedule, then an empty one, as for presets.
-        Kind::Schedules => schedule_fields(v, &[]),
+        // One group per schedule, then an empty one, as for presets; `RowContext::view`
+        // builds them, since their "Next run" needs the clock.
+        Kind::Schedules => Vec::new(),
         Kind::LabelPolicy => {
             let names = v
                 .get("names")
@@ -1435,8 +1455,9 @@ fn preset_fields(v: &Value, order: &[&str]) -> Vec<Field> {
 }
 
 /// `work.schedules` as one group per schedule, posted ones first in `order`, then an empty
-/// group: naming it adds a schedule, clearing a name removes it.
-fn schedule_fields(v: &Value, order: &[&str]) -> Vec<Field> {
+/// group: naming it adds a schedule, clearing a name removes it. Each group's "Next run" is
+/// from `now`, the server's local time.
+fn schedule_fields(v: &Value, order: &[&str], now: time::OffsetDateTime) -> Vec<Field> {
     let empty = json!({});
     let all = v.as_object();
     let posted = order.iter().filter_map(|n| Some((*n, all?.get(*n)?)));
@@ -1453,6 +1474,9 @@ fn schedule_fields(v: &Value, order: &[&str]) -> Vec<Field> {
         .flat_map(|(i, (name, s))| {
             let at = |field: &str| format!("s{i}:{field}");
             let str_of = |f: &str| str_at(s, f).unwrap_or_default();
+            let when = str_of("when");
+            let (repeat, weekday, day, clock, cron) = when_parts(when);
+            let (next, bad) = next_run(if when.is_empty() { "daily 09:00" } else { when }, now);
             let mut group = vec![
                 text_field(&at("name"), "Name", name, "triage"),
                 text_field(
@@ -1461,12 +1485,54 @@ fn schedule_fields(v: &Value, order: &[&str]) -> Vec<Field> {
                     str_of("title"),
                     "Triage new issues",
                 ),
-                text_field(
-                    &at("when"),
-                    "When (daily 09:00, weekly mon 09:00, monthly 1 09:00, or 5-field cron)",
-                    str_of("when"),
-                    "daily 09:00",
+                select(
+                    &at("repeat"),
+                    "Repeats",
+                    choices("work.schedules.repeat", SCHEDULE_REPEATS, Some(repeat)),
                 ),
+                Field {
+                    show_for: "weekly",
+                    ..select(
+                        &at("weekday"),
+                        "On",
+                        choices("work.schedules.weekday", SCHEDULE_WEEKDAYS, Some(&weekday)),
+                    )
+                },
+                Field {
+                    name: at("day"),
+                    label: "Day of the month (1 to 28)",
+                    control: "number",
+                    value: day,
+                    min: 1,
+                    max: 28,
+                    show_for: "monthly",
+                    ..Field::default()
+                },
+                Field {
+                    name: at("time"),
+                    label: "At (server time)",
+                    control: "time",
+                    value: clock,
+                    show_for: "daily weekly monthly",
+                    ..Field::default()
+                },
+                Field {
+                    show_for: "cron",
+                    ..text_field(
+                        &at("cron"),
+                        "Cron expression (minute hour day-of-month month day-of-week)",
+                        &cron,
+                        "0 9 * * mon-fri",
+                    )
+                },
+                Field {
+                    name: at("next"),
+                    label: "Next run",
+                    control: "note",
+                    value: next,
+                    bad,
+                    ..Field::default()
+                },
                 Field {
                     name: at("body"),
                     label: "Task body",
@@ -1513,6 +1579,87 @@ fn schedule_fields(v: &Value, order: &[&str]) -> Vec<Field> {
             group
         })
         .collect()
+}
+
+/// The schedule form's "Repeats" choices: the presets, or `cron` for the advanced field.
+const SCHEDULE_REPEATS: &[&str] = &["daily", "weekly", "monthly", "cron"];
+const SCHEDULE_WEEKDAYS: &[&str] = &["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+
+/// A stored `when` as the form's parts: `(repeat, weekday, day of month, HH:MM, cron)`. A
+/// new schedule starts as `daily 09:00`; anything but a preset is a cron expression. A
+/// preset's cron field holds the same slots, so switching to cron starts from them.
+fn when_parts(when: &str) -> (&'static str, String, String, String, String) {
+    let words: Vec<&str> = when.split_whitespace().collect();
+    let first = words.first().map(|w| w.to_ascii_lowercase());
+    let (repeat, weekday, day, at) = match (first.as_deref(), &words[..]) {
+        (None, _) => ("daily", "mon".to_string(), "1", "09:00"),
+        (Some("daily"), [_, at]) => ("daily", "mon".into(), "1", *at),
+        (Some("weekly"), [_, d, at]) => {
+            let d: String = d.to_ascii_lowercase().chars().take(3).collect();
+            ("weekly", d, "1", *at)
+        }
+        (Some("monthly"), [_, d, at]) => ("monthly", "mon".into(), *d, *at),
+        _ => ("cron", "mon".into(), "1", "09:00"),
+    };
+    match parse_clock(at).filter(|_| repeat != "cron") {
+        Some(m) => {
+            let (h, m) = (m / 60, m % 60);
+            let cron = match repeat {
+                "weekly" => format!("{m} {h} * * {weekday}"),
+                "monthly" => format!("{m} {h} {day} * *"),
+                _ => format!("{m} {h} * * *"),
+            };
+            (repeat, weekday, day.into(), format!("{h:02}:{m:02}"), cron)
+        }
+        None => (
+            "cron",
+            weekday,
+            day.into(),
+            "09:00".into(),
+            when.to_string(),
+        ),
+    }
+}
+
+/// Group `i`'s `when` as the form posted it: a preset from its parts, the cron field, or
+/// (a client without the parts) `s<i>:when` itself.
+fn posted_when(form: &HashMap<String, String>, key: &str, i: usize) -> String {
+    let get = |f: &str| form_field(form, key, &format!("s{i}:{f}")).unwrap_or_default();
+    match get("repeat") {
+        "daily" => format!("daily {}", get("time")),
+        "weekly" => format!("weekly {} {}", get("weekday"), get("time")),
+        "monthly" => format!("monthly {} {}", get("day"), get("time")),
+        "cron" => get("cron").to_string(),
+        _ => get("when").to_string(),
+    }
+}
+
+/// The "Next run" line for `when` from `now` (local), and whether it is a refusal instead.
+fn next_run(when: &str, now: time::OffsetDateTime) -> (String, bool) {
+    let when = match crate::schedule::When::parse(when) {
+        Ok(w) => w,
+        Err(why) => return (format!("Not valid, not saved: {why}"), true),
+    };
+    let at = time::PrimitiveDateTime::new(now.date(), now.time());
+    let Some(next) = when.next_after(at) else {
+        return ("No run in the next eight years".into(), false);
+    };
+    let (h, m, _) = now.offset().as_hms();
+    let sign = if now.offset().is_negative() { '-' } else { '+' };
+    (
+        format!(
+            "Next run: {} {} {} {}, {:02}:{:02}, in the server's time zone (UTC{sign}{:02}:{:02})",
+            next.weekday(),
+            next.day(),
+            next.month(),
+            next.year(),
+            next.hour(),
+            next.minute(),
+            h.abs(),
+            m.abs(),
+        ),
+        false,
+    )
 }
 
 /// The risk-tiers row's "Test a path" field: never saved, only previewed.
@@ -1923,7 +2070,7 @@ fn form_value(key: &str, kind: Kind, form: &HashMap<String, String>) -> UiResult
                     json!({
                         "title": get(&at("title")),
                         "body": untrimmed(form, key, &at("body")).replace("\r\n", "\n"),
-                        "when": get(&at("when")),
+                        "when": posted_when(form, key, i),
                         "if_open": get(&at("if_open")),
                         "start_now": get(&at("start_now")) == "on",
                         "priority": get(&at("priority")),
@@ -2188,6 +2335,8 @@ struct SettingJson {
     key: String,
     /// The risk-tiers row's test answer and cover, swapped in out of band.
     cover: Option<Cover>,
+    /// The schedules row's "Next run" lines, out of band: `(field id, text, bad)`.
+    next_runs: Vec<(String, String, bool)>,
 }
 
 /// `POST /ui/settings/preview`: `scope`, `key` and the key's fields, as `set` takes them.
@@ -2207,6 +2356,21 @@ pub async fn preview_setting(
             crate::settings::check(scope, key, &value)
                 .map_err(|e| write_error(SettingsError::Invalid(e)))
         });
+    // Each schedule's next run, or why its when is refused, even when another field
+    // refuses the save.
+    let next_runs = if crate::settings::spec(key).is_some_and(|s| matches!(s.kind, Kind::Schedules))
+    {
+        let now = state.clock.local_now();
+        (0..)
+            .take_while(|i| form_field(&form, key, &format!("s{i}:name")).is_some())
+            .map(|i| {
+                let (text, bad) = next_run(&posted_when(&form, key, i), now);
+                (format!("{key}-s{i}:next"), text, bad)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     // Refused tiers clear the test answer and the cover, which would describe older tiers.
     let tiers = crate::settings::spec(key).is_some_and(|s| matches!(s.kind, Kind::RiskTiers));
     let refused = |why: String| SettingJson {
@@ -2224,6 +2388,7 @@ pub async fn preview_setting(
             },
             layers: vec![],
         }),
+        next_runs: next_runs.clone(),
     };
     let view = match checked {
         Ok((spec, value)) => {
@@ -2239,6 +2404,7 @@ pub async fn preview_setting(
                 error: None,
                 key: key.to_string(),
                 cover,
+                next_runs: next_runs.clone(),
             }
         }
         Err(UiError::Invalid(why)) => refused(why),
