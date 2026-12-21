@@ -555,8 +555,9 @@ pub trait Store: Send + Sync {
     /// a project with enabled stages, with a `task_stages` row (any stage: In PR may be the
     /// last; or no PR and at least one child), no open PR and no child that is not `done` /
     /// `cancelled`.
-    /// Oldest first. Candidates only: `complete_task` with `released_only` decides.
-    async fn released_stranded(&self) -> StoreResult<Vec<Task>>;
+    /// Oldest first, each with whether it has a PR of its own. Candidates only:
+    /// `complete_task` with `released_only` decides.
+    async fn released_stranded(&self) -> StoreResult<Vec<(Task, bool)>>;
 
     // ---- delivery: stage moves and signals ----
 

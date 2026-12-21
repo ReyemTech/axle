@@ -875,11 +875,12 @@ impl PostgresStore {
         .collect()
     }
 
-    pub(super) async fn released_stranded(&self) -> StoreResult<Vec<Task>> {
+    pub(super) async fn released_stranded(&self) -> StoreResult<Vec<(Task, bool)>> {
         sqlx::query(concat!(
             "SELECT ",
             task_cols!(),
-            " FROM tasks
+            ", EXISTS (SELECT 1 FROM task_prs p WHERE p.task_id = tasks.id) AS has_pr
+             FROM tasks
              WHERE scope_id = axl_current_scope()
                AND status IN ('open', 'claimed', 'blocked', 'review')
                AND EXISTS (SELECT 1 FROM project_delivery d
@@ -899,7 +900,7 @@ impl PostgresStore {
         .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
-        .map(task_from)
+        .map(|r| Ok((task_from(r)?, r.try_get::<bool, _>("has_pr")?)))
         .collect()
     }
 

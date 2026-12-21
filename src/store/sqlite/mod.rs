@@ -628,7 +628,7 @@ impl Store for SqliteStore {
         SqliteStore::complete_task(self, req).await
     }
 
-    async fn released_stranded(&self) -> StoreResult<Vec<Task>> {
+    async fn released_stranded(&self) -> StoreResult<Vec<(Task, bool)>> {
         SqliteStore::released_stranded(self).await
     }
 

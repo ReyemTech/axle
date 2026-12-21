@@ -3376,7 +3376,7 @@ impl Store for MeteredStore {
             .await
     }
 
-    async fn released_stranded(&self) -> StoreResult<Vec<Task>> {
+    async fn released_stranded(&self) -> StoreResult<Vec<(Task, bool)>> {
         self.timed("released_stranded", self.inner.released_stranded())
             .await
     }

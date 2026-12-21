@@ -898,12 +898,14 @@ impl SqliteStore {
         .collect()
     }
 
-    pub(super) async fn released_stranded(&self) -> StoreResult<Vec<Task>> {
+    pub(super) async fn released_stranded(&self) -> StoreResult<Vec<(Task, bool)>> {
         let in_scope = self.db.scope();
         sqlx::query(concat!(
             "SELECT ",
             task_cols!(),
-            " FROM tasks
+            ", EXISTS (SELECT 1 FROM task_prs p
+                        WHERE p.scope_id = ?1 AND p.task_id = tasks.id) AS has_pr
+             FROM tasks
              WHERE scope_id = ?1 AND status IN ('open', 'claimed', 'blocked', 'review')
                AND EXISTS (SELECT 1 FROM project_delivery d
                             WHERE d.scope_id = ?1 AND d.project_id = tasks.project_id
@@ -927,7 +929,7 @@ impl SqliteStore {
         .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
-        .map(task_from)
+        .map(|r| Ok((task_from(r)?, r.try_get::<bool, _>("has_pr")?)))
         .collect()
     }
 

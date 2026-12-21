@@ -347,7 +347,7 @@ impl DeliveryService {
     pub async fn complete_released(&self) -> Result<usize, DeliveryError> {
         let mut on = std::collections::HashMap::new();
         let mut done = 0;
-        for task in self.store.released_stranded().await? {
+        for (task, has_pr) in self.store.released_stranded().await? {
             if done >= RELEASED_PER_PASS {
                 break;
             }
@@ -364,13 +364,13 @@ impl DeliveryService {
                     v
                 }
             };
-            // Not there yet (a task at Merged waiting for a release): no write to refuse. The
-            // store still re-checks every write it gets.
-            if !enabled
-                || task
-                    .delivery_stage
-                    .is_some_and(|s| last.is_some_and(|l| s < l))
-            {
+            // A task's own PR not there yet (at Merged waiting for a release): no write to
+            // refuse. A PR-less parent shows its children's stage, which may stop short of
+            // this project's last one, so the store judges it. The store re-checks every write.
+            let short = task
+                .delivery_stage
+                .is_some_and(|s| last.is_some_and(|l| s < l));
+            if !enabled || (has_pr && short) {
                 continue;
             }
             let stage = last.map(|s| s.as_str());

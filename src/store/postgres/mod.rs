@@ -648,7 +648,7 @@ impl Store for PostgresStore {
         PostgresStore::complete_task(self, req).await
     }
 
-    async fn released_stranded(&self) -> StoreResult<Vec<Task>> {
+    async fn released_stranded(&self) -> StoreResult<Vec<(Task, bool)>> {
         PostgresStore::released_stranded(self).await
     }
 

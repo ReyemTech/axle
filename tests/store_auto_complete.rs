@@ -668,10 +668,13 @@ store_matrix!(
             .await;
         // The sweep read the task as a candidate ...
         let read = fx.store.released_stranded().await.unwrap();
-        assert_eq!(read.iter().map(|t| t.id).collect::<Vec<_>>(), [task.id]);
+        assert_eq!(
+            read.iter().map(|(t, _)| t.id).collect::<Vec<_>>(),
+            [task.id]
+        );
         // ... then its owner completed it.
         fx.store
-            .complete_task(&fx.auto_complete(&read[0], T1))
+            .complete_task(&fx.auto_complete(&read[0].0, T1))
             .await
             .unwrap()
             .expect("the owner's completion applies");
@@ -680,7 +683,7 @@ store_matrix!(
         // The sweep's write from its stale read misses.
         assert!(
             fx.store
-                .complete_task(&fx.released_req(&read[0]))
+                .complete_task(&fx.released_req(&read[0].0))
                 .await
                 .unwrap()
                 .is_none()
@@ -705,3 +708,84 @@ store_matrix!(released_completes_at_in_pr_when_final, |store: Arc<
     let done = fx.done_events(task.id).await;
     assert_eq!(done[0].payload.as_ref().unwrap()["stage"], "in_pr");
 });
+
+store_matrix!(
+    released_completes_prless_parent_of_shorter_project,
+    |store: Arc<dyn Store>| async move {
+        let fx = Fx::released_fx(store).await;
+        // The child's project stops at Merged.
+        let other = IdentityService::resolve(
+            &*fx.store,
+            &TestClock::new(T0),
+            IdentityInput {
+                project_key: Some("github.com/reyemtech/other".into()),
+                host: "mac".into(),
+                harness: "claude-code".into(),
+                session: SessionId::new(),
+                token: common::token(&*fx.store).await,
+                folder: None,
+            },
+        )
+        .await
+        .unwrap()
+        .project
+        .unwrap();
+        let mut d = ProjectDelivery::defaults(&other, T0);
+        d.stages = vec![DeliveryStage::InPr, DeliveryStage::Merged];
+        fx.store.set_project_delivery(&d, None, None).await.unwrap();
+
+        // A parent spanning the child's project.
+        let parent = fx
+            .svc
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: fx.owner.project.clone().unwrap().id,
+                    extra_projects: vec![other.id],
+                    title: "parent".into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        let child = fx
+            .svc
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: other.id,
+                    parent_id: Some(parent.id),
+                    title: "child".into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        fx.force(child.id, TaskStatus::Claimed).await;
+        fx.pr_at(child.id, 12, PrState::Merged, DeliveryStage::Merged)
+            .await;
+        let child = fx.force(child.id, TaskStatus::Done).await;
+        assert_eq!(child.delivery_stage, Some(DeliveryStage::Merged));
+        // The parent shows its child's stage, Merged, below its own project's Released.
+        fx.store
+            .advance_stage(&StageMove {
+                task: parent.id,
+                to: DeliveryStage::Merged,
+                implied: Vec::new(),
+                signal_id: None,
+                detail: None,
+                actor: Actor::Human,
+                token: None,
+                now: T0,
+                unblock: None,
+            })
+            .await
+            .unwrap()
+            .expect("the stage moves");
+        let parent = fx.force(parent.id, TaskStatus::Review).await;
+        assert_eq!(parent.delivery_stage, Some(DeliveryStage::Merged));
+
+        assert_eq!(fx.delivery().complete_released().await.unwrap(), 1);
+        assert_eq!(fx.get(parent.id).await.status, TaskStatus::Done);
+    }
+);

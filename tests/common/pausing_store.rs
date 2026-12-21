@@ -2751,7 +2751,7 @@ impl Store for PausingStore {
         self.inner.complete_task(req).await
     }
 
-    async fn released_stranded(&self) -> StoreResult<Vec<Task>> {
+    async fn released_stranded(&self) -> StoreResult<Vec<(Task, bool)>> {
         self.before("released_stranded").await;
         self.maybe_fail("released_stranded")?;
         self.inner.released_stranded().await
