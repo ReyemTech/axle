@@ -34,6 +34,44 @@ impl SqliteStore {
         tx.commit().await?;
         Ok(())
     }
+    pub(super) async fn apply_config_snapshot(
+        &self,
+        snapshot: &ConfigSnapshotWrite,
+        supersede: Option<&str>,
+        changes: &[PendingChangeWrite],
+    ) -> StoreResult<ConfigSnapshot> {
+        let x = snapshot;
+        let mut tx = self.db.write().await?;
+        sqlx::query("INSERT INTO config_snapshots(scope_id,id,project_id,source_id,commit_sha,path,blob_sha,parsed_json,errors,state,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)")
+            .bind(self.db.scope()).bind(x.id.to_string()).bind(x.project_id.map(|v| v.to_string())).bind(x.source_id.map(|v| v.to_string()))
+            .bind(&x.commit_sha).bind(&x.path).bind(&x.blob_sha).bind(x.parsed_json.as_ref().map(serde_json::Value::to_string))
+            .bind(x.errors.to_string()).bind(&x.state).bind(ts::enc(x.created_at)).execute(&mut *tx).await?;
+        if let Some(blob) = &x.blob_sha {
+            sqlx::query("INSERT INTO snapshot_files(scope_id,snapshot_id,path,blob_sha) VALUES(?1,?2,?3,?4) ON CONFLICT(scope_id,snapshot_id,path) DO NOTHING")
+                .bind(self.db.scope()).bind(x.id.to_string()).bind(&x.path).bind(blob).execute(&mut *tx).await?;
+        }
+        if let Some(prefix) = supersede {
+            sqlx::query("UPDATE pending_changes SET state='superseded',decided_by='axle',decided_at=?2 WHERE scope_id = ?1 AND state='open' AND substr(subject,1,length(?3)) = ?3")
+                .bind(self.db.scope()).bind(ts::enc(x.created_at)).bind(prefix).execute(&mut *tx).await?;
+        }
+        for c in changes {
+            sqlx::query("INSERT INTO pending_changes(scope_id,id,kind,subject,from_value,to_value,snapshot_id,state,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,'open',?8)")
+                .bind(self.db.scope()).bind(c.id.to_string()).bind(&c.kind).bind(&c.subject).bind(c.from_value.as_ref().map(serde_json::Value::to_string)).bind(c.to_value.as_ref().map(serde_json::Value::to_string)).bind(c.snapshot_id.map(|v| v.to_string())).bind(ts::enc(c.created_at)).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(ConfigSnapshot {
+            id: x.id,
+            project_id: x.project_id,
+            source_id: x.source_id,
+            commit_sha: x.commit_sha.clone(),
+            path: x.path.clone(),
+            blob_sha: x.blob_sha.clone(),
+            parsed_json: x.parsed_json.clone(),
+            errors: x.errors.clone(),
+            state: x.state.clone(),
+            created_at: x.created_at,
+        })
+    }
     pub(super) async fn live_config_snapshots(&self) -> StoreResult<Vec<ConfigSnapshot>> {
         use sqlx::Row;
         let rows = sqlx::query("SELECT id,project_id,source_id,commit_sha,path,blob_sha,parsed_json AS parsed_json,errors AS errors,state,created_at FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY project_id, path ORDER BY created_at DESC, id DESC) AS rn FROM config_snapshots WHERE scope_id = ?1 AND state = 'applied') s WHERE rn = 1 ORDER BY created_at")

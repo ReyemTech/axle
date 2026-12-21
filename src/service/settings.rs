@@ -47,7 +47,12 @@ pub async fn effective(
         Some(p) => Some(store.list_settings(SettingScope::Project(p)).await?),
         None => None,
     };
-    let files = file_layers(&store.live_config_snapshots().await?, project);
+    // A folded project's file is its survivor's, as its rows are.
+    let survivor = match project {
+        Some(p) => Some(store.get_project(p).await?.map_or(p, |x| x.id)),
+        None => None,
+    };
+    let files = file_layers(&store.live_config_snapshots().await?, survivor);
     Ok(Effective::resolve_layers(&user, rows.as_deref(), &files))
 }
 

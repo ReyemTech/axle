@@ -792,8 +792,9 @@ async fn store_calls_per_route() {
     budget("settings, a project", &settings_project, 33);
     budget("settings, boosted", &settings_boosted, 4);
     // A save in place: the scope's rows before, the write, its outbox row; the row it
-    // answers with reads the (just cleared, then cached) settings once.
-    budget("setting saved in place", &setting_saved, 5);
+    // answers with reads the (just cleared, then cached) settings once; the workspace repo's
+    // locks are checked before the write (one read of the config file layers).
+    budget("setting saved in place", &setting_saved, 6);
     budget("needs", &needs, 30);
     // The task page: the confirm dialogs are markup only; nothing per subtask, link or message.
     // It reads the latest estimate event, or the creation event when no revision exists.

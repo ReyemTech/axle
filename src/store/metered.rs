@@ -4168,6 +4168,22 @@ impl Store for MeteredStore {
         self.timed("put_config_blob", self.inner.put_config_blob(x))
             .await
     }
+    async fn apply_config_snapshot(
+        &self,
+        snapshot: &ConfigSnapshotWrite,
+        supersede: Option<&str>,
+        changes: &[PendingChangeWrite],
+    ) -> StoreResult<ConfigSnapshot> {
+        let out = self
+            .timed(
+                "apply_config_snapshot",
+                self.inner
+                    .apply_config_snapshot(snapshot, supersede, changes),
+            )
+            .await;
+        self.clear_settings();
+        out
+    }
     async fn live_config_snapshots(&self) -> StoreResult<Vec<ConfigSnapshot>> {
         let Some(cache) = &self.cache else {
             return self

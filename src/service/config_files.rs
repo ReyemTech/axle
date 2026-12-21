@@ -17,16 +17,13 @@ use uuid::Uuid;
 use crate::domain::ProjectId;
 use crate::settings::{ConfigFile, FileLayer, FileLayers, parse_config, spec};
 use crate::store::{
-    ConfigBlobWrite, ConfigSnapshot, ConfigSnapshotWrite, PendingChangeWrite, SnapshotFileWrite,
-    Store, StoreError, StoreResult,
+    ConfigBlobWrite, ConfigSnapshot, ConfigSnapshotWrite, PendingChangeWrite, Store, StoreResult,
 };
 
 /// A snapshot in force.
 pub const APPLIED: &str = "applied";
 /// A snapshot of a file that failed a check; it never becomes a layer.
 pub const REFUSED: &str = "refused";
-/// Who supersedes a pending change a newer file replaced.
-const ACTOR: &str = "axle";
 
 /// One fetched config file.
 #[derive(Debug, Clone)]
@@ -139,10 +136,9 @@ pub async fn apply(
     let parsed = match parse_config(file, f.text) {
         Ok(p) => p,
         Err(errors) => {
-            let s = store
-                .put_config_snapshot(&snapshot(REFUSED, None, json!(errors)))
+            store
+                .apply_config_snapshot(&snapshot(REFUSED, None, json!(errors)), None, &[])
                 .await?;
-            link_blob(store, &s, f.blob_sha).await?;
             return Ok(Applied::Refused(errors));
         }
     };
@@ -178,51 +174,29 @@ pub async fn apply(
     } else {
         parsed.lock
     };
-    let s = store
-        .put_config_snapshot(&snapshot(
-            APPLIED,
-            Some(json!({"settings": applied, "lock": lock})),
-            json!([]),
-        ))
-        .await?;
-    link_blob(store, &s, f.blob_sha).await?;
-    // This file replaces every change an older one of the same layer still asks for.
+    let s = snapshot(
+        APPLIED,
+        Some(json!({"settings": applied, "lock": lock})),
+        json!([]),
+    );
     let layer = layer_name(f.project);
-    let prefix = format!("{layer}/");
-    for old in store.open_pending_changes().await? {
-        if old.subject.starts_with(&prefix) {
-            match store
-                .decide_pending_change(old.id, "superseded", ACTOR, now)
-                .await
-            {
-                Ok(_) | Err(StoreError::NotFound(_)) => {}
-                Err(e) => return Err(e),
-            }
-        }
-    }
-    let count = pending.len();
-    for (kind, key, from_value, to_value) in pending {
-        store
-            .create_pending_change(&PendingChangeWrite {
-                id: Uuid::now_v7(),
-                kind: kind.to_string(),
-                subject: format!("{layer}/{key}"),
-                from_value,
-                to_value,
-                snapshot_id: Some(s.id),
-                created_at: now,
-            })
-            .await?;
-    }
-    Ok(Applied::Applied { pending: count })
-}
-
-async fn link_blob(store: &dyn Store, s: &ConfigSnapshot, blob_sha: &str) -> StoreResult<()> {
-    store
-        .put_snapshot_file(&SnapshotFileWrite {
-            snapshot_id: s.id,
-            path: s.path.clone(),
-            blob_sha: blob_sha.to_string(),
+    let changes: Vec<PendingChangeWrite> = pending
+        .into_iter()
+        .map(|(kind, key, from_value, to_value)| PendingChangeWrite {
+            id: Uuid::now_v7(),
+            kind: kind.to_string(),
+            subject: format!("{layer}/{key}"),
+            from_value,
+            to_value,
+            snapshot_id: Some(s.id),
+            created_at: now,
         })
-        .await
+        .collect();
+    // This file replaces every change an older one of the same layer still asks for.
+    store
+        .apply_config_snapshot(&s, Some(&format!("{layer}/")), &changes)
+        .await?;
+    Ok(Applied::Applied {
+        pending: changes.len(),
+    })
 }
