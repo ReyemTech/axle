@@ -2751,6 +2751,12 @@ impl Store for PausingStore {
         self.inner.complete_task(req).await
     }
 
+    async fn released_stranded(&self) -> StoreResult<Vec<Task>> {
+        self.before("released_stranded").await;
+        self.maybe_fail("released_stranded")?;
+        self.inner.released_stranded().await
+    }
+
     async fn advance_stage(&self, m: &StageMove) -> StoreResult<Option<StageMoved>> {
         self.before("advance_stage").await;
         self.maybe_fail("advance_stage")?;

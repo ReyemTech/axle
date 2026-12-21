@@ -648,6 +648,10 @@ impl Store for PostgresStore {
         PostgresStore::complete_task(self, req).await
     }
 
+    async fn released_stranded(&self) -> StoreResult<Vec<Task>> {
+        PostgresStore::released_stranded(self).await
+    }
+
     async fn advance_stage(&self, m: &StageMove) -> StoreResult<Option<StageMoved>> {
         PostgresStore::advance_stage(self, m).await
     }

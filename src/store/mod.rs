@@ -551,6 +551,11 @@ pub trait Store: Send + Sync {
     /// payload gains `"delivering": "<stage>"`. `None` (nothing written, the link included)
     /// when the guard did not match.
     async fn complete_task(&self, req: &CompleteRequest) -> StoreResult<Option<Completed>>;
+    /// Live tasks (`open`, `claimed`, `blocked`, `review`) whose delivery looks finished: in
+    /// a project with enabled stages, with a `task_stages` row at Merged or later (or no PR
+    /// and at least one child), no open PR and no child that is not `done` / `cancelled`.
+    /// Oldest first. Candidates only: `complete_task` with `released_only` decides.
+    async fn released_stranded(&self) -> StoreResult<Vec<Task>>;
 
     // ---- delivery: stage moves and signals ----
 

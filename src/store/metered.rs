@@ -3376,6 +3376,11 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn released_stranded(&self) -> StoreResult<Vec<Task>> {
+        self.timed("released_stranded", self.inner.released_stranded())
+            .await
+    }
+
     async fn advance_stage(&self, m: &StageMove) -> StoreResult<Option<StageMoved>> {
         self.timed("advance_stage", self.inner.advance_stage(m))
             .await

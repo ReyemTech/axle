@@ -457,3 +457,126 @@ fn release_url_encodes_the_tag() {
         Some("https://ghe.example.com/acme/web/releases/tag/web%2Fv1.0%23rc%3F1")
     );
 }
+
+/// An open task in `project` whose PR `n` merged and whose own stage reached Merged, but
+/// whose status never moved: what a skipped state change leaves behind.
+async fn stranded(f: &Fx, project: axle::domain::ProjectId, n: i64) -> TaskId {
+    use axle::domain::{Actor, PrLinkedBy, PrState};
+    use axle::store::{LinkPrRequest, NewTaskPr, PrSnapshot as StoredPr, StageMove};
+    let t = f
+        .svc
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: project,
+                title: format!("s{n}"),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    f.store
+        .link_pr(&LinkPrRequest {
+            task: t.id,
+            pr: NewTaskPr {
+                repo: "acme/web".into(),
+                number: Some(n),
+                url: format!("https://github.com/acme/web/pull/{n}"),
+                linked_by: PrLinkedBy::Agent,
+                project_id: None,
+            },
+            actor: Actor::Human,
+            token: None,
+            now: T0,
+        })
+        .await
+        .unwrap();
+    f.store
+        .update_pr_snapshot(
+            &StoredPr {
+                repo: "acme/web".into(),
+                number: n,
+                state: PrState::Merged,
+                title: "t".into(),
+                head_ref: format!("feat/{n}"),
+                head_sha: format!("head{n}"),
+                base_ref: "main".into(),
+                default_branch: Some("main".into()),
+                merged_at: Some(T0),
+                merge_commit_sha: None,
+                mergeable: None,
+                opened_at: None,
+            },
+            T0,
+        )
+        .await
+        .unwrap();
+    f.store
+        .advance_stage(&StageMove {
+            task: t.id,
+            to: DeliveryStage::Merged,
+            implied: Vec::new(),
+            signal_id: None,
+            detail: None,
+            actor: Actor::Human,
+            token: None,
+            now: T0,
+            unblock: None,
+        })
+        .await
+        .unwrap()
+        .expect("the stage moves");
+    t.id
+}
+
+store_matrix!(complete_released_is_bounded_and_gated, |store| async move {
+    let f = fx(store).await;
+    let stages = vec![DeliveryStage::InPr, DeliveryStage::Merged];
+    f.delivery
+        .set_stages(&f.project, stages.clone())
+        .await
+        .unwrap();
+    // A second project with `delivery.auto_complete` off.
+    let off = IdentityService::resolve(
+        &*f.store,
+        &*f.clock,
+        IdentityInput {
+            project_key: Some("github.com/acme/api".into()),
+            host: "mac".into(),
+            harness: "claude-code".into(),
+            session: SessionId::new(),
+            token: common::token(&*f.store).await,
+            folder: None,
+        },
+    )
+    .await
+    .unwrap()
+    .project
+    .unwrap();
+    f.delivery.set_stages(&off, stages).await.unwrap();
+    f.store
+        .put_setting(
+            axle::settings::SettingScope::Project(off.id),
+            "delivery.auto_complete",
+            Some(&serde_json::json!(false)),
+            "human",
+            T0,
+        )
+        .await
+        .unwrap();
+    let gated = stranded(&f, off.id, 100).await;
+    let mut ids = Vec::new();
+    for n in 101..160 {
+        ids.push(stranded(&f, f.project.id, n).await);
+    }
+
+    assert_eq!(f.delivery.complete_released().await.unwrap(), 50);
+    assert_eq!(f.delivery.complete_released().await.unwrap(), 9);
+    assert_eq!(f.delivery.complete_released().await.unwrap(), 0);
+    for id in ids {
+        let t = f.store.get_task(id).await.unwrap().unwrap();
+        assert_eq!(t.status, TaskStatus::Done);
+    }
+    let t = f.store.get_task(gated).await.unwrap().unwrap();
+    assert_eq!(t.status, TaskStatus::Open);
+});

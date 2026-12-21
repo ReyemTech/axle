@@ -6,8 +6,8 @@ use crate::delivery::stages::{
     ChildState, CompletionTarget, completion_target, last_enabled, parent_stage,
 };
 use crate::domain::{
-    Actor, DeliveryStage, PrLinkedBy, ProjectDelivery, ProjectId, Task, TaskEvent, TaskEventKind,
-    TaskId, TaskPr, TaskStatus, TokenId,
+    Actor, DeliveryStage, PlanState, PrLinkedBy, ProjectDelivery, ProjectId, Task, TaskEvent,
+    TaskEventKind, TaskId, TaskPr, TaskStatus, TokenId,
 };
 
 use super::{StoreError, StoreResult, TransitionRequest, Transitioned, UnblockRule, Unblocked};
@@ -94,6 +94,9 @@ pub struct CompleteRequest {
     /// applies only while the task's recorded push head is still this (`Some(None)`: still
     /// no push). Checked under the task's lock in the same transaction. `None`: no guard.
     pub push_head: Option<Option<String>>,
+    /// The released sweep's completion (`complete_released`): applies only while
+    /// `released_complete` holds under the task's lock; otherwise nothing is written.
+    pub released_only: bool,
 }
 
 /// A completion that applied, and where it sent the task.
@@ -225,6 +228,39 @@ pub(crate) fn move_delivers(
     status == TaskStatus::Delivering
         && !has_children
         && last_enabled(stages).is_some_and(|last| to >= last)
+}
+
+/// Whether a live task's delivery is finished, so the released sweep may complete it: the
+/// project has stages, every child is `done` or `cancelled`, no PR of its stack is open
+/// (`open_pr`), its plan (if required) is approved, and it has delivery evidence: its own PR
+/// reached the last enabled stage, or it has no PR and a `done` child that delivered.
+#[allow(clippy::too_many_arguments)]
+pub fn released_complete(
+    stages: &[DeliveryStage],
+    own: Option<DeliveryStage>,
+    has_pr: bool,
+    open_pr: bool,
+    children: &[ChildState],
+    requires_plan: bool,
+    plan_state: PlanState,
+) -> bool {
+    let Some(last) = last_enabled(stages) else {
+        return false;
+    };
+    let evidence = if has_pr {
+        own.is_some_and(|o| o >= last)
+    } else {
+        children
+            .iter()
+            .any(|c| c.status == TaskStatus::Done && c.stage.is_some())
+    };
+    children
+        .iter()
+        .all(|c| matches!(c.status, TaskStatus::Done | TaskStatus::Cancelled))
+        && !open_pr
+        && (!requires_plan || plan_state == PlanState::Approved)
+        && evidence
+        && completion_target(stages, own, has_pr, children) == CompletionTarget::Done
 }
 
 /// The `pr_linked` event of a link (payload `url`). `pr_relinked` is history only: a link
@@ -694,6 +730,96 @@ pub(crate) fn stages_delivered_event(task: TaskId, d: &ProjectDelivery) -> TaskE
         kind: TaskEventKind::Delivered,
         note: Some(delivered_note(&d.stages)),
         payload: None,
+    }
+}
+
+#[cfg(test)]
+mod released_tests {
+    use super::*;
+    use DeliveryStage::{InPr, Merged, Released};
+
+    const STAGES: &[DeliveryStage] = &[InPr, Merged, Released];
+
+    fn child(status: TaskStatus, stage: Option<DeliveryStage>) -> ChildState {
+        ChildState { status, stage }
+    }
+
+    fn ok(own: Option<DeliveryStage>, has_pr: bool, children: &[ChildState]) -> bool {
+        released_complete(STAGES, own, has_pr, false, children, false, PlanState::None)
+    }
+
+    #[test]
+    fn own_pr_at_last_stage_completes() {
+        assert!(ok(Some(Released), true, &[]));
+        assert!(!ok(Some(Merged), true, &[]));
+        assert!(released_complete(
+            &[InPr, Merged],
+            Some(Merged),
+            true,
+            false,
+            &[],
+            false,
+            PlanState::None
+        ));
+    }
+
+    #[test]
+    fn no_stages_open_pr_or_plan_refuse() {
+        assert!(!released_complete(
+            &[],
+            Some(Released),
+            true,
+            false,
+            &[],
+            false,
+            PlanState::None
+        ));
+        assert!(!released_complete(
+            STAGES,
+            Some(Released),
+            true,
+            true,
+            &[],
+            false,
+            PlanState::None
+        ));
+        assert!(!released_complete(
+            STAGES,
+            Some(Released),
+            true,
+            false,
+            &[],
+            true,
+            PlanState::Submitted
+        ));
+        assert!(released_complete(
+            STAGES,
+            Some(Released),
+            true,
+            false,
+            &[],
+            true,
+            PlanState::Approved
+        ));
+    }
+
+    #[test]
+    fn children_gate_and_evidence() {
+        let done = child(TaskStatus::Done, Some(Released));
+        assert!(ok(None, false, &[done, child(TaskStatus::Cancelled, None)]));
+        assert!(!ok(
+            Some(Released),
+            true,
+            &[child(TaskStatus::Claimed, None)]
+        ));
+        assert!(!ok(
+            Some(Released),
+            true,
+            &[child(TaskStatus::Delivering, Some(InPr))]
+        ));
+        // No PR: only a done child that delivered is evidence.
+        assert!(!ok(None, false, &[]));
+        assert!(!ok(None, false, &[child(TaskStatus::Done, None)]));
     }
 }
 
