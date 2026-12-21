@@ -259,13 +259,8 @@ impl WakeService {
     /// Who `task` is never routed to (see [`Exclusion`]).
     pub async fn exclusion(&self, task: &Task) -> StoreResult<Exclusion> {
         let mut out = Exclusion::default();
-        // The store's own event order: `at`, then the v7 id when the clock ties.
-        let unblocked = self
-            .store
-            .task_events_page(task.id, Some(TaskEventKind::Unblocked), None, 1)
-            .await?
-            .first()
-            .map(|e| (e.at, e.id));
+        // Session candidates: the creator's (same project) and the last releaser's.
+        let mut creator = None;
         if let Actor::Agent(agent, session) = task.created_by {
             let home = self
                 .store
@@ -274,16 +269,34 @@ impl WakeService {
                 .and_then(|a| a.project_id);
             if task.request_depth > 0 || home != Some(task.project_id) {
                 out.agent = Some(survivor(&*self.store, agent).await?);
-            } else if unblocked.is_none() {
-                out.sessions.push(session);
+            } else {
+                creator = Some(session);
             }
         }
-        // The session that last gave it back: it let go of this task.
-        if let Some(e) = self
+        let released = self
             .store
             .task_events_page(task.id, Some(TaskEventKind::Released), None, 1)
             .await?
-            .first()
+            .into_iter()
+            .next();
+        // Both end at the latest unblock, read only when there is a session to exclude.
+        // The store's own event order: `at`, then the v7 id when the clock ties.
+        let unblocked = if creator.is_some() || released.is_some() {
+            self.store
+                .task_events_page(task.id, Some(TaskEventKind::Unblocked), None, 1)
+                .await?
+                .first()
+                .map(|e| (e.at, e.id))
+        } else {
+            None
+        };
+        if let Some(session) = creator
+            && unblocked.is_none()
+        {
+            out.sessions.push(session);
+        }
+        // The session that last gave it back, since the latest unblock: it let go of it.
+        if let Some(e) = released
             && unblocked.is_none_or(|u| (e.at, e.id) > u)
             && let Actor::Agent(_, session) = e.actor
             && !out.sessions.contains(&session)
