@@ -3,8 +3,8 @@
 use time::{Duration, OffsetDateTime};
 
 use crate::domain::{
-    Actor, Address, AgentId, BlockDetail, DeliveryStage, DependUntil, Importance, Message,
-    MessageId, MessageKind, PlanState, Priority, ProjectId, SessionId, Task, TaskEvent,
+    Actor, Address, AgentId, BlockDetail, DeliveryStage, DependUntil, Eligibility, Importance,
+    Message, MessageId, MessageKind, PlanState, Priority, ProjectId, SessionId, Task, TaskEvent,
     TaskEventKind, TaskId, TaskStatus, TokenId, WaitingOn,
 };
 
@@ -980,6 +980,8 @@ pub struct EditRequest<'a> {
     pub body: Option<&'a str>,
     /// The doc names the task links (`Task::docs`); `None` keeps them.
     pub docs: Option<&'a [String]>,
+    /// Clears both host and harness eligibility pins when true.
+    pub clear_eligibility: bool,
     /// The editor: allowed as the task's creator, or as the session holding it.
     pub agent: AgentId,
     pub session: SessionId,
@@ -998,12 +1000,13 @@ pub struct ReviseTaskEstimateRequest {
     pub token: Option<TokenId>,
 }
 
-/// `previous_title` / `previous_body` / `previous_docs` for the fields an edit replaces.
+/// `previous_title` / `previous_body` / `previous_docs` / `previous_eligibility` for fields an edit replaces.
 pub fn edit_payload(
     req: &EditRequest<'_>,
     title: String,
     body: String,
     docs: Vec<String>,
+    eligibility: Eligibility,
 ) -> serde_json::Value {
     let mut previous = serde_json::Map::new();
     if req.title.is_some() {
@@ -1015,6 +1018,16 @@ pub fn edit_payload(
     if let Some(new) = req.docs {
         previous.insert("previous_docs".into(), docs.into());
         previous.insert("docs".into(), new.to_vec().into());
+    }
+    if req.clear_eligibility {
+        previous.insert(
+            "previous_eligibility".into(),
+            serde_json::json!({"host": eligibility.host, "harness": eligibility.harness}),
+        );
+        previous.insert(
+            "eligibility".into(),
+            serde_json::json!({"host": null, "harness": null}),
+        );
     }
     previous.into()
 }

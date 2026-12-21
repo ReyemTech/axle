@@ -353,6 +353,7 @@ impl GithubTaskSource {
         struct Payload {
             task_id: Option<String>,
             url: Option<String>,
+            reason: Option<String>,
             metadata: Option<serde_json::Value>,
             repository: Option<String>,
             pr_repository: Option<String>,
@@ -435,6 +436,17 @@ impl GithubTaskSource {
                     "Axle completed task `{}`. Closes #{}.\n\n{}",
                     task_id, number, marker
                 ),
+                "comment_cancelled_close" => {
+                    let reason = payload
+                        .reason
+                        .as_deref()
+                        .map(|reason| format!(" Reason: {reason}"))
+                        .unwrap_or_default();
+                    format!(
+                        "Axle cancelled task `{}`.{reason} Closes #{}.\n\n{}",
+                        task_id, number, marker
+                    )
+                }
                 _ => return Err("unknown_effect_kind".into()),
             };
             self.client
@@ -442,7 +454,10 @@ impl GithubTaskSource {
                 .await
                 .map_err(|e| e.to_string())?;
         }
-        if effect.kind == "comment_completed_close" {
+        if matches!(
+            effect.kind.as_str(),
+            "comment_completed_close" | "comment_cancelled_close"
+        ) {
             self.client
                 .close_issue(&repo, number)
                 .await

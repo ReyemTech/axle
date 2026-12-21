@@ -48,6 +48,7 @@ fn draft(project: ProjectId, name: &str) -> StandingJobDraft<'_> {
         pin_host: Some("mac"),
         pin_harness: Some("claude-code"),
         sources: None,
+        close_issue_on_cancel: false,
         now: T0,
     }
 }
@@ -74,6 +75,7 @@ store_matrix!(
         assert_eq!(job.instructions, "Triage each new issue.");
         assert_eq!(job.pin_host.as_deref(), Some("mac"));
         assert_eq!(job.pin_harness.as_deref(), Some("claude-code"));
+        assert!(!job.close_issue_on_cancel);
         assert!(job.enabled);
         assert_eq!((job.created_at, job.updated_at), (T0, T0));
         assert_eq!(
@@ -90,6 +92,7 @@ store_matrix!(
                     instructions: "",
                     pin_host: None,
                     pin_harness: None,
+                    close_issue_on_cancel: true,
                     now: later,
                     ..draft(p, "")
                 })
@@ -99,6 +102,7 @@ store_matrix!(
         assert_eq!(edited.id, job.id);
         assert_eq!(edited.name, "Release captain");
         assert_eq!((edited.pin_host, edited.pin_harness), (None, None));
+        assert!(edited.close_issue_on_cancel);
         assert_eq!((edited.created_at, edited.updated_at), (T0, later));
 
         assert!(

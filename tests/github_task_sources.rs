@@ -104,6 +104,60 @@ async fn linked_pr_effect_appends_non_closing_source_issue_reference() {
     assert!(requests[2].body.contains("axle-source-pr"));
 }
 
+#[tokio::test]
+async fn cancellation_effect_comments_with_reason_and_closes_the_issue() {
+    let stub = GithubStub::start().await;
+    stub.get(
+        "/repos/acme/web/issues/9/comments?per_page=100&page=1",
+        vec![StubResponse::ok(json!([]))],
+    );
+    stub.on(
+        "POST",
+        "/repos/acme/web/issues/9/comments",
+        vec![StubResponse::ok(json!({"id":1}))],
+    );
+    stub.on(
+        "PATCH",
+        "/repos/acme/web/issues/9",
+        vec![StubResponse::ok(json!({"state":"closed"}))],
+    );
+    let (adapter, store, _db, _) =
+        source_adapter(&stub, "label:axle", r#"{"repo":"acme/web"}"#, true).await;
+    store
+        .enqueue_task_source_effect(&NewTaskSourceEffect {
+            id: uuid::Uuid::now_v7(),
+            source: "github".into(),
+            host: "github.com".into(),
+            external_id: "I_9".into(),
+            effect_key: "task:test:cancelled:github.com:I_9".into(),
+            kind: "comment_cancelled_close".into(),
+            payload_json: json!({
+                "task_id":"task-id",
+                "reason":"not a supported request",
+                "metadata":{"repository":"acme/web","number":9}
+            })
+            .to_string(),
+            available_at: T0,
+            created_at: T0,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(adapter.drain_effects(10).await.unwrap(), 1);
+    let requests = stub.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[1].method, "POST");
+    assert!(requests[1].body.contains("not a supported request"));
+    assert!(requests[1].body.contains("Closes #9"));
+    assert!(
+        requests[1]
+            .body
+            .contains("axle-source:task:test:cancelled:github.com:I_9")
+    );
+    assert_eq!(requests[2].method, "PATCH");
+}
+
 async fn source_adapter(
     stub: &GithubStub,
     trigger: &str,

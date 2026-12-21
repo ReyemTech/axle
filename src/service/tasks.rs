@@ -3353,6 +3353,20 @@ impl TaskService {
         body: Option<String>,
         docs: Option<Vec<String>>,
     ) -> Result<Task, TaskError> {
+        self.edit_with_options(caller, id, title, body, docs, false)
+            .await
+    }
+
+    /// `edit_with_docs`, optionally clearing the task's host and harness eligibility pins.
+    pub async fn edit_with_options(
+        &self,
+        caller: &Resolved,
+        id: TaskId,
+        title: Option<String>,
+        body: Option<String>,
+        docs: Option<Vec<String>>,
+        clear_eligibility: bool,
+    ) -> Result<Task, TaskError> {
         if let Some(body) = &body {
             check_body(body)?;
         }
@@ -3365,6 +3379,7 @@ impl TaskService {
             title: title.as_deref(),
             body: body.as_deref(),
             docs: docs.as_deref(),
+            clear_eligibility,
             agent: caller.agent.id,
             session: caller.session.id,
             token: Some(caller.session.token_id),

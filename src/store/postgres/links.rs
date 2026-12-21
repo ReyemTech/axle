@@ -255,6 +255,7 @@ impl PostgresStore {
                 let done = transition_in(&mut tx, cancel, None).await?.ok_or_else(|| {
                     StoreError::Corrupt(format!("task {} did not cancel under its lock", req.task))
                 })?;
+                super::tasks::enqueue_source_lifecycle_in(&mut tx, &done.task, cancel.now).await?;
                 task = done.task.clone();
                 Some(done)
             }

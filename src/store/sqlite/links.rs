@@ -260,6 +260,10 @@ impl SqliteStore {
                             req.task
                         ))
                     })?;
+                super::tasks::enqueue_source_lifecycle_in(
+                    &mut tx, in_scope, &done.task, cancel.now,
+                )
+                .await?;
                 task = done.task.clone();
                 Some(done)
             }

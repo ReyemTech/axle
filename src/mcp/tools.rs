@@ -457,6 +457,8 @@ pub struct TaskUpdateParams {
     /// Replaces the names of the project docs this task comes from (creator or owner only;
     /// at most 8; `[]` clears them).
     pub docs: Option<Vec<String>>,
+    /// Set true to clear both host and harness pins so any eligible agent can claim the task.
+    pub clear_eligibility: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -2173,11 +2175,12 @@ impl AxleMcp {
             && paths.is_none()
             && p.priority.is_none()
             && p.docs.is_none()
+            && p.clear_eligibility != Some(true)
         {
             return Err(ToolError::invalid(
                 "nothing to update: pass `status`, `title`, `body`, `add_projects`, `related`, \
-                 `unrelate`, `parent`, `pr`, `unlink_pr`, `workspace`, `paths`, `priority` \
-                 and/or `docs`",
+                 `unrelate`, `parent`, `pr`, `unlink_pr`, `workspace`, `paths`, `priority`, \
+                 `docs` and/or `clear_eligibility`",
             ));
         }
         // Only the holder declares paths: refused before any other write.
@@ -2287,7 +2290,10 @@ impl AxleMcp {
                 .await?;
         }
         // An edit runs after the writes below, so who may edit is checked before them.
-        if (p.title.is_some() || p.body.is_some() || p.docs.is_some())
+        if (p.title.is_some()
+            || p.body.is_some()
+            || p.docs.is_some()
+            || p.clear_eligibility == Some(true))
             && (p.pr.is_some() || p.status.is_some())
         {
             self.state.tasks.check_edit(me, id).await?;
@@ -2371,11 +2377,22 @@ impl AxleMcp {
         if let Some(unlink) = &unlink {
             task = Some(self.state.delivery.unlink_prepared(unlink).await?);
         }
-        if p.title.is_some() || p.body.is_some() || p.docs.is_some() {
+        if p.title.is_some()
+            || p.body.is_some()
+            || p.docs.is_some()
+            || p.clear_eligibility == Some(true)
+        {
             task = Some(
                 self.state
                     .tasks
-                    .edit_with_docs(me, id, p.title, p.body, p.docs)
+                    .edit_with_options(
+                        me,
+                        id,
+                        p.title,
+                        p.body,
+                        p.docs,
+                        p.clear_eligibility == Some(true),
+                    )
                     .await?,
             );
         }

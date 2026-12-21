@@ -1183,6 +1183,7 @@ async fn issues_opened_with_the_any_trigger_imports_to_the_standing_job() {
             pin_host: Some("mini"),
             pin_harness: None,
             sources: None,
+            close_issue_on_cancel: false,
             now: T0,
         })
         .await

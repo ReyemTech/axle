@@ -15,7 +15,7 @@ use super::common::{live_project, ts, uuid_of};
 
 macro_rules! cols {
     () => {
-        "id, project_id, name, instructions, pin_host, pin_harness, enabled, created_at, \
+        "id, project_id, name, instructions, pin_host, pin_harness, enabled, close_issue_on_cancel, created_at, \
          updated_at"
     };
 }
@@ -29,6 +29,7 @@ fn job_from(r: &SqliteRow) -> StoreResult<StandingJob> {
         pin_host: r.try_get("pin_host")?,
         pin_harness: r.try_get("pin_harness")?,
         enabled: r.try_get("enabled")?,
+        close_issue_on_cancel: r.try_get("close_issue_on_cancel")?,
         created_at: ts::dec(r.try_get("created_at")?)?,
         updated_at: ts::dec(r.try_get("updated_at")?)?,
     })
@@ -108,8 +109,8 @@ impl SqliteStore {
         }
         let row = sqlx::query(concat!(
             "INSERT INTO standing_jobs (scope_id, id, project_id, name, instructions, pin_host, \
-             pin_harness, enabled, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?8) RETURNING ",
+             pin_harness, enabled, close_issue_on_cancel, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9, ?9) RETURNING ",
             cols!()
         ))
         .bind(in_scope)
@@ -119,6 +120,7 @@ impl SqliteStore {
         .bind(d.instructions)
         .bind(d.pin_host)
         .bind(d.pin_harness)
+        .bind(d.close_issue_on_cancel)
         .bind(ts::enc(d.now))
         .fetch_one(&mut *tx)
         .await;
@@ -156,7 +158,7 @@ impl SqliteStore {
         }
         let row = sqlx::query(concat!(
             "UPDATE standing_jobs SET name = ?3, instructions = ?4, pin_host = ?5, \
-             pin_harness = ?6, updated_at = ?7 WHERE scope_id = ?1 AND id = ?2 RETURNING ",
+             pin_harness = ?6, close_issue_on_cancel = ?7, updated_at = ?8 WHERE scope_id = ?1 AND id = ?2 RETURNING ",
             cols!()
         ))
         .bind(in_scope)
@@ -165,6 +167,7 @@ impl SqliteStore {
         .bind(d.instructions)
         .bind(d.pin_host)
         .bind(d.pin_harness)
+        .bind(d.close_issue_on_cancel)
         .bind(ts::enc(d.now))
         .fetch_optional(&mut *tx)
         .await;
