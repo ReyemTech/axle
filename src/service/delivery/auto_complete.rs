@@ -432,6 +432,7 @@ impl DeliveryService {
         }
         let req = CompleteRequest {
             transition: TransitionRequest {
+                end_live_run: false,
                 task: task.id,
                 from: from.to_vec(),
                 to: Some(TaskStatus::Done),
@@ -501,6 +502,7 @@ impl DeliveryService {
         let (subject, body, event_note) = reopen_note(pr, number, found);
         let note = self.system_note(task, subject, body, true);
         let req = TransitionRequest {
+            end_live_run: false,
             task: task.id,
             from: vec![TaskStatus::Delivering],
             to: Some(TaskStatus::Claimed),

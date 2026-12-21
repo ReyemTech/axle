@@ -63,6 +63,15 @@ Every `/mcp` and `/v1` request needs `Authorization: Bearer <token>`, with a tok
 A session can only be used with the token that registered it. Another token gets 403
 `session <id> was registered with a different token`.
 
+**Token kinds.** A token is an `agent` token (`axl token create`, `axl login`), a `node`
+token (a [fleet](#fleets-v1fleet) node's, from a node code) or a `run` token (one fleet run's,
+minted by its claim and expiring at the run's deadline plus 15 minutes). An agent token may
+call everything but `/v1/fleet/*`; a node token only the node routes (`/v1/fleet/stream`,
+`/heartbeat`, `/claim`); a run token what an agent token may, plus its own run's
+`/v1/fleet/runs/{id}/*`. Any other use is 403 `{"error":"wrong_token_kind"}`. An expired token
+is refused like a revoked one (401). The Tokens page and `axl token list` list agent tokens
+only.
+
 ### Scopes
 
 A token is granted a set of scopes. A request names the one it runs in with
@@ -267,6 +276,12 @@ curl -s https://axle.example.com/v1/enroll \
 A wrong, used or expired code is 400 `invalid or expired code`. Codes live 15 minutes and
 work once.
 
+A node code (for `axl node enroll`) is redeemed with `"purpose": "node"` in the body: the
+reply adds `node_id`, the token is a node token, and the host-name check below does not
+apply (a node's name is not a machine name; re-enrolling a node of the same name replaces it
+and revokes its old token). A node code without `"purpose": "node"`, or an agent code with
+it, reads as an invalid code.
+
 A `host` another machine already uses (another live token's sessions reported it in the
 last 14 days, or that machine was renamed away from it) is refused before the code is
 used: 409 `{"error":"host_taken","detail":"another machine already uses the host name …"}`.
@@ -371,6 +386,33 @@ SHA-256. The answer carries `ETag: "<bundle_rev>"` and `Cache-Control: no-cache`
 whose `If-None-Match` names that tag (or `*`) gets `304 Not Modified` with no body. Either
 way the session row records the `bundle_rev`. The session is named like the other session
 reads (below).
+
+## Fleets: `/v1/fleet/*`
+
+Fleet nodes (`axl node run`) claim tasks the human queued with **Run on fleet** and run them
+headless (see `docs/superpowers/plans/2026-12-21-fleets-2-run-queue-and-node.md`). The
+server side ships first: the `axl node` daemon and the web UI's **Connect a node** and **Run
+on fleet** follow in later releases, so until then nothing queues or claims a run. The
+request and reply types are `axle::shared::fleet`. Every write from a run carries
+`X-Axl-Run-Epoch: <epoch>` (from its claim); a run that is no longer the live claim at that
+epoch is 409 `{"error":"run_lost"}`, and the node kills it. A run whose lease lapsed, that
+timed out or that the human cancelled has its run token revoked, so its calls get 401: the
+node treats that as lost too.
+
+| Method and path | Token | Body → reply |
+|---|---|---|
+| `GET /v1/fleet/stream` | node | SSE with a 15 s keep-alive: `run_queued {run}`, `run_cancel {run}` or `{task}`, `node_drain {drain}`. Hints only, nothing replayed: the node also polls. |
+| `POST /v1/fleet/heartbeat` | node | `{harnesses:[{name,version,login}], capacity, free, labels, active:[{run,epoch,phase}], version, os, arch, permission_profile, drain?}` → `{drain, cancel:[run], keep_workdir_hours, log_cap_bytes}`. Renews the leases (2 minutes) of the listed runs the node holds at that epoch; `cancel` lists the others. `drain: true` / `false` drains or undrains the node. |
+| `POST /v1/fleet/claim` | node | `{free, harnesses}` → 200 `{run, epoch, token, expires_at, task, short, project_key, repo_url, base_branch, harness, purpose, slot, prompt}`, or 204 when there is nothing to take. A harness is offered only signed in and at its `MIN_VERSIONS` or newer. |
+| `POST /v1/fleet/runs/{id}/phase` | run | `{phase: "preparing", detail?}` → 204. A run turns `running` only when its harness's first session is created with the run token. |
+| `POST /v1/fleet/runs/{id}/log` | run | `{chunks:[{seq, stream, text}]}` (at most 64 KiB) → `{accepted, capped}`. Lines are cut to 8 KiB; a run keeps 2 MiB; `capped` means stop sending. |
+| `POST /v1/fleet/runs/{id}/git-token` | run | → `{token, expires_at}`: a GitHub App installation token for the run's repository only, sealed at rest and revoked when the run ends. 409 `{"error":"no_app","detail":"…"}` when there is none to give (no App, no installation with write access, `delivery.write_credential = pat`, or no `AXL_SECRET_KEY`): the node then uses the machine's own git credentials. |
+| `POST /v1/fleet/runs/{id}/finish` | run | `{exit_code, summary?, branch?, head_sha?, error?, log_tail?, auth_failed?}` → 204. `auth_failed` marks the node's harness as needing sign-in. |
+
+A run route called with another run's token is 404. While a run is queued or running it
+reserves its task: `task_claim` by anyone but the run's own token is refused (see
+[`task_claim`](mcp-tools.md#task_claim)). The human closing, cancelling or force-releasing the
+task cancels its live run in the same transaction.
 
 ## Naming the session
 

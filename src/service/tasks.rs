@@ -675,6 +675,12 @@ pub enum TaskError {
     /// text, and this message reaches agents unframed (`task_get` shows the titles, framed).
     #[error("{}", blocked_words(by))]
     Blocked { by: Vec<String> },
+    /// A live fleet run reserves the task (plan §5.2): only that run's harness may claim it.
+    #[error(
+        "reserved for fleet run {run}{}; the human can cancel it",
+        node.as_deref().map(|n| format!(" (running on {n})")).unwrap_or_default()
+    )]
+    ReservedByFleet { run: String, node: Option<String> },
     /// `task_claim next` by a caller at the subscription limit, with `work.claim_over_limit`
     /// set to `refuse`: nothing was claimed.
     #[error(
@@ -1996,6 +2002,13 @@ impl TaskService {
                 (TaskStatus::Requested, _) => ClaimOutcome::AwaitingApproval,
                 (TaskStatus::Backlog, _) => ClaimOutcome::InBacklog,
                 _ if !attempt.eligible => ClaimOutcome::NotEligible,
+                _ if attempt.reserved_by.is_some() => {
+                    let (run, node) = attempt.reserved_by.clone().unwrap_or_default();
+                    return Err(TaskError::ReservedByFleet {
+                        run: crate::store::run_short(run),
+                        node,
+                    });
+                }
                 // Open work, or a lapsed claim, that its blockers gate (read under the lock).
                 (status, _)
                     if !attempt.blocked_by.is_empty()
@@ -2902,6 +2915,7 @@ impl TaskService {
         for _ in 0..MAX_GUARD_RETRIES {
             let req = CompleteRequest {
                 transition: TransitionRequest {
+                    end_live_run: false,
                     task: id,
                     from: from.to_vec(),
                     to: Some(TaskStatus::Done),
@@ -4113,6 +4127,7 @@ impl TaskService {
             ));
         }
         let req = TransitionRequest {
+            end_live_run: false,
             task: id,
             from: vec![TaskStatus::Backlog],
             to: Some(TaskStatus::Open),
@@ -4298,6 +4313,7 @@ impl TaskService {
             options: Vec::new(),
         });
         let req = TransitionRequest {
+            end_live_run: false,
             task: id,
             from: vec![from],
             to: Some(TaskStatus::Backlog),
@@ -4367,6 +4383,42 @@ impl TaskService {
             .await?;
         self.reroute(&task).await;
         Ok(task)
+    }
+
+    /// A fleet run ended without progress (plan §5.3): reopens task `id` from `claimed` or
+    /// `planning` while the run's `session` still holds it, as Axle, with the note "fleet
+    /// run R ended without completing; released". `None` when the guard missed (someone
+    /// else holds it now, or it moved on).
+    pub async fn release_after_run(
+        &self,
+        id: TaskId,
+        session: SessionId,
+        run_short: &str,
+    ) -> Result<Option<Task>, TaskError> {
+        let mut req = self.unowned_request(
+            id,
+            Actor::Human,
+            None,
+            &[TaskStatus::Claimed, TaskStatus::Planning],
+            TaskStatus::Open,
+            true,
+            TaskEventKind::Released,
+            None,
+        );
+        req.owner = Some(session);
+        // The run already ended; a retry it queued must survive the release.
+        req.end_live_run = false;
+        req.event.note = Some(format!(
+            "fleet run {run_short} ended without completing; released"
+        ));
+        req.event.payload = Some(serde_json::json!({ "by": "fleet", "run": run_short }));
+        match self.store.transition_task(&req).await? {
+            Some(done) => {
+                self.after_transition(&done, &req.event, None).await;
+                Ok(Some(done.task))
+            }
+            None => Ok(None),
+        }
     }
 
     /// The lifecycle policy's decision on a stale holder of a task in `project`
@@ -4601,6 +4653,7 @@ impl TaskService {
             "unblock": unblock,
         });
         let req = TransitionRequest {
+            end_live_run: false,
             task: id,
             from: vec![TaskStatus::Claimed],
             to: Some(TaskStatus::Blocked),
@@ -5328,6 +5381,7 @@ impl TaskService {
         let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
         let message = note.map(|body| self.request_note(&task, "request declined", body));
         let req = TransitionRequest {
+            end_live_run: false,
             task: id,
             from: vec![TaskStatus::Requested],
             to: Some(to),
@@ -5700,6 +5754,7 @@ impl TaskService {
         let session = caller.session.id;
         for _ in 0..MAX_GUARD_RETRIES {
             let req = TransitionRequest {
+                end_live_run: false,
                 task: id,
                 from: g.from.to_vec(),
                 to: g.to,
@@ -5847,6 +5902,7 @@ impl TaskService {
             // the version read, and the store refuses `claimed` for a `plan_only` row anyway.
             let back = plan_to == PlanState::Approved && current.plan_only;
             let req = TransitionRequest {
+                end_live_run: false,
                 task: id,
                 from: vec![TaskStatus::Planning],
                 to: Some(if back { TaskStatus::Backlog } else { to }),
@@ -6044,6 +6100,12 @@ impl TaskService {
             version: None,
             sanctioned: None,
             plan_only: None,
+            // The human wins over a fleet run: closing or reopening ends it.
+            end_live_run: actor == Actor::Human
+                && matches!(
+                    to,
+                    TaskStatus::Open | TaskStatus::Done | TaskStatus::Cancelled
+                ),
         }
     }
 }

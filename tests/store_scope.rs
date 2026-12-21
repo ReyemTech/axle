@@ -63,6 +63,7 @@ backend_matrix!(
             .insert_enrollment(&NewEnrollment {
                 id: EnrollmentId::new(),
                 kind: EnrollmentKind::Device,
+                purpose: axle::domain::EnrollmentPurpose::Agent,
                 secret_hash: "hash-secret",
                 user_code_hash: Some("hash-user-code"),
                 label: "laptop",
@@ -216,6 +217,7 @@ backend_matrix!(scope_keys_follow_tokens, |backend: Backend| async move {
         .insert_enrollment(&NewEnrollment {
             id: enrollment,
             kind: EnrollmentKind::Device,
+            purpose: axle::domain::EnrollmentPurpose::Agent,
             secret_hash: "hash-device",
             user_code_hash: Some("hash-code"),
             label: "laptop",
@@ -248,6 +250,7 @@ backend_matrix!(scope_keys_follow_tokens, |backend: Backend| async move {
             &NewToken {
                 id: minted,
                 hash: "hash-minted",
+                purpose: axle::domain::EnrollmentPurpose::Agent,
             },
         )
         .await
@@ -271,6 +274,7 @@ backend_matrix!(scope_keys_follow_tokens, |backend: Backend| async move {
         .insert_enrollment(&NewEnrollment {
             id: EnrollmentId::new(),
             kind: EnrollmentKind::Code,
+            purpose: axle::domain::EnrollmentPurpose::Agent,
             secret_hash: "hash-later",
             user_code_hash: None,
             label: "x",
@@ -519,7 +523,7 @@ store_matrix_raw!(
                 assert_eq!(column, 1, "{t} has no scope_id defaulting to the scope");
             }
         }
-        assert_eq!(scoped, 91, "{tables:?}");
+        assert_eq!(scoped, 96, "{tables:?}");
     }
 );
 

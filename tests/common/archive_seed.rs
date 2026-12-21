@@ -653,6 +653,47 @@ pub async fn seed_all(raw: &RawDb) {
     seed_findings(raw).await;
     seed_standing_jobs(raw).await;
     seed_registry(raw).await;
+    seed_fleet(raw).await;
+}
+
+/// A fleet node with token `TK1` and an ended run of task `K1` on it, bound to session
+/// `S1`, with an event, a log line and a sealed GitHub token (after `seed`).
+pub async fn seed_fleet(raw: &RawDb) {
+    let node = "01900000-0000-7000-8000-000000002001";
+    let run = "01900000-0000-7000-8000-000000002002";
+    raw.execute(&format!(
+        "INSERT INTO fleet_nodes (id, name, token_id, created_at) \
+         VALUES ('{node}', 'macmini', '{TK1}', {})",
+        ts(40)
+    ))
+    .await;
+    raw.execute(&format!(
+        "INSERT INTO fleet_runs (id, task_id, project_id, node_id, node_name, slot, session_id, \
+         harness, purpose, status, requested_by, max_runtime_minutes, queued_at, \
+         run_token_id) VALUES ('{run}', '{K1}', '{P1}', '{node}', 'macmini', 1, '{S1}', \
+         'claude-code', 'work', 'finished', 'human', 120, {}, '{TK1}')",
+        ts(40)
+    ))
+    .await;
+    raw.execute(&format!(
+        "INSERT INTO fleet_run_events (id, run_id, at, kind) \
+         VALUES ('01900000-0000-7000-8000-000000002003', '{run}', {}, 'queued')",
+        ts(40)
+    ))
+    .await;
+    raw.execute(&format!(
+        "INSERT INTO fleet_run_logs (run_id, seq, at, stream, text) \
+         VALUES ('{run}', 1, {}, 'stdout', 'hello')",
+        ts(41)
+    ))
+    .await;
+    raw.execute(&format!(
+        "INSERT INTO fleet_run_github_tokens (id, run_id, sealed, key_id, expires_at, created_at) \
+         VALUES ('01900000-0000-7000-8000-000000002004', '{run}', 'sealed', 'k1', {}, {})",
+        ts(50),
+        ts(41)
+    ))
+    .await;
 }
 
 /// A standing job on project `P1` that task `K1` and `P1`'s GitHub source route through

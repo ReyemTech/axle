@@ -227,6 +227,15 @@ fn parse_private_key(pem: &str) -> Result<RsaKeyPair, AppKeyError> {
     }
 }
 
+/// The body of a narrowed installation token request: one repository, these permissions.
+pub fn scoped_token_body(repo_name: &str, permissions: &[(&str, &str)]) -> serde_json::Value {
+    let permissions: serde_json::Map<String, serde_json::Value> = permissions
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), serde_json::Value::from(*v)))
+        .collect();
+    serde_json::json!({ "repositories": [repo_name], "permissions": permissions })
+}
+
 /// A minted installation token.
 #[derive(Debug, Clone)]
 pub struct InstallationToken {
@@ -714,9 +723,52 @@ impl AppClient {
         account: &str,
         now: OffsetDateTime,
     ) -> Result<InstallationToken, CredentialError> {
+        self.mint_with(app, installation_id, account, None, now)
+            .await
+    }
+
+    /// `mint`, narrowed to one repository and `permissions` (`[(name, level)]`): the token a
+    /// fleet run gets (plan §6). It is never cached or shared between runs.
+    pub async fn mint_scoped(
+        &self,
+        app: &AppSecrets,
+        installation_id: i64,
+        account: &str,
+        repo_name: &str,
+        permissions: &[(&str, &str)],
+        now: OffsetDateTime,
+    ) -> Result<InstallationToken, CredentialError> {
+        let body = scoped_token_body(repo_name, permissions);
+        self.mint_with(app, installation_id, account, Some(&body), now)
+            .await
+    }
+
+    /// `DELETE /installation/token` with `token` as auth: revokes it at GitHub. 204 and 401
+    /// (already gone or expired) both mean it no longer works.
+    pub async fn revoke_installation_token(
+        &self,
+        token: &SecretToken,
+    ) -> Result<(), CredentialError> {
+        let (status, _, _) = self
+            .send_body("DELETE", "/installation/token", Auth::Token(token), None)
+            .await?;
+        match status {
+            200..=299 | 401 => Ok(()),
+            s => Err(CredentialError::Mint(format!("revoke: HTTP {s}"))),
+        }
+    }
+
+    async fn mint_with(
+        &self,
+        app: &AppSecrets,
+        installation_id: i64,
+        account: &str,
+        body: Option<&serde_json::Value>,
+        now: OffsetDateTime,
+    ) -> Result<InstallationToken, CredentialError> {
         let path = format!("/app/installations/{installation_id}/access_tokens");
         let (status, body, headers) = self
-            .send_body("POST", &path, Auth::App(app, now), None)
+            .send_body("POST", &path, Auth::App(app, now), body)
             .await?;
         let named = || (installation_id, account.to_string());
         // A rate limit is no suspension: GitHub answers both with 403 (or 429).
@@ -824,6 +876,7 @@ impl AppClient {
         let mut req = match method {
             "POST" => self.http.post(&url),
             "PATCH" => self.http.patch(&url),
+            "DELETE" => self.http.delete(&url),
             _ => self.http.get(&url),
         };
         if let Some(body) = json {

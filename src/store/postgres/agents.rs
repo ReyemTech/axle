@@ -193,7 +193,7 @@ impl PostgresStore {
         // Under `MERGE_LOCK` shared, so a merge cannot commit between the resolution and
         // the insert (it would not see this row to move it).
         let mut tx = begin(&self.db).await?;
-        sqlx::query(
+        let inserted = sqlx::query(
             // An agent folded away by a merge (between the caller's lookup and this
             // insert) never gets a new session: it goes to the agent it was folded into.
             "INSERT INTO sessions
@@ -207,7 +207,12 @@ impl PostgresStore {
         .bind(token.as_uuid())
         .bind(now)
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected();
+        // Only a new session can be a fleet run's: the first one its run token creates.
+        if inserted == 1 {
+            super::fleet::bind_session_in(&mut tx, token, id, now).await?;
+        }
         tx.commit().await?;
         self.get_session(id)
             .await?

@@ -330,7 +330,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 70] = [
+pub static KEYS: [KeySpec; 76] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -1271,6 +1271,73 @@ pub static KEYS: [KeySpec; 70] = [
         gated: false,
         from_file: false,
         default: || json!("us-east-1"),
+    },
+    KeySpec {
+        key: "fleet.default_harness",
+        label: "Fleet harness",
+        help: "The harness Run on fleet starts when you do not pick one.",
+        kind: Kind::Choice(&crate::shared::fleet::HARNESSES),
+        per_project: true,
+        enforced: true,
+        gated: false,
+        from_file: true,
+        default: || json!("claude-code"),
+    },
+    KeySpec {
+        key: "fleet.max_runtime_minutes",
+        label: "Fleet run time limit",
+        help: "Minutes a fleet run may take before Axle stops it as timed out.",
+        kind: Kind::Int { min: 10, max: 1440 },
+        per_project: true,
+        enforced: true,
+        gated: false,
+        from_file: true,
+        default: || json!(120),
+    },
+    KeySpec {
+        key: "fleet.max_retries",
+        label: "Fleet retries",
+        help: "How often Axle queues a fleet run again after its node went quiet (a lost run). \
+               A failed or timed-out run is not retried.",
+        kind: Kind::Int { min: 0, max: 5 },
+        per_project: true,
+        enforced: true,
+        gated: false,
+        from_file: true,
+        default: || json!(1),
+    },
+    KeySpec {
+        key: "fleet.unclaimed_alert_minutes",
+        label: "Unclaimed fleet run alert",
+        help: "Minutes a queued fleet run may wait for a node before Needs you says why.",
+        kind: Kind::Int { min: 1, max: 1440 },
+        per_project: true,
+        enforced: true,
+        gated: false,
+        from_file: true,
+        default: || json!(10),
+    },
+    KeySpec {
+        key: "fleet.keep_workdir_hours",
+        label: "Keep fleet work folders",
+        help: "Hours a node keeps a finished run's clone before deleting it (0: delete at once).",
+        kind: Kind::Int { min: 0, max: 720 },
+        per_project: false,
+        enforced: true,
+        gated: false,
+        from_file: true,
+        default: || json!(24),
+    },
+    KeySpec {
+        key: "fleet.log_retention_days",
+        label: "Fleet log retention",
+        help: "Days Axle keeps fleet run logs.",
+        kind: Kind::Int { min: 1, max: 365 },
+        per_project: false,
+        enforced: true,
+        gated: false,
+        from_file: true,
+        default: || json!(14),
     },
 ];
 
@@ -2653,6 +2720,49 @@ impl Effective {
     /// `work.stall_minutes`.
     pub fn stall_minutes(&self) -> i64 {
         self.value("work.stall_minutes").as_i64().unwrap_or(30)
+    }
+
+    /// `fleet.default_harness`.
+    pub fn fleet_default_harness(&self) -> String {
+        self.value("fleet.default_harness")
+            .as_str()
+            .unwrap_or("claude-code")
+            .to_string()
+    }
+
+    /// `fleet.max_runtime_minutes`.
+    pub fn fleet_max_runtime_minutes(&self) -> u32 {
+        self.value("fleet.max_runtime_minutes")
+            .as_u64()
+            .map_or(120, |n| n.clamp(10, 1440) as u32)
+    }
+
+    /// `fleet.max_retries`.
+    pub fn fleet_max_retries(&self) -> u32 {
+        self.value("fleet.max_retries")
+            .as_u64()
+            .map_or(1, |n| n.min(5) as u32)
+    }
+
+    /// `fleet.unclaimed_alert_minutes`.
+    pub fn fleet_unclaimed_alert_minutes(&self) -> u32 {
+        self.value("fleet.unclaimed_alert_minutes")
+            .as_u64()
+            .map_or(10, |n| n.clamp(1, 1440) as u32)
+    }
+
+    /// `fleet.keep_workdir_hours`.
+    pub fn fleet_keep_workdir_hours(&self) -> u32 {
+        self.value("fleet.keep_workdir_hours")
+            .as_u64()
+            .map_or(24, |n| n.min(720) as u32)
+    }
+
+    /// `fleet.log_retention_days`.
+    pub fn fleet_log_retention_days(&self) -> u32 {
+        self.value("fleet.log_retention_days")
+            .as_u64()
+            .map_or(14, |n| n.clamp(1, 365) as u32)
     }
 
     /// `work.stall_release_hours` (0: never release).
@@ -4396,7 +4506,7 @@ mod tests {
         let gated = KEYS.iter().filter(|s| s.gated).count();
         let never = KEYS.iter().filter(|s| !s.from_file).count();
         let plain = KEYS.iter().filter(|s| s.from_file && !s.gated).count();
-        assert_eq!((gated, never, plain), (33, 8, 29));
+        assert_eq!((gated, never, plain), (33, 8, 35));
         assert!(KEYS.iter().all(|s| s.from_file || !s.gated));
         for key in [
             "delivery.auto_merge_paused",

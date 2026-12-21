@@ -14,7 +14,7 @@ use secrecy::SecretString;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use super::app::{AppClient, AppSecrets, TokenCache};
+use super::app::{AppClient, AppSecrets, InstallationToken, TokenCache};
 use super::credentials::{
     CredentialError, CredentialSource, GithubCredentials, PurposeTokens, Resolved, ReviewContext,
     SecretToken, TokenPurpose,
@@ -72,6 +72,8 @@ struct AppChoice {
     app: AppSecrets,
     installation_id: i64,
     account: String,
+    /// What the installation grants (`{"contents": "write", …}`).
+    permissions: serde_json::Value,
 }
 
 pub struct CredentialResolver {
@@ -96,7 +98,73 @@ pub struct CredentialResolver {
     env_login: Mutex<Option<Option<String>>>,
 }
 
+/// What a fleet run's GitHub token always asks for.
+pub const RUN_PERMISSIONS: &[(&str, &str)] = &[
+    ("contents", "write"),
+    ("pull_requests", "write"),
+    ("metadata", "read"),
+];
+/// Asked for only when the installation grants them, so a run can read CI and fix it.
+pub const RUN_OPTIONAL_PERMISSIONS: &[(&str, &str)] = &[
+    ("checks", "read"),
+    ("actions", "read"),
+    ("statuses", "read"),
+    ("workflows", "write"),
+];
+
+/// The permissions a run's token asks for, given what the installation grants.
+pub fn run_permissions(granted: &serde_json::Value) -> Vec<(&'static str, &'static str)> {
+    let grants = |name: &str, level: &str| {
+        granted
+            .get(name)
+            .and_then(|v| v.as_str())
+            .is_some_and(|have| have == level || (level == "read" && have == "write"))
+    };
+    RUN_PERMISSIONS
+        .iter()
+        .copied()
+        .chain(
+            RUN_OPTIONAL_PERMISSIONS
+                .iter()
+                .copied()
+                .filter(|(n, l)| grants(n, l)),
+        )
+        .collect()
+}
+
 impl CredentialResolver {
+    /// A fresh installation token for one fleet run on `repo`: narrowed to the repository
+    /// and `run_permissions`, outside the shared cache. `Err` with the reason in words when
+    /// the App tier does not apply (`delivery.write_credential = pat`, no App, or no
+    /// installation covering the repository) or GitHub refused.
+    pub async fn mint_for_run(&self, repo: &RepoRef) -> Result<InstallationToken, String> {
+        let choice = match self.app_tier(repo, TokenPurpose::Merge).await {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                return Err(format!(
+                    "no GitHub App installation gives Axle write access to {repo}"
+                ));
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        self.client
+            .mint_scoped(
+                &choice.app,
+                choice.installation_id,
+                &choice.account,
+                &repo.name,
+                &run_permissions(&choice.permissions),
+                self.clock.now(),
+            )
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Revokes a run's token at GitHub.
+    pub async fn revoke_run_token(&self, token: &SecretToken) -> Result<(), CredentialError> {
+        self.client.revoke_installation_token(token).await
+    }
+
     /// Binding defaults to `SignedState`. Does no I/O.
     pub fn new(
         store: Arc<dyn Store>,
@@ -436,6 +504,7 @@ impl CredentialResolver {
             app,
             installation_id,
             account: account.account_login.clone(),
+            permissions: account.permissions.clone(),
         }))
     }
 
@@ -600,6 +669,7 @@ impl GithubCredentials for CredentialResolver {
                 app,
                 installation_id,
                 account,
+                ..
             } = choice;
             let minted = self
                 .tokens

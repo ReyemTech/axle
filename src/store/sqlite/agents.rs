@@ -230,7 +230,7 @@ impl SqliteStore {
         // An agent folded away by a merge (between the caller's lookup and this insert)
         // never gets a new session: it goes to the agent it was folded into, in the insert.
         let mut tx = self.db.write().await?;
-        sqlx::query(
+        let inserted = sqlx::query(
             "INSERT INTO sessions
                  (scope_id, id, agent_id, token_id, started_at, last_heartbeat_at,
                   last_tool_call_at)
@@ -248,7 +248,12 @@ impl SqliteStore {
         .bind(&now)
         .bind(&now)
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected();
+        // Only a new session can be a fleet run's: the first one its run token creates.
+        if inserted == 1 {
+            super::fleet::bind_session_in(&mut tx, in_scope, token, id, ts::dec(&now)?).await?;
+        }
         tx.commit().await?;
         self.get_session(id)
             .await?

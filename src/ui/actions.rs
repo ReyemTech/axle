@@ -60,6 +60,7 @@ fn task_error(e: TaskError) -> UiError {
         | TaskError::TooManyLinks(_)
         | TaskError::RequestChanged
         | TaskError::Blocked { .. }
+        | TaskError::ReservedByFleet { .. }
         | TaskError::OverLimit(_)
         | TaskError::ParentChanged
         | TaskError::ReleaseRefused

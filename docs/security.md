@@ -44,6 +44,32 @@ identity survives compaction. Do not paste tokens into prompts, chat or committe
 prefer the file over an `env` entry in a harness config file. The bridge never logs the
 token.
 
+## Fleets
+
+Fleet nodes (`axl node`) run tasks headless with the node machine's own harness login.
+
+- **Principals.** A node token may only call the node routes (`/v1/fleet/stream`,
+  `/heartbeat`, `/claim`); it is refused on `/mcp` and every agent route. A run token acts as
+  an agent for its own run's session, plus its own run's `/v1/fleet/runs/{id}/*`; it expires at
+  the run's deadline plus 15 minutes and is revoked whenever the run ends (finished, failed,
+  lost, timed out or cancelled). Agent tokens are refused on `/v1/fleet/*`. Any other use is
+  403 `wrong_token_kind`.
+- **Scope.** Every fleet table is scoped under forced row-level security; a claim runs in the
+  node token's one scope, and enrollment never grants a node a second scope.
+- **Secrets on the node.** The node keeps only its node token. A run token reaches the
+  executor on stdin and the harness through its environment; GitHub tokens likewise, never in
+  `.git/config`. Both are masked in uploaded logs.
+- **GitHub.** A run's GitHub token is a GitHub App installation token narrowed to the run's
+  repository and to contents, pull requests and metadata (plus checks, actions, statuses and
+  workflows when the installation grants them), sealed at rest under `AXL_SECRET_KEY`, and
+  revoked at GitHub when the run ends or is lost. Without `AXL_SECRET_KEY`, without an App
+  installation with write access, or with `delivery.write_credential = pat`, there is none:
+  the node uses the machine's own git and `gh` credentials, which Axle cannot cut off.
+- **The human wins.** Cancelling, marking done or force-releasing a task cancels its live run
+  in the same transaction; a lost or timed-out run's token is revoked by the scheduler.
+- **Audit.** Run events (queued, claimed, preparing, session bound, log capped, finished,
+  failed, lost, retried, timed out, cancelled and by whom, settled) are append-only.
+
 ## Peer-data framing
 
 Everything another participant wrote reaches the model wrapped as:

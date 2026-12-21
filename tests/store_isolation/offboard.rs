@@ -38,6 +38,7 @@ async fn keys_in_b(a: &ScopeInfo, b_store: &Arc<dyn Store>) -> Keys {
         .insert_enrollment(&NewEnrollment {
             id: EnrollmentId::new(),
             kind: EnrollmentKind::Code,
+            purpose: axle::domain::EnrollmentPurpose::Agent,
             secret_hash: ENROLL,
             user_code_hash: None,
             label: "laptop",
@@ -97,7 +98,10 @@ async fn check_active(
         both
     );
     assert_eq!(
-        b_store.check_token(ONLY_B).await.unwrap(),
+        b_store
+            .check_token(ONLY_B, time::OffsetDateTime::now_utc())
+            .await
+            .unwrap(),
         Some(keys.only_b)
     );
 }
@@ -134,17 +138,38 @@ pg_storage_matrix!(
             vec![a.name.clone()]
         );
         // The handle taken before the disable no longer authenticates.
-        assert_eq!(b_store.check_token(ONLY_B).await.unwrap(), None);
-        assert_eq!(b_store.check_token(SHARED).await.unwrap(), None);
+        assert_eq!(
+            b_store
+                .check_token(ONLY_B, time::OffsetDateTime::now_utc())
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            b_store
+                .check_token(SHARED, time::OffsetDateTime::now_utc())
+                .await
+                .unwrap(),
+            None
+        );
         // A resolves and authenticates as before.
         assert!(storage.scope(a.id).await.unwrap().is_some());
         assert_eq!(
             of(&storage, ScopeKeyKind::Token, "hash-a").await,
             Some(a.id)
         );
-        assert_eq!(a_store.check_token("hash-a").await.unwrap(), Some(a_token));
         assert_eq!(
-            a_store.check_token(SHARED).await.unwrap(),
+            a_store
+                .check_token("hash-a", time::OffsetDateTime::now_utc())
+                .await
+                .unwrap(),
+            Some(a_token)
+        );
+        assert_eq!(
+            a_store
+                .check_token(SHARED, time::OffsetDateTime::now_utc())
+                .await
+                .unwrap(),
             Some(keys.shared)
         );
 
@@ -248,7 +273,10 @@ async fn purge_waits_for_a_grant_in_flight() {
         );
         let a_store = storage.scope(a.id).await.unwrap().unwrap();
         assert_eq!(
-            a_store.check_token("hash-moving").await.unwrap(),
+            a_store
+                .check_token("hash-moving", time::OffsetDateTime::now_utc())
+                .await
+                .unwrap(),
             Some(token)
         );
         admin.close().await;
@@ -411,7 +439,10 @@ async fn purge_body(
     assert_eq!(rows_in(&admin, a.id).await, a_rows);
     assert_eq!(export_rows(&*a_store).await, a_before, "A unchanged");
     assert_eq!(
-        a_store.check_token(SHARED).await.unwrap(),
+        a_store
+            .check_token(SHARED, time::OffsetDateTime::now_utc())
+            .await
+            .unwrap(),
         Some(keys.shared),
         "the shared token still works in A"
     );

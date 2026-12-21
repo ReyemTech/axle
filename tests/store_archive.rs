@@ -1042,7 +1042,8 @@ async fn check_backfill(raw: &RawDb) {
          'task_branch_hunks', 'pr_gone', 'project_findings', 'project_finding_events', \
          'standing_jobs', 'task_spans', 'turn_reminders', 'config_snapshots', 'config_blobs', \
          'snapshot_files', 'pending_changes', 'extension_registries', 'extension_approvals', \
-         'extension_audit'";
+         'extension_audit', 'fleet_nodes', 'fleet_runs', 'fleet_run_events', 'fleet_run_logs', \
+         'fleet_run_github_tokens'";
     let scope = raw
         .text("SELECT CAST(id AS TEXT) FROM scopes WHERE name = 'default'")
         .await;
@@ -1227,7 +1228,12 @@ async fn referenced_token_travels(
         .await
         .expect("the archive restores");
     assert!(matches!(outcome, ImportOutcome::Imported(_)), "{outcome:?}");
-    assert_eq!(dst.check_token("hash-moved").await.unwrap(), None);
+    assert_eq!(
+        dst.check_token("hash-moved", time::OffsetDateTime::now_utc())
+            .await
+            .unwrap(),
+        None
+    );
     let listed = dst.list_tokens().await.unwrap();
     assert_eq!(listed.len(), 1);
     assert!(listed[0].revoked_at.is_some());

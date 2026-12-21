@@ -21,6 +21,8 @@ mod http_backup;
 mod http_delivery;
 #[path = "../http_enroll.rs"]
 mod http_enroll;
+#[path = "../http_fleet.rs"]
+mod http_fleet;
 #[path = "../http_forge_webhook.rs"]
 mod http_forge_webhook;
 #[path = "../http_hosts.rs"]

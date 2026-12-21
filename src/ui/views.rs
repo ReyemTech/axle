@@ -3346,6 +3346,8 @@ async fn task_frames(state: &AppState, event: &Event) -> UiResult<Frames> {
         }
         // A rank changed: open Queues re-read (they refresh on the board's frame).
         Event::QueueRanked { .. } => return Ok(vec![("board".to_string(), PING.to_string())]),
+        // Node hints; the UI's fleet views (phase 2, PR 3) poll while a run is live.
+        Event::FleetHint { .. } => return Ok(Vec::new()),
         Event::ProjectsChanged { .. } => {
             return Ok(vec![
                 ("scope".to_string(), PING.to_string()),

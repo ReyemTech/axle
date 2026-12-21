@@ -33,6 +33,8 @@ mod store_dependency_until;
 mod store_done_ack;
 #[path = "../store_file_reservations.rs"]
 mod store_file_reservations;
+#[path = "../store_fleet.rs"]
+mod store_fleet;
 #[path = "../store_handoffs.rs"]
 mod store_handoffs;
 #[path = "../store_links.rs"]

@@ -15,7 +15,12 @@ pg_scope_matrix!(
         );
         assert!(w.b.token_scopes(w.token).await.is_ok());
         // A's token is not used, revoked or listed from B.
-        assert_eq!(w.b.check_token(&w.token_hash).await.unwrap(), None);
+        assert_eq!(
+            w.b.check_token(&w.token_hash, time::OffsetDateTime::now_utc())
+                .await
+                .unwrap(),
+            None
+        );
         assert!(matches!(
             w.b.revoke_token(w.token, later).await,
             Err(axle::store::StoreError::NotFound("token"))
@@ -30,7 +35,8 @@ pg_scope_matrix!(
                 later,
                 &axle::store::NewToken {
                     id: minted,
-                    hash: "hash-minted"
+                    hash: "hash-minted",
+                    purpose: axle::domain::EnrollmentPurpose::Agent
                 },
             )
             .await
@@ -39,7 +45,12 @@ pg_scope_matrix!(
         );
         // A is unchanged: its token still works there, its enrollment is still pending.
         assert_eq!(w.a.list_tokens().await.unwrap(), tokens);
-        assert_eq!(w.a.check_token(&w.token_hash).await.unwrap(), Some(w.token));
+        assert_eq!(
+            w.a.check_token(&w.token_hash, time::OffsetDateTime::now_utc())
+                .await
+                .unwrap(),
+            Some(w.token)
+        );
         let pending = w.a.list_pending_enrollments(later).await.unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].id, w.enrollment);

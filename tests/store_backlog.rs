@@ -258,6 +258,7 @@ store_matrix!(
 
         // The store never lets a plan-only task become claimed, whatever a transition asks.
         let sneaky = TransitionRequest {
+            end_live_run: false,
             task: t.id,
             from: vec![TaskStatus::Planning],
             to: Some(TaskStatus::Claimed),
@@ -740,6 +741,7 @@ store_matrix!(
             .await;
         assert_eq!(kid.status, TaskStatus::Open);
         let to_backlog = TransitionRequest {
+            end_live_run: false,
             task: parent.id,
             from: vec![TaskStatus::Open],
             to: Some(TaskStatus::Backlog),

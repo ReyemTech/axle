@@ -8,7 +8,7 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::domain::{
-    Enrollment, EnrollmentId, EnrollmentStatus, ScopeId, ScopeInfo, TokenId, TokenInfo,
+    Enrollment, EnrollmentId, EnrollmentStatus, ScopeId, ScopeInfo, TokenId, TokenInfo, TokenKind,
 };
 use crate::store::{
     NewEnrollment, NewToken, PollOutcome, ScopeKeyKind, StoreError, StoreResult,
@@ -35,7 +35,8 @@ fn token_from(row: &PgRow) -> StoreResult<TokenInfo> {
 /// The columns `enrollment_from` reads (a macro so queries can `concat!` it statically).
 macro_rules! enrollment_cols {
     () => {
-        "id, kind, label, host, status, token_id, created_at, expires_at, approved_at, requester_ip"
+        "id, kind, purpose, label, host, status, token_id, created_at, expires_at, approved_at, \
+         requester_ip"
     };
 }
 
@@ -43,6 +44,7 @@ fn enrollment_from(row: &PgRow) -> StoreResult<Enrollment> {
     Ok(Enrollment {
         id: row.try_get::<Uuid, _>("id")?.into(),
         kind: parse_text(row.try_get("kind")?)?,
+        purpose: parse_text(row.try_get("purpose")?)?,
         label: row.try_get("label")?,
         host: row.try_get("host")?,
         status: parse_text(row.try_get("status")?)?,
@@ -103,6 +105,7 @@ async fn consume_row(
     let Some(row) = sqlx::query(concat!(
         "UPDATE enrollments SET status = 'consumed', host = COALESCE($1, host)
          WHERE secret_hash = $2 AND kind = $3 AND status = $4 AND expires_at > $5
+           AND purpose = $6
          RETURNING ",
         enrollment_cols!()
     ))
@@ -111,6 +114,7 @@ async fn consume_row(
     .bind(kind)
     .bind(from_status)
     .bind(now)
+    .bind(token.purpose.as_str())
     .fetch_optional(&mut *tx)
     .await?
     else {
@@ -118,6 +122,16 @@ async fn consume_row(
     };
     let mut e = enrollment_from(&row)?;
     insert_token_row(tx, token.id, &enrollment_token_label(&e), token.hash, now).await?;
+    if e.purpose == crate::domain::EnrollmentPurpose::Node {
+        super::fleet::insert_node_in(
+            tx,
+            crate::domain::FleetNodeId::new(),
+            &e.host,
+            token.id,
+            now,
+        )
+        .await?;
+    }
     sqlx::query("UPDATE enrollments SET token_id = $1 WHERE id = $2")
         .bind(token.id.as_uuid())
         .bind(e.id.as_uuid())
@@ -141,15 +155,21 @@ impl PostgresStore {
         Ok(())
     }
 
-    pub(super) async fn check_token(&self, hash: &str) -> StoreResult<Option<TokenId>> {
+    pub(super) async fn check_token(
+        &self,
+        hash: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<TokenId>> {
         let id: Option<Uuid> = sqlx::query_scalar(
             "SELECT id FROM tokens t WHERE hash = $1 AND revoked_at IS NULL
+                AND (expires_at IS NULL OR expires_at > $2)
                 AND EXISTS (SELECT 1 FROM token_grants g
                              WHERE g.token_id = t.id AND g.scope_id = axl_current_scope())
                 AND EXISTS (SELECT 1 FROM scopes s
                              WHERE s.id = axl_current_scope() AND s.state = 'active')",
         )
         .bind(hash)
+        .bind(now)
         .fetch_optional(&mut *self.db.read().await?)
         .await?;
         Ok(id.map(Into::into))
@@ -200,7 +220,7 @@ impl PostgresStore {
     pub(super) async fn list_tokens(&self) -> StoreResult<Vec<TokenInfo>> {
         sqlx::query(
             "SELECT id, label, created_at, last_used_at, revoked_at, replaced_by FROM tokens t
-              WHERE EXISTS (SELECT 1 FROM token_grants g
+              WHERE t.kind = 'agent' AND EXISTS (SELECT 1 FROM token_grants g
                              WHERE g.token_id = t.id AND g.scope_id = axl_current_scope())
              ORDER BY created_at, id",
         )
@@ -238,8 +258,8 @@ impl PostgresStore {
             .await?;
         sqlx::query(
             "INSERT INTO enrollments (id, kind, secret_hash, user_code_hash, label, host, status,
-                                      created_at, expires_at, requester_ip)
-             VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $9)",
+                                      created_at, expires_at, requester_ip, purpose)
+             VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $9, $10)",
         )
         .bind(e.id.as_uuid())
         .bind(e.kind.as_str())
@@ -250,6 +270,7 @@ impl PostgresStore {
         .bind(e.now)
         .bind(e.expires_at)
         .bind(e.requester_ip)
+        .bind(e.purpose.as_str())
         .execute(&mut *tx)
         .await?;
         put_scope_key(&mut tx, ScopeKeyKind::EnrollSecret, e.secret_hash).await?;
@@ -430,7 +451,7 @@ impl PostgresStore {
                FROM token_grants g
                JOIN scopes s ON s.id = g.scope_id
                JOIN tokens t ON t.id = g.token_id
-              WHERE t.revoked_at IS NULL AND s.state = 'active'
+              WHERE t.revoked_at IS NULL AND s.state = 'active' AND t.kind = 'agent'
                 AND EXISTS (SELECT 1 FROM token_grants h
                              WHERE h.token_id = t.id AND h.scope_id = axl_current_scope())
               ORDER BY g.token_id, s.name",
@@ -448,15 +469,17 @@ impl PostgresStore {
     pub(super) async fn check_token_scopes(
         &self,
         hash: &str,
-    ) -> StoreResult<Option<(TokenId, Vec<ScopeInfo>)>> {
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<(TokenId, Vec<ScopeInfo>, TokenKind)>> {
         // `check_token`'s conditions, joined to every active grant: when the token passes,
         // this handle's scope is one of the rows, so no rows means `check_token`'s `None`.
         let rows = sqlx::query(
-            "SELECT t.id AS token_id, s.id, s.name, s.state, s.created_at
+            "SELECT t.id AS token_id, t.kind AS token_kind, s.id, s.name, s.state, s.created_at
                FROM tokens t
                JOIN token_grants g ON g.token_id = t.id
                JOIN scopes s ON s.id = g.scope_id
               WHERE t.hash = $1 AND t.revoked_at IS NULL AND s.state = 'active'
+                AND (t.expires_at IS NULL OR t.expires_at > $2)
                 AND EXISTS (SELECT 1 FROM token_grants h
                              WHERE h.token_id = t.id AND h.scope_id = axl_current_scope())
                 AND EXISTS (SELECT 1 FROM scopes c
@@ -464,14 +487,16 @@ impl PostgresStore {
               ORDER BY s.name",
         )
         .bind(hash)
+        .bind(now)
         .fetch_all(&mut *self.db.read().await?)
         .await?;
         let Some(first) = rows.first() else {
             return Ok(None);
         };
         let token: TokenId = first.try_get::<Uuid, _>("token_id")?.into();
+        let kind: TokenKind = parse_text(first.try_get("token_kind")?)?;
         let scopes = rows.iter().map(scope_from).collect::<StoreResult<_>>()?;
-        Ok(Some((token, scopes)))
+        Ok(Some((token, scopes, kind)))
     }
 
     pub(super) async fn grant_token_scope(

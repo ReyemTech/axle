@@ -7,7 +7,7 @@ use sqlx::{Row, SqliteConnection};
 use time::{Duration as TimeDuration, OffsetDateTime};
 
 use crate::domain::{
-    Enrollment, EnrollmentId, EnrollmentStatus, ScopeId, ScopeInfo, TokenId, TokenInfo,
+    Enrollment, EnrollmentId, EnrollmentStatus, ScopeId, ScopeInfo, TokenId, TokenInfo, TokenKind,
 };
 use crate::store::{
     NewEnrollment, NewToken, PollOutcome, ScopeKeyKind, StoreError, StoreResult,
@@ -23,7 +23,8 @@ use super::scopes::scope_from;
 /// The columns `enrollment_from` reads (a macro so queries can `concat!` it statically).
 macro_rules! enrollment_cols {
     () => {
-        "id, kind, label, host, status, token_id, created_at, expires_at, approved_at, requester_ip"
+        "id, kind, purpose, label, host, status, token_id, created_at, expires_at, approved_at, \
+         requester_ip"
     };
 }
 
@@ -70,7 +71,7 @@ async fn consume_row(
     let Some(row) = sqlx::query(concat!(
         "UPDATE enrollments SET status = 'consumed', host = COALESCE(?2, host)
          WHERE scope_id = ?1 AND secret_hash = ?3 AND kind = ?4 AND status = ?5
-           AND expires_at > ?6
+           AND expires_at > ?6 AND purpose = ?7
          RETURNING ",
         enrollment_cols!()
     ))
@@ -80,6 +81,7 @@ async fn consume_row(
     .bind(kind)
     .bind(from_status)
     .bind(&now)
+    .bind(token.purpose.as_str())
     .fetch_optional(&mut *tx)
     .await?
     else {
@@ -95,6 +97,17 @@ async fn consume_row(
         &now,
     )
     .await?;
+    if e.purpose == crate::domain::EnrollmentPurpose::Node {
+        super::fleet::insert_node_in(
+            tx,
+            in_scope,
+            crate::domain::FleetNodeId::new(),
+            &e.host,
+            token.id,
+            ts::dec(&now)?,
+        )
+        .await?;
+    }
     sqlx::query("UPDATE enrollments SET token_id = ?2 WHERE scope_id = ?1 AND id = ?3")
         .bind(in_scope)
         .bind(token.id.to_string())
@@ -110,6 +123,7 @@ fn enrollment_from(row: &SqliteRow) -> StoreResult<Enrollment> {
     Ok(Enrollment {
         id: uuid_of(row.try_get("id")?)?,
         kind: parse_text(row.try_get("kind")?)?,
+        purpose: parse_text(row.try_get("purpose")?)?,
         label: row.try_get("label")?,
         host: row.try_get("host")?,
         status: parse_text(row.try_get("status")?)?,
@@ -135,10 +149,14 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub(super) async fn check_token(&self, hash: &str) -> StoreResult<Option<TokenId>> {
+    pub(super) async fn check_token(
+        &self,
+        hash: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<TokenId>> {
         let id: Option<String> = sqlx::query_scalar(
             "SELECT id FROM tokens /* unscoped: server-level, checked where granted */
-              WHERE hash = ?2 AND revoked_at IS NULL
+              WHERE hash = ?2 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?3)
                 AND EXISTS (SELECT 1 FROM token_grants g
                              WHERE g.token_id = tokens.id AND g.scope_id = ?1)
                 AND EXISTS (SELECT 1 FROM scopes s /* unscoped: the scopes */
@@ -146,6 +164,7 @@ impl SqliteStore {
         )
         .bind(self.db.scope())
         .bind(hash)
+        .bind(ts::enc(now))
         .fetch_optional(&mut *self.db.read().await?)
         .await?;
         id.as_deref().map(uuid_of).transpose()
@@ -201,7 +220,7 @@ impl SqliteStore {
     pub(super) async fn list_tokens(&self) -> StoreResult<Vec<TokenInfo>> {
         sqlx::query(
             "SELECT id, label, created_at, last_used_at, revoked_at, replaced_by FROM tokens t
-              WHERE EXISTS (SELECT 1 FROM token_grants g
+              WHERE t.kind = 'agent' AND EXISTS (SELECT 1 FROM token_grants g
                              WHERE g.token_id = t.id AND g.scope_id = ?1)
              ORDER BY created_at, id",
         )
@@ -245,8 +264,8 @@ impl SqliteStore {
         sqlx::query(
             "INSERT INTO enrollments (scope_id, id, kind, secret_hash, user_code_hash, label,
                                       host, status,
-                                      created_at, expires_at, requester_ip)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9, ?10)",
+                                      created_at, expires_at, requester_ip, purpose)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9, ?10, ?11)",
         )
         .bind(in_scope)
         .bind(e.id.to_string())
@@ -258,6 +277,7 @@ impl SqliteStore {
         .bind(&now)
         .bind(ts::enc(e.expires_at))
         .bind(e.requester_ip)
+        .bind(e.purpose.as_str())
         .execute(&mut *tx)
         .await?;
         put_scope_key(&mut tx, in_scope, ScopeKeyKind::EnrollSecret, e.secret_hash).await?;
@@ -484,7 +504,7 @@ impl SqliteStore {
                FROM token_grants g /* unscoped: grants */
                JOIN scopes s ON s.id = g.scope_id
                JOIN tokens t /* unscoped: server-level */ ON t.id = g.token_id
-              WHERE t.revoked_at IS NULL AND s.state = 'active'
+              WHERE t.revoked_at IS NULL AND s.state = 'active' AND t.kind = 'agent'
                 AND EXISTS (SELECT 1 FROM token_grants h /* unscoped: grants */
                              WHERE h.token_id = t.id AND h.scope_id = ?1)
               ORDER BY g.token_id, s.name",
@@ -503,15 +523,17 @@ impl SqliteStore {
     pub(super) async fn check_token_scopes(
         &self,
         hash: &str,
-    ) -> StoreResult<Option<(TokenId, Vec<ScopeInfo>)>> {
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<(TokenId, Vec<ScopeInfo>, TokenKind)>> {
         // `check_token`'s conditions, joined to every active grant: when the token passes,
         // this handle's scope is one of the rows, so no rows means `check_token`'s `None`.
         let rows = sqlx::query(
-            "SELECT t.id AS token_id, s.id, s.name, s.state, s.created_at
+            "SELECT t.id AS token_id, t.kind AS token_kind, s.id, s.name, s.state, s.created_at
                FROM tokens t /* unscoped: server-level, checked where granted */
                JOIN token_grants g /* unscoped: grants */ ON g.token_id = t.id
                JOIN scopes s /* unscoped: the scopes */ ON s.id = g.scope_id
               WHERE t.hash = ?2 AND t.revoked_at IS NULL AND s.state = 'active'
+                AND (t.expires_at IS NULL OR t.expires_at > ?3)
                 AND EXISTS (SELECT 1 FROM token_grants h /* unscoped: grants */
                              WHERE h.token_id = t.id AND h.scope_id = ?1)
                 AND EXISTS (SELECT 1 FROM scopes c /* unscoped: the scopes */
@@ -520,14 +542,16 @@ impl SqliteStore {
         )
         .bind(self.db.scope())
         .bind(hash)
+        .bind(ts::enc(now))
         .fetch_all(&mut *self.db.read().await?)
         .await?;
         let Some(first) = rows.first() else {
             return Ok(None);
         };
         let token: TokenId = uuid_of(first.try_get("token_id")?)?;
+        let kind: TokenKind = parse_text(first.try_get("token_kind")?)?;
         let scopes = rows.iter().map(scope_from).collect::<StoreResult<_>>()?;
-        Ok(Some((token, scopes)))
+        Ok(Some((token, scopes, kind)))
     }
 
     pub(super) async fn grant_token_scope(

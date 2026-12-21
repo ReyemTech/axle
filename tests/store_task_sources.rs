@@ -610,6 +610,7 @@ store_matrix!(
             .await
             .unwrap();
         let transition = TransitionRequest {
+            end_live_run: false,
             task: task_id,
             from: vec![TaskStatus::Open],
             to: Some(TaskStatus::Delivering),
@@ -696,6 +697,7 @@ store_matrix!(
             .await
             .unwrap();
         let transition = |from, to, kind| TransitionRequest {
+            end_live_run: false,
             task: task_id,
             from: vec![from],
             to: Some(to),
@@ -970,6 +972,7 @@ store_matrix!(
                 .unwrap()
         );
         let transition = TransitionRequest {
+            end_live_run: false,
             task: task.id,
             from: vec![TaskStatus::Open],
             to: Some(TaskStatus::Cancelled),

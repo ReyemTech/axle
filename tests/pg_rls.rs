@@ -264,7 +264,7 @@ async fn catalogue_rls_forced() {
             assert_eq!(using.as_deref(), Some(want), "{table}: USING");
             assert_eq!(check.as_deref(), Some(want), "{table}: WITH CHECK");
         }
-        assert_eq!(scoped, 91);
+        assert_eq!(scoped, 96);
         admin.close().await;
     })
     .await;
@@ -512,8 +512,18 @@ async fn create_scope_enabled_when_enforced() {
                 .unwrap(),
             Some(b.id)
         );
-        assert_eq!(in_b.check_token("hash-b").await.unwrap(), Some(token));
-        assert_eq!(in_a.check_token("hash-b").await.unwrap(), None);
+        assert_eq!(
+            in_b.check_token("hash-b", time::OffsetDateTime::now_utc())
+                .await
+                .unwrap(),
+            Some(token)
+        );
+        assert_eq!(
+            in_a.check_token("hash-b", time::OffsetDateTime::now_utc())
+                .await
+                .unwrap(),
+            None
+        );
         in_b.upsert_project("github.com/acme/b", "b", now)
             .await
             .unwrap();
@@ -684,11 +694,13 @@ async fn archive_import_never_lowers_sequences() {
 
 /// The foreign keys to a scoped table: every one is composite (see
 /// `catalogue_fks_are_composite`). A literal, so a new one is a conscious change.
-const COMPOSITE_FKS: usize = 103;
+const COMPOSITE_FKS: usize = 111;
 
 /// The foreign keys that stay single-column: their parent is server-level.
-const SINGLE_COLUMN_FKS: [&str; 13] = [
+const SINGLE_COLUMN_FKS: [&str; 15] = [
     "enrollments_token_id_fkey",
+    "fleet_nodes_token_id_fkey",
+    "fleet_runs_run_token_id_fkey",
     "host_aliases_token_id_fkey",
     "host_releases_token_id_fkey",
     "messages_token_id_fkey",

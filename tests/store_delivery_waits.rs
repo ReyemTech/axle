@@ -757,6 +757,7 @@ store_matrix!(reopening_a_ready_task_breaks_its_stretch, |store: Arc<
     let t = store.get_task(task).await.unwrap().unwrap();
     let back = store
         .transition_task(&TransitionRequest {
+            end_live_run: false,
             task,
             from: vec![TaskStatus::Delivering],
             to: Some(TaskStatus::Claimed),

@@ -153,6 +153,10 @@ struct EnrollRequest {
     code: String,
     #[serde(default)]
     host: String,
+    /// `node` for `axl node enroll`: only a node code is redeemed, and the reply names the
+    /// node. A node's name is not a machine name, so the clash check does not apply.
+    #[serde(default)]
+    purpose: Option<String>,
 }
 
 async fn enroll(
@@ -170,6 +174,27 @@ async fn enroll(
         Ok(url) => url,
         Err(res) => return *res,
     };
+    if req.purpose.as_deref() == Some("node") {
+        return match state
+            .enroll
+            .exchange_for(
+                &req.code,
+                &req.host,
+                Some(&ip.to_string()),
+                crate::domain::EnrollmentPurpose::Node,
+            )
+            .await
+        {
+            Ok(Some((token, node))) => Json(json!({
+                "token": token,
+                "server_url": server_url,
+                "node_id": node,
+            }))
+            .into_response(),
+            Ok(None) => bad_request(INVALID_CODE),
+            Err(e) => ApiError::internal(e).into_response(),
+        };
+    }
     // Nor for a name another machine already uses: the code stays valid for another try.
     let replaces = match host_refusal(&state, &headers, &req.host).await {
         Ok(t) => t,

@@ -1,0 +1,657 @@
+//! Fleets (plan `2026-12-21-fleets-2-run-queue-and-node.md` §5.3): queueing a task on the
+//! fleet, the node protocol behind `/v1/fleet/*`, settling a run that ended, the per-run
+//! GitHub token, and the scheduler's pass.
+
+use std::sync::Arc;
+
+use secrecy::ExposeSecret;
+use time::Duration;
+
+use crate::clock::Clock;
+use crate::delivery::github::credentials::SecretToken;
+use crate::delivery::github::resolver::CredentialResolver;
+use crate::delivery::seal::{self, SecretKey};
+use crate::domain::{
+    FleetNodeId, FleetRunId, PlanState, Task, TaskId, TaskStatus, TokenId, short_id,
+};
+use crate::events::{Event, EventBus};
+use crate::service::auth::{self, AuthError};
+use crate::service::settings::effective;
+use crate::service::tasks::TaskService;
+use crate::shared::fleet as wire;
+use crate::shared::links::{RepoRef, is_github_key};
+use crate::store::{
+    ClaimOffer, FleetNode, FleetRun, HeartbeatReport, LOG_CAP_BYTES, NewRun, QueueRefusal,
+    RUN_TOKEN_GRACE, RunFinish, RunGithubToken, RunOutcome, RunPurpose, RunStatus, Store,
+    StoreError, run_short,
+};
+
+/// A cached run token is handed out again only while it has this much life left.
+const GIT_TOKEN_FRESH: Duration = Duration::minutes(5);
+/// Log lines one prune batch deletes.
+const PRUNE_BATCH: u32 = 1000;
+
+#[derive(Debug, thiserror::Error)]
+pub enum FleetError {
+    #[error("No such task.")]
+    NoTask,
+    #[error("No such run.")]
+    NoRun,
+    #[error("{0}")]
+    Refused(String),
+    /// The run ended, or the caller's epoch is not the live claim's (409 `run_lost`).
+    #[error("the run is no longer live")]
+    RunLost,
+    /// No per-run App token: the node uses the machine's own GitHub credentials.
+    #[error("{0}")]
+    NoApp(String),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Auth(#[from] AuthError),
+}
+
+#[derive(Clone)]
+pub struct FleetService {
+    store: Arc<dyn Store>,
+    clock: Arc<dyn Clock>,
+    bus: EventBus,
+    tasks: Arc<TaskService>,
+    credentials: Option<Arc<CredentialResolver>>,
+    secret_key: Option<SecretKey>,
+}
+
+/// The outcome of a run that ended, from its task as read after it ended (plan §5.3).
+pub fn outcome_of(run: &FleetRun, task: Option<&Task>) -> RunOutcome {
+    let Some(t) = task else {
+        return RunOutcome::Released;
+    };
+    if matches!(
+        t.status,
+        TaskStatus::Review | TaskStatus::Delivering | TaskStatus::Done
+    ) {
+        return RunOutcome::Completed;
+    }
+    let Some(session) = run.session_id else {
+        // The harness never started a session: the task was never the run's.
+        return RunOutcome::NoProgress;
+    };
+    if t.owner_session_id != Some(session) {
+        return RunOutcome::Released;
+    }
+    match t.status {
+        TaskStatus::Planning if t.plan_state == PlanState::Submitted => RunOutcome::PlanSubmitted,
+        TaskStatus::Blocked => RunOutcome::Blocked,
+        _ => RunOutcome::NoProgress,
+    }
+}
+
+/// The fixed prompt a run's harness starts with (spec, "The fixed prompt"), with the
+/// follow-up and retry lines when they apply. It holds no secret.
+pub fn run_prompt(
+    node: &str,
+    task: &Task,
+    project_key: &str,
+    purpose: RunPurpose,
+    previous_branch: Option<&str>,
+) -> String {
+    let short = short_id(task.id);
+    let mut p = format!(
+        "[axl fleet] Axle started this session on {node} to work task {id} in {project_key}. \
+         Nobody is watching this terminal.\n\
+         Next: call task_claim with id {id} and the paths you expect to touch, read the task \
+         and its newest thread posts, and do the work under your Axle rules: a worktree on a \
+         branch named {short}, a PR reported with task_update, then task_complete with \
+         evidence. If the task needs a plan, submit it with task_propose_plan and stop. If you \
+         need the human or anything else, block the task with task_update (waiting_on and what \
+         would unblock it) and stop.\n\
+         Do not wait for input. When you stop, this run ends.",
+        id = task.id,
+    );
+    if purpose == RunPurpose::Followup {
+        p.push_str(
+            "\nThis is a follow-up run: the task is held by an earlier fleet run that ended; \
+             claim it to take it over and pick up where it stands.",
+        );
+    }
+    if let Some(branch) = previous_branch {
+        p.push_str(&format!(
+            "\nA previous run pushed `{branch}`; continue from it."
+        ));
+    }
+    p
+}
+
+/// `https://github.com/<owner>/<name>.git` for a `github.com/<owner>/<name>` project key.
+fn repo_of(key: &str) -> Option<(RepoRef, String)> {
+    let path = key.strip_prefix("github.com/")?;
+    let repo = RepoRef::parse(path)?;
+    Some((repo, format!("https://{key}.git")))
+}
+
+/// The AAD binding a sealed run token to its run.
+fn token_aad(run: FleetRunId) -> Vec<u8> {
+    format!("axl/fleet-github-token/v1|{run}").into_bytes()
+}
+
+impl FleetService {
+    pub fn new(
+        store: Arc<dyn Store>,
+        clock: Arc<dyn Clock>,
+        bus: EventBus,
+        tasks: Arc<TaskService>,
+        credentials: Option<Arc<CredentialResolver>>,
+        secret_key: Option<SecretKey>,
+    ) -> Self {
+        Self {
+            store,
+            clock,
+            bus,
+            tasks,
+            credentials,
+            secret_key,
+        }
+    }
+
+    async fn hint(
+        &self,
+        kind: &str,
+        node: Option<FleetNodeId>,
+        run: Option<FleetRunId>,
+        task: Option<TaskId>,
+    ) {
+        self.bus
+            .emit(Event::FleetHint {
+                fleet_hint: kind.to_string(),
+                node,
+                run,
+                task,
+                drain: None,
+            })
+            .await;
+    }
+
+    /// Queues task `task` on the fleet (**Run on fleet**). Only a GitHub project's task
+    /// runs on a fleet; `harness` defaults to the project's `fleet.default_harness`. A task
+    /// held by the session of an ended run of it queues a `followup` run that takes it over.
+    pub async fn request_run(
+        &self,
+        task: TaskId,
+        harness: Option<&str>,
+        requested_by: &str,
+    ) -> Result<FleetRun, FleetError> {
+        let t = self.store.get_task(task).await?.ok_or(FleetError::NoTask)?;
+        let project = self
+            .store
+            .get_project(t.project_id)
+            .await?
+            .ok_or(FleetError::NoTask)?;
+        if !is_github_key(&project.key) {
+            return Err(FleetError::Refused(
+                "Local projects cannot run on a fleet: the node clones the repository from \
+                 GitHub."
+                    .into(),
+            ));
+        }
+        let settings = effective(&*self.store, Some(t.project_id)).await?;
+        let harness = harness
+            .map(str::to_string)
+            .unwrap_or_else(|| settings.fleet_default_harness());
+        if !wire::HARNESSES.contains(&harness.as_str()) {
+            return Err(FleetError::Refused(format!(
+                "A fleet runs {} only, not {harness}.",
+                wire::HARNESSES.join(" and ")
+            )));
+        }
+        let held = t.owner_session_id.is_some()
+            && matches!(
+                t.status,
+                TaskStatus::Claimed
+                    | TaskStatus::Planning
+                    | TaskStatus::Blocked
+                    | TaskStatus::Review
+                    | TaskStatus::Delivering
+            );
+        let purpose = if held {
+            RunPurpose::Followup
+        } else if t.plan_only || (t.requires_plan && t.plan_state != PlanState::Approved) {
+            RunPurpose::Plan
+        } else {
+            RunPurpose::Work
+        };
+        let run = NewRun {
+            id: FleetRunId::new(),
+            task,
+            harness,
+            purpose,
+            requested_by: requested_by.to_string(),
+            reason: "manual".to_string(),
+            max_runtime_minutes: settings.fleet_max_runtime_minutes(),
+            max_retries: settings.fleet_max_retries(),
+            now: self.clock.now(),
+        };
+        match self.store.fleet_queue_run(&run).await? {
+            Ok(queued) => {
+                self.hint("run_queued", None, Some(queued.id), None).await;
+                Ok(queued)
+            }
+            Err(QueueRefusal::NoTask) => Err(FleetError::NoTask),
+            Err(QueueRefusal::AlreadyLive(live)) => Err(FleetError::Refused(format!(
+                "The task already has a live fleet run ({}).",
+                run_short(live)
+            ))),
+            Err(QueueRefusal::NotEligible(status)) => Err(FleetError::Refused(format!(
+                "A {status} task held by an agent cannot run on the fleet; release it first."
+            ))),
+        }
+    }
+
+    /// Cancels a live run (the human's **Cancel run**); `None` when it was not live.
+    pub async fn cancel_run(
+        &self,
+        run: FleetRunId,
+        by: &str,
+    ) -> Result<Option<FleetRun>, FleetError> {
+        let Some(ended) = self.store.fleet_cancel(run, by, self.clock.now()).await? else {
+            return Ok(None);
+        };
+        self.hint("run_cancel", ended.node_id, Some(ended.id), None)
+            .await;
+        self.settle(&ended).await?;
+        Ok(Some(ended))
+    }
+
+    /// The node a node token belongs to (a removed node's token is revoked already).
+    pub async fn node_of(&self, token: TokenId) -> Result<Option<FleetNode>, FleetError> {
+        Ok(self.store.fleet_node_by_token(token).await?)
+    }
+
+    /// The run `run` when `token` is its run token; `NoRun` otherwise (another run's token
+    /// learns nothing about it).
+    pub async fn run_of(&self, token: TokenId, run: FleetRunId) -> Result<FleetRun, FleetError> {
+        match self.store.fleet_run(run).await? {
+            Some(r) if r.run_token_id == Some(token) => Ok(r),
+            _ => Err(FleetError::NoRun),
+        }
+    }
+
+    pub async fn heartbeat(
+        &self,
+        node: &FleetNode,
+        hb: wire::Heartbeat,
+    ) -> Result<wire::HeartbeatReply, FleetError> {
+        let report = HeartbeatReport {
+            harnesses: hb.harnesses,
+            capacity: hb.capacity.min(64),
+            labels: hb.labels,
+            active: hb
+                .active
+                .iter()
+                .map(|a| (FleetRunId::from(a.run), a.epoch))
+                .collect(),
+            version: hb.version,
+            os: hb.os,
+            arch: hb.arch,
+            permission_profile: if hb.permission_profile == "full" {
+                "full".into()
+            } else {
+                "sandboxed".into()
+            },
+            drain: hb.drain,
+            now: self.clock.now(),
+        };
+        let out = self
+            .store
+            .fleet_heartbeat(node.id, &report)
+            .await?
+            .ok_or(FleetError::NoRun)?;
+        let owner = effective(&*self.store, None).await?;
+        Ok(wire::HeartbeatReply {
+            drain: out.drain,
+            cancel: out.cancel.iter().map(|r| r.as_uuid()).collect(),
+            keep_workdir_hours: owner.fleet_keep_workdir_hours(),
+            log_cap_bytes: LOG_CAP_BYTES as u64,
+        })
+    }
+
+    /// Claims the next queued run for `node`; `None` when there is nothing it can take.
+    pub async fn claim(
+        &self,
+        node: &FleetNode,
+        req: &wire::ClaimRequest,
+    ) -> Result<Option<wire::ClaimedRun>, FleetError> {
+        let offered: Vec<String> = req
+            .harnesses
+            .iter()
+            .filter(|h| {
+                h.signed_in()
+                    && wire::HARNESSES.contains(&h.name.as_str())
+                    && wire::version_accepted(&h.name, &h.version)
+            })
+            .map(|h| h.name.clone())
+            .collect();
+        if offered.is_empty() || req.free == 0 {
+            return Ok(None);
+        }
+        let (plaintext, hash) = auth::mint()?;
+        let offer = ClaimOffer {
+            harnesses: offered,
+            token_id: TokenId::new(),
+            token_hash: hash,
+            now: self.clock.now(),
+        };
+        let Some(run) = self.store.fleet_claim(node.id, &offer).await? else {
+            return Ok(None);
+        };
+        let task = self
+            .store
+            .get_task(run.task_id)
+            .await?
+            .ok_or(FleetError::NoTask)?;
+        let project = self
+            .store
+            .get_project(run.project_id)
+            .await?
+            .ok_or(FleetError::NoTask)?;
+        let previous_branch = match run.retry_of {
+            Some(prev) => self.store.fleet_run(prev).await?.and_then(|p| p.branch),
+            None => None,
+        };
+        let repo_url = repo_of(&project.key)
+            .map(|(_, url)| url)
+            .unwrap_or_default();
+        let deadline = run.deadline_at.unwrap_or(offer.now);
+        Ok(Some(wire::ClaimedRun {
+            run: run.id.as_uuid(),
+            epoch: run.lease_epoch,
+            token: plaintext,
+            expires_at: deadline + RUN_TOKEN_GRACE,
+            task: task.id.as_uuid(),
+            short: short_id(task.id),
+            project_key: project.key.clone(),
+            repo_url,
+            base_branch: None,
+            harness: run.harness.clone(),
+            purpose: run.purpose.as_str().to_string(),
+            slot: run.slot.unwrap_or(1),
+            prompt: run_prompt(
+                &node.name,
+                &task,
+                &project.key,
+                run.purpose,
+                previous_branch.as_deref(),
+            ),
+        }))
+    }
+
+    /// `preparing`; `RunLost` when the run is not live at `epoch`.
+    pub async fn phase(
+        &self,
+        run: &FleetRun,
+        epoch: i64,
+        report: &wire::PhaseReport,
+    ) -> Result<(), FleetError> {
+        if report.phase != RunStatus::Preparing.as_str() {
+            return Err(FleetError::Refused(
+                "only `preparing` is reported; a run turns running when its session starts".into(),
+            ));
+        }
+        let detail = report.detail.as_deref().map(|d| cut(d, 500));
+        if self
+            .store
+            .fleet_phase(run.id, epoch, detail, self.clock.now())
+            .await?
+        {
+            Ok(())
+        } else {
+            Err(FleetError::RunLost)
+        }
+    }
+
+    pub async fn log(
+        &self,
+        run: &FleetRun,
+        epoch: i64,
+        upload: &wire::LogUpload,
+    ) -> Result<wire::LogReply, FleetError> {
+        let done = self
+            .store
+            .fleet_append_log(
+                run.id,
+                epoch,
+                &upload.chunks,
+                LOG_CAP_BYTES,
+                self.clock.now(),
+            )
+            .await?
+            .ok_or(FleetError::RunLost)?;
+        Ok(wire::LogReply {
+            accepted: done.accepted,
+            capped: done.capped,
+        })
+    }
+
+    /// Ends the run as the node reports it, then settles it.
+    pub async fn finish(
+        &self,
+        run: &FleetRun,
+        epoch: i64,
+        report: wire::FinishReport,
+    ) -> Result<FleetRun, FleetError> {
+        let finish = RunFinish {
+            exit_code: report.exit_code,
+            summary: report.summary.map(|s| cut(&s, 4000).to_string()),
+            branch: report.branch,
+            head_sha: report.head_sha,
+            error: report.error.map(|s| cut(&s, 2000).to_string()),
+            auth_failed: report.auth_failed,
+            now: self.clock.now(),
+        };
+        let ended = self
+            .store
+            .fleet_finish(run.id, epoch, &finish)
+            .await?
+            .ok_or(FleetError::RunLost)?;
+        self.settle(&ended).await?;
+        Ok(ended)
+    }
+
+    /// Settles a run that ended (plan §5.3): records its outcome from the task's state, and
+    /// only for `no_progress` gives the task back while the run's session still holds it.
+    /// Then revokes ended runs' GitHub tokens.
+    pub async fn settle(&self, run: &FleetRun) -> Result<RunOutcome, FleetError> {
+        let task = self.store.get_task(run.task_id).await?;
+        let outcome = outcome_of(run, task.as_ref());
+        self.store
+            .fleet_set_outcome(run.id, outcome, self.clock.now())
+            .await?;
+        if outcome == RunOutcome::NoProgress
+            && let Some(session) = run.session_id
+            && let Err(e) = self
+                .tasks
+                .release_after_run(run.task_id, session, &run_short(run.id))
+                .await
+        {
+            eprintln!(
+                "axl: fleet: releasing task {} after {}: {e}",
+                run.task_id, run.id
+            );
+        }
+        self.revoke_github_tokens().await;
+        Ok(outcome)
+    }
+
+    /// A GitHub token for the run's git and `gh` (plan §6): its newest sealed token with
+    /// life left, else a fresh one narrowed to the repository. `NoApp` with the reason when
+    /// there is no App token to give: the node then uses the machine's own credentials.
+    pub async fn git_token(&self, run: &FleetRun) -> Result<wire::GitToken, FleetError> {
+        let Some(resolver) = &self.credentials else {
+            return Err(FleetError::NoApp(
+                "this server has no GitHub App configured".into(),
+            ));
+        };
+        let Some(key) = &self.secret_key else {
+            return Err(FleetError::NoApp(
+                "AXL_SECRET_KEY is not set, so a run's App token could not be revoked after a \
+                 restart"
+                    .into(),
+            ));
+        };
+        let now = self.clock.now();
+        if let Some(row) = self
+            .store
+            .fleet_github_token(run.id, now + GIT_TOKEN_FRESH)
+            .await?
+            && let Ok(plain) =
+                seal::open_credential(key, &token_aad(run.id), &row.sealed, &row.key_id)
+        {
+            return Ok(wire::GitToken {
+                token: plain.expose_secret().to_string(),
+                expires_at: row.expires_at,
+            });
+        }
+        let project = self
+            .store
+            .get_project(run.project_id)
+            .await?
+            .ok_or(FleetError::NoTask)?;
+        let Some((repo, _)) = repo_of(&project.key) else {
+            return Err(FleetError::NoApp(format!(
+                "{} is not a GitHub repository",
+                project.key
+            )));
+        };
+        let minted = resolver
+            .mint_for_run(&repo)
+            .await
+            .map_err(FleetError::NoApp)?;
+        let plain = minted.token.expose().to_string();
+        let sealed = seal::seal_credential(key, &token_aad(run.id), &plain);
+        self.store
+            .fleet_put_github_token(
+                &RunGithubToken {
+                    id: uuid::Uuid::now_v7(),
+                    run_id: run.id,
+                    sealed: sealed.sealed,
+                    key_id: sealed.key_id,
+                    expires_at: minted.expires_at,
+                },
+                now,
+            )
+            .await?;
+        Ok(wire::GitToken {
+            token: plain,
+            expires_at: minted.expires_at,
+        })
+    }
+
+    /// Revokes, at GitHub, the unrevoked tokens of runs that ended (an expired one is only
+    /// marked). A token that could not be revoked stays for the next pass.
+    pub async fn revoke_github_tokens(&self) {
+        let now = self.clock.now();
+        let rows = match self.store.fleet_github_tokens_to_revoke(now).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                eprintln!("axl: fleet: listing run GitHub tokens: {e}");
+                return;
+            }
+        };
+        for row in rows {
+            // A live token is marked revoked only once GitHub took it back; one this process
+            // cannot revoke (no resolver or key, or it does not open) stays pending until it
+            // expires, so restoring the configuration still revokes it.
+            if row.expires_at > now {
+                let (Some(resolver), Some(key)) = (&self.credentials, &self.secret_key) else {
+                    continue;
+                };
+                let plain = match seal::open_credential(
+                    key,
+                    &token_aad(row.run_id),
+                    &row.sealed,
+                    &row.key_id,
+                ) {
+                    Ok(plain) => plain,
+                    Err(e) => {
+                        eprintln!("axl: fleet: opening a GitHub token of {}: {e}", row.run_id);
+                        continue;
+                    }
+                };
+                if let Err(e) = resolver
+                    .revoke_run_token(&SecretToken::new(plain.expose_secret().to_string()))
+                    .await
+                {
+                    eprintln!("axl: fleet: revoking a GitHub token of {}: {e}", row.run_id);
+                    continue;
+                }
+            }
+            if let Err(e) = self
+                .store
+                .fleet_mark_github_token_revoked(row.id, now)
+                .await
+            {
+                eprintln!("axl: fleet: marking a GitHub token revoked: {e}");
+            }
+        }
+    }
+
+    /// The scheduler's pass (plan §5.4): ends lapsed and overdue runs and settles them,
+    /// tells nodes to kill timed-out runs and that retries wait, revokes ended runs' GitHub
+    /// tokens, and with `prune` deletes logs past `fleet.log_retention_days`. Every write is
+    /// guarded, so workers running it together change each run once.
+    pub async fn pass(&self, prune: bool) -> Result<(), FleetError> {
+        let now = self.clock.now();
+        for expired in self.store.fleet_expire(now).await? {
+            if expired.run.status == RunStatus::TimedOut {
+                self.hint(
+                    "run_cancel",
+                    expired.run.node_id,
+                    Some(expired.run.id),
+                    None,
+                )
+                .await;
+            }
+            if let Err(e) = self.settle(&expired.run).await {
+                eprintln!("axl: fleet: settling {}: {e}", expired.run.id);
+            }
+            if let Some(retry) = &expired.retry {
+                self.hint("run_queued", None, Some(retry.id), None).await;
+            }
+        }
+        self.revoke_github_tokens().await;
+        if prune {
+            let days = effective(&*self.store, None)
+                .await?
+                .fleet_log_retention_days();
+            let before = now - Duration::days(i64::from(days));
+            while self.store.fleet_prune_logs(before, PRUNE_BATCH).await? == u64::from(PRUNE_BATCH)
+            {
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `s` cut to at most `max` bytes on a character boundary.
+fn cut(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repo_urls_come_from_github_keys() {
+        let (repo, url) = repo_of("github.com/acme/platform").unwrap();
+        assert_eq!(repo.to_string(), "acme/platform");
+        assert_eq!(url, "https://github.com/acme/platform.git");
+        assert!(repo_of("local/mac/folder").is_none());
+    }
+}

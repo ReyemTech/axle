@@ -13,6 +13,7 @@ fn code_row<'a>(secret: &'a str, label: &'a str, now: OffsetDateTime) -> NewEnro
     NewEnrollment {
         id: EnrollmentId::new(),
         kind: EnrollmentKind::Code,
+        purpose: axle::domain::EnrollmentPurpose::Agent,
         secret_hash: secret,
         user_code_hash: None,
         label,
@@ -27,6 +28,7 @@ fn device_row<'a>(secret: &'a str, user: &'a str, now: OffsetDateTime) -> NewEnr
     NewEnrollment {
         id: EnrollmentId::new(),
         kind: EnrollmentKind::Device,
+        purpose: axle::domain::EnrollmentPurpose::Agent,
         secret_hash: secret,
         user_code_hash: Some(user),
         label: "",
@@ -41,6 +43,7 @@ fn tok(hash: &str) -> NewToken<'_> {
     NewToken {
         id: TokenId::new(),
         hash,
+        purpose: axle::domain::EnrollmentPurpose::Agent,
     }
 }
 

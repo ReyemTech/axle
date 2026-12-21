@@ -4463,6 +4463,7 @@ async fn to_delivering(env: &Env, t: &Task, by: &Resolved) -> Task {
     let now = env.clock.now();
     env.store
         .transition_task(&axle::store::TransitionRequest {
+            end_live_run: false,
             task: t.id,
             from: vec![t.status],
             to: Some(TaskStatus::Delivering),

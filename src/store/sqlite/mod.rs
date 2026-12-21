@@ -67,6 +67,7 @@ mod done_ack;
 mod engine;
 mod engine_sends;
 mod events;
+mod fleet;
 mod forge;
 mod github;
 mod handoffs;
@@ -218,8 +219,8 @@ impl Store for SqliteStore {
         SqliteStore::insert_token(self, id, label, hash, now).await
     }
 
-    async fn check_token(&self, hash: &str) -> StoreResult<Option<TokenId>> {
-        SqliteStore::check_token(self, hash).await
+    async fn check_token(&self, hash: &str, now: OffsetDateTime) -> StoreResult<Option<TokenId>> {
+        SqliteStore::check_token(self, hash, now).await
     }
 
     async fn stamp_token_used(&self, id: TokenId, now: OffsetDateTime) -> StoreResult<()> {
@@ -241,8 +242,9 @@ impl Store for SqliteStore {
     async fn check_token_scopes(
         &self,
         hash: &str,
-    ) -> StoreResult<Option<(TokenId, Vec<ScopeInfo>)>> {
-        SqliteStore::check_token_scopes(self, hash).await
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<(TokenId, Vec<ScopeInfo>, crate::domain::TokenKind)>> {
+        SqliteStore::check_token_scopes(self, hash, now).await
     }
 
     async fn listed_token_scopes(
@@ -1855,6 +1857,169 @@ impl Store for SqliteStore {
         sources: &[(String, String)],
     ) -> StoreResult<bool> {
         SqliteStore::set_standing_job_sources(self, job, sources).await
+    }
+
+    async fn fleet_queue_run(
+        &self,
+        run: &crate::store::NewRun,
+    ) -> StoreResult<Result<crate::store::FleetRun, crate::store::QueueRefusal>> {
+        SqliteStore::fleet_queue_run(self, run).await
+    }
+
+    async fn fleet_claim(
+        &self,
+        node: crate::domain::FleetNodeId,
+        offer: &crate::store::ClaimOffer,
+    ) -> StoreResult<Option<crate::store::FleetRun>> {
+        SqliteStore::fleet_claim(self, node, offer).await
+    }
+
+    async fn fleet_heartbeat(
+        &self,
+        node: crate::domain::FleetNodeId,
+        report: &crate::store::HeartbeatReport,
+    ) -> StoreResult<Option<crate::store::HeartbeatOutcome>> {
+        SqliteStore::fleet_heartbeat(self, node, report).await
+    }
+
+    async fn fleet_phase(
+        &self,
+        run: crate::domain::FleetRunId,
+        epoch: i64,
+        detail: Option<&str>,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<bool> {
+        SqliteStore::fleet_phase(self, run, epoch, detail, now).await
+    }
+
+    async fn fleet_append_log(
+        &self,
+        run: crate::domain::FleetRunId,
+        epoch: i64,
+        chunks: &[crate::store::LogChunk],
+        cap: i64,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<Option<crate::store::LogAppend>> {
+        SqliteStore::fleet_append_log(self, run, epoch, chunks, cap, now).await
+    }
+
+    async fn fleet_finish(
+        &self,
+        run: crate::domain::FleetRunId,
+        epoch: i64,
+        finish: &crate::store::RunFinish,
+    ) -> StoreResult<Option<crate::store::FleetRun>> {
+        SqliteStore::fleet_finish(self, run, epoch, finish).await
+    }
+
+    async fn fleet_cancel(
+        &self,
+        run: crate::domain::FleetRunId,
+        by: &str,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<Option<crate::store::FleetRun>> {
+        SqliteStore::fleet_cancel(self, run, by, now).await
+    }
+
+    async fn fleet_expire(
+        &self,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<Vec<crate::store::ExpiredRun>> {
+        SqliteStore::fleet_expire(self, now).await
+    }
+
+    async fn fleet_set_outcome(
+        &self,
+        run: crate::domain::FleetRunId,
+        outcome: crate::store::RunOutcome,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<bool> {
+        SqliteStore::fleet_set_outcome(self, run, outcome, now).await
+    }
+
+    async fn fleet_nodes(&self) -> StoreResult<Vec<crate::store::FleetNode>> {
+        SqliteStore::fleet_nodes(self).await
+    }
+
+    async fn fleet_node_by_token(
+        &self,
+        token: crate::domain::TokenId,
+    ) -> StoreResult<Option<crate::store::FleetNode>> {
+        SqliteStore::fleet_node_by_token(self, token).await
+    }
+
+    async fn fleet_set_node_status(
+        &self,
+        node: crate::domain::FleetNodeId,
+        status: crate::store::NodeStatus,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<bool> {
+        SqliteStore::fleet_set_node_status(self, node, status, now).await
+    }
+
+    async fn fleet_run(
+        &self,
+        run: crate::domain::FleetRunId,
+    ) -> StoreResult<Option<crate::store::FleetRun>> {
+        SqliteStore::fleet_run(self, run).await
+    }
+
+    async fn fleet_runs(
+        &self,
+        filter: &crate::store::RunFilter,
+    ) -> StoreResult<Vec<crate::store::FleetRun>> {
+        SqliteStore::fleet_runs(self, filter).await
+    }
+
+    async fn fleet_run_events(
+        &self,
+        run: crate::domain::FleetRunId,
+    ) -> StoreResult<Vec<crate::store::RunEvent>> {
+        SqliteStore::fleet_run_events(self, run).await
+    }
+
+    async fn fleet_run_logs(
+        &self,
+        run: crate::domain::FleetRunId,
+        after_seq: i64,
+        limit: u32,
+    ) -> StoreResult<Vec<crate::store::RunLogLine>> {
+        SqliteStore::fleet_run_logs(self, run, after_seq, limit).await
+    }
+
+    async fn fleet_put_github_token(
+        &self,
+        token: &crate::store::RunGithubToken,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<()> {
+        SqliteStore::fleet_put_github_token(self, token, now).await
+    }
+
+    async fn fleet_github_token(
+        &self,
+        run: crate::domain::FleetRunId,
+        fresh_until: time::OffsetDateTime,
+    ) -> StoreResult<Option<crate::store::RunGithubToken>> {
+        SqliteStore::fleet_github_token(self, run, fresh_until).await
+    }
+
+    async fn fleet_github_tokens_to_revoke(
+        &self,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<Vec<crate::store::RunGithubToken>> {
+        SqliteStore::fleet_github_tokens_to_revoke(self, now).await
+    }
+
+    async fn fleet_mark_github_token_revoked(
+        &self,
+        id: uuid::Uuid,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<()> {
+        SqliteStore::fleet_mark_github_token_revoked(self, id, now).await
+    }
+
+    async fn fleet_prune_logs(&self, before: time::OffsetDateTime, limit: u32) -> StoreResult<u64> {
+        SqliteStore::fleet_prune_logs(self, before, limit).await
     }
 
     async fn get_finding(

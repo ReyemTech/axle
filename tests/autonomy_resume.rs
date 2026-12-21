@@ -1134,6 +1134,7 @@ fn probe_request(
     now: OffsetDateTime,
 ) -> axle::store::TransitionRequest {
     axle::store::TransitionRequest {
+        end_live_run: false,
         task: t.id,
         from: vec![TaskStatus::Claimed],
         to: Some(TaskStatus::Blocked),

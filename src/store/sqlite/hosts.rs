@@ -529,7 +529,7 @@ impl SqliteStore {
                JOIN agents a ON a.scope_id = ?1 AND a.id = s.agent_id
                JOIN tokens t ON t.id = s.token_id
               WHERE s.scope_id = ?1 AND a.merged_into IS NULL AND t.revoked_at IS NULL
-                AND s.last_heartbeat_at >= ?2
+                AND t.kind = 'agent' AND s.last_heartbeat_at >= ?2
               GROUP BY a.host, s.token_id
              UNION ALL
              SELECT f.host AS host, s.token_id AS token_id,

@@ -201,6 +201,22 @@ pub enum Event {
     /// Queues re-read (`sse:board`); never sent to agent sessions, whose pick order reads the
     /// rank when it runs. The field name is unique so the untagged payload maps back here.
     QueueRanked { ranked: TaskId },
+    /// A fleet hint for nodes (`GET /v1/fleet/stream`): `run_queued`, `run_cancel` or
+    /// `node_drain`. Hints only; nodes also poll. `node` narrows it to one node; a
+    /// `run_cancel` names its run, or the task whose live run the human ended. Never sent
+    /// to agent sessions or the UI. The field name is unique so the untagged payload maps
+    /// back here.
+    FleetHint {
+        fleet_hint: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node: Option<crate::domain::FleetNodeId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run: Option<crate::domain::FleetRunId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<TaskId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drain: Option<bool>,
+    },
     /// Synthetic reconnect signal; this event is never persisted to the outbox.
     Lagged { dropped: u64 },
 }
@@ -292,6 +308,7 @@ impl Event {
             Event::ProjectsChanged { .. } => "ProjectsChanged",
             Event::AutonomyStatusChanged { .. } => "AutonomyStatusChanged",
             Event::QueueRanked { .. } => "QueueRanked",
+            Event::FleetHint { .. } => "FleetHint",
             Event::Lagged { .. } => "Lagged",
         }
     }
@@ -332,6 +349,7 @@ impl Event {
             | Event::ProjectsChanged { .. }
             | Event::AutonomyStatusChanged { .. }
             | Event::QueueRanked { .. }
+            | Event::FleetHint { .. }
             | Event::Lagged { .. } => None,
         }
     }
@@ -949,6 +967,13 @@ mod tests {
             Event::ProjectsChanged { changed: 3 },
             Event::QueueRanked {
                 ranked: TaskId::new(),
+            },
+            Event::FleetHint {
+                fleet_hint: "run_cancel".into(),
+                node: None,
+                run: Some(crate::domain::FleetRunId::new()),
+                task: None,
+                drain: None,
             },
             Event::AutonomyStatusChanged {
                 snapshot_at: time::macros::datetime!(2026-12-10 12:00 UTC),
