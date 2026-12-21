@@ -311,6 +311,25 @@ impl Api {
         ok_body(res).await
     }
 
+    /// Validate a local config file with the server's registered key metadata.
+    pub async fn config_validate(
+        &self,
+        token: &str,
+        file: &str,
+        text: &str,
+        project: Option<&str>,
+    ) -> Result<Value, ClientError> {
+        let res = self
+            .send(
+                self.client
+                    .post(self.url("/v1/config/validate"))
+                    .bearer_auth(token)
+                    .json(&json!({ "file": file, "text": text, "project": project })),
+            )
+            .await?;
+        ok_body(res).await
+    }
+
     /// One of this token's sessions: its wake channel and turn state. The session goes in
     /// the `X-Axl-Session` header, never in the URL; a server from before the header says
     /// so ([`crate::bridge::receiver::SERVER_LACKS_SESSION_HEADER`]).

@@ -328,6 +328,11 @@ enum Command {
         #[command(subcommand)]
         command: EngineCommand,
     },
+    /// Validate workspace config files
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
     /// Token usage maintenance (needs DATABASE_URL)
     Usage {
         #[command(subcommand)]
@@ -426,6 +431,12 @@ enum EngineCommand {
         #[arg(long)]
         project: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum ConfigCommand {
+    /// Validate a local axle.toml or .axle/config.toml with this server
+    Validate { path: Option<std::path::PathBuf> },
 }
 
 #[derive(Subcommand)]
@@ -956,6 +967,7 @@ async fn main() -> ExitCode {
         | Command::Usage { .. }
         | Command::Stats { .. } => unreachable!("forwarded to axl-server"),
         Command::Engine { command } => return engine_cmd(command).await,
+        Command::Config { command } => return config_cmd(command).await,
         Command::Move {
             from,
             to,
@@ -2087,6 +2099,28 @@ async fn engine_cmd(command: EngineCommand) -> ExitCode {
     let code =
         axle::cli::engine::run(args, &env, &mut std::io::stdout(), &mut std::io::stderr()).await;
     ExitCode::from(code)
+}
+
+async fn config_cmd(command: ConfigCommand) -> ExitCode {
+    let env = axle::cli::config::ConfigEnv {
+        vars: axle::bridge::project::Env::from_process(),
+        cwd: std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+        home: home_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+        host: axle::client::host_from_process(),
+    };
+    let result = match command {
+        ConfigCommand::Validate { path } => axle::cli::config::validate(path, &env).await,
+    };
+    match result {
+        Ok(line) => {
+            println!("{line}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("axl: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 async fn report_cmd(command: ReportCommand) -> ExitCode {

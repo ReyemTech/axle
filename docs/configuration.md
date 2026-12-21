@@ -335,8 +335,8 @@ the merged tiers and list what each chosen preset covers; see
 ### Settings from config files
 
 Settings can also come from two files in git, read at a merged commit of the default branch
-(reading them on a push and binding the workspace repo arrive in a later release). They are
-two more layers; from lowest to highest:
+once the workspace repo is bound. `axl config validate [path]` can check a file before the
+server is configured to read it. They are two more layers; from lowest to highest:
 
 | # | Layer | Shown as |
 |---|---|---|
@@ -395,6 +395,12 @@ four `knowledge.embeddings_*` keys, `harness.codex.opening_prompt`, `ui.theme` a
 `ui.default_view`.
 
 Every other key applies as soon as the file is read.
+
+Before pushing a config change, run `axl config validate [path]` to check it against the
+server's registered settings and project-specific references. The default path is
+`axle.toml`; pass a path named `config.toml` to validate a project file. Project-independent
+repo settings can be checked before the project is registered; schedules that name standing
+jobs require the project to exist on the server.
 
 ### Agent instructions
 

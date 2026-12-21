@@ -3,6 +3,7 @@
 
 pub mod check;
 pub mod codex;
+pub mod config;
 pub mod copilot;
 pub mod db;
 pub mod engine;

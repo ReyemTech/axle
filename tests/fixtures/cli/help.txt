@@ -13,6 +13,7 @@ Get started:
 Projects & work:
   project    Manage this folder's project
   scope      The scopes the server grants this machine's token: list, choose, bind a repository
+  config     Validate workspace config files
   report     Tell Axle a version was released or deployed, so the tasks it ships move to Released or Deployed (signed webhook with AXL_DELIVERY_URL and AXL_DELIVERY_SECRET, else this machine's agent token)
   usage      Token usage maintenance (needs DATABASE_URL)
   move       Move all Axle data to another server: this machine's local server to a server URL, a server URL to this machine's local service, or server to server. The source is kept
