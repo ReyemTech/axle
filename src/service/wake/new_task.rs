@@ -45,11 +45,19 @@ pub(super) fn claimable(t: &Task) -> bool {
 pub(super) const DEFERRED_STAGGER: &str = "waiting for the session with the most headroom";
 
 /// The `Next:` line of a new-task wake.
-pub(super) fn next_line(id: TaskId, project: &str) -> String {
-    format!(
-        "New task {id} in {project}: `task_claim` it if you can take it. If the claim fails, \
-         someone else has it, so stop."
-    )
+pub(super) fn next_line(id: TaskId, project: &str, plan_only: bool) -> String {
+    if plan_only {
+        format!(
+            "Plan requested for task {id} in {project}: `task_claim` it to write the plan. \
+             This task is plan-only; do not start implementation. If the claim fails, someone \
+             else has it, so stop."
+        )
+    } else {
+        format!(
+            "New task {id} in {project}: `task_claim` it if you can take it. If the claim fails, \
+             someone else has it, so stop."
+        )
+    }
 }
 
 impl WakeService {
