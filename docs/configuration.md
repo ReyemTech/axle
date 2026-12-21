@@ -104,6 +104,28 @@ start and excludes its end, and one whose end is earlier than its start runs pas
 (`22:00`-`07:00`). A wake that was deferred because its session was busy (see
 [wake-ups](concepts.md#wake-ups)) is held by quiet hours too and stays pending until they end.
 
+<a id="recurring-tasks"></a>**Recurring tasks use the server's local time too.** `work.schedules`
+(per project) maps a schedule name (lowercase letters, digits, `-` and `_`) to
+`{"title", "body", "when", "if_open", "start_now", "priority"}`; only `title` and `when` are
+required:
+
+```json
+{"standup": {"title": "Write the standup notes", "when": "weekly mon 09:00",
+             "if_open": "skip", "start_now": false, "priority": "normal"}}
+```
+
+`when` is a preset (`daily 09:00`, `weekly mon 09:00`, `monthly 1 09:00`, days 1 to 28) or a
+5-field cron expression (`minute hour day-of-month month day-of-week`, with `*`, lists,
+ranges and `/n` steps, months and weekdays also by name). The server checks every minute and
+creates each due slot's task once (see [recurring tasks](concepts.md#recurring-tasks)).
+`if_open`: `skip` (the default) waits until the schedule's last task is closed (done or
+cancelled), then creates one task for the latest due slot; `stack` creates each slot's task
+even while the last one is open. `start_now` (default `false`) routes the task at once;
+otherwise it is announced like any new open task. `priority` is `low`, `normal` (the
+default), `high` or `urgent`. Slots missed while the server was down make one task. A new
+schedule fires only from its next slot (one up to 10 minutes past still counts). Across a
+daylight-saving change a run can be an hour off.
+
 **Plans are written on the best model.** `work.planning_model` maps a harness to the model
 its agents write a [plan-gated](concepts.md#the-plan-gate) task's plan on, in a subagent,
 whatever model the agent itself runs: `{"claude-code": "fable", "codex": "best"}`.

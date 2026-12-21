@@ -384,6 +384,15 @@ impl Store for PausingStore {
         self.inner.get_external_ref(source, host, external_id).await
     }
 
+    async fn latest_external_ref(
+        &self,
+        source: &str,
+        host: &str,
+    ) -> StoreResult<Option<ExternalRef>> {
+        self.before("latest_external_ref").await;
+        self.inner.latest_external_ref(source, host).await
+    }
+
     async fn list_external_refs_for_task(
         &self,
         task: axle::domain::TaskId,

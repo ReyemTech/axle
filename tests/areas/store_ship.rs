@@ -7,6 +7,8 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+#[path = "../schedule_ticker.rs"]
+mod schedule_ticker;
 #[path = "../store_archive_merge.rs"]
 mod store_archive_merge;
 #[path = "../store_branch_hunks.rs"]
