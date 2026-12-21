@@ -22,8 +22,8 @@ use crate::shared::fleet as wire;
 use crate::shared::links::{RepoRef, is_github_key};
 use crate::store::{
     ClaimOffer, FleetNode, FleetRun, HeartbeatReport, LOG_CAP_BYTES, NewRun, QueueRefusal,
-    RUN_TOKEN_GRACE, RunFinish, RunGithubToken, RunOutcome, RunPurpose, RunStatus, Store,
-    StoreError, run_short,
+    RUN_TOKEN_GRACE, RunFilter, RunFinish, RunGithubToken, RunOutcome, RunPurpose, RunStatus,
+    Store, StoreError, run_short,
 };
 
 /// A cached run token is handed out again only while it has this much life left.
@@ -463,21 +463,24 @@ impl FleetService {
     pub async fn settle(&self, run: &FleetRun) -> Result<RunOutcome, FleetError> {
         let task = self.store.get_task(run.task_id).await?;
         let outcome = outcome_of(run, task.as_ref());
+        // The release before the outcome: a release that fails leaves the run unsettled,
+        // and the scheduler's pass settles it again (`RunFilter::unsettled`).
+        if outcome == RunOutcome::NoProgress
+            && let Some(session) = run.session_id
+        {
+            self.tasks
+                .release_after_run(run.task_id, session, &run_short(run.id))
+                .await
+                .map_err(|e| {
+                    FleetError::Refused(format!(
+                        "releasing task {} after {}: {e}",
+                        run.task_id, run.id
+                    ))
+                })?;
+        }
         self.store
             .fleet_set_outcome(run.id, outcome, self.clock.now())
             .await?;
-        if outcome == RunOutcome::NoProgress
-            && let Some(session) = run.session_id
-            && let Err(e) = self
-                .tasks
-                .release_after_run(run.task_id, session, &run_short(run.id))
-                .await
-        {
-            eprintln!(
-                "axl: fleet: releasing task {} after {}: {e}",
-                run.task_id, run.id
-            );
-        }
         self.revoke_github_tokens().await;
         Ok(outcome)
     }
@@ -616,6 +619,21 @@ impl FleetService {
             }
             if let Some(retry) = &expired.retry {
                 self.hint("run_queued", None, Some(retry.id), None).await;
+            }
+        }
+        // Runs that ended but whose settlement failed or was cut short (a restart between
+        // `finish` and its settlement): settle them again.
+        let unsettled = self
+            .store
+            .fleet_runs(&RunFilter {
+                unsettled: true,
+                limit: 100,
+                ..RunFilter::default()
+            })
+            .await?;
+        for run in unsettled {
+            if let Err(e) = self.settle(&run).await {
+                eprintln!("axl: fleet: settling {}: {e}", run.id);
             }
         }
         self.revoke_github_tokens().await;

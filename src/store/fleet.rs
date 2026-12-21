@@ -282,6 +282,8 @@ pub struct RunLogLine {
 pub struct RunFilter {
     pub task: Option<TaskId>,
     pub live_only: bool,
+    /// Only runs that ended and have no outcome yet: settlements to retry.
+    pub unsettled: bool,
     pub limit: u32,
 }
 

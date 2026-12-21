@@ -1023,12 +1023,15 @@ impl SqliteStore {
             " FROM fleet_runs
               WHERE scope_id = ?1 AND (?2 IS NULL OR task_id = ?2)
                 AND (?3 = 0 OR status IN ('queued', 'claimed', 'preparing', 'running'))
+                AND (?5 = 0 OR (outcome IS NULL
+                                AND status NOT IN ('queued', 'claimed', 'preparing', 'running')))
               ORDER BY queued_at DESC, id DESC LIMIT ?4"
         ))
         .bind(self.db.scope())
         .bind(filter.task.map(|t| t.to_string()))
         .bind(filter.live_only)
         .bind(i64::from(filter.limit.max(1)))
+        .bind(filter.unsettled)
         .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()

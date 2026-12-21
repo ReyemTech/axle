@@ -693,6 +693,7 @@ store_matrix!(the_human_closing_a_task_cancels_its_run, |store: Arc<
             .fleet_runs(&RunFilter {
                 task: Some(task.id),
                 live_only: true,
+                unsettled: false,
                 limit: 10,
             })
             .await

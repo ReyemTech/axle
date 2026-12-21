@@ -383,6 +383,7 @@ async fn node_and_run_tokens_reach_their_routes_only() {
         .fleet_runs(&axle::store::RunFilter {
             task: Some(task.id),
             live_only: true,
+            unsettled: false,
             limit: 5,
         })
         .await
@@ -569,5 +570,91 @@ async fn settling_reads_the_outcome_from_the_task_and_only_no_progress_releases(
             .unwrap()
             .outcome,
         Some(RunOutcome::NoProgress)
+    );
+}
+
+#[tokio::test]
+async fn the_scheduler_settles_a_run_whose_settlement_was_cut_short() {
+    let app = app().await;
+    let (_, creator) = app.agent("mac").await;
+    let svc = axle::http::fleet::service(&app.state);
+    let node = app.node("macmini").await;
+    let task = app
+        .state
+        .tasks
+        .create(
+            Caller::Agent(&creator),
+            NewTask {
+                project_id: creator.project.as_ref().unwrap().id,
+                title: "cut short".into(),
+                requires_plan: Some(false),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    let run = svc.request_run(task.id, None, "human").await.unwrap();
+    let (status, claimed) = app
+        .call(
+            "POST",
+            "/v1/fleet/claim",
+            Some(&node),
+            None,
+            Some(json!({"free": 1, "harnesses": harnesses()})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let token_id = app
+        .state
+        .store
+        .fleet_run(run.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .run_token_id;
+    let harness = app.session("macmini.f1", token_id.unwrap()).await;
+    app.state.tasks.claim(&harness, task.id).await.unwrap();
+    // The run ends, but the server stops before settling it.
+    app.state
+        .store
+        .fleet_finish(
+            run.id,
+            claimed["epoch"].as_i64().unwrap(),
+            &axle::store::RunFinish {
+                exit_code: 0,
+                summary: None,
+                branch: None,
+                head_sha: None,
+                error: None,
+                log_tail: None,
+                auth_failed: false,
+                now: app.state.clock.now(),
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        app.state
+            .store
+            .fleet_run(run.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .outcome,
+        None
+    );
+    svc.pass(false).await.unwrap();
+    let settled = app.state.store.fleet_run(run.id).await.unwrap().unwrap();
+    assert_eq!(settled.outcome, Some(RunOutcome::NoProgress));
+    assert_eq!(
+        app.state
+            .store
+            .get_task(task.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        TaskStatus::Open
     );
 }
