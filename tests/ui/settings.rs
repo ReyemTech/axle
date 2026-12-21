@@ -2373,3 +2373,134 @@ async fn schedules_save_as_named_groups() {
         "weekly mon 09:00"
     );
 }
+
+/// The schedule form: "Repeats" picks a preset (with its weekday, day and time) or the
+/// advanced cron field; the save composes `when` from them and keeps every other field;
+/// a bad cron is refused; each group shows its next run, which the preview recomputes.
+#[tokio::test]
+async fn schedule_form_presets_cron_and_next_run() {
+    const KEY: &str = "work.schedules";
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let id = infra.agent.project_id.unwrap();
+    let project = id.to_string();
+    let body = |parts: &[(&str, &str)]| {
+        let f = |name: &str| format!("{KEY}:s0:{name}");
+        let mut pairs: Vec<(String, &str)> = vec![
+            ("scope".into(), project.as_str()),
+            ("key".into(), KEY),
+            (f("name"), "triage"),
+            (f("title"), "Triage new issues"),
+            (f("body"), "Label them"),
+            (f("if_open"), "stack"),
+            (f("priority"), "high"),
+            (f("start_now"), "on"),
+            (f("weekday"), "mon"),
+            (f("day"), "1"),
+            (f("time"), "09:00"),
+            (f("cron"), ""),
+            (format!("{KEY}:s1:name"), ""),
+        ];
+        pairs.extend(parts.iter().map(|(k, v)| (f(k), *v)));
+        let pairs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        form(&csrf, &pairs)
+    };
+    let stored_when =
+        || async { stored(&app, SettingScope::Project(id), KEY).await.unwrap()["triage"].clone() };
+
+    // The empty form: Repeats, its preset fields, the cron field, and a next run.
+    let page = app
+        .get(&format!("/ui/settings?scope={project}"), Some(&cookie))
+        .await;
+    let r = row(KEY);
+    assert_eq!(
+        page.attrs(
+            &format!("{r} select[name='{KEY}:s0:repeat'] option"),
+            "value"
+        ),
+        ["daily", "weekly", "monthly", "cron"]
+    );
+    assert_eq!(
+        page.attrs(&format!("{r} input[name='{KEY}:s0:time']"), "type"),
+        ["time"]
+    );
+    assert_eq!(
+        page.attrs(&format!("{r} [data-show-for='cron'] input"), "name"),
+        [format!("{KEY}:s0:cron")]
+    );
+    // The test clock is Friday 27 November 2026, 09:00 UTC.
+    assert_eq!(
+        select_texts(&page, &format!("{r} .setting-next-run")),
+        ["Next run: Saturday 28 November 2026, 09:00, in the server's time zone"]
+    );
+
+    // A weekly preset saves as `weekly mon 09:00`, every other field kept.
+    let post = |b: String| hx_post(&app, &cookie, "/ui/settings/set", b);
+    let (status, _, html) = post(body(&[("repeat", "weekly")])).await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert_eq!(
+        stored_when().await,
+        json!({"title": "Triage new issues", "body": "Label them", "when": "weekly mon 09:00",
+               "if_open": "stack", "start_now": true, "priority": "high"})
+    );
+    let page = app
+        .get(&format!("/ui/settings?scope={project}"), Some(&cookie))
+        .await;
+    assert_eq!(
+        page.attrs(
+            &format!("{r} select[name='{KEY}:s0:repeat'] option[selected]"),
+            "value"
+        ),
+        ["weekly"]
+    );
+    assert_eq!(
+        select_texts(&page, &format!("{r} .setting-next-run"))[0],
+        "Next run: Monday 30 November 2026, 09:00, in the server's time zone"
+    );
+
+    // Monthly, then a cron expression; the cron form shows it back in the cron field.
+    post(body(&[
+        ("repeat", "monthly"),
+        ("day", "15"),
+        ("time", "07:05"),
+    ]))
+    .await;
+    assert_eq!(stored_when().await["when"], "monthly 15 07:05");
+    post(body(&[("repeat", "cron"), ("cron", "30 9 * * mon-fri")])).await;
+    let saved = stored_when().await;
+    assert_eq!(saved["when"], "30 9 * * mon-fri");
+    assert_eq!(saved["body"], "Label them");
+    assert_eq!(saved["priority"], "high");
+    let page = app
+        .get(&format!("/ui/settings?scope={project}"), Some(&cookie))
+        .await;
+    assert_eq!(
+        page.attrs(&format!("{r} input[name='{KEY}:s0:cron']"), "value"),
+        ["30 9 * * mon-fri"]
+    );
+
+    // A bad cron is refused with its reason and nothing changes.
+    let (_, headers, _) = post(body(&[("repeat", "cron"), ("cron", "61 * * * *")])).await;
+    let trigger = headers["hx-trigger"].to_str().unwrap();
+    assert!(trigger.contains("minute field"), "{trigger}");
+    assert_eq!(stored_when().await["when"], "30 9 * * mon-fri");
+
+    // The preview recomputes each next run, and says why a bad one is refused, writing
+    // nothing.
+    let preview = |b: String| hx_post(&app, &cookie, "/ui/settings/preview", b);
+    let (status, _, html) = preview(body(&[("repeat", "daily"), ("time", "10:30")])).await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert!(
+        html.contains(&format!("innerHTML:[id='{KEY}-s0:next']"))
+            && html.contains("Next run: Friday 27 November 2026, 10:30"),
+        "{html}"
+    );
+    let (_, _, html) = preview(body(&[("repeat", "cron"), ("cron", "0 25 * * *")])).await;
+    assert!(
+        html.contains("class=\"setting-error\">Not valid, not saved: hour field"),
+        "{html}"
+    );
+    assert_eq!(stored_when().await["when"], "30 9 * * mon-fri");
+}

@@ -1,5 +1,7 @@
 {#- A row's live "View JSON" (src/ui/settings.rs, SettingJson; POST /ui/settings/preview):
     the value the row's fields would save, or why a save would be refused. The risk-tiers row
-    also gets its test answer and "What this covers", out of band. -#}
+    also gets its test answer and "What this covers", out of band; the schedules row
+    each schedule's "Next run". -#}
 {% if let Some(why) = error %}<p class="setting-error" role="status">{{ why }}</p>{% else %}<pre class="setting-json-value" tabindex="0">{{ json }}</pre>{% endif %}
 {% if let Some(cover) = cover %}<p hx-swap-oob="innerHTML:[id='{{ key }}-test-answer']">{{ cover.test }}</p><div hx-swap-oob="innerHTML:[id='{{ key }}-cover']">{% include "_setting_cover.html" %}</div>{% endif %}
+{% for (id, text, bad) in next_runs %}<p hx-swap-oob="innerHTML:[id='{{ id }}']"><span{% if bad %} class="setting-error"{% endif %}>{{ text }}</span></p>{% endfor %}

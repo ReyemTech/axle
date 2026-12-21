@@ -164,6 +164,26 @@ impl When {
         }
         None
     }
+
+    /// The first matching minute after `at`, looking ahead at most [`SEARCH_DAYS`]: the
+    /// next run the settings page previews.
+    pub fn next_after(&self, at: PrimitiveDateTime) -> Option<PrimitiveDateTime> {
+        let mut day = at.date();
+        let mut first = u32::from(at.hour()) * 60 + u32::from(at.minute()) + 1;
+        for _ in 0..SEARCH_DAYS {
+            if self.day_matches(day) {
+                let found =
+                    (first..24 * 60).find(|m| bit(self.hours, m / 60) && bit(self.minutes, m % 60));
+                if let Some(m) = found {
+                    let t = Time::from_hms((m / 60) as u8, (m % 60) as u8, 0).ok()?;
+                    return Some(PrimitiveDateTime::new(day, t));
+                }
+            }
+            day = day.next_day()?;
+            first = 0;
+        }
+        None
+    }
 }
 
 /// The slot to fire now, if any: the latest slot at or before `now` and after `last_fired`
@@ -398,6 +418,18 @@ mod tests {
         // Tuesday, which comes 11 years after 2022 (2033).
         assert!(When::parse("0 0 29 2 *").is_ok());
         assert!(When::parse("0 0 */31 3 tue").is_ok());
+    }
+
+    #[test]
+    fn next_after_is_the_first_later_slot() {
+        let at = datetime!(2026-12-14 9:00); // a Monday
+        let next = |w: &str| When::parse(w).unwrap().next_after(at);
+        assert_eq!(next("daily 09:00"), Some(datetime!(2026-12-15 9:00)));
+        assert_eq!(next("daily 09:01"), Some(datetime!(2026-12-14 9:01)));
+        assert_eq!(next("weekly fri 08:00"), Some(datetime!(2026-12-18 8:00)));
+        assert_eq!(next("monthly 1 07:30"), Some(datetime!(2027-01-01 7:30)));
+        assert_eq!(next("*/15 * * * *"), Some(datetime!(2026-12-14 9:15)));
+        assert_eq!(next("0 0 29 2 *"), Some(datetime!(2028-02-29 0:00)));
     }
 
     #[test]

@@ -1559,6 +1559,12 @@ label.check:has(input:disabled) { color: var(--muted); cursor: default; }
 .setting-group { display: grid; gap: 8px; min-width: 0; margin: 0; padding: 6px 10px 10px; border: 1px solid var(--rule); border-radius: 3px; }
 .setting-group legend { padding: 0 4px; font-size: 12.5px; font-weight: 600; }
 /* Risk tiers: the "Test a path" answer and "What this covers". */
+/* A schedule shows only the "when" fields its Repeats choice uses (no script). */
+.setting-group:has(select[name$=":repeat"] option[value="daily"]:checked) [data-show-for]:not([data-show-for~="daily"]),
+.setting-group:has(select[name$=":repeat"] option[value="weekly"]:checked) [data-show-for]:not([data-show-for~="weekly"]),
+.setting-group:has(select[name$=":repeat"] option[value="monthly"]:checked) [data-show-for]:not([data-show-for~="monthly"]),
+.setting-group:has(select[name$=":repeat"] option[value="cron"]:checked) [data-show-for]:not([data-show-for~="cron"]) { display: none; }
+.setting-next-run { margin: 0; font-size: 12.5px; }
 .setting-test-answer { margin: 0; font-size: 12.5px; font-weight: 600; }
 .setting-test-answer:empty { display: none; }
 .setting-cover { display: grid; gap: 8px; margin: 4px 0; }
