@@ -580,3 +580,82 @@ store_matrix!(
         assert!(store.open_pending_changes().await.unwrap().is_empty());
     }
 );
+
+store_matrix!(interleaved_approvals_both_stay_in_force, |store: Arc<
+    dyn Store,
+>| async move {
+    use axle::service::config_files::decide;
+    let s = store.as_ref();
+    push(
+        s,
+        None,
+        "w1",
+        "version = 1\n[settings]\nreview.max_rounds = 3\nreview.local_rounds = 4\n",
+        false,
+    )
+    .await;
+    let open = store.open_pending_changes().await.unwrap();
+    assert_eq!(open.len(), 2);
+    let id = |key: &str| {
+        open.iter()
+            .find(|c| c.subject == format!("workspace/{key}"))
+            .unwrap()
+            .id
+    };
+    // The later-started approval commits first, with a clock ahead of the other's; the
+    // earlier one then reads its snapshot and still writes after it.
+    decide(
+        s,
+        NOW + time::Duration::seconds(10),
+        id("review.local_rounds"),
+        true,
+        "owner",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    decide(s, NOW, id("review.max_rounds"), true, "owner")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(value(s, None, "review.max_rounds").await.0, json!(3));
+    assert_eq!(value(s, None, "review.local_rounds").await.0, json!(4));
+    let live = store.live_config_snapshots().await.unwrap();
+    assert_eq!(live.len(), 1);
+    assert!(live[0].created_at > NOW + time::Duration::seconds(10));
+});
+
+store_matrix!(
+    a_recovery_displaces_a_refusal_stamped_by_a_clock_ahead,
+    |store: Arc<dyn Store>| async move {
+        let s = store.as_ref();
+        let read = |commit: &'static str, text: &'static str, at: time::OffsetDateTime| async move {
+            apply(
+                s,
+                at,
+                &FetchedFile {
+                    project: None,
+                    commit,
+                    blob_sha: commit,
+                    text,
+                    trusted: false,
+                },
+            )
+            .await
+            .unwrap()
+        };
+        let ahead = NOW + time::Duration::seconds(30);
+        read("good", "version = 1\n", NOW).await;
+        // A replica whose clock is ahead refuses a file; a later read on a slower clock
+        // refuses another, then a fixed file applies.
+        read("bad1", "version = 1\n[settings\n", ahead).await;
+        read("bad2", "version = 1\n[settings\n#\n", NOW).await;
+        let refused = store.refused_config_snapshots().await.unwrap();
+        assert_eq!(
+            refused[0].commit_sha, "bad2",
+            "the later refusal is the one shown"
+        );
+        read("fixed", "version = 1\n#\n", NOW).await;
+        assert!(store.refused_config_snapshots().await.unwrap().is_empty());
+    }
+);

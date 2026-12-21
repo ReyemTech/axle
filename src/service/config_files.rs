@@ -113,6 +113,12 @@ fn layer_name(project: Option<ProjectId>) -> String {
     project.map_or_else(|| "workspace".to_string(), |p| p.to_string())
 }
 
+/// When a snapshot written after one made at `prev` is stamped: `now`, or just after `prev`
+/// when another writer's clock ran ahead, so the newest by time is always the latest write.
+fn after(prev: OffsetDateTime, now: OffsetDateTime) -> OffsetDateTime {
+    now.max(prev + time::Duration::microseconds(1))
+}
+
 /// How often [`apply`] recomputes after another writer changed the live snapshot first.
 const ATTEMPTS: usize = 5;
 
@@ -157,16 +163,23 @@ async fn attempt(
             .and_then(Value::as_bool)
             .unwrap_or(false)
     };
+    // The layer's outstanding refusal: a file read now is stamped after it and after the live
+    // snapshot, so a recovery always displaces it and refusals keep their order.
+    let refused = store
+        .refused_config_snapshots()
+        .await?
+        .into_iter()
+        .find(|r| r.project_id == f.project.map(|p| p.as_uuid()) && r.path == file.path());
+    let at = prev
+        .map(|p| p.created_at)
+        .max(refused.as_ref().map(|r| r.created_at))
+        .map_or(now, |t| after(t, now));
     if let Some(prev) =
         prev.filter(|s| s.blob_sha.as_deref() == Some(f.blob_sha) && trusted_then(s) == trusted)
     {
         // The good file is back after a refused one (a revert): record it at its commit, so
         // the file error clears. Its values are the live ones already.
-        let refused = store.refused_config_snapshots().await?;
-        if !refused
-            .iter()
-            .any(|r| r.project_id == prev.project_id && r.path == prev.path)
-        {
+        if refused.is_none() {
             return Ok(Some(Applied::Unchanged));
         }
         let again = ConfigSnapshotWrite {
@@ -179,7 +192,7 @@ async fn attempt(
             parsed_json: prev.parsed_json.clone(),
             errors: json!([]),
             state: APPLIED.to_string(),
-            created_at: now,
+            created_at: at,
         };
         let written = store
             .apply_config_snapshot(&again, Some(prev.id), None, &[])
@@ -203,7 +216,7 @@ async fn attempt(
         parsed_json,
         errors,
         state: state.to_string(),
-        created_at: now,
+        created_at: at,
     };
     let parsed = validate(store, f.project, file, f.text).await?;
     let parsed = match parsed {
@@ -358,7 +371,7 @@ pub async fn decide(
             parsed_json: Some(parsed),
             errors: json!([]),
             state: APPLIED.to_string(),
-            created_at: now,
+            created_at: after(prev.created_at, now),
         };
         match store.approve_pending_change(id, actor, &s, prev.id).await {
             Ok(true) => return Ok(Some(change)),

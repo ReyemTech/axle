@@ -13,12 +13,12 @@
     {% if r.lock.is_none() && (r.key == "review.request_message" || r.key == "review.reviewer_login" || r.key == "review.max_rounds" || r.key == "review.first_round_wait") %}<p class="setting-disabled-reason" data-review-request-disabled{% if r.disabled_reason.is_none() %} hidden{% endif %}>Off because Post review requests is None</p>{% endif %}
     {% if !r.more.is_empty() %}<details class="setting-more"><summary>More…</summary><p class="setting-help">{{ r.more }}</p>{% if !r.more_link.0.is_empty() %}<p class="setting-help"><a class="setting-more-link" href="{{ r.more_link.0 }}">{{ r.more_link.1 }}</a></p>{% endif %}</details>{% endif %}
     {% if r.later %}<p class="setting-later">Stored now; takes effect in a later release.</p>{% endif %}
-    {#- A config file's change to this key waiting for you. The buttons post the section's
-        form (which carries the CSRF token) to their own action. -#}
+    {#- A config file's change to this key waiting for you. The buttons belong to the page's
+        own decisions form (`form=`), never the section's, so a save never decides one. -#}
     {% for c in r.pending %}
     <div class="setting-pending" data-pending-change="{{ c.id }}">
       <p><strong>Waiting for you:</strong> {{ c.file }}{% if !c.commit.is_empty() %} @ <code>{{ c.commit }}</code>{% endif %} changes this from {% if let Some(v) = c.from %}<code>{{ v }}</code>{% else %}not set{% endif %} to {% if let Some(v) = c.to %}<code>{{ v }}</code>{% else %}not set{% endif %}. Until you approve, the current value stays in force.</p>
-      {% if !token.is_empty() %}<div class="button-row"><button type="submit" formaction="/ui/settings/pending/approve" formnovalidate name="id" value="{{ c.id }}" data-pending-action>Approve change</button><button type="submit" class="secondary" formaction="/ui/settings/pending/reject" formnovalidate name="id" value="{{ c.id }}" data-pending-action>Reject change</button></div>{% endif %}
+      {% if !token.is_empty() %}<div class="button-row"><button type="submit" form="pending-decisions" formaction="/ui/settings/pending/approve" name="id" value="{{ c.id }}" data-pending-action>Approve change</button><button type="submit" class="secondary" form="pending-decisions" formaction="/ui/settings/pending/reject" name="id" value="{{ c.id }}" data-pending-action>Reject change</button></div>{% endif %}
     </div>
     {% endfor %}
   </div>

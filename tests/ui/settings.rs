@@ -2834,6 +2834,34 @@ async fn a_pending_change_is_approved_or_rejected_on_its_row() {
             "/ui/settings/pending/reject"
         ]
     );
+    // The buttons submit the page's own decisions form, never the section's: the section's
+    // Save is its own submit button, and the decisions form sits outside every section.
+    assert_eq!(
+        page.attrs(&format!("{pending} button"), "form"),
+        ["pending-decisions", "pending-decisions"]
+    );
+    let section = "#section-review form.settings-form";
+    assert_eq!(
+        select_texts(
+            &page,
+            &format!("{section} > .button-row button[type=submit]")
+        ),
+        ["Save review"]
+    );
+    assert!(
+        page.attrs(&format!("{section} > .button-row button"), "form")
+            .is_empty()
+    );
+    assert!(select_texts(&page, "form.settings-form form").is_empty());
+    assert_eq!(
+        page.attrs("form#pending-decisions input[name=csrf]", "value")
+            .len(),
+        1
+    );
+    assert_eq!(
+        page.attrs("form#pending-decisions input[name=scope]", "value"),
+        ["user"]
+    );
     let id = page.attrs(&format!("{pending} button"), "value")[0].clone();
     // Without the CSRF token nothing is decided.
     let refused = app
