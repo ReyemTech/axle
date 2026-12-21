@@ -162,7 +162,14 @@ async fn merge_queue_removed_as_merged_still_uses_authoritative_pr_state() {
         .unwrap();
     assert_eq!(s.change.state, CrState::Merged);
     assert_eq!(s.change.merged_at, Some(datetime!(2026-12-09 11:00 UTC)));
-    assert_eq!(s.dequeued().unwrap().reason.as_deref(), Some("MERGED"));
+    assert_eq!(s.dequeued(), None, "merged PRs are not treated as dequeued");
+    assert_eq!(
+        s.merge_queue
+            .as_ref()
+            .and_then(|view| view.removed.as_ref())
+            .and_then(|removal| removal.reason.as_deref()),
+        Some("MERGED")
+    );
 }
 
 #[tokio::test]

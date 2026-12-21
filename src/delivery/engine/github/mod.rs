@@ -1099,7 +1099,7 @@ mod tests {
                 crate::store::DeliveryMergeHunkRange {
                     path: "src/a.rs".into(),
                     start_line: 4,
-                    end_line: 5,
+                    end_line: 4,
                 },
                 crate::store::DeliveryMergeHunkRange {
                     path: "src/b.rs".into(),
