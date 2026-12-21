@@ -513,7 +513,9 @@ the nearest `.axl`, else the git `origin`), so its schedules may name that proje
 jobs. The command needs this machine's agent token (`axl login`) and talks to the configured
 server, or to `AXL_SERVER_URL` when it is set.
 Validation checks registered setting names and values and project-specific references; it
-does not write a snapshot or change settings.
+does not write a snapshot or change settings. A repo file can be validated before its project
+is registered when it has no project-dependent references; schedules that name standing jobs
+need the project to be registered first.
 
 ## `axl check`
 

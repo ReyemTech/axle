@@ -832,14 +832,14 @@ async fn config_validate(
         }
     };
     let project = match req.project.as_deref().map(str::trim) {
-        Some(key) if !key.is_empty() => Some(
-            state
-                .store
-                .get_project_by_key(key)
-                .await
-                .map_err(ApiError::internal)?
-                .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown project"))?,
-        ),
+        // Validation must also work in a fresh checkout before its first session registers
+        // the project. Without a registered project, project-independent references still
+        // validate; project-specific references are rejected by `check_references`.
+        Some(key) if !key.is_empty() => state
+            .store
+            .get_project_by_key(key)
+            .await
+            .map_err(ApiError::internal)?,
         _ => None,
     };
     let parsed = crate::service::config_files::validate(

@@ -398,7 +398,9 @@ Every other key applies as soon as the file is read.
 
 Before pushing a config change, run `axl config validate [path]` to check it against the
 server's registered settings and project-specific references. The default path is
-`axle.toml`; pass a path named `config.toml` to validate a project file.
+`axle.toml`; pass a path named `config.toml` to validate a project file. Project-independent
+repo settings can be checked before the project is registered; schedules that name standing
+jobs require the project to exist on the server.
 
 ### Agent instructions
 
