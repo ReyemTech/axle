@@ -494,7 +494,9 @@ pub(super) async fn review_pending(
                 .list()
                 .await
                 .map_err(|e| UiError::Internal(e.to_string()))?;
-            if reviewed_entries(&pending, &registries) != f.reviewed {
+            // Native form submission normalizes hidden-field newlines to CRLF.
+            let reviewed = f.reviewed.replace("\r\n", "\n").replace('\r', "\n");
+            if reviewed_entries(&pending, &registries) != reviewed {
                 return Err(UiError::Invalid(
                     "A registry changed since you opened this review. Reload the Registry tab and review the change again.".into(),
                 ));
