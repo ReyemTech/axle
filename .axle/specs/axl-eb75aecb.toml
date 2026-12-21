@@ -3,24 +3,19 @@
 [[spec]]
 name = "engine_merge_queue::a_failed_checks_removal_keeps_the_pr_head"
 run = "cargo nextest run -E 'test(/^engine_merge_queue::a_failed_checks_removal_keeps_the_pr_head/)'"
-expect = "fail"
 
 [[spec]]
 name = "engine_merge_queue::failed_checks_reads_jobs_from_the_group_commit"
 run = "cargo nextest run -E 'test(/^engine_merge_queue::failed_checks_reads_jobs_from_the_group_commit/)'"
-expect = "fail"
 
 [[spec]]
 name = "engine_decide::failed_checks_dequeue_notes_run_and_jobs"
 run = "cargo nextest run -E 'test(/^engine_decide::failed_checks_dequeue_notes_run_and_jobs/)'"
-expect = "fail"
 
 [[spec]]
 name = "engine_merge_queue::a_push_after_removal_drops_it"
 run = "cargo nextest run -E 'test(/^engine_merge_queue::a_push_after_removal_drops_it/)'"
-expect = "fail"
 
 [[spec]]
 name = "engine_decide::auto_merge_names_dequeue_not_unknown"
 run = "cargo nextest run -E 'test(/^engine_decide::auto_merge_names_dequeue_not_unknown/)'"
-expect = "fail"
