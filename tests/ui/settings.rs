@@ -2374,6 +2374,110 @@ async fn schedules_save_as_named_groups() {
     );
 }
 
+/// In a project with standing jobs, each schedule picks one in "Standing job" (default
+/// None); the save stores its name, and a blank choice stores none.
+#[tokio::test]
+async fn schedule_form_picks_a_standing_job() {
+    use axle::store::{StandingJobDraft, StandingJobWrite};
+    const KEY: &str = "work.schedules";
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let id = infra.agent.project_id.unwrap();
+    let project = id.to_string();
+    let saved = app
+        .state
+        .store
+        .create_standing_job(&StandingJobDraft {
+            id: axle::domain::StandingJobId::new(),
+            project: id,
+            name: "Triage",
+            instructions: "",
+            pin_host: None,
+            pin_harness: None,
+            sources: None,
+            now: datetime!(2026-12-14 12:00 UTC),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(saved, StandingJobWrite::Saved(_)));
+    let body = |job: &str| {
+        let f = |name: &str| format!("{KEY}:s0:{name}");
+        let pairs = [
+            ("scope".to_string(), project.as_str()),
+            ("key".to_string(), KEY),
+            (f("name"), "triage"),
+            (f("title"), "Triage new issues"),
+            (f("when"), "daily 09:00"),
+            (f("if_open"), "skip"),
+            (f("priority"), "normal"),
+            (f("job"), job),
+        ];
+        let pairs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        form(&csrf, &pairs)
+    };
+    let post = |b: String| hx_post(&app, &cookie, "/ui/settings/set", b);
+    let (status, headers, html) = post(body("Triage")).await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    let value = stored(&app, SettingScope::Project(id), KEY)
+        .await
+        .unwrap_or_else(|| panic!("{:?}", headers.get("hx-trigger")));
+    assert_eq!(value["triage"]["job"], "Triage");
+    let page = app
+        .get(&format!("/ui/settings?scope={project}"), Some(&cookie))
+        .await;
+    assert_eq!(
+        select_texts(
+            &page,
+            &format!("{} select[name$=\"s0:job\"] option[selected]", row(KEY))
+        ),
+        ["Triage"]
+    );
+    post(body("")).await;
+    let value = stored(&app, SettingScope::Project(id), KEY).await.unwrap();
+    assert!(value["triage"].get("job").is_none(), "{value}");
+}
+
+/// A section save whose schedule names a job the project does not have is refused whole,
+/// before any key is written: the form comes back as typed and quiet hours stay unset.
+#[tokio::test]
+async fn a_section_save_with_an_unknown_job_saves_nothing() {
+    const KEY: &str = "work.schedules";
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let id = infra.agent.project_id.unwrap();
+    let project = id.to_string();
+    let f = |name: &str| format!("{KEY}:s0:{name}");
+    let pairs = [
+        ("scope".to_string(), project.as_str()),
+        ("section".to_string(), "work"),
+        ("work.quiet_hours:ranges".to_string(), "22:00-07:00"),
+        (f("name"), "triage"),
+        (f("title"), "Triage new issues"),
+        (f("when"), "daily 09:00"),
+        (f("if_open"), "skip"),
+        (f("priority"), "normal"),
+        (f("job"), "Nope"),
+    ];
+    let pairs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    let r = app
+        .post_form("/ui/settings/section", Some(&cookie), &form(&csrf, &pairs))
+        .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+    assert!(
+        r.body.contains("which this project does not have"),
+        "{}",
+        r.body
+    );
+    assert!(r.body.contains("22:00-07:00"), "the form keeps its input");
+    let scope = SettingScope::Project(id);
+    assert_eq!(stored(&app, scope, "work.quiet_hours").await, None);
+    assert_eq!(stored(&app, scope, KEY).await, None);
+}
+
 /// The schedule form: "Repeats" picks a preset (with its weekday, day and time) or the
 /// advanced cron field; the save composes `when` from them and keeps every other field;
 /// a bad cron is refused; each group shows its next run, which the preview recomputes.

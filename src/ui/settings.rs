@@ -442,6 +442,9 @@ struct RowContext {
     reported: Vec<crate::store::HarnessModels>,
     /// The server's local time, for the schedules' "Next run".
     now: time::OffsetDateTime,
+    /// The project's standing job names, for a schedule's "Standing job" (none on your
+    /// defaults).
+    jobs: Vec<String>,
 }
 
 impl RowContext {
@@ -477,11 +480,22 @@ impl RowContext {
                 }
             }
         }
+        let jobs = match scope {
+            SettingScope::User => Vec::new(),
+            SettingScope::Project(p) => state
+                .store
+                .list_standing_jobs(p)
+                .await?
+                .into_iter()
+                .map(|j| j.name)
+                .collect(),
+        };
         Ok(Self {
             scope,
             all,
             overridden_in,
             effective,
+            jobs,
             now: state.clock.local_now(),
             reported: if reported {
                 state.store.reported_models().await?
@@ -523,7 +537,7 @@ impl RowContext {
             let order: Vec<&str> = (0..)
                 .map_while(|i| posted.and_then(|f| form_field(f, key, &format!("s{i}:name"))))
                 .collect();
-            r.fields = schedule_fields(&e.value, &order, self.now);
+            r.fields = schedule_fields(&e.value, &order, self.now, &self.jobs);
         }
         if matches!(e.spec.kind, Kind::PlanningModels) {
             r.reported = reported_lines(&self.reported);
@@ -1456,8 +1470,14 @@ fn preset_fields(v: &Value, order: &[&str]) -> Vec<Field> {
 
 /// `work.schedules` as one group per schedule, posted ones first in `order`, then an empty
 /// group: naming it adds a schedule, clearing a name removes it. Each group's "Next run" is
-/// from `now`, the server's local time.
-fn schedule_fields(v: &Value, order: &[&str], now: time::OffsetDateTime) -> Vec<Field> {
+/// from `now`, the server's local time. `jobs` are the project's standing jobs; with none
+/// the group has no "Standing job".
+fn schedule_fields(
+    v: &Value,
+    order: &[&str],
+    now: time::OffsetDateTime,
+    jobs: &[String],
+) -> Vec<Field> {
     let empty = json!({});
     let all = v.as_object();
     let posted = order.iter().filter_map(|n| Some((*n, all?.get(*n)?)));
@@ -1568,6 +1588,26 @@ fn schedule_fields(v: &Value, order: &[&str], now: time::OffsetDateTime) -> Vec<
                     ..Field::default()
                 },
             ];
+            // A named job that was since deleted is not offered: saving the form drops it,
+            // as the ticker already ignores it.
+            if !jobs.is_empty() {
+                let job = str_of("job");
+                let options = std::iter::once("")
+                    .chain(jobs.iter().map(String::as_str))
+                    .map(|j| Choice {
+                        value: j.to_string(),
+                        label: if j.is_empty() {
+                            "None".into()
+                        } else {
+                            j.to_string()
+                        },
+                        selected: j == job,
+                        group: "",
+                        hint: String::new(),
+                    })
+                    .collect();
+                group.push(select(&at("job"), "Standing job", options));
+            }
             group[0].group = if name.is_empty() {
                 "New schedule: name it to add it".into()
             } else {
@@ -2071,6 +2111,7 @@ fn form_value(key: &str, kind: Kind, form: &HashMap<String, String>) -> UiResult
                         "if_open": get(&at("if_open")),
                         "start_now": get(&at("start_now")) == "on",
                         "priority": get(&at("priority")),
+                        "job": get(&at("job")),
                     }),
                 );
             }
@@ -2490,8 +2531,25 @@ pub async fn save_section(
             crate::settings::check(scope, spec.key, &value)
                 .map_err(|e| write_error(SettingsError::Invalid(e)))
         });
-        let value = match checked {
-            Ok((_, value)) => value,
+        // The instructions editor holds the scope's own layer, not the effective value.
+        let current = match spec.kind {
+            Kind::Instructions => json!(own_layer(e, scope)),
+            _ => e.value.clone(),
+        };
+        // Checked here, before any key of the section is written, not only inside `set`.
+        let checked = match checked {
+            Ok((_, value)) if value != current => {
+                settings::check_jobs(&*state.store, scope, spec.key, &value)
+                    .await
+                    .map_err(write_error)
+                    .map(|()| Some(value))
+            }
+            Ok(_) => Ok(None),
+            Err(e) => Err(e),
+        };
+        match checked {
+            Ok(Some(value)) => writes.push((spec.key, value)),
+            Ok(None) => {}
             Err(UiError::Invalid(why)) => {
                 let echo = Echo {
                     section,
@@ -2504,14 +2562,6 @@ pub async fn save_section(
                 return page_with(&state, &session, raw, None, Some(echo)).await;
             }
             Err(e) => return Err(e),
-        };
-        // The instructions editor holds the scope's own layer, not the effective value.
-        let current = match spec.kind {
-            Kind::Instructions => json!(own_layer(e, scope)),
-            _ => e.value.clone(),
-        };
-        if value != current {
-            writes.push((spec.key, value));
         }
     }
     for (key, value) in writes {

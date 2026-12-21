@@ -788,7 +788,8 @@ async fn store_calls_per_route() {
     // the top bar, which includes the unread count (GitHub credentials moved to the Tokens
     // page).
     budget("settings", &settings, 32);
-    budget("settings, a project", &settings_project, 32);
+    // A project's page also lists its standing jobs, for the schedules' "Standing job".
+    budget("settings, a project", &settings_project, 33);
     budget("settings, boosted", &settings_boosted, 4);
     // A save in place: the scope's rows before, the write, its outbox row; the row it
     // answers with reads the (just cleared, then cached) settings once.

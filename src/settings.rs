@@ -753,13 +753,14 @@ pub static KEYS: [KeySpec; 70] = [
         label: "Recurring tasks",
         help: "Tasks this project creates on a schedule, in the server's local time. The \
                value is {\"name\": {\"title\", \"body\", \"when\", \"if_open\", \
-               \"start_now\", \"priority\"}}, at most 50; a name is lowercase letters, digits, \
+               \"start_now\", \"priority\", \"job\"}}, at most 50; a name is lowercase letters, digits, \
                - and _. when is a preset (daily 09:00, weekly mon 09:00, monthly 1 09:00, days \
                1 to 28) or a cron expression of 5 fields (minute hour day-of-month month \
                day-of-week, with *, lists, ranges a-b and steps /n). if_open: skip (the \
                default) creates nothing while the last one is still open, stack creates \
                another. start_now routes the task at once; priority is low, normal (the \
-               default), high or urgent. Slots missed while the server was down make one \
+               default), high or urgent. job (optional, per project) names a standing job of \
+               the project: while it is enabled, its tasks get its pin and instructions. Slots missed while the server was down make one \
                task, not one each. Across a daylight-saving change a run can be an hour off.",
         kind: Kind::Schedules,
         per_project: true,
@@ -1509,7 +1510,15 @@ fn risk_presets(v: &Value) -> Result<Value, String> {
 /// `work.schedules`: each schedule's `title` and `when` are required; `body`, `if_open`,
 /// `start_now` and `priority` take their defaults.
 fn schedules(v: &Value) -> Result<Value, String> {
-    const FIELDS: &[&str] = &["title", "body", "when", "if_open", "start_now", "priority"];
+    const FIELDS: &[&str] = &[
+        "title",
+        "body",
+        "when",
+        "if_open",
+        "start_now",
+        "priority",
+        "job",
+    ];
     let o = v
         .as_object()
         .ok_or_else(|| "must be an object of schedule names to schedules".to_string())?;
@@ -1577,17 +1586,32 @@ fn schedules(v: &Value) -> Result<Value, String> {
                 field(f, "priority", &all).map_err(|why| format!("schedule {name} {why}"))?
             }
         };
-        out.insert(
-            name.clone(),
-            json!({
-                "title": title,
-                "body": body,
-                "when": when.split_whitespace().collect::<Vec<_>>().join(" "),
-                "if_open": if_open,
-                "start_now": start_now,
-                "priority": priority,
-            }),
-        );
+        // `job`: a standing job's name; absent, null or blank is none (and is left out).
+        let job = match f.get("job") {
+            None | Some(Value::Null) => None,
+            Some(j) => match j.as_str().map(str::trim) {
+                Some("") => None,
+                Some(j)
+                    if j.chars().count() <= MAX_SCHEDULE_TITLE
+                        && !j.chars().any(char::is_control) =>
+                {
+                    Some(j)
+                }
+                _ => return Err(format!("schedule {name} job must be a standing job's name")),
+            },
+        };
+        let mut schedule = json!({
+            "title": title,
+            "body": body,
+            "when": when.split_whitespace().collect::<Vec<_>>().join(" "),
+            "if_open": if_open,
+            "start_now": start_now,
+            "priority": priority,
+        });
+        if let Some(job) = job {
+            schedule["job"] = json!(job);
+        }
+        out.insert(name.clone(), schedule);
     }
     Ok(Value::Object(out))
 }
@@ -2215,6 +2239,7 @@ impl Effective {
                     stack: str_at("if_open") == "stack",
                     start_now: s.get("start_now").and_then(Value::as_bool).unwrap_or(false),
                     priority: str_at("priority").parse().unwrap_or_default(),
+                    job: s.get("job").and_then(Value::as_str).map(str::to_string),
                 })
             })
             .collect()
