@@ -40,6 +40,7 @@ impl SqliteStore {
         replaces: Option<uuid::Uuid>,
         supersede: Option<&str>,
         changes: &[PendingChangeWrite],
+        fence: Option<&str>,
     ) -> StoreResult<Option<ConfigSnapshot>> {
         self.write_config_snapshot(snapshot, replaces, supersede, changes, None)
             .await
@@ -68,6 +69,19 @@ impl SqliteStore {
     ) -> StoreResult<Option<ConfigSnapshot>> {
         let x = snapshot;
         let mut tx = self.db.write().await?;
+        // BEGIN IMMEDIATE holds the one write lock, so a re-bind cannot land before commit.
+        if let Some(token) = fence {
+            let held: Option<i64> = sqlx::query_scalar(
+                "SELECT 1 FROM config_bindings WHERE scope_id = ?1 AND sync_lease = ?2",
+            )
+            .bind(self.db.scope())
+            .bind(token)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if held.is_none() {
+                return Err(StoreError::NotFound(LEASE_LOST));
+            }
+        }
         if x.state == "applied" {
             // BEGIN IMMEDIATE holds the one write lock: the live row read here stays live.
             let live: Option<String> = sqlx::query_scalar("SELECT id FROM config_snapshots WHERE scope_id = ?1 AND state = 'applied' AND project_id IS ?2 AND path = ?3 ORDER BY created_at DESC, id DESC LIMIT 1")

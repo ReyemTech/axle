@@ -3163,8 +3163,10 @@ impl Store for PostgresStore {
         replaces: Option<uuid::Uuid>,
         supersede: Option<&str>,
         changes: &[PendingChangeWrite],
+        fence: Option<&str>,
     ) -> StoreResult<Option<ConfigSnapshot>> {
-        PostgresStore::apply_config_snapshot(self, snapshot, replaces, supersede, changes).await
+        PostgresStore::apply_config_snapshot(self, snapshot, replaces, supersede, changes, fence)
+            .await
     }
     async fn live_config_snapshots(&self) -> StoreResult<Vec<ConfigSnapshot>> {
         PostgresStore::live_config_snapshots(self).await

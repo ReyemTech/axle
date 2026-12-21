@@ -39,6 +39,7 @@ impl PostgresStore {
         replaces: Option<uuid::Uuid>,
         supersede: Option<&str>,
         changes: &[PendingChangeWrite],
+        fence: Option<&str>,
     ) -> StoreResult<Option<ConfigSnapshot>> {
         self.write_config_snapshot(snapshot, replaces, supersede, changes, None)
             .await
@@ -67,6 +68,14 @@ impl PostgresStore {
     ) -> StoreResult<Option<ConfigSnapshot>> {
         let x = snapshot;
         let mut tx = self.db.write().await?;
+        // The binding row stays locked until commit, so a re-bind waits for this write.
+        if let Some(token) = fence {
+            let held: Option<i32> = sqlx::query_scalar("SELECT 1 FROM config_bindings WHERE scope_id = axl_current_scope() AND sync_lease = $1 FOR UPDATE")
+                .bind(token).fetch_optional(&mut *tx).await?;
+            if held.is_none() {
+                return Err(StoreError::NotFound(LEASE_LOST));
+            }
+        }
         if x.state == "applied" {
             // One writer per scope at a time: the live row read here stays live.
             super::common::scope_lock(&mut tx, super::common::CONFIG_LOCK).await?;

@@ -209,6 +209,7 @@ store_matrix!(the_guard_pauses_with_auto_merge_locked, |store: Arc<
             blob_sha: "c1",
             text: file,
             trusted: true,
+            fence: None,
         },
     )
     .await

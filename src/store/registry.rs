@@ -69,6 +69,10 @@ pub struct PendingChange {
     pub created_at: OffsetDateTime,
 }
 
+/// What `Store::apply_config_snapshot` names (as `StoreError::NotFound`) when its fence, a
+/// config sync's lease, no longer holds: the sync lost the binding and writes nothing.
+pub const LEASE_LOST: &str = "config sync lease";
+
 /// The scope's workspace config repo as the owner binds it (`axl config bind`).
 #[derive(Debug, Clone)]
 pub struct ConfigBindingWrite {

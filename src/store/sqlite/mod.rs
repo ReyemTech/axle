@@ -3142,8 +3142,10 @@ impl Store for SqliteStore {
         replaces: Option<uuid::Uuid>,
         supersede: Option<&str>,
         changes: &[PendingChangeWrite],
+        fence: Option<&str>,
     ) -> StoreResult<Option<ConfigSnapshot>> {
-        SqliteStore::apply_config_snapshot(self, snapshot, replaces, supersede, changes).await
+        SqliteStore::apply_config_snapshot(self, snapshot, replaces, supersede, changes, fence)
+            .await
     }
     async fn live_config_snapshots(&self) -> StoreResult<Vec<ConfigSnapshot>> {
         SqliteStore::live_config_snapshots(self).await

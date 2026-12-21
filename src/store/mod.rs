@@ -2956,13 +2956,17 @@ pub trait Store: Send + Sync {
     /// snapshot's time), and opens `changes`. So a snapshot is never live without the
     /// changes it asks for. An `applied` snapshot is written only while the live one of its
     /// (project, path) is still `replaces` (`None`: none is live); otherwise nothing is
-    /// written and `None` is returned: read the live snapshots again and recompute.
+    /// written and `None` is returned: read the live snapshots again and recompute. With a
+    /// `fence` (a config sync's lease token, `claim_config_sync`), the same transaction first
+    /// checks that the binding still holds that lease, and writes nothing otherwise:
+    /// `StoreError::NotFound(LEASE_LOST)`, which is final (do not retry).
     async fn apply_config_snapshot(
         &self,
         snapshot: &ConfigSnapshotWrite,
         replaces: Option<uuid::Uuid>,
         supersede: Option<&str>,
         changes: &[PendingChangeWrite],
+        fence: Option<&str>,
     ) -> StoreResult<Option<ConfigSnapshot>>;
     /// The newest `applied` snapshot of each (project, path): the config file layers in
     /// force. A refused snapshot never displaces one.

@@ -23,7 +23,8 @@ use crate::service::registry::{self, MANIFEST, MAX_MANIFEST_BYTES};
 use crate::settings::{ConfigFile, MAX_CONFIG_FILE, SettingScope};
 use crate::shared::links::RepoRef;
 use crate::store::{
-    ConfigBinding, ConfigBindingWrite, ConfigBlobWrite, ConfigSnapshotWrite, Store, StoreError,
+    ConfigBinding, ConfigBindingWrite, ConfigBlobWrite, ConfigSnapshotWrite, LEASE_LOST, Store,
+    StoreError,
 };
 
 /// How long one sync may hold the binding before another may take over.
@@ -305,22 +306,19 @@ impl ConfigSyncService {
                     .await;
             }
         };
-        // The lease was lost while this read ran (it expired and another sync took it, or
-        // the repo was re-bound): that sync applies, not this one.
-        let same = |c: &Option<ConfigBinding>| {
-            c.as_ref()
-                .is_some_and(|c| c.sync_lease.is_some() && c.sync_lease == b.sync_lease)
+        // Every write is fenced by this sync's lease, in the write's own transaction: once
+        // the lease expired and another sync took it, or the repo was re-bound, nothing is
+        // written and that sync applies instead.
+        let fence = b.sync_lease.as_deref();
+        let lost = |e: &StoreError| matches!(e, StoreError::NotFound(LEASE_LOST));
+        let superseded = SyncOutcome {
+            commit: commit.to_string(),
+            outcome: "superseded",
+            pending: 0,
+            errors: Vec::new(),
         };
-        if !same(&self.store.get_config_binding().await?) {
-            return Ok(SyncOutcome {
-                commit: commit.to_string(),
-                outcome: "superseded",
-                pending: 0,
-                errors: Vec::new(),
-            });
-        }
         let now = self.clock.now();
-        let applied = config_files::apply(
+        let applied = match config_files::apply(
             &*self.store,
             now,
             &FetchedFile {
@@ -329,23 +327,24 @@ impl ConfigSyncService {
                 blob_sha: &config.blob_sha,
                 text,
                 trusted: b.trust_merges,
+                fence,
             },
         )
-        .await?;
-        // Lost between the check and the write: queue another sync, which reads the head
-        // again and replaces this layer if it differs.
-        if let Some(c) = self.store.get_config_binding().await?
-            && !same(&Some(c.clone()))
+        .await
         {
-            self.store
-                .queue_config_sync(&c.repo, &c.branch, commit, now)
-                .await?;
-        }
+            Err(e) if lost(&e) => return Ok(superseded),
+            r => r?,
+        };
         let mut changed = matches!(applied, Applied::Applied { .. });
+        let mut index_lost = false;
         if let (Applied::Applied { .. } | Applied::Unchanged, Some(m), Some(entries)) =
             (&applied, &manifest, entries)
         {
-            changed |= self.apply_index(commit, m, entries).await?;
+            match self.apply_index(commit, m, entries, fence).await {
+                Ok(c) => changed |= c,
+                Err(e) if lost(&e) => index_lost = true,
+                Err(e) => return Err(e.into()),
+            }
         }
         if changed && let Some(bus) = &self.bus {
             bus.emit(Event::settings_changed(
@@ -353,6 +352,9 @@ impl ConfigSyncService {
                 ConfigFile::Workspace.path(),
             ))
             .await;
+        }
+        if index_lost {
+            return Ok(superseded);
         }
         let (outcome, pending, errors) = match applied {
             Applied::Unchanged => ("unchanged", 0, Vec::new()),
@@ -394,6 +396,7 @@ impl ConfigSyncService {
         commit: &str,
         file: &crate::delivery::github::registry::ForgeFile,
         entries: Vec<registry::Entry>,
+        fence: Option<&str>,
     ) -> Result<bool, StoreError> {
         let now = self.clock.now();
         for _ in 0..5 {
@@ -425,7 +428,7 @@ impl ConfigSyncService {
             };
             if self
                 .store
-                .apply_config_snapshot(&snapshot, prev.map(|s| s.id), None, &[])
+                .apply_config_snapshot(&snapshot, prev.map(|s| s.id), None, &[], fence)
                 .await?
                 .is_some()
             {

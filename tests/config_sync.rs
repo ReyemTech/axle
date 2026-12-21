@@ -380,3 +380,71 @@ store_matrix!(
         assert_eq!(effective(s, "work.stall_minutes").await.0, json!(50));
     }
 );
+
+store_matrix!(a_lost_lease_fences_the_snapshot_write, |store: Arc<
+    dyn Store,
+>| async move {
+    use axle::store::{ConfigSnapshotWrite, LEASE_LOST, StoreError};
+    let s = store.as_ref();
+    let bind = |repo_id| ConfigBindingWrite {
+        repo_id,
+        repo: "acme/ws".into(),
+        branch: "main".into(),
+        trust_merges: false,
+        now: NOW,
+    };
+    let snapshot = |commit: &str| ConfigSnapshotWrite {
+        id: uuid::Uuid::now_v7(),
+        project_id: None,
+        source_id: None,
+        commit_sha: commit.to_string(),
+        path: "axle.toml".into(),
+        blob_sha: None,
+        parsed_json: Some(json!({ "settings": {}, "lock": [] })),
+        errors: json!([]),
+        state: "applied".into(),
+        created_at: NOW,
+    };
+    let lost = |r: Result<_, StoreError>| matches!(r, Err(StoreError::NotFound(LEASE_LOST)));
+    let later = NOW + time::Duration::minutes(2);
+    s.put_config_binding(&bind(7)).await.unwrap();
+    s.claim_config_sync("old", later, NOW)
+        .await
+        .unwrap()
+        .unwrap();
+    // The owner re-binds between the old sync's check and its write: it writes nothing.
+    s.put_config_binding(&bind(8)).await.unwrap();
+    assert!(lost(
+        s.apply_config_snapshot(&snapshot(&sha('a')), None, None, &[], Some("old"))
+            .await
+    ));
+    assert!(s.live_config_snapshots().await.unwrap().is_empty());
+    // The new binding's sync completes; the old one cannot overwrite it.
+    s.claim_config_sync("new", later, NOW)
+        .await
+        .unwrap()
+        .unwrap();
+    let written = s
+        .apply_config_snapshot(&snapshot(&sha('b')), None, None, &[], Some("new"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        s.finish_config_sync("new", None, Some(&sha('b')), None, NOW)
+            .await
+            .unwrap()
+    );
+    assert!(lost(
+        s.apply_config_snapshot(
+            &snapshot(&sha('a')),
+            Some(written.id),
+            None,
+            &[],
+            Some("old")
+        )
+        .await
+    ));
+    let live = s.live_config_snapshots().await.unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].commit_sha, sha('b'));
+});
