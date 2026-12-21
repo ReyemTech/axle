@@ -516,31 +516,67 @@ async fn start_now_routes_and_unticked_does_not() {
 #[tokio::test]
 async fn plan_this_wakes_an_eligible_session_with_plan_only_next_step() {
     let env = Env::new().await;
+    // Creating a regular task wakes subscribed sessions too; suppress that first wake so
+    // this test exercises the explicit Plan this transition.
+    env.no_new_task_wakes(PA).await;
+    let project = env.project(PA).await;
     let planner = env.session_of(PA, "planner").await;
     env.idle(&planner).await;
     let task = env.human_task(PA, "plan me", false).await;
+    assert_eq!(
+        env.woken(&planner, WakeTrigger::NewTask).await,
+        0,
+        "setup task woke planner"
+    );
+    assert_eq!(
+        env.reserved_task(&planner).await,
+        None,
+        "setup task reserved planner"
+    );
     let task = env.tasks.move_to_backlog(task.id).await.unwrap();
     assert_eq!(task.status, TaskStatus::Backlog);
     assert!(!task.sanctioned);
+    axle::service::settings::set(
+        &*env.store,
+        env.now(),
+        axle::settings::SettingScope::Project(project),
+        "work.wake_on_new_task",
+        &serde_json::json!(true),
+    )
+    .await
+    .unwrap();
 
+    let mut events = env.bus.subscribe();
     let planned = env.tasks.plan_this(task.id).await.unwrap();
 
     assert!(planned.sanctioned);
     assert!(planned.plan_only);
-    assert_eq!(env.reserved_task(&planner).await, Some(task.id));
     assert_eq!(env.woken(&planner, WakeTrigger::NewTask).await, 1);
-    let bodies = env.inbox_bodies(&planner, "[axl wake]").await;
-    assert_eq!(bodies.len(), 1);
+    let wake_text: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            axle::events::Event::WakeRequested { session, text, .. }
+                if session == planner.session.id =>
+            {
+                Some(text)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(wake_text.len(), 1);
     assert!(
-        bodies[0].contains("Plan requested for task"),
+        wake_text[0].contains("Plan requested for task"),
         "{}",
-        bodies[0]
+        wake_text[0]
     );
-    assert!(bodies[0].contains("to write the plan"), "{}", bodies[0]);
     assert!(
-        bodies[0].contains("do not start implementation"),
+        wake_text[0].contains("to write the plan"),
         "{}",
-        bodies[0]
+        wake_text[0]
+    );
+    assert!(
+        wake_text[0].contains("do not start implementation"),
+        "{}",
+        wake_text[0]
     );
 }
 
