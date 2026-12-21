@@ -8,6 +8,17 @@ Choose a repository and one trigger:
 
 - **Issue label** imports open issues while the configured label is present. The default label is `axle`.
 - **Projects v2 status** imports open issues currently in the configured project and status field value, commonly `Todo`.
+- **Every new issue** (trigger `any`) imports every issue opened after the source was last saved, whatever its labels. Issues that were already open when the source was saved are not imported, so turning it on never pulls in a repository's backlog.
+
+## Standing jobs
+
+A source can be bound to a standing job of the project (`project_task_sources.standing_job_id`). While the job is enabled, each task the source imports:
+
+- gets the job's host and harness pin as its eligibility, so only a matching agent picks it up;
+- records the job (`tasks.standing_job_id`), written in the same transaction as the task;
+- carries the job's instructions after the untrusted issue content, under a `Standing job "<name>" instructions:` heading.
+
+A disabled job routes nothing: tasks import with default eligibility and without its instructions. A job grants no permissions; it only names who handles the work. Saving the source's intake settings keeps its bound job.
 
 The GitHub credential needs Issues read access to validate and import Issues, and Issues write access to post lifecycle comments and close completed Issues. Projects v2 intake also needs access to the selected project and status field. Axle checks read access when enabling the source; that probe does not prove write access. A missing write permission appears as a retrying lifecycle effect when GitHub refuses the write.
 

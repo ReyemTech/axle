@@ -27,6 +27,9 @@ fn config_from(r: &PgRow) -> StoreResult<TaskSourceConfig> {
         trigger: r.try_get("trigger")?,
         config_json: json_text(r, "config_json")?,
         updated_at: r.try_get("updated_at")?,
+        standing_job_id: r
+            .try_get::<Option<Uuid>, _>("standing_job_id")?
+            .map(Into::into),
     })
 }
 
@@ -92,10 +95,11 @@ impl PostgresStore {
     pub(super) async fn set_task_source_config(&self, c: &TaskSourceConfig) -> StoreResult<()> {
         let scope = self.db.scope_id().as_uuid();
         let mut tx = self.db.write().await?;
-        sqlx::query("INSERT INTO project_task_sources (scope_id, project_id, source, host, external_project_id, enabled, trigger, config_json, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(scope_id,project_id,source,host) DO UPDATE SET external_project_id=excluded.external_project_id, enabled=excluded.enabled, trigger=excluded.trigger, config_json=excluded.config_json, updated_at=excluded.updated_at")
+        sqlx::query("INSERT INTO project_task_sources (scope_id, project_id, source, host, external_project_id, enabled, trigger, config_json, updated_at, standing_job_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(scope_id,project_id,source,host) DO UPDATE SET external_project_id=excluded.external_project_id, enabled=excluded.enabled, trigger=excluded.trigger, config_json=excluded.config_json, updated_at=excluded.updated_at, standing_job_id=excluded.standing_job_id")
             .bind(scope).bind(c.project_id.as_uuid()).bind(&c.source).bind(&c.host)
             .bind(&c.external_project_id).bind(c.enabled).bind(&c.trigger)
             .bind(json_value(&c.config_json, "config_json")?).bind(c.updated_at)
+            .bind(c.standing_job_id.map(|j| j.as_uuid()))
             .execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
@@ -108,7 +112,7 @@ impl PostgresStore {
         host: &str,
     ) -> StoreResult<Option<TaskSourceConfig>> {
         let mut conn = self.db.read().await?;
-        let row = sqlx::query("SELECT project_id,source,host,external_project_id,enabled,trigger,config_json,updated_at FROM project_task_sources WHERE scope_id=$1 AND project_id=$2 AND source=$3 AND host=$4")
+        let row = sqlx::query("SELECT project_id,source,host,external_project_id,enabled,trigger,config_json,updated_at,standing_job_id FROM project_task_sources WHERE scope_id=$1 AND project_id=$2 AND source=$3 AND host=$4")
             .bind(self.db.scope_id().as_uuid()).bind(project.as_uuid()).bind(source).bind(host)
             .fetch_optional(&mut *conn).await?;
         row.as_ref().map(config_from).transpose()
@@ -120,7 +124,7 @@ impl PostgresStore {
         host: &str,
     ) -> StoreResult<Vec<TaskSourceConfig>> {
         let mut conn = self.db.read().await?;
-        let rows = sqlx::query("SELECT project_id,source,host,external_project_id,enabled,trigger,config_json,updated_at FROM project_task_sources WHERE scope_id=$1 AND source=$2 AND host=$3 ORDER BY project_id")
+        let rows = sqlx::query("SELECT project_id,source,host,external_project_id,enabled,trigger,config_json,updated_at,standing_job_id FROM project_task_sources WHERE scope_id=$1 AND source=$2 AND host=$3 ORDER BY project_id")
             .bind(self.db.scope_id().as_uuid()).bind(source).bind(host)
             .fetch_all(&mut *conn).await?;
         rows.iter().map(config_from).collect()

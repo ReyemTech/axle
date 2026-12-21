@@ -10,7 +10,7 @@ use crate::store::{
 };
 
 use super::SqliteStore;
-use super::common::{ts, uuid_of};
+use super::common::{opt_uuid, ts, uuid_of};
 
 fn config_from(r: &SqliteRow) -> StoreResult<TaskSourceConfig> {
     Ok(TaskSourceConfig {
@@ -22,6 +22,7 @@ fn config_from(r: &SqliteRow) -> StoreResult<TaskSourceConfig> {
         trigger: r.try_get("trigger")?,
         config_json: r.try_get("config_json")?,
         updated_at: ts::dec(r.try_get("updated_at")?)?,
+        standing_job_id: opt_uuid(r, "standing_job_id")?,
     })
 }
 
@@ -86,10 +87,11 @@ impl SqliteStore {
     pub(super) async fn set_task_source_config(&self, c: &TaskSourceConfig) -> StoreResult<()> {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        sqlx::query("INSERT INTO project_task_sources (scope_id, project_id, source, host, external_project_id, enabled, trigger, config_json, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(scope_id, project_id, source, host) DO UPDATE SET external_project_id=excluded.external_project_id, enabled=excluded.enabled, trigger=excluded.trigger, config_json=excluded.config_json, updated_at=excluded.updated_at")
+        sqlx::query("INSERT INTO project_task_sources (scope_id, project_id, source, host, external_project_id, enabled, trigger, config_json, updated_at, standing_job_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT(scope_id, project_id, source, host) DO UPDATE SET external_project_id=excluded.external_project_id, enabled=excluded.enabled, trigger=excluded.trigger, config_json=excluded.config_json, updated_at=excluded.updated_at, standing_job_id=excluded.standing_job_id")
             .bind(in_scope).bind(c.project_id.to_string()).bind(&c.source).bind(&c.host)
             .bind(&c.external_project_id).bind(c.enabled).bind(&c.trigger).bind(&c.config_json)
-            .bind(ts::enc(c.updated_at)).execute(&mut *tx).await?;
+            .bind(ts::enc(c.updated_at)).bind(c.standing_job_id.map(|j| j.to_string()))
+            .execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -101,7 +103,7 @@ impl SqliteStore {
         host: &str,
     ) -> StoreResult<Option<TaskSourceConfig>> {
         let mut conn = self.db.read().await?;
-        let row = sqlx::query("SELECT project_id, source, host, external_project_id, enabled, trigger, config_json, updated_at FROM project_task_sources WHERE scope_id = ?1 AND project_id=?2 AND source=?3 AND host=?4")
+        let row = sqlx::query("SELECT project_id, source, host, external_project_id, enabled, trigger, config_json, updated_at, standing_job_id FROM project_task_sources WHERE scope_id = ?1 AND project_id=?2 AND source=?3 AND host=?4")
             .bind(self.db.scope()).bind(project.to_string()).bind(source).bind(host)
             .fetch_optional(&mut *conn).await?;
         row.as_ref().map(config_from).transpose()
@@ -113,7 +115,7 @@ impl SqliteStore {
         host: &str,
     ) -> StoreResult<Vec<TaskSourceConfig>> {
         let mut conn = self.db.read().await?;
-        let rows = sqlx::query("SELECT project_id, source, host, external_project_id, enabled, trigger, config_json, updated_at FROM project_task_sources WHERE scope_id = ?1 AND source=?2 AND host=?3 ORDER BY project_id")
+        let rows = sqlx::query("SELECT project_id, source, host, external_project_id, enabled, trigger, config_json, updated_at, standing_job_id FROM project_task_sources WHERE scope_id = ?1 AND source=?2 AND host=?3 ORDER BY project_id")
             .bind(self.db.scope()).bind(source).bind(host)
             .fetch_all(&mut *conn).await?;
         rows.iter().map(config_from).collect()

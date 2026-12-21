@@ -125,6 +125,7 @@ async fn source_adapter(
             trigger: trigger.into(),
             config_json: config_json.into(),
             updated_at: T0,
+            standing_job_id: None,
         })
         .await
         .unwrap();
@@ -559,6 +560,41 @@ async fn disabled_wrong_repo_closed_and_pull_requests_are_not_imported() {
     assert!(
         store
             .get_external_ref("github", "github.com", "PR_11")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn any_trigger_imports_only_issues_opened_since_the_binding_was_saved() {
+    let stub = GithubStub::start().await;
+    let mut new = issue_with(20, "I_20", &[], "open");
+    new["created_at"] = json!("2026-12-17T09:05:00Z");
+    let mut old = issue_with(21, "I_21", &[], "open");
+    old["created_at"] = json!("2026-12-16T09:00:00Z");
+    stub.get("/repos/acme/web/issues/20", vec![StubResponse::ok(new)]);
+    stub.get("/repos/acme/web/issues/21", vec![StubResponse::ok(old)]);
+    let (adapter, store, _db, _) =
+        source_adapter(&stub, "any", r#"{"repo":"acme/web"}"#, true).await;
+    assert_eq!(
+        adapter.observe(hint(20, None, "acme/web")).await.unwrap(),
+        1
+    );
+    assert_eq!(
+        adapter.observe(hint(21, None, "acme/web")).await.unwrap(),
+        0
+    );
+    assert!(
+        store
+            .get_external_ref("github", "github.com", "I_20")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .get_external_ref("github", "github.com", "I_21")
             .await
             .unwrap()
             .is_none()

@@ -583,6 +583,13 @@ impl PostgresStore {
                 tx.rollback().await?;
                 return Ok(TaskInsert::ExistingSource(existing.into()));
             }
+            if let Some(job) = r.standing_job_id {
+                sqlx::query("UPDATE tasks SET standing_job_id = $2 WHERE id = $1")
+                    .bind(task.id.as_uuid())
+                    .bind(job.as_uuid())
+                    .execute(&mut *tx)
+                    .await?;
+            }
             if r.source == "github" {
                 let payload = serde_json::json!({"task_id": task.id, "task_title": task.title, "url": r.canonical_url, "metadata": serde_json::from_str::<serde_json::Value>(&r.metadata_json).unwrap_or_default()});
                 sqlx::query("INSERT INTO task_source_effects (id,source,host,external_id,effect_key,kind,payload_json,attempts,available_at,created_at) VALUES ($1,'github',$2,$3,$4,'comment_accepted',$5,0,$6,$6) ON CONFLICT (scope_id,effect_key) DO NOTHING")

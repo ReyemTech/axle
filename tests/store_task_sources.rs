@@ -4,14 +4,15 @@ use std::sync::Arc;
 
 use axle::clock::TestClock;
 use axle::domain::{
-    Actor, Eligibility, ProjectId, SessionId, TaskEvent, TaskEventKind, TaskStatus,
+    Actor, Eligibility, ProjectId, SessionId, StandingJobId, TaskEvent, TaskEventKind, TaskStatus,
 };
 use axle::service::identity::{IdentityInput, IdentityService};
 use axle::service::task_sources::TaskSourceService;
 use axle::service::tasks::{Caller, NewTask, TaskService};
 use axle::store::{
-    ClaimRequest, Claimant, ExternalRef, ExternalRefDraft, LeaseUpdate, NewTaskSourceEffect, Store,
-    TaskSourceConfig, TaskSourceEffectClaim, TransitionRequest,
+    ClaimRequest, Claimant, ExternalRef, ExternalRefDraft, LeaseUpdate, NewTaskSourceEffect,
+    StandingJobDraft, StandingJobWrite, Store, TaskSourceConfig, TaskSourceEffectClaim,
+    TransitionRequest,
 };
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
@@ -70,6 +71,7 @@ store_matrix!(config_upsert_and_read, |store: Arc<dyn Store>| async move {
         trigger: "label:axle".into(),
         config_json: r#"{"repo":"owner/repo"}"#.into(),
         updated_at: NOW,
+        standing_job_id: None,
     };
     store.set_task_source_config(&config).await.unwrap();
     assert_eq!(
@@ -83,6 +85,7 @@ store_matrix!(config_upsert_and_read, |store: Arc<dyn Store>| async move {
         external_project_id: "repo:456".into(),
         enabled: false,
         updated_at: NOW + Duration::minutes(1),
+        standing_job_id: None,
         ..config
     };
     store.set_task_source_config(&updated).await.unwrap();
@@ -122,6 +125,7 @@ store_matrix!(
                     trigger: "label:axle".into(),
                     config_json: r#"{"repo":"acme/web"}"#.into(),
                     updated_at: NOW,
+                    standing_job_id: None,
                 })
                 .await
                 .unwrap();
@@ -367,6 +371,7 @@ pg_scope_matrix!(
             trigger: "label:axle".into(),
             config_json: "{}".into(),
             updated_at: NOW,
+            standing_job_id: None,
         };
         b.set_task_source_config(&config).await.unwrap();
         assert_eq!(
@@ -399,6 +404,7 @@ async fn source_service(store: Arc<dyn Store>) -> (TaskSourceService, ProjectId)
             trigger: "label:axle".into(),
             config_json: "{}".into(),
             updated_at: NOW,
+            standing_job_id: None,
         })
         .await
         .unwrap();
@@ -433,6 +439,7 @@ fn import_input(
             canonical_url: format!("https://github.com/owner/repo/issues/{external_id}"),
             metadata_json: "{}".into(),
             created_at: NOW,
+            standing_job_id: None,
         },
     )
 }
@@ -794,5 +801,90 @@ store_matrix!(
         let payload: serde_json::Value = serde_json::from_str(&effects[0].payload_json).unwrap();
         assert_eq!(payload["pr_number"], 17);
         assert_eq!(payload["issue_number"], 6);
+    }
+);
+
+/// Binds the import source of `project` to `job` (as `source_service` set it up).
+async fn bind_job(store: &Arc<dyn Store>, project: ProjectId, job: Option<StandingJobId>) {
+    let mut config = store
+        .get_task_source_config(project, "github", "github.com")
+        .await
+        .unwrap()
+        .unwrap();
+    config.standing_job_id = job;
+    store.set_task_source_config(&config).await.unwrap();
+    let read = store
+        .get_task_source_config(project, "github", "github.com")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.standing_job_id, job);
+}
+
+store_matrix_raw!(
+    source_import_routes_to_the_bound_standing_job,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let (sources, project) = source_service(store.clone()).await;
+        let StandingJobWrite::Saved(job) = store
+            .create_standing_job(&StandingJobDraft {
+                id: StandingJobId::new(),
+                project,
+                name: "Issue intake",
+                instructions: "Reproduce first, then fix.",
+                pin_host: Some("mini"),
+                pin_harness: Some("codex"),
+                now: NOW,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("job not saved");
+        };
+        bind_job(&store, project, Some(job.id)).await;
+        let job_of = |raw: common::RawDb, task: axle::domain::TaskId| async move {
+            raw.text(&format!(
+                "SELECT COALESCE(CAST(standing_job_id AS TEXT), '-') FROM tasks WHERE id = '{task}'"
+            ))
+            .await
+        };
+
+        let (new, source_ref) = import_input(project, false, "routed");
+        let routed = sources.import(new, source_ref).await.unwrap();
+        assert_eq!(
+            routed.eligibility,
+            Eligibility {
+                host: Some("mini".into()),
+                harness: Some("codex".into()),
+            }
+        );
+        // The instructions follow the untrusted source content, outside its brackets.
+        let end = routed
+            .body
+            .find("--- end untrusted issue body ---")
+            .unwrap();
+        let at = routed.body.find("Reproduce first, then fix.").unwrap();
+        assert!(at > end, "{}", routed.body);
+        assert!(routed.body.contains("Standing job \"Issue intake\""));
+        assert_eq!(job_of(raw.clone(), routed.id).await, job.id.to_string());
+
+        // A disabled job routes nothing: default eligibility, no instructions, no job.
+        assert!(
+            store
+                .set_standing_job_enabled(job.id, false, NOW)
+                .await
+                .unwrap()
+        );
+        let (new, source_ref) = import_input(project, false, "unrouted");
+        let plain = sources.import(new, source_ref).await.unwrap();
+        assert_eq!(plain.eligibility, Eligibility::default());
+        assert!(!plain.body.contains("Reproduce first"));
+        assert_eq!(job_of(raw.clone(), plain.id).await, "-");
+
+        // An adapter cannot name a job itself: only the binding's enabled job counts.
+        bind_job(&store, project, None).await;
+        let (new, mut source_ref) = import_input(project, false, "forged");
+        source_ref.standing_job_id = Some(job.id);
+        let forged = sources.import(new, source_ref).await.unwrap();
+        assert_eq!(job_of(raw, forged.id).await, "-");
     }
 );

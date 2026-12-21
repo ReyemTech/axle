@@ -35,7 +35,12 @@ struct BindingConfig {
 #[derive(Debug, Clone)]
 enum Trigger {
     Label(String),
-    ProjectStatus { field: String, todo: String },
+    ProjectStatus {
+        field: String,
+        todo: String,
+    },
+    /// Every issue opened since the binding was last saved (`matches_trigger`).
+    Any,
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +104,8 @@ impl GithubTaskSource {
                     continue;
                 }
                 Trigger::Label(label.to_string())
+            } else if config.trigger == "any" {
+                Trigger::Any
             } else if config.trigger == "project_status" {
                 let (Some(field), Some(todo)) = (raw.status_field, raw.todo_value) else {
                     continue;
@@ -135,13 +142,13 @@ impl GithubTaskSource {
         binding: &Binding,
     ) -> Result<Vec<Candidate>, TaskSourceError> {
         let numbers: Vec<i64> = match &binding.trigger {
-            Trigger::Label(label) => self
+            Trigger::Label(_) | Trigger::Any => self
                 .client
                 .list_issues(&binding.repo)
                 .await
                 .map_err(adapter_error)?
                 .into_iter()
-                .filter(|issue| issue_is_open(issue) && has_label(issue, label))
+                .filter(|issue| issue_is_open(issue) && matches_trigger(binding, issue))
                 .map(|issue| issue.number)
                 .collect(),
             Trigger::ProjectStatus { field, todo } => self
@@ -194,11 +201,7 @@ impl GithubTaskSource {
         if issue.number != number || !issue_is_open(&issue) {
             return Ok(None);
         }
-        let eligible = match &binding.trigger {
-            Trigger::Label(label) => has_label(&issue, label),
-            Trigger::ProjectStatus { .. } => true,
-        };
-        Ok(eligible.then_some(issue))
+        Ok(matches_trigger(binding, &issue).then_some(issue))
     }
 
     async fn import_candidates(
@@ -247,7 +250,7 @@ impl GithubTaskSource {
                     field.clone(),
                     todo.clone(),
                 )),
-                Trigger::Label(_) => None,
+                Trigger::Label(_) | Trigger::Any => None,
             };
             if let Some(issue) = self
                 .is_currently_eligible(
@@ -496,6 +499,19 @@ fn issue_is_open(issue: &GithubIssue) -> bool {
     issue.pull_request.is_none() && issue.state.eq_ignore_ascii_case("open")
 }
 
+/// Whether a fresh, open issue meets the binding's trigger. Projects v2 membership is
+/// checked by the caller. `any` takes only issues opened since the binding was last saved,
+/// so turning it on never imports a repository's whole backlog.
+fn matches_trigger(binding: &Binding, issue: &GithubIssue) -> bool {
+    match &binding.trigger {
+        Trigger::Label(label) => has_label(issue, label),
+        Trigger::ProjectStatus { .. } => true,
+        Trigger::Any => issue
+            .created_at
+            .is_some_and(|at| at >= binding.config.updated_at),
+    }
+}
+
 fn has_label(issue: &GithubIssue, expected: &str) -> bool {
     issue
         .labels
@@ -547,6 +563,7 @@ fn external_ref(
         canonical_url: format!("https://{host}/{}/issues/{}", binding.repo, issue.number),
         metadata_json,
         created_at: now,
+        standing_job_id: None,
     })
 }
 

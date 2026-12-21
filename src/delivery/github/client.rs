@@ -74,6 +74,8 @@ pub struct GithubIssue {
     pub html_url: String,
     #[serde(default)]
     pub pull_request: Option<serde_json::Value>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub created_at: Option<time::OffsetDateTime>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
