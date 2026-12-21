@@ -1,0 +1,11 @@
+[Unit]
+Description=Hourly sweep of stale Axle Cargo build caches
+
+[Timer]
+OnBootSec=30m
+OnUnitActiveSec=1h
+Persistent=true
+Unit=axle-cargo-sweep.service
+
+[Install]
+WantedBy=timers.target
