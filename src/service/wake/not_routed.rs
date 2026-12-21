@@ -259,13 +259,13 @@ impl WakeService {
     /// Who `task` is never routed to (see [`Exclusion`]).
     pub async fn exclusion(&self, task: &Task) -> StoreResult<Exclusion> {
         let mut out = Exclusion::default();
-        // Ids are v7 UUIDs, so they order events even when the clock ties `at`.
+        // The store's own event order: `at`, then the v7 id when the clock ties.
         let unblocked = self
             .store
             .task_events_page(task.id, Some(TaskEventKind::Unblocked), None, 1)
             .await?
             .first()
-            .map(|e| e.id);
+            .map(|e| (e.at, e.id));
         if let Actor::Agent(agent, session) = task.created_by {
             let home = self
                 .store
@@ -284,7 +284,7 @@ impl WakeService {
             .task_events_page(task.id, Some(TaskEventKind::Released), None, 1)
             .await?
             .first()
-            && unblocked.is_none_or(|u| e.id > u)
+            && unblocked.is_none_or(|u| (e.at, e.id) > u)
             && let Actor::Agent(_, session) = e.actor
             && !out.sessions.contains(&session)
         {
