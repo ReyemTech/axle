@@ -185,6 +185,8 @@ struct EnginePage {
     health: Option<(String, &'static str, String)>,
     owners: Vec<OwnerRow>,
     registry_table: DataTable,
+    /// The Registry tab's third-party registries section, rendered.
+    third_party: Option<String>,
     overrides: Vec<OwnerOverride>,
     stage_rules: Option<StageRules>,
     label_permission_notice: bool,
@@ -297,6 +299,7 @@ async fn page(
     activity: Option<ActivityView>,
     health: Option<(String, &'static str, String)>,
     stage_project: Option<String>,
+    third_party: Option<String>,
 ) -> UiResult<Response> {
     let defaults = settings::effective_or_defaults(&*state.store, None).await;
     let shell = Shell::load(state, &session, Nav::Engine).await?;
@@ -395,6 +398,7 @@ async fn page(
         health,
         owners,
         registry_table,
+        third_party,
         overrides,
         stage_rules,
         label_permission_notice,
@@ -649,6 +653,7 @@ pub(super) async fn engine_page(
         None,
         Some((panel, window.as_str(), stage_query(&q))),
         q.stage_project,
+        None,
     )
     .await
 }
@@ -657,8 +662,19 @@ pub(super) async fn engine_page(
 pub(super) async fn registry_page(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,
+    Query(q): Query<super::registry::Filter>,
 ) -> UiResult<Response> {
-    page(&state, session, "registry", None, None, None).await
+    let third_party = super::registry::section(&state, &session, q).await?;
+    page(
+        &state,
+        session,
+        "registry",
+        None,
+        None,
+        None,
+        Some(third_party),
+    )
+    .await
 }
 
 /// `/ui/engine/health/panel`: the Health tab's panel alone, for the live refresh.
@@ -1046,7 +1062,7 @@ pub(super) async fn activity_page(
     Query(q): Query<ActivityQuery>,
 ) -> UiResult<Response> {
     let view = activity_view(&state, &q).await?;
-    page(&state, session, "activity", Some(view), None, None).await
+    page(&state, session, "activity", Some(view), None, None, None).await
 }
 
 /// `GET /ui/engine/shadow`: the removed Shadow tab. Its rows (an embedder's recorded-only

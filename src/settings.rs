@@ -3050,8 +3050,10 @@ pub fn parse_config(file: ConfigFile, text: &str) -> Result<ParsedConfig, Vec<St
         .parse()
         .map_err(|e: toml::de::Error| vec![e.to_string()])?;
     let mut errors = Vec::new();
-    let mut out = ParsedConfig::default();
-    out.extensions = json!({});
+    let mut out = ParsedConfig {
+        extensions: json!({}),
+        ..Default::default()
+    };
     if !doc.contains_key("version") {
         errors.push("version is missing: start the file with version = 1".to_string());
     }
@@ -3112,13 +3114,12 @@ pub fn parse_config(file: ConfigFile, text: &str) -> Result<ParsedConfig, Vec<St
             ("extensions", _) => match v.as_table() {
                 Some(t) => {
                     for key in ["enable", "disable"] {
-                        if let Some(values) = t.get(key) {
-                            if !values
+                        if let Some(values) = t.get(key)
+                            && !values
                                 .as_array()
                                 .is_some_and(|a| a.iter().all(toml::Value::is_str))
-                            {
-                                errors.push(format!("extensions.{key} must be a list of names"));
-                            }
+                        {
+                            errors.push(format!("extensions.{key} must be a list of names"));
                         }
                     }
                     let enabled = t

@@ -30,5 +30,5 @@
   <h2 id="engine-registry-title">Built-in rules</h2>
   <p class="muted">Built-in rules are part of Axle. The state column shows which component currently acts for each rule.</p>
   {{ registry_table }}
-</section>{% endif %}
+</section>{% if let Some(t) = third_party %}{{ t|safe }}{% endif %}{% endif %}
 {% endblock %}

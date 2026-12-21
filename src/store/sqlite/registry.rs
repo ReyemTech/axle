@@ -337,7 +337,7 @@ impl SqliteStore {
             let mut changed = Vec::new();
             for row in sqlx::query("SELECT parsed_json FROM config_snapshots WHERE scope_id=?1 AND source_id=?2 AND state='valid' ORDER BY created_at DESC,id DESC LIMIT ?3")
                 .bind(scope).bind(&id).bind(i64::from(read.history)).fetch_all(&mut *tx).await? {
-                if let Some(raw) = row.try_get::<Option<String>, _>("parsed_json")? { if let Ok(old) = serde_json::from_str(&raw) { checksums_changed(&old, &read.parsed_json, &mut changed); } }
+                if let Some(raw) = row.try_get::<Option<String>, _>("parsed_json")? && let Ok(old) = serde_json::from_str(&raw) { checksums_changed(&old, &read.parsed_json, &mut changed); }
             }
             if !changed.is_empty() {
                 return Err(StoreError::Conflict("registry checksum changed".into()));

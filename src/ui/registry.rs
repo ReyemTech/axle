@@ -10,8 +10,8 @@ use uuid::Uuid;
 
 use super::{
     SessionCtx,
-    components::{Nav, Shell},
-    views::{UiError, UiResult, html},
+    components::{Cell, Column, DataTable},
+    views::{UiError, UiResult},
 };
 use crate::http::{AppState, registry_admin};
 use crate::store::{
@@ -48,14 +48,6 @@ pub(super) struct RegistryRow {
     pub entries: Vec<ExtensionRow>,
 }
 #[derive(Debug)]
-pub(super) struct AuditRow {
-    pub when: String,
-    pub action: String,
-    pub subject: String,
-    pub actor: String,
-    pub outcome: String,
-}
-#[derive(Debug)]
 pub(super) struct PendingRow {
     pub id: String,
     pub kind: String,
@@ -67,10 +59,10 @@ pub(super) struct PendingRow {
 
 #[derive(Template)]
 #[template(path = "registry.html")]
-struct RegistryPage {
-    shell: Shell,
+struct RegistrySection {
+    csrf: String,
     rows: Vec<RegistryRow>,
-    audit: Vec<AuditRow>,
+    audit: DataTable,
     pending: Vec<PendingRow>,
     from: String,
     no_project: bool,
@@ -109,12 +101,9 @@ fn diff(current: &[String], old: &[String]) -> PermissionDiff {
     }
 }
 
-pub(super) async fn page(
-    State(state): State<AppState>,
-    Extension(session): Extension<SessionCtx>,
-    axum::extract::Query(q): axum::extract::Query<Filter>,
-) -> UiResult<Response> {
-    let service = registry_admin::service(&state);
+/// The Registry tab's third-party section, rendered for the engine page.
+pub(super) async fn section(state: &AppState, session: &SessionCtx, q: Filter) -> UiResult<String> {
+    let service = registry_admin::service(state);
     let registries = service
         .list()
         .await
@@ -192,20 +181,36 @@ pub(super) async fn page(
         .await
         .map_err(|e| UiError::Internal(e.to_string()))?
         .into_iter()
-        .map(|a| AuditRow {
-            when: a
-                .created_at
-                .format(&time::format_description::well_known::Rfc3339)
-                .unwrap_or_default(),
-            action: a.action,
-            subject: a
-                .extension_name
-                .or_else(|| a.registry_id.map(|id| id.to_string()))
-                .unwrap_or_else(|| "Registry".into()),
-            actor: a.actor.unwrap_or_else(|| "system".into()),
-            outcome: a.outcome.unwrap_or_default(),
-        })
-        .collect();
+        .fold(
+            DataTable::new(
+                "Registry audit history",
+                vec![
+                    Column::text("When"),
+                    Column::text("Action"),
+                    Column::text("Item"),
+                    Column::text("By"),
+                    Column::text("Result"),
+                ],
+                "No registry actions recorded.",
+            ),
+            |table, a| {
+                table.row(vec![
+                    Cell::new(
+                        a.created_at
+                            .format(&time::format_description::well_known::Rfc3339)
+                            .unwrap_or_default(),
+                    ),
+                    Cell::new(a.action),
+                    Cell::new(
+                        a.extension_name
+                            .or_else(|| a.registry_id.map(|id| id.to_string()))
+                            .unwrap_or_else(|| "Registry".into()),
+                    ),
+                    Cell::new(a.actor.unwrap_or_else(|| "system".into())),
+                    Cell::new(a.outcome.unwrap_or_default()),
+                ])
+            },
+        );
     let pending = state
         .store
         .open_pending_changes()
@@ -214,14 +219,15 @@ pub(super) async fn page(
         .filter(is_registry_config_change)
         .map(|change| pending_row(change, &pending_registries))
         .collect();
-    html(&RegistryPage {
-        shell: Shell::load(&state, &session, Nav::Engine).await?,
+    Ok(RegistrySection {
+        csrf: session.csrf.clone(),
         rows,
         audit,
         pending,
         from: filter,
         no_project: project_id.is_none(),
-    })
+    }
+    .render()?)
 }
 
 #[derive(Deserialize, Default)]
@@ -229,29 +235,29 @@ pub(super) struct Filter {
     from: Option<String>,
 }
 #[derive(Deserialize)]
-struct RepoForm {
+pub(super) struct RepoForm {
     repo: String,
 }
 #[derive(Deserialize)]
-struct RegistryForm {
+pub(super) struct RegistryForm {
     id: Uuid,
 }
 #[derive(Deserialize)]
-struct EntryForm {
+pub(super) struct EntryForm {
     registry_id: Uuid,
     name: String,
     version: String,
     mode: Option<String>,
 }
 #[derive(Deserialize)]
-struct EntrySwitchForm {
+pub(super) struct EntrySwitchForm {
     registry_id: Uuid,
     name: String,
     version: String,
     state: String,
 }
 #[derive(Deserialize)]
-struct PendingForm {
+pub(super) struct PendingForm {
     id: Uuid,
     decision: String,
 }

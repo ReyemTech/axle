@@ -943,7 +943,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/engine/health", get(engine::engine_page))
         .route("/ui/engine/health/panel", get(engine::health_panel))
         .route("/ui/engine/activity", get(engine::activity_page))
-        .route("/ui/engine/registry", get(registry::page))
+        .route("/ui/engine/registry", get(engine::registry_page))
         .route("/ui/engine/registry/add", post(registry::add))
         .route("/ui/engine/registry/refresh", post(registry::refresh))
         .route(
