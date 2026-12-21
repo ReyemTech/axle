@@ -16,7 +16,7 @@
 <section class="fleet-section" aria-labelledby="fleet-nodes">
 {% let nodes_note = "{} enrolled"|format(nodes.len()) %}{% call layout::section_head("fleet-nodes", "Nodes", nodes_note) %}{% endcall %}
 {% if nodes.is_empty() %}
-{% call ui::empty("No node is enrolled yet. Connect one below.") %}{% endcall %}
+{% if node_cli %}{% call ui::empty("No node is enrolled yet. Connect one below.") %}{% endcall %}{% else %}{% call ui::empty("No node is enrolled yet.") %}{% endcall %}{% endif %}
 {% else %}
 <ul class="rows fleet-nodes">
 {% for n in nodes %}
@@ -66,7 +66,9 @@
 </div>
 <section class="panel connect" id="connect-node" aria-labelledby="connect-node-title">
   <h2 class="panel-title" id="connect-node-title">Connect a node</h2>
-{% if let Some(hint) = connect.hint %}
+{% if !node_cli %}
+  <p class="muted" id="connect-node-later">Connecting a node needs the <code>axl node</code> command, which arrives in a later release.</p>
+{% else if let Some(hint) = connect.hint %}
   <p class="callout">{% call ui::state_with("stale") %}{{ hint }} Until then the enroll command would point at an address the node cannot reach, so none is offered.{% endcall %}</p>
 {% else %}
 {% if let Some(issued) = connect.issued %}

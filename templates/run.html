@@ -1,5 +1,5 @@
 {#- A fleet run's page (src/ui/fleet.rs): header, summary, events and log; it refreshes every
-    5 s while the run is live. -#}
+    5 s while the run is live, and after it ended until its outcome is recorded. -#}
 {% extends "components/shell.html" %}
 {% import "components/confirm.html" as confirm %}
 {% import "components/forms.html" as forms %}
@@ -7,7 +7,7 @@
 {% import "components/ui.html" as ui %}
 {% block title %}Run {{ run.short }}{% endblock %}
 {% block content %}
-<div id="run-live"{% if run.live %} hx-get="{{ run.href }}" hx-select="#run-live" hx-trigger="every 5s" hx-swap="outerHTML" hx-disinherit="*" data-keep-drafts{% endif %}>
+<div id="run-live"{% if poll %} hx-get="{{ run.href }}" hx-select="#run-live" hx-trigger="every 5s" hx-swap="outerHTML" hx-disinherit="*" data-keep-drafts{% endif %}>
 {% call layout::page_head("Run " ~ run.short) %}
   <p class="muted">A fleet run of <a href="{{ run.task_href }}">{{ run.task_title }}</a> ({{ run.purpose }}, {{ run.harness }}).</p>
 {% endcall %}

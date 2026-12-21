@@ -40,6 +40,13 @@ const LOG_LINES: u32 = 2000;
 const NAME_MAX: usize = 64;
 /// Who the web UI records as asking for a run or cancelling one.
 const BY_HUMAN: &str = "human";
+/// Whether this release ships `axl node` (enroll, run, the service unit). Without it a node
+/// code could not be used, so Connect a node mints none and says why instead.
+// shortcut: off until the node daemon lands (Fleets 2/7 PR 2, axl-c0f4ec56); that PR sets it true.
+pub const NODE_CLI_AVAILABLE: bool = false;
+/// A run page keeps refreshing this long after its run ended while its outcome is unrecorded
+/// (settlement runs apart from the node's finish).
+const SETTLE_POLL: time::Duration = time::Duration::minutes(10);
 
 /// A harness's name in words.
 pub fn harness_name(h: &str) -> &str {
@@ -131,6 +138,17 @@ pub fn unclaimed_reason(run: &FleetRun, nodes: &[FleetNode], now: OffsetDateTime
     }
     if !offering.iter().any(|n| n.online(now)) {
         return format!("No node that offers {harness} is online");
+    }
+    // Each condition holds on some node, but maybe not all on one.
+    let eligible = offering.iter().any(|n| {
+        n.online(now)
+            && n.status == NodeStatus::Active
+            && n.harnesses
+                .iter()
+                .any(|h| h.name == run.harness && h.signed_in())
+    });
+    if !eligible {
+        return format!("No node that offers {harness} is online, taking runs and signed in");
     }
     "Every node that offers it is busy".to_string()
 }
@@ -303,6 +321,8 @@ struct FleetPage {
     live: Vec<RunRow>,
     recent: Vec<RunRow>,
     connect: ConnectNode,
+    /// `NODE_CLI_AVAILABLE`: offer Connect a node.
+    node_cli: bool,
 }
 
 fn host_header(headers: &HeaderMap) -> Option<&str> {
@@ -357,6 +377,7 @@ async fn render_fleet(
         live: run_rows(&mut labels, now, &live).await?,
         recent: run_rows(&mut labels, now, &recent).await?,
         connect,
+        node_cli: NODE_CLI_AVAILABLE,
     })
 }
 
@@ -409,6 +430,12 @@ pub(super) async fn connect_node(
     headers: HeaderMap,
     Form(form): Form<ConnectForm>,
 ) -> UiResult<Response> {
+    // No `axl node` in this release: a code would be useless, so none is minted.
+    if !NODE_CLI_AVAILABLE {
+        let mut res = render_fleet(&state, &session, ConnectNode::default()).await?;
+        *res.status_mut() = axum::http::StatusCode::CONFLICT;
+        return Ok(res);
+    }
     let url = match state.config.advertised_url(host_header(&headers)) {
         Ok(url) => url,
         Err(e) => {
@@ -560,6 +587,9 @@ struct RunPage {
     raw: Vec<LogLine>,
     /// The page shows the first `LOG_LINES` lines only.
     log_cut: bool,
+    /// Refresh every 5 s: the run is live, or it ended (within `SETTLE_POLL`) and its outcome
+    /// is not recorded yet.
+    poll: bool,
 }
 
 /// An event kind in words: `log_capped` → "Log capped".
@@ -640,6 +670,8 @@ pub(super) async fn run_page(
         log,
         raw,
         log_cut,
+        poll: run.status.is_live()
+            || (run.outcome.is_none() && run.ended_at.is_none_or(|t| now - t < SETTLE_POLL)),
     })
 }
 
@@ -796,6 +828,12 @@ pub(super) async fn task_panel(
         } else {
             format!("A {} task does not run on the fleet.", task.status.as_str())
         })
+    } else if pick.is_none() && nodes.is_empty() && !NODE_CLI_AVAILABLE {
+        Some(
+            "No node can be connected yet: connecting one needs the axl node command, which \
+             arrives in a later release."
+                .to_string(),
+        )
     } else if pick.is_none() {
         Some(format!(
             "No node offers {}: connect one on the Fleet page.",
@@ -862,6 +900,82 @@ mod tests {
         for bad in ["", "mac mini", "a;rm", "$(x)", &"a".repeat(65)] {
             assert!(valid_name(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_queued_run_waits_for_one_node_that_is_online_undrained_and_signed_in() {
+        use crate::domain::TokenId;
+        use crate::store::{HarnessOffer, RunPurpose};
+        let now = OffsetDateTime::UNIX_EPOCH + time::Duration::days(1);
+        let node = |name: &str, online: bool, login: &str| FleetNode {
+            id: FleetNodeId::new(),
+            name: name.into(),
+            token_id: TokenId::new(),
+            status: NodeStatus::Active,
+            capacity: 1,
+            labels: Vec::new(),
+            harnesses: vec![HarnessOffer {
+                name: "codex".into(),
+                version: "0.180.0".into(),
+                login: login.into(),
+            }],
+            permission_profile: "sandboxed".into(),
+            os: None,
+            arch: None,
+            version: None,
+            last_heartbeat_at: Some(if online {
+                now
+            } else {
+                now - time::Duration::hours(1)
+            }),
+            created_at: now,
+            removed_at: None,
+        };
+        let run = FleetRun {
+            id: FleetRunId::new(),
+            task_id: TaskId::new(),
+            project_id: crate::domain::ProjectId::new(),
+            node_id: None,
+            node_name: None,
+            slot: None,
+            session_id: None,
+            harness: "codex".into(),
+            purpose: RunPurpose::Work,
+            status: RunStatus::Queued,
+            outcome: None,
+            attempt: 1,
+            retry_of: None,
+            requested_by: "human".into(),
+            reason: "manual".into(),
+            max_runtime_minutes: 60,
+            max_retries: 1,
+            lease_expires_at: None,
+            lease_epoch: 0,
+            deadline_at: None,
+            queued_at: now,
+            claimed_at: None,
+            started_at: None,
+            ended_at: None,
+            exit_code: None,
+            branch: None,
+            head_sha: None,
+            summary: None,
+            error: None,
+            log_tail: None,
+            run_token_id: None,
+            log_bytes: 0,
+        };
+        // Online but signed out, and signed in but offline: no node can take it.
+        let split = [node("a", true, "needs_login"), node("b", false, "ok")];
+        assert_eq!(
+            unclaimed_reason(&run, &split, now),
+            "No node that offers Codex is online, taking runs and signed in"
+        );
+        let ready = [node("a", true, "ok")];
+        assert_eq!(
+            unclaimed_reason(&run, &ready, now),
+            "Every node that offers it is busy"
+        );
     }
 
     #[test]
