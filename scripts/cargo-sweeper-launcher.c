@@ -3,9 +3,56 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 int main(int argc, char **argv) {
+  if (argc == 4 && strcmp(argv[1], "--installer-child") == 0) {
+    pid_t child = fork();
+    if (child < 0) {
+      perror("axle-cargo-sweeper-launcher: fork installer");
+      return 1;
+    }
+    if (child == 0) {
+      if (setenv("AXLE_CARGO_SWEEPER_LAUNCHD_CHILD", "1", 1) != 0) {
+        perror("axle-cargo-sweeper-launcher: set installer environment");
+        _exit(1);
+      }
+      char *arguments[] = {"/bin/bash", argv[2], NULL};
+      execv(arguments[0], arguments);
+      perror("axle-cargo-sweeper-launcher: exec installer");
+      _exit(1);
+    }
+
+    int child_status = 0;
+    if (waitpid(child, &child_status, 0) < 0) {
+      perror("axle-cargo-sweeper-launcher: wait for installer");
+      return 1;
+    }
+    int exit_code = WIFEXITED(child_status) ? WEXITSTATUS(child_status) : 1;
+    char status_tmp[PATH_MAX];
+    if (snprintf(status_tmp, sizeof(status_tmp), "%s.tmp.%ld", argv[3], (long)getpid()) >=
+        (int)sizeof(status_tmp)) {
+      fputs("axle-cargo-sweeper-launcher: installer status path is too long\n", stderr);
+      return 1;
+    }
+    FILE *status_file = fopen(status_tmp, "w");
+    if (status_file == NULL) {
+      perror("axle-cargo-sweeper-launcher: write installer status");
+      return 1;
+    }
+    int write_failed = fprintf(status_file, "%d\n", exit_code) < 0;
+    if (fclose(status_file) != 0) {
+      write_failed = 1;
+    }
+    if (write_failed || rename(status_tmp, argv[3]) != 0) {
+      perror("axle-cargo-sweeper-launcher: finish installer status");
+      (void)unlink(status_tmp);
+      return 1;
+    }
+    return exit_code;
+  }
+
   if (argc == 3 && strcmp(argv[1], "--check-access") == 0) {
     if (access(argv[2], R_OK | W_OK | X_OK) == 0) {
       return 0;
