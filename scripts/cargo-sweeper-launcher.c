@@ -14,6 +14,21 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  if (argc >= 3 && strcmp(argv[1], "--mkdir") == 0) {
+    char **arguments = calloc((size_t)argc, sizeof(char *));
+    if (arguments == NULL) {
+      perror("axle-cargo-sweeper-launcher: allocate mkdir arguments");
+      return 1;
+    }
+    arguments[0] = "/bin/mkdir";
+    for (int index = 2; index < argc; index++) {
+      arguments[index - 1] = argv[index];
+    }
+    execv(arguments[0], arguments);
+    perror("axle-cargo-sweeper-launcher: exec /bin/mkdir");
+    return 1;
+  }
+
   char executable[PATH_MAX];
   if (realpath(argv[0], executable) == NULL) {
     perror("axle-cargo-sweeper-launcher: resolve executable path");

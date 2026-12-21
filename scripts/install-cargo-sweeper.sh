@@ -58,7 +58,7 @@ Full Disk Access setup:
 1. In System Settings > Privacy & Security > Full Disk Access, click +.
 2. Press Command-Shift-G, paste this exact executable path, and click Open:
    $launcher
-3. Turn on the switch for “axle-cargo-sweeper-launcher”.
+3. Turn on the switch for "axle-cargo-sweeper-launcher".
 4. Rerun: scripts/install-cargo-sweeper.sh
 
 Axle cannot grant Full Disk Access itself. No cache or worktree paths were changed.
@@ -70,8 +70,12 @@ EOF
   done
 fi
 
-install -d "$HOME/.cargo" "$cache_root/slot-0/target" "$cache_root/slot-0/build" \
-  "$install_root/scripts" "$HOME/.local/bin"
+install -d "$HOME/.cargo" "$install_root/scripts" "$HOME/.local/bin"
+if [ "$platform" = launchd ]; then
+  "$launcher" --mkdir -p "$cache_root/slot-0/target" "$cache_root/slot-0/build"
+else
+  install -d "$cache_root/slot-0/target" "$cache_root/slot-0/build"
+fi
 install -m 0755 "$repo_root/scripts/axl-cargo" "$repo_root/scripts/sweep-cargo-cache.sh" \
   "$repo_root/scripts/sweep-target.sh" "$install_root/scripts/"
 if [ -e "$HOME/.local/bin/axl-cargo" ] && [ ! -L "$HOME/.local/bin/axl-cargo" ]; then
@@ -101,8 +105,12 @@ EOF
 chmod 0755 "$install_root/run-sweeper.sh"
 
 # Confirm the exact installed script is safe before loading its scheduler.
-AXLE_CARGO_CACHE_ROOT="$cache_root" AXLE_WORKTREES_DIR="$worktrees_dir" \
-  "$install_root/scripts/sweep-cargo-cache.sh" --dry-run
+if [ "$platform" = launchd ]; then
+  "$launcher" --dry-run
+else
+  AXLE_CARGO_CACHE_ROOT="$cache_root" AXLE_WORKTREES_DIR="$worktrees_dir" \
+    "$install_root/scripts/sweep-cargo-cache.sh" --dry-run
+fi
 
 case "$platform" in
   systemd)
@@ -151,7 +159,7 @@ Full Disk Access setup (needed only if the configured roots require protected-fi
 1. The Full Disk Access pane is opening now. If it did not open, use System Settings > Privacy & Security > Full Disk Access.
 2. Click +, press Command-Shift-G in the file picker, and paste this path:
    $launcher
-3. Click Open, then turn on the switch for “axle-cargo-sweeper-launcher”.
+3. Click Open, then turn on the switch for "axle-cargo-sweeper-launcher".
 4. Run this check after enabling it:
    "$launcher" --dry-run
 
