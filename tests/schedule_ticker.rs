@@ -54,7 +54,7 @@ async fn ticks(ticker: &ScheduleService) -> usize {
 }
 
 store_matrix!(
-    fires_once_per_slot_skips_while_open_and_catches_up_once,
+    fires_once_per_slot_waits_while_open_and_catches_up_once,
     |store: Arc<dyn Store>| async move {
         let (clock, tasks, ticker, project) = setup(&store, "skip").await;
         let host = format!("{project}/standup");
@@ -77,17 +77,23 @@ store_matrix!(
         );
         assert_eq!(ticks(&ticker).await, 0, "a second tick fires nothing");
 
-        // The next day's slot comes while the first run is still open: skipped, and it stays
-        // skipped after the run closes.
+        // The next day's slot comes while the first run is still open: it waits, then fires
+        // once when the run closes.
         clock.advance(Duration::days(1));
         assert_eq!(ticks(&ticker).await, 0, "skipped while open");
         clock.advance(Duration::hours(1));
+        assert_eq!(ticks(&ticker).await, 0, "still open");
         tasks.cancel(Caller::Human, first.id).await.unwrap();
-        assert_eq!(
-            ticks(&ticker).await,
-            0,
-            "a slot skipped while open never fires"
-        );
+        let caught_up = ticker.tick().await.unwrap();
+        assert_eq!(caught_up.len(), 1, "one catch-up once the run closed");
+        assert_eq!(ticks(&ticker).await, 0, "no duplicate on the next tick");
+        let r = store
+            .latest_external_ref(SOURCE, &host)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.external_id, "2026-12-15T09:00");
+        tasks.cancel(Caller::Human, caught_up[0].id).await.unwrap();
 
         // Down from then until 12-18 09:30: three slots passed, one catch-up task.
         clock.advance(Duration::days(3) - Duration::minutes(31));

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use time::{OffsetDateTime, PrimitiveDateTime, format_description::BorrowedFormatItem};
 
 use crate::clock::Clock;
-use crate::domain::{Project, Task, TaskEventKind, TaskStatus};
+use crate::domain::{Project, Task, TaskStatus};
 use crate::http::Shutdown;
 use crate::schedule::{Schedule, due_slot};
 use crate::service::settings;
@@ -94,27 +94,14 @@ impl ScheduleService {
         let Some(slot) = due_slot(&schedule.when, last_slot, self.local(now)) else {
             return Ok(None);
         };
-        // `if_open: skip`: a slot that came while the last run was open never fires, even
-        // after the run closes.
+        // `if_open: skip`: wait while the last run is open; once it closes, the latest due
+        // slot fires (one catch-up, as after downtime).
         if !schedule.stack
             && let Some(r) = &last
             && let Some(previous) = self.store.get_task(r.task_id).await?
+            && !matches!(previous.status, TaskStatus::Done | TaskStatus::Cancelled)
         {
-            let closed_at = match previous.status {
-                TaskStatus::Done => previous.done_at.or(Some(previous.updated_at)),
-                // `updated_at` moves with later edits; the cancel event does not.
-                TaskStatus::Cancelled => Some(
-                    self.store
-                        .task_events_page(previous.id, Some(TaskEventKind::Cancelled), None, 1)
-                        .await?
-                        .first()
-                        .map_or(previous.updated_at, |e| e.at),
-                ),
-                _ => None,
-            };
-            if closed_at.is_none_or(|at| self.local(at) > slot) {
-                return Ok(None);
-            }
+            return Ok(None);
         }
         let external_id = slot.format(SLOT)?;
         // A ref that is already there (another replica fired the slot) returns its task.

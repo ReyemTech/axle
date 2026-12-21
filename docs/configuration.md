@@ -118,8 +118,9 @@ required:
 5-field cron expression (`minute hour day-of-month month day-of-week`, with `*`, lists,
 ranges and `/n` steps, months and weekdays also by name). The server checks every minute and
 creates each due slot's task once (see [recurring tasks](concepts.md#recurring-tasks)).
-`if_open`: `skip` (the default) creates nothing for a slot that comes while the last task is
-still open, `stack` creates it anyway. `start_now` (default `false`) routes the task at once;
+`if_open`: `skip` (the default) waits until the schedule's last task is closed (done or
+cancelled), then creates one task for the latest due slot; `stack` creates each slot's task
+even while the last one is open. `start_now` (default `false`) routes the task at once;
 otherwise it is announced like any new open task. `priority` is `low`, `normal` (the
 default), `high` or `urgent`. Slots missed while the server was down make one task. A new
 schedule fires only from its next slot (one up to 10 minutes past still counts). Across a

@@ -315,8 +315,9 @@ server's local time. A due schedule creates an open task with its title, body an
 by the human, announced like any new task; with `start_now` it is routed at once, as
 **Start now** does. Each run records its slot (`2026-12-14T09:00`) with the task, in one
 transaction, and a slot already recorded is never created again, across restarts and
-replicas. While the schedule's last task is still open, `if_open: skip` (the default) skips
-each slot that comes, for good; `stack` creates the task anyway. Slots missed while the
+replicas. `if_open: skip` (the default) waits while the schedule's last task is open (not
+done or cancelled) and, once it is closed, creates one task for the latest due slot; `stack`
+creates each slot's task even while the last one is open. Slots missed while the
 server was down make one task, for the latest of them, not one each.
 
 ## Claims, leases and takeover
