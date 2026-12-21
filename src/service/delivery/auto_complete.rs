@@ -364,7 +364,13 @@ impl DeliveryService {
                     v
                 }
             };
-            if !enabled {
+            // Not there yet (a task at Merged waiting for a release): no write to refuse. The
+            // store still re-checks every write it gets.
+            if !enabled
+                || task
+                    .delivery_stage
+                    .is_some_and(|s| last.is_some_and(|l| s < l))
+            {
                 continue;
             }
             let stage = last.map(|s| s.as_str());

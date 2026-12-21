@@ -646,7 +646,13 @@ store_matrix!(
         fx.pr_at(waiting.id, 13, PrState::Merged, DeliveryStage::Merged)
             .await;
         let before = fx.force(waiting.id, TaskStatus::Review).await;
-        assert_eq!(fx.delivery().complete_released().await.unwrap(), 0);
+        assert_eq!(before.delivery_stage, Some(DeliveryStage::Merged));
+        // Skipped before any write: no completion is even attempted.
+        let counted = common::pausing_store::PausingStore::new(fx.store.clone());
+        let sweep = DeliveryService::new(counted.clone(), Arc::new(TestClock::new(T2)));
+        assert_eq!(sweep.complete_released().await.unwrap(), 0);
+        assert_eq!(counted.calls("complete_task"), 0);
+        assert_eq!(counted.calls("released_stranded"), 1);
         let after = fx.get(waiting.id).await;
         assert_eq!(after.status, TaskStatus::Review);
         assert_eq!(after.version, before.version);
