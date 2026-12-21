@@ -8,7 +8,7 @@ Choose a repository and one trigger:
 
 - **Issue label** imports open issues while the configured label is present. The default label is `axle`.
 - **Projects v2 status** imports open issues currently in the configured project and status field value, commonly `Todo`.
-- **Every new issue** (trigger `any`) imports every issue opened after the source was last saved, whatever its labels. Issues that were already open when the source was saved are not imported, so turning it on never pulls in a repository's backlog.
+- **Every new issue** (trigger `any`) imports every issue opened after the source was last saved, whatever its labels. Issues that were already open when the source was saved are not imported, so turning it on never pulls in a repository's backlog. Webhooks import new issues as they open; periodic reconciliation for this trigger only looks back over the last 7 days (issues updated since then, newest first), and when a busy repository fills its page cap it imports the issues it read and picks up the rest on a later pass.
 
 ## Standing jobs
 

@@ -914,11 +914,13 @@ impl GithubClient {
     /// Lists current Issues for a bounded reconciliation run. Reconciliation fails closed
     /// when pagination is malformed, skips a page, or exceeds the cap.
     pub async fn list_issues(&self, repo: &RepoRef) -> Result<Vec<GithubIssue>, GhError> {
-        self.list_issues_where(repo, "state=all").await
+        self.list_issues_where(repo, "state=all", false).await
     }
 
-    /// `list_issues` for open Issues updated at or after `since` (GitHub's `since` filter),
-    /// so a scan for recently opened Issues does not page through the whole history.
+    /// Open Issues updated at or after `since` (GitHub's `since` filter), most recently
+    /// updated first. Unlike `list_issues` it does not fail at the page cap: it returns the
+    /// pages it read and logs a warning, so a busy repository still gets its newest Issues
+    /// (imports are idempotent, and the next pass reads them again).
     pub async fn list_open_issues_since(
         &self,
         repo: &RepoRef,
@@ -929,14 +931,17 @@ impl GithubClient {
             .unwrap_or(since)
             .format(&time::format_description::well_known::Rfc3339)
             .map_err(|_| GhError::Decode)?;
-        self.list_issues_where(repo, &format!("state=open&since={since}"))
-            .await
+        let query = format!("state=open&since={since}&sort=updated&direction=desc");
+        self.list_issues_where(repo, &query, true).await
     }
 
+    /// Pages through `/issues?{query}`. Malformed or skipped pagination always fails;
+    /// running past `MAX_TASK_SOURCE_PAGES` fails unless `partial_at_cap`.
     async fn list_issues_where(
         &self,
         repo: &RepoRef,
         query: &str,
+        partial_at_cap: bool,
     ) -> Result<Vec<GithubIssue>, GhError> {
         let mut page = 1;
         let mut issues = Vec::new();
@@ -961,6 +966,12 @@ impl GithubClient {
             match next_page {
                 None => return Ok(issues),
                 Some(next) if next == page + 1 && index + 1 < MAX_TASK_SOURCE_PAGES => page = next,
+                Some(next) if next == page + 1 && partial_at_cap => {
+                    eprintln!(
+                        "axl: github: issue scan of {repo} reached the {MAX_TASK_SOURCE_PAGES}-page cap; using the pages read"
+                    );
+                    return Ok(issues);
+                }
                 Some(_) => return Err(GhError::Decode),
             }
         }

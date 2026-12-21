@@ -20,6 +20,8 @@ use crate::store::TaskSourceEffectClaim;
 use crate::store::{ExternalRefDraft, Store, TaskSourceConfig};
 
 const SOURCE: &str = "github";
+/// The `any` trigger's reconcile looks back at most this far (`reconcile_since`).
+const ANY_RECONCILE_WINDOW: time::Duration = time::Duration::days(7);
 
 #[derive(Debug, Deserialize)]
 struct BindingConfig {
@@ -153,7 +155,7 @@ impl GithubTaskSource {
                 .collect(),
             Trigger::Any => self
                 .client
-                .list_open_issues_since(&binding.repo, cutoff(binding))
+                .list_open_issues_since(&binding.repo, reconcile_since(binding, self.clock.now()))
                 .await
                 .map_err(adapter_error)?
                 .into_iter()
@@ -517,6 +519,12 @@ fn matches_trigger(binding: &Binding, issue: &GithubIssue) -> bool {
         Trigger::ProjectStatus { .. } => true,
         Trigger::Any => issue.created_at.is_some_and(|at| at >= cutoff(binding)),
     }
+}
+
+/// How far back reconcile looks for an `any` binding: the cutoff, but at most
+/// `ANY_RECONCILE_WINDOW`. Webhooks deliver live; reconcile only recovers recent misses.
+fn reconcile_since(binding: &Binding, now: OffsetDateTime) -> OffsetDateTime {
+    cutoff(binding).max(now - ANY_RECONCILE_WINDOW)
 }
 
 /// The `any` trigger's cutoff: the binding's save time, cut to the whole second because
