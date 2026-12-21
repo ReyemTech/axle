@@ -17,7 +17,10 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::domain::ProjectId;
 use crate::events::{Event, EventBus};
 use crate::http::Shutdown;
-use crate::settings::{Effective, SettingError, SettingScope, StoredSetting, check, check_key};
+use crate::service::config_files::file_layers;
+use crate::settings::{
+    Effective, FileLayers, SettingError, SettingScope, StoredSetting, check, check_key,
+};
 use crate::store::cache::StoreCache;
 use crate::store::{AttentionThresholds, DoneFilter, Store, StoreError, TaskFilter};
 
@@ -32,18 +35,28 @@ pub enum SettingsError {
     Store(#[from] StoreError),
 }
 
-/// The settings that apply to `project` (its overrides over the owner's defaults), or the
-/// owner's defaults alone for `None`. A folded project resolves to its survivor.
+/// The settings that apply to `project` (its overrides over the owner's defaults, with the
+/// workspace repo's and its repo's config files), or the owner's defaults over the
+/// workspace repo's for `None`. A folded project resolves to its survivor.
 pub async fn effective(
     store: &dyn Store,
     project: Option<ProjectId>,
 ) -> Result<Effective, StoreError> {
     let user = store.list_settings(SettingScope::User).await?;
-    let project = match project {
+    let rows = match project {
         Some(p) => Some(store.list_settings(SettingScope::Project(p)).await?),
         None => None,
     };
-    Ok(Effective::resolve(&user, project.as_deref()))
+    let files = file_layers(&store.live_config_snapshots().await?, project);
+    Ok(Effective::resolve_layers(&user, rows.as_deref(), &files))
+}
+
+/// Refuses a write to a key the workspace repo locks.
+async fn check_unlocked(store: &dyn Store, key: &'static str) -> Result<(), SettingsError> {
+    if file_layers(&store.live_config_snapshots().await?, None).locks(key) {
+        return Err(SettingError::Locked(key).into());
+    }
+    Ok(())
 }
 
 /// The model `agent` should write a plan on in `project`: `work.planning_model`'s, or for
@@ -117,6 +130,7 @@ pub async fn set(
     value: &Value,
 ) -> Result<bool, SettingsError> {
     let (spec, value) = check(scope, key, value)?;
+    check_unlocked(store, spec.key).await?;
     check_jobs(store, scope, spec.key, &value).await?;
     Ok(store
         .put_setting(scope, spec.key, Some(&value), HUMAN, now)
@@ -134,6 +148,7 @@ pub async fn set_if(
     value: &Value,
 ) -> Result<Option<bool>, SettingsError> {
     let (spec, value) = check(scope, key, value)?;
+    check_unlocked(store, spec.key).await?;
     check_jobs(store, scope, spec.key, &value).await?;
     Ok(store
         .put_setting_if(scope, spec.key, expected, Some(&value), HUMAN, now)
@@ -220,11 +235,31 @@ impl AllEffective {
         user: &[StoredSetting],
         projects: HashMap<ProjectId, Vec<StoredSetting>>,
     ) -> Self {
+        Self::from_layers(user, projects, &[])
+    }
+
+    /// [`from_rows`](Self::from_rows) with the config file layers in force: a project with
+    /// a repo file but no rows of its own gets its own entry too.
+    pub fn from_layers(
+        user: &[StoredSetting],
+        mut projects: HashMap<ProjectId, Vec<StoredSetting>>,
+        live: &[crate::store::ConfigSnapshot],
+    ) -> Self {
+        for p in live.iter().filter_map(|s| s.project_id) {
+            projects.entry(ProjectId::from(p)).or_default();
+        }
+        let workspace = file_layers(live, None);
         Self {
-            user: Effective::resolve(user, None),
+            user: Effective::resolve_layers(user, None, &workspace),
             projects: projects
                 .into_iter()
-                .map(|(p, rows)| (p, Effective::resolve(user, Some(&rows))))
+                .map(|(p, rows)| {
+                    let files = FileLayers {
+                        repo: file_layers(live, Some(p)).repo,
+                        ..workspace.clone()
+                    };
+                    (p, Effective::resolve_layers(user, Some(&rows), &files))
+                })
                 .collect(),
         }
     }
@@ -303,5 +338,6 @@ pub async fn all_effective(store: &dyn Store) -> Result<AllEffective, StoreError
             SettingScope::Project(p) => by_project.entry(p).or_default().push(row),
         }
     }
-    Ok(AllEffective::from_rows(&user, by_project))
+    let live = store.live_config_snapshots().await?;
+    Ok(AllEffective::from_layers(&user, by_project, &live))
 }

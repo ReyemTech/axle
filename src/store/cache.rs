@@ -94,6 +94,8 @@ enum SettingsKey {
     Scope(SettingScope),
     All,
     Server,
+    /// `live_config_snapshots`: the config file layers.
+    Layers,
 }
 
 #[derive(Debug, Clone)]
@@ -101,6 +103,7 @@ enum SettingsRows {
     Scope(Vec<StoredSetting>),
     All(Vec<(SettingScope, StoredSetting)>),
     Server(ServerSettings),
+    Layers(Vec<super::ConfigSnapshot>),
 }
 
 /// The outcome of a lookup: the cached value, or the generation a miss must hand back to
@@ -230,6 +233,27 @@ impl StoreCache {
     pub fn put_server_settings(&self, s: ServerSettings, ticket: Ticket) {
         let now = self.clock.now();
         lock(&self.settings).put(SettingsKey::Server, SettingsRows::Server(s), ticket.0, now);
+    }
+
+    /// The cached config file layers (`live_config_snapshots`), or the ticket to store them
+    /// with.
+    pub fn config_layers(&self) -> Result<Vec<super::ConfigSnapshot>, Ticket> {
+        let now = self.clock.now();
+        match lock(&self.settings).get(&SettingsKey::Layers, now) {
+            Lookup::Hit(SettingsRows::Layers(rows)) => Ok(rows),
+            Lookup::Hit(_) => unreachable!("keyed as layers"),
+            Lookup::Miss(g) => Err(Ticket(g)),
+        }
+    }
+
+    pub fn put_config_layers(&self, rows: Vec<super::ConfigSnapshot>, ticket: Ticket) {
+        let now = self.clock.now();
+        lock(&self.settings).put(
+            SettingsKey::Layers,
+            SettingsRows::Layers(rows),
+            ticket.0,
+            now,
+        );
     }
 
     /// Drops every cached settings read (the server settings too).

@@ -186,12 +186,15 @@ async fn views_and_stale(
             SettingScope::Project(p) => own.entry(p).or_default().push(row),
         }
     }
-    let paused = Effective::resolve(&user, None).auto_merge_paused();
+    let live = store.live_config_snapshots().await?;
+    let workspace = crate::service::config_files::file_layers(&live, None);
+    let paused = Effective::resolve_layers(&user, None, &workspace).auto_merge_paused();
     let mut out = Vec::new();
     let mut stale = Vec::new();
     for p in store.list_projects().await? {
         let rows = own.remove(&p.id).unwrap_or_default();
-        let settings = Effective::resolve(&user, Some(&rows));
+        let files = crate::service::config_files::file_layers(&live, Some(p.id));
+        let settings = Effective::resolve_layers(&user, Some(&rows), &files);
         match view(store, &p, &settings, &rows, now).await? {
             Some(v) => out.push(v),
             None if rows.iter().any(|r| r.key == STATE_KEY) => stale.push(p.id),

@@ -34,6 +34,75 @@ impl SqliteStore {
         tx.commit().await?;
         Ok(())
     }
+    pub(super) async fn live_config_snapshots(&self) -> StoreResult<Vec<ConfigSnapshot>> {
+        use sqlx::Row;
+        let rows = sqlx::query("SELECT id,project_id,source_id,commit_sha,path,blob_sha,parsed_json AS parsed_json,errors AS errors,state,created_at FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY project_id, path ORDER BY created_at DESC, id DESC) AS rn FROM config_snapshots WHERE scope_id = ?1 AND state = 'applied') s WHERE rn = 1 ORDER BY created_at")
+            .bind(self.db.scope())
+            .fetch_all(&mut *self.db.read().await?)
+            .await?;
+        let json = |s: Option<String>| -> StoreResult<Option<serde_json::Value>> {
+            s.map(|s| serde_json::from_str(&s))
+                .transpose()
+                .map_err(|e| StoreError::Corrupt(e.to_string()))
+        };
+        let id = |s: Option<String>| -> StoreResult<Option<Uuid>> {
+            s.map(|s| Uuid::parse_str(&s).map_err(|e| StoreError::Corrupt(e.to_string())))
+                .transpose()
+        };
+        rows.iter()
+            .map(|r| {
+                Ok(ConfigSnapshot {
+                    id: Uuid::parse_str(&r.try_get::<String, _>("id")?)
+                        .map_err(|e| StoreError::Corrupt(e.to_string()))?,
+                    project_id: id(r.try_get("project_id")?)?,
+                    source_id: id(r.try_get("source_id")?)?,
+                    commit_sha: r.try_get("commit_sha")?,
+                    path: r.try_get("path")?,
+                    blob_sha: r.try_get("blob_sha")?,
+                    parsed_json: json(r.try_get("parsed_json")?)?,
+                    errors: json(Some(r.try_get("errors")?))?.unwrap_or_default(),
+                    state: r.try_get("state")?,
+                    created_at: ts::dec(r.try_get("created_at")?)?,
+                })
+            })
+            .collect()
+    }
+    pub(super) async fn open_pending_changes(&self) -> StoreResult<Vec<PendingChange>> {
+        use sqlx::Row;
+        let rows = sqlx::query("SELECT id,kind,subject,from_value,to_value,snapshot_id,state,decided_by,decided_at,created_at FROM pending_changes WHERE scope_id = ?1 AND state = 'open' ORDER BY created_at, id")
+            .bind(self.db.scope())
+            .fetch_all(&mut *self.db.read().await?)
+            .await?;
+        let json = |s: Option<String>| -> StoreResult<Option<serde_json::Value>> {
+            s.map(|s| serde_json::from_str(&s))
+                .transpose()
+                .map_err(|e| StoreError::Corrupt(e.to_string()))
+        };
+        let id = |s: Option<String>| -> StoreResult<Option<Uuid>> {
+            s.map(|s| Uuid::parse_str(&s).map_err(|e| StoreError::Corrupt(e.to_string())))
+                .transpose()
+        };
+        rows.iter()
+            .map(|r| {
+                Ok(PendingChange {
+                    id: Uuid::parse_str(&r.try_get::<String, _>("id")?)
+                        .map_err(|e| StoreError::Corrupt(e.to_string()))?,
+                    kind: r.try_get("kind")?,
+                    subject: r.try_get("subject")?,
+                    from_value: json(r.try_get("from_value")?)?,
+                    to_value: json(r.try_get("to_value")?)?,
+                    snapshot_id: id(r.try_get("snapshot_id")?)?,
+                    state: r.try_get("state")?,
+                    decided_by: r.try_get("decided_by")?,
+                    decided_at: r
+                        .try_get::<Option<String>, _>("decided_at")?
+                        .map(|s| ts::dec(&s))
+                        .transpose()?,
+                    created_at: ts::dec(r.try_get("created_at")?)?,
+                })
+            })
+            .collect()
+    }
     pub(super) async fn put_snapshot_file(&self, x: &SnapshotFileWrite) -> StoreResult<()> {
         let mut tx = self.db.write().await?;
         sqlx::query("INSERT INTO snapshot_files(scope_id,snapshot_id,path,blob_sha) VALUES(?1,?2,?3,?4) ON CONFLICT(scope_id,snapshot_id,path) DO NOTHING")

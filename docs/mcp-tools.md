@@ -302,8 +302,10 @@ the [Settings page](web-ui.md#settings). A change applies on the next call.
 }
 ```
 
-`source` is `default` (the built-in value), `user` (the owner's default) or `project` (an
-override for this project). Every key is always present. `enforced: false` marks keys the
+`source` is `default` (the built-in value), `user` (the owner's default), `project` (an
+override for this project), or `workspace_repo@<commit>` / `repo_file@<commit>` for a value
+from the workspace repo's `axle.toml` or the project repo's `.axle/config.toml` (see
+[Settings from config files](configuration.md#settings-from-config-files)). Every key is always present. `enforced: false` marks keys the
 server stores but does not act on yet. Read the settings at session start. Some keys are
 applied by agents (Axle itself requests review rounds up to `review.max_rounds`, so agents do
 not post `@codex review`): fix findings at or above `review.blocking_severity`

@@ -30,6 +30,50 @@ impl PostgresStore {
         tx.commit().await?;
         Ok(())
     }
+    pub(super) async fn live_config_snapshots(&self) -> StoreResult<Vec<ConfigSnapshot>> {
+        use sqlx::Row;
+        let rows = sqlx::query("SELECT id,project_id,source_id,commit_sha,path,blob_sha,parsed_json AS parsed_json,errors AS errors,state,created_at FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY project_id, path ORDER BY created_at DESC, id DESC) AS rn FROM config_snapshots WHERE scope_id = axl_current_scope() AND state = 'applied') s WHERE rn = 1 ORDER BY created_at")
+            .fetch_all(&mut *self.db.read().await?)
+            .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(ConfigSnapshot {
+                    id: r.try_get("id")?,
+                    project_id: r.try_get("project_id")?,
+                    source_id: r.try_get("source_id")?,
+                    commit_sha: r.try_get("commit_sha")?,
+                    path: r.try_get("path")?,
+                    blob_sha: r.try_get("blob_sha")?,
+                    parsed_json: r.try_get("parsed_json")?,
+                    errors: r.try_get("errors")?,
+                    state: r.try_get("state")?,
+                    created_at: r.try_get("created_at")?,
+                })
+            })
+            .collect()
+    }
+    pub(super) async fn open_pending_changes(&self) -> StoreResult<Vec<PendingChange>> {
+        use sqlx::Row;
+        let rows = sqlx::query("SELECT id,kind,subject,from_value,to_value,snapshot_id,state,decided_by,decided_at,created_at FROM pending_changes WHERE scope_id = axl_current_scope() AND state = 'open' ORDER BY created_at, id")
+            .fetch_all(&mut *self.db.read().await?)
+            .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(PendingChange {
+                    id: r.try_get("id")?,
+                    kind: r.try_get("kind")?,
+                    subject: r.try_get("subject")?,
+                    from_value: r.try_get("from_value")?,
+                    to_value: r.try_get("to_value")?,
+                    snapshot_id: r.try_get("snapshot_id")?,
+                    state: r.try_get("state")?,
+                    decided_by: r.try_get("decided_by")?,
+                    decided_at: r.try_get("decided_at")?,
+                    created_at: r.try_get("created_at")?,
+                })
+            })
+            .collect()
+    }
     pub(super) async fn put_snapshot_file(&self, x: &SnapshotFileWrite) -> StoreResult<()> {
         let mut tx = self.db.write().await?;
         sqlx::query("INSERT INTO snapshot_files(scope_id,snapshot_id,path,blob_sha) VALUES(axl_current_scope(),$1,$2,$3) ON CONFLICT(scope_id,snapshot_id,path) DO NOTHING").bind(x.snapshot_id).bind(&x.path).bind(&x.blob_sha).execute(&mut *tx).await?;

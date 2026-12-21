@@ -332,6 +332,70 @@ group adds one, clearing a name removes it), and the risk-tiers row can test a p
 the merged tiers and list what each chosen preset covers; see
 [Lists of globs](web-ui.md#lists-of-globs).
 
+### Settings from config files
+
+Settings can also come from two files in git, read at a merged commit of the default branch
+(reading them on a push and binding the workspace repo arrive in a later release). They are
+two more layers; from lowest to highest:
+
+| # | Layer | Shown as |
+|---|---|---|
+| 1 | Built-in default | `default` |
+| 2 | The workspace repo's `axle.toml` | `workspace_repo@<commit>` |
+| 3 | Your defaults (Settings page) | `user` |
+| 4 | The project repo's `.axle/config.toml` | `repo_file@<commit>` |
+| 5 | The project's overrides (Settings page) | `project` |
+
+A higher layer wins, so the Settings page stays on top. File values are never copied into
+the `settings` table: each file is kept as a snapshot, and the newest one that passed its
+checks is the layer.
+
+```toml
+# axle.toml, in the workspace repo
+version = 1
+lock = ["review.blocking_severity"]
+
+[settings]
+review.max_rounds = 3
+review.blocking_severity = "P2"
+delivery.auto_merge_tiers = { high = ["migrations/**"], low = [], default = "low" }
+```
+
+- **Keys.** `review.max_rounds = 3` under `[settings]` and `"review.max_rounds" = 3` read
+  the same. An object-valued key is a nested table. Every value passes the same check as on
+  the Settings page.
+- **Locks.** A key listed in `axle.toml`'s `lock` takes the workspace value, or the built-in
+  default when the file sets none; your defaults, the repo file and the project's override
+  are ignored for it, and the Settings page refuses to save it. `work.autonomy` cannot be
+  locked, so the autonomy kill switch always stops it.
+- **A repo file** (`.axle/config.toml`) may set only per-project keys, and may not hold
+  `lock` or `[[registry]]`.
+- **Refused whole.** A file that does not parse, has no `version = 1`, names an unknown key,
+  has a bad value, sets a key twice, names a key no file may set, or is over 128 KiB is
+  refused as a whole. The last file that passed stays in force.
+- **Gated keys wait for you.** A file that changes a gated key, tighter or looser, or adds
+  or removes it, opens a pending change, and the value in force stays until you approve
+  (the *Needs you* card to approve it arrives with the settings page's file view). A
+  newer file replaces the older file's pending changes. Changes to `lock` wait too, unless
+  the workspace repo's binding trusts merges (then its gated keys apply at once as well; a
+  repo file's never do).
+
+**Gated** (33): `delivery.auto_merge`, `delivery.auto_merge_tiers`,
+`delivery.auto_merge_presets`, `delivery.auto_merge_release_prs`, `delivery.auto_merge_guard`,
+`delivery.auto_merge_guard_rate`, `delivery.auto_merge_guard_min_merges`,
+`delivery.approval_max_growth`, `delivery.allow_ui_merge`, `delivery.auto_complete`,
+`delivery.write_credential`, `delivery.auto_restack`, `delivery.engine_rules`, all ten
+`review.*` keys, `guardrails.enforce`, `work.autonomy`, `work.autonomy_idle_minutes`,
+`work.autonomy_max_nudges`, `work.autonomy_limit_percent`, `work.autonomy_daily_budget`,
+`work.autonomy_daily_budget_all`, `work.require_plan_default`,
+`work.auto_start_peer_requests` and `agent.instructions`.
+
+**Never from a file** (8; a file naming one is refused): `delivery.auto_merge_paused`, the
+four `knowledge.embeddings_*` keys, `harness.codex.opening_prompt`, `ui.theme` and
+`ui.default_view`.
+
+Every other key applies as soon as the file is read.
+
 ### Agent instructions
 
 `agent.instructions` is text every agent session receives (see

@@ -2959,6 +2959,12 @@ impl Store for SqliteStore {
     async fn put_config_blob(&self, x: &ConfigBlobWrite) -> StoreResult<()> {
         SqliteStore::put_config_blob(self, x).await
     }
+    async fn live_config_snapshots(&self) -> StoreResult<Vec<ConfigSnapshot>> {
+        SqliteStore::live_config_snapshots(self).await
+    }
+    async fn open_pending_changes(&self) -> StoreResult<Vec<PendingChange>> {
+        SqliteStore::open_pending_changes(self).await
+    }
     async fn put_snapshot_file(&self, x: &SnapshotFileWrite) -> StoreResult<()> {
         SqliteStore::put_snapshot_file(self, x).await
     }

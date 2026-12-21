@@ -1811,11 +1811,10 @@ impl DeliveryService {
             )));
         }
         // The pause may have been lifted since the decision: then the entry stays.
-        let user = self
-            .store
-            .list_settings(crate::settings::SettingScope::User)
-            .await?;
-        if !crate::settings::Effective::resolve(&user, None).auto_merge_paused() {
+        if !crate::service::settings::effective(self.store.as_ref(), None)
+            .await?
+            .auto_merge_paused()
+        {
             return Ok(Effect::Moved(
                 "auto-merge is no longer paused everywhere; the next pass decides again".into(),
             ));

@@ -1,0 +1,298 @@
+//! Config files as settings layers in both stores: precedence, locks, gated changes waiting
+//! for the owner in either direction, and a refused file keeping the last applied one.
+
+use std::sync::Arc;
+
+use axle::domain::ProjectId;
+use axle::service::config_files::{Applied, FetchedFile, apply};
+use axle::service::settings;
+use axle::settings::{SettingError, SettingScope, Source};
+use axle::store::Store;
+use serde_json::json;
+use time::macros::datetime;
+
+const NOW: time::OffsetDateTime = datetime!(2026-12-21 9:00 UTC);
+
+/// Applies `text` as the workspace's `axle.toml` (`project` `None`) or a project's
+/// `.axle/config.toml`, at `commit`, with the commit as its blob SHA.
+async fn push(
+    store: &dyn Store,
+    project: Option<ProjectId>,
+    commit: &str,
+    text: &str,
+    trusted: bool,
+) -> Applied {
+    apply(
+        store,
+        NOW,
+        &FetchedFile {
+            project,
+            commit,
+            blob_sha: commit,
+            text,
+            trusted,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+async fn project(store: &dyn Store) -> ProjectId {
+    let key = format!("github.com/acme/{}", ProjectId::new());
+    store.upsert_project(&key, &key, NOW).await.unwrap().id
+}
+
+async fn value(
+    store: &dyn Store,
+    project: Option<ProjectId>,
+    key: &str,
+) -> (serde_json::Value, Source) {
+    let e = settings::effective(store, project).await.unwrap();
+    let e = e.get(key).unwrap();
+    (e.value.clone(), e.source)
+}
+
+store_matrix!(config_files_layer_between_the_stored_rows, |store: Arc<
+    dyn Store,
+>| async move {
+    let s = store.as_ref();
+    let p = project(s).await;
+    let key = "work.stall_minutes";
+    assert_eq!(value(s, Some(p), key).await.1, Source::Default);
+    let ws = "version = 1\n[settings]\nwork.stall_minutes = 10\n";
+    assert_eq!(
+        push(s, None, "w1", ws, false).await,
+        Applied::Applied { pending: 0 }
+    );
+    assert_eq!(
+        value(s, Some(p), key).await,
+        (json!(10), Source::WorkspaceRepo)
+    );
+    assert_eq!(
+        value(s, None, key).await,
+        (json!(10), Source::WorkspaceRepo)
+    );
+    let user = SettingScope::User;
+    settings::set(s, NOW, user, key, &json!(20)).await.unwrap();
+    assert_eq!(value(s, Some(p), key).await, (json!(20), Source::User));
+    let repo = "version = 1\n[settings]\nwork.stall_minutes = 30\n";
+    push(s, Some(p), "r1", repo, false).await;
+    assert_eq!(value(s, Some(p), key).await, (json!(30), Source::RepoFile));
+    // The repo file is that project's alone.
+    assert_eq!(value(s, None, key).await, (json!(20), Source::User));
+    assert_eq!(value(s, Some(ProjectId::new()), key).await.1, Source::User);
+    settings::set(s, NOW, SettingScope::Project(p), key, &json!(40))
+        .await
+        .unwrap();
+    assert_eq!(value(s, Some(p), key).await, (json!(40), Source::Project));
+    // all_effective agrees, and a project with only a file gets its own entry.
+    let q = project(s).await;
+    push(s, Some(q), "r2", repo, false).await;
+    let all = settings::all_effective(s).await.unwrap();
+    assert_eq!(all.get(Some(p)).get(key).unwrap().value, json!(40));
+    assert_eq!(all.get(Some(q)).get(key).unwrap().source, Source::RepoFile);
+    assert_eq!(all.get(None).get(key).unwrap().value, json!(20));
+    // Nothing was copied into the settings table.
+    let rows = store.list_settings(user).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    // The same blob again is a no-op.
+    assert_eq!(
+        push(s, Some(p), "r1", repo, false).await,
+        Applied::Unchanged
+    );
+});
+
+store_matrix!(
+    a_workspace_lock_is_absolute,
+    |store: Arc<dyn Store>| async move {
+        let s = store.as_ref();
+        let p = project(s).await;
+        let key = "work.stall_minutes";
+        settings::set(s, NOW, SettingScope::Project(p), key, &json!(40))
+            .await
+            .unwrap();
+        push(
+            s,
+            Some(p),
+            "r1",
+            "version = 1\n[settings]\nwork.stall_minutes = 30\n",
+            false,
+        )
+        .await;
+        let ws =
+            "version = 1\nlock = [\"work.stall_minutes\"]\n[settings]\nwork.stall_minutes = 10\n";
+        // An untrusted workspace's lock waits like a gated key.
+        assert_eq!(
+            push(s, None, "w1", ws, false).await,
+            Applied::Applied { pending: 1 }
+        );
+        assert_eq!(value(s, Some(p), key).await.1, Source::Project);
+        let open = store.open_pending_changes().await.unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(
+            (open[0].kind.as_str(), open[0].subject.as_str()),
+            ("lock", "workspace/lock")
+        );
+        assert_eq!(open[0].to_value, Some(json!([key])));
+        // Trusted, it applies: the workspace value beats the owner, the repo and the project.
+        let ws2 = format!("{ws}# trusted\n");
+        assert_eq!(
+            push(s, None, "w2", &ws2, true).await,
+            Applied::Applied { pending: 0 }
+        );
+        let e = settings::effective(s, Some(p)).await.unwrap();
+        let e = e.get(key).unwrap();
+        assert_eq!(
+            (e.value.clone(), e.source, e.locked),
+            (json!(10), Source::WorkspaceRepo, true)
+        );
+        // The newer file superseded the open change.
+        assert!(store.open_pending_changes().await.unwrap().is_empty());
+        // A UI write to a locked key is refused, in either scope.
+        for scope in [SettingScope::User, SettingScope::Project(p)] {
+            let err = settings::set(s, NOW, scope, key, &json!(50))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, settings::SettingsError::Invalid(SettingError::Locked(k)) if k == key),
+                "{err}"
+            );
+        }
+        // Other keys are still writable.
+        settings::set(
+            s,
+            NOW,
+            SettingScope::User,
+            "work.max_parallel_builds",
+            &json!(3),
+        )
+        .await
+        .unwrap();
+    }
+);
+
+store_matrix!(
+    a_gated_change_waits_either_way,
+    |store: Arc<dyn Store>| async move {
+        let s = store.as_ref();
+        let p = project(s).await;
+        let key = "review.max_rounds";
+        let file = |n: u32| {
+            format!(
+                "version = 1\n[settings]\nreview.max_rounds = {n}\nwork.stall_minutes = {}\n",
+                10 + n
+            )
+        };
+        // Adding a gated key waits; the ungated key beside it applies.
+        assert_eq!(
+            push(s, Some(p), "c1", &file(3), false).await,
+            Applied::Applied { pending: 1 }
+        );
+        assert_eq!(value(s, Some(p), key).await.1, Source::Default);
+        assert_eq!(value(s, Some(p), "work.stall_minutes").await.0, json!(13));
+        let open = store.open_pending_changes().await.unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].subject, format!("{p}/{key}"));
+        assert_eq!(
+            (open[0].from_value.clone(), open[0].to_value.clone()),
+            (None, Some(json!(3)))
+        );
+        // Trusted only counts for the workspace file: a repo's gated key still waits.
+        assert_eq!(
+            push(s, Some(p), "c1b", &format!("{}#\n", file(3)), true).await,
+            Applied::Applied { pending: 1 }
+        );
+        // Once a gated value is in force (a trusted workspace), a looser and a tighter
+        // change from an untrusted file both wait, and the old value stays.
+        let ws = |n: u32| format!("version = 1\n[settings]\nreview.max_rounds = {n}\n");
+        push(s, None, "w1", &ws(3), true).await;
+        assert_eq!(value(s, None, key).await, (json!(3), Source::WorkspaceRepo));
+        for (commit, n) in [("w2", 5), ("w3", 1)] {
+            assert_eq!(
+                push(s, None, commit, &ws(n), false).await,
+                Applied::Applied { pending: 1 }
+            );
+            assert_eq!(value(s, None, key).await.0, json!(3), "{commit}");
+            let open: Vec<_> = store
+                .open_pending_changes()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|c| c.subject == format!("workspace/{key}"))
+                .collect();
+            assert_eq!(open.len(), 1, "the newer file supersedes the older change");
+            assert_eq!(
+                (open[0].from_value.clone(), open[0].to_value.clone()),
+                (Some(json!(3)), Some(json!(n)))
+            );
+        }
+        // Removing the key is a change too.
+        assert_eq!(
+            push(s, None, "w4", "version = 1\n", false).await,
+            Applied::Applied { pending: 1 }
+        );
+        assert_eq!(value(s, None, key).await.0, json!(3));
+    }
+);
+
+store_matrix!(a_refused_file_keeps_the_last_applied_one, |store: Arc<
+    dyn Store,
+>| async move {
+    let s = store.as_ref();
+    let p = project(s).await;
+    let key = "work.stall_minutes";
+    push(
+        s,
+        Some(p),
+        "good",
+        "version = 1\n[settings]\nwork.stall_minutes = 30\n",
+        false,
+    )
+    .await;
+    for (commit, bad, why) in [
+        ("b1", "version = 1\n[settings\n", ""),
+        (
+            "b2",
+            "version = 1\n[settings]\nwork.stall_minutes = 1\n",
+            "work.stall_minutes",
+        ),
+        (
+            "b3",
+            "version = 1\n[settings]\nui.theme = \"dark\"\n",
+            "never",
+        ),
+        (
+            "b4",
+            "version = 1\nlock = [\"work.stall_minutes\"]\n",
+            "lock",
+        ),
+    ] {
+        match push(s, Some(p), commit, bad, false).await {
+            Applied::Refused(errors) => {
+                assert!(
+                    errors.iter().any(|e| e.contains(why)),
+                    "{commit}: {errors:?}"
+                );
+            }
+            other => panic!("{commit}: {other:?}"),
+        }
+        assert_eq!(
+            value(s, Some(p), key).await,
+            (json!(30), Source::RepoFile),
+            "{commit}"
+        );
+    }
+    let live = store.live_config_snapshots().await.unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].commit_sha, "good");
+    // A good file after the refused ones applies.
+    push(
+        s,
+        Some(p),
+        "good2",
+        "version = 1\n[settings]\nwork.stall_minutes = 31\n",
+        false,
+    )
+    .await;
+    assert_eq!(value(s, Some(p), key).await.0, json!(31));
+});

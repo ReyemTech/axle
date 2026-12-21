@@ -2817,6 +2817,11 @@ pub trait Store: Send + Sync {
         snapshot: &ConfigSnapshotWrite,
     ) -> StoreResult<ConfigSnapshot>;
     async fn put_config_blob(&self, blob: &ConfigBlobWrite) -> StoreResult<()>;
+    /// The newest `applied` snapshot of each (project, path): the config file layers in
+    /// force. A refused snapshot never displaces one.
+    async fn live_config_snapshots(&self) -> StoreResult<Vec<ConfigSnapshot>>;
+    /// Every `open` pending change, oldest first.
+    async fn open_pending_changes(&self) -> StoreResult<Vec<PendingChange>>;
     async fn put_snapshot_file(&self, file: &SnapshotFileWrite) -> StoreResult<()>;
     async fn create_pending_change(
         &self,
