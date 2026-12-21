@@ -655,6 +655,7 @@ async fn source_form_saves_every_new_issue_and_keeps_the_standing_job() {
             instructions: "",
             pin_host: None,
             pin_harness: None,
+            sources: None,
             now: app.state.clock.now(),
         })
         .await

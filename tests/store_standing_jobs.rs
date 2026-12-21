@@ -563,6 +563,7 @@ store_matrix!(
                 trigger: "label:axle".into(),
                 config_json: "{}".into(),
                 updated_at: T0,
+                standing_job_id: None,
             })
             .await
             .unwrap();
