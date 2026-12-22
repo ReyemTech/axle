@@ -203,6 +203,7 @@ A project's `.axle/config.toml` may declare its own rules, without a registry:
 ```toml
 [extensions]
 enable = ["local.big-pr-note"]
+live = ["local.big-pr-note"]        # optional: lets it act once you approve the change
 
 [[extension]]
 name = "local.big-pr-note"          # must start with "local."
@@ -216,8 +217,26 @@ Only `kind = "rule"` is allowed, and only `name`, `kind`, `description`, `permis
 `when` and `action`. A `net:` permission, any other kind (a fact, action or other remote
 extension comes from a registry or the workspace repo), or a rule that does not parse
 refuses the whole file. A repo-local rule runs once the file is merged and its name is in
-`[extensions] enable` (an enable change is reviewed like any other), and it always runs in
-shadow: it is recorded, never performed.
+`[extensions] enable` (an enable change is reviewed like any other). It runs in shadow, so it
+is recorded and never performed, until it goes live:
+
+- **`[extensions] live`** names the local rules that may act. Each name must also be in
+  `enable` and be a `local.*` rule the same file declares; any other name (a registry rule,
+  a misspelling) refuses the whole file. A registry rule goes live by its approval instead.
+- **Reviewed like `enable`.** A merged change to `live` is a pending change on the Registry
+  tab (**Pending config changes**), with its diff; the rule stays in shadow until you approve
+  it. Axle reads only the approved snapshot of the default branch, never a pull request's
+  head.
+- **Pinned to what you approved.** The approved change records each live rule's checksum
+  (`live_rules` in the diff). A later merge that edits a live rule's `when`, `action` or
+  `permissions` opens a new pending change, and the rule runs in shadow until you approve
+  that one too.
+- **Same limits as registry rules.** A note, comment or label only; the action's permission
+  must be declared in `permissions`; each send goes through the engine's send ledger and
+  GitHub budget.
+
+The Registry tab lists the project's repo-local rules (choose a project scope) with their
+state and mode, shadow or live, and links to the open pending change that would change them.
 
 ## The egress guard
 
@@ -340,6 +359,7 @@ rev = "0123456789abcdef0123456789abcdef01234567"
 [extensions]
 enable = ["acme.strict-review"]
 disable = ["acme.old-check"]
+# live = ["local.<name>"]   repo file only: lets a repo-local rule act once approved
 ```
 
 Subscriptions must pin a full commit revision. File declarations cannot approve an extension.

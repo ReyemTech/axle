@@ -72,6 +72,8 @@ pub(super) struct PendingRow {
 struct RegistrySection {
     csrf: String,
     rows: Vec<RegistryRow>,
+    /// The project's repo-local rules, read-only.
+    local_rules: DataTable,
     audit: DataTable,
     pending: Vec<PendingRow>,
     from: String,
@@ -251,10 +253,54 @@ pub(super) async fn section(state: &AppState, session: &SessionCtx, q: Filter) -
                 ])
             },
         );
-    let pending = state
-        .store
-        .open_pending_changes()
-        .await?
+    let open = state.store.open_pending_changes().await?;
+    let mut local_rules = DataTable::new(
+        "Repo-local rules",
+        vec![
+            Column::text("Rule"),
+            Column::text("State"),
+            Column::text("Mode"),
+            Column::text("Pending change"),
+        ],
+        "This project's config file declares no repo-local rules.",
+    );
+    if let Some(project) = session.scope {
+        use crate::service::registry::rules::{local_live, repo_file};
+        // A folded project's file is its survivor's (`project_rules`).
+        let project = state
+            .store
+            .get_project(project)
+            .await?
+            .map_or(project, |p| p.id);
+        let subject = format!("{project}/extensions");
+        let pending = open
+            .iter()
+            .find(|c| c.kind == "extension_enable" && c.subject == subject)
+            .map(|c| c.id.to_string());
+        if let Some(parsed) = repo_file(&*state.store, project).await? {
+            let enabled = &parsed["extensions"]["enable"];
+            for r in parsed["local_rules"].as_array().into_iter().flatten() {
+                let name = r["name"].as_str().unwrap_or_default();
+                let on = enabled
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|n| n.as_str() == Some(name)));
+                local_rules = local_rules.row(vec![
+                    Cell::new(name),
+                    Cell::new(if on { "enabled" } else { "not enabled" }),
+                    Cell::new(match (on, local_live(&parsed, r)) {
+                        (false, _) => "does not run",
+                        (true, true) => "live: acts",
+                        (true, false) => "shadow: records only",
+                    }),
+                    match &pending {
+                        Some(id) => Cell::link("Review the open change", format!("#pending-{id}")),
+                        None => Cell::new("none"),
+                    },
+                ]);
+            }
+        }
+    }
+    let pending = open
         .into_iter()
         .filter(is_registry_config_change)
         .map(|change| pending_row(change, &pending_registries))
@@ -262,6 +308,7 @@ pub(super) async fn section(state: &AppState, session: &SessionCtx, q: Filter) -
     Ok(RegistrySection {
         csrf: session.csrf.clone(),
         rows,
+        local_rules,
         audit,
         pending,
         from: filter,

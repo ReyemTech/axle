@@ -48,9 +48,13 @@
 {% if e.approved && !e.stopped %}<form method="post" action="/ui/engine/registry/extension-switch">{% call ui::csrf(csrf) %}{% endcall %}<input type="hidden" name="registry_id" value="{{ r.id }}"><input type="hidden" name="name" value="{{ e.name }}"><input type="hidden" name="version" value="{{ e.version }}"><input type="hidden" name="state" value="{{ e.next_state }}"><button class="secondary" type="submit">{% if e.enabled %}Switch off extension{% else %}Enable extension{% endif %}</button></form>{% endif %}
 {% endif %}</details>{% endfor %}</article>{% endfor %}
 </section>
+<section aria-labelledby="registry-local"><h2 id="registry-local">Repo-local rules</h2>
+<p class="muted">Rules declared in this project's <code>.axle/config.toml</code>. A rule runs once <code>[extensions] enable</code> names it, and acts only after you approve its name in <code>[extensions] live</code>; until then it runs in shadow and writes nothing.</p>
+{% if no_project %}<p class="muted">Choose a project scope to see its repo-local rules.</p>{% else %}{{ local_rules }}{% endif %}
+</section>
 <section aria-labelledby="registry-pending"><h2 id="registry-pending">Pending config changes</h2>
 {% if pending.is_empty() %}<p class="muted">No registry or extension config changes need review.</p>{% else %}
-{% for p in pending %}<article class="notice warning"><h3>{{ p.kind }} · {{ p.subject }}</h3><p>Current: <code>{{ p.from }}</code></p><p>Proposed: <code>{{ p.to }}</code></p>
+{% for p in pending %}<article class="notice warning" id="pending-{{ p.id }}"><h3>{{ p.kind }} · {{ p.subject }}</h3><p>Current: <code>{{ p.from }}</code></p><p>Proposed: <code>{{ p.to }}</code></p>
 {% if !p.permissions.is_empty() %}<h4>Permissions for enabled extensions</h4><ul>{% for permission in p.permissions %}<li>{{ permission }}</li>{% endfor %}</ul>{% endif %}
 <form method="post" action="/ui/engine/registry/review-pending">{% call ui::csrf(csrf) %}{% endcall %}<input type="hidden" name="id" value="{{ p.id }}"><input type="hidden" name="reviewed" value="{{ p.reviewed }}"><input type="hidden" name="decision" value="approve"><button type="submit">Approve and apply</button></form>
 <form method="post" action="/ui/engine/registry/review-pending">{% call ui::csrf(csrf) %}{% endcall %}<input type="hidden" name="id" value="{{ p.id }}"><input type="hidden" name="decision" value="reject"><button class="secondary" type="submit">Reject</button></form></article>{% endfor %}

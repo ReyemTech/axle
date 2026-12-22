@@ -1,7 +1,8 @@
 //! The declarative rules a project's `registry` engine rule evaluates
 //! (`delivery::engine::decide::registry_rule`): its approved registry `rule` entries, live or
 //! shadow as their approval says, and the `local.*` rules of its applied `.axle/config.toml`
-//! that the file's `[extensions] enable` names, always in shadow.
+//! that the file's `[extensions] enable` names: in shadow unless the owner approved them
+//! into `[extensions] live` ([`local_live`]).
 
 use serde_json::{Value, json};
 
@@ -31,12 +32,7 @@ pub async fn project_rules(store: &dyn Store, project: ProjectId) -> StoreResult
             })
         })
         .collect();
-    let file = store.live_config_snapshots().await?.into_iter().find(|s| {
-        s.state == crate::service::config_files::APPLIED
-            && s.project_id == Some(project.as_uuid())
-            && s.path == ConfigFile::Repo.path()
-    });
-    if let Some(parsed) = file.and_then(|s| s.parsed_json) {
+    if let Some(parsed) = repo_file(store, project).await? {
         let enabled = |name: &str| {
             parsed["extensions"]["enable"]
                 .as_array()
@@ -51,8 +47,7 @@ pub async fn project_rules(store: &dyn Store, project: ProjectId) -> StoreResult
                 "registry": "local",
                 "version": "local",
                 "checksum": r["checksum"],
-                // A repo file is written in pull requests: its rules never act.
-                "live": false,
+                "live": local_live(&parsed, r),
                 "permissions": r["permissions"],
                 "when": r["when"],
                 "action": r["action"],
@@ -60,4 +55,22 @@ pub async fn project_rules(store: &dyn Store, project: ProjectId) -> StoreResult
         }
     }
     Ok(Value::Array(rules))
+}
+
+/// The project's applied `.axle/config.toml`, as stored (`parsed_json`).
+pub async fn repo_file(store: &dyn Store, project: ProjectId) -> StoreResult<Option<Value>> {
+    let file = store.live_config_snapshots().await?.into_iter().find(|s| {
+        s.state == crate::service::config_files::APPLIED
+            && s.project_id == Some(project.as_uuid())
+            && s.path == ConfigFile::Repo.path()
+    });
+    Ok(file.and_then(|s| s.parsed_json))
+}
+
+/// Whether local rule `r` of the applied file `parsed` acts: the owner approved its name
+/// into `[extensions] live` at this checksum (`extensions.live_rules`). A repo file is
+/// written in pull requests, so the file alone never makes a rule live.
+pub fn local_live(parsed: &Value, r: &Value) -> bool {
+    let name = r["name"].as_str().unwrap_or_default();
+    parsed["extensions"]["live_rules"][name] == r["checksum"] && !r["checksum"].is_null()
 }

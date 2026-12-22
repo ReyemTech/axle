@@ -300,7 +300,8 @@ async fn attempt(
             "trusted": trusted,
             "registries": applied_registries,
             "extensions": applied_extensions,
-            // Repo-local rules only ever run in shadow, so they apply once merged.
+            // Repo-local rules apply once merged: a rule acts only while `extensions.live_rules`,
+            // which the owner reviews, pins its checksum.
             "local_rules": parsed.local_rules,
         })),
         json!([]),

@@ -377,7 +377,8 @@ delivery.auto_merge_tiers = { high = ["migrations/**"], low = [], default = "low
   `lock`. Either file may declare `[[registry]]` subscriptions, each pinned to a full
   commit `rev` (see [Extensions and registries](extensions.md)). A repo file may also
   declare its own declarative rules as `[[extension]]` entries named `local.*`
-  (`kind = "rule"` only, no `net:` permission); they run in shadow (see
+  (`kind = "rule"` only, no `net:` permission); they run in shadow until `[extensions] live`
+  names them and you approve that change (see
   [Repo-local rules](extensions.md#repo-local-rules)).
 - **Refused whole.** A file that does not parse, has no `version = 1`, names an unknown key,
   has a bad value, sets a key twice, names a key no file may set, or is over 128 KiB is
