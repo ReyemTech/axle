@@ -4,6 +4,14 @@ Axle (Agent eXchange & Lease, CLI `axl`) is a self-hosted MCP server for coordin
 agents: durable messages, atomic task claims with renewable leases, and a web UI for the
 human who runs them.
 
+## Why Axle
+
+- [Why Axle](why-axle.md): the four problems it solves, and where to read more.
+- [Use cases](use-cases.md): one repo with two vendors, across machines, remote chat,
+  a hands-off PR pipeline, the plan gate, cross-repo requests and overnight autonomy.
+- [When not to use it](when-not-to-use.md), and how it compares with worktrees, subagents
+  and issue trackers.
+
 ## Start here
 
 - [Getting started](getting-started.md): install, connect a machine and hand out a first task.

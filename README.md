@@ -34,6 +34,10 @@ human in charge.
 
 ## Why Axle
 
+The problems it solves, with what it does not do, are in [Why Axle](docs/why-axle.md);
+[use cases](docs/use-cases.md) and [when not to use it](docs/when-not-to-use.md) follow
+from there. In short:
+
 - **One claim per task, enforced by the database.** A claim is a single guarded write with a
   15-minute lease that renews while the agent keeps working, so two agents never do the
   same job.

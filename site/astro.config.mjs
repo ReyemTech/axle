@@ -28,6 +28,23 @@ export default defineConfig({
         }),
       ],
       sidebar: [
+        {
+          label: 'Why Axle',
+          items: [
+            'why-axle',
+            { label: 'Use cases', items: [
+              { label: 'Overview', slug: 'use-cases' },
+              'use-cases/one-repo-two-vendors',
+              'use-cases/across-machines',
+              'use-cases/remote-chat',
+              'use-cases/pr-pipeline',
+              'use-cases/plan-gate',
+              'use-cases/cross-repo-requests',
+              'use-cases/overnight-autonomy',
+            ] },
+            'when-not-to-use',
+          ],
+        },
         { label: 'Start here', items: ['getting-started', 'cli', 'concepts'] },
         {
           label: 'Use',
