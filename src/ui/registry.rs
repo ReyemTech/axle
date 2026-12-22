@@ -91,6 +91,7 @@ fn permission_words(s: &str) -> String {
         "pr.comment" => "Post comments on pull requests".into(),
         "pr.label" => "Add and remove pull request labels".into(),
         "task.note" => "Add notes to Axle tasks".into(),
+        "remote.action" => "Send the pull request to an approved remote action, signed".into(),
         x if x.starts_with("net:") => format!("Connect to {} over HTTPS", &x[4..]),
         _ => format!("Additional permission: {s}"),
     }

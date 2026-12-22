@@ -115,6 +115,12 @@ impl Engine {
             state.clock.clone(),
             host.clone(),
         );
+        // Remote registry facts and actions share one signed, guarded, rate-limited client.
+        let remote = Arc::new(crate::service::registry::remote::Remote::new(
+            state.store.clone(),
+            state.clock.clone(),
+            state.config.secret_key.clone(),
+        ));
         let mut action_handlers = (*state.action_handlers).clone();
         action_handlers
             .register(Arc::new(super::labels::PullRequestLabelHandler::new(
@@ -124,12 +130,15 @@ impl Engine {
             )))
             .expect("Axle's pull-request label action kind is reserved");
         action_handlers
-            .register(Arc::new(super::registry_handler::RegistryHandler::new(
-                state.store.clone(),
-                state.clock.clone(),
-                writer.clone(),
-                state.delivery.clone(),
-            )))
+            .register(Arc::new(
+                super::registry_handler::RegistryHandler::new(
+                    state.store.clone(),
+                    state.clock.clone(),
+                    writer.clone(),
+                    state.delivery.clone(),
+                )
+                .with_remote(remote.clone()),
+            ))
             .expect("Axle's registry action kind is reserved");
         let action_handlers = Arc::new(action_handlers);
         let performer = Arc::new(
@@ -170,7 +179,17 @@ impl Engine {
             forge.clone(),
             log.clone(),
         )
-        .with_extensions(state.observer_extensions.clone())
+        // The registry's fact observer first, so no embedder's extension takes its key.
+        .with_extensions(
+            std::iter::once(
+                Arc::new(crate::service::registry::remote::RegistryFacts::new(
+                    remote,
+                    state.clock.clone(),
+                )) as Arc<dyn super::extend::ObserverExtension>,
+            )
+            .chain(state.observer_extensions.iter().cloned())
+            .collect(),
+        )
         .with_projector(Arc::new(projector));
         Some(Self {
             rules,

@@ -5,7 +5,9 @@
 //! - `GET /v1/admin/registry`: the subscribed registries and their entries;
 //! - `POST /v1/admin/registry` `{"repo": "owner/repo[@rev]"}`: subscribe (or read again and
 //!   turn back on);
-//! - `POST /v1/admin/registry/refresh|disable|remove` `{"repo": "owner/repo"}`.
+//! - `POST /v1/admin/registry/refresh|disable|remove` `{"repo": "owner/repo"}`;
+//! - `POST /v1/admin/registry/secret` `{"repo": "owner/repo"}`: a new signing secret for its
+//!   remote calls, shown once.
 
 use std::sync::Arc;
 
@@ -31,6 +33,7 @@ pub fn routes() -> Router<AppState> {
         .route("/admin/registry/refresh", post(refresh))
         .route("/admin/registry/disable", post(disable))
         .route("/admin/registry/remove", post(remove))
+        .route("/admin/registry/secret", post(secret))
         .route("/admin/registry/approval", post(approve))
         .route("/admin/registry/extension-state", post(extension_state))
         .route("/admin/registry/audit", get(audit))
@@ -129,6 +132,20 @@ async fn disable(State(state): State<AppState>, Json(b): Json<RepoBody>) -> Resp
 
 async fn remove(State(state): State<AppState>, Json(b): Json<RepoBody>) -> Response {
     answer(service(&state).remove(&b.repo, ACTOR).await)
+}
+
+async fn secret(State(state): State<AppState>, Json(b): Json<RepoBody>) -> Response {
+    let Some(key) = state.config.secret_key.as_ref() else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "no_secret_key",
+                "detail": "set AXL_SECRET_KEY to sign remote extension calls"
+            })),
+        )
+            .into_response();
+    };
+    answer(service(&state).rotate_secret(&b.repo, key, ACTOR).await)
 }
 
 async fn approve(State(state): State<AppState>, Json(b): Json<ApprovalBody>) -> Response {

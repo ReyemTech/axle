@@ -6,6 +6,11 @@
 //! (`engine_sends`, keyed by PR, head, registry, extension, version and checksum), so one entry's failure never
 //! repeats another's comment when the decision is retried. A `shadow` entry is recorded in
 //! the decision's detail and never performed.
+//!
+//! A `remote.action` entry posts the PR key and the rule's payload to an approved `action`
+//! extension of the rule's own registry, signed, through `service::registry::remote`. Its
+//! send key is the idempotency key the receiver sees (`X-Axle-Delivery`); its answer is
+//! never acted on, so a remote action can never merge, approve or complete.
 
 use std::sync::Arc;
 
@@ -30,9 +35,16 @@ pub struct RegistryHandler {
     clock: Arc<dyn Clock>,
     client: Arc<GithubClient>,
     delivery: Arc<DeliveryService>,
+    remote: Option<Arc<crate::service::registry::remote::Remote>>,
 }
 
 impl RegistryHandler {
+    /// Sends `remote.action` entries through `remote`; without one they fail.
+    pub fn with_remote(mut self, remote: Arc<crate::service::registry::remote::Remote>) -> Self {
+        self.remote = Some(remote);
+        self
+    }
+
     pub fn new(
         store: Arc<dyn Store>,
         clock: Arc<dyn Clock>,
@@ -44,7 +56,65 @@ impl RegistryHandler {
             clock,
             client,
             delivery,
+            remote: None,
         }
+    }
+
+    /// Posts a `remote.action` entry to its approved `action` extension.
+    async fn remote_action(
+        &self,
+        target: &ActionTarget<'_>,
+        registry: &str,
+        rule: &str,
+        action: &Value,
+        send_key: &str,
+    ) -> Result<String, (String, String)> {
+        use crate::service::registry::remote::{approved_remote, pr_key};
+        let remote = self.remote.as_ref().ok_or((
+            "no_remote".to_string(),
+            "remote actions are off".to_string(),
+        ))?;
+        let store_err = |e: crate::store::StoreError| ("store".to_string(), e.to_string());
+        let task = target
+            .task_id
+            .ok_or(("no_task".to_string(), "the PR has no task".to_string()))?;
+        let project = self
+            .store
+            .get_task(task.into())
+            .await
+            .map_err(store_err)?
+            .ok_or(("no_task".to_string(), "the task is gone".to_string()))?
+            .project_id;
+        let name = action["extension"].as_str().unwrap_or_default();
+        // Only an enabled approval of an `action` entry from the rule's own registry.
+        let ext = approved_remote(&*self.store, project, "action")
+            .await
+            .map_err(store_err)?
+            .into_iter()
+            .find(|a| a.name == name && a.registry_id.to_string() == registry)
+            .ok_or_else(|| {
+                (
+                    "not_approved".to_string(),
+                    format!("no approved action extension {name} in the rule's registry"),
+                )
+            })?;
+        let body = json!({
+            "schema": "axle.action/1",
+            "extension": ext.name,
+            "version": ext.version,
+            "rule": rule,
+            "pr": pr_key(&target.key.host, &target.key.repo_path, target.key.number, target.head_sha),
+            "payload": action["payload"],
+        });
+        let delivery = &crate::service::registry::sha256_hex(send_key.as_bytes())[..32];
+        let out = remote.post(&ext, &body, delivery, None).await;
+        let outcome = out.as_ref().map_or_else(|e| e.class(), |_| "ok");
+        remote
+            .audit(project.as_uuid(), &ext, "extension.action_call", outcome)
+            .await
+            .map_err(store_err)?;
+        out.map(|_| format!("sent to {name}"))
+            .map_err(|e| (e.class().to_string(), format!("{name}: {e}")))
     }
 
     /// Performs one entry's action: `Ok(what)` or `Err((class, message))`.
@@ -52,11 +122,13 @@ impl RegistryHandler {
         &self,
         repo: &RepoRef,
         target: &ActionTarget<'_>,
-        name: &str,
-        action: &Value,
+        entry: &Value,
         send_key: &str,
         retry: bool,
     ) -> Result<String, (String, String)> {
+        let name = entry["name"].as_str().unwrap_or_default();
+        let registry = entry["registry"].as_str().unwrap_or_default();
+        let action = &entry["action"];
         // On a retry, when the send was first claimed: an earlier attempt's note is newer.
         let since = if retry {
             match self.store.engine_send(send_key).await {
@@ -110,6 +182,10 @@ impl RegistryHandler {
                     // `pr_labels` would take it off again on its next pass.
                     format!("not labelled: {label} is an Axle-managed label")
                 })
+            }
+            Some("remote.action") => {
+                self.remote_action(target, registry, name, action, send_key)
+                    .await
             }
             Some("task.note") => {
                 let Some(task) = target.task_id else {
@@ -202,9 +278,7 @@ impl ActionHandler for RegistryHandler {
                 }
             };
             let retry = attempt > 1 || resumed;
-            let out = self
-                .perform(&repo, target, name, &e["action"], &send_key, retry)
-                .await;
+            let out = self.perform(&repo, target, e, &send_key, retry).await;
             let (state, class, reason, next) = match &out {
                 Ok(what) => (SendState::Sent, None, what.clone(), None),
                 Err((class, message)) => (

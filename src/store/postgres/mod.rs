@@ -3293,6 +3293,17 @@ impl Store for PostgresStore {
     ) -> StoreResult<Vec<ExtensionApproval>> {
         PostgresStore::extension_approvals(self, project_id).await
     }
+    async fn set_registry_secret(
+        &self,
+        id: uuid::Uuid,
+        sealed: &[u8],
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        PostgresStore::set_registry_secret(self, id, sealed, now).await
+    }
+    async fn registry_secret(&self, id: uuid::Uuid) -> StoreResult<Option<Vec<u8>>> {
+        PostgresStore::registry_secret(self, id).await
+    }
     async fn pin_extension_tools(
         &self,
         key: &crate::store::ExtensionKey,

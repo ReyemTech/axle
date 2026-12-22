@@ -1064,6 +1064,7 @@ axl registry list [--json] [--no-browser]
 axl registry refresh <owner/repo> [--json] [--no-browser]
 axl registry disable <owner/repo> [--json] [--no-browser]
 axl registry remove <owner/repo> [--json] [--no-browser]
+axl registry secret <owner/repo> [--json] [--no-browser]
 ```
 
 Subscribes the current server to [extension registries](extensions.md): GitHub repositories
@@ -1084,6 +1085,9 @@ approve in the browser.
 - **`disable`** is the registry's kill switch: it stays subscribed and nothing from it runs.
   `add` turns it back on.
 - **`remove`** unsubscribes; its history and audit rows stay.
+- **`secret`** creates or replaces the registry's signing secret for its
+  [remote fact and action calls](extensions.md#remote-facts-and-actions) and prints it once;
+  the old secret stops working at once. It needs `AXL_SECRET_KEY` on the server.
 
 `--json` prints the server's answer ([`/v1/admin/registry`](extensions.md#http-routes)).
 Every change appends a row to the extension audit log.

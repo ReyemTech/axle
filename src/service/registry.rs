@@ -34,6 +34,7 @@ pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 pub const MAX_ENTRIES: usize = 500;
 
 pub mod packs;
+pub mod remote;
 pub mod rules;
 
 const KINDS: &[&str] = &[
@@ -60,6 +61,7 @@ const PERMISSIONS: &[&str] = &[
     "pr.comment",
     "pr.label",
     "task.note",
+    "remote.action",
 ];
 
 /// One validated index entry, with the checksum Axle computed for it.
@@ -801,6 +803,34 @@ impl RegistryService {
         self.audit(Some(registry.id), action, "ok", actor).await?;
         let p = self.parsed(&registry).await?;
         Ok(Self::view(registry, p))
+    }
+
+    /// A new signing secret for the registry's remote fact and action calls, sealed under
+    /// `key`; the old one stops working at once. Returns `{repo, secret, fingerprint}`: the
+    /// secret is shown this once.
+    pub async fn rotate_secret(
+        &self,
+        spec: &str,
+        key: &crate::delivery::seal::SecretKey,
+        actor: &str,
+    ) -> Result<serde_json::Value, RegistryError> {
+        use crate::delivery::seal;
+        let r = self.live(spec).await?;
+        let secret = seal::new_secret();
+        if !self
+            .store
+            .set_registry_secret(r.id, &seal::seal(key, secret.as_bytes()), self.clock.now())
+            .await?
+        {
+            return Err(RegistryError::NotFound(r.repo));
+        }
+        self.audit(Some(r.id), "registry.secret_rotated", "ok", actor)
+            .await?;
+        Ok(serde_json::json!({
+            "repo": r.repo,
+            "secret": secret,
+            "fingerprint": seal::fingerprint(&secret),
+        }))
     }
 
     /// The registry's kill switch: it stays subscribed, and nothing from it runs.

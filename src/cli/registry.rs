@@ -1,4 +1,4 @@
-//! `axl registry add|list|refresh|disable|remove` (`docs/extensions.md`): the owner's
+//! `axl registry add|list|refresh|disable|remove|secret` (`docs/extensions.md`): the owner's
 //! extension registry subscriptions, on the server's `/v1/admin/registry*` routes. Like
 //! `axl github`, every command acts as the owner: with `AXL_ADMIN_SECRET`, else a `github`
 //! owner grant approved in the browser.
@@ -17,6 +17,8 @@ pub enum RegistryCommand {
     Refresh(String),
     Disable(String),
     Remove(String),
+    /// A new signing secret for the registry's remote calls.
+    Secret(String),
 }
 
 /// Runs one command and prints its answer (the server's JSON with `json`).
@@ -37,6 +39,7 @@ pub async fn run(
         RegistryCommand::Refresh(repo) => post(&client, "refresh", repo).await?,
         RegistryCommand::Disable(repo) => post(&client, "disable", repo).await?,
         RegistryCommand::Remove(repo) => post(&client, "remove", repo).await?,
+        RegistryCommand::Secret(repo) => post(&client, "secret", repo).await?,
     };
     let text = if json_out {
         format!(
@@ -47,6 +50,12 @@ pub async fn run(
         match &answer {
             Value::Array(list) if list.is_empty() => "No registries.\n".to_string(),
             Value::Array(list) => list.iter().map(render).collect(),
+            one if one.get("secret").is_some() => format!(
+                "Signing secret for {} (shown once; fingerprint {}):\n{}\n",
+                one["repo"].as_str().unwrap_or_default(),
+                one["fingerprint"].as_str().unwrap_or_default(),
+                one["secret"].as_str().unwrap_or_default(),
+            ),
             one => render(one),
         }
     };

@@ -668,3 +668,54 @@ store_matrix!(
         assert_eq!(live.len(), 3);
     }
 );
+
+// A registry's sealed signing secret: unset at first, replaced by a set, kept by a
+// re-add, and not written once the registry is removed.
+store_matrix!(registry_signing_secret_round_trip, |store: Arc<
+    dyn Store,
+>| async move {
+    let now = datetime!(2026-12-22 12:00 UTC);
+    let write = ExtensionRegistryWrite {
+        id: uuid::Uuid::new_v4(),
+        forge: "github".into(),
+        host: "github.com".into(),
+        repo: "acme/remote".into(),
+        commit_sha: Some("deadbeef".into()),
+        rev: None,
+        state: "active".into(),
+        now,
+    };
+    let registry = store.put_extension_registry(&write).await.unwrap();
+    assert_eq!(store.registry_secret(registry.id).await.unwrap(), None);
+    assert!(
+        store
+            .set_registry_secret(registry.id, b"sealed-1", now)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .set_registry_secret(registry.id, b"sealed-2", now)
+            .await
+            .unwrap()
+    );
+    store.put_extension_registry(&write).await.unwrap();
+    assert_eq!(
+        store.registry_secret(registry.id).await.unwrap().as_deref(),
+        Some(&b"sealed-2"[..])
+    );
+    assert_eq!(
+        store.registry_secret(uuid::Uuid::new_v4()).await.unwrap(),
+        None
+    );
+    store
+        .update_extension_registry(registry.id, None, Some("removed"), now)
+        .await
+        .unwrap();
+    assert!(
+        !store
+            .set_registry_secret(registry.id, b"sealed-3", now)
+            .await
+            .unwrap()
+    );
+});

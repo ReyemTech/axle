@@ -3039,6 +3039,16 @@ pub trait Store: Send + Sync {
         state: Option<&str>,
         now: OffsetDateTime,
     ) -> StoreResult<Option<ExtensionRegistry>>;
+    /// Replaces a registry's signing secret, sealed by the caller (`AXL_SECRET_KEY`), unless
+    /// it is `removed`. Whether a registry was updated.
+    async fn set_registry_secret(
+        &self,
+        id: uuid::Uuid,
+        sealed: &[u8],
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// A registry's sealed signing secret; `None`: none set, or no such registry.
+    async fn registry_secret(&self, id: uuid::Uuid) -> StoreResult<Option<Vec<u8>>>;
     /// Binds the scope's workspace config repo, or changes the binding, and releases its
     /// sync lease. A new repo or branch starts its sync state afresh; the same one keeps it.
     async fn put_config_binding(&self, binding: &ConfigBindingWrite) -> StoreResult<ConfigBinding>;

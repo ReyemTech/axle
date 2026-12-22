@@ -3824,6 +3824,19 @@ impl Store for PausingStore {
         self.before("extension_approvals").await;
         self.inner.extension_approvals(project_id).await
     }
+    async fn set_registry_secret(
+        &self,
+        id: uuid::Uuid,
+        sealed: &[u8],
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.before("set_registry_secret").await;
+        self.inner.set_registry_secret(id, sealed, now).await
+    }
+    async fn registry_secret(&self, id: uuid::Uuid) -> StoreResult<Option<Vec<u8>>> {
+        self.before("registry_secret").await;
+        self.inner.registry_secret(id).await
+    }
     async fn pin_extension_tools(
         &self,
         key: &ExtensionKey,

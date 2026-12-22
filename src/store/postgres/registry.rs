@@ -583,6 +583,25 @@ impl PostgresStore {
                 Ok(ExtensionApproval { project_id:r.try_get("project_id")?, registry_id:r.try_get("registry_id")?, name:r.try_get("name")?, version:r.try_get("version")?, checksum:r.try_get("checksum")?, permissions:r.try_get("permissions")?, mode:r.try_get("mode")?, state:r.try_get("state")?, updated_at:r.try_get("updated_at")?, tools_hash:r.try_get("tools_hash")? })
             }).collect()
     }
+    pub(super) async fn set_registry_secret(
+        &self,
+        id: Uuid,
+        sealed: &[u8],
+        now: time::OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let mut tx = self.db.write().await?;
+        let n = sqlx::query("UPDATE extension_registries SET signing_secret=$2, updated_at=$3 WHERE scope_id = axl_current_scope() AND id=$1 AND state <> 'removed'")
+            .bind(id).bind(sealed).bind(now)
+            .execute(&mut *tx).await?.rows_affected();
+        tx.commit().await?;
+        Ok(n > 0)
+    }
+    pub(super) async fn registry_secret(&self, id: Uuid) -> StoreResult<Option<Vec<u8>>> {
+        let v: Option<Option<Vec<u8>>> = sqlx::query_scalar("SELECT signing_secret FROM extension_registries WHERE scope_id = axl_current_scope() AND id=$1")
+            .bind(id)
+            .fetch_optional(&mut *self.db.read().await?).await?;
+        Ok(v.flatten())
+    }
     pub(super) async fn pin_extension_tools(
         &self,
         key: &ExtensionKey,
