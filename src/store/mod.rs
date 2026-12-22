@@ -3060,8 +3060,9 @@ pub trait Store: Send + Sync {
         until: OffsetDateTime,
         now: OffsetDateTime,
     ) -> StoreResult<Option<ConfigBinding>>;
-    /// Records the sync holding lease `token`: `synced` (when it read a commit) and `error`
-    /// (`None` clears it), and releases the lease. The pending commit is cleared only while
+    /// Records the sync holding lease `token`: `synced` (when it read a commit, which also
+    /// stamps `synced_at`, so a failed read is retried on the next pass) and `error` (`None`
+    /// clears it), and releases the lease. The pending commit is cleared only while
     /// it is still `seen`, so a push that lands during the sync stays queued. `false`: the
     /// lease was lost (expired and taken, or a re-bind), and nothing was written.
     async fn finish_config_sync(

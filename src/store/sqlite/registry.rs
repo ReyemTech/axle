@@ -617,7 +617,7 @@ impl SqliteStore {
         now: time::OffsetDateTime,
     ) -> StoreResult<bool> {
         let mut tx = self.db.write().await?;
-        let n = sqlx::query("UPDATE config_bindings SET pending_commit=CASE WHEN pending_commit IS ?3 THEN NULL ELSE pending_commit END,synced_commit=COALESCE(?4,synced_commit),last_error=?5,synced_at=?6,sync_lease=NULL,sync_lease_until=NULL WHERE scope_id = ?1 AND sync_lease = ?2")
+        let n = sqlx::query("UPDATE config_bindings SET pending_commit=CASE WHEN pending_commit IS ?3 THEN NULL ELSE pending_commit END,synced_commit=COALESCE(?4,synced_commit),last_error=?5,synced_at=CASE WHEN ?4 IS NULL THEN synced_at ELSE ?6 END,sync_lease=NULL,sync_lease_until=NULL WHERE scope_id = ?1 AND sync_lease = ?2")
             .bind(self.db.scope()).bind(token).bind(seen).bind(synced).bind(error).bind(ts::enc(now))
             .execute(&mut *tx).await?.rows_affected();
         tx.commit().await?;

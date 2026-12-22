@@ -163,15 +163,17 @@ store_matrix!(
         assert_eq!(b.pending_commit, Some(sha('b')));
         assert_eq!(b.synced_commit, Some(sha('a')));
         assert_eq!((b.synced_at, b.sync_lease), (Some(NOW), None));
-        // A failure keeps the synced commit and the queue; the next good sync clears the error.
+        // A failure keeps the synced commit, the queue and the sync time (so the next pass
+        // retries); the next good sync clears the error.
         s.claim_config_sync("t2", later, NOW)
             .await
             .unwrap()
             .unwrap();
-        s.finish_config_sync("t2", None, None, Some("boom"), NOW)
+        s.finish_config_sync("t2", None, None, Some("boom"), later)
             .await
             .unwrap();
         let b = s.get_config_binding().await.unwrap().unwrap();
+        assert_eq!(b.synced_at, Some(NOW));
         assert_eq!(
             (
                 b.pending_commit.as_deref(),

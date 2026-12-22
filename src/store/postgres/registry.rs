@@ -527,7 +527,7 @@ impl PostgresStore {
         now: time::OffsetDateTime,
     ) -> StoreResult<bool> {
         let mut tx = self.db.write().await?;
-        let n = sqlx::query("UPDATE config_bindings SET pending_commit=CASE WHEN pending_commit IS NOT DISTINCT FROM $2 THEN NULL ELSE pending_commit END,synced_commit=COALESCE($3,synced_commit),last_error=$4,synced_at=$5,sync_lease=NULL,sync_lease_until=NULL WHERE scope_id = axl_current_scope() AND sync_lease = $1")
+        let n = sqlx::query("UPDATE config_bindings SET pending_commit=CASE WHEN pending_commit IS NOT DISTINCT FROM $2 THEN NULL ELSE pending_commit END,synced_commit=COALESCE($3,synced_commit),last_error=$4,synced_at=CASE WHEN $3::text IS NULL THEN synced_at ELSE $5 END,sync_lease=NULL,sync_lease_until=NULL WHERE scope_id = axl_current_scope() AND sync_lease = $1")
             .bind(token).bind(seen).bind(synced).bind(error).bind(now)
             .execute(&mut *tx).await?.rows_affected();
         tx.commit().await?;
