@@ -1,0 +1,221 @@
+//! The `axle.registry` action handler: performs the matched declarative rules of one
+//! `registry` decision (`decide::registry_rule`).
+//!
+//! It runs inside the executor's live path (the outer send is claimed in the ledger, and the
+//! write client spends the engine's GitHub budget). Each live entry also claims its own send
+//! (`engine_sends`, keyed by PR, head, extension and version), so one entry's failure never
+//! repeats another's comment when the decision is retried. A `shadow` entry is recorded in
+//! the decision's detail and never performed.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde_json::{Value, json};
+
+use super::decide::Action;
+use super::decide::registry_rule::{ACTION_KIND, RULE};
+use super::execute::{MAX_SEND_ATTEMPTS, SEND_LEASE, backoff};
+use super::registry::{ActionHandler, ActionTarget, HandlerOutcome};
+use crate::clock::Clock;
+use crate::delivery::github::client::GithubClient;
+use crate::delivery::links::RepoRef;
+use crate::service::delivery::DeliveryService;
+use crate::service::delivery::engine_effects::Effect;
+use crate::store::{EngineMarkWrite, EngineSendClaim, EngineSendFinish, SendClaim, SendState, Store};
+
+pub struct RegistryHandler {
+    store: Arc<dyn Store>,
+    clock: Arc<dyn Clock>,
+    client: Arc<GithubClient>,
+    delivery: Arc<DeliveryService>,
+}
+
+impl RegistryHandler {
+    pub fn new(
+        store: Arc<dyn Store>,
+        clock: Arc<dyn Clock>,
+        client: Arc<GithubClient>,
+        delivery: Arc<DeliveryService>,
+    ) -> Self {
+        Self {
+            store,
+            clock,
+            client,
+            delivery,
+        }
+    }
+
+    /// Performs one entry's action: `Ok(what)` or `Err((class, message))`.
+    async fn perform(
+        &self,
+        repo: &RepoRef,
+        target: &ActionTarget<'_>,
+        name: &str,
+        action: &Value,
+    ) -> Result<String, (String, String)> {
+        let number = target.key.number;
+        let text = |k: &str| action[k].as_str().unwrap_or_default().to_string();
+        let gh = |e: crate::delivery::github::client::GhError| {
+            (super::perform::gh_class(&e), e.to_string())
+        };
+        match action["kind"].as_str() {
+            Some("pr.comment") => {
+                let body = format!(
+                    "{}\n\n<sub>Posted by the Axle rule `{name}`.</sub>",
+                    text("body")
+                );
+                self.client
+                    .post_comment(repo, number, &body)
+                    .await
+                    .map_err(gh)?;
+                Ok("commented".into())
+            }
+            Some("pr.label") => {
+                let label = text("label");
+                self.client
+                    .add_pr_labels(repo, number, std::slice::from_ref(&label))
+                    .await
+                    .map_err(gh)?;
+                Ok(format!("labelled {label}"))
+            }
+            Some("task.note") => {
+                let Some(task) = target.task_id else {
+                    return Err(("no_task".into(), "the PR has no task".into()));
+                };
+                match self
+                    .delivery
+                    .engine_registry_note(task.into(), number, name, &text("body"))
+                    .await
+                {
+                    Ok(Effect::Done(what) | Effect::Already(what)) => Ok(what),
+                    Ok(_) => Err(("note".into(), "the note was not posted".into())),
+                    Err(e) => Err(("store".into(), e.to_string())),
+                }
+            }
+            // `parse_rule` makes nothing else; a payload that says otherwise is not acted on.
+            other => Err(("invalid_action".into(), format!("unknown action {other:?}"))),
+        }
+    }
+}
+
+#[async_trait]
+impl ActionHandler for RegistryHandler {
+    fn kind(&self) -> &str {
+        ACTION_KIND
+    }
+
+    async fn execute(&self, action: &Action, target: &ActionTarget<'_>) -> HandlerOutcome {
+        let Some(repo) = RepoRef::parse(&target.key.repo_path) else {
+            return HandlerOutcome::Failed {
+                class: "invalid_repo".into(),
+                message: "the pull request repository path is invalid".into(),
+            };
+        };
+        let detail = action.kind.detail();
+        let entries = detail["entries"].as_array().cloned().unwrap_or_default();
+        let mut sent = 0;
+        let mut failed: Vec<String> = Vec::new();
+        for e in entries.iter().filter(|e| e["mode"] == "live") {
+            let name = e["name"].as_str().unwrap_or_default();
+            let version = e["version"].as_str().unwrap_or_default();
+            let send_key = format!(
+                "registry:{}/{}#{}@{}:{name}@{version}",
+                target.key.host, target.key.repo_path, target.key.number, target.head_sha
+            );
+            let now = self.clock.now();
+            let claim = self
+                .store
+                .claim_engine_send(&EngineSendClaim {
+                    key: target.key,
+                    head_sha: target.head_sha,
+                    rule: RULE,
+                    action_kind: ACTION_KIND,
+                    task_id: target.task_id,
+                    send_key: &send_key,
+                    lease: SEND_LEASE,
+                    max_attempts: MAX_SEND_ATTEMPTS,
+                    now,
+                })
+                .await;
+            let attempt = match claim {
+                Ok(SendClaim::Claimed { attempt, .. }) => attempt,
+                // Done, or given up: this entry is finished either way.
+                Ok(SendClaim::Finished(_) | SendClaim::GaveUp(_)) => continue,
+                Ok(SendClaim::Busy(_) | SendClaim::Waiting(_)) => {
+                    failed.push(format!("{name}: not due yet"));
+                    continue;
+                }
+                Err(err) => {
+                    failed.push(format!("{name}: {err}"));
+                    continue;
+                }
+            };
+            // shortcut: a comment whose answer was lost is posted again on retry; check the
+            // PR's comments since the first claim if that shows up in practice.
+            let out = self.perform(&repo, target, name, &e["action"]).await;
+            let (state, class, reason, next) = match &out {
+                Ok(what) => (SendState::Sent, None, what.clone(), None),
+                Err((class, message)) => (
+                    SendState::Failed,
+                    Some(class.as_str()),
+                    message.clone(),
+                    Some(now + backoff(attempt)),
+                ),
+            };
+            if let Err(err) = self
+                .store
+                .finish_engine_send(&EngineSendFinish {
+                    send_key: &send_key,
+                    attempt,
+                    state,
+                    error_class: class,
+                    reason: &reason,
+                    next_attempt_at: next,
+                    refund: false,
+                    now,
+                })
+                .await
+            {
+                failed.push(format!("{name}: {err}"));
+                continue;
+            }
+            match out {
+                Ok(_) => sent += 1,
+                Err((_, message)) => failed.push(format!("{name}: {message}")),
+            }
+        }
+        if !failed.is_empty() {
+            return HandlerOutcome::Failed {
+                class: "registry_rule".into(),
+                message: failed.join("; "),
+            };
+        }
+        // The decision is satisfied at this head from now on (`RegistryRule::decide`).
+        let mark = json!({ "key": action.idempotency_key });
+        let write = EngineMarkWrite {
+            key: target.key,
+            head_sha: target.head_sha,
+            rule: RULE,
+            detail: &mark,
+            now: self.clock.now(),
+        };
+        let stored = match self.store.put_engine_mark(&write).await {
+            Ok(true) => Ok(()),
+            Ok(false) => self.store.update_engine_mark(&write).await.map(|_| ()),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = stored {
+            return HandlerOutcome::Failed {
+                class: "store".into(),
+                message: e.to_string(),
+            };
+        }
+        if sent > 0 {
+            HandlerOutcome::Done
+        } else {
+            HandlerOutcome::Skipped {
+                reason: "no live declarative rule had anything left to do (shadow entries are recorded only)".into(),
+            }
+        }
+    }
+}

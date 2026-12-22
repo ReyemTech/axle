@@ -625,6 +625,9 @@ async fn apply_extension_config_change_atomic(
     for name in names(previous.and_then(|old| old.get("enable"))) {
         actions.entry(name).or_insert(false);
     }
+    // A repo's own `local.*` rules need no registry approval: the stored `enable` list below
+    // turns them on, in shadow.
+    actions.retain(|name, _| !name.starts_with("local."));
     let layer = change
         .subject
         .split_once('/')

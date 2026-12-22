@@ -411,6 +411,19 @@ fn enabled(a: &ExtensionApproval, e: &Entry) -> bool {
 
 /// Only approved revisions from active subscriptions can contribute project data.
 async fn active(store: &dyn Store, project: ProjectId, kind: &str) -> StoreResult<Vec<Entry>> {
+    Ok(approved(store, project, kind)
+        .await?
+        .into_iter()
+        .map(|(e, _)| e)
+        .collect())
+}
+
+/// `active`, each entry with its approval.
+pub(super) async fn approved(
+    store: &dyn Store,
+    project: ProjectId,
+    kind: &str,
+) -> StoreResult<Vec<(Entry, ExtensionApproval)>> {
     let approvals: Vec<_> = store
         .extension_approvals(project.as_uuid())
         .await?
@@ -436,11 +449,11 @@ async fn active(store: &dyn Store, project: ProjectId, kind: &str) -> StoreResul
         else {
             continue;
         };
-        entries.extend(parsed.entries.into_iter().filter(|e| {
-            e.kind == kind
-                && approvals
-                    .iter()
-                    .any(|a| a.registry_id == registry.id && enabled(a, e))
+        entries.extend(parsed.entries.into_iter().filter_map(|e| {
+            let a = approvals
+                .iter()
+                .find(|a| e.kind == kind && a.registry_id == registry.id && enabled(a, &e))?;
+            Some((e, a.clone()))
         }));
     }
     Ok(entries)

@@ -150,6 +150,65 @@ default = "high"
 
 Use Skills sources for shared instructions. The registry rejects the `instructions` kind.
 
+## Declarative rules
+
+A `rule` entry is a tier 2 extension: conditions over a pull request and one fixed action.
+The delivery engine runs them through one built-in rule, `registry` (Engine page:
+"Registry rules").
+
+```toml
+[[extension]]
+name = "acme.licence-gate"
+version = "0.4.0"
+kind = "rule"
+when = { "fact.acme.licence-scan.denied" = { gt = 0 }, "ci.state" = { ne = "pending" } }
+action = { kind = "pr.comment", body = "Denied licences found." }
+```
+
+- **Conditions.** `when` maps a field to exactly one comparison, and every one must hold
+  (at most 20). Comparisons: `eq`, `ne`, `gt`, `lt` (numbers), `in` (a list) and `matches`
+  (a glob; `*` does not cross `/`, `**` does). Fields: `change.files` (how many files),
+  `change.additions`, `change.deletions`, `change.paths` (a list), `change.title`,
+  `change.draft`, `change.author`, `change.base`, `change.head`, `change.merge_state`,
+  `ci.state` (`passing`, `pending`, `failing`, `none`), `fact.<owner>.<name>.<field>` (a
+  fact extension's output) and `extra.<key>.<field>` (an embedder's observer extension).
+  On a list, `eq`, `in` and `matches` hold when any item does, `ne` when none does, and
+  `gt` and `lt` compare its length. A fact that is not there makes its condition false.
+- **One action**: `{ kind = "task.note", body = "…" }` (a note in the task's thread, no
+  wake; the text is framed as information), `{ kind = "pr.comment", body = "…" }` (signed
+  with the rule's name) or `{ kind = "pr.label", label = "…" }`. A body is at most 2,000
+  characters. There is no merge, approve or complete action, and a rule that asks for one
+  is refused.
+- **Checked when read.** A rule with an unknown field, a bad comparison or another action
+  makes the whole index invalid, so it can never be approved.
+- **Shadow first.** A rule acts only while its approval is **live**; approved in shadow,
+  the engine records what it would do (Engine activity, rule `registry`) and writes
+  nothing. Each matching rule acts once per pull request head, through the engine's write
+  credential and its GitHub budget; one rule's failure is retried on its own and never
+  repeats another rule's comment.
+
+### Repo-local rules
+
+A project's `.axle/config.toml` may declare its own rules, without a registry:
+
+```toml
+[extensions]
+enable = ["local.big-pr-note"]
+
+[[extension]]
+name = "local.big-pr-note"          # must start with "local."
+kind = "rule"
+when = { "change.files" = { gt = 40 } }
+action = { kind = "pr.comment", body = "Large PR: consider splitting." }
+```
+
+Only `kind = "rule"` is allowed, and only `name`, `kind`, `description`, `permissions`,
+`when` and `action`. A `net:` permission, any other kind (a fact, action or other remote
+extension comes from a registry or the workspace repo), or a rule that does not parse
+refuses the whole file. A repo-local rule runs once the file is merged and its name is in
+`[extensions] enable` (an enable change is reviewed like any other), and it always runs in
+shadow: it is recorded, never performed.
+
 ## The egress guard
 
 Axle's server usually sits on a private network or tailnet, so an extension that could make

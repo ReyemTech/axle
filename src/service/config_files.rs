@@ -291,6 +291,8 @@ async fn attempt(
             "trusted": trusted,
             "registries": applied_registries,
             "extensions": applied_extensions,
+            // Repo-local rules only ever run in shadow, so they apply once merged.
+            "local_rules": parsed.local_rules,
         })),
         json!([]),
     );

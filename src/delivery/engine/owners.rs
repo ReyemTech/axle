@@ -9,7 +9,7 @@
 use crate::settings::Effective;
 
 /// The built-in rules.
-pub const BUILTIN_RULES: [&str; 14] = [
+pub const BUILTIN_RULES: [&str; 15] = [
     "ci_note",
     "findings_note",
     "review_round",
@@ -24,6 +24,7 @@ pub const BUILTIN_RULES: [&str; 14] = [
     "stack_register",
     "stack_order",
     "pr_labels",
+    "registry",
 ];
 
 /// Describes a built-in rule for the engine API and Registry tab. `configuration` names a
@@ -103,6 +104,12 @@ pub fn metadata(rule: &str) -> (&'static str, &'static [&'static str], &'static 
             "Applies configured labels to task pull requests.",
             &["delivery.pr_labels"],
             "",
+        ),
+        "registry" => (
+            "Runs the project's approved declarative rules (registry and repo-local); each \
+             acts only while its approval is live.",
+            &[],
+            "Registry approvals",
         ),
         _ => ("An embedder supplied rule.", &[], ""),
     }

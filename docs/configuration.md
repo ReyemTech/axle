@@ -375,7 +375,10 @@ delivery.auto_merge_tiers = { high = ["migrations/**"], low = [], default = "low
   locked, so the autonomy kill switch always stops it.
 - **A repo file** (`.axle/config.toml`) may set only per-project keys, and may not hold
   `lock`. Either file may declare `[[registry]]` subscriptions, each pinned to a full
-  commit `rev` (see [Extensions and registries](extensions.md)).
+  commit `rev` (see [Extensions and registries](extensions.md)). A repo file may also
+  declare its own declarative rules as `[[extension]]` entries named `local.*`
+  (`kind = "rule"` only, no `net:` permission); they run in shadow (see
+  [Repo-local rules](extensions.md#repo-local-rules)).
 - **Refused whole.** A file that does not parse, has no `version = 1`, names an unknown key,
   has a bad value, sets a key twice, names a key no file may set, or is over 128 KiB is
   refused as a whole. The last file that passed stays in force. The Settings page lists a

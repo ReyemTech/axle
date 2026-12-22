@@ -27,6 +27,7 @@ pub mod perform;
 pub mod project;
 pub mod queue;
 pub mod registry;
+pub mod registry_handler;
 pub mod restack;
 pub mod review;
 pub mod risk_tiers;

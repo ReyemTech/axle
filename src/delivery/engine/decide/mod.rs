@@ -20,6 +20,7 @@ pub mod dequeue_note;
 pub mod findings_note;
 pub mod main_red;
 pub mod queue_pause;
+pub mod registry_rule;
 pub mod release_stage;
 pub mod review_round;
 pub mod stack_order;
@@ -37,6 +38,7 @@ pub use release_stage::{DeployStage, ReleaseStage};
 pub use review_round::ReviewRound;
 pub use stack_order::StackOrder;
 pub use stack_register::StackRegister;
+pub use registry_rule::RegistryRule;
 pub use stack_retarget::StackRetarget;
 pub use stage_merged::StageMerged;
 
