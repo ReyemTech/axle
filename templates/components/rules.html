@@ -1,5 +1,5 @@
 {#- The live repo-local rules a pending `extension_enable` change moves, each with its text
-    now and after approval (`settings::RuleChange`). Import with
+    as last approved and as proposed (`settings::RuleChange`). Import with
     {% import "components/rules.html" as rules %} and call with
     {% call rules::changes(list) %}{% endcall %}. The text comes from the repo file, so the
     frame line says so; askama escapes it. Nothing renders for an empty list. -#}
@@ -22,8 +22,8 @@
   <div class="rule-change" data-rule="{{ r.name }}" data-rule-change="{{ r.change }}">
     <p><code>{{ r.name }}</code>: {{ r.words }}</p>
     <div class="rule-sides">
-      {% call side("Live now", r.before) %}{% endcall %}
-      {% call side("After approval", r.after) %}{% endcall %}
+      {% call side("Last approved", r.before) %}{% endcall %}
+      {% call side("Proposed", r.after) %}{% endcall %}
     </div>
   </div>
   {% endfor %}

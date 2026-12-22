@@ -254,7 +254,7 @@ pub struct RuleChange {
     pub change: &'static str,
     /// What approving does to it, in words.
     pub words: &'static str,
-    /// The rule as it acts now, and as it would after approval.
+    /// The rule as last approved into the live list, and as this change would approve it.
     pub before: RuleSide,
     pub after: RuleSide,
 }
@@ -302,7 +302,7 @@ pub(super) fn rule_changes(
     let side = |name: &str, sum: Option<&Value>| match sum {
         None => RuleSide {
             text: None,
-            note: "Not live: it does not act.",
+            note: "Not in the live list.",
         },
         Some(sum) => RuleSide {
             text: parsed
@@ -332,7 +332,7 @@ pub(super) fn rule_changes(
                 (_, false) => ("removed", "Leaves live: approving stops it acting."),
                 _ => (
                     "changed",
-                    "Edited: approving lets the new text act in place of the live one.",
+                    "Edited: until you approve it only records (shadow); approving lets the new text act.",
                 ),
             };
             RuleChange {

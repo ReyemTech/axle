@@ -613,9 +613,9 @@ a change that names it in `[extensions] live` (see
 When a pending extension change moves a live repo-local rule (it adds the rule to
 `[extensions] live`, removes it, or the file edits a live rule's body), the change also shows
 each such rule by name, with what approving does ("Goes live", "Leaves live" or "Edited"), and
-its text **Live now** and **After approval**: its **When** conditions, **Action** and
-**Permissions**, as the file writes them in TOML. A side where the rule does not act says "Not
-live: it does not act." The Registry tab, the Settings page's Config files block and the Needs
+its text **Last approved** and **Proposed**: its **When** conditions, **Action** and
+**Permissions**, as the file writes them in TOML. A side where the rule is not in the live list
+says so. An edited live rule only records (shadow) until you approve its new text. The Registry tab, the Settings page's Config files block and the Needs
 you card all show it.
 
 On the **Health** tab, under its panel, **Auto-merge follow-up guard** lists each project

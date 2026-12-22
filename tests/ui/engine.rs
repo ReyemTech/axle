@@ -2711,7 +2711,7 @@ async fn a_live_rule_change_shows_the_rule_text_before_and_after() {
             .await;
         assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
     };
-    // Each surface's rule changes: `name change | Live now ... | After approval ...`.
+    // Each surface's rule changes: `name change | Last approved ... | Proposed ...`.
     let shown = async |app: &App, url: &str, scope: &str| -> Vec<String> {
         let page = app.get(url, Some(&cookie)).await;
         page.html()
@@ -2730,8 +2730,8 @@ async fn a_live_rule_change_shows_the_rule_text_before_and_after() {
                     "{} {} | {} | {}",
                     e.value().attr("data-rule").unwrap(),
                     e.value().attr("data-rule-change").unwrap(),
-                    side("Live now"),
-                    side("After approval"),
+                    side("Last approved"),
+                    side("Proposed"),
                 )
             })
             .collect()
@@ -2756,13 +2756,13 @@ async fn a_live_rule_change_shows_the_rule_text_before_and_after() {
         &file("live = [\"local.note\"]", 1, "x"),
     )
     .await;
-    let after = "After approval When { \"change.files\" = { gt = 1 } } \
+    let after = "Proposed When { \"change.files\" = { gt = 1 } } \
                  Action { body = \"x\", kind = \"task.note\" } Permissions \"task.note\"";
     for (url, scope) in &surfaces {
         assert_eq!(
             shown(&app, url, scope).await,
             [format!(
-                "local.note added | Live now Not live: it does not act. | {after}"
+                "local.note added | Last approved Not in the live list. | {after}"
             )],
             "{url}"
         );
@@ -2781,9 +2781,9 @@ async fn a_live_rule_change_shows_the_rule_text_before_and_after() {
         assert_eq!(
             shown(&app, url, scope).await,
             [format!(
-                "local.note changed | {} | After approval When {{ \"change.files\" = {{ gt = 2 }} }} \
+                "local.note changed | {} | Proposed When {{ \"change.files\" = {{ gt = 2 }} }} \
                  Action {{ body = \"<b>y</b>\", kind = \"task.note\" }} Permissions \"task.note\"",
-                after.replace("After approval", "Live now")
+                after.replace("Proposed", "Last approved")
             )],
             "{url}"
         );
@@ -2812,9 +2812,9 @@ async fn a_live_rule_change_shows_the_rule_text_before_and_after() {
     let shown_now = shown(&app, "/ui/engine/registry", "article[id^='pending-']").await;
     assert_eq!(shown_now.len(), 1);
     assert!(
-        shown_now[0].starts_with("local.note removed | Live now When")
+        shown_now[0].starts_with("local.note removed | Last approved When")
             && shown_now[0].contains("gt = 2")
-            && shown_now[0].ends_with("| After approval Not live: it does not act."),
+            && shown_now[0].ends_with("| Proposed Not in the live list."),
         "{shown_now:?}"
     );
 }
