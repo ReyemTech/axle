@@ -2398,16 +2398,27 @@ async fn config_needs(
         let Some((project, key, row)) = pending_row(c, &live) else {
             continue;
         };
-        let (title, anchor) = if c.kind == "lock" {
-            ("Locked settings".to_string(), "config-files".to_string())
+        let (title, href) = if row.registry {
+            (
+                key.to_string(),
+                format!("/ui/engine/registry#pending-{}", c.id),
+            )
+        } else if c.kind == "lock" {
+            (
+                "Locked settings".to_string(),
+                format!("{}#config-files", settings(project)),
+            )
         } else {
-            (key.to_string(), format!("setting-{key}"))
+            (
+                key.to_string(),
+                format!("{}#setting-{key}", settings(project)),
+            )
         };
         cards.push(card(
             Need::ConfigChange,
             project,
             title,
-            format!("{}#{anchor}", settings(project)),
+            href,
             c.created_at,
             c.id,
             ConfigCard::Change(row, key.to_string()),

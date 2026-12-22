@@ -65,6 +65,8 @@ pub(super) struct PendingRow {
     pub permissions: Vec<String>,
     /// [`reviewed_entries`] when the page was rendered; approval refuses a change since.
     pub reviewed: String,
+    /// The live repo-local rules an extension change moves, with their text.
+    pub rules: Vec<super::settings::RuleChange>,
 }
 
 #[derive(Template)]
@@ -300,10 +302,16 @@ pub(super) async fn section(state: &AppState, session: &SessionCtx, q: Filter) -
             }
         }
     }
+    // The applied repo files hold the rules' text; read (cached) only for an extension change.
+    let live = if open.iter().any(|c| c.kind == "extension_enable") {
+        state.store.live_config_snapshots().await?
+    } else {
+        Vec::new()
+    };
     let pending = open
         .into_iter()
         .filter(is_registry_config_change)
-        .map(|change| pending_row(change, &pending_registries))
+        .map(|change| pending_row(change, &pending_registries, &live))
         .collect();
     Ok(RegistrySection {
         csrf: session.csrf.clone(),
@@ -533,8 +541,10 @@ fn reviewed_entries(
 fn pending_row(
     change: PendingChange,
     registries: &[crate::service::registry::RegistryView],
+    live: &[crate::store::ConfigSnapshot],
 ) -> PendingRow {
     let reviewed = reviewed_entries(&change, registries);
+    let rules = super::settings::rule_changes(&change, live);
     let permissions = if change.kind == "extension_enable" {
         change
             .to_value
@@ -581,6 +591,7 @@ fn pending_row(
             .unwrap_or_else(|| "(none)".into()),
         permissions,
         reviewed,
+        rules,
     }
 }
 

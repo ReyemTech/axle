@@ -234,6 +234,13 @@ async fn attempt(
         .and_then(|p| p.get("extensions"))
         .cloned()
         .unwrap_or_else(|| json!({}));
+    // The rules the applied `live_rules` pinned so far, so a held edit still shows their text.
+    let old_rules: Vec<Value> = prev
+        .and_then(|s| s.parsed_json.as_ref())
+        .into_iter()
+        .flat_map(|p| [&p["pinned_rules"], &p["local_rules"]])
+        .flat_map(|v| v.as_array().cloned().unwrap_or_default())
+        .collect();
     let replaces = prev.map(|s| s.id);
     let prev = prev.map(layer_of).unwrap_or_default();
     // (kind, key, from, to) of each change that waits for the owner.
@@ -302,6 +309,7 @@ async fn attempt(
             "extensions": applied_extensions,
             // Repo-local rules apply once merged: a rule acts only while `extensions.live_rules`,
             // which the owner reviews, pins its checksum.
+            "pinned_rules": pinned_rules(&applied_extensions, &old_rules, &parsed.local_rules),
             "local_rules": parsed.local_rules,
         })),
         json!([]),
@@ -337,6 +345,33 @@ pub fn subject_of(subject: &str) -> Option<(Option<ProjectId>, &str)> {
         p => Some(p.parse().ok()?),
     };
     Some((project, key))
+}
+
+/// The text of each local rule `extensions.live_rules` pins, found in `old` (the rules an
+/// earlier snapshot pinned or declared) or `new` (this file's). While an edit to a live rule
+/// waits for the owner, the file's `local_rules` already hold the edited text, so this keeps
+/// the text the owner approved for [`pinned_rule`] to show beside it.
+fn pinned_rules(extensions: &Value, old: &[Value], new: &[Value]) -> Vec<Value> {
+    let pins = extensions["live_rules"].as_object();
+    pins.into_iter()
+        .flatten()
+        .filter_map(|(name, sum)| {
+            new.iter()
+                .chain(old)
+                .find(|r| r["name"] == name.as_str() && r["checksum"] == *sum)
+                .cloned()
+        })
+        .collect()
+}
+
+/// The text of local rule `name` at `checksum` in the applied repo file `parsed`: its
+/// declared rules or the ones the applied `live_rules` pinned. `None`: not recorded (a file
+/// stored before the pinned text was kept).
+pub fn pinned_rule<'a>(parsed: &'a Value, name: &str, checksum: &Value) -> Option<&'a Value> {
+    ["local_rules", "pinned_rules"]
+        .iter()
+        .flat_map(|k| parsed[*k].as_array().into_iter().flatten())
+        .find(|r| r["name"] == name && r["checksum"] == *checksum)
 }
 
 /// The owner's decision on the open pending change `id`: approving writes its value into a

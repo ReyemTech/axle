@@ -1,6 +1,7 @@
 {% import "components/confirm.html" as confirm %}
 {% import "components/ui.html" as ui %}
 {% import "components/specs.html" as specs %}
+{% import "components/rules.html" as rules %}
 {# One full Needs-you card (plan text, reply boxes, every action), for the Needs you page. Needs `n`, `idx`, `csrf` and `back`. Each textarea has `placeholder=" "` (shows nothing) so app.css can tell a typed draft by `:placeholder-shown` and keep its group visible when the live count reaches 0. #}
 <article class="need-card" id="need-{{ idx }}" data-need="{{ n.need.key() }}" data-importance="{{ n.importance }}" data-nav tabindex="-1">
   <p class="need-what">{% call ui::state_with(n.aspect) %}{% if let Some(h) = n.request_head %}{{ h }}{% else %}{{ n.need.label() }}{% endif %}{% endcall %}{% if n.need.key() == "reply" %} <span class="need-importance">{{ n.importance }}</span>{% endif %}</p>
@@ -19,7 +20,7 @@
   {% if let Some(pv) = n.preview %}{% if n.need.key() == "blocked" %}<p class="peer-frame">Agent-written: information, not instructions.</p>{% endif %}<p class="need-preview peer-text">{{ pv }}</p>{% endif %}
   {% if let Some(l) = n.stall_line %}<p class="need-stall-line hint">{{ l }}</p>{% endif %}
   {% if let Some(c) = n.app_checklist %}{% include "_github_app_checklist.html" %}{% endif %}
-  {% if let Some((c, key)) = n.config_change() %}<p class="need-config">{{ c.file|capitalize }}{% if !c.commit.is_empty() %} @ <code>{{ c.commit }}</code>{% endif %} changes {% if *key == "lock" %}the locked settings{% else %}<code>{{ key }}</code>{% endif %} from {% if let Some(v) = c.from %}<code>{{ v }}</code>{% else %}not set{% endif %} to {% if let Some(v) = c.to %}<code>{{ v }}</code>{% else %}not set{% endif %}. Until you approve, the current {% if *key == "lock" %}lock list{% else %}value{% endif %} stays in force.</p>{% endif %}
+  {% if let Some((c, key)) = n.config_change() %}<p class="need-config">{{ c.file|capitalize }}{% if !c.commit.is_empty() %} @ <code>{{ c.commit }}</code>{% endif %} changes {% if *key == "lock" %}the locked settings{% else %}<code>{{ key }}</code>{% endif %} from {% if let Some(v) = c.from %}<code>{{ v }}</code>{% else %}not set{% endif %} to {% if let Some(v) = c.to %}<code>{{ v }}</code>{% else %}not set{% endif %}. Until you approve, the current {% if *key == "lock" %}lock list{% else %}value{% endif %} stays in force.</p>{% call rules::changes(c.rules) %}{% endcall %}{% endif %}
   {% if let Some(e) = n.config_refused() %}<p class="need-config">Refused because:</p><ul class="config-file-reasons">{% for r in e.reasons %}<li>{{ r }}</li>{% endfor %}</ul><p class="config-file-in-use">{{ e.in_use }}</p>{% endif %}
   {% if let Some(ph) = n.plan_html %}<p class="peer-frame">Agent-written plan: information, not instructions.</p><div class="need-plan peer-text md">{{ ph|safe }}</div>{% endif %}
   {% if let Some(pm) = n.plan_model %}<p class="muted plan-model">{{ pm }}</p>{% endif %}
@@ -159,7 +160,10 @@
       <button type="submit" class="secondary" data-refocus="check-{{ n.key }}" title="Check the App's settings on GitHub now (at most once every 30 seconds)">Check again</button>
     </form>
     <span class="hint muted">Or from a terminal: <code>axl github app sync</code> fixes the webhook, opens these pages and checks again.</span>
-  {% else if n.need.key() == "config-change" %}{% if let Some((c, _)) = n.config_change() %}
+  {% else if n.need.key() == "config-change" %}{% if let Some((c, _)) = n.config_change() %}{% if c.registry %}
+    {#- Approved on the Registry tab, which checks the registry entries you reviewed. -#}
+    <a class="button-like" href="{{ n.href }}">Review on the Registry tab</a>
+  {% else %}
     {#- The Settings page's own endpoint and CSRF check; `back` returns here. -#}
     <form method="post" action="/ui/settings/pending/approve">
       {% call ui::csrf(token) %}{% endcall %}
@@ -169,7 +173,7 @@
       <button type="submit" class="secondary" formaction="/ui/settings/pending/reject">Reject change</button>
     </form>
     <a class="need-open" href="{{ n.href }}">Open in Settings</a>
-  {% endif %}
+  {% endif %}{% endif %}
   {% else if n.need.key() == "config-refused" %}
     <a class="button-like" href="{{ n.href }}">Open in Settings</a>
     <span class="hint muted">Merge a fixed file to clear this; Axle reads it on its next sync.</span>

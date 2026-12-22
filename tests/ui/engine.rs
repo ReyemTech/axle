@@ -2662,3 +2662,159 @@ async fn registry_tab_lists_local_rules_with_their_mode_and_open_change() {
         .unwrap();
     assert_eq!(rules[0]["live"], true);
 }
+
+/// A live repo-local rule's pending change shows the rule's text now and after approval, on
+/// the Registry tab, Settings and Needs you: what a body edit changes, and which rules a
+/// `live` list change adds and removes.
+#[tokio::test]
+async fn a_live_rule_change_shows_the_rule_text_before_and_after() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let p = app
+        .agent("github.com/acme/infra", "mac", "claude-code")
+        .await
+        .agent
+        .project_id
+        .unwrap();
+    let csrf = csrf_for(&app, &cookie).await;
+    let (_, cookies) = super::nav::post_cookies(
+        &app,
+        "/ui/scope",
+        &cookie,
+        &form(&csrf, &[("project", &p.to_string())]),
+        "http://localhost/ui/engine/registry",
+    )
+    .await;
+    let cookie = format!("{cookie}; {}", super::nav::scope_pair(&cookies));
+    let file = |live: &str, gt: u32, body: &str| {
+        format!(
+            "version = 1\n[extensions]\nenable = [\"local.note\"]\n{live}\n\
+             [[extension]]\nname = \"local.note\"\nkind = \"rule\"\n\
+             permissions = [\"task.note\"]\nwhen = {{ \"change.files\" = {{ gt = {gt} }} }}\n\
+             action = {{ kind = \"task.note\", body = \"{body}\" }}\n"
+        )
+    };
+    let approve = async |app: &App| {
+        let id = open_change(app, "extension_enable").await;
+        let page = app.get("/ui/engine/registry", Some(&cookie)).await;
+        let token = page.attrs(
+            "form[action='/ui/engine/registry/review-pending'] input[name=reviewed]",
+            "value",
+        )[0]
+        .clone();
+        let body = form(
+            &csrf,
+            &[("id", &id), ("reviewed", &token), ("decision", "approve")],
+        );
+        let done = app
+            .post_form("/ui/engine/registry/review-pending", Some(&cookie), &body)
+            .await;
+        assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    };
+    // Each surface's rule changes: `name change | Live now ... | After approval ...`.
+    let shown = async |app: &App, url: &str, scope: &str| -> Vec<String> {
+        let page = app.get(url, Some(&cookie)).await;
+        page.html()
+            .select(&Selector::parse(&format!("{scope} .rule-change")).unwrap())
+            .map(|e| {
+                let side = |s: &str| {
+                    e.select(&Selector::parse(&format!("[data-side='{s}']")).unwrap())
+                        .flat_map(|d| d.text())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                format!(
+                    "{} {} | {} | {}",
+                    e.value().attr("data-rule").unwrap(),
+                    e.value().attr("data-rule-change").unwrap(),
+                    side("Live now"),
+                    side("After approval"),
+                )
+            })
+            .collect()
+    };
+    let surfaces = [
+        ("/ui/engine/registry".to_string(), "article[id^='pending-']"),
+        (format!("/ui/settings?scope={p}"), "#config-files"),
+        (
+            "/ui/needs".to_string(),
+            "#needs-you .need-card[data-need=config-change]",
+        ),
+    ];
+
+    config_text(&app, Some(p), "r1aaaaaaaa", &file("", 1, "x")).await;
+    approve(&app).await;
+
+    // Going live: added, with its text after approval only.
+    config_text(
+        &app,
+        Some(p),
+        "r2aaaaaaaa",
+        &file("live = [\"local.note\"]", 1, "x"),
+    )
+    .await;
+    let after = "After approval When { \"change.files\" = { gt = 1 } } \
+                 Action { body = \"x\", kind = \"task.note\" } Permissions \"task.note\"";
+    for (url, scope) in &surfaces {
+        assert_eq!(
+            shown(&app, url, scope).await,
+            [format!(
+                "local.note added | Live now Not live: it does not act. | {after}"
+            )],
+            "{url}"
+        );
+    }
+    approve(&app).await;
+
+    // A body edit: the approved text stays visible beside the edited one.
+    config_text(
+        &app,
+        Some(p),
+        "r3aaaaaaaa",
+        &file("live = [\"local.note\"]", 2, "<b>y</b>"),
+    )
+    .await;
+    for (url, scope) in &surfaces {
+        assert_eq!(
+            shown(&app, url, scope).await,
+            [format!(
+                "local.note changed | {} | After approval When {{ \"change.files\" = {{ gt = 2 }} }} \
+                 Action {{ body = \"<b>y</b>\", kind = \"task.note\" }} Permissions \"task.note\"",
+                after.replace("After approval", "Live now")
+            )],
+            "{url}"
+        );
+    }
+    // Escaped, never markup.
+    let page = app.get("/ui/engine/registry", Some(&cookie)).await;
+    assert!(
+        page.body.contains("&#60;b&#62;y&#60;/b&#62;") && !page.body.contains("<b>y"),
+        "{}",
+        page.body
+    );
+    // Needs you sends an extension change to the Registry tab to approve it there.
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    let id = open_change(&app, "extension_enable").await;
+    assert_eq!(
+        page.attrs(
+            "#needs-you .need-card[data-need=config-change] .need-actions a.button-like",
+            "href"
+        ),
+        [format!("/ui/engine/registry#pending-{id}")]
+    );
+    approve(&app).await;
+
+    // Leaving live: removed, with the text it acts by now.
+    config_text(&app, Some(p), "r4aaaaaaaa", &file("", 2, "<b>y</b>")).await;
+    let shown_now = shown(&app, "/ui/engine/registry", "article[id^='pending-']").await;
+    assert_eq!(shown_now.len(), 1);
+    assert!(
+        shown_now[0].starts_with("local.note removed | Live now When")
+            && shown_now[0].contains("gt = 2")
+            && shown_now[0].ends_with("| After approval Not live: it does not act."),
+        "{shown_now:?}"
+    );
+}

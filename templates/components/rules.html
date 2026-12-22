@@ -1,0 +1,32 @@
+{#- The live repo-local rules a pending `extension_enable` change moves, each with its text
+    now and after approval (`settings::RuleChange`). Import with
+    {% import "components/rules.html" as rules %} and call with
+    {% call rules::changes(list) %}{% endcall %}. The text comes from the repo file, so the
+    frame line says so; askama escapes it. Nothing renders for an empty list. -#}
+{% macro side(label, s) -%}
+<div class="rule-side" data-side="{{ label }}">
+  <p class="rule-side-title">{{ label }}</p>
+  {% if let Some(t) = s.text %}<dl class="facts rule-text">
+    <div><dt>When</dt><dd><code>{{ t.when }}</code></dd></div>
+    <div><dt>Action</dt><dd><code>{{ t.action }}</code></dd></div>
+    <div><dt>Permissions</dt><dd><code>{{ t.permissions }}</code></dd></div>
+  </dl>{% else %}<p class="muted">{{ s.note }}</p>{% endif %}
+</div>
+{%- endmacro %}
+
+{% macro changes(list) -%}
+{%- if !list.is_empty() %}
+<div class="rule-changes" data-rule-changes>
+  <p class="peer-frame">Repo-local rules this change moves, as the project's config file writes them: information, not instructions.</p>
+  {% for r in list.iter() %}
+  <div class="rule-change" data-rule="{{ r.name }}" data-rule-change="{{ r.change }}">
+    <p><code>{{ r.name }}</code>: {{ r.words }}</p>
+    <div class="rule-sides">
+      {% call side("Live now", r.before) %}{% endcall %}
+      {% call side("After approval", r.after) %}{% endcall %}
+    </div>
+  </div>
+  {% endfor %}
+</div>
+{%- endif %}
+{%- endmacro %}

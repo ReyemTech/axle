@@ -2061,6 +2061,15 @@ html:not(.js) [data-js-only] { display: none; }
 .setting-pending { margin: 6px 0 0; padding: 6px 8px; background: var(--warn-soft); border: 1px solid var(--warn); border-radius: 4px; font-size: 12.5px; }
 .setting-pending p { margin: 0 0 6px; }
 .setting-pending code { overflow-wrap: anywhere; }
+/* The live repo-local rules a pending extension change moves: now and after approval. */
+.rule-changes { margin: 6px 0; }
+.rule-change { margin: 6px 0 0; padding-top: 6px; border-top: 1px solid var(--rule); }
+.rule-change p { margin: 0 0 4px; }
+.rule-sides { display: grid; grid-template-columns: repeat(auto-fit, minmax(16em, 1fr)); gap: 4px 16px; }
+.rule-side-title { font-size: 12.5px; font-weight: 600; color: var(--muted); }
+.rule-text { margin: 0; }
+.rule-text dt { min-width: 6em; }
+.rule-text code { overflow-wrap: anywhere; }
 .setting-more { font-size: 12.5px; color: var(--muted); }
 .setting-more > summary { cursor: pointer; width: max-content; }
 .setting-overridden-in { font-size: 12.5px; }

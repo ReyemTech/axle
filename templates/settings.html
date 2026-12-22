@@ -1,6 +1,7 @@
 {% extends "components/shell.html" %}
 {% import "components/layout.html" as layout %}
 {% import "components/ui.html" as ui %}
+{% import "components/rules.html" as rules %}
 {% block title %}Settings{% endblock %}
 {% block content %}
 {% call layout::page_head("Settings") %}
@@ -30,7 +31,7 @@
   {% if let Some(token) = shell.csrf %}{% call ui::csrf(token) %}{% endcall %}{% endif %}
   <input type="hidden" name="scope" value="{{ scope }}">
 </form>
-{% if !file_errors.is_empty() || !lock_pending.is_empty() %}
+{% if !file_errors.is_empty() || !lock_pending.is_empty() || !registry_pending.is_empty() %}
 <section class="config-files" id="config-files" aria-label="Config files">
   <h2 class="config-files-title">Config files</h2>
   {% for f in file_errors %}
@@ -48,6 +49,13 @@
     <p><strong>Waiting for you:</strong> {{ c.file }}{% if !c.commit.is_empty() %} @ <code>{{ c.commit }}</code>{% endif %} changes the locked settings from {% if let Some(v) = c.from %}<code>{{ v }}</code>{% else %}none{% endif %} to {% if let Some(v) = c.to %}<code>{{ v }}</code>{% else %}none{% endif %}. Until you approve, the current lock list stays in force.</p>
     {% if shell.csrf.is_some() %}<div class="button-row"><button type="submit" formaction="/ui/settings/pending/approve">Approve change</button><button type="submit" class="secondary" formaction="/ui/settings/pending/reject">Reject change</button></div>{% endif %}
   </form>
+  {% endfor %}
+  {% for c in registry_pending %}
+  <div class="setting-pending" data-pending-change="{{ c.id }}">
+    <p><strong>Waiting for you:</strong> {{ c.file }}{% if !c.commit.is_empty() %} @ <code>{{ c.commit }}</code>{% endif %} changes its registry or extension choices from {% if let Some(v) = c.from %}<code>{{ v }}</code>{% else %}none{% endif %} to {% if let Some(v) = c.to %}<code>{{ v }}</code>{% else %}none{% endif %}. Until you approve, the current choices stay in force.</p>
+    {% call rules::changes(c.rules) %}{% endcall %}
+    <p><a href="/ui/engine/registry#pending-{{ c.id }}">Review it on the Registry tab</a></p>
+  </div>
   {% endfor %}
 </section>
 {% endif %}
