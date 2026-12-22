@@ -7,6 +7,107 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.3.3](https://github.com/ReyemTech/axle/compare/v0.3.2...v0.3.3) - 2026-12-22
+
+### Added
+
+- *(registry)* remote fact providers and remote action handlers
+- support owner-gated repo-local risk presets
+- *(ui)* show a live repo-local rule's text in its pending change
+- *(registry)* let repo-local rules go live through the reviewed config
+- poll registry remote task feeds
+- *(config)* bind the workspace config repo and sync its default branch
+- *(engine)* declarative registry rules and repo-local rules
+- *(ui)* render approved registry links on tasks
+- *(mcp)* proxy approved extension MCP tools
+- *(registry)* review and apply checksum-pinned project packs
+- *(ui)* Needs you cards for pending config changes and refused config files
+- *(ui)* fleet page, run page and Run on fleet
+- *(registry)* add approvals and registry UI controls
+- *(ui)* setting sources, locks, config errors and pending changes
+- *(fleet)* dispatch follow-ups as fleet runs automatically
+- *(fleet)* run queue and node server
+- *(config)* validate config files on server
+- *(registry)* axl registry add|list|refresh|disable|remove with the egress guard
+- *(settings)* workspace and repo config layers with locks
+
+### Fixed
+
+- *(registry)* judge remote actions by status, skip ambiguous fact providers, man pages
+- refuse preset path files during sync
+- preserve local preset detection markers
+- reject malformed local preset markers
+- show local preset approval in settings
+- reject excess local presets before fetch
+- *(ui)* label a pending rule's sides as last approved and proposed
+- *(tasks)* namespace feed item identities
+- continue remote feed reconciliation after errors
+- run remote feeds without GitHub
+- *(engine)* registry rules need and are held to their action's permission; managed labels are not added
+- *(ui)* fall back to registry link names
+- *(config)* keep the sync time on a failed read so the next pass retries
+- *(config)* thread the sync fence through Registry 7's snapshot writes
+- *(config)* validate axle-registry.toml without storing a second snapshot
+- *(config)* fence the snapshot write with the sync lease
+- *(config)* fence config syncs with a lease token
+- *(config)* run one config sync at a time per binding
+- *(config)* sync every scope, apply only the branch head, refuse a stale bind
+- *(engine)* registry rule sends keyed by checksum; a retried note is not doubled
+- *(engine)* a retried registry comment checks for an earlier copy
+- *(engine)* key a registry rule's send by its registry
+- *(engine)* key a registry rule's send by its checksum too
+- *(engine)* refuse fact conditions until registry facts are observed
+- *(engine)* registry rules read no file fields from a cut-short list
+- *(engine)* add registry-rule labels as plain labels
+- *(registry)* refuse a registry review when the live layers changed
+- *(store)* clear the cached config layers after a registry review
+- *(registry)* disable an extension its registry no longer lists
+- *(registry)* keep a subscription another config layer declares
+- *(mcp)* list proxied tools for the project a call resolves to
+- *(registry)* keep an mcp-tool's tool pin on state-only approval writes
+- *(registry)* recheck inherited pack values and load presets only where needed
+- *(registry)* commit settings packs and their history atomically
+- *(ui)* normalize registry review token line endings
+- *(ui)* no node code before axl node ships; poll a run page until its outcome
+- *(registry)* bind config approval to the reviewed entries
+- *(registry)* make #695 build and pass tests
+- *(registry)* apply reviewed config changes atomically
+- *(ui)* order approval snapshots after the one they replace; keep decisions out of section saves
+- *(fleet)* require the owner's push when a PR's fork status is unknown
+- *(fleet)* keep subtask rounds off the fleet and gate node eligibility on version
+- *(fleet)* no lease revival, no GitHub token for an ended run
+- *(fleet)* retry run settlement from the scheduler
+- *(fleet)* keep a follow-up's block, prune per scope, store the log tail
+- *(config)* validate repo files before project registration
+- *(config)* resolve a project file's project from the folder holding .axle
+- *(config)* send project context and honour AXL_SERVER_URL in config validate
+- *(registry)* refuse a refresh whose revision an add changed meanwhile
+- *(registry)* serialize state changes with registry reads on Postgres
+- *(registry)* publish a registry read in one guarded transaction
+- *(registry)* checksum history, a recorded revision, pinned host and race-safe reads
+- *(registry)* change state without touching the commit
+- *(registry)* keep the kill switch across a refresh and kind fields in entries
+- *(wake)* a claimed parent does not make its creator busy for its own steps
+- *(wake)* order release and unblock as the store orders events
+- *(wake)* route an unblocked step to the session that created it
+- *(settings)* give an applied config snapshot one race winner
+- *(settings)* check schedule job references in config files
+- *(ui)* keep acceptance specs inside plan cards
+- *(settings)* apply a held-back workspace file once its binding is trusted
+- *(settings)* write config snapshots and their pending changes atomically
+
+### Other
+
+- *(registry)* satisfy clippy in the registry handler and fact cache
+- Merge pull request #704 from ReyemTech/feat/axl-d79be983-registry-rules
+- rustfmt
+- *(registry)* limit link lookups to approved registries
+- *(registry)* drop the CRLF rewrite the hex review token makes moot
+- Merge pull request #695 from ReyemTech/feat/axl-48819abb-registry-ui
+- Merge pull request #696 from ReyemTech/feat/axl-96c580ce-settings-sources
+- Merge pull request #689 from ReyemTech/feat/axl-19a1fdea-registry-sync
+- *(wake)* read the latest unblock only when a session could be excluded
+
 ## [0.3.2](https://github.com/ReyemTech/axle/compare/v0.3.1...v0.3.2) - 2026-12-21
 
 ### Added
