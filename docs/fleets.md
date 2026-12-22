@@ -6,11 +6,12 @@ runs that match. A node clones the task's GitHub repository, starts the selected
 the task, and reports status and output to Axle. Local projects cannot run on a fleet because
 nodes need to clone the repository from GitHub.
 
-**Node enrollment and fleet execution are not available in this release.** The Fleet page's
-Connect a node section explains that it needs the `axl node` command, which arrives in a later
-release; submitting the form does not issue an enrollment code. The task page cannot queue a
-fleet run yet. The sections below describe the intended pages and flows for once node support
-ships.
+**New node enrollment is not available in this release.** The Fleet page's Connect a node
+section explains that it needs the `axl node` command, which arrives in a later release;
+submitting the form does not issue an enrollment code. If a deployment already has an enrolled
+node, the task page may still queue a run, but this release does not include the node command
+needed to execute it. The sections below describe the intended pages and flows once node
+support ships.
 
 Nodes are designed to use their own signed-in harness accounts and machine environment,
 without sharing an agent's session or credentials. If `AXL_SECRET_KEY` is configured, Axle can
@@ -34,10 +35,11 @@ that machine. The code is designed to work once and expire after 15 minutes. A n
 
 ## Run a task on the fleet
 
-Fleet execution is not available in this release. Once node support ships, the task page's
-**Fleet** panel will let you choose a harness and queue the task with **Run on fleet**. A
-matching node will claim it, clone the repository, and start the harness; the action will open
-the run detail page. The project's `fleet.default_harness` setting selects the initial
+Once node support ships, the task page's **Fleet** panel will let you choose a harness and
+queue the task with **Run on fleet**. A matching node will claim it, clone the repository, and
+start the harness; the action will open the run detail page. Until then, an already enrolled
+node can allow a run to be queued, but a supported node command is not available to execute
+it. The project's `fleet.default_harness` setting selects the initial
 harness.
 
 The panel is designed to explain when a task cannot run, such as when it is already queued or
