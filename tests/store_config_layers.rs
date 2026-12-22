@@ -662,3 +662,116 @@ store_matrix!(
         assert!(store.refused_config_snapshots().await.unwrap().is_empty());
     }
 );
+
+/// Approves the open `extension_enable` change the way the Registry tab does for a file
+/// that names only `local.*` rules: a copy of the live snapshot with the change's value.
+async fn approve_extensions(store: &dyn Store, p: ProjectId) {
+    let open = store.open_pending_changes().await.unwrap();
+    assert_eq!(open.len(), 1, "{open:?}");
+    let change = &open[0];
+    assert_eq!(change.kind, "extension_enable");
+    let live = store.live_config_snapshots().await.unwrap();
+    let prev = live
+        .iter()
+        .find(|s| s.project_id == Some(p.as_uuid()))
+        .unwrap();
+    let mut parsed = prev.parsed_json.clone().unwrap();
+    parsed["extensions"] = change.to_value.clone().unwrap();
+    let review = axle::store::ExtensionConfigReviewWrite {
+        pending_id: change.id,
+        actor: "owner".into(),
+        now: NOW,
+        snapshot: axle::store::ConfigSnapshotWrite {
+            id: uuid::Uuid::now_v7(),
+            project_id: prev.project_id,
+            source_id: prev.source_id,
+            commit_sha: prev.commit_sha.clone(),
+            path: prev.path.clone(),
+            blob_sha: prev.blob_sha.clone(),
+            parsed_json: Some(parsed),
+            errors: json!([]),
+            state: "applied".into(),
+            created_at: prev.created_at + time::Duration::microseconds(1),
+        },
+        approvals: vec![],
+        audits: vec![],
+    };
+    store
+        .approve_extension_config_change(&review, prev.id)
+        .await
+        .unwrap();
+}
+
+/// The `live` flag of each rule `project_rules` hands the engine.
+async fn local_modes(store: &dyn Store, p: ProjectId) -> Vec<(String, bool)> {
+    let rules = axle::service::registry::rules::project_rules(store, p)
+        .await
+        .unwrap();
+    rules
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["name"].as_str().unwrap().to_string(),
+                r["live"].as_bool().unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn local_file(live: bool, body: &str) -> String {
+    format!(
+        "version = 1\n[extensions]\nenable = [\"local.note\"]\n{}\n\
+         [[extension]]\nname = \"local.note\"\nkind = \"rule\"\npermissions = [\"task.note\"]\n\
+         when = {{ \"change.files\" = {{ gt = 1 }} }}\n\
+         action = {{ kind = \"task.note\", body = \"{body}\" }}\n",
+        if live { "live = [\"local.note\"]" } else { "" }
+    )
+}
+
+store_matrix!(
+    a_local_rule_goes_live_only_once_the_owner_approves,
+    |store: Arc<dyn Store>| async move {
+        let s = store.as_ref();
+        let p = project(s).await;
+        let shadow = || vec![("local.note".to_string(), false)];
+        // Enabled, the rule runs in shadow.
+        push(s, Some(p), "c1", &local_file(false, "x"), false).await;
+        approve_extensions(s, p).await;
+        assert_eq!(local_modes(s, p).await, shadow());
+        // A merged `live` edit is a pending change; until it is approved the rule stays shadow.
+        assert_eq!(
+            push(s, Some(p), "c2", &local_file(true, "x"), false).await,
+            Applied::Applied { pending: 1 }
+        );
+        assert_eq!(local_modes(s, p).await, shadow());
+        approve_extensions(s, p).await;
+        assert_eq!(
+            local_modes(s, p).await,
+            vec![("local.note".to_string(), true)]
+        );
+        // An edit to the live rule's body waits for the owner again, and it runs in shadow
+        // meanwhile.
+        assert_eq!(
+            push(s, Some(p), "c3", &local_file(true, "y"), false).await,
+            Applied::Applied { pending: 1 }
+        );
+        assert_eq!(local_modes(s, p).await, shadow());
+        approve_extensions(s, p).await;
+        assert_eq!(
+            local_modes(s, p).await,
+            vec![("local.note".to_string(), true)]
+        );
+        // A `live` name that is not enabled refuses the whole file; the live rule stays live.
+        let bad = local_file(true, "y").replace("enable = [\"local.note\"]", "enable = []");
+        assert!(matches!(
+            push(s, Some(p), "c4", &bad, false).await,
+            Applied::Refused(_)
+        ));
+        assert_eq!(
+            local_modes(s, p).await,
+            vec![("local.note".to_string(), true)]
+        );
+    }
+);

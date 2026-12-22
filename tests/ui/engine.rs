@@ -2569,3 +2569,96 @@ async fn config_review_disables_an_extension_its_registry_no_longer_lists() {
     assert_eq!(approvals.len(), 1, "{approvals:?}");
     assert_eq!(approvals[0].state, "disabled");
 }
+
+#[tokio::test]
+async fn registry_tab_lists_local_rules_with_their_mode_and_open_change() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let p = app
+        .agent("github.com/acme/infra", "mac", "claude-code")
+        .await
+        .agent
+        .project_id
+        .unwrap();
+    let csrf = csrf_for(&app, &cookie).await;
+    let (_, cookies) = super::nav::post_cookies(
+        &app,
+        "/ui/scope",
+        &cookie,
+        &form(&csrf, &[("project", &p.to_string())]),
+        "http://localhost/ui/engine/registry",
+    )
+    .await;
+    let cookie = format!("{cookie}; {}", super::nav::scope_pair(&cookies));
+    let file = |live: &str| {
+        format!(
+            "version = 1\n[extensions]\nenable = [\"local.note\"]\n{live}\n\
+             [[extension]]\nname = \"local.note\"\nkind = \"rule\"\n\
+             permissions = [\"task.note\"]\nwhen = {{ \"change.files\" = {{ gt = 1 }} }}\n\
+             action = {{ kind = \"task.note\", body = \"x\" }}\n"
+        )
+    };
+    async fn approve(app: &App, cookie: &str, csrf: &str) {
+        let id = open_change(app, "extension_enable").await;
+        let page = app.get("/ui/engine/registry", Some(cookie)).await;
+        let token = page.attrs(
+            "form[action='/ui/engine/registry/review-pending'] input[name=reviewed]",
+            "value",
+        )[0]
+        .clone();
+        let body = form(
+            csrf,
+            &[("id", &id), ("reviewed", &token), ("decision", "approve")],
+        );
+        let done = app
+            .post_form("/ui/engine/registry/review-pending", Some(cookie), &body)
+            .await;
+        assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    }
+    let rows = |page: &Page| -> Vec<String> {
+        let sel = Selector::parse("section[aria-labelledby=registry-local] tbody tr").unwrap();
+        page.html()
+            .select(&sel)
+            .map(|r| r.text().collect::<Vec<_>>().join(" "))
+            .collect()
+    };
+    config_text(&app, Some(p), "l1aaaaaaaa", &file("")).await;
+    approve(&app, &cookie, &csrf).await;
+    let page = app.get("/ui/engine/registry", Some(&cookie)).await;
+    let row = rows(&page).join(" | ");
+    assert!(
+        row.contains("local.note") && row.contains("shadow"),
+        "{row}"
+    );
+
+    // The `live` edit is open: the rule is still shadow and links to the change.
+    config_text(
+        &app,
+        Some(p),
+        "l2aaaaaaaa",
+        &file("live = [\"local.note\"]"),
+    )
+    .await;
+    let id = open_change(&app, "extension_enable").await;
+    let page = app.get("/ui/engine/registry", Some(&cookie)).await;
+    assert!(rows(&page).join(" | ").contains("shadow"));
+    assert_eq!(
+        page.attrs("a[href^='#pending-']", "href"),
+        vec![format!("#pending-{id}")]
+    );
+    assert_eq!(
+        page.attrs(&format!("article[id='pending-{id}']"), "id")
+            .len(),
+        1
+    );
+
+    // Approved on the Registry tab, it acts.
+    approve(&app, &cookie, &csrf).await;
+    let page = app.get("/ui/engine/registry", Some(&cookie)).await;
+    let row = rows(&page).join(" | ");
+    assert!(row.contains("live: acts"), "{row}");
+    let rules = axle::service::registry::rules::project_rules(&*app.state.store, p)
+        .await
+        .unwrap();
+    assert_eq!(rules[0]["live"], true);
+}

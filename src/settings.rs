@@ -3136,7 +3136,7 @@ pub fn parse_config(file: ConfigFile, text: &str) -> Result<ParsedConfig, Vec<St
             }
             ("extensions", _) => match v.as_table() {
                 Some(t) => {
-                    for key in ["enable", "disable"] {
+                    for key in ["enable", "disable", "live"] {
                         if let Some(values) = t.get(key)
                             && !values
                                 .as_array()
@@ -3163,9 +3163,9 @@ pub fn parse_config(file: ConfigFile, text: &str) -> Result<ParsedConfig, Vec<St
                         errors.push("an extension may not be in both enable and disable".into());
                     }
                     if t.keys()
-                        .any(|k| !["enable", "disable"].contains(&k.as_str()))
+                        .any(|k| !["enable", "disable", "live"].contains(&k.as_str()))
                     {
-                        errors.push("extensions may contain only enable and disable".into());
+                        errors.push("extensions may contain only enable, disable and live".into());
                     }
                     out.extensions = serde_json::to_value(v).unwrap_or(Value::Null);
                 }
@@ -3176,10 +3176,47 @@ pub fn parse_config(file: ConfigFile, text: &str) -> Result<ParsedConfig, Vec<St
             (other, _) => errors.push(format!("{} may not hold {other:?}", file.path())),
         }
     }
+    live_rules(&mut out, &mut errors);
     if errors.is_empty() {
         Ok(out)
     } else {
         Err(errors)
+    }
+}
+
+/// Checks `[extensions] live`: each name must be enabled and a `local.*` rule this file
+/// declares. It records each live rule's checksum as `extensions.live_rules`, so an edit to
+/// a live rule's body changes the reviewed `extensions` value and waits for the owner too.
+fn live_rules(out: &mut ParsedConfig, errors: &mut Vec<String>) {
+    let names = |key: &str| -> Vec<String> {
+        out.extensions[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    };
+    let (live, enabled) = (names("live"), names("enable"));
+    let mut pinned = Map::new();
+    for name in &live {
+        let rule = out.local_rules.iter().find(|r| r["name"] == name.as_str());
+        if !name.starts_with("local.") || rule.is_none() {
+            errors.push(format!(
+                "extensions.live: {name} is not a local.* rule this file declares; only a \
+                 repo-local rule goes live here (a registry rule goes live by its approval)"
+            ));
+        } else if !enabled.contains(name) {
+            errors.push(format!(
+                "extensions.live: {name} must also be in extensions.enable"
+            ));
+        } else if let Some(r) = rule {
+            pinned.insert(name.clone(), r["checksum"].clone());
+        }
+    }
+    // Only a file that names `live` gets the key, so older files keep their reviewed value.
+    if !live.is_empty() {
+        out.extensions["live_rules"] = Value::Object(pinned);
     }
 }
 

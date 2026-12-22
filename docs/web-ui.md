@@ -604,6 +604,12 @@ apply across projects in the scope; project-file choices apply to that project. 
 change that has no project capable of receiving the requested state remains pending with an
 actionable explanation. See [Extensions and registries](extensions.md).
 
+**Repo-local rules** lists the `local.*` rules of the selected project's `.axle/config.toml`,
+read-only: whether each is enabled, its mode (**shadow: records only** or **live: acts**), and a
+link to the open pending change that would change it. A rule goes live only when you approve
+a change that names it in `[extensions] live` (see
+[Repo-local rules](extensions.md#repo-local-rules)).
+
 On the **Health** tab, under its panel, **Auto-merge follow-up guard** lists each project
 whose auto-merge and [follow-up guard](delivery.md#the-follow-up-guard) are on: the guard's
 mode, the follow-up rate over the last 30 days (follow-ups of merges), the threshold and

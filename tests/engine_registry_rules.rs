@@ -236,6 +236,76 @@ source = "https://api.acme.dev/facts"
     assert!(parse_config(ConfigFile::Workspace, ok).is_err());
 }
 
+/// A repo file with one local rule, `enable` and `live` as given.
+fn local_file(enable: &str, live: &str) -> String {
+    format!(
+        r#"version = 1
+[extensions]
+enable = [{enable}]
+live = [{live}]
+
+[[extension]]
+name = "local.big-pr-note"
+kind = "rule"
+permissions = ["pr.comment"]
+when = {{ "change.files" = {{ gt = 40 }} }}
+action = {{ kind = "pr.comment", body = "Large PR: consider splitting." }}
+"#
+    )
+}
+
+#[test]
+fn a_live_local_rule_must_be_enabled_and_declared() {
+    let ok = parse_config(
+        ConfigFile::Repo,
+        &local_file("\"local.big-pr-note\"", "\"local.big-pr-note\""),
+    )
+    .unwrap();
+    // The live rule's checksum is pinned in the reviewed `extensions` value.
+    assert_eq!(
+        ok.extensions["live_rules"]["local.big-pr-note"],
+        ok.local_rules[0]["checksum"]
+    );
+    // No `live`, no pin: a file from before `live` keeps its reviewed value.
+    let shadow = parse_config(ConfigFile::Repo, &local_file("\"local.big-pr-note\"", "")).unwrap();
+    assert!(shadow.extensions.get("live_rules").is_none());
+
+    let not_enabled = parse_config(ConfigFile::Repo, &local_file("", "\"local.big-pr-note\""))
+        .unwrap_err()
+        .join("; ");
+    assert!(
+        not_enabled.contains("must also be in extensions.enable"),
+        "{not_enabled}"
+    );
+
+    for name in ["acme.lint", "local.undeclared"] {
+        let quoted = format!("\"local.big-pr-note\", \"{name}\"");
+        let err = parse_config(ConfigFile::Repo, &local_file(&quoted, &quoted))
+            .unwrap_err()
+            .join("; ");
+        assert!(
+            err.contains(&format!("{name} is not a local.* rule")),
+            "{err}"
+        );
+    }
+    // The workspace file declares no local rules, so nothing in it can go live.
+    let err = parse_config(
+        ConfigFile::Workspace,
+        "version = 1\n[extensions]\nenable = [\"local.x\"]\nlive = [\"local.x\"]\n",
+    )
+    .unwrap_err()
+    .join("; ");
+    assert!(err.contains("local.x is not a local.* rule"), "{err}");
+    // `live_rules` is Axle's own record, never the file's.
+    let err = parse_config(
+        ConfigFile::Repo,
+        "version = 1\n[extensions]\nlive_rules = {}\n",
+    )
+    .unwrap_err()
+    .join("; ");
+    assert!(err.contains("only enable, disable and live"), "{err}");
+}
+
 fn context<'a>(delivery: &'a DeliveryContext, extensions: &'a Extensions) -> RuleContext<'a> {
     RuleContext {
         task: Some(TaskLink {
