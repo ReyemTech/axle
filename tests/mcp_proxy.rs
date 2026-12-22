@@ -126,12 +126,19 @@ async fn serve_fake(fake: Fake) -> (String, Arc<Mutex<Vec<HeaderMap>>>) {
 type Client = RunningService<RoleClient, ClientConfig>;
 
 async fn agent(base: &str, token: &str, project: &str) -> Client {
+    agent_in(base, token, project, None).await
+}
+
+/// A client for `project`, reporting `folder` (`X-Axl-Folder`) when given.
+async fn agent_in(base: &str, token: &str, project: &str, folder: Option<&str>) -> Client {
     let headers = [
-        ("x-axl-project", project),
-        ("x-axl-host", "mac"),
-        ("x-axl-harness", "claude-code"),
+        ("x-axl-project", Some(project)),
+        ("x-axl-host", Some("mac")),
+        ("x-axl-harness", Some("claude-code")),
+        ("x-axl-folder", folder),
     ]
     .into_iter()
+    .filter_map(|(k, v)| v.map(|v| (k, v)))
     .map(|(k, v)| (k.parse().unwrap(), v.parse().unwrap()))
     .collect();
     let transport = StreamableHttpClientTransport::from_config(
@@ -257,22 +264,21 @@ store_matrix!(
             .unwrap()
             .id
             .as_uuid();
-        let approval =
-            |mode: &str, state: &str, tools_hash: Option<String>| ExtensionApprovalWrite {
-                project_id: project,
-                registry_id: registry.id,
-                name: "acme.tools".into(),
-                version: "1.0.0".into(),
-                checksum: entries[0].checksum.clone(),
-                permissions: json!(["net:mcp.acme.dev"]),
-                mode: mode.into(),
-                state: state.into(),
-                now,
-                tools_hash,
-            };
+        let approval = |mode: &str, state: &str, clears_pin: bool| ExtensionApprovalWrite {
+            project_id: project,
+            registry_id: registry.id,
+            name: "acme.tools".into(),
+            version: "1.0.0".into(),
+            checksum: entries[0].checksum.clone(),
+            permissions: json!(["net:mcp.acme.dev"]),
+            mode: mode.into(),
+            state: state.into(),
+            now,
+            clears_pin,
+        };
         // The Registry tab approves in shadow mode; that serves the tools.
         store
-            .put_extension_approval(&approval("shadow", "enabled", None))
+            .put_extension_approval(&approval("shadow", "enabled", true))
             .await
             .unwrap();
 
@@ -281,7 +287,7 @@ store_matrix!(
             .put_extension_approval(&ExtensionApprovalWrite {
                 name: "acme.tools_x".into(),
                 checksum: entries[1].checksum.clone(),
-                ..approval("shadow", "enabled", None)
+                ..approval("shadow", "enabled", true)
             })
             .await
             .unwrap();
@@ -346,15 +352,14 @@ store_matrix!(
         assert!(err);
 
         // The kill switch stops the next call; turning it back on serves again.
-        let pinned = a.tools_hash.clone();
         store
-            .put_extension_approval(&approval("live", "disabled", pinned.clone()))
+            .put_extension_approval(&approval("live", "disabled", false))
             .await
             .unwrap();
         let (err, _) = call(&me, "hi").await;
         assert!(err);
         store
-            .put_extension_approval(&approval("live", "enabled", pinned.clone()))
+            .put_extension_approval(&approval("live", "enabled", false))
             .await
             .unwrap();
         assert!(!call(&me, "hi").await.0);
@@ -375,7 +380,7 @@ store_matrix!(
             "stopped"
         );
         store
-            .put_extension_approval(&approval("live", "enabled", pinned))
+            .put_extension_approval(&approval("live", "enabled", false))
             .await
             .unwrap();
         assert!(call(&me, "hi").await.0);
@@ -390,7 +395,7 @@ store_matrix!(
 
         // A new approval pins the new list.
         store
-            .put_extension_approval(&approval("live", "enabled", None))
+            .put_extension_approval(&approval("live", "enabled", true))
             .await
             .unwrap();
         assert!(!call(&me, "hi").await.0);

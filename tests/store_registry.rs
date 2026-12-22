@@ -103,7 +103,7 @@ store_matrix!(
                 mode: "shadow".into(),
                 state: "approved".into(),
                 now,
-                tools_hash: None,
+                clears_pin: true,
             })
             .await
             .unwrap();
@@ -426,7 +426,7 @@ store_matrix!(
             version: "1.0.0".into(),
             checksum: "sha256:abc".into(),
         };
-        let approve = |tools_hash: Option<String>, state: &str| ExtensionApprovalWrite {
+        let approve = |clears_pin: bool, state: &str| ExtensionApprovalWrite {
             project_id: key.project_id,
             registry_id: key.registry_id,
             name: key.name.clone(),
@@ -436,7 +436,7 @@ store_matrix!(
             mode: "live".into(),
             state: state.into(),
             now,
-            tools_hash,
+            clears_pin,
         };
         // Not approved: nothing to pin.
         assert_eq!(
@@ -444,7 +444,7 @@ store_matrix!(
             None
         );
         store
-            .put_extension_approval(&approve(None, "enabled"))
+            .put_extension_approval(&approve(true, "enabled"))
             .await
             .unwrap();
         let other = ExtensionKey {
@@ -473,6 +473,19 @@ store_matrix!(
         );
         let got = store.extension_approvals(key.project_id).await.unwrap();
         assert_eq!(got[0].tools_hash.as_deref(), Some("h1"));
+        // State-only writes (the switch, a config enable or disable) keep the stored pin,
+        // even one made after they read the approval.
+        for state in ["disabled", "enabled"] {
+            store
+                .put_extension_approval(&approve(false, state))
+                .await
+                .unwrap();
+            let got = store.extension_approvals(key.project_id).await.unwrap();
+            assert_eq!(
+                (got[0].state.as_str(), got[0].tools_hash.as_deref()),
+                (state, Some("h1"))
+            );
+        }
         assert_eq!(
             store
                 .pin_extension_tools(&key, "h2", now)
@@ -493,7 +506,7 @@ store_matrix!(
         );
         // A switch that keeps the pin does not accept the new list.
         store
-            .put_extension_approval(&approve(Some("h1".into()), "enabled"))
+            .put_extension_approval(&approve(false, "enabled"))
             .await
             .unwrap();
         assert_eq!(
@@ -506,7 +519,7 @@ store_matrix!(
         );
         // A new approval clears the pin.
         store
-            .put_extension_approval(&approve(None, "enabled"))
+            .put_extension_approval(&approve(true, "enabled"))
             .await
             .unwrap();
         assert_eq!(

@@ -312,6 +312,8 @@ impl RegistryService {
                     mode: "live".into(),
                     state: "enabled".into(),
                     now: self.clock.now(),
+                    // Applying a pack is not a new approval.
+                    clears_pin: false,
                 })
                 .await?;
         } else {

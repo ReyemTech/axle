@@ -700,7 +700,7 @@ async fn apply_extension_config_change_atomic(
                         mode: old.mode.clone(),
                         state: "disabled".into(),
                         now,
-                        tools_hash: old.tools_hash.clone(),
+                        clears_pin: false,
                     });
                     audit_writes.push(ExtensionAuditWrite {
                         id: Uuid::now_v7(),
@@ -737,7 +737,7 @@ async fn apply_extension_config_change_atomic(
                 state: "enabled".into(),
                 now,
                 // A file enables, it never approves: an existing pin is kept.
-                tools_hash: old.and_then(|approval| approval.tools_hash.clone()),
+                clears_pin: false,
             });
             audit_writes.push(ExtensionAuditWrite {
                 id: Uuid::now_v7(),

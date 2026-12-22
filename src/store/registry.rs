@@ -106,9 +106,10 @@ pub struct ExtensionApprovalWrite {
     pub mode: String,
     pub state: String,
     pub now: OffsetDateTime,
-    /// The pinned tool-list hash of an `mcp-tool` extension: `None` on a new approval
-    /// (pinned at the next connect); kept as it was by a state change.
-    pub tools_hash: Option<String>,
+    /// An approval (true) clears an `mcp-tool`'s tool-list pin, so the next read pins anew;
+    /// a state change (false) keeps the pin as stored, in the same statement, so it never
+    /// overwrites a pin made meanwhile.
+    pub clears_pin: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -620,7 +620,7 @@ impl RegistryService {
                 state: "enabled".into(),
                 now: self.clock.now(),
                 // An approval re-pins: an `mcp-tool`'s tool list is hashed at its next connect.
-                tools_hash: None,
+                clears_pin: true,
             })
             .await?;
         self.audit_action(
@@ -679,7 +679,7 @@ impl RegistryService {
                 state: state.into(),
                 now: self.clock.now(),
                 // The switch never re-pins: a stopped `mcp-tool` needs a new approval.
-                tools_hash: old.tools_hash,
+                clears_pin: false,
             })
             .await?;
         self.audit_action(

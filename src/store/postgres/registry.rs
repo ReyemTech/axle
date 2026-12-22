@@ -247,8 +247,8 @@ impl PostgresStore {
                 .bind(snapshot.id).bind(&snapshot.path).bind(blob).execute(&mut *tx).await?;
         }
         for approval in &review.approvals {
-            sqlx::query("INSERT INTO extension_approvals(scope_id,project_id,registry_id,name,version,checksum,permissions,mode,state,created_at,updated_at,tools_hash) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$9,$10) ON CONFLICT(scope_id,project_id,registry_id,name,version) DO UPDATE SET checksum=excluded.checksum,permissions=excluded.permissions,mode=excluded.mode,state=excluded.state,updated_at=excluded.updated_at,tools_hash=excluded.tools_hash")
-                .bind(approval.project_id).bind(approval.registry_id).bind(&approval.name).bind(&approval.version).bind(&approval.checksum).bind(&approval.permissions).bind(&approval.mode).bind(&approval.state).bind(review.now).bind(&approval.tools_hash).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO extension_approvals(scope_id,project_id,registry_id,name,version,checksum,permissions,mode,state,created_at,updated_at) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$9) ON CONFLICT(scope_id,project_id,registry_id,name,version) DO UPDATE SET checksum=excluded.checksum,permissions=excluded.permissions,mode=excluded.mode,state=excluded.state,updated_at=excluded.updated_at,tools_hash=CASE WHEN $10 THEN NULL ELSE extension_approvals.tools_hash END")
+                .bind(approval.project_id).bind(approval.registry_id).bind(&approval.name).bind(&approval.version).bind(&approval.checksum).bind(&approval.permissions).bind(&approval.mode).bind(&approval.state).bind(review.now).bind(approval.clears_pin).execute(&mut *tx).await?;
         }
         for audit in &review.audits {
             sqlx::query("INSERT INTO extension_audit(scope_id,id,project_id,registry_id,extension_name,action,outcome,actor,created_at) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$8)")
@@ -488,7 +488,7 @@ impl PostgresStore {
         x: &ExtensionApprovalWrite,
     ) -> StoreResult<()> {
         let mut tx = self.db.write().await?;
-        sqlx::query("INSERT INTO extension_approvals(scope_id,project_id,registry_id,name,version,checksum,permissions,mode,state,created_at,updated_at,tools_hash) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$9,$10) ON CONFLICT(scope_id,project_id,registry_id,name,version) DO UPDATE SET checksum=excluded.checksum,permissions=excluded.permissions,mode=excluded.mode,state=excluded.state,updated_at=excluded.updated_at,tools_hash=excluded.tools_hash").bind(x.project_id).bind(x.registry_id).bind(&x.name).bind(&x.version).bind(&x.checksum).bind(&x.permissions).bind(&x.mode).bind(&x.state).bind(x.now).bind(&x.tools_hash).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO extension_approvals(scope_id,project_id,registry_id,name,version,checksum,permissions,mode,state,created_at,updated_at) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$9) ON CONFLICT(scope_id,project_id,registry_id,name,version) DO UPDATE SET checksum=excluded.checksum,permissions=excluded.permissions,mode=excluded.mode,state=excluded.state,updated_at=excluded.updated_at,tools_hash=CASE WHEN $10 THEN NULL ELSE extension_approvals.tools_hash END").bind(x.project_id).bind(x.registry_id).bind(&x.name).bind(&x.version).bind(&x.checksum).bind(&x.permissions).bind(&x.mode).bind(&x.state).bind(x.now).bind(x.clears_pin).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
     }

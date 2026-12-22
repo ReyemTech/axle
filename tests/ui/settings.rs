@@ -3048,6 +3048,7 @@ async fn registry_preset_is_offered_and_selected_only_in_its_project() {
             mode: "live".into(),
             state: "enabled".into(),
             now: app.state.clock.now(),
+            clears_pin: true,
         })
         .await
         .unwrap();
