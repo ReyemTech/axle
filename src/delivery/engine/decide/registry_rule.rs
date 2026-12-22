@@ -351,6 +351,7 @@ impl Rule for RegistryRule {
             if conditions.iter().all(|c| holds(s, c)) {
                 matched.push(json!({
                     "name": r["name"],
+                    "registry": r["registry"],
                     "version": r["version"],
                     "checksum": r["checksum"],
                     "mode": if r["live"].as_bool() == Some(true) { "live" } else { "shadow" },

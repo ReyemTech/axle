@@ -3,7 +3,7 @@
 //!
 //! It runs inside the executor's live path (the outer send is claimed in the ledger, and the
 //! write client spends the engine's GitHub budget). Each live entry also claims its own send
-//! (`engine_sends`, keyed by PR, head, extension, version and checksum), so one entry's failure never
+//! (`engine_sends`, keyed by PR, head, registry, extension and version), so one entry's failure never
 //! repeats another's comment when the decision is retried. A `shadow` entry is recorded in
 //! the decision's detail and never performed.
 
@@ -118,10 +118,10 @@ impl ActionHandler for RegistryHandler {
         for e in entries.iter().filter(|e| e["mode"] == "live") {
             let name = e["name"].as_str().unwrap_or_default();
             let version = e["version"].as_str().unwrap_or_default();
-            // The checksum tells apart same-named rules of two registries.
-            let checksum = e["checksum"].as_str().unwrap_or_default();
+            // Two registries may hold a rule of the same name and version.
+            let registry = e["registry"].as_str().unwrap_or_default();
             let send_key = format!(
-                "registry:{}/{}#{}@{}:{name}@{version}:{checksum}",
+                "registry:{}/{}#{}@{}:{registry}:{name}@{version}",
                 target.key.host, target.key.repo_path, target.key.number, target.head_sha
             );
             let now = self.clock.now();

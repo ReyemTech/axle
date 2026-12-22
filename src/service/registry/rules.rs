@@ -20,6 +20,7 @@ pub async fn project_rules(store: &dyn Store, project: ProjectId) -> StoreResult
         .map(|(e, a)| {
             json!({
                 "name": e.name,
+                "registry": a.registry_id,
                 "version": e.version,
                 "checksum": e.checksum,
                 "live": a.mode == "live",
@@ -45,6 +46,7 @@ pub async fn project_rules(store: &dyn Store, project: ProjectId) -> StoreResult
             };
             rules.push(json!({
                 "name": name,
+                "registry": "local",
                 "version": "local",
                 "checksum": r["checksum"],
                 // A repo file is written in pull requests: its rules never act.
