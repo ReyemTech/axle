@@ -45,12 +45,16 @@ SLOW='(binary(=server) & test(=leader_lease::postgres::two_replicas_share_the_re
 NOPG="(test(/::postgres\$/)) | (kind(test) & test(/^[^:]+::postgres::/)) | (test(/^pg_[^:]*::/)) | $SLOW"
 UNIT='kind(lib) | kind(bin)'
 # A pull request that falls back to everything, without and with the Postgres variants.
-ALL=(code=true "filter=all() - ($NOPG)" tests=all units=all pg=false 'shards=[1,2,3,4]' helm=true docker=true)
-ALL_PG=(code=true "filter=all() - ($SLOW)" tests=all units=all pg=true 'shards=[1,2,3,4]' helm=true docker=true)
-NONE=(code=false filter= tests= units= pg=false 'shards=[]' helm=false docker=false)
+ALL=(code=true "filter=all() - ($NOPG)" tests=all units=all pg=false 'shards=[1,2,3,4]' helm=true docker=true site=true)
+ALL_PG=(code=true "filter=all() - ($SLOW)" tests=all units=all pg=true 'shards=[1,2,3,4]' helm=true docker=true site=true)
+NONE=(code=false filter= tests= units= pg=false 'shards=[]' helm=false docker=false site=false)
 
 # Docs only: nothing runs, and ci-ok still passes.
-check "docs only" "${NONE[@]}" -- README.md docs/releasing.md CONTRIBUTING.md
+check "markdown only" "${NONE[@]}" -- README.md CONTRIBUTING.md
+check "docs only" code=false 'shards=[]' helm=false docker=false site=true -- README.md docs/releasing.md
+check "docs site only" code=false 'shards=[]' helm=false docker=false site=true -- \
+  site/astro.config.mjs site/package-lock.json .github/workflows/docs.yml
+check "site assets from static" site=true -- static/fonts/manrope-latin.woff2
 check "license and templates" "${NONE[@]}" -- LICENSE .github/ISSUE_TEMPLATE/bug.md \
   .github/pull_request_template.md
 check "nested markdown" "${NONE[@]}" -- deploy/README.md scripts/README.md
@@ -175,7 +179,7 @@ check "unmapped first, mapped after" "${ALL[@]}" -- src/cli/mod.rs src/service/t
 
 # --all ignores stdin and runs everything, Postgres and the slow tests included.
 got=$(echo docs/x.md | bash "$script" --all | paste -sd ';' -)
-want_all='code=true;filter=all();tests=all;units=all;pg=true;shards=[1,2,3,4];helm=true;docker=true'
+want_all='code=true;filter=all();tests=all;units=all;pg=true;shards=[1,2,3,4];helm=true;docker=true;site=true'
 if [[ $got == "$want_all" ]]; then
   echo "ok   --all"
 else
