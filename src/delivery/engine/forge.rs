@@ -90,6 +90,8 @@ pub enum ObserveError {
     Transient(String),
     #[error("the forge's answer could not be decoded")]
     Decode,
+    #[error("the forge path is not a directory")]
+    NotDirectory,
     /// The chosen credential could not be used (see `CredentialError::class`).
     #[error("{message}")]
     Credential {
@@ -133,6 +135,7 @@ impl ObserveError {
             Self::Query { .. } => "query",
             Self::Transient(_) => "transient",
             Self::Decode => "decode",
+            Self::NotDirectory => "not_directory",
             Self::Credential { class, .. } => class,
         }
     }
@@ -342,6 +345,7 @@ mod tests {
             ),
             (ObserveError::Transient("reset".into()), "transient", false),
             (ObserveError::Decode, "decode", false),
+            (ObserveError::NotDirectory, "not_directory", false),
             (
                 ObserveError::Credential {
                     class: "key_mismatch",

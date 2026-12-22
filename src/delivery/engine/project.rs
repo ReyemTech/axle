@@ -376,7 +376,9 @@ impl Projector {
                     d.set_health(&p, HealthState::NoAccess, None).await?;
                 }
             }
-            Some(ObserveError::Query { .. } | ObserveError::Decode) => {}
+            Some(
+                ObserveError::Query { .. } | ObserveError::Decode | ObserveError::NotDirectory,
+            ) => {}
         }
         Ok(())
     }

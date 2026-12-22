@@ -296,6 +296,16 @@ impl ConfigSyncService {
                         size: None,
                     }]
                 }
+                // A regular file at `.axle/presets` is returned as a Contents object rather
+                // than a directory array. Refuse that path shape as preset content.
+                Err(ObserveError::NotDirectory) => {
+                    vec![crate::delivery::github::registry::TreeEntry {
+                        path: ".axle/presets/_invalid.toml".into(),
+                        kind: "file".into(),
+                        sha: String::new(),
+                        size: None,
+                    }]
+                }
                 Err(e) => return Err(e),
             };
             let mut presets = Vec::new();

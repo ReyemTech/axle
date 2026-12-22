@@ -52,6 +52,19 @@ async fn stub(repo: Shared) -> String {
         if path == ".axle/presets" {
             let commit = q.get("ref").cloned().unwrap_or_default();
             let r = r.lock().unwrap();
+            if let Some(text) = r.files.get(&(commit.clone(), path.clone())) {
+                return Json(json!({
+                    "type": "file",
+                    "sha": format!("{:x}", text.len()),
+                    "encoding": "base64",
+                    "size": text.len(),
+                    "content": base64::Engine::encode(
+                        &base64::engine::general_purpose::STANDARD,
+                        text,
+                    ),
+                }))
+                .into_response();
+            }
             let entries = r.files.iter().filter(|((c, p), _)| {
                 c == &commit && p.starts_with(".axle/presets/") && p.matches('/').count() == 2
             }).map(|((_, path), text)| json!({
@@ -312,6 +325,20 @@ store_matrix!(repo_local_preset_waits_for_owner_approval, |store: Arc<
     let approved = live.parsed_json.unwrap()["local_presets"]["acme"].clone();
     assert_eq!(approved["low"], json!(["docs/**"]));
     assert_eq!(approved["high"], json!(["deploy/**"]));
+    push(&repo, &sha('b'), "version = 1\n", None);
+    repo.lock().unwrap().files.insert(
+        (sha('b'), ".axle/presets".into()),
+        "a regular file, not a directory".into(),
+    );
+    assert_eq!(svc.sync().await.unwrap().outcome, "refused");
+    let live = store
+        .live_config_snapshots()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.path == "axle.toml")
+        .unwrap();
+    assert_eq!(live.commit_sha, sha('f'));
     push(&repo, &sha('d'), "version = 1\n", None);
     repo.lock().unwrap().files.insert(
         (sha('d'), ".axle/presets/acme.toml".into()),

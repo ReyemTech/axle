@@ -206,13 +206,19 @@ pub async fn list_directory(
         path,
         commit
     );
-    let (entries, _) = transport
-        .rest_get_public_bounded::<Vec<TreeEntry>>(
+    let (body, _) = transport
+        .rest_get_public_bounded::<serde_json::Value>(
             repo,
             &url,
             max_entries.saturating_mul(4096).saturating_add(4096),
         )
         .await?;
+    if body.get("type").and_then(serde_json::Value::as_str) == Some("file")
+        && serde_json::from_value::<ContentResponse>(body.clone()).is_ok()
+    {
+        return Err(ObserveError::NotDirectory);
+    }
+    let entries: Vec<TreeEntry> = serde_json::from_value(body).map_err(|_| ObserveError::Decode)?;
     if entries.len() > max_entries {
         return Err(query_error("directory exceeds the entry limit"));
     }
