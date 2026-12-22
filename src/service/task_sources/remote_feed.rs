@@ -1,5 +1,6 @@
 //! Registry-approved remote task feeds.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -259,7 +260,7 @@ impl RemoteFeedSource {
                         ExternalRefDraft {
                             source: binding.source.clone(),
                             host: binding.host.clone(),
-                            external_id: item.id.clone(),
+                            external_id: feed_external_id(checked_url.as_str(), &item.id),
                             canonical_url: item_url,
                             metadata_json: "{}".into(),
                             created_at: now,
@@ -280,6 +281,24 @@ impl RemoteFeedSource {
         }
         Ok(0)
     }
+}
+
+/// External refs are unique by source and host, so include the pinned feed URL in the ID.
+/// Hashing keeps IDs bounded even when an endpoint or feed-local ID is very long.
+fn feed_external_id(endpoint: &str, item_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hash = Sha256::new();
+    hash.update(endpoint.as_bytes());
+    hash.update([0]);
+    hash.update(item_id.as_bytes());
+    let digest = hash.finalize();
+    let mut id = String::with_capacity(5 + digest.len() * 2);
+    id.push_str("feed:");
+    for byte in digest {
+        write!(&mut id, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    id
 }
 
 fn task_title(source: &str) -> String {
@@ -349,5 +368,17 @@ mod tests {
                 ))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn feed_external_ids_include_endpoint_and_are_bounded() {
+        let first = feed_external_id("https://feeds.example.test/one", "item-7");
+        let second = feed_external_id("https://feeds.example.test/two", "item-7");
+        assert_ne!(first, second);
+        assert_eq!(
+            first,
+            feed_external_id("https://feeds.example.test/one", "item-7")
+        );
+        assert_eq!(first.len(), 69);
     }
 }

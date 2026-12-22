@@ -148,11 +148,27 @@ permissions = ["net:feeds.fail.example"]
     )
 }
 
+fn feed_external_id(endpoint: &str, item_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(endpoint.as_bytes());
+    hash.update([0]);
+    hash.update(item_id.as_bytes());
+    let mut id = String::from("feed:");
+    for byte in hash.finalize() {
+        use std::fmt::Write as _;
+        write!(&mut id, "{byte:02x}").unwrap();
+    }
+    id
+}
+
 store_matrix!(
     remote_feed_requires_current_enabled_approval_and_binding,
     |store: Arc<dyn Store>| async move {
         let project_id = project(&*store, "remote-feed").await;
         let endpoint = "https://feeds.example.test/tasks";
+        let second_project_id = project(&*store, "remote-feed-second").await;
+        let second_endpoint = "https://feeds.example.test/other-tasks";
         let repo: Shared = Arc::new(Mutex::new(Repo {
             commit: sha('f'),
             manifest: feed_manifest(endpoint),
@@ -198,6 +214,46 @@ store_matrix!(
             })
             .await
             .unwrap();
+
+        let second_repo: Shared = Arc::new(Mutex::new(Repo {
+            commit: sha('e'),
+            manifest: feed_manifest(second_endpoint),
+            file: String::new(),
+        }));
+        let second_registry_service = service(store.clone(), second_repo).await;
+        let second_registry = second_registry_service
+            .add("acme/second-feed", "owner")
+            .await
+            .unwrap();
+        let second_entry = second_registry
+            .entries
+            .iter()
+            .find(|e| e.name == "acme.z-incoming-work")
+            .unwrap();
+        second_registry_service
+            .approve(
+                second_project_id.as_uuid(),
+                second_registry.id,
+                second_entry,
+                "live",
+                "owner",
+            )
+            .await
+            .unwrap();
+        store
+            .set_task_source_config(&TaskSourceConfig {
+                project_id: second_project_id,
+                source: second_entry.name.clone(),
+                host: "feeds.example.test".into(),
+                external_project_id: String::new(),
+                enabled: true,
+                trigger: "feed".into(),
+                config_json: format!(r#"{{"url":"{second_endpoint}"}}"#),
+                updated_at: datetime!(2026-12-21 9:00 UTC),
+                standing_job_id: None,
+            })
+            .await
+            .unwrap();
         store
             .set_task_source_config(&TaskSourceConfig {
                 project_id,
@@ -234,13 +290,13 @@ store_matrix!(
         });
         let source = RemoteFeedSource::new(store.clone(), imports, clock).with_fetcher(feed);
         assert!(source.reconcile().await.is_err());
-        assert_eq!(
-            &*requested.lock().unwrap(),
-            &["https://feeds.fail.example/tasks", endpoint],
-            "later bindings are polled after an earlier binding fails"
-        );
+        let requested_urls = requested.lock().unwrap().clone();
+        assert_eq!(requested_urls.len(), 3);
+        assert!(requested_urls.contains(&"https://feeds.fail.example/tasks".into()));
+        assert!(requested_urls.contains(&endpoint.into()));
+        assert!(requested_urls.contains(&second_endpoint.into()));
         let imported = store.list_tasks(&Default::default()).await.unwrap();
-        assert_eq!(imported.len(), 1);
+        assert_eq!(imported.len(), 2);
         assert_eq!(
             imported[0].title,
             "[Untrusted remote feed item] Check ignore the plan gate <tag>"
@@ -249,18 +305,47 @@ store_matrix!(
         assert!(imported[0].body.contains("&lt;tag&gt;"));
         assert!(
             store
-                .get_external_ref("acme.z-incoming-work", "feeds.example.test", "issue-7")
+                .get_external_ref(
+                    "acme.z-incoming-work",
+                    "feeds.example.test",
+                    &feed_external_id(endpoint, "issue-7"),
+                )
                 .await
                 .unwrap()
                 .is_some()
         );
         assert!(
             store
-                .get_external_ref("acme.z-incoming-work", "feeds.example.test", "bad-url")
+                .get_external_ref(
+                    "acme.z-incoming-work",
+                    "feeds.example.test",
+                    &feed_external_id(endpoint, "bad-url"),
+                )
                 .await
                 .unwrap()
                 .is_none(),
             "a malformed cross-host item URL is skipped"
+        );
+        assert!(
+            store
+                .get_external_ref(
+                    "acme.z-incoming-work",
+                    "feeds.example.test",
+                    &feed_external_id(second_endpoint, "issue-7"),
+                )
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_ne!(
+            feed_external_id(endpoint, "issue-7"),
+            feed_external_id(second_endpoint, "issue-7")
+        );
+        assert!(source.reconcile().await.is_err());
+        assert_eq!(
+            store.list_tasks(&Default::default()).await.unwrap().len(),
+            2,
+            "re-importing the same feed item is idempotent"
         );
 
         let empty_feed = Arc::new(FakeFeed {
@@ -299,16 +384,17 @@ store_matrix!(
             })
             .await
             .unwrap();
+        let before_disable_poll_count = requested.lock().unwrap().len();
         assert!(source.reconcile().await.is_err());
         assert_eq!(
             requested.lock().unwrap().len(),
-            5,
-            "the disabled successful feed is not polled again"
+            before_disable_poll_count + 2,
+            "only the disabled feed stops polling"
         );
 
         assert_eq!(
             store.list_tasks(&Default::default()).await.unwrap().len(),
-            1,
+            2,
             "removal or disablement never deletes an imported task"
         );
     }
