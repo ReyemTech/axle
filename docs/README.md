@@ -27,6 +27,7 @@ human who runs them.
 - [Bringing a roadmap into Axle](roadmaps.md): import a project's planning files as docs.
 - [Acceptance specs](specs.md): Given/When/Then specs proposed and approved with a plan.
 - [Web UI](web-ui.md): the board, Needs you, plan approval, the inbox and the admin pages.
+- [Fleets](fleets.md): connect nodes, run tasks on them, and inspect run details.
 - [Delivery stages](delivery.md): keep a task on the board until its pull request lands.
 - [Guardrails](guardrails.md): `axl check` runs a repository's `.axle/rules.toml` before a push.
 - [GitHub Issue task sources](task-sources.md): turn a repository's issues or a registry feed into tasks.

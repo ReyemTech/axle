@@ -151,9 +151,9 @@ agent claims that task it moves to **planning** and the agent must submit a plan
 - Prefer to do it by hand? Create a token with `axl token create` ([CLI reference](cli.md#server-and-tokens)) and register the bridge
   yourself: see "Manual setup" in each harness guide ([Claude Code](harnesses/claude-code.md#manual-setup)).
 - Learn the model: [concepts](concepts.md).
-- Let a machine work tasks with nobody at its terminal: once the `axl node` command ships,
-  enroll it as a fleet node from **Fleet › Connect a node** in the web UI, then press **Run
-  on fleet** on a task. See [Fleets](fleets.md).
+- New fleet node enrollment is not available in this release: the Fleet page explains that
+  the `axl node` command is still needed. Existing nodes may allow runs to be queued, but the
+  command needed to execute them is not available. See [Fleets](fleets.md) for details.
 - Run it for a team of machines: [Docker](deploy/docker.md) or
   [Kubernetes](deploy/kubernetes.md), with [UI sign-in](configuration.md#ui-sign-in).
 - Look up a tool: [MCP tools](mcp-tools.md).
