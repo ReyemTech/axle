@@ -351,6 +351,35 @@ store_matrix!(
         let (err, _) = call(&other, "hi").await;
         assert!(err);
 
+        // A folder's local project that now reports a git remote: listing finds the local
+        // project, as a call resolves it, not the remote's key.
+        const FOLDER: &str = "0123456789abcdef";
+        let local = agent_in(&base, &token, "local/mac/proxy", Some(FOLDER)).await;
+        local
+            .call_tool(CallToolRequestParams::new("whoami"))
+            .await
+            .unwrap();
+        let local_id = store
+            .list_projects()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.key == "local/mac/proxy")
+            .unwrap()
+            .id
+            .as_uuid();
+        store
+            .put_extension_approval(&ExtensionApprovalWrite {
+                project_id: local_id,
+                ..approval("shadow", "enabled", true)
+            })
+            .await
+            .unwrap();
+        let adopted = agent_in(&base, &token, "github.com/reyemtech/adopted", Some(FOLDER)).await;
+        assert!(names(&adopted).await.contains(&TOOL.to_string()));
+        let (err, text) = call(&adopted, "hi").await;
+        assert!(!err, "{text}");
+
         // The kill switch stops the next call; turning it back on serves again.
         store
             .put_extension_approval(&approval("live", "disabled", false))

@@ -210,20 +210,26 @@ impl ServerHandler for AxleMcp {
 
 impl AxleMcp {
     /// The caller's project's proxied extension tools, descriptions framed as information.
-    /// The project is only looked up (`X-Axl-Project`), never created: listing enrols
-    /// nothing. None when it is unknown: the core list still answers.
+    /// The project is found as a call resolves it (a folder's local project first, then the
+    /// key) but never created: listing enrols nothing. None when it is unknown: the core
+    /// list still answers.
     async fn proxied_tools(
         &self,
         context: &rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Vec<Tool> {
-        let Some(key) = context
-            .extensions
-            .get::<Parts>()
-            .and_then(|parts| header(&parts.headers, PROJECT_HEADER))
-        else {
+        let Some(parts) = context.extensions.get::<Parts>() else {
             return Vec::new();
         };
-        let Ok(Some(project)) = self.state.store.get_project_by_key(&key).await else {
+        let get = |name: &str| header(&parts.headers, name);
+        let host = get(HOST_HEADER).unwrap_or_else(|| UNKNOWN.to_string());
+        let found = IdentityService::find_project(
+            &*self.state.store,
+            get(PROJECT_HEADER).as_deref(),
+            get(FOLDER_HEADER).as_deref(),
+            &host,
+        )
+        .await;
+        let Ok(Some(project)) = found else {
             return Vec::new();
         };
         let mut tools = Vec::new();
