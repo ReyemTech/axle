@@ -2,6 +2,73 @@
 
 use super::*;
 
+#[tokio::test]
+async fn approved_registry_links_render_as_safe_task_and_pr_links() {
+    use axle::store::{ConfigSnapshotWrite, ExtensionApprovalWrite, ExtensionRegistryWrite};
+    let app = app().await;
+    let cookie = app.login().await;
+    let agent = app.agent(INFRA, "mac", "claude-code").await;
+    let task = app.task(&agent, "Extension links", None).await;
+    let project = agent.agent.project_id.unwrap();
+    let registry = uuid::Uuid::new_v4();
+    let commit = "b".repeat(40);
+    app.state
+        .store
+        .put_extension_registry(&ExtensionRegistryWrite {
+            id: registry,
+            forge: "github".into(),
+            host: "github.com".into(),
+            repo: "acme/links".into(),
+            commit_sha: Some(commit.clone()),
+            rev: None,
+            state: "active".into(),
+            now: app.state.clock.now(),
+        })
+        .await
+        .unwrap();
+    app.state.store.put_config_snapshot(&ConfigSnapshotWrite {
+        id: uuid::Uuid::new_v4(), project_id: None, source_id: Some(registry),
+        commit_sha: commit, path: "axle-registry.toml".into(), blob_sha: None,
+        parsed_json: Some(json!({"entries":[{"name":"acme.docs","version":"1","kind":"link","source":"https://docs.example/task","description":"Open documentation","checksum":"sha256:link"}]})),
+        errors: json!([]), state: "valid".into(), created_at: app.state.clock.now(),
+    }).await.unwrap();
+    app.state
+        .store
+        .put_extension_approval(&ExtensionApprovalWrite {
+            project_id: project.as_uuid(),
+            registry_id: registry,
+            name: "acme.docs".into(),
+            version: "1".into(),
+            checksum: "sha256:link".into(),
+            permissions: json!([]),
+            mode: "live".into(),
+            state: "enabled".into(),
+            now: app.state.clock.now(),
+            clears_pin: false,
+        })
+        .await
+        .unwrap();
+
+    let page = app
+        .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
+        .await;
+    assert_eq!(page.status, StatusCode::OK);
+    let doc = Html::parse_document(&page.body);
+    let links = Selector::parse(".task-extension-links a").unwrap();
+    let rendered: Vec<_> = doc.select(&links).collect();
+    assert_eq!(rendered.len(), 1);
+    assert_eq!(
+        rendered[0].text().collect::<String>().trim(),
+        "Open documentation (opens in a new tab)"
+    );
+    assert_eq!(
+        rendered[0].value().attr("href"),
+        Some("https://docs.example/task")
+    );
+    assert_eq!(rendered[0].value().attr("target"), Some("_blank"));
+    assert_eq!(rendered[0].value().attr("rel"), Some("noopener noreferrer"));
+}
+
 // ---------------------------------------------------------------- related links
 
 #[tokio::test]

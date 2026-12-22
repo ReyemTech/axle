@@ -13,6 +13,11 @@
   <header class="task-head" data-status="{{ task.status }}" data-line="{{ task.project.line }}">
     {% if let Some((pid, ptitle)) = task.parent %}<p class="crumb"><a href="/ui/tasks/{{ pid }}"><span class="crumb-label">Subtask of</span> {{ ptitle }}</a></p>{% endif %}
     <h1 class="task-title">{{ task.title }}</h1>
+  {% if !extension_links.is_empty() %}
+  <nav class="task-extension-links" aria-label="Task links">
+    {% for link in extension_links %}<a href="{{ link.href }}" rel="noopener noreferrer" target="_blank">{{ link.label }}<span class="visually-hidden"> (opens in a new tab)</span></a>{% endfor %}
+  </nav>
+  {% endif %}
     {% if let Some(source) = task.source_link %}<p class="task-source-link"><span class="source-badge">GitHub issue</span> <a href="{{ source }}" rel="noopener noreferrer" target="_blank">Open source issue<span class="visually-hidden"> (opens in a new tab)</span></a></p>{% endif %}
     <div class="task-meta">
       <span class="status" data-aspect="{{ task.aspect }}">{% call ui::state(task.aspect, task.label) %}{% endcall %}</span>
@@ -411,7 +416,8 @@
     {% endfor %}
     </ul>
     {% endif %}
-    {% if let Some(pr) = delivery.pr %}<p><a class="pr-chip" href="{{ pr.url }}" rel="noopener noreferrer" target="_blank">{{ pr.text }}</a></p>{% endif %}
+    {% if let Some(pr) = delivery.pr %}<p><a class="pr-chip" href="{{ pr.url }}" rel="noopener noreferrer" target="_blank">{{ pr.text }}</a></p>
+    {% if !extension_links.is_empty() %}<p class="task-extension-links" aria-label="Pull request links">{% for link in extension_links %}<a href="{{ link.href }}" rel="noopener noreferrer" target="_blank">{{ link.label }}<span class="visually-hidden"> (opens in a new tab)</span></a>{% endfor %}</p>{% endif %}{% endif %}
     {% if delivery.rows.is_empty() %}
     {% if delivery.pr.is_none() %}{% call ui::empty("No delivery stages for this project.") %}{% endcall %}{% endif %}
     {% else %}
