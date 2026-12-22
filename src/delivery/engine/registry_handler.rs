@@ -21,7 +21,9 @@ use crate::delivery::github::client::GithubClient;
 use crate::delivery::links::RepoRef;
 use crate::service::delivery::DeliveryService;
 use crate::service::delivery::engine_effects::Effect;
-use crate::store::{EngineMarkWrite, EngineSendClaim, EngineSendFinish, SendClaim, SendState, Store};
+use crate::store::{
+    EngineMarkWrite, EngineSendClaim, EngineSendFinish, SendClaim, SendState, Store,
+};
 
 pub struct RegistryHandler {
     store: Arc<dyn Store>,
@@ -77,11 +79,7 @@ impl RegistryHandler {
                     &crate::service::registry::sha256_hex(send_key.as_bytes())[..16]
                 );
                 if retry {
-                    let comments = self
-                        .client
-                        .issue_comments(repo, number)
-                        .await
-                        .map_err(gh)?;
+                    let comments = self.client.issue_comments(repo, number).await.map_err(gh)?;
                     if comments
                         .iter()
                         .any(|c| c["body"].as_str().is_some_and(|b| b.contains(&marker)))

@@ -224,7 +224,9 @@ pub fn parse_rule(fields: &Map<String, Value>) -> Result<(Vec<Condition>, RuleAc
                 || label.contains(',')
                 || label.chars().any(char::is_control)
             {
-                return Err("a pr.label action needs a label of 1 to 50 characters, no commas".into());
+                return Err(
+                    "a pr.label action needs a label of 1 to 50 characters, no commas".into(),
+                );
             }
             RuleAction::Label {
                 label: label.to_string(),
@@ -343,7 +345,9 @@ impl Rule for RegistryRule {
         };
         let mut matched = Vec::new();
         for r in rules {
-            let Some(fields) = r.as_object() else { continue };
+            let Some(fields) = r.as_object() else {
+                continue;
+            };
             // Checked when it was read; one that no longer parses is left out.
             let Ok((conditions, action)) = parse_rule(fields) else {
                 continue;

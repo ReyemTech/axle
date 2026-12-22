@@ -3195,7 +3195,9 @@ fn local_rules(v: &toml::Value, errors: &mut Vec<String>) -> Vec<Value> {
         return vec![];
     };
     if items.len() > MAX_LOCAL_RULES {
-        errors.push(format!("a repo file declares at most {MAX_LOCAL_RULES} extensions"));
+        errors.push(format!(
+            "a repo file declares at most {MAX_LOCAL_RULES} extensions"
+        ));
         return vec![];
     }
     let mut out = Vec::new();
@@ -3238,11 +3240,20 @@ fn local_rules(v: &toml::Value, errors: &mut Vec<String>) -> Vec<Value> {
             p.as_array().is_none_or(|a| a.len() != words.len())
                 || words.iter().any(|w| {
                     !w.starts_with("net:")
-                        && !["pr.read_meta", "pr.read_files", "pr.comment", "pr.label", "task.note"]
-                            .contains(w)
+                        && ![
+                            "pr.read_meta",
+                            "pr.read_files",
+                            "pr.comment",
+                            "pr.label",
+                            "task.note",
+                        ]
+                        .contains(w)
                 })
         }) {
-            errors.push(format!("{at}: unknown permissions {permissions:?}", permissions = words));
+            errors.push(format!(
+                "{at}: unknown permissions {permissions:?}",
+                permissions = words
+            ));
         }
         match fields.get("kind").and_then(Value::as_str) {
             Some("rule") => {}
@@ -3253,7 +3264,15 @@ fn local_rules(v: &toml::Value, errors: &mut Vec<String>) -> Vec<Value> {
             None => errors.push(format!("{at}: kind = \"rule\" is required")),
         }
         if let Some(k) = fields.keys().find(|k| {
-            !["name", "kind", "description", "permissions", "when", "action"].contains(&k.as_str())
+            ![
+                "name",
+                "kind",
+                "description",
+                "permissions",
+                "when",
+                "action",
+            ]
+            .contains(&k.as_str())
         }) {
             errors.push(format!("{at}: unknown field {k:?}"));
         }

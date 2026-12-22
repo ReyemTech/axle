@@ -34,11 +34,11 @@ pub use ci_note::CiNote;
 pub use conflict_note::ConflictNote;
 pub use dequeue_note::DequeueNote;
 pub use findings_note::FindingsNote;
+pub use registry_rule::RegistryRule;
 pub use release_stage::{DeployStage, ReleaseStage};
 pub use review_round::ReviewRound;
 pub use stack_order::StackOrder;
 pub use stack_register::StackRegister;
-pub use registry_rule::RegistryRule;
 pub use stack_retarget::StackRetarget;
 pub use stage_merged::StageMerged;
 

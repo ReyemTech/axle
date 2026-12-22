@@ -1871,8 +1871,7 @@ impl RulePass {
         let mut extensions = (*self.extensions).clone();
         extensions.insert(
             super::decide::registry_rule::EXTENSION_KEY.to_string(),
-            crate::service::registry::rules::project_rules(&*self.store, f.task.project_id)
-                .await?,
+            crate::service::registry::rules::project_rules(&*self.store, f.task.project_id).await?,
         );
         // A zero cap means review requests are disabled. The review-round rule records that
         // setting as a skip, while auto-complete still checks for an eligible clean review.

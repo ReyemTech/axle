@@ -94,7 +94,12 @@ fn each_comparison_holds_as_written() {
 #[test]
 fn a_missing_fact_is_false_not_an_error() {
     let s = snapshot();
-    for cmp in [json!({"eq": 1}), json!({"ne": 1}), json!({"gt": 0}), json!({"lt": 5})] {
+    for cmp in [
+        json!({"eq": 1}),
+        json!({"ne": 1}),
+        json!({"gt": 0}),
+        json!({"lt": 5}),
+    ] {
         assert!(!holds(&s, &cond("extra.lint.errors", cmp.clone())), "{cmp}");
         assert!(!holds(&s, &cond("extra.gone.field", cmp)));
     }
@@ -262,10 +267,18 @@ fn the_registry_rule_acts_on_matches_and_is_satisfied_by_its_mark() {
     ext.insert(
         EXTENSION_KEY.into(),
         json!([
-            rule("acme.big", true, json!({"change.files": {"gt": 1}}),
-                 json!({"kind": "pr.comment", "body": "big"})),
-            rule("acme.small", false, json!({"change.files": {"lt": 1}}),
-                 json!({"kind": "pr.label", "label": "small"})),
+            rule(
+                "acme.big",
+                true,
+                json!({"change.files": {"gt": 1}}),
+                json!({"kind": "pr.comment", "body": "big"})
+            ),
+            rule(
+                "acme.small",
+                false,
+                json!({"change.files": {"lt": 1}}),
+                json!({"kind": "pr.label", "label": "small"})
+            ),
         ]),
     );
     let ctx = context(&delivery, &ext);
@@ -357,7 +370,10 @@ async fn a_shadow_entry_writes_nothing() {
     };
     let out = f
         .handler
-        .execute(&action(json!([entry("acme.a", "shadow", "hello")])), &target)
+        .execute(
+            &action(json!([entry("acme.a", "shadow", "hello")])),
+            &target,
+        )
         .await;
     assert!(matches!(out, HandlerOutcome::Skipped { .. }), "{out:?}");
     assert!(f.stub.requests().is_empty(), "{:?}", f.stub.requests());
