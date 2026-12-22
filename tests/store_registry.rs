@@ -532,3 +532,139 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(
+    registry_review_is_refused_when_the_live_layers_changed,
+    |store: Arc<dyn Store>| async move {
+        let now = datetime!(2026-12-20 4:00 UTC);
+        let at = |s: i64| now + time::Duration::seconds(s);
+        let snapshot = |project_id: Option<uuid::Uuid>, created_at| ConfigSnapshotWrite {
+            id: uuid::Uuid::now_v7(),
+            project_id,
+            source_id: None,
+            commit_sha: "deadbeef".into(),
+            path: if project_id.is_some() {
+                ".axle/config.toml"
+            } else {
+                "axle.toml"
+            }
+            .into(),
+            blob_sha: None,
+            parsed_json: Some(json!({"registries": [{"repo": "acme/registry"}]})),
+            errors: json!([]),
+            state: "applied".into(),
+            created_at,
+        };
+        let applied = |x: ConfigSnapshotWrite, replaces: Option<uuid::Uuid>| {
+            let store = store.clone();
+            async move {
+                store
+                    .apply_config_snapshot(&x, replaces, None, &[])
+                    .await
+                    .unwrap()
+                    .expect("applied")
+                    .id
+            }
+        };
+        let p = store
+            .upsert_project("github.com/acme/web", "web", now)
+            .await
+            .unwrap()
+            .id
+            .as_uuid();
+        let q = store
+            .upsert_project("github.com/acme/api", "api", now)
+            .await
+            .unwrap()
+            .id
+            .as_uuid();
+        let registry = store
+            .put_extension_registry(&ExtensionRegistryWrite {
+                id: uuid::Uuid::now_v7(),
+                forge: "github".into(),
+                host: "github.com".into(),
+                repo: "acme/registry".into(),
+                commit_sha: Some("deadbeef".into()),
+                rev: None,
+                state: "active".into(),
+                now,
+            })
+            .await
+            .unwrap();
+        let workspace = applied(snapshot(None, at(0)), None).await;
+        let project = applied(snapshot(Some(p), at(0)), None).await;
+        let pending = store
+            .create_pending_change(&PendingChangeWrite {
+                id: uuid::Uuid::now_v7(),
+                kind: "registry_subscription".into(),
+                subject: "workspace/registry".into(),
+                from_value: Some(json!([{"repo": "acme/registry"}])),
+                to_value: Some(json!([])),
+                snapshot_id: None,
+                created_at: now,
+            })
+            .await
+            .unwrap();
+        // The workspace file drops the registry; the review read `live_layers` and found no
+        // other layer declaring it, so it removes the registry.
+        let review = |live_layers: Vec<uuid::Uuid>| RegistryConfigReviewWrite {
+            pending_id: pending.id,
+            actor: "owner".into(),
+            now: at(10),
+            snapshot: ConfigSnapshotWrite {
+                parsed_json: Some(json!({"registries": []})),
+                ..snapshot(None, at(10))
+            },
+            replaces: workspace,
+            live_layers,
+            reads: vec![],
+            removals: vec![registry.id],
+            audits: vec![],
+        };
+        let state = || {
+            let store = store.clone();
+            async move {
+                store
+                    .list_extension_registries()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|r| r.id == registry.id)
+                    .unwrap()
+                    .state
+            }
+        };
+
+        // (a) Another layer's live snapshot was replaced since the review read it.
+        let read = vec![workspace, project];
+        let project = applied(snapshot(Some(p), at(1)), Some(project)).await;
+        assert!(
+            store
+                .approve_registry_config_change(&review(read))
+                .await
+                .is_err()
+        );
+        assert_eq!(state().await, "active");
+
+        // (b) A new layer that declares the registry was added since.
+        let read = vec![workspace, project];
+        let added = applied(snapshot(Some(q), at(2)), None).await;
+        assert!(
+            store
+                .approve_registry_config_change(&review(read))
+                .await
+                .is_err()
+        );
+        assert_eq!(state().await, "active");
+
+        // (c) The layers are the ones the review read: it applies.
+        store
+            .approve_registry_config_change(&review(vec![added, workspace, project]))
+            .await
+            .unwrap();
+        assert_eq!(state().await, "removed");
+        let live = store.live_config_snapshots().await.unwrap();
+        assert!(!live.iter().any(|s| s.id == workspace));
+        assert_eq!(live.len(), 3);
+    }
+);
