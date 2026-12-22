@@ -3237,6 +3237,23 @@ impl Store for MeteredStore {
         out
     }
 
+    async fn apply_settings_pack(
+        &self,
+        project: ProjectId,
+        changes: &[PackSetting<'_>],
+        by: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let out = self
+            .timed(
+                "apply_settings_pack",
+                self.inner.apply_settings_pack(project, changes, by, now),
+            )
+            .await;
+        self.clear_settings();
+        out
+    }
+
     async fn setting_events(
         &self,
         scope: SettingScope,

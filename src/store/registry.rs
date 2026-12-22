@@ -236,3 +236,11 @@ pub fn checksums_changed(
         }
     }
 }
+
+/// A validated project override and the project row the owner reviewed (None if inherited).
+#[derive(Debug, Clone, Copy)]
+pub struct PackSetting<'a> {
+    pub key: &'a str,
+    pub expected: Option<&'a serde_json::Value>,
+    pub value: &'a serde_json::Value,
+}

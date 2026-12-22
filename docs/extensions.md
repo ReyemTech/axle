@@ -119,7 +119,8 @@ Files must contain UTF-8 text and fit in 65,536 bytes.
   **Apply reviewed changes**. If a value changes before submission, review the refreshed
   diff. All keys must be project settings allowed in config files. Unknown keys,
   credentials and owner-only settings invalidate the pack. Workspace locks and
-  standing-job checks still apply. Applied overrides stay in Settings when you switch
+  standing-job checks still apply. A failed write rolls back the entire bundle and its
+  settings history. Applied overrides stay in Settings when you switch
   off the pack. Reset them there to inherit again.
 - **Tier presets.** Use the built-in preset TOML format, for example the file below.
   Confirm and apply it like a gated setting. The second part of the entry name supplies

@@ -771,3 +771,70 @@ store_matrix!(pack_files_refuse_stale_or_forged_approval, |store: Arc<
             .is_empty()
     );
 });
+
+// Force the second history insert to fail after the first setting and its event.
+// Neither key may survive, and a retry must still match the original review.
+store_matrix_raw!(
+    pack_settings_failure_rolls_back_bundle_and_history,
+    |store: Arc<dyn Store>, raw: crate::common::RawDb| async move {
+        use axle::settings::SettingScope;
+        let p = project(&*store, "a").await;
+        let scope = SettingScope::Project(p);
+        let repo = pack("settings", "");
+        repo.lock().unwrap().manifest =
+            manifest("1", 3).replace(" = 3 }", " = 3, 'work.stall_minutes' = 15 }");
+        let svc = service(store.clone(), repo).await;
+        let r = svc.add("acme/registry", "owner").await.unwrap();
+        let entry = &r.entries[0];
+        svc.approve(p.as_uuid(), r.id, entry, "shadow", "owner")
+            .await
+            .unwrap();
+        let review = svc.pack_review(p, r.id, entry).await.unwrap();
+        assert_eq!(review.changes[1].key, "work.stall_minutes");
+
+        if raw.is_sqlite() {
+            raw.execute_raw("CREATE TRIGGER refuse_second BEFORE INSERT ON setting_events
+                WHEN NEW.key='work.stall_minutes' BEGIN SELECT RAISE(ABORT, 'second key failed'); END").await.unwrap();
+        } else {
+            raw.execute_raw(
+                "CREATE FUNCTION refuse_second() RETURNS trigger LANGUAGE plpgsql AS
+                $$ BEGIN RAISE EXCEPTION 'second key failed'; END $$",
+            )
+            .await
+            .unwrap();
+            raw.execute_raw(
+                "CREATE TRIGGER refuse_second BEFORE INSERT ON setting_events
+                FOR EACH ROW WHEN (NEW.key='work.stall_minutes') EXECUTE FUNCTION refuse_second()",
+            )
+            .await
+            .unwrap();
+        }
+        let err = svc
+            .apply_pack(p, r.id, entry, &review.token, true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("second key failed"), "{err}");
+        assert!(store.list_settings(scope).await.unwrap().is_empty());
+        assert!(store.setting_events(scope, 10).await.unwrap().is_empty());
+        assert!(
+            !svc.list_audit(10)
+                .await
+                .unwrap()
+                .iter()
+                .any(|a| a.action == "pack.applied")
+        );
+
+        raw.execute_raw(if raw.is_sqlite() {
+            "DROP TRIGGER refuse_second"
+        } else {
+            "DROP TRIGGER refuse_second ON setting_events"
+        })
+        .await
+        .unwrap();
+        svc.apply_pack(p, r.id, entry, &review.token, true)
+            .await
+            .unwrap();
+        assert_eq!(store.list_settings(scope).await.unwrap().len(), 2);
+        assert_eq!(store.setting_events(scope, 10).await.unwrap().len(), 2);
+    }
+);

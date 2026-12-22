@@ -830,3 +830,66 @@ store_matrix!(put_setting_if_is_a_compare_and_swap, |store: Arc<
         "each write is in the history, the refusals are not"
     );
 });
+
+store_matrix!(
+    settings_pack_guard_miss_rolls_back_earlier_key,
+    |store: Arc<dyn Store>| async move {
+        use axle::service::config_files::{FetchedFile, apply};
+        use axle::store::PackSetting;
+        let clock = TestClock::new(datetime!(2026-12-21 9:00 UTC));
+        let p = project(&*store, &clock, GIT, None).await;
+        let scope = SettingScope::Project(p);
+        let now = clock.now();
+        let previous = json!(30);
+        let mut changes = [
+            PackSetting {
+                key: "review.max_rounds",
+                expected: None,
+                value: &json!(3),
+            },
+            PackSetting {
+                key: "work.stall_minutes",
+                expected: None,
+                value: &json!(15),
+            },
+        ];
+        // A concurrent edit to the second key wins. Keep that edit and only its history.
+        settings::set(&*store, now, scope, changes[1].key, &previous)
+            .await
+            .unwrap();
+        let rows = store.list_settings(scope).await.unwrap();
+        let events = store.setting_events(scope, 10).await.unwrap();
+        assert!(
+            !store
+                .apply_settings_pack(p, &changes, "human", now)
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.list_settings(scope).await.unwrap(), rows);
+        assert_eq!(store.setting_events(scope, 10).await.unwrap(), events);
+
+        // Even if both values still match, a newly locked second key rejects the bundle.
+        changes[1].expected = Some(&previous);
+        apply(
+            &*store,
+            now,
+            &FetchedFile {
+                project: None,
+                commit: "workspace",
+                blob_sha: "workspace-blob",
+                text: "version=1\nlock=['work.stall_minutes']\n",
+                trusted: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !store
+                .apply_settings_pack(p, &changes, "human", now)
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.list_settings(scope).await.unwrap(), rows);
+        assert_eq!(store.setting_events(scope, 10).await.unwrap(), events);
+    }
+);

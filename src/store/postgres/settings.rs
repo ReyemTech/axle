@@ -4,8 +4,9 @@ use sqlx::{PgConnection, Row};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::domain::ProjectId;
 use crate::settings::{SettingEvent, SettingScope, StoredSetting};
-use crate::store::{StoreError, StoreResult};
+use crate::store::{PackSetting, StoreError, StoreResult};
 
 use super::PostgresStore;
 use super::common::{begin, scope_lock};
@@ -129,9 +130,74 @@ impl PostgresStore {
         let scope = setting_scope(&mut tx, scope)
             .await?
             .ok_or(StoreError::NotFound("project"))?;
+        let result = Self::write_setting(&mut tx, &scope, key, guard, value, by, now).await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    pub(super) async fn apply_settings_pack(
+        &self,
+        project: ProjectId,
+        changes: &[PackSetting<'_>],
+        by: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let mut tx = begin(&self.db).await?;
+        scope_lock(&mut tx, SETTINGS_LOCK).await?;
+        super::common::scope_lock_shared(&mut tx, super::common::CONFIG_LOCK).await?;
+        let scope = project.to_string();
+        if setting_scope(&mut tx, SettingScope::Project(project))
+            .await?
+            .as_ref()
+            != Some(&scope)
+        {
+            return Ok(false);
+        }
+        let locks: Option<serde_json::Value> = sqlx::query_scalar(
+            "SELECT parsed_json -> 'lock' FROM config_snapshots
+             WHERE project_id IS NULL AND path = 'axle.toml' AND state = 'applied'
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        .flatten();
+        for change in changes {
+            if locks
+                .as_ref()
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|keys| keys.iter().any(|key| key == change.key))
+                || Self::write_setting(
+                    &mut tx,
+                    &scope,
+                    change.key,
+                    Some(change.expected),
+                    Some(change.value),
+                    by,
+                    now,
+                )
+                .await?
+                .is_none()
+            {
+                return Ok(false);
+            }
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// One guarded row and its history. The caller owns the commit boundary.
+    async fn write_setting(
+        tx: &mut PgConnection,
+        scope: &str,
+        key: &str,
+        guard: Option<Option<&serde_json::Value>>,
+        value: Option<&serde_json::Value>,
+        by: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<bool>> {
         let previous: Option<String> =
             sqlx::query_scalar("SELECT value::text FROM settings WHERE scope = $1 AND key = $2")
-                .bind(&scope)
+                .bind(scope)
                 .bind(key)
                 .fetch_optional(&mut *tx)
                 .await?;
@@ -153,7 +219,7 @@ impl PostgresStore {
                          updated_at = excluded.updated_at,
                          updated_by = excluded.updated_by",
                 )
-                .bind(&scope)
+                .bind(scope)
                 .bind(key)
                 .bind(v)
                 .bind(now)
@@ -163,7 +229,7 @@ impl PostgresStore {
             }
             None => {
                 sqlx::query("DELETE FROM settings WHERE scope = $1 AND key = $2")
-                    .bind(&scope)
+                    .bind(scope)
                     .bind(key)
                     .execute(&mut *tx)
                     .await?;
@@ -173,7 +239,7 @@ impl PostgresStore {
             "INSERT INTO setting_events (scope, key, value, previous, at, actor)
              VALUES ($1, $2, $3::jsonb, $4::jsonb, $5, $6)",
         )
-        .bind(&scope)
+        .bind(scope)
         .bind(key)
         .bind(&text)
         .bind(&previous)
@@ -181,7 +247,6 @@ impl PostgresStore {
         .bind(by)
         .execute(&mut *tx)
         .await?;
-        tx.commit().await?;
         Ok(Some(true))
     }
 

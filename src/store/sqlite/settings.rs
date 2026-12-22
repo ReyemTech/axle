@@ -3,8 +3,9 @@
 use sqlx::{Row, SqliteConnection};
 use time::OffsetDateTime;
 
+use crate::domain::ProjectId;
 use crate::settings::{SettingEvent, SettingScope, StoredSetting};
-use crate::store::{StoreError, StoreResult};
+use crate::store::{PackSetting, StoreError, StoreResult};
 
 use super::SqliteStore;
 use super::common::ts;
@@ -128,11 +129,79 @@ impl SqliteStore {
         let scope = setting_scope(&mut tx, in_scope, scope)
             .await?
             .ok_or(StoreError::NotFound("project"))?;
+        let result =
+            Self::write_setting(&mut tx, (in_scope, &scope), key, guard, value, by, now).await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    pub(super) async fn apply_settings_pack(
+        &self,
+        project: ProjectId,
+        changes: &[PackSetting<'_>],
+        by: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
+        let mut tx = self.db.write().await?;
+        let scope = project.to_string();
+        if setting_scope(&mut tx, in_scope, SettingScope::Project(project))
+            .await?
+            .as_ref()
+            != Some(&scope)
+        {
+            return Ok(false);
+        }
+        // BEGIN IMMEDIATE keeps both the scope and the workspace locks stable.
+        let locks: Option<String> = sqlx::query_scalar(
+            "SELECT json_extract(parsed_json, '$.lock') FROM config_snapshots
+             WHERE scope_id = ?1 AND project_id IS NULL AND path = 'axle.toml' AND state = 'applied'
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+        )
+        .bind(in_scope)
+        .fetch_optional(&mut *tx)
+        .await?
+        .flatten();
+        let locks = locks.as_deref().map(json_of).transpose()?;
+        for change in changes {
+            if locks
+                .as_ref()
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|keys| keys.iter().any(|key| key == change.key))
+                || Self::write_setting(
+                    &mut tx,
+                    (in_scope, &scope),
+                    change.key,
+                    Some(change.expected),
+                    Some(change.value),
+                    by,
+                    now,
+                )
+                .await?
+                .is_none()
+            {
+                return Ok(false);
+            }
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// One guarded row and its history. The caller owns the commit boundary.
+    async fn write_setting(
+        tx: &mut SqliteConnection,
+        (in_scope, scope): (&str, &str),
+        key: &str,
+        guard: Option<Option<&serde_json::Value>>,
+        value: Option<&serde_json::Value>,
+        by: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<bool>> {
         let previous: Option<String> = sqlx::query_scalar(
             "SELECT value FROM settings WHERE scope_id = ?1 AND scope = ?2 AND key = ?3",
         )
         .bind(in_scope)
-        .bind(&scope)
+        .bind(scope)
         .bind(key)
         .fetch_optional(&mut *tx)
         .await?;
@@ -155,7 +224,7 @@ impl SqliteStore {
                          updated_by = excluded.updated_by",
                 )
                 .bind(in_scope)
-                .bind(&scope)
+                .bind(scope)
                 .bind(key)
                 .bind(v)
                 .bind(ts::enc(now))
@@ -166,7 +235,7 @@ impl SqliteStore {
             None => {
                 sqlx::query("DELETE FROM settings WHERE scope_id = ?1 AND scope = ?2 AND key = ?3")
                     .bind(in_scope)
-                    .bind(&scope)
+                    .bind(scope)
                     .bind(key)
                     .execute(&mut *tx)
                     .await?;
@@ -177,7 +246,7 @@ impl SqliteStore {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )
         .bind(in_scope)
-        .bind(&scope)
+        .bind(scope)
         .bind(key)
         .bind(&text)
         .bind(&previous)
@@ -185,7 +254,6 @@ impl SqliteStore {
         .bind(by)
         .execute(&mut *tx)
         .await?;
-        tx.commit().await?;
         Ok(Some(true))
     }
 

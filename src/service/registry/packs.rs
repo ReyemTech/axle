@@ -3,7 +3,7 @@ use super::*;
 use crate::domain::ProjectId;
 use crate::service::{settings, tasks::NewTask};
 use crate::settings::{Effective, SettingScope, spec};
-use crate::store::{ExternalRefDraft, StoreResult};
+use crate::store::{ExternalRefDraft, PackSetting, StoreResult};
 use crate::usage::prices::PriceTable;
 use serde_json::{Value, json};
 
@@ -294,36 +294,44 @@ impl RegistryService {
             .find(|a| a.registry_id == registry && enabled(a, entry))
             .ok_or_else(|| bad("Approve and enable this pack for the project first."))?;
         let scope = SettingScope::Project(project);
-        for change in review.changes {
-            if change.key == PRESETS {
-                // The catalog itself belongs to the owner. Only the approving project
-                // sees this addition, and only while its reviewed pack stays enabled.
-                self.store
-                    .put_extension_approval(&ExtensionApprovalWrite {
-                        project_id: project.as_uuid(),
-                        registry_id: registry,
-                        name: entry.name.clone(),
-                        version: entry.version.clone(),
-                        checksum: entry.checksum.clone(),
-                        permissions: approval.permissions.clone(),
-                        mode: "live".into(),
-                        state: "enabled".into(),
-                        now: self.clock.now(),
-                    })
-                    .await?;
-            } else {
-                settings::set_if(
-                    &*self.store,
-                    self.clock.now(),
-                    scope,
-                    change.key,
-                    change.project_override.as_ref(),
-                    &change.to,
-                )
-                .await
-                .map_err(bad)?
-                .ok_or_else(|| bad("A setting changed. Review the diff again."))?;
+        if entry.kind == "tier-preset" {
+            // The catalog itself belongs to the owner. Only the approving project
+            // sees this addition, and only while its reviewed pack stays enabled.
+            self.store
+                .put_extension_approval(&ExtensionApprovalWrite {
+                    project_id: project.as_uuid(),
+                    registry_id: registry,
+                    name: entry.name.clone(),
+                    version: entry.version.clone(),
+                    checksum: entry.checksum.clone(),
+                    permissions: approval.permissions.clone(),
+                    mode: "live".into(),
+                    state: "enabled".into(),
+                    now: self.clock.now(),
+                })
+                .await?;
+        } else {
+            let changes: Vec<_> = review
+                .changes
+                .iter()
+                .map(|change| PackSetting {
+                    key: change.key,
+                    expected: change.project_override.as_ref(),
+                    value: &change.to,
+                })
+                .collect();
+            if !self
+                .store
+                .apply_settings_pack(project, &changes, settings::HUMAN, self.clock.now())
+                .await?
+            {
+                return Err(bad(
+                    "A setting or workspace lock changed. Review the diff again.",
+                ));
             }
+        }
+        // A failed bundle leaves neither a history row nor a change notification.
+        for change in review.changes {
             self.bus
                 .emit(crate::events::Event::settings_changed(scope, change.key))
                 .await;

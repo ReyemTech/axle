@@ -2607,6 +2607,19 @@ impl Store for PausingStore {
             .await
     }
 
+    async fn apply_settings_pack(
+        &self,
+        project: ProjectId,
+        changes: &[PackSetting<'_>],
+        by: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.before("apply_settings_pack").await;
+        self.inner
+            .apply_settings_pack(project, changes, by, now)
+            .await
+    }
+
     async fn setting_events(
         &self,
         scope: SettingScope,
