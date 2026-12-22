@@ -28,6 +28,11 @@ pub(super) struct PermissionDiff {
 #[derive(Debug)]
 pub(super) struct ExtensionRow {
     pub name: String,
+    pub kind: String,
+    pub checksum: String,
+    pub content: Option<String>,
+    pub pack_review: Option<crate::service::registry::packs::PackReview>,
+    pub pack_error: Option<String>,
     pub version: String,
     pub description: String,
     pub permissions: Vec<String>,
@@ -68,6 +73,7 @@ struct RegistrySection {
     pending: Vec<PendingRow>,
     from: String,
     no_project: bool,
+    project: String,
 }
 
 fn permission_words(s: &str) -> String {
@@ -119,6 +125,7 @@ pub(super) async fn section(state: &AppState, session: &SessionCtx, q: Filter) -
     };
     let filter = q.from.unwrap_or_default();
     let mut rows = vec![];
+    let mut settings = None;
     for r in registries {
         let origin = r.repo.clone();
         if !filter.is_empty() && !origin.to_lowercase().contains(&filter.to_lowercase()) {
@@ -148,7 +155,34 @@ pub(super) async fn section(state: &AppState, session: &SessionCtx, q: Filter) -
             let changed =
                 prior_approval.is_some_and(|a| a.permissions != serde_json::json!(current));
             let update_available = prior_approval.is_some() && current_approval.is_none();
+            let mut pack_review = None;
+            let mut pack_error = None;
+            if let Some(project) = session.scope
+                && e.has_settings()
+                && r.state == "active"
+                && !(e.kind == "tier-preset" && current_approval.is_some_and(|a| a.mode == "live"))
+            {
+                let effective = match &settings {
+                    Some(effective) => effective,
+                    None => settings.insert(
+                        crate::service::settings::effective_with_presets(
+                            &*state.store,
+                            Some(project),
+                        )
+                        .await?,
+                    ),
+                };
+                match service.preview_pack(project, r.id, &e, effective).await {
+                    Ok(review) => pack_review = Some(review),
+                    Err(error) => pack_error = Some(error.to_string()),
+                }
+            }
             entries.push(ExtensionRow {
+                content: e.pack_text().map(str::to_owned),
+                kind: e.kind,
+                checksum: e.checksum.clone(),
+                pack_review,
+                pack_error,
                 name: e.name,
                 version: e.version,
                 description: e.description,
@@ -228,6 +262,7 @@ pub(super) async fn section(state: &AppState, session: &SessionCtx, q: Filter) -
         pending,
         from: filter,
         no_project: project_id.is_none(),
+        project: project_id.map(|id| id.to_string()).unwrap_or_default(),
     }
     .render()?)
 }
@@ -250,6 +285,10 @@ pub(super) struct EntryForm {
     name: String,
     version: String,
     mode: Option<String>,
+    project: Option<Uuid>,
+    checksum: Option<String>,
+    pack_review: Option<String>,
+    confirm_gated: Option<bool>,
 }
 #[derive(Deserialize)]
 pub(super) struct EntrySwitchForm {
@@ -339,6 +378,26 @@ pub(super) async fn approve(
         .iter()
         .find(|e| e.name == f.name && e.version == f.version)
         .ok_or(UiError::NotFound("extension"))?;
+    if e.is_pack()
+        && (f.project != Some(project.as_uuid()) || f.checksum.as_deref() != Some(&e.checksum))
+    {
+        return Err(UiError::Conflict(
+            "The selected project or pack changed. Review it again.".into(),
+        ));
+    }
+    if let Some(reviewed) = f.pack_review {
+        service
+            .apply_pack(
+                project,
+                r.id,
+                e,
+                &reviewed,
+                f.confirm_gated.unwrap_or(false),
+            )
+            .await
+            .map_err(|e| UiError::Invalid(e.to_string()))?;
+        return Ok(Redirect::to("/ui/engine/registry").into_response());
+    }
     service
         .approve(
             project.as_uuid(),
@@ -658,6 +717,11 @@ async fn apply_extension_config_change_atomic(
                     && approval.version == entry.version
                     && approval.checksum == entry.checksum
             });
+            if entry.kind == "check-rules" && old.is_none() {
+                return Err(UiError::Invalid(format!(
+                    "Approve {name} for the project in Registry first to create a check-rule proposal."
+                )));
+            }
             approval_writes.push(ExtensionApprovalWrite {
                 project_id,
                 registry_id: registry.id,

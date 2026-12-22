@@ -1055,7 +1055,8 @@ approve in the browser.
 
 - **`add`** resolves `@rev` (a branch, tag or commit; the default branch without one) to a
   commit, reads `axle-registry.toml` there, validates it and stores its entries, each with a
-  checksum Axle computes. It prints the registry and its entries, every one marked
+  checksum covering its fields and any [pack file](extensions.md#project-packs). It prints
+  the registry and its entries, every one marked
   **untrusted**: adding a registry installs nothing. Run on a registry you already have, it
   reads it again at the new revision and turns it back on.
 - **`list`** shows each registry with its revision, commit, state and entries.
@@ -1450,7 +1451,8 @@ matter once it holds several.
 
 `axl usage reprice` recomputes the stored cost of token usage records with the current price
 table: the built-in one plus `AXL_PRICES_FILE` if set (see
-[configuration](configuration.md#prices)). It needs `DATABASE_URL`. `--since` limits it to
+[configuration](configuration.md#prices)). It also applies approved
+[price packs](extensions.md#project-packs) for each record’s project. It needs `DATABASE_URL`. `--since` limits it to
 records at or after a date (`YYYY-MM-DD`, UTC midnight, or an RFC 3339 timestamp);
 `--unpriced` only touches records that have no price yet, so prices already stored stay as
 they were. It prints `axl: repriced N records (M without a price)` to stderr, where M counts

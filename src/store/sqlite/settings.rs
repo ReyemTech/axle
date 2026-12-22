@@ -3,8 +3,11 @@
 use sqlx::{Row, SqliteConnection};
 use time::OffsetDateTime;
 
-use crate::settings::{SettingEvent, SettingScope, StoredSetting};
-use crate::store::{StoreError, StoreResult};
+use crate::domain::ProjectId;
+use crate::settings::{
+    ConfigFile, Effective, FileLayer, FileLayers, SettingEvent, SettingScope, StoredSetting,
+};
+use crate::store::{PackSetting, StoreError, StoreResult};
 
 use super::SqliteStore;
 use super::common::ts;
@@ -42,6 +45,14 @@ impl SqliteStore {
         let Some(scope) = setting_scope(&mut c, in_scope, scope).await? else {
             return Ok(vec![]);
         };
+        Self::settings_rows(&mut c, in_scope, &scope).await
+    }
+
+    async fn settings_rows(
+        c: &mut SqliteConnection,
+        in_scope: &str,
+        scope: &str,
+    ) -> StoreResult<Vec<StoredSetting>> {
         let rows = sqlx::query(
             "SELECT key, value, updated_at, updated_by FROM settings
               WHERE scope_id = ?1 AND scope = ?2 ORDER BY key",
@@ -128,11 +139,90 @@ impl SqliteStore {
         let scope = setting_scope(&mut tx, in_scope, scope)
             .await?
             .ok_or(StoreError::NotFound("project"))?;
+        let result =
+            Self::write_setting(&mut tx, (in_scope, &scope), key, guard, value, by, now).await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    pub(super) async fn apply_settings_pack(
+        &self,
+        project: ProjectId,
+        changes: &[PackSetting<'_>],
+        by: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
+        let mut tx = self.db.write().await?;
+        let scope = project.to_string();
+        if setting_scope(&mut tx, in_scope, SettingScope::Project(project))
+            .await?
+            .as_ref()
+            != Some(&scope)
+        {
+            return Ok(false);
+        }
+        // Re-resolve from durable rows under the write locks. Another replica may
+        // have changed an inherited value since the service checked the review token.
+        let user = Self::settings_rows(&mut tx, in_scope, &SettingScope::User.db_key()).await?;
+        let rows = Self::settings_rows(&mut tx, in_scope, &scope).await?;
+        let mut files = FileLayers::default();
+        for (id, file, layer) in [
+            (None, ConfigFile::Workspace, &mut files.workspace),
+            (Some(scope.as_str()), ConfigFile::Repo, &mut files.repo),
+        ] {
+            let snapshot: Option<(String, Option<String>)> = sqlx::query_as(
+                "SELECT commit_sha, parsed_json FROM config_snapshots
+                 WHERE scope_id = ?1 AND project_id IS ?2 AND path = ?3 AND state = 'applied'
+                 ORDER BY created_at DESC, id DESC LIMIT 1",
+            )
+            .bind(in_scope)
+            .bind(id)
+            .bind(file.path())
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((commit, parsed)) = snapshot {
+                let parsed = parsed.as_deref().map(json_of).transpose()?;
+                *layer = Some(FileLayer::from_parsed(commit, parsed.as_ref()));
+            }
+        }
+        let effective = Effective::resolve_layers(&user, Some(&rows), &files);
+        for change in changes {
+            if !change.matches(&effective)
+                || Self::write_setting(
+                    &mut tx,
+                    (in_scope, &scope),
+                    change.key,
+                    Some(change.expected),
+                    Some(change.value),
+                    by,
+                    now,
+                )
+                .await?
+                .is_none()
+            {
+                return Ok(false);
+            }
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// One guarded row and its history. The caller owns the commit boundary.
+    async fn write_setting(
+        tx: &mut SqliteConnection,
+        (in_scope, scope): (&str, &str),
+        key: &str,
+        guard: Option<Option<&serde_json::Value>>,
+        value: Option<&serde_json::Value>,
+        by: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<bool>> {
         let previous: Option<String> = sqlx::query_scalar(
             "SELECT value FROM settings WHERE scope_id = ?1 AND scope = ?2 AND key = ?3",
         )
         .bind(in_scope)
-        .bind(&scope)
+        .bind(scope)
         .bind(key)
         .fetch_optional(&mut *tx)
         .await?;
@@ -155,7 +245,7 @@ impl SqliteStore {
                          updated_by = excluded.updated_by",
                 )
                 .bind(in_scope)
-                .bind(&scope)
+                .bind(scope)
                 .bind(key)
                 .bind(v)
                 .bind(ts::enc(now))
@@ -166,7 +256,7 @@ impl SqliteStore {
             None => {
                 sqlx::query("DELETE FROM settings WHERE scope_id = ?1 AND scope = ?2 AND key = ?3")
                     .bind(in_scope)
-                    .bind(&scope)
+                    .bind(scope)
                     .bind(key)
                     .execute(&mut *tx)
                     .await?;
@@ -177,7 +267,7 @@ impl SqliteStore {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )
         .bind(in_scope)
-        .bind(&scope)
+        .bind(scope)
         .bind(key)
         .bind(&text)
         .bind(&previous)
@@ -185,7 +275,6 @@ impl SqliteStore {
         .bind(by)
         .execute(&mut *tx)
         .await?;
-        tx.commit().await?;
         Ok(Some(true))
     }
 

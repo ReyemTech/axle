@@ -49,6 +49,7 @@ struct ApprovalBody {
     name: String,
     version: String,
     mode: Option<String>,
+    checksum: Option<String>,
 }
 #[derive(Deserialize)]
 struct ExtensionStateBody {
@@ -75,7 +76,13 @@ pub(crate) fn service(state: &AppState) -> RegistryService {
             budget_percent: None,
         },
     );
-    RegistryService::new(state.store.clone(), state.clock.clone(), Arc::new(forge))
+    RegistryService::new(
+        state.store.clone(),
+        state.clock.clone(),
+        Arc::new(forge),
+        state.tasks.clone(),
+        state.bus.clone(),
+    )
 }
 
 fn answer<T: serde::Serialize>(r: Result<T, RegistryError>) -> Response {
@@ -138,6 +145,11 @@ async fn approve(State(state): State<AppState>, Json(b): Json<ApprovalBody>) -> 
         )
             .into_response();
     };
+    if entry.is_pack() && b.checksum.as_deref() != Some(&entry.checksum) {
+        return answer::<()>(Err(RegistryError::BadSpec(
+            "A pack approval requires the reviewed checksum.".into(),
+        )));
+    }
     answer(
         service
             .approve(

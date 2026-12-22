@@ -17,7 +17,7 @@ use super::{
     ExtensionApprovalWrite, ExtensionAudit, ExtensionAuditWrite, ExtensionConfigReviewWrite,
     ExtensionRegistry, ExtensionRegistryWrite, InFlight, InboxFilter, InsertParentRequest,
     LinkOutcome, LinkPrRequest, LinkedTransition, MessageReceipt, MoveRequest, Moved,
-    NewEnrollment, NewToken, OutboxCursor, OutboxRow, ParentInserted, PendingChange,
+    NewEnrollment, NewToken, OutboxCursor, OutboxRow, PackSetting, ParentInserted, PendingChange,
     PendingChangeWrite, PollOutcome, PrSnapshot, Priced, Pricer, PriorityOutcome, PriorityRequest,
     ProjectActivity, ProjectsAdded, PushWrite, RankWrite, Recipient, RegistryConfigReviewWrite,
     RelateRequest, Related, RepriceRow, RequestAdmission, RequestInsert, RequirementsOutcome,
@@ -1287,6 +1287,16 @@ impl Store for PostgresStore {
         now: OffsetDateTime,
     ) -> StoreResult<Option<bool>> {
         PostgresStore::put_setting_if(self, scope, key, expected, value, by, now).await
+    }
+
+    async fn apply_settings_pack(
+        &self,
+        project: ProjectId,
+        changes: &[PackSetting<'_>],
+        by: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        PostgresStore::apply_settings_pack(self, project, changes, by, now).await
     }
 
     async fn setting_events(

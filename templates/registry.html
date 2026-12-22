@@ -20,6 +20,22 @@
 {% if r.entries.is_empty() %}<p class="muted">No entries in this registry.</p>{% endif %}
 {% for e in r.entries %}<details class="engine-registry-entry"><summary><strong>{{ e.name }}</strong> · {{ e.version }}{% if e.approved %}{% if e.enabled %} · approved and enabled{% else %} · approved, switched off{% endif %}{% else if e.update_available %} · update available{% else %} · approval needed{% endif %}</summary>
 <p>{{ e.description }}</p>
+<p>{{ e.kind }} · <code>{{ e.checksum }}</code></p>
+{% if e.kind == "check-rules" %}<p>Approval creates a task to propose these rules in a pull request for human review. Axle never installs them.</p>{% endif %}
+{% if e.kind == "prices" %}<p>Approval changes prices for new usage in this project. Stored costs stay unchanged until you run <code>axl usage reprice</code>.</p>{% endif %}
+{% if let Some(content) = e.content %}<details><summary>Review untrusted file</summary><pre>{{ content }}</pre></details>{% endif %}
+{% if let Some(error) = e.pack_error %}<p class="notice warning">{{ error }}</p>{% endif %}
+{% if let Some(review) = e.pack_review %}
+<h3>Proposed project settings</h3>
+{% for change in review.changes %}<p><strong>{{ change.key }}</strong>{% if change.gated %} · gated{% endif %}<br>Current <code>{{ change.from }}</code><br>Proposed <code>{{ change.to }}</code></p>{% endfor %}
+{% if e.enabled %}
+<form method="post" action="/ui/engine/registry/approve">
+{% call ui::csrf(csrf) %}{% endcall %}
+<input type="hidden" name="project" value="{{ project }}"><input type="hidden" name="registry_id" value="{{ r.id }}"><input type="hidden" name="name" value="{{ e.name }}"><input type="hidden" name="version" value="{{ e.version }}"><input type="hidden" name="checksum" value="{{ e.checksum }}"><input type="hidden" name="pack_review" value="{{ review.token }}">
+{% if review.gated %}<label><input type="checkbox" required name="confirm_gated" value="true"> Confirm gated changes</label>{% endif %}
+<button type="submit">Apply reviewed changes</button></form>
+{% else %}<p>Approve and enable this pack before applying changes.</p>{% endif %}
+{% endif %}
 <h3>Permissions</h3><ul>{% for permission in e.permissions %}<li>{{ permission }}</li>{% endfor %}{% if e.permissions.is_empty() %}<li>No additional permissions</li>{% endif %}</ul>
 {% if let Some(d) = e.permission_diff %}<section class="notice warning"><h3>Permissions changed since the previous approval</h3><p>Review these differences before approving this update.</p>
 {% if !d.added.is_empty() %}<h4>Added</h4><ul>{% for x in d.added %}<li>{{ x }}</li>{% endfor %}</ul>{% endif %}
@@ -27,7 +43,7 @@
 {% if !d.unchanged.is_empty() %}<h4>Unchanged</h4><ul>{% for x in d.unchanged %}<li>{{ x }}</li>{% endfor %}</ul>{% endif %}</section>{% endif %}
 {% if no_project %}<p>Choose a project to approve this extension.</p>{% else %}
 {% if e.checksum_changed %}<p class="notice warning">The content changed. Review the current entry and permissions before approving.</p>{% endif %}
-{% if !e.approved %}<form method="post" action="/ui/engine/registry/approve">{% call ui::csrf(csrf) %}{% endcall %}<input type="hidden" name="registry_id" value="{{ r.id }}"><input type="hidden" name="name" value="{{ e.name }}"><input type="hidden" name="version" value="{{ e.version }}"><button type="submit">{% if e.update_available %}Approve update{% else %}Approve for this project{% endif %}</button></form>{% endif %}
+{% if !e.approved %}<form method="post" action="/ui/engine/registry/approve">{% call ui::csrf(csrf) %}{% endcall %}<input type="hidden" name="registry_id" value="{{ r.id }}"><input type="hidden" name="name" value="{{ e.name }}"><input type="hidden" name="version" value="{{ e.version }}"><input type="hidden" name="project" value="{{ project }}"><input type="hidden" name="checksum" value="{{ e.checksum }}"><button type="submit">{% if e.update_available %}Approve update{% else %}Approve for this project{% endif %}</button></form>{% endif %}
 {% if e.approved %}<form method="post" action="/ui/engine/registry/extension-switch">{% call ui::csrf(csrf) %}{% endcall %}<input type="hidden" name="registry_id" value="{{ r.id }}"><input type="hidden" name="name" value="{{ e.name }}"><input type="hidden" name="version" value="{{ e.version }}"><input type="hidden" name="state" value="{{ e.next_state }}"><button class="secondary" type="submit">{% if e.enabled %}Switch off extension{% else %}Enable extension{% endif %}</button></form>{% endif %}
 {% endif %}</details>{% endfor %}</article>{% endfor %}
 </section>

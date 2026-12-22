@@ -240,7 +240,14 @@ impl PostgresStore {
                                                   excluded.cache_read_tokens),
                      reasoning_tokens = GREATEST(usage_records.reasoning_tokens,
                                                  excluded.reasoning_tokens)
-                 WHERE usage_records.token_id = excluded.token_id"
+                 WHERE usage_records.token_id = excluded.token_id
+                   AND usage_records.project_id IS NOT DISTINCT FROM excluded.project_id
+                   AND (usage_records.input_tokens < excluded.input_tokens
+                     OR usage_records.output_tokens < excluded.output_tokens
+                     OR usage_records.cache_write_5m_tokens < excluded.cache_write_5m_tokens
+                     OR usage_records.cache_write_1h_tokens < excluded.cache_write_1h_tokens
+                     OR usage_records.cache_read_tokens < excluded.cache_read_tokens
+                     OR usage_records.reasoning_tokens < excluded.reasoning_tokens)"
                     )),
                     id,
                     batch,
@@ -253,7 +260,8 @@ impl PostgresStore {
                 .await?;
                 break (row, old);
             };
-            // No row: another token already holds this key. Its counts are not ours to merge.
+            // No row: another token/project owns this key or no counts grew.
+            // A retry with the same counts must not silently reprice history.
             let Some(row) = row else {
                 written.duplicate += 1;
                 continue;
@@ -422,7 +430,7 @@ impl PostgresStore {
         limit: u32,
     ) -> StoreResult<Vec<RepriceRow>> {
         sqlx::query(
-            "SELECT id, model, speed, input_tokens, output_tokens, cache_write_5m_tokens,
+            "SELECT id, project_id, model, speed, input_tokens, output_tokens, cache_write_5m_tokens,
                     cache_write_1h_tokens, cache_read_tokens, reasoning_tokens
              FROM usage_records
              WHERE ($1::timestamptz IS NULL OR occurred_at >= $1)
@@ -439,6 +447,7 @@ impl PostgresStore {
         .iter()
         .map(|r| {
             Ok(RepriceRow {
+                project: r.try_get::<Option<Uuid>,_>("project_id")?.map(Into::into),
                 id: r.try_get::<Uuid, _>("id")?.into(),
                 model: r.try_get("model")?,
                 speed: r.try_get("speed")?,

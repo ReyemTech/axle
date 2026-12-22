@@ -577,8 +577,8 @@ change in both themes. It is off by default.
 
 **Engine** (`/ui/engine`) shows whether the delivery engine runs (Health) and what it
 decided and did (it runs whenever a GitHub credential is configured, see
-[Delivery](delivery.md#the-delivery-engine)). It only reads; nothing on it changes a task or
-a pull request. Engine status and history are server-wide, regardless of the selected project
+[Delivery](delivery.md#the-delivery-engine)). Engine status and history are server-wide,
+regardless of the selected project
 scope, because the engine runs and reconciles across the server.
 
 The **Registry** tab lists built-in rules, their descriptions, settings keys and project
@@ -591,6 +591,11 @@ language. An update with unchanged permissions can be approved in one click; if 
 changed, the full list and added/removed permissions appear for review first. Registry and
 extension kill switches stop their selected scope, and the audit view records subscriptions,
 refreshes, approvals and switches. Every form submission includes the session CSRF token.
+For [project packs](extensions.md#project-packs), inspect the pinned content before approving.
+Settings and tier presets show current and proposed values. After approval, confirm any gated
+changes and select **Apply reviewed changes**. Check rules create a task for a human-reviewed
+pull request. Prices apply to new usage in the selected project.
+
 Registry subscriptions and extension enable/disable choices can also come from `axle.toml` and
 `.axle/config.toml`; new subscriptions and unapproved enables wait as pending changes. The
 Registry tab lets you approve and apply or reject these changes; approval appends an active

@@ -144,6 +144,7 @@ pub struct UsageRow {
 /// A stored record as the repricer sees it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RepriceRow {
+    pub project: Option<ProjectId>,
     pub id: UsageId,
     pub model: String,
     pub speed: Option<String>,
