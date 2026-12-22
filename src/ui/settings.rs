@@ -819,7 +819,7 @@ impl RowContext {
             &self.all,
             &self.overridden_in,
             self.effective.review_request_as() == "none",
-            custom,
+            &custom,
         );
         let test = posted
             .and_then(|f| form_field(f, key, TEST_PATH))
@@ -841,7 +841,7 @@ impl RowContext {
         }
         r.pending = self.pending_rows(Some(key));
         if matches!(e.spec.kind, Kind::RiskTiers) && r.editable {
-            r.cover = Some(cover(&e.value, custom, test));
+            r.cover = Some(cover(&e.value, &custom, test));
             if let Some(f) = r.fields.iter_mut().find(|f| f.name == TEST_PATH) {
                 f.value = test.to_string();
             }
@@ -902,13 +902,9 @@ fn reported_lines(reported: &[crate::store::HarnessModels]) -> Vec<String> {
         .collect()
 }
 
-/// `delivery.auto_merge_presets` in effect.
-fn custom_presets(effective: &Effective) -> &Value {
-    effective
-        .entries
-        .iter()
-        .find(|e| e.spec.key == "delivery.auto_merge_presets")
-        .map_or(&Value::Null, |e| &e.value)
+/// The owner's custom and approved repo-local presets in effect.
+fn custom_presets(effective: &Effective) -> Value {
+    effective.auto_merge_presets_with_local()
 }
 
 pub async fn settings_page(
@@ -1420,9 +1416,13 @@ fn preset_choices(selected: &[&str], custom: &Value) -> Vec<Choice> {
         .collect();
     if let Some(mine) = custom.as_object() {
         out.extend(mine.iter().map(|(name, p)| {
-            let key = format!("{CUSTOM_PREFIX}{name}");
+            let (key, group) = if name.starts_with("local.") {
+                (name.clone(), "Repo presets")
+            } else {
+                (format!("{CUSTOM_PREFIX}{name}"), "Your presets")
+            };
             let hint = p["description"].as_str().unwrap_or_default();
-            choice(key.clone(), key, "Your presets", hint)
+            choice(key.clone(), key, group, hint)
         }));
     }
     unknown_presets(&mut out, selected.iter().copied());
@@ -2822,7 +2822,7 @@ pub async fn preview_setting(
                 let effective =
                     settings::effective_with_presets(&*state.store, project_of(scope)).await?;
                 let test = form_field(&form, key, TEST_PATH).unwrap_or_default();
-                Some(cover(&value, custom_presets(&effective), test))
+                Some(cover(&value, &custom_presets(&effective), test))
             } else {
                 None
             };
@@ -3014,6 +3014,18 @@ pub async fn save_section(
 mod tests {
     use super::*;
     use crate::settings::{KEYS, Kind};
+
+    #[test]
+    fn repo_local_presets_are_picker_options() {
+        let options = preset_choices(
+            &["local.acme"],
+            &json!({"local.acme": {"description": "Acme tiers"}}),
+        );
+        let local = options.iter().find(|o| o.value == "local.acme").unwrap();
+        assert_eq!(local.group, "Repo presets");
+        assert!(local.selected);
+        assert_eq!(local.hint, "Acme tiers");
+    }
 
     #[test]
     fn a_word_shared_by_two_settings_is_labelled_for_each() {

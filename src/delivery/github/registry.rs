@@ -186,6 +186,39 @@ pub async fn list_tree(
     Ok(tree.tree)
 }
 
+/// Lists one directory at an immutable commit through the Contents API. Unlike a recursive
+/// tree, its size depends only on this directory, not on the size of the repository.
+pub async fn list_directory(
+    transport: &Transport,
+    repo: &RepoRef,
+    commit: &str,
+    path: &str,
+    max_entries: usize,
+) -> Result<Vec<TreeEntry>, ObserveError> {
+    if !valid_commit(commit) || !valid_path(path) || max_entries == 0 {
+        return Err(query_error("invalid commit, path or directory limit"));
+    }
+    let path = path.split('/').map(segment).collect::<Vec<_>>().join("/");
+    let url = format!(
+        "/repos/{}/{}/contents/{}?ref={}",
+        segment(&repo.owner),
+        segment(&repo.name),
+        path,
+        commit
+    );
+    let (entries, _) = transport
+        .rest_get_public_bounded::<Vec<TreeEntry>>(
+            repo,
+            &url,
+            max_entries.saturating_mul(4096).saturating_add(4096),
+        )
+        .await?;
+    if entries.len() > max_entries {
+        return Err(query_error("directory exceeds the entry limit"));
+    }
+    Ok(entries)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
