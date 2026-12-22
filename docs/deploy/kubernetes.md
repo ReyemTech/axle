@@ -46,6 +46,29 @@ cosign verify ghcr.io/reyemtech/charts/axle:X.Y.Z \
 
 Charts published before this signing was added (0.1.13 and earlier) carry no signature.
 
+## Install with Argo CD
+
+[`deploy/argocd/application.yaml`](../../deploy/argocd/application.yaml) is an Argo CD
+Application for the same OCI chart. Argo CD renders with `helm template`, which cannot keep
+a generated sign-in secret, so create it first ([why](#secret-with-your-own-secret-gitops-pulumi-argo-cd)):
+
+```sh
+kubectl create namespace axle
+kubectl create secret generic axle-admin -n axle \
+  --from-literal=admin-secret="$(openssl rand -hex 16)"
+```
+
+Set `publicUrl` in the file to the address machines reach Axle at (or set it to `""` and
+add an ingress host, which it is then derived from), then apply it:
+
+```sh
+kubectl apply -n argocd -f deploy/argocd/application.yaml
+```
+
+`targetRevision: "*"` follows the latest release, and the automated sync policy upgrades
+as soon as a new chart is published. To upgrade on your own terms, pin a version, for
+example `targetRevision: 0.3.3`. Other values go under `spec.source.helm.valuesObject`.
+
 ## Values summary
 
 | Value | Default | Meaning |

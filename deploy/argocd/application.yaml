@@ -1,0 +1,39 @@
+# Installs the Axle Helm chart with Argo CD. See docs/deploy/kubernetes.md#install-with-argo-cd.
+# Create the sign-in Secret first (Argo CD renders with `helm template`, which cannot keep a
+# generated one across syncs):
+#   kubectl create namespace axle
+#   kubectl create secret generic axle-admin -n axle \
+#     --from-literal=admin-secret="$(openssl rand -hex 16)"
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: axle
+  namespace: argocd
+spec:
+  project: default
+  source:
+    # An OCI Helm chart: no oci:// scheme in repoURL.
+    repoURL: ghcr.io/reyemtech/charts
+    chart: axle
+    # "*" follows the latest release. Pin a version (e.g. "0.3.3") to upgrade on your own terms.
+    targetRevision: "*"
+    helm:
+      valuesObject:
+        ui:
+          auth:
+            mode: secret
+            secret:
+              existingSecret: axle-admin
+              key: admin-secret
+        # The address machines reach Axle at, used by Tokens -> Connect a machine. To derive
+        # it from an ingress host instead, set it to "" and configure ingress.hosts.
+        publicUrl: https://axle.example.com
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: axle
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
