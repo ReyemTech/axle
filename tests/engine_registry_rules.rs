@@ -387,7 +387,11 @@ async fn one_entrys_failure_does_not_repeat_anothers_comment() {
     ]));
     let out = f.handler.execute(&a, &target).await;
     assert!(matches!(out, HandlerOutcome::Failed { .. }), "{out:?}");
-    // The retry is due after the backoff.
+    // The retry is due after the backoff; it reads the comments for an earlier copy first.
+    f.stub.get(
+        "/repos/acme/web/issues/4/comments?per_page=100&page=1",
+        vec![StubResponse::ok(json!([]))],
+    );
     f.clock.advance(time::Duration::minutes(5));
     let out = f.handler.execute(&a, &target).await;
     assert_eq!(out, HandlerOutcome::Done);

@@ -52,6 +52,8 @@ impl RegistryHandler {
         target: &ActionTarget<'_>,
         name: &str,
         action: &Value,
+        send_key: &str,
+        retry: bool,
     ) -> Result<String, (String, String)> {
         let number = target.key.number;
         let text = |k: &str| action[k].as_str().unwrap_or_default().to_string();
@@ -60,8 +62,26 @@ impl RegistryHandler {
         };
         match action["kind"].as_str() {
             Some("pr.comment") => {
+                // An earlier attempt's comment may be there though its answer was lost.
+                let marker = format!(
+                    "<!-- axle-rule:{} -->",
+                    &crate::service::registry::sha256_hex(send_key.as_bytes())[..16]
+                );
+                if retry {
+                    let comments = self
+                        .client
+                        .issue_comments(repo, number)
+                        .await
+                        .map_err(gh)?;
+                    if comments
+                        .iter()
+                        .any(|c| c["body"].as_str().is_some_and(|b| b.contains(&marker)))
+                    {
+                        return Ok("commented by an earlier attempt".into());
+                    }
+                }
                 let body = format!(
-                    "{}\n\n<sub>Posted by the Axle rule `{name}`.</sub>",
+                    "{}\n\n<sub>Posted by the Axle rule `{name}`.</sub>\n{marker}",
                     text("body")
                 );
                 self.client
@@ -139,8 +159,11 @@ impl ActionHandler for RegistryHandler {
                     now,
                 })
                 .await;
-            let attempt = match claim {
-                Ok(SendClaim::Claimed { attempt, .. }) => attempt,
+            let (attempt, resumed) = match claim {
+                Ok(SendClaim::Claimed {
+                    attempt,
+                    resumed_from,
+                }) => (attempt, resumed_from.is_some()),
                 // Done, or given up: this entry is finished either way.
                 Ok(SendClaim::Finished(_) | SendClaim::GaveUp(_)) => continue,
                 Ok(SendClaim::Busy(_) | SendClaim::Waiting(_)) => {
@@ -152,9 +175,10 @@ impl ActionHandler for RegistryHandler {
                     continue;
                 }
             };
-            // shortcut: a comment whose answer was lost is posted again on retry; check the
-            // PR's comments since the first claim if that shows up in practice.
-            let out = self.perform(&repo, target, name, &e["action"]).await;
+            let retry = attempt > 1 || resumed;
+            let out = self
+                .perform(&repo, target, name, &e["action"], &send_key, retry)
+                .await;
             let (state, class, reason, next) = match &out {
                 Ok(what) => (SendState::Sent, None, what.clone(), None),
                 Err((class, message)) => (
