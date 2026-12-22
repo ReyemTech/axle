@@ -145,6 +145,49 @@ store_matrix!(
 );
 
 store_matrix!(
+    all_task_source_configs_lists_every_binding_in_scope,
+    |store: Arc<dyn Store>| async move {
+        let a = store
+            .upsert_project("example/all-source-a", "A", NOW)
+            .await
+            .unwrap();
+        let b = store
+            .upsert_project("example/all-source-b", "B", NOW)
+            .await
+            .unwrap();
+        for (project_id, source, host) in [
+            (a.id, "feed.one", "feeds.one.test"),
+            (b.id, "feed.two", "feeds.two.test"),
+        ] {
+            store
+                .set_task_source_config(&TaskSourceConfig {
+                    project_id,
+                    source: source.into(),
+                    host: host.into(),
+                    external_project_id: String::new(),
+                    enabled: true,
+                    trigger: "feed".into(),
+                    config_json: "{}".into(),
+                    updated_at: NOW,
+                    standing_job_id: None,
+                })
+                .await
+                .unwrap();
+        }
+        let rows = store.list_all_task_source_configs().await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .any(|c| c.project_id == a.id && c.source == "feed.one")
+        );
+        assert!(
+            rows.iter()
+                .any(|c| c.project_id == b.id && c.source == "feed.two")
+        );
+    }
+);
+
+store_matrix!(
     external_ref_insert_is_idempotent_and_lookup_scoped,
     |store: Arc<dyn Store>| async move {
         let (project_id, task_id) = linked_task(&store).await;

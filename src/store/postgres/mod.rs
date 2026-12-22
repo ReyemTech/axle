@@ -415,6 +415,9 @@ impl Store for PostgresStore {
     ) -> StoreResult<Vec<super::TaskSourceConfig>> {
         PostgresStore::list_task_source_configs(self, s, h).await
     }
+    async fn list_all_task_source_configs(&self) -> StoreResult<Vec<super::TaskSourceConfig>> {
+        PostgresStore::list_all_task_source_configs(self).await
+    }
     async fn insert_external_ref(&self, r: &super::ExternalRef) -> StoreResult<bool> {
         PostgresStore::insert_external_ref(self, r).await
     }

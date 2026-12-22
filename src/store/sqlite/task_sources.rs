@@ -121,6 +121,13 @@ impl SqliteStore {
         rows.iter().map(config_from).collect()
     }
 
+    pub(super) async fn list_all_task_source_configs(&self) -> StoreResult<Vec<TaskSourceConfig>> {
+        let mut conn = self.db.read().await?;
+        let rows = sqlx::query("SELECT project_id, source, host, external_project_id, enabled, trigger, config_json, updated_at, standing_job_id FROM project_task_sources WHERE scope_id = ?1 ORDER BY project_id, source, host")
+            .bind(self.db.scope()).fetch_all(&mut *conn).await?;
+        rows.iter().map(config_from).collect()
+    }
+
     pub(super) async fn insert_external_ref(&self, r: &ExternalRef) -> StoreResult<bool> {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;

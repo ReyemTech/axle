@@ -602,7 +602,8 @@ impl AppState {
         use crate::delivery::engine::runner::Engine;
 
         let state = self.clone();
-        let run_engine = state.config.role != ServerRole::Web && state.github.is_some();
+        let run_remote_feeds = state.config.role != ServerRole::Web;
+        let run_engine = run_remote_feeds && state.github.is_some();
         for name in &state.config.retired_env {
             eprintln!(
                 "axl: warning: {name} is set but no longer read: the delivery engine runs whenever \
@@ -620,7 +621,9 @@ impl AppState {
                 fallback.as_secs()
             );
         } else {
-            eprintln!("axl: delivery engine: off (no GitHub credential)");
+            eprintln!(
+                "axl: delivery engine: off (no GitHub credential; remote feeds remain enabled)"
+            );
         }
         async move {
             let work_state = state.clone();
@@ -637,6 +640,20 @@ impl AppState {
                         // The term signal stops both tickers and the engine's detached prune loop
                         // when PostgreSQL drops this replica's advisory-lock session.
                         let term = state.leader.current().unwrap_or_default();
+                        let remote_feeds = Arc::new(
+                            crate::service::task_sources::remote_feed::RemoteFeedSource::new(
+                                state.store.clone(),
+                                Arc::new(crate::service::task_sources::TaskSourceService::new(
+                                    state.store.clone(),
+                                    state.tasks.clone(),
+                                )),
+                                state.clock.clone(),
+                            ),
+                        );
+                        let engine_state = state.clone();
+                        let remote_period = state.config.engine_reconcile;
+                        let engine_term = term.clone();
+                        let remote_term = term.clone();
                         // Each loop is boxed: inline, the join holds all their futures at
                         // once and polling it overflowed a debug build's 2 MiB test stack.
                         tokio::join!(
@@ -690,8 +707,15 @@ impl AppState {
                                 })
                             },
                             Box::pin(async move {
-                                if run_engine && let Some(engine) = Engine::from_state(&state) {
-                                    Box::pin(Arc::new(engine).run(term)).await;
+                                if run_engine && let Some(engine) = Engine::from_state(&engine_state) {
+                                    Box::pin(Arc::new(engine).run(engine_term)).await;
+                                }
+                            }),
+                            Box::pin(async move {
+                                if run_remote_feeds {
+                                    remote_feeds
+                                        .run_ticker(remote_term, remote_period)
+                                        .await;
                                 }
                             }),
                         );

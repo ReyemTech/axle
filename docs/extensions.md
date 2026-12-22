@@ -279,6 +279,16 @@ made with a client from one module, `src/egress.rs`, and from nowhere else:
 Reading a registry's index is not an extension call: it goes through the forge client, like
 every other GitHub read.
 
+## Remote task-source feeds
+
+An approved `task-source` entry may point at an HTTPS JSON feed. Its source URL is polled
+only for projects with an enabled task-source binding (`source` is the entry name, `host` is
+the URL host, `trigger` is `feed`, and `config_json.url` is the exact endpoint) and an exact
+enabled approval for the current entry checksum. The approval's `net:<host>` permission must
+match the endpoint. See
+[Remote feeds](task-sources.md#registry-remote-feeds) for the response shape and import rules.
+The feed poller runs on non-web leaders independently of the GitHub delivery engine.
+
 ## Proxied MCP tools
 
 An `mcp-tool` entry's `source` is a remote MCP server (Streamable HTTP). Axle connects to it

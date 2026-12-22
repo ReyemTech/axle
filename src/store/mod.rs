@@ -372,6 +372,8 @@ pub trait Store: Send + Sync {
         source: &str,
         host: &str,
     ) -> StoreResult<Vec<TaskSourceConfig>>;
+    /// All task-source bindings in the current scope, for bounded source reconciliation.
+    async fn list_all_task_source_configs(&self) -> StoreResult<Vec<TaskSourceConfig>>;
     /// Inserts the scoped external identity once. Returns true only for the winning insert.
     async fn insert_external_ref(&self, external_ref: &ExternalRef) -> StoreResult<bool>;
     async fn get_external_ref(

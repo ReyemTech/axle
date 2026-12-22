@@ -371,6 +371,11 @@ impl Store for PausingStore {
         self.inner.list_task_source_configs(source, host).await
     }
 
+    async fn list_all_task_source_configs(&self) -> StoreResult<Vec<TaskSourceConfig>> {
+        self.before("list_all_task_source_configs").await;
+        self.inner.list_all_task_source_configs().await
+    }
+
     async fn insert_external_ref(&self, external_ref: &ExternalRef) -> StoreResult<bool> {
         self.before("insert_external_ref").await;
         self.inner.insert_external_ref(external_ref).await

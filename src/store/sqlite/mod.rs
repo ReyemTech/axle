@@ -396,6 +396,9 @@ impl Store for SqliteStore {
     ) -> StoreResult<Vec<super::TaskSourceConfig>> {
         SqliteStore::list_task_source_configs(self, s, h).await
     }
+    async fn list_all_task_source_configs(&self) -> StoreResult<Vec<super::TaskSourceConfig>> {
+        SqliteStore::list_all_task_source_configs(self).await
+    }
     async fn insert_external_ref(&self, r: &super::ExternalRef) -> StoreResult<bool> {
         SqliteStore::insert_external_ref(self, r).await
     }
