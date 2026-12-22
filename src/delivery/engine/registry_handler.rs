@@ -122,12 +122,13 @@ impl RegistryHandler {
         &self,
         repo: &RepoRef,
         target: &ActionTarget<'_>,
-        name: &str,
-        registry: &str,
-        action: &Value,
+        entry: &Value,
         send_key: &str,
         retry: bool,
     ) -> Result<String, (String, String)> {
+        let name = entry["name"].as_str().unwrap_or_default();
+        let registry = entry["registry"].as_str().unwrap_or_default();
+        let action = &entry["action"];
         // On a retry, when the send was first claimed: an earlier attempt's note is newer.
         let since = if retry {
             match self.store.engine_send(send_key).await {
@@ -277,17 +278,7 @@ impl ActionHandler for RegistryHandler {
                 }
             };
             let retry = attempt > 1 || resumed;
-            let out = self
-                .perform(
-                    &repo,
-                    target,
-                    name,
-                    registry,
-                    &e["action"],
-                    &send_key,
-                    retry,
-                )
-                .await;
+            let out = self.perform(&repo, target, e, &send_key, retry).await;
             let (state, class, reason, next) = match &out {
                 Ok(what) => (SendState::Sent, None, what.clone(), None),
                 Err((class, message)) => (

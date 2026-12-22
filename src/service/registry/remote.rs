@@ -327,11 +327,14 @@ pub fn typed_facts(bytes: &[u8]) -> Option<Map<String, Value>> {
     )
 }
 
+/// A fact answer and when it was read.
+type Cached = (OffsetDateTime, Map<String, Value>);
+
 /// The compiled-in fact observer (key [`FACTS_KEY`]).
 pub struct RegistryFacts {
     remote: Arc<Remote>,
     /// Answers by request digest, with when they were read.
-    cache: Mutex<HashMap<String, (OffsetDateTime, Map<String, Value>)>>,
+    cache: Mutex<HashMap<String, Cached>>,
     clock: Arc<dyn Clock>,
 }
 
