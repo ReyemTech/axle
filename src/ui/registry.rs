@@ -6,6 +6,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
 };
 use serde::Deserialize;
+use sha2::Digest as _;
 use uuid::Uuid;
 
 use super::{
@@ -447,9 +448,10 @@ fn is_registry_config_change(change: &PendingChange) -> bool {
     )
 }
 
-/// The registry entries an `extension_enable` change would approve, as
-/// `registry:name:version:checksum` lines, so an approval can tell that a refresh changed
-/// them after the owner reviewed the page.
+/// A token for the registry entries an `extension_enable` change would approve: the hex
+/// SHA-256 of their sorted `registry:name:version:checksum` lines, so an approval can tell
+/// that a refresh changed them after the owner reviewed the page. One line of hex, because a
+/// browser rewrites a hidden field's line breaks to CRLF on submit.
 fn reviewed_entries(
     change: &PendingChange,
     registries: &[crate::service::registry::RegistryView],
@@ -457,7 +459,7 @@ fn reviewed_entries(
     if change.kind != "extension_enable" {
         return String::new();
     }
-    change
+    let mut lines = change
         .to_value
         .as_ref()
         .and_then(|v| v.get("enable"))
@@ -473,8 +475,12 @@ fn reviewed_entries(
                     .map(move |e| format!("{}:{}:{}:{}", r.id, e.name, e.version, e.checksum))
             })
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .collect::<Vec<_>>();
+    lines.sort();
+    sha2::Sha256::digest(lines.join("\n").as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn pending_row(
@@ -556,9 +562,9 @@ pub(super) async fn review_pending(
                 .list()
                 .await
                 .map_err(|e| UiError::Internal(e.to_string()))?;
-            // Native form submission normalizes hidden-field newlines to CRLF.
-            let reviewed = f.reviewed.replace("\r\n", "\n").replace('\r', "\n");
-            if reviewed_entries(&pending, &registries) != reviewed {
+            // The token is one line of hex (`reviewed_entries`), so a browser's CRLF
+            // rewrite of hidden fields cannot change it.
+            if reviewed_entries(&pending, &registries) != f.reviewed {
                 return Err(UiError::Invalid(
                     "A registry changed since you opened this review. Reload the Registry tab and review the change again.".into(),
                 ));
@@ -649,14 +655,20 @@ async fn apply_extension_config_change_atomic(
         ));
     }
 
-    // Resolve every name unambiguously before preparing any writes.
+    // Resolve every enabled name unambiguously before preparing any writes. A disable acts
+    // on the existing approvals, so it needs no current registry entry: an extension removed
+    // from its registry can still be switched off.
     let service = registry_admin::service(state);
     let registries = service
         .list()
         .await
         .map_err(|e| UiError::Internal(e.to_string()))?;
     let mut entries = BTreeMap::new();
-    for name in actions.keys() {
+    for name in actions
+        .iter()
+        .filter(|(_, enabled)| **enabled)
+        .map(|(name, _)| name)
+    {
         let matching = registries
             .iter()
             .flat_map(|registry| {
@@ -685,14 +697,11 @@ async fn apply_extension_config_change_atomic(
     for project_id in project_ids {
         let existing = state.store.extension_approvals(project_id).await?;
         for (name, enabled) in &actions {
-            let (registry, entry) = entries[name];
             if !enabled {
-                for old in existing.iter().filter(|approval| {
-                    approval.registry_id == registry.id && approval.name == *name
-                }) {
+                for old in existing.iter().filter(|approval| approval.name == *name) {
                     approval_writes.push(ExtensionApprovalWrite {
                         project_id,
-                        registry_id: registry.id,
+                        registry_id: old.registry_id,
                         name: old.name.clone(),
                         version: old.version.clone(),
                         checksum: old.checksum.clone(),
@@ -705,7 +714,7 @@ async fn apply_extension_config_change_atomic(
                     audit_writes.push(ExtensionAuditWrite {
                         id: Uuid::now_v7(),
                         project_id: Some(project_id),
-                        registry_id: Some(registry.id),
+                        registry_id: Some(old.registry_id),
                         extension_name: Some(old.name.clone()),
                         action: "extension.disabled_from_config".into(),
                         outcome: Some("ok".into()),
@@ -715,6 +724,7 @@ async fn apply_extension_config_change_atomic(
                 }
                 continue;
             }
+            let (registry, entry) = entries[name];
             let old = existing.iter().find(|approval| {
                 approval.registry_id == registry.id
                     && approval.name == *name
@@ -795,7 +805,8 @@ async fn apply_extension_config_change_atomic(
         parsed_json: Some(parsed),
         errors: snapshot.errors,
         state: "applied".into(),
-        created_at: now,
+        // After the snapshot it replaces, so it is the newest: the live one.
+        created_at: now.max(snapshot.created_at + time::Duration::microseconds(1)),
     };
     state
         .store
@@ -839,15 +850,40 @@ async fn apply_registry_config_change(state: &AppState, change: &PendingChange) 
     } else {
         "axle.toml"
     };
-    let snapshot = state
-        .store
-        .live_config_snapshots()
-        .await?
-        .into_iter()
+    let live = state.store.live_config_snapshots().await?;
+    let snapshot = live
+        .iter()
         .find(|s| s.project_id == project_id && s.path == file_path)
+        .cloned()
         .ok_or(UiError::Conflict(
             "The config file changed while this review was open. Refresh and review again.".into(),
         ))?;
+    // The repos each other live config layer declares: a subscription one file drops stays
+    // while another still declares it.
+    let other_layers: Vec<(String, String)> = live
+        .iter()
+        .filter(|s| s.id != snapshot.id)
+        .flat_map(|s| {
+            let layer = match s.project_id {
+                Some(p) => format!("project {p} {}", s.path),
+                None => s.path.clone(),
+            };
+            s.parsed_json
+                .as_ref()
+                .and_then(|p| p.get("registries"))
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|sub| sub.get("repo").and_then(serde_json::Value::as_str))
+                .filter_map(|repo| crate::service::registry::parse_spec(repo).ok())
+                .map(move |(repo, _)| (repo.to_string(), layer.clone()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let this_layer = match project_id {
+        Some(p) => format!("project {p} {file_path}"),
+        None => file_path.to_string(),
+    };
     let previous_repos: Vec<String> = change
         .from_value
         .as_ref()
@@ -887,6 +923,7 @@ async fn apply_registry_config_change(state: &AppState, change: &PendingChange) 
     }
     let existing = state.store.list_extension_registries().await?;
     let mut removals = Vec::new();
+    let mut dropped = false;
     let mut audits = Vec::new();
     for registry in existing
         .iter()
@@ -898,14 +935,30 @@ async fn apply_registry_config_change(state: &AppState, change: &PendingChange) 
         if previous_repos.iter().any(|repo| repo == &existing_repo)
             && !desired.iter().any(|repo| repo == &existing_repo)
         {
-            removals.push(registry.id);
+            let kept_by_layer = other_layers
+                .iter()
+                .find(|(repo, _)| repo == &existing_repo)
+                .map(|(_, layer)| layer);
+            dropped = true;
+            if kept_by_layer.is_none() {
+                removals.push(registry.id);
+            }
             audits.push(ExtensionAuditWrite {
                 id: Uuid::now_v7(),
-                project_id: None,
+                project_id,
                 registry_id: Some(registry.id),
                 extension_name: None,
-                action: "registry.removed_from_config".into(),
-                outcome: Some("ok".into()),
+                action: if kept_by_layer.is_some() {
+                    "registry.dropped_from_config_layer".into()
+                } else {
+                    "registry.removed_from_config".into()
+                },
+                outcome: Some(match kept_by_layer {
+                    Some(other) => {
+                        format!("dropped by {this_layer}; kept: {other} still declares it")
+                    }
+                    None => format!("removed: dropped by {this_layer}"),
+                }),
                 actor: Some("owner".into()),
                 created_at: state.clock.now(),
             });
@@ -941,7 +994,10 @@ async fn apply_registry_config_change(state: &AppState, change: &PendingChange) 
         parsed_json: Some(parsed),
         errors: snapshot.errors,
         state: "applied".into(),
-        created_at: state.clock.now(),
+        created_at: state
+            .clock
+            .now()
+            .max(snapshot.created_at + time::Duration::microseconds(1)),
     };
     state
         .store
@@ -951,6 +1007,13 @@ async fn apply_registry_config_change(state: &AppState, change: &PendingChange) 
             now: state.clock.now(),
             snapshot: write,
             replaces: snapshot.id,
+            // The keep-or-remove decision read every live layer: the store refuses it if
+            // they changed since.
+            live_layers: if dropped {
+                live.iter().map(|s| s.id).collect()
+            } else {
+                Vec::new()
+            },
             reads,
             removals,
             audits,

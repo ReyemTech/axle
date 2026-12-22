@@ -283,6 +283,13 @@ project; workspace config applies them across the scope's projects. The review s
 permissions before it creates or updates project approvals. If no project can receive a
 requested state change, the owner gets an actionable error and the snapshot remains pending.
 
+A file that drops a subscription unsubscribes the registry only when no other live config
+file still declares it. While another file does, the registry stays subscribed, and the
+audit log records `registry.dropped_from_config_layer` with the file that keeps it. If a
+config file changes between opening and approving such a review, the approval is refused:
+reload the Registry tab and review again. A file that disables an extension switches off its
+existing approvals even when its registry no longer lists it.
+
 The Registry 13+14 task explicitly accepts `[[registry]]` in both `axle.toml` and
 `.axle/config.toml`. This expands the earlier design text in section 3, which restricted
 registry declarations to the workspace file.

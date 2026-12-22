@@ -2154,3 +2154,417 @@ async fn registry_pack_shows_diff_and_requires_gated_confirmation() {
         3
     );
 }
+
+/// Seeds a live config snapshot of `project`'s file (the workspace's when `None`) that
+/// declares `registries`, as an approved earlier review would have left it.
+async fn registry_layer(app: &App, project: Option<uuid::Uuid>, registries: serde_json::Value) {
+    config_layer(app, project, registries, serde_json::json!({})).await;
+}
+
+async fn config_layer(
+    app: &App,
+    project: Option<uuid::Uuid>,
+    registries: serde_json::Value,
+    extensions: serde_json::Value,
+) {
+    let snapshot = axle::store::ConfigSnapshotWrite {
+        id: uuid::Uuid::now_v7(),
+        project_id: project,
+        source_id: None,
+        commit_sha: "seed000000".into(),
+        path: if project.is_some() {
+            ".axle/config.toml"
+        } else {
+            "axle.toml"
+        }
+        .into(),
+        blob_sha: None,
+        parsed_json: Some(serde_json::json!({
+            "settings": {}, "lock": [], "trusted": false,
+            "registries": registries, "extensions": extensions,
+        })),
+        errors: serde_json::json!([]),
+        state: "applied".into(),
+        created_at: app.state.clock.now(),
+    };
+    let stored = app
+        .state
+        .store
+        .apply_config_snapshot(&snapshot, None, None, &[])
+        .await
+        .unwrap();
+    assert!(stored.is_some());
+}
+
+/// The id of the open pending change of `kind`.
+async fn open_change(app: &App, kind: &str) -> String {
+    let open = app.state.store.open_pending_changes().await.unwrap();
+    let found: Vec<_> = open.iter().filter(|c| c.kind == kind).collect();
+    assert_eq!(found.len(), 1, "{open:?}");
+    found[0].id.to_string()
+}
+
+async fn config_text(
+    app: &App,
+    project: Option<axle::domain::ProjectId>,
+    commit: &str,
+    text: &str,
+) {
+    axle::service::config_files::apply(
+        &*app.state.store,
+        app.state.clock.now(),
+        &axle::service::config_files::FetchedFile {
+            project,
+            commit,
+            blob_sha: commit,
+            text,
+            trusted: false,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_registry_dropped_by_one_config_layer_stays_while_another_declares_it() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let now = app.state.clock.now();
+    let p = app
+        .state
+        .store
+        .upsert_project("github.com/acme/web", "web", now)
+        .await
+        .unwrap()
+        .id;
+    let registry = app
+        .state
+        .store
+        .put_extension_registry(&axle::store::ExtensionRegistryWrite {
+            id: uuid::Uuid::now_v7(),
+            forge: "github".into(),
+            host: "github.com".into(),
+            repo: "acme/registry".into(),
+            commit_sha: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            rev: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            state: "active".into(),
+            now,
+        })
+        .await
+        .unwrap();
+    let declared = serde_json::json!([
+        {"repo": "acme/registry", "rev": "0123456789abcdef0123456789abcdef01234567"}
+    ]);
+    registry_layer(&app, None, declared.clone()).await;
+    registry_layer(&app, Some(p.as_uuid()), declared).await;
+    async fn state_of(app: &App, id: uuid::Uuid) -> String {
+        app.state
+            .store
+            .list_extension_registries()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == id)
+            .unwrap()
+            .state
+    }
+    async fn approve(app: &App, cookie: &str, csrf: &str, id: &str) -> Page {
+        let body = form(csrf, &[("id", id), ("decision", "approve")]);
+        app.post_form("/ui/engine/registry/review-pending", Some(cookie), &body)
+            .await
+    }
+
+    // The project file drops it; the workspace file still declares it.
+    config_text(&app, Some(p), "p2aaaaaaaa", "version = 1\n").await;
+    let id = open_change(&app, "registry_subscription").await;
+    let page = approve(&app, &cookie, &csrf, &id).await;
+    assert_eq!(page.status, StatusCode::SEE_OTHER, "{}", page.body);
+    assert_eq!(state_of(&app, registry.id).await, "active");
+    let audit = app.state.store.extension_audit(10).await.unwrap();
+    let kept = audit
+        .iter()
+        .find(|a| a.action == "registry.dropped_from_config_layer")
+        .expect("the dropping layer is recorded");
+    assert_eq!(kept.project_id, Some(p.as_uuid()));
+    assert!(
+        kept.outcome
+            .as_deref()
+            .unwrap()
+            .contains("axle.toml still declares it"),
+        "{kept:?}"
+    );
+
+    // Now the workspace file drops it too: no layer declares it, so it is removed.
+    config_text(&app, None, "w2aaaaaaaa", "version = 1\n").await;
+    let id = open_change(&app, "registry_subscription").await;
+    let page = approve(&app, &cookie, &csrf, &id).await;
+    assert_eq!(page.status, StatusCode::SEE_OTHER, "{}", page.body);
+    assert_eq!(state_of(&app, registry.id).await, "removed");
+}
+
+#[tokio::test]
+async fn a_registry_kept_for_a_layer_replaced_since_is_refused() {
+    // Two layers drop the same registry at once: each review read the other's old
+    // snapshot, so each would keep it for the other. The second to apply must be refused.
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let now = app.state.clock.now();
+    let p = app
+        .state
+        .store
+        .upsert_project("github.com/acme/web", "web", now)
+        .await
+        .unwrap()
+        .id;
+    let registry = app
+        .state
+        .store
+        .put_extension_registry(&axle::store::ExtensionRegistryWrite {
+            id: uuid::Uuid::now_v7(),
+            forge: "github".into(),
+            host: "github.com".into(),
+            repo: "acme/registry".into(),
+            commit_sha: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            rev: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            state: "active".into(),
+            now,
+        })
+        .await
+        .unwrap();
+    let declared = serde_json::json!([
+        {"repo": "acme/registry", "rev": "0123456789abcdef0123456789abcdef01234567"}
+    ]);
+    registry_layer(&app, None, declared.clone()).await;
+    registry_layer(&app, Some(p.as_uuid()), declared).await;
+    config_text(&app, Some(p), "p2aaaaaaaa", "version = 1\n").await;
+    let project_change = open_change(&app, "registry_subscription").await;
+    config_text(&app, None, "w2aaaaaaaa", "version = 1\n").await;
+    let open = app.state.store.open_pending_changes().await.unwrap();
+    let workspace_change = open
+        .iter()
+        .find(|c| c.kind == "registry_subscription" && c.id.to_string() != project_change)
+        .unwrap()
+        .id
+        .to_string();
+    // The live layers both reviews read before either applied.
+    let live = app.state.store.live_config_snapshots().await.unwrap();
+    let workspace = live
+        .iter()
+        .find(|s| s.project_id.is_none())
+        .unwrap()
+        .clone();
+    let project = live
+        .iter()
+        .find(|s| s.project_id.is_some())
+        .unwrap()
+        .clone();
+    let body = form(&csrf, &[("id", &workspace_change), ("decision", "approve")]);
+    let page = app
+        .post_form("/ui/engine/registry/review-pending", Some(&cookie), &body)
+        .await;
+    assert_eq!(page.status, StatusCode::SEE_OTHER, "{}", page.body);
+
+    // The project review, from its stale view, keeps the registry for the old workspace file.
+    let refused = app
+        .state
+        .store
+        .approve_registry_config_change(&axle::store::RegistryConfigReviewWrite {
+            pending_id: project_change.parse().unwrap(),
+            actor: "owner".into(),
+            now,
+            snapshot: axle::store::ConfigSnapshotWrite {
+                id: uuid::Uuid::now_v7(),
+                project_id: project.project_id,
+                source_id: None,
+                commit_sha: project.commit_sha.clone(),
+                path: project.path.clone(),
+                blob_sha: None,
+                parsed_json: Some(serde_json::json!({"registries": []})),
+                errors: serde_json::json!([]),
+                state: "applied".into(),
+                created_at: app.state.clock.now() + time::Duration::seconds(1),
+            },
+            replaces: project.id,
+            live_layers: vec![workspace.id, project.id],
+            reads: vec![],
+            removals: vec![],
+            audits: vec![],
+        })
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+
+    // Through the UI it re-reads the live layers: none declares it now, so it is removed.
+    let body = form(&csrf, &[("id", &project_change), ("decision", "approve")]);
+    let page = app
+        .post_form("/ui/engine/registry/review-pending", Some(&cookie), &body)
+        .await;
+    assert_eq!(page.status, StatusCode::SEE_OTHER, "{}", page.body);
+    let state = app
+        .state
+        .store
+        .list_extension_registries()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == registry.id)
+        .unwrap()
+        .state;
+    assert_eq!(state, "removed");
+}
+
+#[tokio::test]
+async fn approving_extension_choices_reviewed_before_a_registry_change_is_refused() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    config_text(
+        &app,
+        None,
+        "w1aaaaaaaa",
+        "version = 1\n[extensions]\nenable = [\"lint\"]\n",
+    )
+    .await;
+    let id = open_change(&app, "extension_enable").await;
+    // The page's token is one line of hex: a browser rewrites line breaks in a hidden
+    // field to CRLF on submit, which would make every honest approval look stale.
+    let page = app.get("/ui/engine/registry", Some(&cookie)).await;
+    let tokens = page.attrs(
+        "form[action='/ui/engine/registry/review-pending'] input[name=reviewed]",
+        "value",
+    );
+    assert_eq!(tokens.len(), 1, "{tokens:?}");
+    let token = tokens[0].clone();
+    assert!(
+        token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{token:?}"
+    );
+    async fn decide(app: &App, cookie: &str, csrf: &str, id: &str, reviewed: &str) -> Page {
+        let body = form(
+            csrf,
+            &[("id", id), ("reviewed", reviewed), ("decision", "approve")],
+        );
+        app.post_form("/ui/engine/registry/review-pending", Some(cookie), &body)
+            .await
+    }
+    // A token from before a registry change is refused, and the change stays open.
+    let refused = decide(&app, &cookie, &csrf, &id, &"0".repeat(64)).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    assert!(
+        refused
+            .body
+            .contains("changed since you opened this review")
+    );
+    // The page's own token passes the guard: what refuses it now is that no project has
+    // approved "lint", not the review token.
+    let current = decide(&app, &cookie, &csrf, &id, &token).await;
+    assert!(
+        !current
+            .body
+            .contains("changed since you opened this review"),
+        "{}",
+        current.body
+    );
+    assert!(
+        current
+            .body
+            .contains("no projects to receive the per-project approvals"),
+        "{}",
+        current.body
+    );
+    assert_eq!(
+        open_change(&app, "extension_enable").await,
+        id,
+        "still open"
+    );
+}
+
+#[tokio::test]
+async fn config_review_disables_an_extension_its_registry_no_longer_lists() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let now = app.state.clock.now();
+    let p = app
+        .state
+        .store
+        .upsert_project("github.com/acme/web", "web", now)
+        .await
+        .unwrap()
+        .id;
+    // The registry no longer lists "gone", but the project still has it approved and on.
+    let registry = app
+        .state
+        .store
+        .put_extension_registry(&axle::store::ExtensionRegistryWrite {
+            id: uuid::Uuid::now_v7(),
+            forge: "github".into(),
+            host: "github.com".into(),
+            repo: "acme/registry".into(),
+            commit_sha: None,
+            rev: None,
+            state: "active".into(),
+            now,
+        })
+        .await
+        .unwrap();
+    app.state
+        .store
+        .put_extension_approval(&axle::store::ExtensionApprovalWrite {
+            project_id: p.as_uuid(),
+            registry_id: registry.id,
+            name: "gone".into(),
+            version: "1.0.0".into(),
+            checksum: "sha256-old".into(),
+            permissions: serde_json::json!([]),
+            mode: "shadow".into(),
+            state: "enabled".into(),
+            now,
+            clears_pin: true,
+        })
+        .await
+        .unwrap();
+    config_layer(
+        &app,
+        Some(p.as_uuid()),
+        serde_json::json!([]),
+        serde_json::json!({"enable": ["gone"]}),
+    )
+    .await;
+    config_text(
+        &app,
+        Some(p),
+        "p2aaaaaaaa",
+        "version = 1\n[extensions]\ndisable = [\"gone\"]\n",
+    )
+    .await;
+    let id = open_change(&app, "extension_enable").await;
+    let page = app.get("/ui/engine/registry", Some(&cookie)).await;
+    let token = page.attrs(
+        "form[action='/ui/engine/registry/review-pending'] input[name=reviewed]",
+        "value",
+    )[0]
+    .clone();
+    let body = form(
+        &csrf,
+        &[("id", &id), ("reviewed", &token), ("decision", "approve")],
+    );
+    let done = app
+        .post_form("/ui/engine/registry/review-pending", Some(&cookie), &body)
+        .await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    let approvals = app
+        .state
+        .store
+        .extension_approvals(p.as_uuid())
+        .await
+        .unwrap();
+    assert_eq!(approvals.len(), 1, "{approvals:?}");
+    assert_eq!(approvals[0].state, "disabled");
+}

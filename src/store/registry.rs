@@ -200,6 +200,11 @@ pub struct RegistryConfigReviewWrite {
     pub now: OffsetDateTime,
     pub snapshot: ConfigSnapshotWrite,
     pub replaces: Uuid,
+    /// When the review drops a subscription: every live config snapshot it read to decide
+    /// whether another layer still declares it. The review is refused unless these are still
+    /// exactly the live layers, so a layer changed or added since cannot be missed. Empty
+    /// when nothing is dropped.
+    pub live_layers: Vec<Uuid>,
     pub reads: Vec<RegistryReadWrite>,
     pub removals: Vec<Uuid>,
     pub audits: Vec<ExtensionAuditWrite>,
