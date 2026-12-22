@@ -28,14 +28,19 @@ pub const RULE: &str = "registry";
 pub const ACTION_KIND: &str = "axle.registry";
 /// Where the rule pass puts the project's rules in `RuleContext::extensions`.
 pub const EXTENSION_KEY: &str = "axle.registry";
+/// Where the rule pass puts the project's id, whose registry facts `fact.*` paths read.
+pub const PROJECT_KEY: &str = "axle.registry.project";
+/// The snapshot key registry fact providers write (`service::registry::remote`):
+/// `extra.registry.<project>.<extension>.<field>`. Only `fact.*` paths read it.
+pub const FACTS_KEY: &str = "registry";
 /// The longest note or comment body a rule may carry.
 pub const MAX_BODY: usize = 2000;
 /// The most conditions one rule may have.
 pub const MAX_CONDITIONS: usize = 20;
 
 /// The snapshot fields a condition may read; an `extra.<key>.<field>…` path reads an
-/// observer extension's facts instead. (`fact.<extension>.<field>`, the registry's own fact
-/// providers, waits for the tier 3 fact observer.)
+/// observer extension's facts instead, and `fact.<owner>.<name>.<field>` a registry fact
+/// provider's, for the rule's own project.
 pub const FIELDS: &[&str] = &[
     "change.files",
     "change.additions",
@@ -78,9 +83,21 @@ pub struct Condition {
 /// What a declarative rule may do. There is deliberately no merge, approve or complete.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuleAction {
-    TaskNote { body: String },
-    PrComment { body: String },
-    Label { label: String },
+    TaskNote {
+        body: String,
+    },
+    PrComment {
+        body: String,
+    },
+    Label {
+        label: String,
+    },
+    /// Sends the PR key and `payload` to an approved `action` extension of the rule's own
+    /// registry (`registry_handler`). Its answer is never acted on.
+    RemoteAction {
+        extension: String,
+        payload: Value,
+    },
 }
 
 impl RuleAction {
@@ -90,6 +107,7 @@ impl RuleAction {
             Self::TaskNote { .. } => "task.note",
             Self::PrComment { .. } => "pr.comment",
             Self::Label { .. } => "pr.label",
+            Self::RemoteAction { .. } => "remote.action",
         }
     }
 
@@ -100,6 +118,9 @@ impl RuleAction {
                 json!({ "kind": self.word(), "body": body })
             }
             Self::Label { label } => json!({ "kind": self.word(), "label": label }),
+            Self::RemoteAction { extension, payload } => {
+                json!({ "kind": self.word(), "extension": extension, "payload": payload })
+            }
         }
     }
 }
@@ -108,9 +129,15 @@ fn known_path(path: &str) -> bool {
     if FIELDS.contains(&path) {
         return true;
     }
-    // extra.<key>.<field…>
+    // extra.<key>.<field…>, or fact.<owner>.<name>.<field…>
     let parts: Vec<&str> = path.split('.').collect();
-    parts[0] == "extra" && parts.len() >= 3 && parts.iter().all(|s| !s.is_empty())
+    parts.iter().all(|s| !s.is_empty())
+        && match parts[0] {
+            // Registry facts are per project: they are read only as `fact.*`.
+            "extra" => parts.len() >= 3 && parts[1] != FACTS_KEY,
+            "fact" => parts.len() >= 4,
+            _ => false,
+        }
 }
 
 fn parse_cmp(path: &str, v: &Value) -> Result<Cmp, String> {
@@ -174,7 +201,7 @@ pub fn parse_rule(fields: &Map<String, Value>) -> Result<(Vec<Condition>, RuleAc
     for (path, v) in when {
         if !known_path(path) {
             return Err(format!(
-                "unknown field {path:?}: use one of {} or extra.<key>.<field>",
+                "unknown field {path:?}: use one of {}, extra.<key>.<field> or fact.<extension>.<field>",
                 FIELDS.join(", ")
             ));
         }
@@ -191,6 +218,7 @@ pub fn parse_rule(fields: &Map<String, Value>) -> Result<(Vec<Condition>, RuleAc
     let allowed: &[&str] = match kind {
         "task.note" | "pr.comment" => &["kind", "body"],
         "pr.label" => &["kind", "label"],
+        "remote.action" => &["kind", "extension", "payload"],
         "merge" | "approve" | "complete" | "pr.merge" | "pr.approve" | "task.complete" => {
             return Err(format!(
                 "a declarative rule can never {}; use task.note, pr.comment or pr.label",
@@ -199,7 +227,7 @@ pub fn parse_rule(fields: &Map<String, Value>) -> Result<(Vec<Condition>, RuleAc
         }
         other => {
             return Err(format!(
-                "unknown action {other:?}: use task.note, pr.comment or pr.label"
+                "unknown action {other:?}: use task.note, pr.comment, pr.label or remote.action"
             ));
         }
     };
@@ -213,6 +241,26 @@ pub fn parse_rule(fields: &Map<String, Value>) -> Result<(Vec<Condition>, RuleAc
         "pr.comment" => RuleAction::PrComment {
             body: parse_body(action, kind)?,
         },
+        "remote.action" => {
+            let extension = action
+                .get("extension")
+                .and_then(Value::as_str)
+                .filter(|n| crate::service::registry::valid_name(n) && !n.starts_with("local."))
+                .ok_or("a remote.action needs the extension = \"<owner>.<name>\" it sends to")?;
+            let payload = match action.get("payload") {
+                None => json!({}),
+                Some(p @ Value::Object(_)) if p.to_string().len() <= MAX_BODY => p.clone(),
+                Some(_) => {
+                    return Err(format!(
+                        "a remote.action payload is a table of at most {MAX_BODY} bytes"
+                    ));
+                }
+            };
+            RuleAction::RemoteAction {
+                extension: extension.to_string(),
+                payload,
+            }
+        }
         _ => {
             let label = action
                 .get("label")
@@ -250,8 +298,9 @@ pub fn check_permission(action: &RuleAction, permissions: &[&str]) -> Result<(),
     }
 }
 
-/// The value at `path` on `s`; `None` when it is not there (a missing fact).
-fn field(s: &PrSnapshot, path: &str) -> Option<Value> {
+/// The value at `path` on `s`; `None` when it is not there (a missing fact). `fact.*` paths
+/// read `project`'s registry facts.
+fn field(s: &PrSnapshot, path: &str, project: Option<&str>) -> Option<Value> {
     let c = &s.change;
     let sum = |f: fn(&crate::delivery::engine::model::ChangedFile) -> i64| {
         json!(c.files.iter().map(f).sum::<i64>())
@@ -272,6 +321,15 @@ fn field(s: &PrSnapshot, path: &str) -> Option<Value> {
         "change.head" => json!(c.source_branch),
         "change.merge_state" => json!(c.merge_state.as_str()),
         "ci.state" => json!(s.checks.rollup.as_str()),
+        _ if path.starts_with("fact.") => {
+            let mut parts = path["fact.".len()..].split('.');
+            let name = format!("{}.{}", parts.next()?, parts.next()?);
+            let mut v = s.extra.get(FACTS_KEY)?.get(project?)?.get(&name)?;
+            for p in parts {
+                v = v.get(p)?;
+            }
+            v.clone()
+        }
         _ => {
             let mut parts = path.strip_prefix("extra.")?.split('.');
             let mut v = s.extra.get(parts.next()?)?;
@@ -294,7 +352,12 @@ fn glob_match(glob: &str, v: &Value) -> bool {
 /// Whether `c` holds on `s`. A missing field is false. A list field (`change.paths`, or a
 /// list fact) holds when any element does; `gt` and `lt` compare its length.
 pub fn holds(s: &PrSnapshot, c: &Condition) -> bool {
-    let Some(v) = field(s, &c.path) else {
+    holds_for(s, c, None)
+}
+
+/// [`holds`], with `fact.*` paths reading `project`'s registry facts.
+pub fn holds_for(s: &PrSnapshot, c: &Condition, project: Option<&str>) -> bool {
+    let Some(v) = field(s, &c.path, project) else {
         return false;
     };
     let items: Vec<&Value> = match &v {
@@ -357,6 +420,7 @@ impl Rule for RegistryRule {
         let Some(rules) = rules else {
             return Decision::skip(rule, "the project has no approved declarative rules");
         };
+        let project = ctx.extensions.get(PROJECT_KEY).and_then(Value::as_str);
         let mut matched = Vec::new();
         for r in rules {
             let Some(fields) = r.as_object() else {
@@ -366,7 +430,7 @@ impl Rule for RegistryRule {
             let Ok((conditions, action)) = parse_rule(fields) else {
                 continue;
             };
-            if conditions.iter().all(|c| holds(s, c)) {
+            if conditions.iter().all(|c| holds_for(s, c, project)) {
                 matched.push(json!({
                     "name": r["name"],
                     "registry": r["registry"],

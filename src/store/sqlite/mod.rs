@@ -3272,6 +3272,17 @@ impl Store for SqliteStore {
     ) -> StoreResult<Vec<ExtensionApproval>> {
         SqliteStore::extension_approvals(self, project_id).await
     }
+    async fn set_registry_secret(
+        &self,
+        id: uuid::Uuid,
+        sealed: &[u8],
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        SqliteStore::set_registry_secret(self, id, sealed, now).await
+    }
+    async fn registry_secret(&self, id: uuid::Uuid) -> StoreResult<Option<Vec<u8>>> {
+        SqliteStore::registry_secret(self, id).await
+    }
     async fn pin_extension_tools(
         &self,
         key: &crate::store::ExtensionKey,

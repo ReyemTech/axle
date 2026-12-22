@@ -47,7 +47,7 @@ fn snapshot() -> PrSnapshot {
         "threads":{"items":[],"complete":true},
         "conversation":{"comments":[],"complete":true},
         "taken_at":"2026-12-15T10:00:00Z", "observed_with":"test",
-        "extra": {"registry": {"denied": 2}, "lint": {"warnings": 0}}
+        "extra": {"scan": {"denied": 2}, "lint": {"warnings": 0}}
     }))
     .unwrap()
 }
@@ -79,7 +79,7 @@ fn each_comparison_holds_as_written() {
         ("change.paths", json!({"eq": "src/a.rs"}), true),
         ("change.paths", json!({"ne": "src/a.rs"}), false),
         ("change.paths", json!({"gt": 2}), false),
-        ("extra.registry.denied", json!({"gt": 0}), true),
+        ("extra.scan.denied", json!({"gt": 0}), true),
         ("extra.lint.warnings", json!({"eq": 0}), true),
     ];
     for (path, cmp, want) in cases {

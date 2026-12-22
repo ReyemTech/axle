@@ -651,6 +651,29 @@ impl SqliteStore {
                 })
             }).collect()
     }
+    pub(super) async fn set_registry_secret(
+        &self,
+        id: Uuid,
+        sealed: &[u8],
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let mut tx = self.db.write().await?;
+        let n = sqlx::query("UPDATE extension_registries SET signing_secret=?3, updated_at=?4 WHERE scope_id = ?1 AND id=?2 AND state <> 'removed'")
+            .bind(self.db.scope()).bind(id.to_string()).bind(sealed).bind(ts::enc(now))
+            .execute(&mut *tx).await?.rows_affected();
+        tx.commit().await?;
+        Ok(n > 0)
+    }
+    pub(super) async fn registry_secret(&self, id: Uuid) -> StoreResult<Option<Vec<u8>>> {
+        let v: Option<Option<Vec<u8>>> = sqlx::query_scalar(
+            "SELECT signing_secret FROM extension_registries WHERE scope_id = ?1 AND id=?2",
+        )
+        .bind(self.db.scope())
+        .bind(id.to_string())
+        .fetch_optional(&mut *self.db.read().await?)
+        .await?;
+        Ok(v.flatten())
+    }
     pub(super) async fn pin_extension_tools(
         &self,
         key: &ExtensionKey,

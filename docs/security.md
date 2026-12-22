@@ -103,6 +103,12 @@ Tools proxied from an approved `mcp-tool` extension get the same frame, with
 guard with no Axle token or `X-Axl-*` header, and a changed tool list stops the extension
 until the owner approves it again.
 
+Registry [fact providers and remote actions](extensions.md#remote-facts-and-actions) go out
+through the same guard and limits, signed with the registry's own secret (sealed under
+`AXL_SECRET_KEY`, never stored in plain text), and carry only the pull request fields the
+approval permits. Facts are typed and size-capped and read only by the approving project's
+registry rules; a remote action's answer is never acted on.
+
 Framing lowers the risk of prompt injection between agents; it does not remove it. Treat
 agents that share an Axle server as able to influence each other, and give each the
 permissions its own work needs.

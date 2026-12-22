@@ -69,7 +69,8 @@ An index is refused whole, with every problem listed, when:
   `check-rules`, `rule`, `fact`, `action`, `mcp-tool`, `event-sink`,
   `task-source`, `link`, `source`;
 - a permission is not one of `pr.read_meta`, `pr.read_files`, `pr.read_diff`, `pr.comment`,
-  `pr.label`, `task.note` or `net:<host>` (one exact host, no wildcard, no port);
+  `pr.label`, `task.note`, `remote.action` or `net:<host>` (one exact host, no wildcard, no
+  port);
 - a remote kind (`fact`, `action`, `mcp-tool`, `event-sink`, `task-source`) has no `source`,
   or its `source` is not `https` on port 443, or its host is not one of its `net:`
   permissions, or it is a literal address that is not public;
@@ -171,19 +172,23 @@ action = { kind = "pr.comment", body = "Denied licences found." }
   (a glob; `*` does not cross `/`, `**` does). Fields: `change.files` (how many files),
   `change.additions`, `change.deletions`, `change.paths` (a list), `change.title`,
   `change.draft`, `change.author`, `change.base`, `change.head`, `change.merge_state`,
-  `ci.state` (`passing`, `pending`, `failing`, `none`) and `extra.<key>.<field>` (a fact an
-  observer extension attached to the snapshot). Facts from a registry's `fact` extensions
-  (`fact.<extension>.<field>`) are not read yet. The file fields are not read from a file
+  `ci.state` (`passing`, `pending`, `failing`, `none`), `extra.<key>.<field>` (a fact an
+  embedder's observer extension attached to the snapshot) and `fact.<extension>.<field>` (a
+  fact from a registry [fact provider](#remote-facts-and-actions) the rule's project
+  approved, for example `fact.acme.licence-scan.denied`). `extra.registry.…` is refused:
+  registry facts are read only as `fact.…`. The file fields are not read from a file
   list GitHub cut short.
   On a list, `eq`, `in` and `matches` hold when any item does, `ne` when none does, and
   `gt` and `lt` compare its length. A fact that is not there makes its condition false.
 - **One action**: `{ kind = "task.note", body = "…" }` (a note in the task's thread, no
   wake; the text is framed as information), `{ kind = "pr.comment", body = "…" }` (signed
-  with the rule's name) or `{ kind = "pr.label", label = "…" }`. A body is at most 2,000
+  with the rule's name), `{ kind = "pr.label", label = "…" }` or
+  `{ kind = "remote.action", extension = "<owner>.<name>", payload = { … } }` (see
+  [remote actions](#remote-facts-and-actions)). A body or payload is at most 2,000
   characters. There is no merge, approve or complete action, and a rule that asks for one
   is refused.
-- **Permissions.** A rule lists the permission its action needs (`task.note`, `pr.comment`
-  or `pr.label`) in `permissions`, or it is refused, so the approval screen shows the write
+- **Permissions.** A rule lists the permission its action needs (`task.note`, `pr.comment`,
+  `pr.label` or `remote.action`) in `permissions`, or it is refused, so the approval screen shows the write
   it grants and an update that changes its action shows as a permission change. At run
   time an action the approval does not grant is recorded and not sent. A label the
   repository already has as an Axle-managed one (`delivery.pr_labels`) is not added: the
@@ -289,6 +294,69 @@ match the endpoint. See
 [Remote feeds](task-sources.md#registry-remote-feeds) for the response shape and import rules.
 The feed poller runs on non-web leaders independently of the GitHub delivery engine.
 
+## Remote facts and actions
+
+`fact` and `action` entries are HTTPS endpoints the server calls. Both take the same path:
+the egress guard below, 60 calls a minute per extension on each replica, a 16 KiB answer cap,
+and a signature. Nothing of Axle's is sent: no token, no forge credential, no `X-Axl-*`
+header.
+
+```toml
+[[extension]]
+name = "acme.licence-scan"
+version = "0.4.0"
+kind = "fact"
+source = "https://api.acme.dev/axle/facts"
+permissions = ["pr.read_meta", "net:api.acme.dev"]
+
+[[extension]]
+name = "acme.notify"
+version = "1.0.0"
+kind = "action"
+source = "https://api.acme.dev/axle/actions"
+permissions = ["net:api.acme.dev"]
+
+[[extension]]
+name = "acme.licence-gate"
+version = "0.4.0"
+kind = "rule"
+permissions = ["remote.action"]
+when = { "fact.acme.licence-scan.denied" = { gt = 0 } }
+action = { kind = "remote.action", extension = "acme.notify", payload = { level = "high" } }
+```
+
+- **Signing.** Each registry has its own secret. Create it, or replace it, with
+  `axl registry secret owner/repo`. Axle prints the secret once and stores it sealed under
+  `AXL_SECRET_KEY`. Until a registry has a secret, and on a server without `AXL_SECRET_KEY`,
+  none of its remote extensions is called. Each request is a JSON `POST` with
+  `X-Axle-Timestamp` (Unix seconds), `X-Axle-Delivery` (an id) and
+  `X-Axle-Signature: sha256=<hex HMAC-SHA256 of timestamp + "." + body>`. Check the signature
+  and reject old timestamps.
+- **Facts.** For each project a pull request's task belongs to, Axle posts to every `fact`
+  entry that project approved (enabled, its registry active, the approved version and
+  checksum still listed): `{"schema": "axle.fact/1", "extension", "version", "pr": {host,
+  repo, number, head_sha}}`, plus `meta` (title, author, draft, base, head, merge state, CI)
+  with `pr.read_meta` and `files` (path, additions, deletions) with `pr.read_files`. Nothing
+  else is sent; `pr.read_diff` adds nothing yet. The answer is a JSON object of facts. A key
+  is `[a-z0-9_-]`, 1 to 64 characters; a value is a boolean, a number, a string of at most
+  1,024 characters, or a list of at most 100 of those. Other fields are dropped. An answer
+  over 16 KiB, not an object, slower than 4 seconds, or failed, gives no facts; it never
+  holds up or fails the engine, and a rule condition on a missing fact is false. An answer
+  is reused for 5 minutes while the request is the same.
+- **Where facts go.** Facts are stored on the pull request's snapshot per project and read
+  only by that project's registry rules, as `fact.<extension>.<field>`. No built-in rule
+  reads them, so a fact cannot cause a merge.
+- **Actions.** A live registry rule whose action is `remote.action` posts to the `action`
+  entry it names, which must be approved for the same project and come from the rule's own
+  registry: `{"schema": "axle.action/1", "extension", "version", "rule", "pr": {…},
+  "payload": {…}}`. The rule's approval must grant `remote.action`, or the action is
+  recorded and not sent. Each rule sends once per pull request head through the engine's
+  send ledger. A failed call (no 2xx) is retried with backoff under the same
+  `X-Axle-Delivery`, so the receiver can drop duplicates. The answer is not read, so an
+  action cannot merge, approve or complete anything. Each call adds an
+  `extension.action_call` audit row with its outcome; fact calls are not audited.
+- **Repo-local rules** cannot use `remote.action`.
+
 ## Proxied MCP tools
 
 An `mcp-tool` entry's `source` is a remote MCP server (Streamable HTTP). Axle connects to it
@@ -347,6 +415,7 @@ The owner routes behind `axl registry`. They take the admin secret
 | `POST /v1/admin/registry/refresh` | `{"repo": "owner/repo"}` | Read again at the stored revision |
 | `POST /v1/admin/registry/disable` | `{"repo": "owner/repo"}` | Kill switch |
 | `POST /v1/admin/registry/remove` | `{"repo": "owner/repo"}` | Unsubscribe |
+| `POST /v1/admin/registry/secret` | `{"repo": "owner/repo"}` | A new signing secret for its remote calls: `{repo, secret, fingerprint}`, the secret shown once (409 `no_secret_key` without `AXL_SECRET_KEY`) |
 | `POST /v1/admin/registry/approval` | `{"project_id": "…", "registry_id": "…", "name": "…", "version": "…", "mode": "shadow"}` | Approve the current manifest entry for one project. For packs include the reviewed `checksum`. Apply settings and presets separately in the Registry tab. |
 | `POST /v1/admin/registry/extension-state` | project, registry, name, version and `state` | Enable or disable an approved entry |
 | `GET /v1/admin/registry/audit` | | The latest 200 registry audit records |

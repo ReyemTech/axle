@@ -486,6 +486,9 @@ defaults to the built-in behaviour:
   Custom actions go through the same send ledger.
 - **Snapshot facts:** `AppState::with_observer_extensions(...)` adds `ObserverExtension`s
   that attach extra facts to each snapshot (`PrSnapshot::extra`) for your rules to read.
+  The key `registry` is Axle's own: its observer holds registry
+  [fact providers'](extensions.md#remote-facts-and-actions) facts there, and an embedder's
+  extension with that key is refused.
 - **Driving it yourself:** `Engine::from_state` builds a scope's engine; `Engine::tick_once`
   runs one pass and `Engine::next_wake_in` says when queued work is next due.
 

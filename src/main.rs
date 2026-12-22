@@ -638,6 +638,9 @@ enum RegistryCommand {
     Disable { repo: String },
     /// Unsubscribe; its history stays
     Remove { repo: String },
+    /// A new signing secret for the registry's remote fact and action calls, shown once;
+    /// the old one stops working
+    Secret { repo: String },
 }
 
 #[derive(Subcommand)]
@@ -1463,6 +1466,7 @@ async fn registry(command: RegistryCommand, json: bool, no_browser: bool) -> Cli
         RegistryCommand::Refresh { repo } => Cmd::Refresh(repo),
         RegistryCommand::Disable { repo } => Cmd::Disable(repo),
         RegistryCommand::Remove { repo } => Cmd::Remove(repo),
+        RegistryCommand::Secret { repo } => Cmd::Secret(repo),
     };
     axle::cli::registry::run(&mut env, command, json, no_browser).await?;
     Ok(())

@@ -383,7 +383,8 @@ impl ServerBuilder {
             }
             Some(handlers)
         };
-        let mut keys = HashSet::new();
+        // The registry's fact observer holds its key.
+        let mut keys = HashSet::from([crate::service::registry::remote::FACTS_KEY]);
         for ext in &self.observers {
             if !keys.insert(ext.key()) {
                 return Err(BuildError::DuplicateName {
