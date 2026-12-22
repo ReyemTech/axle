@@ -610,6 +610,14 @@ link to the open pending change that would change it. A rule goes live only when
 a change that names it in `[extensions] live` (see
 [Repo-local rules](extensions.md#repo-local-rules)).
 
+When a pending extension change moves a live repo-local rule (it adds the rule to
+`[extensions] live`, removes it, or the file edits a live rule's body), the change also shows
+each such rule by name, with what approving does ("Goes live", "Leaves live" or "Edited"), and
+its text **Last approved** and **Proposed**: its **When** conditions, **Action** and
+**Permissions**, as the file writes them in TOML. A side where the rule is not in the live list
+says so. An edited live rule only records (shadow) until you approve its new text. The Registry tab, the Settings page's Config files block and the Needs
+you card all show it.
+
 On the **Health** tab, under its panel, **Auto-merge follow-up guard** lists each project
 whose auto-merge and [follow-up guard](delivery.md#the-follow-up-guard) are on: the guard's
 mode, the follow-up rate over the last 30 days (follow-ups of merges), the threshold and
@@ -1030,7 +1038,10 @@ CI escalation applies using the configured delay.
   until you decide (see [Settings](#settings)). One card per change, titled with the key: "The
   workspace repo's axle.toml @ abc1234 changes review.max_rounds from not set to 3", with
   **Approve change**, **Reject change** (the same actions as on the setting's row in Settings,
-  and you come back to Needs you) and **Open in Settings**.
+  and you come back to Needs you) and **Open in Settings**. A registry subscription or
+  extension change is approved on the Registry tab instead, so its card has **Review on the
+  Registry tab**; one that moves a live repo-local rule shows the rule's text before and after
+  (see [Engine](#engine), the Registry tab).
 - **Config file refused**: a config file's newest version was refused ("The workspace repo's
   axle.toml @ abc1234 was refused"), with each reason and what stays in force ("The last good
   version, @ 1a2b3c4, is still in use until a fixed file is merged") and **Open in
@@ -1982,8 +1993,9 @@ approve, the current value stays in force", with **Approve change** and **Reject
 top of the page confirms the decision, or says the change was no longer waiting (decided
 already, or replaced by a newer file). A **Config files** block at the top of the page
 lists a file whose newest version was refused, with every reason and its commit, and says
-which version is still in use; and a change to `axle.toml`'s lock list, with the same two
-buttons. On your defaults it shows the workspace repo's file; on a project, that
+which version is still in use; a change to `axle.toml`'s lock list, with the same two
+buttons; and a registry subscription or extension change, with the live repo-local rules it
+moves and a link to review it on the Registry tab. On your defaults it shows the workspace repo's file; on a project, that
 project's `.axle/config.toml` too.
 
 The keys are grouped in sections: **Interface** (`ui.*`), **Work and wake-ups** (with `harness.*`), **Autonomy**

@@ -238,6 +238,136 @@ pub struct PendingRow {
     /// set.
     pub from: Option<String>,
     pub to: Option<String>,
+    /// The live repo-local rules an `extension_enable` change moves, with their text.
+    pub rules: Vec<RuleChange>,
+    /// A registry subscription or extension change: reviewed on the Registry tab, which
+    /// checks the registry entries the owner saw.
+    pub registry: bool,
+}
+
+/// A live `local.*` rule an `extension_enable` change adds to, removes from or edits in
+/// `extensions.live_rules`.
+#[derive(Debug)]
+pub struct RuleChange {
+    pub name: String,
+    /// `added`, `removed` or `changed`, for tests and styling.
+    pub change: &'static str,
+    /// What approving does to it, in words.
+    pub words: &'static str,
+    /// The rule as last approved into the live list, and as this change would approve it.
+    pub before: RuleSide,
+    pub after: RuleSide,
+}
+
+/// One side of a [`RuleChange`]: the rule's text, or why there is none.
+#[derive(Debug)]
+pub struct RuleSide {
+    pub text: Option<RuleText>,
+    pub note: &'static str,
+}
+
+/// A rule's `when`, `action` and `permissions`, as TOML a repo file would write.
+#[derive(Debug)]
+pub struct RuleText {
+    pub when: String,
+    pub action: String,
+    pub permissions: String,
+}
+
+/// The live local rules change `c` moves (`extensions.live_rules` in its from and to
+/// values), with their text from the project's applied repo file in `live`: the edited text
+/// is its `local_rules`, the approved one its `pinned_rules` (`config_files::pinned_rule`).
+pub(super) fn rule_changes(
+    c: &crate::store::PendingChange,
+    live: &[crate::store::ConfigSnapshot],
+) -> Vec<RuleChange> {
+    let Some((Some(project), _)) = subject_of(&c.subject).filter(|_| c.kind == "extension_enable")
+    else {
+        return Vec::new();
+    };
+    let parsed = live
+        .iter()
+        .find(|s| {
+            s.project_id == Some(project.as_uuid())
+                && s.path == crate::settings::ConfigFile::Repo.path()
+        })
+        .and_then(|s| s.parsed_json.as_ref());
+    let pins = |v: &Option<Value>| {
+        v.as_ref()
+            .and_then(|v| v["live_rules"].as_object())
+            .cloned()
+            .unwrap_or_default()
+    };
+    let (old, new) = (pins(&c.from_value), pins(&c.to_value));
+    let side = |name: &str, sum: Option<&Value>| match sum {
+        None => RuleSide {
+            text: None,
+            note: "Not in the live list.",
+        },
+        Some(sum) => RuleSide {
+            text: parsed
+                .and_then(|p| config_files::pinned_rule(p, name, sum))
+                .map(|r| RuleText {
+                    when: toml_inline(&r["when"]),
+                    action: toml_inline(&r["action"]),
+                    permissions: r["permissions"]
+                        .as_array()
+                        .filter(|a| !a.is_empty())
+                        .map_or("none".into(), |a| {
+                            a.iter().map(toml_inline).collect::<Vec<_>>().join(", ")
+                        }),
+                }),
+            note: "Its text was not recorded.",
+        },
+    };
+    let mut names: Vec<&String> = old.keys().chain(new.keys()).collect();
+    names.sort();
+    names.dedup();
+    names
+        .into_iter()
+        .filter(|n| old.get(*n) != new.get(*n))
+        .map(|n| {
+            let (change, words) = match (old.contains_key(n), new.contains_key(n)) {
+                (false, _) => ("added", "Goes live: approving lets it act."),
+                (_, false) => ("removed", "Leaves live: approving stops it acting."),
+                _ => (
+                    "changed",
+                    "Edited: until you approve it only records (shadow); approving lets the new text act.",
+                ),
+            };
+            RuleChange {
+                name: n.clone(),
+                change,
+                words,
+                before: side(n, old.get(n)),
+                after: side(n, new.get(n)),
+            }
+        })
+        .collect()
+}
+
+/// `v` as an inline TOML value: `{ "change.files" = { gt = 1 } }`.
+fn toml_inline(v: &Value) -> String {
+    match v {
+        Value::Null => "not set".into(),
+        Value::String(s) => toml_edit::Value::from(s.as_str()).to_string().trim().into(),
+        Value::Array(a) => format!(
+            "[{}]",
+            a.iter().map(toml_inline).collect::<Vec<_>>().join(", ")
+        ),
+        Value::Object(o) => format!(
+            "{{ {} }}",
+            o.iter()
+                .map(|(k, v)| format!(
+                    "{} = {}",
+                    toml_edit::Key::new(k).display_repr(),
+                    toml_inline(v)
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        other => other.to_string(),
+    }
 }
 
 /// The file of a config layer in words.
@@ -430,6 +560,8 @@ struct SettingsPage {
     file_errors: Vec<FileError>,
     /// Changes to the workspace repo's lock list waiting for the owner.
     lock_pending: Vec<PendingRow>,
+    /// Registry subscription and extension changes, reviewed on the Registry tab.
+    registry_pending: Vec<PendingRow>,
     /// The line that confirms a decision on a config file change; blank for none.
     decided: &'static str,
 }
@@ -521,6 +653,11 @@ pub(super) fn pending_row<'a>(
             commit,
             from: text(&c.from_value),
             to: text(&c.to_value),
+            rules: rule_changes(c, live),
+            registry: matches!(
+                c.kind.as_str(),
+                "registry_subscription" | "extension_enable"
+            ),
         },
     ))
 }
@@ -896,10 +1033,18 @@ async fn page_with(
         .map(|(_, e)| e)
         .collect();
     let lock_pending = ctx.pending_rows(None);
+    let registry_pending = ctx
+        .pending
+        .iter()
+        .filter_map(|c| pending_row(c, &ctx.live))
+        .filter(|(_, _, r)| r.registry)
+        .map(|(_, _, r)| r)
+        .collect();
     let refused = echo.is_some();
     let mut res = html(&SettingsPage {
         file_errors,
         lock_pending,
+        registry_pending,
         decided,
         error: echo.map(|e| (e.page_why, format!("setting-{}", e.key))),
         shell: Shell::load(state, session, Nav::Settings).await?,
