@@ -1,6 +1,9 @@
 //! Related links and moving a task under a parent.
 
 use super::*;
+use serde_json::json;
+
+const EXTENSION_LINK_PR: &str = "https://github.com/acme/platform-infra/pull/12";
 
 #[tokio::test]
 async fn approved_registry_links_render_as_safe_task_and_pr_links() {
@@ -48,6 +51,12 @@ async fn approved_registry_links_render_as_safe_task_and_pr_links() {
         })
         .await
         .unwrap();
+    app.claim(&agent, task.id).await;
+    app.state
+        .delivery
+        .link_pr(Caller::Agent(&agent), task.id, EXTENSION_LINK_PR)
+        .await
+        .unwrap();
 
     let page = app
         .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
@@ -56,7 +65,7 @@ async fn approved_registry_links_render_as_safe_task_and_pr_links() {
     let doc = Html::parse_document(&page.body);
     let links = Selector::parse(".task-extension-links a").unwrap();
     let rendered: Vec<_> = doc.select(&links).collect();
-    assert_eq!(rendered.len(), 1);
+    assert_eq!(rendered.len(), 2, "one task link and one PR-context link");
     assert_eq!(
         rendered[0].text().collect::<String>().trim(),
         "Open documentation (opens in a new tab)"
