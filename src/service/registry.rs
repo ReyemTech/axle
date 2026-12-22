@@ -280,9 +280,14 @@ pub fn parse_index(bytes: &[u8]) -> Result<Vec<Entry>, RegistryError> {
         // A declarative rule is checked here, so one that cannot run is never approved.
         if kind == "rule"
             && let Some(fields) = json.as_object()
-            && let Err(why) = crate::delivery::engine::decide::registry_rule::parse_rule(fields)
         {
-            fail(&why);
+            use crate::delivery::engine::decide::registry_rule::{check_permission, parse_rule};
+            let words: Vec<&str> = permissions.iter().map(String::as_str).collect();
+            if let Err(why) =
+                parse_rule(fields).and_then(|(_, action)| check_permission(&action, &words))
+            {
+                fail(&why);
+            }
         }
         // read_entries adds any pack file at this exact commit.
         let checksum = format!("sha256:{}", sha256_hex(json.to_string().as_bytes()));

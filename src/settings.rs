@@ -3276,7 +3276,9 @@ fn local_rules(v: &toml::Value, errors: &mut Vec<String>) -> Vec<Value> {
         }) {
             errors.push(format!("{at}: unknown field {k:?}"));
         }
-        if let Err(why) = parse_rule(fields) {
+        if let Err(why) = parse_rule(fields).and_then(|(_, action)| {
+            crate::delivery::engine::decide::registry_rule::check_permission(&action, &words)
+        }) {
             errors.push(format!("{at}: {why}"));
         }
         if errors.len() == before {
@@ -3287,6 +3289,7 @@ fn local_rules(v: &toml::Value, errors: &mut Vec<String>) -> Vec<Value> {
             out.push(json!({
                 "name": name,
                 "checksum": checksum,
+                "permissions": words,
                 "when": fields["when"],
                 "action": fields["action"],
             }));

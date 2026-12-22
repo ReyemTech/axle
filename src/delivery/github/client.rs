@@ -1263,15 +1263,34 @@ impl GithubClient {
     }
 
     /// Adds `labels` to a pull request as plain labels (GitHub creates a missing one without
-    /// Axle's marker), so the `pr_labels` reconciliation never takes them off again.
+    /// Axle's marker), so the `pr_labels` reconciliation never takes them off again. A label
+    /// the repository already has as an Axle-managed one is that reconciliation's to set:
+    /// nothing is added, and the answer is `false`.
     pub async fn add_plain_pr_labels(
         &self,
         repo: &RepoRef,
         number: i64,
         labels: &[String],
-    ) -> Result<(), GhError> {
+    ) -> Result<bool, GhError> {
         if number <= 0 || !plain_segment(&repo.owner) || !plain_segment(&repo.name) {
             return Err(GhError::NotFound);
+        }
+        for name in labels {
+            let path = format!("/labels/{}", path_segment(name));
+            match self
+                .get_fresh_for_merge::<WireIssueLabel>(repo, &path)
+                .await
+            {
+                Ok(Fetched::Fresh { body, .. })
+                    if body.description.as_deref() == Some(AXLE_LABEL_MARKER) =>
+                {
+                    return Ok(false);
+                }
+                Ok(Fetched::Fresh { .. }) => {}
+                Ok(Fetched::NotModified) => return Err(GhError::Decode),
+                Err(GhError::Unexpected(404) | GhError::NotFound) => {}
+                Err(error) => return Err(error),
+            }
         }
         self.label_request(
             repo,
@@ -1280,7 +1299,7 @@ impl GithubClient {
             Some(serde_json::json!({ "labels": labels })),
         )
         .await?;
-        Ok(())
+        Ok(true)
     }
 
     /// Creates each of `desired` that the repository lacks, as an Axle-owned label.

@@ -236,6 +236,20 @@ pub fn parse_rule(fields: &Map<String, Value>) -> Result<(Vec<Condition>, RuleAc
     Ok((conditions, action))
 }
 
+/// A rule must declare the permission its action needs, so the approval screen shows the
+/// write it grants and a change of action is a change of permissions.
+pub fn check_permission(action: &RuleAction, permissions: &[&str]) -> Result<(), String> {
+    if permissions.contains(&action.word()) {
+        Ok(())
+    } else {
+        Err(format!(
+            "a {} action needs permissions = [\"{}\"]",
+            action.word(),
+            action.word()
+        ))
+    }
+}
+
 /// The value at `path` on `s`; `None` when it is not there (a missing fact).
 fn field(s: &PrSnapshot, path: &str) -> Option<Value> {
     let c = &s.change;
@@ -358,6 +372,7 @@ impl Rule for RegistryRule {
                     "registry": r["registry"],
                     "version": r["version"],
                     "checksum": r["checksum"],
+                    "permissions": r["permissions"],
                     "mode": if r["live"].as_bool() == Some(true) { "live" } else { "shadow" },
                     "action": action.to_json(),
                 }));

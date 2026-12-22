@@ -161,10 +161,23 @@ action = { kind = "pr.comment", body = "hi" }
 name = "acme.gate"
 version = "1"
 kind = "rule"
+permissions = ["pr.comment"]
 when = { "change.files" = { gt = 1 } }
 action = { kind = "pr.comment", body = "hi" }
 "#;
     axle::service::registry::parse_index(ok).unwrap();
+    // A rule must declare the write its action makes; a read permission is not enough.
+    for permissions in [
+        "",
+        "permissions = [\"pr.read_meta\"]\n",
+        "permissions = [\"task.note\"]\n",
+    ] {
+        let text = String::from_utf8(ok.to_vec())
+            .unwrap()
+            .replace("permissions = [\"pr.comment\"]\n", permissions);
+        let err = axle::service::registry::parse_index(text.as_bytes()).unwrap_err();
+        assert!(err.to_string().contains("needs permissions"), "{err}");
+    }
 }
 
 #[test]
@@ -173,6 +186,7 @@ fn repo_local_rules_are_tier_two_and_never_reach_the_network() {
 [[extension]]
 name = "local.big-pr-note"
 kind = "rule"
+permissions = ["pr.comment"]
 when = { "change.files" = { gt = 40 } }
 action = { kind = "pr.comment", body = "Large PR: consider splitting." }
 "#;
@@ -205,6 +219,12 @@ source = "https://api.acme.dev/facts"
 "#;
     let err = parse_config(ConfigFile::Repo, fact).unwrap_err().join("; ");
     assert!(err.contains("only kind = \"rule\""), "{err}");
+
+    let unpermitted = ok.replace("permissions = [\"pr.comment\"]\n", "");
+    let err = parse_config(ConfigFile::Repo, &unpermitted)
+        .unwrap_err()
+        .join("; ");
+    assert!(err.contains("needs permissions"), "{err}");
 
     let named = ok.replace("local.big-pr-note", "acme.big-pr-note");
     let err = parse_config(ConfigFile::Repo, &named)
@@ -249,8 +269,9 @@ fn context<'a>(delivery: &'a DeliveryContext, extensions: &'a Extensions) -> Rul
 }
 
 fn rule(name: &str, live: bool, when: Value, action: Value) -> Value {
+    let word = action["kind"].clone();
     json!({"name": name, "version": "1", "checksum": "sha256:x", "live": live,
-           "when": when, "action": action})
+           "permissions": [word], "when": when, "action": action})
 }
 
 #[test]
@@ -356,8 +377,50 @@ fn action(entries: Value) -> axle::delivery::engine::decide::Action {
 }
 
 fn entry(name: &str, mode: &str, body: &str) -> Value {
-    json!({"name": name, "version": "1", "mode": mode,
+    json!({"name": name, "version": "1", "mode": mode, "permissions": ["pr.comment"],
            "action": {"kind": "pr.comment", "body": body}})
+}
+
+#[tokio::test]
+async fn an_action_the_approval_does_not_grant_is_not_sent() {
+    let f = fx().await;
+    let target = ActionTarget {
+        key: &f.key,
+        head_sha: "head1",
+        task_id: None,
+    };
+    let mut e = entry("acme.a", "live", "hello");
+    e["permissions"] = json!(["pr.read_meta"]);
+    let out = f.handler.execute(&action(json!([e])), &target).await;
+    let HandlerOutcome::Skipped { reason } = out else {
+        panic!("expected a skip, got {out:?}");
+    };
+    assert!(reason.contains("does not grant pr.comment"), "{reason}");
+    assert!(f.stub.requests().is_empty(), "{:?}", f.stub.requests());
+}
+
+#[tokio::test]
+async fn a_label_axle_manages_is_not_added() {
+    let f = fx().await;
+    f.stub.get(
+        "/repos/acme/web/labels/bug",
+        vec![StubResponse::ok(json!({
+            "name": "bug",
+            "description": "Managed by Axle (delivery engine)."
+        }))],
+    );
+    let target = ActionTarget {
+        key: &f.key,
+        head_sha: "head1",
+        task_id: None,
+    };
+    let e = json!({"name": "acme.l", "version": "1", "mode": "live",
+                   "permissions": ["pr.label"],
+                   "action": {"kind": "pr.label", "label": "bug"}});
+    f.handler.execute(&action(json!([e])), &target).await;
+    let requests = f.stub.requests();
+    assert!(requests.iter().all(|r| r.method == "GET"), "{requests:?}");
+    assert_eq!(requests.len(), 1, "{requests:?}");
 }
 
 #[tokio::test]

@@ -161,6 +161,7 @@ The delivery engine runs them through one built-in rule, `registry` (Engine page
 name = "acme.licence-gate"
 version = "0.4.0"
 kind = "rule"
+permissions = ["pr.comment"]
 when = { "extra.licences.denied" = { gt = 0 }, "ci.state" = { ne = "pending" } }
 action = { kind = "pr.comment", body = "Denied licences found." }
 ```
@@ -181,8 +182,14 @@ action = { kind = "pr.comment", body = "Denied licences found." }
   with the rule's name) or `{ kind = "pr.label", label = "…" }`. A body is at most 2,000
   characters. There is no merge, approve or complete action, and a rule that asks for one
   is refused.
+- **Permissions.** A rule lists the permission its action needs (`task.note`, `pr.comment`
+  or `pr.label`) in `permissions`, or it is refused, so the approval screen shows the write
+  it grants and an update that changes its action shows as a permission change. At run
+  time an action the approval does not grant is recorded and not sent. A label the
+  repository already has as an Axle-managed one (`delivery.pr_labels`) is not added: the
+  label reconciliation would take it off again.
 - **Checked when read.** A rule with an unknown field, a bad comparison or another action
-  makes the whole index invalid, so it can never be approved.
+  makes the whole index invalid (a missing permission too), so it can never be approved.
 - **Shadow first.** A rule acts only while its approval is **live**; approved in shadow,
   the engine records what it would do (Engine activity, rule `registry`) and writes
   nothing. Each matching rule acts once per pull request head, through the engine's write
@@ -200,6 +207,7 @@ enable = ["local.big-pr-note"]
 [[extension]]
 name = "local.big-pr-note"          # must start with "local."
 kind = "rule"
+permissions = ["pr.comment"]
 when = { "change.files" = { gt = 40 } }
 action = { kind = "pr.comment", body = "Large PR: consider splitting." }
 ```

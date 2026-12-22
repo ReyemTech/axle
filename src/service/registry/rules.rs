@@ -24,6 +24,8 @@ pub async fn project_rules(store: &dyn Store, project: ProjectId) -> StoreResult
                 "version": e.version,
                 "checksum": e.checksum,
                 "live": a.mode == "live",
+                // What the owner approved, not what the entry asks for now.
+                "permissions": a.permissions,
                 "when": e.fields.get("when"),
                 "action": e.fields.get("action"),
             })
@@ -51,6 +53,7 @@ pub async fn project_rules(store: &dyn Store, project: ProjectId) -> StoreResult
                 "checksum": r["checksum"],
                 // A repo file is written in pull requests: its rules never act.
                 "live": false,
+                "permissions": r["permissions"],
                 "when": r["when"],
                 "action": r["action"],
             }));

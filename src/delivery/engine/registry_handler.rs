@@ -99,11 +99,17 @@ impl RegistryHandler {
             }
             Some("pr.label") => {
                 let label = text("label");
-                self.client
+                let added = self
+                    .client
                     .add_plain_pr_labels(repo, number, std::slice::from_ref(&label))
                     .await
                     .map_err(gh)?;
-                Ok(format!("labelled {label}"))
+                Ok(if added {
+                    format!("labelled {label}")
+                } else {
+                    // `pr_labels` would take it off again on its next pass.
+                    format!("not labelled: {label} is an Axle-managed label")
+                })
             }
             Some("task.note") => {
                 let Some(task) = target.task_id else {
@@ -142,8 +148,19 @@ impl ActionHandler for RegistryHandler {
         let entries = detail["entries"].as_array().cloned().unwrap_or_default();
         let mut sent = 0;
         let mut failed: Vec<String> = Vec::new();
+        let mut refused: Vec<String> = Vec::new();
         for e in entries.iter().filter(|e| e["mode"] == "live") {
             let name = e["name"].as_str().unwrap_or_default();
+            // The approval must grant the action's permission (`pr.comment`, `pr.label`,
+            // `task.note`); without it the action is recorded here and never sent.
+            let word = e["action"]["kind"].as_str().unwrap_or_default();
+            let granted = e["permissions"]
+                .as_array()
+                .is_some_and(|p| p.iter().any(|w| w.as_str() == Some(word)));
+            if !granted {
+                refused.push(format!("{name}: its approval does not grant {word}"));
+                continue;
+            }
             let version = e["version"].as_str().unwrap_or_default();
             // Two registries may hold a rule of the same name and version, and a changed
             // rule (a new checksum) acts again.
@@ -247,6 +264,10 @@ impl ActionHandler for RegistryHandler {
         }
         if sent > 0 {
             HandlerOutcome::Done
+        } else if !refused.is_empty() {
+            HandlerOutcome::Skipped {
+                reason: format!("not sent: {}", refused.join("; ")),
+            }
         } else {
             HandlerOutcome::Skipped {
                 reason: "no live declarative rule had anything left to do (shadow entries are recorded only)".into(),
