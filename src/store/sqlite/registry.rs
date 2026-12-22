@@ -329,6 +329,20 @@ impl SqliteStore {
         if live.as_deref() != Some(&review.replaces.to_string()) {
             return Err(StoreError::NotFound("active config snapshot"));
         }
+        if !review.live_layers.is_empty() {
+            let live: Vec<String> = sqlx::query_scalar("SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY project_id, path ORDER BY created_at DESC, id DESC) AS rn FROM config_snapshots WHERE scope_id = ?1 AND state = 'applied') s WHERE rn = 1")
+                .bind(in_scope).fetch_all(&mut *tx).await?;
+            let mut live: Vec<Uuid> = live
+                .iter()
+                .filter_map(|id| Uuid::parse_str(id).ok())
+                .collect();
+            let mut read = review.live_layers.clone();
+            live.sort();
+            read.sort();
+            if live != read {
+                return Err(StoreError::NotFound("unchanged set of live config layers"));
+            }
+        }
         for read in &review.reads {
             let x = &read.registry;
             let existing: Option<String> = sqlx::query_scalar("SELECT id FROM extension_registries WHERE scope_id = ?1 AND forge=?2 AND host=?3 AND repo=?4")

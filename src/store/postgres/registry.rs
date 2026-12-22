@@ -280,6 +280,16 @@ impl PostgresStore {
         if live != Some(review.replaces) {
             return Err(StoreError::NotFound("active config snapshot"));
         }
+        if !review.live_layers.is_empty() {
+            let mut live: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY project_id, path ORDER BY created_at DESC, id DESC) AS rn FROM config_snapshots WHERE scope_id = axl_current_scope() AND state = 'applied') s WHERE rn = 1")
+                .fetch_all(&mut *tx).await?;
+            let mut read = review.live_layers.clone();
+            live.sort();
+            read.sort();
+            if live != read {
+                return Err(StoreError::NotFound("unchanged set of live config layers"));
+            }
+        }
         for read in &review.reads {
             let x = &read.registry;
             sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext(current_setting('axl.scope_id') || '/' || $2 || '/' || $3 || '/' || $4))")

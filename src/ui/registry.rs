@@ -923,6 +923,7 @@ async fn apply_registry_config_change(state: &AppState, change: &PendingChange) 
     }
     let existing = state.store.list_extension_registries().await?;
     let mut removals = Vec::new();
+    let mut dropped = false;
     let mut audits = Vec::new();
     for registry in existing
         .iter()
@@ -934,11 +935,12 @@ async fn apply_registry_config_change(state: &AppState, change: &PendingChange) 
         if previous_repos.iter().any(|repo| repo == &existing_repo)
             && !desired.iter().any(|repo| repo == &existing_repo)
         {
-            let kept_by = other_layers
+            let kept_by_layer = other_layers
                 .iter()
                 .find(|(repo, _)| repo == &existing_repo)
                 .map(|(_, layer)| layer);
-            if kept_by.is_none() {
+            dropped = true;
+            if kept_by_layer.is_none() {
                 removals.push(registry.id);
             }
             audits.push(ExtensionAuditWrite {
@@ -946,12 +948,12 @@ async fn apply_registry_config_change(state: &AppState, change: &PendingChange) 
                 project_id,
                 registry_id: Some(registry.id),
                 extension_name: None,
-                action: if kept_by.is_some() {
+                action: if kept_by_layer.is_some() {
                     "registry.dropped_from_config_layer".into()
                 } else {
                     "registry.removed_from_config".into()
                 },
-                outcome: Some(match kept_by {
+                outcome: Some(match kept_by_layer {
                     Some(other) => {
                         format!("dropped by {this_layer}; kept: {other} still declares it")
                     }
@@ -1005,6 +1007,13 @@ async fn apply_registry_config_change(state: &AppState, change: &PendingChange) 
             now: state.clock.now(),
             snapshot: write,
             replaces: snapshot.id,
+            // The keep-or-remove decision read every live layer: the store refuses it if
+            // they changed since.
+            live_layers: if dropped {
+                live.iter().map(|s| s.id).collect()
+            } else {
+                Vec::new()
+            },
             reads,
             removals,
             audits,
