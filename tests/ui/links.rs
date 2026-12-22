@@ -32,7 +32,10 @@ async fn approved_registry_links_render_as_safe_task_and_pr_links() {
     app.state.store.put_config_snapshot(&ConfigSnapshotWrite {
         id: uuid::Uuid::new_v4(), project_id: None, source_id: Some(registry),
         commit_sha: commit, path: "axle-registry.toml".into(), blob_sha: None,
-        parsed_json: Some(json!({"entries":[{"name":"acme.docs","version":"1","kind":"link","source":"https://docs.example/task","description":"Open documentation","checksum":"sha256:link"}]})),
+        parsed_json: Some(json!({"entries":[
+            {"name":"acme.docs","version":"1","kind":"link","source":"https://docs.example/task","description":"Open documentation","checksum":"sha256:link"},
+            {"name":"acme.help","version":"1","kind":"link","source":"https://docs.example/help","checksum":"sha256:help"}
+        ]})),
         errors: json!([]), state: "valid".into(), created_at: app.state.clock.now(),
     }).await.unwrap();
     app.state
@@ -43,6 +46,22 @@ async fn approved_registry_links_render_as_safe_task_and_pr_links() {
             name: "acme.docs".into(),
             version: "1".into(),
             checksum: "sha256:link".into(),
+            permissions: json!([]),
+            mode: "live".into(),
+            state: "enabled".into(),
+            now: app.state.clock.now(),
+            clears_pin: false,
+        })
+        .await
+        .unwrap();
+    app.state
+        .store
+        .put_extension_approval(&ExtensionApprovalWrite {
+            project_id: project.as_uuid(),
+            registry_id: registry,
+            name: "acme.help".into(),
+            version: "1".into(),
+            checksum: "sha256:help".into(),
             permissions: json!([]),
             mode: "live".into(),
             state: "enabled".into(),
@@ -65,7 +84,7 @@ async fn approved_registry_links_render_as_safe_task_and_pr_links() {
     let doc = Html::parse_document(&page.body);
     let links = Selector::parse(".task-extension-links a").unwrap();
     let rendered: Vec<_> = doc.select(&links).collect();
-    assert_eq!(rendered.len(), 2, "one task link and one PR-context link");
+    assert_eq!(rendered.len(), 4, "two task links and two PR-context links");
     assert_eq!(
         rendered[0].text().collect::<String>().trim(),
         "Open documentation (opens in a new tab)"
@@ -76,6 +95,20 @@ async fn approved_registry_links_render_as_safe_task_and_pr_links() {
     );
     assert_eq!(rendered[0].value().attr("target"), Some("_blank"));
     assert_eq!(rendered[0].value().attr("rel"), Some("noopener noreferrer"));
+    let fallback: Vec<_> = rendered
+        .iter()
+        .filter(|link| link.text().collect::<String>().trim() == "acme.help (opens in a new tab)")
+        .collect();
+    assert_eq!(
+        fallback.len(),
+        2,
+        "the entry name labels both link contexts"
+    );
+    assert!(
+        fallback
+            .iter()
+            .all(|link| { link.value().attr("href") == Some("https://docs.example/help") })
+    );
 }
 
 // ---------------------------------------------------------------- related links

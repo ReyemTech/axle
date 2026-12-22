@@ -1827,9 +1827,9 @@ pub(super) async fn render_task_page_with(
             .await?
             .into_iter()
             .filter_map(|entry| {
+                let label = entry.description.trim().to_owned();
                 Some(ExtensionTaskLink {
-                    label: (!entry.description.trim().is_empty())
-                        .then(|| entry.description.trim().to_string())?,
+                    label: if label.is_empty() { entry.name } else { label },
                     href: entry.source?,
                 })
             })
