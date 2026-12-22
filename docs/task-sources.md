@@ -1,5 +1,34 @@
 # GitHub Issue task sources
 
+## Registry remote feeds
+
+An approved registry `task-source` entry can provide a read-only JSON feed. Bind it to a
+project with an enabled `project_task_sources` row using the registry entry name as `source`,
+the endpoint's host as `host`, `trigger = "feed"`, and `config_json = {"url":"<entry source URL>"}`.
+The URL pins the project binding to one feed when registries publish entries with the same
+name. The binding is project-specific; the
+entry must still be approved for that project at its exact current version and checksum.
+Axle polls the endpoint only through the egress guard, and the entry must grant an exact
+`net:<host>` permission. Redirects and private or tailnet addresses are refused.
+
+The endpoint returns a JSON object with an `items` array:
+
+```json
+{
+  "items": [
+    { "id": "build-481", "title": "Update the build image", "body": "Optional context", "url": "https://feed.example/items/build-481" }
+  ]
+}
+```
+
+Each item needs a stable nonempty `id` and `title`; `body` and `url` are optional. Item URLs
+must be HTTPS on the permitted feed host. Stable IDs make repeated polls idempotent through
+the existing scoped external-reference store. Axle treats title and body as untrusted text
+and escapes them before displaying task context. If an item disappears from a later response,
+Axle leaves its task and source link alone. The feed format is intentionally small JSON so
+producers can expose a stable, paginated-by-server snapshot without Axle adopting a remote
+workflow or interpreting feed text as instructions.
+
 Project Sources turn matching GitHub Issues into Axle tasks. Open a project in **Projects** and configure its **Task sources** section. Sources are disabled until the repository and intake rule have been saved and validated.
 
 ## Configure intake

@@ -538,6 +538,14 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn list_all_task_source_configs(&self) -> StoreResult<Vec<TaskSourceConfig>> {
+        self.timed(
+            "list_all_task_source_configs",
+            self.inner.list_all_task_source_configs(),
+        )
+        .await
+    }
+
     async fn insert_external_ref(&self, external_ref: &ExternalRef) -> StoreResult<bool> {
         self.timed(
             "insert_external_ref",

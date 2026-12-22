@@ -1,5 +1,7 @@
 //! Policy boundary for importing tasks from configured external sources.
 
+pub mod remote_feed;
+
 use std::sync::Arc;
 
 use crate::domain::Eligibility;

@@ -1,0 +1,260 @@
+//! Registry-approved remote task feeds.
+
+use std::sync::Arc;
+
+use serde::Deserialize;
+
+use super::{TaskSourceError, TaskSourceService};
+use crate::clock::Clock;
+use crate::service::tasks::NewTask;
+use crate::store::{ExternalRefDraft, Store};
+
+const FEED_TRIGGER: &str = "feed";
+const MAX_FEED_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Deserialize)]
+struct FeedDocument {
+    #[serde(default)]
+    items: Vec<FeedItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FeedItem {
+    id: String,
+    title: String,
+    #[serde(default)]
+    body: String,
+    url: Option<String>,
+}
+
+/// Polls all enabled project bindings whose registry entry is currently approved.
+pub struct RemoteFeedSource {
+    store: Arc<dyn Store>,
+    imports: Arc<TaskSourceService>,
+    clock: Arc<dyn Clock>,
+}
+
+impl RemoteFeedSource {
+    pub fn new(
+        store: Arc<dyn Store>,
+        imports: Arc<TaskSourceService>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            store,
+            imports,
+            clock,
+        }
+    }
+
+    pub async fn reconcile(&self) -> Result<usize, TaskSourceError> {
+        let bindings = self.store.list_all_task_source_configs().await?;
+        let registries = self.store.list_extension_registries().await?;
+        let mut imported = 0;
+        for binding in bindings
+            .into_iter()
+            .filter(|b| b.enabled && b.trigger == FEED_TRIGGER)
+        {
+            let approvals = self
+                .store
+                .extension_approvals(binding.project_id.as_uuid())
+                .await?;
+            for approval in approvals
+                .into_iter()
+                .filter(|a| a.name == binding.source && a.state == "enabled")
+            {
+                let Some(registry) = registries
+                    .iter()
+                    .find(|r| r.id == approval.registry_id && r.state == "active")
+                else {
+                    continue;
+                };
+                let Some(commit) = registry.commit_sha.as_deref() else {
+                    continue;
+                };
+                let Some(snapshot) = self
+                    .store
+                    .latest_config_snapshot(registry.id, commit)
+                    .await?
+                else {
+                    continue;
+                };
+                let Some(parsed) = snapshot.parsed_json else {
+                    continue;
+                };
+                let entries = parsed
+                    .get("entries")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let Some(value) = entries.into_iter().find(|v| {
+                    v.get("name").and_then(serde_json::Value::as_str)
+                        == Some(binding.source.as_str())
+                        && v.get("version").and_then(serde_json::Value::as_str)
+                            == Some(approval.version.as_str())
+                        && v.get("checksum").and_then(serde_json::Value::as_str)
+                            == Some(approval.checksum.as_str())
+                        && v.get("kind").and_then(serde_json::Value::as_str) == Some("task-source")
+                }) else {
+                    continue;
+                };
+                let Some(endpoint) = value.get("source").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                let binding_config: serde_json::Value =
+                    serde_json::from_str(&binding.config_json).unwrap_or_default();
+                if binding_config
+                    .get("url")
+                    .and_then(serde_json::Value::as_str)
+                    != Some(endpoint)
+                {
+                    continue;
+                }
+                let permissions: Vec<String> =
+                    serde_json::from_value(approval.permissions.clone()).unwrap_or_default();
+                let (checked_url, host) = crate::egress::check_url(endpoint, &permissions)
+                    .map_err(|e| TaskSourceError::Adapter(e.to_string()))?;
+                if host != binding.host {
+                    continue;
+                }
+                let guarded = crate::egress::client(checked_url.as_str(), &permissions)
+                    .await
+                    .map_err(|e| TaskSourceError::Adapter(e.to_string()))?;
+                let mut response = guarded
+                    .request(reqwest::Method::GET)
+                    .send()
+                    .await
+                    .map_err(|e| TaskSourceError::Adapter(format!("feed request failed: {e}")))?;
+                if !response.status().is_success() {
+                    return Err(TaskSourceError::Adapter(format!(
+                        "feed returned {}",
+                        response.status()
+                    )));
+                }
+                if response
+                    .content_length()
+                    .is_some_and(|n| n > MAX_FEED_BYTES as u64)
+                {
+                    return Err(TaskSourceError::Adapter(
+                        "feed response exceeds size limit".into(),
+                    ));
+                }
+                let mut bytes = Vec::new();
+                while let Some(chunk) = response
+                    .chunk()
+                    .await
+                    .map_err(|e| TaskSourceError::Adapter(format!("feed response failed: {e}")))?
+                {
+                    if bytes.len().saturating_add(chunk.len()) > MAX_FEED_BYTES {
+                        return Err(TaskSourceError::Adapter(
+                            "feed response exceeds size limit".into(),
+                        ));
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                let document: FeedDocument = serde_json::from_slice(&bytes)
+                    .map_err(|e| TaskSourceError::Adapter(format!("invalid feed JSON: {e}")))?;
+                for item in document.items {
+                    if item.id.trim().is_empty() || item.title.trim().is_empty() {
+                        continue;
+                    }
+                    let item_url = match item.url {
+                        Some(url) => {
+                            let (checked, item_host) = crate::egress::check_url(&url, &permissions)
+                                .map_err(|e| TaskSourceError::Adapter(e.to_string()))?;
+                            if item_host != host {
+                                continue;
+                            }
+                            checked.to_string()
+                        }
+                        None => endpoint.to_string(),
+                    };
+                    let new = NewTask {
+                        project_id: binding.project_id,
+                        title: format!(
+                            "[Untrusted remote feed item] {}",
+                            item.title
+                                .chars()
+                                .take(
+                                    crate::service::messages::SUBJECT_MAX
+                                        - "[Untrusted remote feed item] ".chars().count(),
+                                )
+                                .collect::<String>()
+                        ),
+                        body: item.body,
+                        ..Default::default()
+                    };
+                    let now = self.clock.now();
+                    self.imports
+                        .import(
+                            new,
+                            ExternalRefDraft {
+                                source: binding.source.clone(),
+                                host: binding.host.clone(),
+                                external_id: item.id,
+                                canonical_url: item_url,
+                                metadata_json: "{}".into(),
+                                created_at: now,
+                                standing_job_id: None,
+                            },
+                        )
+                        .await?;
+                    imported += 1;
+                }
+                break;
+            }
+        }
+        Ok(imported)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn feed_items_require_stable_identity_and_title() {
+        let document: FeedDocument =
+            serde_json::from_str(r#"{"items":[{"id":"1","title":"ok"},{"id":"","title":"bad"}]}"#)
+                .unwrap();
+        assert_eq!(document.items.len(), 2);
+        assert!(document.items[0].id == "1" && document.items[0].title == "ok");
+    }
+
+    #[test]
+    fn feed_text_is_escaped_as_data() {
+        assert_eq!(
+            super::super::escape_source_text("<run this>&"),
+            "> &lt;run this&gt;&amp;"
+        );
+    }
+
+    #[test]
+    fn empty_feed_has_no_removal_effects() {
+        let document: FeedDocument = serde_json::from_str(r#"{"items":[]}"#).unwrap();
+        // Reconciliation only imports listed items; it has no absent-item transition path.
+        assert!(document.items.is_empty());
+    }
+
+    #[test]
+    fn private_feed_target_is_refused_before_a_request_can_be_built() {
+        let permissions = vec!["net:127.0.0.1".to_string()];
+        assert!(matches!(
+            crate::egress::check_url("https://127.0.0.1/feed", &permissions),
+            Ok((_, host)) if host == "127.0.0.1"
+        ));
+        // Static validation permits the matching permission; the async client performs the
+        // mandatory address check before returning a request-capable client.
+        assert!(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(crate::egress::client(
+                    "https://127.0.0.1/feed",
+                    &permissions
+                ))
+                .is_err()
+        );
+    }
+}

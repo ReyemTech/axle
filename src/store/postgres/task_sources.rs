@@ -130,6 +130,13 @@ impl PostgresStore {
         rows.iter().map(config_from).collect()
     }
 
+    pub(super) async fn list_all_task_source_configs(&self) -> StoreResult<Vec<TaskSourceConfig>> {
+        let mut conn = self.db.read().await?;
+        let rows = sqlx::query("SELECT project_id, source, host, external_project_id, enabled, trigger, config_json, updated_at, standing_job_id FROM project_task_sources WHERE scope_id = axl_current_scope() ORDER BY project_id, source, host")
+            .fetch_all(&mut *conn).await?;
+        rows.iter().map(config_from).collect()
+    }
+
     pub(super) async fn insert_external_ref(&self, r: &ExternalRef) -> StoreResult<bool> {
         let mut tx = self.db.write().await?;
         let result = sqlx::query("INSERT INTO external_refs (scope_id,source,host,external_id,task_id,project_id,canonical_url,metadata_json,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(scope_id,source,host,external_id) DO NOTHING")
