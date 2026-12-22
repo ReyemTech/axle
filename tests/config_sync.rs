@@ -32,6 +32,7 @@ fn sha(c: char) -> String {
 struct Repo {
     head: String,
     files: HashMap<(String, String), String>,
+    preset_reads: usize,
 }
 
 type Shared = Arc<Mutex<Repo>>;
@@ -62,7 +63,11 @@ async fn stub(repo: Shared) -> String {
             return Json(entries).into_response();
         }
         let key = (q.get("ref").cloned().unwrap_or_default(), path);
-        match r.lock().unwrap().files.get(&key) {
+        let mut r = r.lock().unwrap();
+        if key.1.starts_with(".axle/presets/") && key.1.ends_with(".toml") {
+            r.preset_reads += 1;
+        }
+        match r.files.get(&key) {
             Some(text) => Json(json!({
                 // The blob SHA follows the content, as git's does.
                 "sha": format!("{:x}", text.len() * 31 + text.bytes().map(usize::from).sum::<usize>()),
@@ -336,6 +341,23 @@ store_matrix!(repo_local_preset_waits_for_owner_approval, |store: Arc<
         .find(|s| s.path == "axle.toml")
         .unwrap();
     assert_eq!(live.commit_sha, sha('f'));
+    push(&repo, &sha('9'), "version = 1\n", None);
+    {
+        let mut r = repo.lock().unwrap();
+        for index in 0..51 {
+            r.files.insert(
+                (sha('9'), format!(".axle/presets/preset-{index}.toml")),
+                format!("name = \"preset-{index}\"\ndescription = \"Preset\"\ndefault = \"high\"\nhigh = []\nlow = []\n"),
+            );
+        }
+        r.preset_reads = 0;
+    }
+    assert_eq!(svc.sync().await.unwrap().outcome, "refused");
+    assert_eq!(
+        repo.lock().unwrap().preset_reads,
+        0,
+        "over-limit preset files must be refused before content fetches"
+    );
 });
 
 store_matrix!(

@@ -3094,11 +3094,15 @@ pub struct ParsedConfig {
 
 /// Parses the repo-local risk presets from a synced commit. Names are file stems; only the
 /// tier-two fields are accepted, so these files cannot grant network access or actions.
+pub const MAX_LOCAL_PRESETS: usize = 50;
+
 pub fn parse_local_presets(files: &[(String, String)]) -> Result<Map<String, Value>, Vec<String>> {
     let mut out = Map::new();
     let mut errors = Vec::new();
-    if files.len() > 50 {
-        errors.push("a repo may declare at most 50 local presets".into());
+    if files.len() > MAX_LOCAL_PRESETS {
+        errors.push(format!(
+            "a repo may declare at most {MAX_LOCAL_PRESETS} local presets"
+        ));
         return Err(errors);
     }
     for (path, text) in files {

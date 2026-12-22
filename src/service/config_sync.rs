@@ -299,26 +299,34 @@ impl ConfigSyncService {
                 Err(e) => return Err(e),
             };
             let mut presets = Vec::new();
-            for entry in tree.into_iter().filter(|e| {
-                e.kind == "file"
-                    && e.path.starts_with(".axle/presets/")
-                    && e.path.ends_with(".toml")
-            }) {
-                let text = match self
-                    .forge
-                    .read_file_at(&repo, commit, &entry.path, 16 * 1024)
-                    .await
-                {
-                    Ok(file) => match std::str::from_utf8(&file.bytes) {
-                        Ok(text) => text.to_string(),
-                        Err(_) => "invalid = [".into(),
-                    },
-                    Err(ObserveError::NotFound | ObserveError::Query { .. }) => {
-                        "invalid = [".into()
-                    }
-                    Err(e) => return Err(e),
-                };
-                presets.push((entry.path, text));
+            let entries: Vec<_> = tree
+                .into_iter()
+                .filter(|e| {
+                    e.kind == "file"
+                        && e.path.starts_with(".axle/presets/")
+                        && e.path.ends_with(".toml")
+                })
+                .collect();
+            if entries.len() > crate::settings::MAX_LOCAL_PRESETS {
+                presets.push((".axle/presets/_invalid.toml".into(), "invalid = [".into()));
+            } else {
+                for entry in entries {
+                    let text = match self
+                        .forge
+                        .read_file_at(&repo, commit, &entry.path, 16 * 1024)
+                        .await
+                    {
+                        Ok(file) => match std::str::from_utf8(&file.bytes) {
+                            Ok(text) => text.to_string(),
+                            Err(_) => "invalid = [".into(),
+                        },
+                        Err(ObserveError::NotFound | ObserveError::Query { .. }) => {
+                            "invalid = [".into()
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    presets.push((entry.path, text));
+                }
             }
             Ok((config, manifest, presets))
         };
