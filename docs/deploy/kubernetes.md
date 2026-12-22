@@ -14,9 +14,11 @@ database and what to tune; to scale out, see [several replicas](#several-replica
 ## Install
 
 ```sh
-helm install axle oci://ghcr.io/reyemtech/charts/axle --version 0.1.0 \
+helm install axle oci://ghcr.io/reyemtech/charts/axle \
   --namespace axle --create-namespace
 ```
+
+For reproducible installs, pin a chart release with `--version <release>`.
 
 With the defaults you get SQLite on a 1 Gi PVC and secret sign-in with a generated secret,
 kept across upgrades. The install notes print the command that reads it.
