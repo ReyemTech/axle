@@ -73,7 +73,7 @@ impl RegistryHandler {
             Some("pr.label") => {
                 let label = text("label");
                 self.client
-                    .add_pr_labels(repo, number, std::slice::from_ref(&label))
+                    .add_plain_pr_labels(repo, number, std::slice::from_ref(&label))
                     .await
                     .map_err(gh)?;
                 Ok(format!("labelled {label}"))

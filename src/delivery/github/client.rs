@@ -1262,6 +1262,27 @@ impl GithubClient {
         Ok(())
     }
 
+    /// Adds `labels` to a pull request as plain labels (GitHub creates a missing one without
+    /// Axle's marker), so the `pr_labels` reconciliation never takes them off again.
+    pub async fn add_plain_pr_labels(
+        &self,
+        repo: &RepoRef,
+        number: i64,
+        labels: &[String],
+    ) -> Result<(), GhError> {
+        if number <= 0 || !plain_segment(&repo.owner) || !plain_segment(&repo.name) {
+            return Err(GhError::NotFound);
+        }
+        self.label_request(
+            repo,
+            reqwest::Method::POST,
+            &format!("/issues/{number}/labels"),
+            Some(serde_json::json!({ "labels": labels })),
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Creates each of `desired` that the repository lacks, as an Axle-owned label.
     /// Whether any was created.
     async fn ensure_axle_labels(
