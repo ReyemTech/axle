@@ -1866,6 +1866,13 @@ impl RulePass {
         let settings =
             crate::service::settings::effective_with_presets(&*self.store, Some(f.task.project_id))
                 .await?;
+        // shortcut: read per PR pass, like the settings above; cache per project if it shows
+        // up in the pass timings.
+        let mut extensions = (*self.extensions).clone();
+        extensions.insert(
+            super::decide::registry_rule::EXTENSION_KEY.to_string(),
+            crate::service::registry::rules::project_rules(&*self.store, f.task.project_id).await?,
+        );
         // A zero cap means review requests are disabled. The review-round rule records that
         // setting as a skip, while auto-complete still checks for an eligible clean review.
         let max = if settings.review_request_as() == "none" {
@@ -2173,7 +2180,7 @@ impl RulePass {
             unlinked_siblings: &unlinked_siblings,
             stack_members: &stack_members,
             delivery: &delivery,
-            extensions: &self.extensions,
+            extensions: &extensions,
             auto_merge: auto_merge_ctx.as_ref().unwrap_or(auto_merge::off()),
             stack_order: &stack_order,
         };

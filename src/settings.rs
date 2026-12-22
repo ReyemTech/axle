@@ -3054,6 +3054,8 @@ pub struct ParsedConfig {
     pub registries: Vec<Value>,
     /// Extension enable/disable declarations from this file.
     pub extensions: Value,
+    /// A repo file's own declarative rules (`[[extension]]`, `local.*`), as stored.
+    pub local_rules: Vec<Value>,
 }
 
 /// Reads `text` as `file`. Any problem refuses the whole file, with every reason: a parse
@@ -3170,7 +3172,7 @@ pub fn parse_config(file: ConfigFile, text: &str) -> Result<ParsedConfig, Vec<St
                 None => errors.push("extensions must be a table".into()),
             },
             ("sources", _) => {}
-            ("extension", ConfigFile::Repo) => {}
+            ("extension", ConfigFile::Repo) => out.local_rules = local_rules(v, &mut errors),
             (other, _) => errors.push(format!("{} may not hold {other:?}", file.path())),
         }
     }
@@ -3179,6 +3181,121 @@ pub fn parse_config(file: ConfigFile, text: &str) -> Result<ParsedConfig, Vec<St
     } else {
         Err(errors)
     }
+}
+
+/// The most `[[extension]]` entries a repo file may declare.
+pub const MAX_LOCAL_RULES: usize = 50;
+
+/// A repo file's `[[extension]]` entries: tier 2 declarative rules named `local.*`, nothing
+/// that calls out. Each is stored with a checksum of its canonical form.
+fn local_rules(v: &toml::Value, errors: &mut Vec<String>) -> Vec<Value> {
+    use crate::delivery::engine::decide::registry_rule::parse_rule;
+    let Some(items) = v.as_array() else {
+        errors.push("extension must be an array of tables ([[extension]])".into());
+        return vec![];
+    };
+    if items.len() > MAX_LOCAL_RULES {
+        errors.push(format!(
+            "a repo file declares at most {MAX_LOCAL_RULES} extensions"
+        ));
+        return vec![];
+    }
+    let mut out = Vec::new();
+    let mut names = std::collections::HashSet::new();
+    for (i, item) in items.iter().enumerate() {
+        let json = match serde_json::to_value(item) {
+            Ok(v @ Value::Object(_)) => crate::service::registry::canonical(&v),
+            _ => {
+                errors.push(format!("extension {} must be a table", i + 1));
+                continue;
+            }
+        };
+        let fields = json.as_object().expect("an object");
+        let name = fields.get("name").and_then(Value::as_str).unwrap_or("");
+        let at = if name.is_empty() {
+            format!("extension {}", i + 1)
+        } else {
+            name.to_string()
+        };
+        let before = errors.len();
+        if !name.starts_with("local.") || !crate::service::registry::valid_name(name) {
+            errors.push(format!(
+                "{at}: a repo file's extension name must be local.<name> in lower case"
+            ));
+        } else if !names.insert(name.to_string()) {
+            errors.push(format!("{at}: declared twice"));
+        }
+        let permissions = fields.get("permissions");
+        let words: Vec<&str> = permissions
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        if words.iter().any(|p| p.starts_with("net:")) {
+            errors.push(format!(
+                "{at}: a repo file cannot declare net: permissions; network access comes only \
+                 from a registry or the workspace repo"
+            ));
+        }
+        if permissions.is_some_and(|p| {
+            p.as_array().is_none_or(|a| a.len() != words.len())
+                || words.iter().any(|w| {
+                    !w.starts_with("net:")
+                        && ![
+                            "pr.read_meta",
+                            "pr.read_files",
+                            "pr.comment",
+                            "pr.label",
+                            "task.note",
+                        ]
+                        .contains(w)
+                })
+        }) {
+            errors.push(format!(
+                "{at}: unknown permissions {permissions:?}",
+                permissions = words
+            ));
+        }
+        match fields.get("kind").and_then(Value::as_str) {
+            Some("rule") => {}
+            Some(kind) => errors.push(format!(
+                "{at}: a repo file may declare only kind = \"rule\" extensions (tier 2); a \
+                 {kind:?} comes from a registry or the workspace repo"
+            )),
+            None => errors.push(format!("{at}: kind = \"rule\" is required")),
+        }
+        if let Some(k) = fields.keys().find(|k| {
+            ![
+                "name",
+                "kind",
+                "description",
+                "permissions",
+                "when",
+                "action",
+            ]
+            .contains(&k.as_str())
+        }) {
+            errors.push(format!("{at}: unknown field {k:?}"));
+        }
+        if let Err(why) = parse_rule(fields).and_then(|(_, action)| {
+            crate::delivery::engine::decide::registry_rule::check_permission(&action, &words)
+        }) {
+            errors.push(format!("{at}: {why}"));
+        }
+        if errors.len() == before {
+            let checksum = format!(
+                "sha256:{}",
+                crate::service::registry::sha256_hex(json.to_string().as_bytes())
+            );
+            out.push(json!({
+                "name": name,
+                "checksum": checksum,
+                "permissions": words,
+                "when": fields["when"],
+                "action": fields["action"],
+            }));
+        }
+    }
+    out
 }
 
 /// `lock`'s keys. `source:` entries lock sources (a later step) and pass unchecked.

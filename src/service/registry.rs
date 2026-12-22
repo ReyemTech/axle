@@ -34,6 +34,7 @@ pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 pub const MAX_ENTRIES: usize = 500;
 
 pub mod packs;
+pub mod rules;
 
 const KINDS: &[&str] = &[
     "tier-preset",
@@ -224,7 +225,7 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     let seg = |s: &str| {
         !s.is_empty()
             && s.as_bytes()[0].is_ascii_alphanumeric()
@@ -326,6 +327,18 @@ pub fn parse_index(bytes: &[u8]) -> Result<Vec<Entry>, RegistryError> {
                 .is_some_and(|u| u.to_ascii_lowercase().starts_with("https://"))
         {
             fail("a link needs an https source");
+        }
+        // A declarative rule is checked here, so one that cannot run is never approved.
+        if kind == "rule"
+            && let Some(fields) = json.as_object()
+        {
+            use crate::delivery::engine::decide::registry_rule::{check_permission, parse_rule};
+            let words: Vec<&str> = permissions.iter().map(String::as_str).collect();
+            if let Err(why) =
+                parse_rule(fields).and_then(|(_, action)| check_permission(&action, &words))
+            {
+                fail(&why);
+            }
         }
         // read_entries adds any pack file at this exact commit.
         let checksum = format!("sha256:{}", sha256_hex(json.to_string().as_bytes()));

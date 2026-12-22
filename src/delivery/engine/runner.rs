@@ -123,6 +123,14 @@ impl Engine {
                 state.clock.clone(),
             )))
             .expect("Axle's pull-request label action kind is reserved");
+        action_handlers
+            .register(Arc::new(super::registry_handler::RegistryHandler::new(
+                state.store.clone(),
+                state.clock.clone(),
+                writer.clone(),
+                state.delivery.clone(),
+            )))
+            .expect("Axle's registry action kind is reserved");
         let action_handlers = Arc::new(action_handlers);
         let performer = Arc::new(
             super::perform::ServicePerformer::new(
