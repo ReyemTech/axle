@@ -291,8 +291,8 @@ impl SqliteStore {
                 .bind(self.db.scope()).bind(snapshot.id.to_string()).bind(&snapshot.path).bind(blob).execute(&mut *tx).await?;
         }
         for approval in &review.approvals {
-            sqlx::query("INSERT INTO extension_approvals(scope_id,project_id,registry_id,name,version,checksum,permissions,mode,state,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10) ON CONFLICT(scope_id,project_id,registry_id,name,version) DO UPDATE SET checksum=excluded.checksum,permissions=excluded.permissions,mode=excluded.mode,state=excluded.state,updated_at=excluded.updated_at")
-                .bind(self.db.scope()).bind(approval.project_id.to_string()).bind(approval.registry_id.to_string()).bind(&approval.name).bind(&approval.version).bind(&approval.checksum).bind(approval.permissions.to_string()).bind(&approval.mode).bind(&approval.state).bind(ts::enc(review.now)).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO extension_approvals(scope_id,project_id,registry_id,name,version,checksum,permissions,mode,state,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10) ON CONFLICT(scope_id,project_id,registry_id,name,version) DO UPDATE SET checksum=excluded.checksum,permissions=excluded.permissions,mode=excluded.mode,state=excluded.state,updated_at=excluded.updated_at,tools_hash=CASE WHEN ?11 THEN NULL ELSE extension_approvals.tools_hash END")
+                .bind(self.db.scope()).bind(approval.project_id.to_string()).bind(approval.registry_id.to_string()).bind(&approval.name).bind(&approval.version).bind(&approval.checksum).bind(approval.permissions.to_string()).bind(&approval.mode).bind(&approval.state).bind(ts::enc(review.now)).bind(approval.clears_pin).execute(&mut *tx).await?;
         }
         for audit in &review.audits {
             sqlx::query("INSERT INTO extension_audit(scope_id,id,project_id,registry_id,extension_name,action,outcome,actor,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)")
@@ -538,8 +538,8 @@ impl SqliteStore {
     ) -> StoreResult<()> {
         let mut tx = self.db.write().await?;
         let now = ts::enc(x.now);
-        sqlx::query("INSERT INTO extension_approvals(scope_id,project_id,registry_id,name,version,checksum,permissions,mode,state,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(scope_id,project_id,registry_id,name,version) DO UPDATE SET checksum=excluded.checksum,permissions=excluded.permissions,mode=excluded.mode,state=excluded.state,updated_at=excluded.updated_at")
-            .bind(self.db.scope()).bind(x.project_id.to_string()).bind(x.registry_id.to_string()).bind(&x.name).bind(&x.version).bind(&x.checksum).bind(x.permissions.to_string()).bind(&x.mode).bind(&x.state).bind(&now).bind(now).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO extension_approvals(scope_id,project_id,registry_id,name,version,checksum,permissions,mode,state,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(scope_id,project_id,registry_id,name,version) DO UPDATE SET checksum=excluded.checksum,permissions=excluded.permissions,mode=excluded.mode,state=excluded.state,updated_at=excluded.updated_at,tools_hash=CASE WHEN ?12 THEN NULL ELSE extension_approvals.tools_hash END")
+            .bind(self.db.scope()).bind(x.project_id.to_string()).bind(x.registry_id.to_string()).bind(&x.name).bind(&x.version).bind(&x.checksum).bind(x.permissions.to_string()).bind(&x.mode).bind(&x.state).bind(&now).bind(now).bind(x.clears_pin).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -548,7 +548,7 @@ impl SqliteStore {
         project_id: Uuid,
     ) -> StoreResult<Vec<ExtensionApproval>> {
         use sqlx::Row;
-        sqlx::query("SELECT project_id,registry_id,name,version,checksum,permissions,mode,state,updated_at FROM extension_approvals WHERE scope_id = ?1 AND project_id=?2 ORDER BY registry_id,name,version")
+        sqlx::query("SELECT project_id,registry_id,name,version,checksum,permissions,mode,state,updated_at,tools_hash FROM extension_approvals WHERE scope_id = ?1 AND project_id=?2 ORDER BY registry_id,name,version")
             .bind(self.db.scope()).bind(project_id.to_string())
             .fetch_all(&mut *self.db.read().await?).await?.iter().map(|r| {
                 Ok(ExtensionApproval {
@@ -556,9 +556,22 @@ impl SqliteStore {
                     registry_id: Uuid::parse_str(&r.try_get::<String, _>("registry_id")?).map_err(|e| StoreError::Corrupt(e.to_string()))?,
                     name: r.try_get("name")?, version: r.try_get("version")?, checksum: r.try_get("checksum")?,
                     permissions: serde_json::from_str(&r.try_get::<String, _>("permissions")?).map_err(|e| StoreError::Corrupt(e.to_string()))?,
-                    mode: r.try_get("mode")?, state: r.try_get("state")?, updated_at: ts::dec(r.try_get("updated_at")?)?,
+                    mode: r.try_get("mode")?, state: r.try_get("state")?, updated_at: ts::dec(r.try_get("updated_at")?)?, tools_hash: r.try_get("tools_hash")?,
                 })
             }).collect()
+    }
+    pub(super) async fn pin_extension_tools(
+        &self,
+        key: &ExtensionKey,
+        tools_hash: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<String>> {
+        let mut tx = self.db.write().await?;
+        // One statement: the old row's values decide, so a race has one outcome.
+        let state: Option<String> = sqlx::query_scalar("UPDATE extension_approvals SET tools_hash=COALESCE(tools_hash,?7), state=CASE WHEN tools_hash IS NULL OR tools_hash=?7 THEN state ELSE 'stopped' END, updated_at=?8 WHERE scope_id = ?1 AND project_id=?2 AND registry_id=?3 AND name=?4 AND version=?5 AND checksum=?6 AND state='enabled' RETURNING state")
+            .bind(self.db.scope()).bind(key.project_id.to_string()).bind(key.registry_id.to_string()).bind(&key.name).bind(&key.version).bind(&key.checksum).bind(tools_hash).bind(ts::enc(now)).fetch_optional(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(state)
     }
     pub(super) async fn append_extension_audit(&self, x: &ExtensionAuditWrite) -> StoreResult<()> {
         let mut tx = self.db.write().await?;

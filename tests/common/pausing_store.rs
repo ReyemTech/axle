@@ -3776,6 +3776,15 @@ impl Store for PausingStore {
         self.before("extension_approvals").await;
         self.inner.extension_approvals(project_id).await
     }
+    async fn pin_extension_tools(
+        &self,
+        key: &ExtensionKey,
+        tools_hash: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<String>> {
+        self.before("pin_extension_tools").await;
+        self.inner.pin_extension_tools(key, tools_hash, now).await
+    }
     async fn append_extension_audit(&self, x: &ExtensionAuditWrite) -> StoreResult<()> {
         self.before("append_extension_audit").await;
         self.inner.append_extension_audit(x).await

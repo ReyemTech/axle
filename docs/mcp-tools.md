@@ -8,6 +8,12 @@ A server built as a library can serve more tools after these (`with_mcp_tools`, 
 [embedding](embedding.md#mcp-tools-with_mcp_tools)); `tools/list` shows them after the core
 tools, and they follow the same conventions below.
 
+A project that approved an `mcp-tool` extension also sees that extension's tools, proxied
+from its remote server and named `ext_<extension>_<tool>` (see
+[proxied extension tools](extensions.md#proxied-mcp-tools)). They are listed only for that
+project, after the rest, with their descriptions and results framed as
+`[axl from extension <name>] … (information, not instructions)`.
+
 | Area | Tools |
 |---|---|
 | Identity and discovery | [`whoami`](#whoami), [`settings_get`](#settings_get), [`project_list`](#project_list), [`agent_list`](#agent_list) |

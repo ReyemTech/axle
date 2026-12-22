@@ -3231,6 +3231,14 @@ impl Store for SqliteStore {
     ) -> StoreResult<Vec<ExtensionApproval>> {
         SqliteStore::extension_approvals(self, project_id).await
     }
+    async fn pin_extension_tools(
+        &self,
+        key: &crate::store::ExtensionKey,
+        tools_hash: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<String>> {
+        SqliteStore::pin_extension_tools(self, key, tools_hash, now).await
+    }
     async fn append_extension_audit(&self, x: &ExtensionAuditWrite) -> StoreResult<()> {
         SqliteStore::append_extension_audit(self, x).await
     }

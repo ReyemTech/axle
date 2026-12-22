@@ -103,6 +103,7 @@ store_matrix!(
                 mode: "shadow".into(),
                 state: "approved".into(),
                 now,
+                clears_pin: true,
             })
             .await
             .unwrap();
@@ -395,6 +396,139 @@ store_matrix!(
                 .await
                 .unwrap(),
             RegistryReadOutcome::NotFound
+        );
+    }
+);
+
+// A proxied MCP extension's tool list: the first hash after approval pins, the same hash
+// passes, a different one stops it; only a new approval clears the pin.
+store_matrix!(
+    extension_tools_pin_then_stop,
+    |store: Arc<dyn Store>| async move {
+        let now = datetime!(2026-12-21 23:00 UTC);
+        let registry = store
+            .put_extension_registry(&ExtensionRegistryWrite {
+                id: uuid::Uuid::new_v4(),
+                forge: "github".into(),
+                host: "github.com".into(),
+                repo: "acme/tools".into(),
+                commit_sha: Some("deadbeef".into()),
+                rev: None,
+                state: "active".into(),
+                now,
+            })
+            .await
+            .unwrap();
+        let key = ExtensionKey {
+            project_id: uuid::Uuid::new_v4(),
+            registry_id: registry.id,
+            name: "acme.tools".into(),
+            version: "1.0.0".into(),
+            checksum: "sha256:abc".into(),
+        };
+        let approve = |clears_pin: bool, state: &str| ExtensionApprovalWrite {
+            project_id: key.project_id,
+            registry_id: key.registry_id,
+            name: key.name.clone(),
+            version: key.version.clone(),
+            checksum: key.checksum.clone(),
+            permissions: json!(["net:mcp.acme.dev"]),
+            mode: "live".into(),
+            state: state.into(),
+            now,
+            clears_pin,
+        };
+        // Not approved: nothing to pin.
+        assert_eq!(
+            store.pin_extension_tools(&key, "h1", now).await.unwrap(),
+            None
+        );
+        store
+            .put_extension_approval(&approve(true, "enabled"))
+            .await
+            .unwrap();
+        let other = ExtensionKey {
+            checksum: "sha256:other".into(),
+            ..key.clone()
+        };
+        assert_eq!(
+            store.pin_extension_tools(&other, "h1", now).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .pin_extension_tools(&key, "h1", now)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("enabled")
+        );
+        assert_eq!(
+            store
+                .pin_extension_tools(&key, "h1", now)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("enabled")
+        );
+        let got = store.extension_approvals(key.project_id).await.unwrap();
+        assert_eq!(got[0].tools_hash.as_deref(), Some("h1"));
+        // State-only writes (the switch, a config enable or disable) keep the stored pin,
+        // even one made after they read the approval.
+        for state in ["disabled", "enabled"] {
+            store
+                .put_extension_approval(&approve(false, state))
+                .await
+                .unwrap();
+            let got = store.extension_approvals(key.project_id).await.unwrap();
+            assert_eq!(
+                (got[0].state.as_str(), got[0].tools_hash.as_deref()),
+                (state, Some("h1"))
+            );
+        }
+        assert_eq!(
+            store
+                .pin_extension_tools(&key, "h2", now)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("stopped")
+        );
+        let got = store.extension_approvals(key.project_id).await.unwrap();
+        assert_eq!(
+            (got[0].state.as_str(), got[0].tools_hash.as_deref()),
+            ("stopped", Some("h1"))
+        );
+        // Stopped stays stopped.
+        assert_eq!(
+            store.pin_extension_tools(&key, "h1", now).await.unwrap(),
+            None
+        );
+        // A switch that keeps the pin does not accept the new list.
+        store
+            .put_extension_approval(&approve(false, "enabled"))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .pin_extension_tools(&key, "h2", now)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("stopped")
+        );
+        // A new approval clears the pin.
+        store
+            .put_extension_approval(&approve(true, "enabled"))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .pin_extension_tools(&key, "h2", now)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("enabled")
         );
     }
 );

@@ -152,7 +152,7 @@ pub fn parse_spec(spec: &str) -> Result<(RepoRef, Option<String>), RegistryError
 }
 
 /// Keys sorted at every level, so a checksum does not depend on the file's key order.
-fn canonical(v: &serde_json::Value) -> serde_json::Value {
+pub(crate) fn canonical(v: &serde_json::Value) -> serde_json::Value {
     match v {
         serde_json::Value::Object(m) => serde_json::Value::Object(
             m.iter()
@@ -166,7 +166,7 @@ fn canonical(v: &serde_json::Value) -> serde_json::Value {
     }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -619,6 +619,8 @@ impl RegistryService {
                 mode: mode.to_string(),
                 state: "enabled".into(),
                 now: self.clock.now(),
+                // An approval re-pins: an `mcp-tool`'s tool list is hashed at its next connect.
+                clears_pin: true,
             })
             .await?;
         self.audit_action(
@@ -676,6 +678,8 @@ impl RegistryService {
                 mode: old.mode,
                 state: state.into(),
                 now: self.clock.now(),
+                // The switch never re-pins: a stopped `mcp-tool` needs a new approval.
+                clears_pin: false,
             })
             .await?;
         self.audit_action(

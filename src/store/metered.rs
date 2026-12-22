@@ -4574,6 +4574,18 @@ impl Store for MeteredStore {
         )
         .await
     }
+    async fn pin_extension_tools(
+        &self,
+        key: &ExtensionKey,
+        tools_hash: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<String>> {
+        self.timed(
+            "pin_extension_tools",
+            self.inner.pin_extension_tools(key, tools_hash, now),
+        )
+        .await
+    }
     async fn append_extension_audit(&self, x: &ExtensionAuditWrite) -> StoreResult<()> {
         self.timed(
             "append_extension_audit",

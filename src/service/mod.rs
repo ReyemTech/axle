@@ -27,6 +27,7 @@ pub mod identity;
 pub mod knowledge;
 pub mod leader;
 pub mod lifecycle;
+pub mod mcp_proxy;
 pub mod messages;
 pub(crate) mod overlap;
 pub mod process_metrics;

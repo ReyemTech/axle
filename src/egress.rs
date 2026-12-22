@@ -145,6 +145,12 @@ impl GuardedClient {
         &self.url
     }
 
+    /// The pinned client itself, for a transport that builds its own requests (the MCP
+    /// proxy). Send only to [`Self::url`].
+    pub fn http(&self) -> &reqwest::Client {
+        &self.client
+    }
+
     /// A request to the checked URL.
     pub fn request(&self, method: reqwest::Method) -> reqwest::RequestBuilder {
         self.client.request(method, self.url.clone())

@@ -3252,6 +3252,14 @@ impl Store for PostgresStore {
     ) -> StoreResult<Vec<ExtensionApproval>> {
         PostgresStore::extension_approvals(self, project_id).await
     }
+    async fn pin_extension_tools(
+        &self,
+        key: &crate::store::ExtensionKey,
+        tools_hash: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<String>> {
+        PostgresStore::pin_extension_tools(self, key, tools_hash, now).await
+    }
     async fn append_extension_audit(&self, x: &ExtensionAuditWrite) -> StoreResult<()> {
         PostgresStore::append_extension_audit(self, x).await
     }

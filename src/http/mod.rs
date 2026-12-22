@@ -101,6 +101,8 @@ pub struct AppState {
     /// An embedder's MCP tools, served on `/mcp` after the core's
     /// (`embed::ServerBuilder::with_mcp_tools`; none by default).
     pub(crate) mcp_tools: Arc<crate::embed::tools::ExtTools>,
+    /// Approved `mcp-tool` extensions, proxied on `/mcp` (`service::mcp_proxy`).
+    pub mcp_proxy: Arc<crate::service::mcp_proxy::McpProxy>,
     /// What this process knows about the scope's delivery engine (start, last reconcile,
     /// budget use), attached by `Engine::from_state`; detached when the engine does
     /// not run here. In memory, per state: `with_scope_id` gives a state its own.
@@ -445,6 +447,10 @@ impl AppState {
             action_handlers: Arc::new(crate::delivery::engine::registry::ActionHandlers::new()),
             observer_extensions: Vec::new(),
             mcp_tools: Arc::default(),
+            mcp_proxy: Arc::new(crate::service::mcp_proxy::McpProxy::new(
+                store.clone(),
+                clock.clone(),
+            )),
             engine: crate::delivery::engine::status::EngineRuntime::default(),
             scope_id: None,
             instance_admin: true,

@@ -41,6 +41,8 @@ pub(super) struct ExtensionRow {
     pub update_available: bool,
     pub enabled: bool,
     pub checksum_changed: bool,
+    /// A proxied `mcp-tool` whose tool list changed: only a new approval resumes it.
+    pub stopped: bool,
     pub next_state: String,
 }
 #[derive(Debug)]
@@ -196,6 +198,7 @@ pub(super) async fn section(state: &AppState, session: &SessionCtx, q: Filter) -
                 update_available,
                 enabled: current_approval.is_some_and(|a| a.state == "enabled"),
                 checksum_changed: prior_approval.is_some_and(|a| a.checksum != e.checksum),
+                stopped: current_approval.is_some_and(|a| a.state == "stopped"),
                 next_state: if current_approval.is_some_and(|a| a.state == "enabled") {
                     "enabled".into()
                 } else {
@@ -697,6 +700,7 @@ async fn apply_extension_config_change_atomic(
                         mode: old.mode.clone(),
                         state: "disabled".into(),
                         now,
+                        clears_pin: false,
                     });
                     audit_writes.push(ExtensionAuditWrite {
                         id: Uuid::now_v7(),
@@ -732,6 +736,8 @@ async fn apply_extension_config_change_atomic(
                 mode: old.map_or_else(|| "shadow".into(), |approval| approval.mode.clone()),
                 state: "enabled".into(),
                 now,
+                // A file enables, it never approves: an existing pin is kept.
+                clears_pin: false,
             });
             audit_writes.push(ExtensionAuditWrite {
                 id: Uuid::now_v7(),
