@@ -4489,21 +4489,29 @@ impl Store for MeteredStore {
         review: &ExtensionConfigReviewWrite,
         replaces: uuid::Uuid,
     ) -> StoreResult<()> {
-        self.timed(
-            "approve_extension_config_change",
-            self.inner.approve_extension_config_change(review, replaces),
-        )
-        .await
+        let out = self
+            .timed(
+                "approve_extension_config_change",
+                self.inner.approve_extension_config_change(review, replaces),
+            )
+            .await;
+        // The approval writes a new live config snapshot.
+        self.clear_settings();
+        out
     }
     async fn approve_registry_config_change(
         &self,
         review: &RegistryConfigReviewWrite,
     ) -> StoreResult<()> {
-        self.timed(
-            "approve_registry_config_change",
-            self.inner.approve_registry_config_change(review),
-        )
-        .await
+        let out = self
+            .timed(
+                "approve_registry_config_change",
+                self.inner.approve_registry_config_change(review),
+            )
+            .await;
+        // The approval writes a new live config snapshot.
+        self.clear_settings();
+        out
     }
     async fn put_extension_registry(
         &self,
