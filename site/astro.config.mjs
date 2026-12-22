@@ -42,6 +42,7 @@ export default defineConfig({
               'use-cases/cross-repo-requests',
               'use-cases/overnight-autonomy',
             ] },
+            'case-study-axle-builds-axle',
             'when-not-to-use',
           ],
         },

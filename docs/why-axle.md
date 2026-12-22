@@ -86,5 +86,7 @@ See [the web UI](web-ui.md) and [getting started](getting-started.md).
 ## Next
 
 - [Use cases](use-cases.md): seven setups, each with what it needs and its limits.
+- [Case study: Axle builds Axle](case-study-axle-builds-axle.md): first-party numbers, one
+  afternoon, and what went wrong.
 - [When not to use Axle](when-not-to-use.md).
 - [Getting started](getting-started.md): about ten minutes on one machine.

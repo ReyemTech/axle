@@ -9,6 +9,8 @@ human who runs them.
 - [Why Axle](why-axle.md): the four problems it solves, and where to read more.
 - [Use cases](use-cases.md): one repo with two vendors, across machines, remote chat,
   a hands-off PR pipeline, the plan gate, cross-repo requests and overnight autonomy.
+- [Case study: Axle builds Axle](case-study-axle-builds-axle.md): first-party numbers and
+  one afternoon, with what went wrong.
 - [When not to use it](when-not-to-use.md), and how it compares with worktrees, subagents
   and issue trackers.
 

@@ -55,6 +55,11 @@ prices, add new models, and bump its `version` (the date; it becomes part of eac
 stored keep their cost until an operator runs `axl usage reprice` (add `--since` or
 `--unpriced` to limit it), so mention that in the release notes when prices changed.
 
+### Refresh the stats
+
+After a release, run `npm --prefix site run stats` and commit `docs/data/axle-stats.json` with the
+re-rendered block in the [case study](case-study-axle-builds-axle.md).
+
 ### First release (v0.1.0)
 
 release-plz waits until a `v*` tag exists, so the first one is tagged by hand on the merge
