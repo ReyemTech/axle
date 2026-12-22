@@ -177,6 +177,7 @@ the URL host, `trigger` is `feed`, and `config_json.url` is the exact endpoint) 
 enabled approval for the current entry checksum. The approval's `net:<host>` permission must
 match the endpoint. See
 [Remote feeds](task-sources.md#registry-remote-feeds) for the response shape and import rules.
+The feed poller runs on non-web leaders independently of the GitHub delivery engine.
 
 ## Proxied MCP tools
 

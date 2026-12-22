@@ -72,7 +72,6 @@ pub struct Engine {
     runtime: EngineRuntime,
     bus: crate::events::EventBus,
     task_source: crate::delivery::github::task_sources::GithubTaskSource,
-    remote_task_sources: crate::service::task_sources::remote_feed::RemoteFeedSource,
 }
 
 impl Engine {
@@ -115,14 +114,6 @@ impl Engine {
             )),
             state.clock.clone(),
             host.clone(),
-        );
-        let remote_task_sources = crate::service::task_sources::remote_feed::RemoteFeedSource::new(
-            state.store.clone(),
-            Arc::new(TaskSourceService::new(
-                state.store.clone(),
-                state.tasks.clone(),
-            )),
-            state.clock.clone(),
         );
         let mut action_handlers = (*state.action_handlers).clone();
         action_handlers
@@ -193,7 +184,6 @@ impl Engine {
             runtime: state.engine.clone(),
             bus: state.bus.clone(),
             task_source,
-            remote_task_sources,
         })
     }
 
@@ -295,10 +285,6 @@ impl Engine {
             if let Err(e) = self.task_source.reconcile().await {
                 errored = true;
                 (self.log)(format!("engine: reconcile task sources: {e}"));
-            }
-            if let Err(e) = self.remote_task_sources.reconcile().await {
-                errored = true;
-                (self.log)(format!("engine: reconcile remote task feeds: {e}"));
             }
             // Stored, so a replica that does not run the engine (a web pod) can tell it runs.
             let pass = crate::store::EnginePass {

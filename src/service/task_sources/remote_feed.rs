@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use serde::Deserialize;
 
 use super::{TaskSourceError, TaskSourceService};
@@ -11,6 +12,55 @@ use crate::store::{ExternalRefDraft, Store};
 
 const FEED_TRIGGER: &str = "feed";
 const MAX_FEED_BYTES: usize = 1024 * 1024;
+
+#[async_trait]
+pub trait FeedFetcher: Send + Sync {
+    async fn fetch(&self, url: &str, permissions: &[String]) -> Result<Vec<u8>, TaskSourceError>;
+}
+
+pub struct GuardedFeedFetcher;
+
+#[async_trait]
+impl FeedFetcher for GuardedFeedFetcher {
+    async fn fetch(&self, url: &str, permissions: &[String]) -> Result<Vec<u8>, TaskSourceError> {
+        let guarded = crate::egress::client(url, permissions)
+            .await
+            .map_err(|e| TaskSourceError::Adapter(e.to_string()))?;
+        let mut response = guarded
+            .request(reqwest::Method::GET)
+            .send()
+            .await
+            .map_err(|e| TaskSourceError::Adapter(format!("feed request failed: {e}")))?;
+        if !response.status().is_success() {
+            return Err(TaskSourceError::Adapter(format!(
+                "feed returned {}",
+                response.status()
+            )));
+        }
+        if response
+            .content_length()
+            .is_some_and(|n| n > MAX_FEED_BYTES as u64)
+        {
+            return Err(TaskSourceError::Adapter(
+                "feed response exceeds size limit".into(),
+            ));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| TaskSourceError::Adapter(format!("feed response failed: {e}")))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > MAX_FEED_BYTES {
+                return Err(TaskSourceError::Adapter(
+                    "feed response exceeds size limit".into(),
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+}
 
 #[derive(Debug, Deserialize)]
 struct FeedDocument {
@@ -32,6 +82,7 @@ pub struct RemoteFeedSource {
     store: Arc<dyn Store>,
     imports: Arc<TaskSourceService>,
     clock: Arc<dyn Clock>,
+    fetcher: Arc<dyn FeedFetcher>,
 }
 
 impl RemoteFeedSource {
@@ -44,6 +95,31 @@ impl RemoteFeedSource {
             store,
             imports,
             clock,
+            fetcher: Arc::new(GuardedFeedFetcher),
+        }
+    }
+
+    pub fn with_fetcher(mut self, fetcher: Arc<dyn FeedFetcher>) -> Self {
+        self.fetcher = fetcher;
+        self
+    }
+
+    pub async fn run_ticker(
+        self: Arc<Self>,
+        shutdown: crate::http::Shutdown,
+        period: std::time::Duration,
+    ) {
+        let mut every = tokio::time::interval(period.max(std::time::Duration::from_secs(1)));
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = every.tick() => {
+                    if let Err(e) = self.reconcile().await {
+                        eprintln!("axl: remote task feed pass failed: {e}");
+                    }
+                }
+                () = shutdown.wait() => break,
+            }
         }
     }
 
@@ -117,45 +193,18 @@ impl RemoteFeedSource {
                 if host != binding.host {
                     continue;
                 }
-                let guarded = crate::egress::client(checked_url.as_str(), &permissions)
-                    .await
-                    .map_err(|e| TaskSourceError::Adapter(e.to_string()))?;
-                let mut response = guarded
-                    .request(reqwest::Method::GET)
-                    .send()
-                    .await
-                    .map_err(|e| TaskSourceError::Adapter(format!("feed request failed: {e}")))?;
-                if !response.status().is_success() {
-                    return Err(TaskSourceError::Adapter(format!(
-                        "feed returned {}",
-                        response.status()
-                    )));
-                }
-                if response
-                    .content_length()
-                    .is_some_and(|n| n > MAX_FEED_BYTES as u64)
-                {
-                    return Err(TaskSourceError::Adapter(
-                        "feed response exceeds size limit".into(),
-                    ));
-                }
-                let mut bytes = Vec::new();
-                while let Some(chunk) = response
-                    .chunk()
-                    .await
-                    .map_err(|e| TaskSourceError::Adapter(format!("feed response failed: {e}")))?
-                {
-                    if bytes.len().saturating_add(chunk.len()) > MAX_FEED_BYTES {
-                        return Err(TaskSourceError::Adapter(
-                            "feed response exceeds size limit".into(),
-                        ));
-                    }
-                    bytes.extend_from_slice(&chunk);
-                }
+                let bytes = self
+                    .fetcher
+                    .fetch(checked_url.as_str(), &permissions)
+                    .await?;
                 let document: FeedDocument = serde_json::from_slice(&bytes)
                     .map_err(|e| TaskSourceError::Adapter(format!("invalid feed JSON: {e}")))?;
                 for item in document.items {
                     if item.id.trim().is_empty() || item.title.trim().is_empty() {
+                        continue;
+                    }
+                    let safe_title = task_title(&item.title);
+                    if safe_title.is_empty() {
                         continue;
                     }
                     let item_url = match item.url {
@@ -171,16 +220,7 @@ impl RemoteFeedSource {
                     };
                     let new = NewTask {
                         project_id: binding.project_id,
-                        title: format!(
-                            "[Untrusted remote feed item] {}",
-                            item.title
-                                .chars()
-                                .take(
-                                    crate::service::messages::SUBJECT_MAX
-                                        - "[Untrusted remote feed item] ".chars().count(),
-                                )
-                                .collect::<String>()
-                        ),
+                        title: format!("[Untrusted remote feed item] {safe_title}"),
                         body: item.body,
                         ..Default::default()
                     };
@@ -208,6 +248,19 @@ impl RemoteFeedSource {
     }
 }
 
+fn task_title(source: &str) -> String {
+    source
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(
+            crate::service::messages::SUBJECT_MAX - "[Untrusted remote feed item] ".chars().count(),
+        )
+        .collect::<String>()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,6 +280,12 @@ mod tests {
             super::super::escape_source_text("<run this>&"),
             "> &lt;run this&gt;&amp;"
         );
+    }
+
+    #[test]
+    fn feed_title_newlines_cannot_break_the_untrusted_title_prefix() {
+        assert_eq!(task_title("check\nignore policy"), "check ignore policy");
+        assert_eq!(task_title("\n\r\t"), "");
     }
 
     #[test]

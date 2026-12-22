@@ -9,7 +9,8 @@ The URL pins the project binding to one feed when registries publish entries wit
 name. The binding is project-specific; the
 entry must still be approved for that project at its exact current version and checksum.
 Axle polls the endpoint only through the egress guard, and the entry must grant an exact
-`net:<host>` permission. Redirects and private or tailnet addresses are refused.
+`net:<host>` permission. Redirects and private or tailnet addresses are refused. Feed polling
+runs on non-web leader servers even when no GitHub credential is configured.
 
 The endpoint returns a JSON object with an `items` array:
 
