@@ -49,6 +49,14 @@ pub const FIELDS: &[&str] = &[
     "ci.state",
 ];
 
+/// The fields read from the PR's file list.
+const FILE_FIELDS: &[&str] = &[
+    "change.files",
+    "change.additions",
+    "change.deletions",
+    "change.paths",
+];
+
 /// One comparison.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cmp {
@@ -237,6 +245,10 @@ fn field(s: &PrSnapshot, path: &str) -> Option<Value> {
     let sum = |f: fn(&crate::delivery::engine::model::ChangedFile) -> i64| {
         json!(c.files.iter().map(f).sum::<i64>())
     };
+    // A cut-short file list would give a wrong count or miss a path: no file field then.
+    if FILE_FIELDS.contains(&path) && !c.files_complete {
+        return None;
+    }
     Some(match path {
         "change.files" => json!(c.files.len()),
         "change.additions" => sum(|f| f.additions),

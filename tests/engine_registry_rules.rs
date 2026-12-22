@@ -98,6 +98,11 @@ fn a_missing_fact_is_false_not_an_error() {
         assert!(!holds(&s, &cond("fact.acme.other.denied", cmp.clone())), "{cmp}");
         assert!(!holds(&s, &cond("extra.gone.field", cmp)));
     }
+    // A cut-short file list is not read at all.
+    let mut cut = snapshot();
+    cut.change.files_complete = false;
+    assert!(!holds(&cut, &cond("change.files", json!({"gt": 0}))));
+    assert!(!holds(&cut, &cond("change.paths", json!({"ne": "x"}))));
 }
 
 #[test]
