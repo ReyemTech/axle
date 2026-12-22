@@ -14,7 +14,7 @@ const releases = [{ published_at: '2026-12-20T01:00:00Z' }, { published_at: '202
 
 test('counts merged PRs, task branches and releases since the start', () => {
   const s = summarize(pulls, releases, now);
-  assert.equal(s.as_of, '2026-12-22');
+  assert.equal(s.as_of, '2026-12-22 12:00 UTC');
   assert.equal(s.merged_prs, 3);
   assert.equal(s.release_prs, 1);
   assert.equal(s.on_axle_task_branch, 1);

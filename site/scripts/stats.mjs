@@ -26,7 +26,7 @@ export function summarize(pulls, releases, now, since = SINCE) {
   const work = merged.filter((p) => !isReleasePr(p.head));
   const weekAgo = new Date(now.getTime() - 7 * 86400e3).toISOString();
   return {
-    as_of: now.toISOString().slice(0, 10),
+    as_of: `${now.toISOString().slice(0, 16).replace('T', ' ')} UTC`,
     since,
     repo: `github.com/${REPO}`,
     merged_prs: work.length,

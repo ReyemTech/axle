@@ -1,10 +1,10 @@
 {
-  "as_of": "2026-12-22",
+  "as_of": "2026-12-22 17:48 UTC",
   "since": "2026-11-27",
   "repo": "github.com/ReyemTech/axle",
   "merged_prs": 590,
   "release_prs": 37,
-  "merged_last_7d": 212,
+  "merged_last_7d": 208,
   "on_axle_task_branch": 556,
   "releases": 37,
   "queries": [
