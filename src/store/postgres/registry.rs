@@ -247,8 +247,8 @@ impl PostgresStore {
                 .bind(snapshot.id).bind(&snapshot.path).bind(blob).execute(&mut *tx).await?;
         }
         for approval in &review.approvals {
-            sqlx::query("INSERT INTO extension_approvals(scope_id,project_id,registry_id,name,version,checksum,permissions,mode,state,created_at,updated_at) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$9) ON CONFLICT(scope_id,project_id,registry_id,name,version) DO UPDATE SET checksum=excluded.checksum,permissions=excluded.permissions,mode=excluded.mode,state=excluded.state,updated_at=excluded.updated_at")
-                .bind(approval.project_id).bind(approval.registry_id).bind(&approval.name).bind(&approval.version).bind(&approval.checksum).bind(&approval.permissions).bind(&approval.mode).bind(&approval.state).bind(review.now).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO extension_approvals(scope_id,project_id,registry_id,name,version,checksum,permissions,mode,state,created_at,updated_at,tools_hash) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$9,$10) ON CONFLICT(scope_id,project_id,registry_id,name,version) DO UPDATE SET checksum=excluded.checksum,permissions=excluded.permissions,mode=excluded.mode,state=excluded.state,updated_at=excluded.updated_at,tools_hash=excluded.tools_hash")
+                .bind(approval.project_id).bind(approval.registry_id).bind(&approval.name).bind(&approval.version).bind(&approval.checksum).bind(&approval.permissions).bind(&approval.mode).bind(&approval.state).bind(review.now).bind(&approval.tools_hash).execute(&mut *tx).await?;
         }
         for audit in &review.audits {
             sqlx::query("INSERT INTO extension_audit(scope_id,id,project_id,registry_id,extension_name,action,outcome,actor,created_at) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$8)")
@@ -488,7 +488,7 @@ impl PostgresStore {
         x: &ExtensionApprovalWrite,
     ) -> StoreResult<()> {
         let mut tx = self.db.write().await?;
-        sqlx::query("INSERT INTO extension_approvals(scope_id,project_id,registry_id,name,version,checksum,permissions,mode,state,created_at,updated_at) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$9) ON CONFLICT(scope_id,project_id,registry_id,name,version) DO UPDATE SET checksum=excluded.checksum,permissions=excluded.permissions,mode=excluded.mode,state=excluded.state,updated_at=excluded.updated_at").bind(x.project_id).bind(x.registry_id).bind(&x.name).bind(&x.version).bind(&x.checksum).bind(&x.permissions).bind(&x.mode).bind(&x.state).bind(x.now).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO extension_approvals(scope_id,project_id,registry_id,name,version,checksum,permissions,mode,state,created_at,updated_at,tools_hash) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$9,$10) ON CONFLICT(scope_id,project_id,registry_id,name,version) DO UPDATE SET checksum=excluded.checksum,permissions=excluded.permissions,mode=excluded.mode,state=excluded.state,updated_at=excluded.updated_at,tools_hash=excluded.tools_hash").bind(x.project_id).bind(x.registry_id).bind(&x.name).bind(&x.version).bind(&x.checksum).bind(&x.permissions).bind(&x.mode).bind(&x.state).bind(x.now).bind(&x.tools_hash).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -497,10 +497,23 @@ impl PostgresStore {
         project_id: Uuid,
     ) -> StoreResult<Vec<ExtensionApproval>> {
         use sqlx::Row;
-        sqlx::query("SELECT project_id,registry_id,name,version,checksum,permissions,mode,state,updated_at FROM extension_approvals WHERE scope_id=axl_current_scope() AND project_id=$1 ORDER BY registry_id,name,version")
+        sqlx::query("SELECT project_id,registry_id,name,version,checksum,permissions,mode,state,updated_at,tools_hash FROM extension_approvals WHERE scope_id=axl_current_scope() AND project_id=$1 ORDER BY registry_id,name,version")
             .bind(project_id).fetch_all(&mut *self.db.read().await?).await?.iter().map(|r| {
-                Ok(ExtensionApproval { project_id:r.try_get("project_id")?, registry_id:r.try_get("registry_id")?, name:r.try_get("name")?, version:r.try_get("version")?, checksum:r.try_get("checksum")?, permissions:r.try_get("permissions")?, mode:r.try_get("mode")?, state:r.try_get("state")?, updated_at:r.try_get("updated_at")? })
+                Ok(ExtensionApproval { project_id:r.try_get("project_id")?, registry_id:r.try_get("registry_id")?, name:r.try_get("name")?, version:r.try_get("version")?, checksum:r.try_get("checksum")?, permissions:r.try_get("permissions")?, mode:r.try_get("mode")?, state:r.try_get("state")?, updated_at:r.try_get("updated_at")?, tools_hash:r.try_get("tools_hash")? })
             }).collect()
+    }
+    pub(super) async fn pin_extension_tools(
+        &self,
+        key: &ExtensionKey,
+        tools_hash: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<String>> {
+        let mut tx = self.db.write().await?;
+        // One statement: the old row's values decide, so a race has one outcome.
+        let state: Option<String> = sqlx::query_scalar("UPDATE extension_approvals SET tools_hash=COALESCE(tools_hash,$6), state=CASE WHEN tools_hash IS NULL OR tools_hash=$6 THEN state ELSE 'stopped' END, updated_at=$7 WHERE scope_id=axl_current_scope() AND project_id=$1 AND registry_id=$2 AND name=$3 AND version=$4 AND checksum=$5 AND state='enabled' RETURNING state")
+            .bind(key.project_id).bind(key.registry_id).bind(&key.name).bind(&key.version).bind(&key.checksum).bind(tools_hash).bind(now).fetch_optional(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(state)
     }
     pub(super) async fn append_extension_audit(&self, x: &ExtensionAuditWrite) -> StoreResult<()> {
         let mut tx = self.db.write().await?;

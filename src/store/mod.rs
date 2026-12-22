@@ -3038,6 +3038,15 @@ pub trait Store: Send + Sync {
         &self,
         project_id: uuid::Uuid,
     ) -> StoreResult<Vec<ExtensionApproval>>;
+    /// Pins an `enabled` approval of exactly `key` to `tools_hash` when it has no pin yet, or
+    /// sets it `stopped` when its pin differs. The approval's state after the update;
+    /// `None`: no such enabled approval (switched off, re-approved or never approved).
+    async fn pin_extension_tools(
+        &self,
+        key: &ExtensionKey,
+        tools_hash: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<String>>;
     async fn append_extension_audit(&self, audit: &ExtensionAuditWrite) -> StoreResult<()>;
     async fn extension_audit(&self, limit: u32) -> StoreResult<Vec<ExtensionAudit>>;
     /// Counts one delivery in its (forge, host, source, UTC day of `now`) bucket: the

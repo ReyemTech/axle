@@ -171,6 +171,7 @@ impl ServerHandler for AxleMcp {
             .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
         let mut tools = self.tool_router.list_all();
         tools.extend(self.state.mcp_tools.definitions().iter().cloned());
+        tools.extend(self.proxied_tools(&context).await);
         Ok(rmcp::model::ListToolsResult {
             result_type: Some(rmcp::model::ResultType::COMPLETE),
             tools,
@@ -190,6 +191,11 @@ impl ServerHandler for AxleMcp {
         if let Some((tool, _)) = self.state.mcp_tools.get(&request.name) {
             return Ok(self.call_extension(tool, request, &context).await.into());
         }
+        if request.name.starts_with(crate::service::mcp_proxy::PREFIX)
+            && self.tool_router.get(&request.name).is_none()
+        {
+            return Ok(self.call_proxied(request, &context).await.into());
+        }
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         self.tool_router.call(tcc).await
     }
@@ -203,6 +209,71 @@ impl ServerHandler for AxleMcp {
 }
 
 impl AxleMcp {
+    /// The caller's project's proxied extension tools, descriptions framed as information.
+    /// The project is only looked up (`X-Axl-Project`), never created: listing enrols
+    /// nothing. None when it is unknown: the core list still answers.
+    async fn proxied_tools(
+        &self,
+        context: &rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Vec<Tool> {
+        let Some(key) = context
+            .extensions
+            .get::<Parts>()
+            .and_then(|parts| header(&parts.headers, PROJECT_HEADER))
+        else {
+            return Vec::new();
+        };
+        let Ok(Some(project)) = self.state.store.get_project_by_key(&key).await else {
+            return Vec::new();
+        };
+        let mut tools = Vec::new();
+        for (ext, mut tool) in self.state.mcp_proxy.list(project.id.as_uuid()).await {
+            let text = tool.description.take().unwrap_or_default();
+            tool.description = Some(frame_extension(&ext, &text).into());
+            tools.push(tool);
+        }
+        tools
+    }
+
+    /// Calls a proxied extension tool for the caller's project; its text comes back framed.
+    async fn call_proxied(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: &rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> CallToolResult {
+        let Some(parts) = context.extensions.get::<Parts>() else {
+            return render(Err(ToolError::internal(
+                "an extension tool call reached /mcp without its HTTP request",
+            )));
+        };
+        let me = match self.identify(parts).await {
+            Ok(me) => me,
+            Err(e) => return render(Err(e)),
+        };
+        let Some(project) = me.project else {
+            return render(Err(ToolError::invalid(format!(
+                "no extension tool {} is approved for this project",
+                request.name
+            ))));
+        };
+        let actor = format!("agent:{}", me.agent.id);
+        match self
+            .state
+            .mcp_proxy
+            .call(
+                project.id.as_uuid(),
+                &actor,
+                &request.name,
+                request.arguments,
+            )
+            .await
+        {
+            Ok((ext, result)) => frame_result(&ext, result),
+            Err(crate::service::mcp_proxy::ProxyError::Store(e)) => render(Err(e.into())),
+            Err(e) => render(Err(ToolError::invalid(e.to_string()))),
+        }
+    }
+
     /// Runs an embedder's tool: resolves the caller and records the call as a core tool
     /// call does, then hands the handler the caller and the scope.
     async fn call_extension(
@@ -225,6 +296,36 @@ impl AxleMcp {
             crate::embed::ScopeContext::new(self.state.clone()),
         );
         crate::embed::tools::run(tool, ctx, request.arguments.unwrap_or_default()).await
+    }
+}
+
+/// Text from a proxied extension, framed as information like peer text.
+fn frame_extension(ext: &str, text: &str) -> String {
+    format!("{WRAP_HEAD} extension {ext}] {} {WRAP_TAIL}", defuse(text))
+}
+
+/// A proxied tool's result as the model sees it: one framed text block. Non-text blocks and
+/// structured content are not passed on (they would reach the model unframed); structured
+/// content alone is shown as its JSON text.
+fn frame_result(ext: &str, r: CallToolResult) -> CallToolResult {
+    let mut parts: Vec<String> = r
+        .content
+        .iter()
+        .map(|c| match c.as_text() {
+            Some(t) => t.text.clone(),
+            None => "[non-text content omitted]".to_string(),
+        })
+        .collect();
+    if parts.is_empty()
+        && let Some(v) = &r.structured_content
+    {
+        parts.push(v.to_string());
+    }
+    let block = vec![ContentBlock::text(frame_extension(ext, &parts.join("\n")))];
+    if r.is_error == Some(true) {
+        CallToolResult::error(block)
+    } else {
+        CallToolResult::success(block)
     }
 }
 

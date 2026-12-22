@@ -45,6 +45,8 @@ mod knowledge_tools;
 mod leader_lease;
 #[path = "../mcp_annotations.rs"]
 mod mcp_annotations;
+#[path = "../mcp_proxy.rs"]
+mod mcp_proxy;
 #[path = "../mcp_stateless.rs"]
 mod mcp_stateless;
 #[path = "../mcp_tools.rs"]
