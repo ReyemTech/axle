@@ -18,7 +18,10 @@ export default defineConfig({
       favicon: '/favicon.svg',
       social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/ReyemTech/axle' }],
       customCss: ['./src/styles/axle.css'],
-      components: { MarkdownContent: './src/components/MarkdownContent.astro' },
+      components: {
+        MarkdownContent: './src/components/MarkdownContent.astro',
+        Footer: './src/components/Footer.astro',
+      },
       plugins: [
         starlightLinksValidator({
           // The docs show the local server's address (http://127.0.0.1:7420) on purpose.

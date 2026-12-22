@@ -64,3 +64,5 @@ copy('static/brand/favicon.svg', 'public/favicon.svg');
 copy('static/fonts/manrope-latin.woff2', 'public/fonts/manrope-latin.woff2');
 copy('docs/assets/axle-horizontal-color.svg', 'src/assets/axle-horizontal-color.svg');
 copy('docs/assets/axle-horizontal-reversed.svg', 'src/assets/axle-horizontal-reversed.svg');
+copy('static/brand/reyem-tech-official-light.svg', 'public/brand/reyem-tech-official-light.svg');
+copy('static/brand/reyem-tech-official-dark.svg', 'public/brand/reyem-tech-official-dark.svg');

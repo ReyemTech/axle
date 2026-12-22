@@ -4,6 +4,7 @@
 /public/images/
 /public/fonts/
 /public/favicon.svg
+/public/brand/
 # Build output and dependencies.
 /dist/
 /.astro/
