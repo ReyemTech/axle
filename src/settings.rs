@@ -1668,11 +1668,12 @@ fn preset_names(v: &Value) -> Result<Vec<String>, String> {
             .ok_or_else(|| format!("presets must hold only names, not {n}"))?;
         let bare = n
             .strip_prefix(crate::delivery::engine::tier_presets::CUSTOM_PREFIX)
+            .or_else(|| n.strip_prefix("local."))
             .unwrap_or(n);
         if !preset_name_ok(bare) {
             return Err(format!(
                 "presets has {n:?}, which is not a preset name (lowercase letters, digits, - \
-                 and _, or custom: before one)"
+                 and _, optionally prefixed by custom: or local.)"
             ));
         }
         if !out.iter().any(|o| o == n) {
@@ -2242,6 +2243,7 @@ pub struct FileLayer {
     pub settings: Map<String, Value>,
     /// The keys `axle.toml` locks (always empty for a repo file).
     pub lock: Vec<String>,
+    pub local_presets: Value,
 }
 
 impl FileLayer {
@@ -2261,6 +2263,10 @@ impl FileLayer {
                 .flatten()
                 .filter_map(|k| k.as_str().map(str::to_string))
                 .collect(),
+            local_presets: parsed
+                .and_then(|p| p.get("local_presets"))
+                .cloned()
+                .unwrap_or_else(|| json!({})),
         }
     }
 }
@@ -2285,6 +2291,7 @@ impl FileLayers {
 #[derive(Debug, Clone)]
 pub struct Effective {
     pub entries: Vec<EffectiveSetting>,
+    local_presets: Value,
 }
 
 /// The card layout `ui.default_view` asks for.
@@ -2428,7 +2435,20 @@ impl Effective {
                 }
             })
             .collect();
-        Self { entries }
+        let mut local_presets = files
+            .workspace
+            .as_ref()
+            .map(|w| w.local_presets.clone())
+            .unwrap_or_else(|| json!({}));
+        if let (Some(base), Some(repo)) = (local_presets.as_object_mut(), files.repo.as_ref())
+            && let Some(overrides) = repo.local_presets.as_object()
+        {
+            base.extend(overrides.clone());
+        }
+        Self {
+            entries,
+            local_presets,
+        }
     }
 
     /// Every key at its built-in default.
@@ -2667,13 +2687,25 @@ impl Effective {
     /// exist makes every path high risk.
     pub fn auto_merge_tiers(&self) -> crate::delivery::engine::risk_tiers::RiskTiers {
         use crate::delivery::engine::{risk_tiers::RiskTiers, tier_presets};
-        match tier_presets::resolve(
-            &self.value("delivery.auto_merge_tiers"),
-            &self.value("delivery.auto_merge_presets"),
-        ) {
+        let presets = self.auto_merge_presets_with_local();
+        match tier_presets::resolve(&self.value("delivery.auto_merge_tiers"), &presets) {
             Ok(r) => RiskTiers::new(&r.high, &r.low, r.default),
             Err(why) => RiskTiers::all_high_because(why),
         }
+    }
+
+    /// The owner's custom presets plus the project's approved repo-local presets, keyed for
+    /// risk-tier pickers and resolution (`custom:<name>` remains a UI concern).
+    pub fn auto_merge_presets_with_local(&self) -> Value {
+        let mut presets = self.value("delivery.auto_merge_presets");
+        if let Some(custom) = presets.as_object_mut()
+            && let Some(local) = self.local_presets.as_object()
+        {
+            for (name, preset) in local {
+                custom.insert(format!("local.{name}"), preset.clone());
+            }
+        }
+        presets
     }
 
     /// `delivery.pr_labels`: project label mode and optional names.
@@ -3056,6 +3088,122 @@ pub struct ParsedConfig {
     pub extensions: Value,
     /// A repo file's own declarative rules (`[[extension]]`, `local.*`), as stored.
     pub local_rules: Vec<Value>,
+    /// Repo-local tier-two risk presets from `.axle/presets/<name>.toml`.
+    pub local_presets: Map<String, Value>,
+}
+
+/// Parses the repo-local risk presets from a synced commit. Names are file stems; only the
+/// tier-two fields are accepted, so these files cannot grant network access or actions.
+pub const MAX_LOCAL_PRESETS: usize = 50;
+
+pub fn parse_local_presets(files: &[(String, String)]) -> Result<Map<String, Value>, Vec<String>> {
+    let mut out = Map::new();
+    let mut errors = Vec::new();
+    if files.len() > MAX_LOCAL_PRESETS {
+        errors.push(format!(
+            "a repo may declare at most {MAX_LOCAL_PRESETS} local presets"
+        ));
+        return Err(errors);
+    }
+    for (path, text) in files {
+        let Some(name) = path
+            .strip_prefix(".axle/presets/")
+            .and_then(|s| s.strip_suffix(".toml"))
+        else {
+            errors.push(format!(
+                "{path}: preset path must be .axle/presets/<name>.toml"
+            ));
+            continue;
+        };
+        if name.is_empty()
+            || name.len() > 40
+            || !name.as_bytes()[0].is_ascii_alphanumeric()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_".contains(&b))
+        {
+            errors.push(format!(
+                "{path}: preset name must be lower-case letters, digits, _ or -"
+            ));
+            continue;
+        }
+        if text.len() > 16 * 1024 {
+            errors.push(format!("{path}: preset is over 16 KiB"));
+            continue;
+        }
+        let doc: toml::Table = match text.parse() {
+            Ok(v) => v,
+            Err(e) => {
+                errors.push(format!("{path}: {e}"));
+                continue;
+            }
+        };
+        if doc.keys().any(|k| {
+            !["name", "description", "default", "high", "low", "detect"].contains(&k.as_str())
+        }) {
+            errors.push(format!(
+                "{path}: only name, description, default, high, low and detect are allowed"
+            ));
+            continue;
+        }
+        let mut value = serde_json::to_value(&doc).unwrap_or(Value::Null);
+        let string = |k: &str| value.get(k).and_then(Value::as_str).is_some();
+        let globs = |k: &str| {
+            value
+                .get(k)
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.len() <= 200 && a.iter().all(Value::is_string))
+        };
+        if !string("name")
+            || !string("description")
+            || value["name"].as_str() != Some(name)
+            || !matches!(value["default"].as_str(), Some("low" | "high"))
+            || !globs("high")
+            || !globs("low")
+            || value.get("detect").is_some_and(|v| {
+                !v.as_array().is_some_and(|a| {
+                    a.iter().all(|d| {
+                        d.get("file").is_some_and(Value::is_string)
+                            && d.as_object().is_some_and(|o| {
+                                o.keys().all(|k| ["file", "contains"].contains(&k.as_str()))
+                                    && o.get("contains").is_none_or(Value::is_string)
+                            })
+                    })
+                })
+            })
+        {
+            errors.push(format!("{path}: invalid tier-two preset fields"));
+            continue;
+        }
+        let mut normalized = true;
+        for key in ["high", "low"] {
+            let canonical = value[key]
+                .as_array()
+                .expect("validated list")
+                .iter()
+                .filter_map(Value::as_str)
+                .map(crate::store::normalize_glob)
+                .collect::<Result<Vec<_>, _>>();
+            match canonical {
+                Ok(items) => value[key] = json!(items),
+                Err(why) => {
+                    errors.push(format!("{path}: invalid {key} glob: {why}"));
+                    normalized = false;
+                }
+            }
+        }
+        if !normalized {
+            continue;
+        }
+        if out.insert(name.to_string(), value).is_some() {
+            errors.push(format!("{path}: duplicate preset name"));
+        }
+    }
+    if errors.is_empty() {
+        Ok(out)
+    } else {
+        Err(errors)
+    }
 }
 
 /// Reads `text` as `file`. Any problem refuses the whole file, with every reason: a parse
@@ -3756,11 +3904,11 @@ mod tests {
         let (_, v) = check(
             SettingScope::User,
             key,
-            &json!({"presets": [" rust", "custom:mine", "rust"], "high": [], "low": [],
+            &json!({"presets": [" rust", "custom:mine", "local.acme", "rust"], "high": [], "low": [],
                     "default": "high"}),
         )
         .unwrap();
-        assert_eq!(v["presets"], json!(["rust", "custom:mine"]));
+        assert_eq!(v["presets"], json!(["rust", "custom:mine", "local.acme"]));
         // An empty list is kept out, so the value reads as before.
         let (_, v) = check(
             SettingScope::User,
@@ -3782,8 +3930,11 @@ mod tests {
         let v = json!({"presets": many, "high": [], "low": [], "default": "high"});
         assert!(check(SettingScope::User, key, &v).is_err());
         // The list editor's presets field: commas or spaces.
-        let v = risk_tiers_from_lines("rust, docs custom:x", "", "", "high").unwrap();
-        assert_eq!(v["presets"], json!(["rust", "docs", "custom:x"]));
+        let v = risk_tiers_from_lines("rust, docs custom:x local.acme", "", "", "high").unwrap();
+        assert_eq!(
+            v["presets"],
+            json!(["rust", "docs", "custom:x", "local.acme"])
+        );
         assert!(risk_tiers_from_lines("Rust!", "", "", "high").is_err());
     }
 
@@ -3989,6 +4140,7 @@ mod tests {
                 locked: false,
                 commit: None,
             }],
+            local_presets: json!({}),
         };
         let read = eff.schedules();
         assert_eq!(read.len(), 2);
@@ -4621,6 +4773,7 @@ mod tests {
             commit: commit.into(),
             settings: settings.as_object().unwrap().clone(),
             lock: lock.iter().map(|k| (*k).to_string()).collect(),
+            local_presets: json!({}),
         }
     }
 

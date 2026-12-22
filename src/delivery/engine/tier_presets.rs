@@ -117,8 +117,23 @@ fn strings(v: &Value) -> Vec<String> {
 /// The preset `key` names, if it exists: a built-in, or `custom:<name>` from `custom`
 /// (`delivery.auto_merge_presets`, as the registry stores it).
 pub fn find(key: &str, custom: &Value) -> Option<Preset> {
-    if let Some(name) = key.strip_prefix(CUSTOM_PREFIX) {
-        let p = custom.get(name)?;
+    if let Some(name) = key
+        .strip_prefix(CUSTOM_PREFIX)
+        .or_else(|| key.strip_prefix("local."))
+    {
+        let p = if key.starts_with("local.") {
+            custom.get(key)?
+        } else {
+            custom.get(name)?
+        };
+        let detect = if key.starts_with("local.") {
+            p.get("detect")
+                .cloned()
+                .and_then(|value| serde_json::from_value(value).ok())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         return Some(Preset {
             key: key.to_string(),
             name: name.to_string(),
@@ -126,7 +141,7 @@ pub fn find(key: &str, custom: &Value) -> Option<Preset> {
             high: strings(&p["high"]),
             low: strings(&p["low"]),
             default: tier(p["default"].as_str().unwrap_or("high")),
-            detect: vec![],
+            detect,
         });
     }
     builtin().iter().find(|p| p.key == key).cloned()
@@ -187,6 +202,29 @@ mod tests {
             previous_path: None,
         };
         classify(&t, &[file], true).tier
+    }
+
+    #[test]
+    fn local_preset_takes_precedence_over_same_named_owner_preset() {
+        let presets = json!({
+            "same": {"description":"owner", "default":"low", "high":[], "low":["owner/**"]},
+            "local.same": {
+                "description":"repo", "default":"high", "high":["repo/**"], "low":[],
+                "detect":[{"file":"Cargo.toml", "contains":"[workspace]"}]
+            }
+        });
+        let local = find("local.same", &presets).unwrap();
+        assert_eq!(local.name, "same");
+        assert_eq!(local.high, ["repo/**"]);
+        assert_eq!(local.default, Tier::High);
+        assert_eq!(
+            local.detect,
+            [Detect {
+                file: "Cargo.toml".into(),
+                contains: Some("[workspace]".into()),
+            }]
+        );
+        assert!(find("local.same", &json!({"same": presets["same"]})).is_none());
     }
 
     #[test]

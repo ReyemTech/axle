@@ -332,6 +332,13 @@ group adds one, clearing a name removes it), and the risk-tiers row can test a p
 the merged tiers and list what each chosen preset covers; see
 [Lists of globs](web-ui.md#lists-of-globs).
 
+Repo-local presets may also be stored as `.axle/presets/<name>.toml` in the synced workspace
+repo and named `local.<name>` in `delivery.auto_merge_tiers.presets`. They accept only the
+tier-two fields `name`, `description`, `default`, `high`, `low` and optional `detect`. A
+malformed file refuses the synced snapshot. New or changed contents open an owner-reviewed
+config change; the last approved preset remains live until approval, and these risk changes
+are never auto-applied.
+
 An approved [registry preset](extensions.md#project-packs) can add a custom preset to
 one project's view without changing the shared catalog. It counts toward the same
 50-preset limit.

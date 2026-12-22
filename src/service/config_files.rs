@@ -118,8 +118,18 @@ pub async fn apply(
     now: OffsetDateTime,
     f: &FetchedFile<'_>,
 ) -> StoreResult<Applied> {
+    apply_with_presets(store, now, f, &[]).await
+}
+
+/// Applies a repo config and its presets read from the same immutable commit.
+pub async fn apply_with_presets(
+    store: &dyn Store,
+    now: OffsetDateTime,
+    f: &FetchedFile<'_>,
+    preset_files: &[(String, String)],
+) -> StoreResult<Applied> {
     for _ in 0..ATTEMPTS {
-        if let Some(out) = attempt(store, now, f).await? {
+        if let Some(out) = attempt(store, now, f, preset_files).await? {
             return Ok(out);
         }
     }
@@ -131,6 +141,7 @@ async fn attempt(
     store: &dyn Store,
     now: OffsetDateTime,
     f: &FetchedFile<'_>,
+    preset_files: &[(String, String)],
 ) -> StoreResult<Option<Applied>> {
     let file = if f.project.is_some() {
         ConfigFile::Repo
@@ -142,6 +153,15 @@ async fn attempt(
         .iter()
         .find(|s| s.project_id == f.project.map(|p| p.as_uuid()) && s.path == file.path());
     let trusted = f.trusted && file == ConfigFile::Workspace;
+    let preset_digest = {
+        let mut files = preset_files.to_vec();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        let bytes = files
+            .iter()
+            .map(|(path, text)| format!("{path}\0{text}\0"))
+            .collect::<String>();
+        crate::service::registry::sha256_hex(bytes.as_bytes())
+    };
     // The same blob under the same trust is a no-op; newly trusted, its held-back changes
     // apply.
     let trusted_then = |s: &ConfigSnapshot| {
@@ -162,9 +182,15 @@ async fn attempt(
         .map(|p| p.created_at)
         .max(refused.as_ref().map(|r| r.created_at))
         .map_or(now, |t| after(t, now));
-    if let Some(prev) =
-        prev.filter(|s| s.blob_sha.as_deref() == Some(f.blob_sha) && trusted_then(s) == trusted)
-    {
+    if let Some(prev) = prev.filter(|s| {
+        s.blob_sha.as_deref() == Some(f.blob_sha)
+            && trusted_then(s) == trusted
+            && s.parsed_json
+                .as_ref()
+                .and_then(|p| p.get("local_presets_digest"))
+                .and_then(Value::as_str)
+                == Some(&preset_digest)
+    }) {
         // The good file is back after a refused one (a revert): record it at its commit, so
         // the file error clears. Its values are the live ones already.
         if refused.is_none() {
@@ -241,6 +267,29 @@ async fn attempt(
         .flat_map(|p| [&p["pinned_rules"], &p["local_rules"]])
         .flat_map(|v| v.as_array().cloned().unwrap_or_default())
         .collect();
+    let local_presets = {
+        match crate::settings::parse_local_presets(preset_files) {
+            Ok(presets) => json!(presets),
+            Err(errors) => {
+                store
+                    .apply_config_snapshot(
+                        &snapshot(REFUSED, None, json!(errors)),
+                        None,
+                        None,
+                        &[],
+                        f.fence,
+                    )
+                    .await?;
+                return Ok(Some(Applied::Refused(errors)));
+            }
+        }
+    };
+    let old_local_presets = prev
+        .as_ref()
+        .and_then(|s| s.parsed_json.as_ref())
+        .and_then(|p| p.get("local_presets"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
     let replaces = prev.map(|s| s.id);
     let prev = prev.map(layer_of).unwrap_or_default();
     // (kind, key, from, to) of each change that waits for the owner.
@@ -299,6 +348,17 @@ async fn attempt(
         } else {
             (registry_value, extension_value)
         };
+    let applied_local_presets = if old_local_presets != local_presets {
+        pending.push((
+            "local_presets",
+            "presets".to_string(),
+            Some(old_local_presets.clone()),
+            Some(local_presets.clone()),
+        ));
+        old_local_presets
+    } else {
+        local_presets
+    };
     let s = snapshot(
         APPLIED,
         Some(json!({
@@ -311,6 +371,8 @@ async fn attempt(
             // which the owner reviews, pins its checksum.
             "pinned_rules": pinned_rules(&applied_extensions, &old_rules, &parsed.local_rules),
             "local_rules": parsed.local_rules,
+            "local_presets": applied_local_presets,
+            "local_presets_digest": preset_digest,
         })),
         json!([]),
     );
@@ -422,7 +484,9 @@ pub async fn decide(
         };
         let mut parsed = prev.parsed_json.clone().unwrap_or_else(|| json!({}));
         let to = change.to_value.clone();
-        if change.kind == "lock" {
+        if change.kind == "local_presets" {
+            parsed["local_presets"] = to.unwrap_or_else(|| json!({}));
+        } else if change.kind == "lock" {
             parsed["lock"] = to.unwrap_or_else(|| json!([]));
         } else {
             if !parsed["settings"].is_object() {

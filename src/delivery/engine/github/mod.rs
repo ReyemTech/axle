@@ -239,6 +239,24 @@ impl GithubForge {
         crate::delivery::github::registry::list_tree(&self.transport, repo, commit, max_entries)
             .await
     }
+
+    /// Lists one directory at an immutable commit, bounded independently of repo size.
+    pub async fn list_directory_at(
+        &self,
+        repo: &crate::delivery::links::RepoRef,
+        commit: &str,
+        path: &str,
+        max_entries: usize,
+    ) -> Result<Vec<crate::delivery::github::registry::TreeEntry>, ObserveError> {
+        crate::delivery::github::registry::list_directory(
+            &self.transport,
+            repo,
+            commit,
+            path,
+            max_entries,
+        )
+        .await
+    }
 }
 
 impl super::status::BudgetSource for GithubForge {

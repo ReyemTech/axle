@@ -238,6 +238,28 @@ is recorded and never performed, until it goes live:
 The Registry tab lists the project's repo-local rules (choose a project scope) with their
 state and mode, shadow or live, and links to the open pending change that would change them.
 
+### Repo-local risk presets
+
+The synced workspace repo can provide risk-tier presets in `.axle/presets/<name>.toml`.
+Reference one from `delivery.auto_merge_tiers.presets` as `local.<name>`:
+
+```toml
+name = "acme"
+description = "Acme repository risk tiers"
+default = "high"
+high = ["deploy/**", "**/*secret*"]
+low = ["docs/**", "tests/**"]
+
+[[detect]]
+file = "Cargo.toml"
+contains = "[workspace]"
+```
+
+Only `name`, `description`, `default`, `high`, `low` and optional `detect` are allowed.
+Malformed preset files refuse the whole synced snapshot. Adding or changing a preset opens an
+owner-reviewed config change with a diff; the last approved contents stay active until
+approval. Presets are never auto-applied because they change merge risk.
+
 ## The egress guard
 
 Axle's server usually sits on a private network or tailnet, so an extension that could make

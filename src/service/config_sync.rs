@@ -266,9 +266,81 @@ impl ConfigSyncService {
                 Err(ObserveError::NotFound) => None,
                 Err(e) => return Err(e),
             };
-            Ok((config, manifest))
+            let tree = match self
+                .forge
+                .list_directory_at(&repo, commit, ".axle/presets", 1000)
+                .await
+            {
+                Ok(entries) => entries,
+                Err(ObserveError::NotFound) => Vec::new(),
+                Err(ObserveError::Query { messages })
+                    if messages
+                        .iter()
+                        .any(|m| m.contains("directory exceeds the entry limit")) =>
+                {
+                    vec![crate::delivery::github::registry::TreeEntry {
+                        path: ".axle/presets/_invalid.toml".into(),
+                        kind: "file".into(),
+                        sha: String::new(),
+                        size: None,
+                    }]
+                }
+                // GitHub rejects Contents API directory reads above its own entry limit
+                // (as a permission-shaped response). The config file itself was already
+                // read successfully, so refuse this oversized preset directory as content.
+                Err(ObserveError::MissingPermission { .. }) => {
+                    vec![crate::delivery::github::registry::TreeEntry {
+                        path: ".axle/presets/_invalid.toml".into(),
+                        kind: "file".into(),
+                        sha: String::new(),
+                        size: None,
+                    }]
+                }
+                // A regular file at `.axle/presets` is returned as a Contents object rather
+                // than a directory array. Refuse that path shape as preset content.
+                Err(ObserveError::NotDirectory) => {
+                    vec![crate::delivery::github::registry::TreeEntry {
+                        path: ".axle/presets/_invalid.toml".into(),
+                        kind: "file".into(),
+                        sha: String::new(),
+                        size: None,
+                    }]
+                }
+                Err(e) => return Err(e),
+            };
+            let mut presets = Vec::new();
+            let entries: Vec<_> = tree
+                .into_iter()
+                .filter(|e| {
+                    e.kind == "file"
+                        && e.path.starts_with(".axle/presets/")
+                        && e.path.ends_with(".toml")
+                })
+                .collect();
+            if entries.len() > crate::settings::MAX_LOCAL_PRESETS {
+                presets.push((".axle/presets/_invalid.toml".into(), "invalid = [".into()));
+            } else {
+                for entry in entries {
+                    let text = match self
+                        .forge
+                        .read_file_at(&repo, commit, &entry.path, 16 * 1024)
+                        .await
+                    {
+                        Ok(file) => match std::str::from_utf8(&file.bytes) {
+                            Ok(text) => text.to_string(),
+                            Err(_) => "invalid = [".into(),
+                        },
+                        Err(ObserveError::NotFound | ObserveError::Query { .. }) => {
+                            "invalid = [".into()
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    presets.push((entry.path, text));
+                }
+            }
+            Ok((config, manifest, presets))
         };
-        let (config, manifest) = match read.await {
+        let (config, manifest, presets) = match read.await {
             Ok(x) => x,
             Err(ObserveError::NotFound) => {
                 // shortcut: a missing axle.toml keeps the last good layer; removing the
@@ -317,7 +389,7 @@ impl ConfigSyncService {
             errors: Vec::new(),
         };
         let now = self.clock.now();
-        let applied = match config_files::apply(
+        let applied = match config_files::apply_with_presets(
             &*self.store,
             now,
             &FetchedFile {
@@ -328,6 +400,7 @@ impl ConfigSyncService {
                 trusted: b.trust_merges,
                 fence,
             },
+            &presets,
         )
         .await
         {

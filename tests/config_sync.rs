@@ -32,6 +32,7 @@ fn sha(c: char) -> String {
 struct Repo {
     head: String,
     files: HashMap<(String, String), String>,
+    preset_reads: usize,
 }
 
 type Shared = Arc<Mutex<Repo>>;
@@ -48,8 +49,38 @@ async fn stub(repo: Shared) -> String {
         Path((_, _, path)): Path<(String, String, String)>,
         axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>,
     ) -> Response {
+        if path == ".axle/presets" {
+            let commit = q.get("ref").cloned().unwrap_or_default();
+            let r = r.lock().unwrap();
+            if let Some(text) = r.files.get(&(commit.clone(), path.clone())) {
+                return Json(json!({
+                    "type": "file",
+                    "sha": format!("{:x}", text.len()),
+                    "encoding": "base64",
+                    "size": text.len(),
+                    "content": base64::Engine::encode(
+                        &base64::engine::general_purpose::STANDARD,
+                        text,
+                    ),
+                }))
+                .into_response();
+            }
+            let entries = r.files.iter().filter(|((c, p), _)| {
+                c == &commit && p.starts_with(".axle/presets/") && p.matches('/').count() == 2
+            }).map(|((_, path), text)| json!({
+                "path": path, "type": "file", "sha": format!("{:x}", text.len()), "size": text.len()
+            })).collect::<Vec<_>>();
+            if entries.is_empty() {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            return Json(entries).into_response();
+        }
         let key = (q.get("ref").cloned().unwrap_or_default(), path);
-        match r.lock().unwrap().files.get(&key) {
+        let mut r = r.lock().unwrap();
+        if key.1.starts_with(".axle/presets/") && key.1.ends_with(".toml") {
+            r.preset_reads += 1;
+        }
+        match r.files.get(&key) {
             Some(text) => Json(json!({
                 // The blob SHA follows the content, as git's does.
                 "sha": format!("{:x}", text.len() * 31 + text.bytes().map(usize::from).sum::<usize>()),
@@ -251,6 +282,124 @@ store_matrix!(
         assert_eq!((b.synced_commit, b.synced_at), (None, None));
     }
 );
+
+store_matrix!(repo_local_preset_waits_for_owner_approval, |store: Arc<
+    dyn Store,
+>| async move {
+    let repo: Shared = Arc::default();
+    let svc = service(store.clone(), repo.clone()).await;
+    let preset = "name = \"acme\"\ndescription = \"Acme tiers\"\ndefault = \"high\"\nhigh = [\"./deploy/\"]\nlow = [\"docs/**\"]\n";
+    push(&repo, &sha('f'), "version = 1\n", None);
+    repo.lock()
+        .unwrap()
+        .files
+        .insert((sha('f'), ".axle/presets/acme.toml".into()), preset.into());
+    for index in 0..51 {
+        repo.lock().unwrap().files.insert(
+            (sha('f'), format!(".axle/presets/readme-{index}.md")),
+            "documentation".into(),
+        );
+    }
+    let status = svc.bind("acme/workspace", None, false).await.unwrap();
+    assert_eq!(status.pending_changes, 1);
+    let pending = store.open_pending_changes().await.unwrap();
+    assert_eq!(pending[0].kind, "local_presets");
+    let live = store
+        .live_config_snapshots()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.path == "axle.toml")
+        .unwrap();
+    assert_eq!(live.parsed_json.unwrap()["local_presets"], json!({}));
+    axle::service::config_files::decide(&*store, NOW, pending[0].id, true, "owner")
+        .await
+        .unwrap();
+    let live = store
+        .live_config_snapshots()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.path == "axle.toml")
+        .unwrap();
+    let approved = live.parsed_json.unwrap()["local_presets"]["acme"].clone();
+    assert_eq!(approved["low"], json!(["docs/**"]));
+    assert_eq!(approved["high"], json!(["deploy/**"]));
+    push(&repo, &sha('b'), "version = 1\n", None);
+    repo.lock().unwrap().files.insert(
+        (sha('b'), ".axle/presets".into()),
+        "a regular file, not a directory".into(),
+    );
+    assert_eq!(svc.sync().await.unwrap().outcome, "refused");
+    let live = store
+        .live_config_snapshots()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.path == "axle.toml")
+        .unwrap();
+    assert_eq!(live.commit_sha, sha('f'));
+    push(&repo, &sha('d'), "version = 1\n", None);
+    repo.lock().unwrap().files.insert(
+        (sha('d'), ".axle/presets/acme.toml".into()),
+        "not = [toml".into(),
+    );
+    let refused = svc.sync().await.unwrap();
+    assert_eq!(refused.outcome, "refused");
+    let live = store
+        .live_config_snapshots()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.path == "axle.toml")
+        .unwrap();
+    assert_eq!(live.commit_sha, sha('f'));
+    push(&repo, &sha('e'), "version = 1\n", None);
+    repo.lock().unwrap().files.insert(
+        (sha('e'), ".axle/presets/acme.toml".into()),
+        "name = \"acme\"\ndescription = \"Bad glob\"\ndefault = \"low\"\nhigh = [\"src/[\"]\nlow = []\n".into(),
+    );
+    assert_eq!(svc.sync().await.unwrap().outcome, "refused");
+    let live = store
+        .live_config_snapshots()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.path == "axle.toml")
+        .unwrap();
+    assert_eq!(live.commit_sha, sha('f'));
+    push(&repo, &sha('c'), "version = 1\n", None);
+    repo.lock().unwrap().files.insert(
+        (sha('c'), ".axle/presets/acme.toml".into()),
+        "name = \"acme\"\ndescription = \"Bad detect marker\"\ndefault = \"low\"\nhigh = []\nlow = []\ndetect = [{ file = \"Cargo.toml\", contains = 123 }]\n".into(),
+    );
+    assert_eq!(svc.sync().await.unwrap().outcome, "refused");
+    let live = store
+        .live_config_snapshots()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.path == "axle.toml")
+        .unwrap();
+    assert_eq!(live.commit_sha, sha('f'));
+    push(&repo, &sha('9'), "version = 1\n", None);
+    {
+        let mut r = repo.lock().unwrap();
+        for index in 0..51 {
+            r.files.insert(
+                (sha('9'), format!(".axle/presets/preset-{index}.toml")),
+                format!("name = \"preset-{index}\"\ndescription = \"Preset\"\ndefault = \"high\"\nhigh = []\nlow = []\n"),
+            );
+        }
+        r.preset_reads = 0;
+    }
+    assert_eq!(svc.sync().await.unwrap().outcome, "refused");
+    assert_eq!(
+        repo.lock().unwrap().preset_reads,
+        0,
+        "over-limit preset files must be refused before content fetches"
+    );
+});
 
 store_matrix!(
     sync_applies_refuses_and_noops,
