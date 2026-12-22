@@ -797,8 +797,13 @@ async fn store_calls_per_route() {
     // the top bar, which includes the unread count (GitHub credentials moved to the Tokens
     // page). Config files: the open pending changes and the refused files, one read each.
     budget("settings", &settings, 38);
-    // A project's page also lists its standing jobs, for the schedules' "Standing job".
-    budget("settings, a project", &settings_project, 39);
+    // A project's page also lists its standing jobs and reads approvals once to
+    // populate the risk-tier picker. Other settings consumers skip registry reads.
+    budget("settings, a project", &settings_project, 40);
+    assert_eq!(
+        settings_project.by_method.get("extension_approvals"),
+        Some(&1)
+    );
     budget("settings, boosted", &settings_boosted, 4);
     // A save in place: the scope's rows before, the write, its outbox row; the row it
     // answers with reads the (just cleared, then cached) settings once; the workspace repo's

@@ -845,11 +845,17 @@ store_matrix!(
             PackSetting {
                 key: "review.max_rounds",
                 expected: None,
+                from: &json!(5),
+                source: Source::Default,
+                commit: None,
                 value: &json!(3),
             },
             PackSetting {
                 key: "work.stall_minutes",
                 expected: None,
+                from: &previous,
+                source: Source::Default,
+                commit: None,
                 value: &json!(15),
             },
         ];
@@ -870,6 +876,7 @@ store_matrix!(
 
         // Even if both values still match, a newly locked second key rejects the bundle.
         changes[1].expected = Some(&previous);
+        changes[1].source = Source::Project;
         apply(
             &*store,
             now,

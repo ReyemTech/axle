@@ -5,7 +5,9 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::domain::ProjectId;
-use crate::settings::{SettingEvent, SettingScope, StoredSetting};
+use crate::settings::{
+    ConfigFile, Effective, FileLayer, FileLayers, SettingEvent, SettingScope, StoredSetting,
+};
 use crate::store::{PackSetting, StoreError, StoreResult};
 
 use super::PostgresStore;
@@ -45,6 +47,10 @@ impl PostgresStore {
         let Some(scope) = setting_scope(&mut c, scope).await? else {
             return Ok(vec![]);
         };
+        Self::settings_rows(&mut c, &scope).await
+    }
+
+    async fn settings_rows(c: &mut PgConnection, scope: &str) -> StoreResult<Vec<StoredSetting>> {
         let rows = sqlx::query(
             "SELECT key, value::text AS value, updated_at, updated_by FROM settings
               WHERE scope = $1 ORDER BY key",
@@ -153,19 +159,31 @@ impl PostgresStore {
         {
             return Ok(false);
         }
-        let locks: Option<serde_json::Value> = sqlx::query_scalar(
-            "SELECT parsed_json -> 'lock' FROM config_snapshots
-             WHERE project_id IS NULL AND path = 'axle.toml' AND state = 'applied'
-             ORDER BY created_at DESC, id DESC LIMIT 1",
-        )
-        .fetch_optional(&mut *tx)
-        .await?
-        .flatten();
+        // Re-resolve from durable rows under the write locks. Another replica may
+        // have changed an inherited value since the service checked the review token.
+        let user = Self::settings_rows(&mut tx, &SettingScope::User.db_key()).await?;
+        let rows = Self::settings_rows(&mut tx, &scope).await?;
+        let mut files = FileLayers::default();
+        for (id, file, layer) in [
+            (None, ConfigFile::Workspace, &mut files.workspace),
+            (Some(project.as_uuid()), ConfigFile::Repo, &mut files.repo),
+        ] {
+            let snapshot: Option<(String, Option<serde_json::Value>)> = sqlx::query_as(
+                "SELECT commit_sha, parsed_json FROM config_snapshots
+                 WHERE project_id IS NOT DISTINCT FROM $1 AND path = $2 AND state = 'applied'
+                 ORDER BY created_at DESC, id DESC LIMIT 1",
+            )
+            .bind(id)
+            .bind(file.path())
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((commit, parsed)) = snapshot {
+                *layer = Some(FileLayer::from_parsed(commit, parsed.as_ref()));
+            }
+        }
+        let effective = Effective::resolve_layers(&user, Some(&rows), &files);
         for change in changes {
-            if locks
-                .as_ref()
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|keys| keys.iter().any(|key| key == change.key))
+            if !change.matches(&effective)
                 || Self::write_setting(
                     &mut tx,
                     &scope,

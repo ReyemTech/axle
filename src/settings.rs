@@ -2244,6 +2244,27 @@ pub struct FileLayer {
     pub lock: Vec<String>,
 }
 
+impl FileLayer {
+    /// Decode the settings and locks of an applied config snapshot.
+    pub fn from_parsed(commit: String, parsed: Option<&Value>) -> Self {
+        FileLayer {
+            commit,
+            settings: parsed
+                .and_then(|p| p.get("settings"))
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default(),
+            lock: parsed
+                .and_then(|p| p.get("lock"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|k| k.as_str().map(str::to_string))
+                .collect(),
+        }
+    }
+}
+
 /// The two file layers around the stored rows (see [`Effective::resolve_layers`]).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FileLayers {

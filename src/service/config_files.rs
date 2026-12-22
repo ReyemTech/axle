@@ -90,22 +90,7 @@ pub fn file_layers(live: &[ConfigSnapshot], project: Option<ProjectId>) -> FileL
 }
 
 fn layer_of(s: &ConfigSnapshot) -> FileLayer {
-    let parsed = s.parsed_json.as_ref();
-    FileLayer {
-        commit: s.commit_sha.clone(),
-        settings: parsed
-            .and_then(|p| p.get("settings"))
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default(),
-        lock: parsed
-            .and_then(|p| p.get("lock"))
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|k| k.as_str().map(str::to_string))
-            .collect(),
-    }
+    FileLayer::from_parsed(s.commit_sha.clone(), s.parsed_json.as_ref())
 }
 
 /// The pending-change subject prefix of a layer: `workspace/` or `<project id>/`.

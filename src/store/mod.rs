@@ -1288,8 +1288,8 @@ pub trait Store: Send + Sync {
         by: &str,
         now: OffsetDateTime,
     ) -> StoreResult<Option<bool>>;
-    /// Write the whole settings pack and its history atomically. A stale project or
-    /// override, or a workspace lock on any key, returns false and writes nothing.
+    /// Write the whole settings pack and its history atomically. A stale project,
+    /// override, inherited value or source, or a workspace lock, rejects the bundle.
     async fn apply_settings_pack(
         &self,
         project: ProjectId,

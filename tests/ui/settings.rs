@@ -1024,7 +1024,7 @@ async fn engine_tiers(
 ) -> Vec<String> {
     use axle::delivery::engine::model::ChangedFile;
     use axle::delivery::engine::risk_tiers::classify;
-    let tiers = axle::service::settings::effective(&*app.state.store, project)
+    let tiers = axle::service::settings::effective_with_presets(&*app.state.store, project)
         .await
         .unwrap()
         .auto_merge_tiers();
@@ -2987,4 +2987,98 @@ async fn a_lock_list_change_waits_at_the_top_of_the_page() {
     let page = app.get("/ui/settings?scope=user", Some(&cookie)).await;
     assert_eq!(page.attrs(&row("work.stall_minutes"), "data-locked"), [""]);
     assert!(select_texts(&page, pending).is_empty());
+}
+
+#[tokio::test]
+async fn registry_preset_is_offered_and_selected_only_in_its_project() {
+    use axle::store::{ConfigSnapshotWrite, ExtensionApprovalWrite, ExtensionRegistryWrite};
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let project = app
+        .agent(INFRA, "mac", "claude-code")
+        .await
+        .agent
+        .project_id
+        .unwrap();
+    let registry = uuid::Uuid::new_v4();
+    let sha = "a".repeat(40);
+    let store = &app.state.store;
+    store
+        .put_extension_registry(&ExtensionRegistryWrite {
+            id: registry,
+            forge: "github".into(),
+            host: "github.com".into(),
+            repo: "acme/packs".into(),
+            commit_sha: Some(sha.clone()),
+            rev: None,
+            state: "active".into(),
+            now: app.state.clock.now(),
+        })
+        .await
+        .unwrap();
+    let entry = json!({
+        "name":"acme.docs", "version":"1", "kind":"tier-preset", "checksum":"sha256:pack",
+        "file":"docs.toml",
+        "_pack_content":"description='Approved documentation'\nhigh=[]\nlow=['docs/**']\ndefault='high'\n",
+    });
+    store
+        .put_config_snapshot(&ConfigSnapshotWrite {
+            id: uuid::Uuid::new_v4(),
+            project_id: None,
+            source_id: Some(registry),
+            commit_sha: sha,
+            path: "axle-registry.toml".into(),
+            blob_sha: None,
+            parsed_json: Some(json!({"entries":[entry]})),
+            errors: json!([]),
+            state: "valid".into(),
+            created_at: app.state.clock.now(),
+        })
+        .await
+        .unwrap();
+    store
+        .put_extension_approval(&ExtensionApprovalWrite {
+            project_id: project.as_uuid(),
+            registry_id: registry,
+            name: "acme.docs".into(),
+            version: "1".into(),
+            checksum: "sha256:pack".into(),
+            permissions: json!([]),
+            mode: "live".into(),
+            state: "enabled".into(),
+            now: app.state.clock.now(),
+        })
+        .await
+        .unwrap();
+    let page_url = format!("/ui/settings?scope={project}");
+    let option = format!(
+        "{} select[name='{TIERS}:presets'] option[value='custom:docs']",
+        row(TIERS)
+    );
+    let page = app.get(&page_url, Some(&cookie)).await;
+    assert_eq!(page.attrs(&option, "data-hint"), ["Approved documentation"]);
+    let defaults = app.get("/ui/settings?scope=user", Some(&cookie)).await;
+    assert!(defaults.attrs(&option, "value").is_empty());
+    let fields = form(
+        &csrf,
+        &[
+            ("scope", &project.to_string()),
+            ("key", TIERS),
+            (&format!("{TIERS}:presets"), "custom:docs"),
+            (&format!("{TIERS}:default"), "high"),
+        ],
+    );
+    let (status, _, html) = hx_post(&app, &cookie, "/ui/settings/set", fields).await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert!(!html.contains("custom:docs (unknown)"));
+    let saved = app.get(&page_url, Some(&cookie)).await;
+    assert_eq!(
+        saved.attrs(&format!("{option}[selected]"), "data-hint"),
+        ["Approved documentation"]
+    );
+    assert_eq!(
+        engine_tiers(&app, Some(project), &["docs/a.md", "src/lib.rs"]).await,
+        ["low", "high"]
+    );
 }

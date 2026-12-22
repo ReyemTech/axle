@@ -116,8 +116,9 @@ Files must contain UTF-8 text and fit in 65,536 bytes.
 
 - **Settings.** The Registry tab shows each current and proposed value. Approval alone
   changes no settings. Select **Confirm gated changes** when any key is gated, then
-  **Apply reviewed changes**. If a value changes before submission, review the refreshed
-  diff. All keys must be project settings allowed in config files. Unknown keys,
+  **Apply reviewed changes**. If a value, its source or the config revision it comes
+  from changes before the bundle is written, review the refreshed diff. All keys
+  must be project settings allowed in config files. Unknown keys,
   credentials and owner-only settings invalidate the pack. Workspace locks and
   standing-job checks still apply. A failed write rolls back the entire bundle and its
   settings history. Applied overrides stay in Settings when you switch

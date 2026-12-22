@@ -4,7 +4,9 @@ use sqlx::{Row, SqliteConnection};
 use time::OffsetDateTime;
 
 use crate::domain::ProjectId;
-use crate::settings::{SettingEvent, SettingScope, StoredSetting};
+use crate::settings::{
+    ConfigFile, Effective, FileLayer, FileLayers, SettingEvent, SettingScope, StoredSetting,
+};
 use crate::store::{PackSetting, StoreError, StoreResult};
 
 use super::SqliteStore;
@@ -43,6 +45,14 @@ impl SqliteStore {
         let Some(scope) = setting_scope(&mut c, in_scope, scope).await? else {
             return Ok(vec![]);
         };
+        Self::settings_rows(&mut c, in_scope, &scope).await
+    }
+
+    async fn settings_rows(
+        c: &mut SqliteConnection,
+        in_scope: &str,
+        scope: &str,
+    ) -> StoreResult<Vec<StoredSetting>> {
         let rows = sqlx::query(
             "SELECT key, value, updated_at, updated_by FROM settings
               WHERE scope_id = ?1 AND scope = ?2 ORDER BY key",
@@ -152,22 +162,33 @@ impl SqliteStore {
         {
             return Ok(false);
         }
-        // BEGIN IMMEDIATE keeps both the scope and the workspace locks stable.
-        let locks: Option<String> = sqlx::query_scalar(
-            "SELECT json_extract(parsed_json, '$.lock') FROM config_snapshots
-             WHERE scope_id = ?1 AND project_id IS NULL AND path = 'axle.toml' AND state = 'applied'
-             ORDER BY created_at DESC, id DESC LIMIT 1",
-        )
-        .bind(in_scope)
-        .fetch_optional(&mut *tx)
-        .await?
-        .flatten();
-        let locks = locks.as_deref().map(json_of).transpose()?;
+        // Re-resolve from durable rows under the write locks. Another replica may
+        // have changed an inherited value since the service checked the review token.
+        let user = Self::settings_rows(&mut tx, in_scope, &SettingScope::User.db_key()).await?;
+        let rows = Self::settings_rows(&mut tx, in_scope, &scope).await?;
+        let mut files = FileLayers::default();
+        for (id, file, layer) in [
+            (None, ConfigFile::Workspace, &mut files.workspace),
+            (Some(scope.as_str()), ConfigFile::Repo, &mut files.repo),
+        ] {
+            let snapshot: Option<(String, Option<String>)> = sqlx::query_as(
+                "SELECT commit_sha, parsed_json FROM config_snapshots
+                 WHERE scope_id = ?1 AND project_id IS ?2 AND path = ?3 AND state = 'applied'
+                 ORDER BY created_at DESC, id DESC LIMIT 1",
+            )
+            .bind(in_scope)
+            .bind(id)
+            .bind(file.path())
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((commit, parsed)) = snapshot {
+                let parsed = parsed.as_deref().map(json_of).transpose()?;
+                *layer = Some(FileLayer::from_parsed(commit, parsed.as_ref()));
+            }
+        }
+        let effective = Effective::resolve_layers(&user, Some(&rows), &files);
         for change in changes {
-            if locks
-                .as_ref()
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|keys| keys.iter().any(|key| key == change.key))
+            if !change.matches(&effective)
                 || Self::write_setting(
                     &mut tx,
                     (in_scope, &scope),

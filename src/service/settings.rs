@@ -42,6 +42,23 @@ pub async fn effective(
     store: &dyn Store,
     project: Option<ProjectId>,
 ) -> Result<Effective, StoreError> {
+    Ok(resolve(store, project).await?.1)
+}
+
+/// The delivery engine, tier previews and Registry need the project's full catalog.
+/// Other settings consumers, including wake routing, need no registry reads.
+pub async fn effective_with_presets(
+    store: &dyn Store,
+    project: Option<ProjectId>,
+) -> Result<Effective, StoreError> {
+    let (survivor, effective) = resolve(store, project).await?;
+    with_presets(store, survivor, effective).await
+}
+
+async fn resolve(
+    store: &dyn Store,
+    project: Option<ProjectId>,
+) -> Result<(Option<ProjectId>, Effective), StoreError> {
     let user = store.list_settings(SettingScope::User).await?;
     let rows = match project {
         Some(p) => Some(store.list_settings(SettingScope::Project(p)).await?),
@@ -53,8 +70,19 @@ pub async fn effective(
         None => None,
     };
     let files = file_layers(&store.live_config_snapshots().await?, survivor);
-    let mut effective = Effective::resolve_layers(&user, rows.as_deref(), &files);
-    if let Some(project) = survivor {
+    Ok((
+        survivor,
+        Effective::resolve_layers(&user, rows.as_deref(), &files),
+    ))
+}
+
+/// Add the same live project presets to the Settings picker and the engine.
+pub(crate) async fn with_presets(
+    store: &dyn Store,
+    project: Option<ProjectId>,
+    mut effective: Effective,
+) -> Result<Effective, StoreError> {
+    if let Some(project) = project {
         crate::service::registry::packs::add_presets(store, project, &mut effective).await?;
     }
     Ok(effective)

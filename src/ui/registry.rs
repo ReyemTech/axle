@@ -165,7 +165,11 @@ pub(super) async fn section(state: &AppState, session: &SessionCtx, q: Filter) -
                 let effective = match &settings {
                     Some(effective) => effective,
                     None => settings.insert(
-                        crate::service::settings::effective(&*state.store, Some(project)).await?,
+                        crate::service::settings::effective_with_presets(
+                            &*state.store,
+                            Some(project),
+                        )
+                        .await?,
                     ),
                 };
                 match service.preview_pack(project, r.id, &e, effective).await {

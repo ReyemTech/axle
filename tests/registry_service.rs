@@ -661,7 +661,9 @@ store_matrix!(pack_presets, |store: Arc<dyn Store>| async move {
         .await
         .unwrap();
     for (project, has) in [(p, true), (q, false)] {
-        let e = settings::effective(&*store, Some(project)).await.unwrap();
+        let e = settings::effective_with_presets(&*store, Some(project))
+            .await
+            .unwrap();
         let entry = e
             .entries
             .iter()
@@ -835,6 +837,103 @@ store_matrix_raw!(
             .await
             .unwrap();
         assert_eq!(store.list_settings(scope).await.unwrap().len(), 2);
+        assert_eq!(store.setting_events(scope, 10).await.unwrap().len(), 2);
+    }
+);
+
+store_matrix!(
+    pack_settings_inherited_change_after_review_rejects_the_bundle,
+    |store: Arc<dyn Store>| async move {
+        use axle::service::{
+            config_files::{FetchedFile, apply},
+            settings,
+        };
+        use axle::settings::SettingScope;
+        let now = datetime!(2026-12-21 9:00 UTC);
+        let p = project(&*store, "a").await;
+        let scope = SettingScope::Project(p);
+        let paused = PausingStore::new(store.clone());
+        let repo = pack("settings", "");
+        repo.lock().unwrap().manifest =
+            manifest("1", 3).replace(" = 3 }", " = 3, 'work.stall_minutes' = 15 }");
+        let svc = Arc::new(service(paused.clone(), repo).await);
+        let r = svc.add("acme/registry", "owner").await.unwrap();
+        let e = &r.entries[0];
+        svc.approve(p.as_uuid(), r.id, e, "shadow", "owner")
+            .await
+            .unwrap();
+        // Each write lands after the service took its last snapshot and checked
+        // the token, just before the store enters its write transaction.
+        for (layer, before) in [("workspace", 30), ("owner", 35), ("project", 40)] {
+            let review = svc.pack_review(p, r.id, e).await.unwrap();
+            assert_eq!(review.changes[1].from, before);
+            let mut held = paused.pause_at("apply_settings_pack");
+            let apply_pack = tokio::spawn({
+                let svc = svc.clone();
+                let entry = e.clone();
+                async move { svc.apply_pack(p, r.id, &entry, &review.token, true).await }
+            });
+            held.reached().await;
+            if layer == "owner" {
+                settings::set(
+                    &*store,
+                    now,
+                    SettingScope::User,
+                    "work.stall_minutes",
+                    &json!(40),
+                )
+                .await
+                .unwrap();
+            } else {
+                let workspace = layer == "workspace";
+                let value = if workspace { 35 } else { 45 };
+                let text = format!("version=1\n[settings]\nwork.stall_minutes={value}\n");
+                apply(
+                    &*store,
+                    now,
+                    &FetchedFile {
+                        project: if workspace { None } else { Some(p) },
+                        commit: layer,
+                        blob_sha: layer,
+                        text: &text,
+                        trusted: workspace,
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            held.resume();
+            assert!(apply_pack.await.unwrap().is_err(), "{layer} changed");
+            assert!(store.list_settings(scope).await.unwrap().is_empty());
+            assert!(store.setting_events(scope, 10).await.unwrap().is_empty());
+        }
+        let review = svc.pack_review(p, r.id, e).await.unwrap();
+        assert_eq!(review.changes[1].from, 45);
+        // A replacement file can keep the same value but change the reviewed revision.
+        apply(
+            &*store,
+            now,
+            &FetchedFile {
+                project: Some(p),
+                commit: "new-revision",
+                blob_sha: "new-blob",
+                text: "version=1\n[settings]\nwork.stall_minutes=45 # still 45\n",
+                trusted: false,
+            },
+        )
+        .await
+        .unwrap();
+        let refreshed = svc.pack_review(p, r.id, e).await.unwrap();
+        assert_ne!(review.token, refreshed.token);
+        assert!(
+            svc.apply_pack(p, r.id, e, &review.token, true)
+                .await
+                .is_err()
+        );
+        assert!(store.setting_events(scope, 10).await.unwrap().is_empty());
+        svc.apply_pack(p, r.id, e, &refreshed.token, true)
+            .await
+            .unwrap();
         assert_eq!(store.setting_events(scope, 10).await.unwrap().len(), 2);
     }
 );

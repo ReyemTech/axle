@@ -618,14 +618,10 @@ impl RowContext {
                 subject_of(&c.subject).is_some_and(|(p, _)| p.is_none() || p == project_of(scope))
             })
             .collect();
-        let effective = match scope {
-            SettingScope::User => Effective::resolve_layers(&user, None, &files),
-            SettingScope::Project(p) => Effective::resolve_layers(
-                &user,
-                Some(projects.get(&p).map_or(&[][..], Vec::as_slice)),
-                &files,
-            ),
-        };
+        let project = project_of(scope);
+        let rows = project.map(|p| projects.get(&p).map_or(&[][..], Vec::as_slice));
+        let effective = Effective::resolve_layers(&user, rows, &files);
+        let effective = settings::with_presets(&*state.store, project, effective).await?;
         let mut overridden_in: HashMap<String, Vec<(String, String)>> = HashMap::new();
         if matches!(scope, SettingScope::User) {
             for p in &all {
@@ -2678,7 +2674,8 @@ pub async fn preview_setting(
     let view = match checked {
         Ok((spec, value)) => {
             let cover = if matches!(spec.kind, Kind::RiskTiers) {
-                let effective = settings::effective(&*state.store, project_of(scope)).await?;
+                let effective =
+                    settings::effective_with_presets(&*state.store, project_of(scope)).await?;
                 let test = form_field(&form, key, TEST_PATH).unwrap_or_default();
                 Some(cover(&value, custom_presets(&effective), test))
             } else {

@@ -237,10 +237,26 @@ pub fn checksums_changed(
     }
 }
 
-/// A validated project override and the project row the owner reviewed (None if inherited).
+/// A validated override, the reviewed project row (None if inherited) and the
+/// effective value and source the owner reviewed.
 #[derive(Debug, Clone, Copy)]
 pub struct PackSetting<'a> {
     pub key: &'a str,
     pub expected: Option<&'a serde_json::Value>,
+    pub from: &'a serde_json::Value,
+    pub source: crate::settings::Source,
+    pub commit: Option<&'a str>,
     pub value: &'a serde_json::Value,
+}
+
+impl PackSetting<'_> {
+    pub(super) fn matches(&self, effective: &crate::settings::Effective) -> bool {
+        effective.get(self.key).is_some_and(|current| {
+            !current.locked
+                && current.source == self.source
+                && current.commit.as_deref() == self.commit
+                && &current.value == self.from
+                && current.project.as_ref() == self.expected
+        })
+    }
 }

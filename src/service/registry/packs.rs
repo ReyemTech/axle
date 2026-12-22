@@ -182,6 +182,8 @@ pub struct PackReview {
 pub struct SettingDiff {
     pub key: &'static str,
     pub from: Value,
+    pub source: crate::settings::Source,
+    pub commit: Option<String>,
     pub to: Value,
     pub gated: bool,
     pub project_override: Option<Value>,
@@ -215,7 +217,7 @@ impl RegistryService {
         entry: &Entry,
     ) -> Result<PackReview, RegistryError> {
         self.current_pack(registry, entry).await?;
-        let effective = settings::effective(&*self.store, Some(project)).await?;
+        let effective = settings::effective_with_presets(&*self.store, Some(project)).await?;
         self.preview_pack(project, registry, entry, &effective)
             .await
     }
@@ -254,6 +256,8 @@ impl RegistryService {
             changes.push(SettingDiff {
                 key: current.spec.key,
                 from: current.value.clone(),
+                source: current.source,
+                commit: current.commit.clone(),
                 to,
                 gated: current.spec.gated,
                 project_override: current.project.clone(),
@@ -317,6 +321,9 @@ impl RegistryService {
                 .map(|change| PackSetting {
                     key: change.key,
                     expected: change.project_override.as_ref(),
+                    from: &change.from,
+                    source: change.source,
+                    commit: change.commit.as_deref(),
                     value: &change.to,
                 })
                 .collect();
