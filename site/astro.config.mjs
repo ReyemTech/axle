@@ -26,8 +26,6 @@ export default defineConfig({
         starlightLinksValidator({
           // The docs show the local server's address (http://127.0.0.1:7420) on purpose.
           errorOnLocalLinks: false,
-          // shortcut: docs/fleets.md is linked but not written yet; drop this once it lands.
-          exclude: ['/fleets/'],
         }),
       ],
       sidebar: [
@@ -53,7 +51,17 @@ export default defineConfig({
         { label: 'Start here', items: ['getting-started', 'cli', 'concepts'] },
         {
           label: 'Use',
-          items: ['mcp-tools', 'roadmaps', 'specs', 'web-ui', 'delivery', 'guardrails', 'task-sources', 'process-metrics'],
+          items: [
+            'mcp-tools',
+            'roadmaps',
+            'specs',
+            'web-ui',
+            'fleets',
+            'delivery',
+            'guardrails',
+            'task-sources',
+            'process-metrics',
+          ],
         },
         { label: 'Harnesses', collapsed: true, items: [{ autogenerate: { directory: 'harnesses' } }] },
         { label: 'Deploy', items: ['deploy/local', 'deploy/docker', 'deploy/kubernetes', 'deploy/backup'] },
