@@ -43,6 +43,9 @@ bash scripts/ci/affected-tests.test.sh   # CI path map
 cargo deny check       # dependencies: advisories, licenses, sources (needs cargo-deny)
 ```
 
+The docs site at <https://axle.reyem.tech> is built from `docs/` by `site/` (Astro Starlight, Node 22).
+Preview it with `cd site && npm ci && npm run dev`; `npm run build` fails on a broken page or anchor link.
+
 CI runs `cargo deny check` (`deny.toml`) when a pull request changes `Cargo.toml`,
 `Cargo.lock` or `deny.toml`. Add an exception to `deny.toml` only with a reason next to it.
 
@@ -235,7 +238,7 @@ nextest filter (a unit is `binary(=<area>) & test(/^<unit>::/)`), `pg`, and the 
 | `src/cli/**` | `cli`, `cli_*` |
 | `tests/<name>.rs`, `tests/<dir>/**` | that unit (everything when no area declares it) |
 | `tests/areas/**` | everything |
-| `docs/**`, `*.md` outside `src/`, `LICENSE` | none |
+| `docs/**`, `site/**`, `*.md` outside `src/`, `LICENSE` | none (`docs/**` and `site/**` build the docs site) |
 | `tests/harness/**` | none (the `changes` job shellchecks them on every PR) |
 | anything else (`.github/**`, `.config/**`, the rest of `src/`) | everything |
 
@@ -427,7 +430,8 @@ and the merge queue like any other, and the owner merges it.
 - **Schedule:** Monday before 6am (America/Toronto), at most 5 open Renovate PRs and 2 new
   ones an hour.
 - **Groups:** one PR each for Cargo minor and patch updates, GitHub Actions minor and patch
-  updates (plus the CI Postgres image, held below 18), and Docker base image updates, plus a
+  updates (plus the CI Postgres image, held below 18), Docker base image updates and the docs
+  site's npm packages, plus a
   weekly `Cargo.lock` refresh for transitive crates. Cargo bumps also raise the floor in
   `Cargo.toml`.
 - **Majors**, including a 0.x minor such as `rmcp` 0.9 to 0.10, open nothing until someone
@@ -438,7 +442,7 @@ and the merge queue like any other, and the owner merges it.
   hand, and a bump updates both `release.yml` and `[dist.github-action-commits]` in
   `dist-workspace.toml` (see [docs/releasing.md](docs/releasing.md)).
 - **Commit types:** Cargo bumps are `chore(deps):`, Actions bumps `ci(deps):`, Docker bumps
-  `chore(docker):`. None of these start a release (see `release_commits` in
+  `chore(docker):`, docs site bumps `chore(deps):`. None of these start a release (see `release_commits` in
   `release-plz.toml`); they appear in the next release's changelog.
 - **Security fixes** (from GitHub's vulnerability alerts) skip the schedule and the groups,
   are labelled `security`, and are `fix(deps):`, so merging one starts a release PR.

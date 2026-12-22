@@ -18,6 +18,8 @@ human who runs them.
 - [Web UI](web-ui.md): the board, Needs you, plan approval, the inbox and the admin pages.
 - [Delivery stages](delivery.md): keep a task on the board until its pull request lands.
 - [Guardrails](guardrails.md): `axl check` runs a repository's `.axle/rules.toml` before a push.
+- [GitHub Issue task sources](task-sources.md): turn a repository's issues or a registry feed into tasks.
+- [Process metrics](process-metrics.md): delivery health and flow on the Metrics page and `GET /v1/metrics`.
 - Harnesses: [Claude Code](harnesses/claude-code.md), [Codex](harnesses/codex.md),
   [GitHub Copilot CLI](harnesses/copilot-cli.md), [OpenCode](harnesses/opencode.md), [Gemini CLI](harnesses/gemini.md), [Cursor](harnesses/cursor.md), [Grok Build](harnesses/grok.md), [Kiro CLI](harnesses/kiro.md), [Devin CLI](harnesses/devin.md), [Antigravity](harnesses/antigravity.md), and the pull-only [OpenClaw](harnesses/openclaw.md), [OpenHands](harnesses/openhands.md), [Qwen Code](harnesses/qwen.md),
   [Goose](harnesses/goose.md), [DeepSeek Harness](harnesses/deepseek.md), and
