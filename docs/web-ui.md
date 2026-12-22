@@ -1117,6 +1117,12 @@ card says "Also unblocks: &lt;title&gt;", since your decision there unblocks bot
 
 ## Task page
 
+Enabled `link` extensions appear as labelled links in the task context. Their manifest
+`description` is the label and their HTTPS `source` is the target; each opens in a new tab
+with `noopener noreferrer`. The same static link can be shown beside linked pull request
+details on the task page. These links are ordinary anchors; the strict content security
+policy does not permit extension panels or iframes.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/task-plan-approval-dark.webp">
   <img src="images/task-plan-approval.webp" width="1440" alt="A task page with a plan awaiting approval: the plan text, one Approve button per path the plan offers, Approve as written and a Request changes note field, then the task's thread, with an Actions panel (Post to the thread, Force release, Cancel task, Priority) on the right.">

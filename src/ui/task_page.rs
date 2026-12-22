@@ -766,6 +766,8 @@ struct TaskPage {
     /// The high-importance answer shown when the task is blocked on its owner.
     blocked_composer: Option<Composer>,
     task: TaskView,
+    /// Registry links explicitly enabled for this task's project.
+    extension_links: Vec<ExtensionTaskLink>,
     /// Hand off / Cancel handoff beside the owner, and its session's handoff state.
     owner_handoff: Option<super::handoff::OwnerHandoff>,
     /// The holder's agent, for "Message this agent" (`/ui/chat/{agent}`).
@@ -823,6 +825,12 @@ struct TaskPage {
     parent_targets: PickerOptions,
     /// The task pickers' server search.
     task_src: String,
+}
+
+#[derive(Debug)]
+struct ExtensionTaskLink {
+    label: String,
+    href: String,
 }
 
 impl TaskPage {
@@ -1815,6 +1823,17 @@ pub(super) async fn render_task_page_with(
         owner_handoff,
         chat_with: task.owner_agent_id.map(|a| a.to_string()),
         task: view,
+        extension_links: crate::service::registry::approved_links(store, task.project_id.as_uuid())
+            .await?
+            .into_iter()
+            .filter_map(|entry| {
+                let label = entry.description.trim().to_owned();
+                Some(ExtensionTaskLink {
+                    label: if label.is_empty() { entry.name } else { label },
+                    href: entry.source?,
+                })
+            })
+            .collect(),
         thread,
         events,
         older,

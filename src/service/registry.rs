@@ -79,6 +79,57 @@ pub struct Entry {
     pub fields: serde_json::Map<String, serde_json::Value>,
 }
 
+/// Approved static link entries for a project's current registry revisions.
+/// Registry content remains untrusted, so only enabled, checksum-matching approvals and
+/// HTTPS targets are returned to the UI.
+pub async fn approved_links(store: &dyn Store, project_id: Uuid) -> Result<Vec<Entry>, StoreError> {
+    let approvals = store.extension_approvals(project_id).await?;
+    let approvals: std::collections::HashSet<_> = approvals
+        .into_iter()
+        .filter(|a| a.state == "enabled")
+        .map(|a| (a.registry_id, a.name, a.version, a.checksum))
+        .collect();
+    if approvals.is_empty() {
+        return Ok(Vec::new());
+    }
+    let approved_registries: HashSet<_> = approvals
+        .iter()
+        .map(|(registry_id, ..)| *registry_id)
+        .collect();
+    let mut entries = Vec::new();
+    for registry in store.list_extension_registries().await? {
+        if registry.state != "active" || !approved_registries.contains(&registry.id) {
+            continue;
+        }
+        let Some(commit) = registry.commit_sha.as_deref() else {
+            continue;
+        };
+        let Some(snapshot) = store.latest_config_snapshot(registry.id, commit).await? else {
+            continue;
+        };
+        let Some(parsed) = snapshot.parsed_json else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_value::<Parsed>(parsed) else {
+            continue;
+        };
+        entries.extend(parsed.entries.into_iter().filter(|entry| {
+            entry.kind == "link"
+                && entry.source.as_deref().is_some_and(|href| {
+                    reqwest::Url::parse(href).is_ok_and(|url| url.scheme() == "https")
+                })
+                && approvals.contains(&(
+                    registry.id,
+                    entry.name.clone(),
+                    entry.version.clone(),
+                    entry.checksum.clone(),
+                ))
+        }));
+    }
+    entries.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.version.cmp(&b.version)));
+    Ok(entries)
+}
+
 /// A registry as the routes and the CLI show it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RegistryView {

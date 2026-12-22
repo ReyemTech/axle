@@ -820,7 +820,9 @@ async fn store_calls_per_route() {
     // Guardrails: the Checks panel reads the task's `checked` events and its last push (two
     // reads).
     // Standing jobs 3/5: the "Standing job" chip reads the task's job (one read).
-    budget("task page", &task, 71);
+    // Registry links read the project's enabled extension approvals once, even when none
+    // are enabled; this fixed cost keeps the page bounded as tasks and links grow.
+    budget("task page", &task, 72);
     // The Timeline panel (a fragment): the session, the task, one children read per level of
     // its tree (one here, a leaf) and one page of spans. Nothing per span or per task.
     budget("timeline fragment", &timeline, 4);
