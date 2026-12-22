@@ -297,8 +297,7 @@ The feed poller runs on non-web leaders independently of the GitHub delivery eng
 ## Remote facts and actions
 
 `fact` and `action` entries are HTTPS endpoints the server calls. Both take the same path:
-the egress guard below, 60 calls a minute per extension on each replica, a 16 KiB answer cap,
-and a signature. Nothing of Axle's is sent: no token, no forge credential, no `X-Axl-*`
+the egress guard below, 60 calls a minute per extension on each replica, and a signature. Nothing of Axle's is sent: no token, no forge credential, no `X-Axl-*`
 header.
 
 ```toml
@@ -342,7 +341,8 @@ action = { kind = "remote.action", extension = "acme.notify", payload = { level 
   1,024 characters, or a list of at most 100 of those. Other fields are dropped. An answer
   over 16 KiB, not an object, slower than 4 seconds, or failed, gives no facts; it never
   holds up or fails the engine, and a rule condition on a missing fact is false. An answer
-  is reused for 5 minutes while the request is the same.
+  is reused for 5 minutes while the request is the same. When a project approved two fact
+  providers of the same name from different registries, neither is called.
 - **Where facts go.** Facts are stored on the pull request's snapshot per project and read
   only by that project's registry rules, as `fact.<extension>.<field>`. No built-in rule
   reads them, so a fact cannot cause a merge.
@@ -351,7 +351,7 @@ action = { kind = "remote.action", extension = "acme.notify", payload = { level 
   registry: `{"schema": "axle.action/1", "extension", "version", "rule", "pr": {…},
   "payload": {…}}`. The rule's approval must grant `remote.action`, or the action is
   recorded and not sent. Each rule sends once per pull request head through the engine's
-  send ledger. A failed call (no 2xx) is retried with backoff under the same
+  send ledger. Only the status counts: a failed call (no 2xx) is retried with backoff under the same
   `X-Axle-Delivery`, so the receiver can drop duplicates. The answer is not read, so an
   action cannot merge, approve or complete anything. Each call adds an
   `extension.action_call` audit row with its outcome; fact calls are not audited.

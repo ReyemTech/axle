@@ -41,8 +41,6 @@ pub const FACTS_KEY: &str = "registry";
 pub const CALLS_PER_MINUTE: u32 = 60;
 /// The largest fact answer kept, per extension.
 pub const MAX_FACT_BYTES: usize = 16 * 1024;
-/// The largest action answer read (its body is not used).
-pub const MAX_ACTION_BYTES: usize = 16 * 1024;
 /// How long one fact provider may take: inside the observer's 5 s, so one slow provider
 /// leaves only its own facts out.
 pub const FACT_TIMEOUT: Duration = Duration::from_secs(4);
@@ -171,13 +169,13 @@ impl Remote {
     }
 
     /// Posts `body` to `ext`, signed, as delivery `delivery`; the answer's bytes (at most
-    /// `cap`) on a 2xx.
+    /// `cap`) on a 2xx. With no `cap` the answer's body is not read: the status decides.
     pub async fn post(
         &self,
         ext: &Approved,
         body: &Value,
         delivery: &str,
-        cap: usize,
+        cap: Option<usize>,
     ) -> Result<Vec<u8>, RemoteError> {
         let now = self.clock.now();
         let limit = format!(
@@ -219,6 +217,9 @@ impl Remote {
         if !resp.status().is_success() {
             return Err(RemoteError::Status(resp.status().as_u16()));
         }
+        let Some(cap) = cap else {
+            return Ok(Vec::new());
+        };
         let mut out = Vec::new();
         while let Some(chunk) = resp.chunk().await.map_err(|_| RemoteError::Unavailable)? {
             out.extend_from_slice(&chunk);
@@ -361,7 +362,9 @@ impl RegistryFacts {
             }
         }
         let delivery = Uuid::now_v7().to_string();
-        let call = self.remote.post(&ext, &body, &delivery, MAX_FACT_BYTES);
+        let call = self
+            .remote
+            .post(&ext, &body, &delivery, Some(MAX_FACT_BYTES));
         let facts = match tokio::time::timeout(FACT_TIMEOUT, call).await {
             Ok(Ok(bytes)) => typed_facts(&bytes)?,
             Ok(Err(e)) => {
@@ -403,10 +406,17 @@ impl ObserverExtension for RegistryFacts {
         projects.dedup();
         let mut calls = Vec::new();
         for project in projects {
-            for ext in approved_remote(&*store, project, "fact")
+            let approved = approved_remote(&*store, project, "fact")
                 .await
-                .map_err(fail)?
-            {
+                .map_err(fail)?;
+            // One name in two registries would share a slot: both are left out.
+            let named = |n: &str| approved.iter().filter(|a| a.name == n).count();
+            let unique: Vec<Approved> = approved
+                .iter()
+                .filter(|a| named(&a.name) == 1)
+                .cloned()
+                .collect();
+            for ext in unique {
                 calls.push(async move {
                     let name = ext.name.clone();
                     (project, name, self.facts(project, ext, s).await)

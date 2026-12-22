@@ -69,7 +69,7 @@ impl RegistryHandler {
         action: &Value,
         send_key: &str,
     ) -> Result<String, (String, String)> {
-        use crate::service::registry::remote::{MAX_ACTION_BYTES, approved_remote, pr_key};
+        use crate::service::registry::remote::{approved_remote, pr_key};
         let remote = self.remote.as_ref().ok_or((
             "no_remote".to_string(),
             "remote actions are off".to_string(),
@@ -107,7 +107,7 @@ impl RegistryHandler {
             "payload": action["payload"],
         });
         let delivery = &crate::service::registry::sha256_hex(send_key.as_bytes())[..32];
-        let out = remote.post(&ext, &body, delivery, MAX_ACTION_BYTES).await;
+        let out = remote.post(&ext, &body, delivery, None).await;
         let outcome = out.as_ref().map_or_else(|e| e.class(), |_| "ok");
         remote
             .audit(project.as_uuid(), &ext, "extension.action_call", outcome)
