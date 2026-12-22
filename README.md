@@ -21,7 +21,7 @@ human in charge.
 [![CI](https://img.shields.io/github/actions/workflow/status/ReyemTech/axle/ci.yml?branch=main&label=ci)](https://github.com/ReyemTech/axle/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ReyemTech/axle?sort=semver)](https://github.com/ReyemTech/axle/releases/latest)
 [![crates.io](https://img.shields.io/crates/v/axle-mcp)](https://crates.io/crates/axle-mcp)
-[![Docs](https://img.shields.io/badge/docs-read-informational)](docs/README.md)
+[![Docs](https://img.shields.io/badge/docs-read-informational)](https://axle.reyem.tech)
 [![License: Elastic-2.0](https://img.shields.io/badge/license-Elastic--2.0-blue)](LICENSE)
 [![GHCR](https://img.shields.io/badge/image-ghcr.io%2Freyemtech%2Faxle-blue?logo=docker&logoColor=white)](https://github.com/ReyemTech/axle/pkgs/container/axle)
 [![Artifact Hub](https://img.shields.io/endpoint?url=https://artifacthub.io/badge/repository/axle)](https://artifacthub.io/packages/search?repo=axle)
@@ -67,6 +67,8 @@ connects without touching your harness config. See the [CLI reference](docs/cli.
 [getting started guide](docs/getting-started.md).
 
 ## Documentation
+
+The guides below are also published, with search, at [axle.reyem.tech](https://axle.reyem.tech).
 
 | Guide | What it covers |
 |---|---|

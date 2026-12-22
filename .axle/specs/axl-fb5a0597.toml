@@ -1,0 +1,17 @@
+# .axle/specs/axl-fb5a0597.toml: Starlight docs site at axle.reyem.tech
+
+[[spec]]
+name = "site-builds"
+run = "cd site && npm ci && npm run build && test -f dist/index.html -a -f dist/getting-started/index.html -a -d dist/pagefind && grep -qx 'axle.reyem.tech' dist/CNAME"
+
+[[spec]]
+name = "links-rewritten"
+run = "grep -q 'href=\"/web-ui/#settings\"' site/dist/delivery/index.html && ! grep -rlE 'href=\"[^\":#]*\\.md(#[^\"]*)?\"' site/dist --include='*.html'"
+
+[[spec]]
+name = "internal-not-published"
+run = "grep -q 'href=\"https://github.com/ReyemTech/axle/blob/main/ROADMAP.md#6-later\"' site/dist/faq/index.html && grep -q 'blob/main/docs/superpowers/' site/dist/cli/index.html && test -z \"$(find site/dist -ipath '*superpowers*' -o -name 'claude-code-setup*')\""
+
+[[spec]]
+name = "site-only-pr-skips-rust"
+run = "bash scripts/ci/affected-tests.test.sh && ! cargo package --list --allow-dirty 2>/dev/null | grep -q '^site/'"

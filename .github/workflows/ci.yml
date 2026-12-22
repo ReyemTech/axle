@@ -44,6 +44,7 @@ jobs:
       shards: ${{ steps.affected.outputs.shards }}
       helm: ${{ steps.affected.outputs.helm }}
       docker: ${{ steps.affected.outputs.docker }}
+      site: ${{ steps.affected.outputs.site }}
       deps: ${{ steps.affected.outputs.deps }}
       delta_empty: ${{ steps.affected.outputs.delta_empty }}
     steps:
@@ -90,7 +91,7 @@ jobs:
                 binaries=$(sed -n 's/^binaries=//p' merge-delta.env)
                 if [[ -z $binaries ]]; then
                   echo 'delta_empty=true' >> "$GITHUB_OUTPUT"
-                  printf 'code=true\nfilter=\ntests=\nunits=\npg=true\nshards=[]\nhelm=true\ndocker=true\ndeps=false\n' | tee -a "$GITHUB_OUTPUT"
+                  printf 'code=true\nfilter=\ntests=\nunits=\npg=true\nshards=[]\nhelm=true\ndocker=true\nsite=true\ndeps=false\n' | tee -a "$GITHUB_OUTPUT"
                   exit 0
                 fi
                 echo "merge queue delta: $binaries"
@@ -450,6 +451,26 @@ jobs:
       - name: Chart assertions
         run: bash tests/helm.sh
 
+  # The docs site (site/, generated from docs/): a broken page or anchor link fails the
+  # build. docs.yml deploys it from main.
+  site:
+    needs: changes
+    if: ${{ needs.changes.outputs.site == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: site/.nvmrc
+      - name: Build the site
+        working-directory: site
+        run: |
+          npm ci
+          npm test
+          npm run build
+
   # The smoke binary comes from build-tests, or from test-inline when that ran instead.
   smoke:
     needs: [changes, build-tests, test-inline]
@@ -629,7 +650,7 @@ jobs:
   # when any failed or was cancelled. Add new jobs to `needs`, never to the branch rules.
   ci-ok:
     if: ${{ always() }}
-    needs: [changes, lint, thin, msrv, build-tests, test, test-inline, helm, smoke, docker, supply-chain, upgrade-previous-release, upgrade]
+    needs: [changes, lint, thin, msrv, build-tests, test, test-inline, helm, site, smoke, docker, supply-chain, upgrade-previous-release, upgrade]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

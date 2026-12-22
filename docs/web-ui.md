@@ -2023,7 +2023,7 @@ change takes effect at once and is kept in an append-only log. Agents can read t
 ([`settings_get`](mcp-tools.md#settings_get), `whoami`,
 [`GET /v1/settings`](http-api.md#get-v1settings)) but never change them.
 
-**Lists of globs.** Auto-merge risk tiers (`delivery.auto_merge_tiers`) is not typed as
+**Lists of globs.** <a id="lists-of-globs"></a> Auto-merge risk tiers (`delivery.auto_merge_tiers`) is not typed as
 JSON. Its row takes the full width: **Default for unmatched paths** (Low risk or High risk),
 **Presets** (a searchable multi-select: type to filter, choose with Enter or a click, and
 each chosen preset shows as a chip you can remove; the built-in presets, `rust` to `docs`,

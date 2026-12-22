@@ -1,0 +1,18 @@
+/* Axle tokens from DESIGN.md. Signal Orange (#f66a3d) stays in the logo only. */
+@font-face {
+  font-family: 'Manrope';
+  src: url('/fonts/manrope-latin.woff2') format('woff2');
+  font-weight: 200 800;
+  font-display: swap;
+}
+:root {
+  --sl-font: 'Manrope', system-ui, sans-serif;
+  --sl-color-accent-low: #4a1f0f;
+  --sl-color-accent: #ff8a5c;
+  --sl-color-accent-high: #ffd9c8;
+}
+:root[data-theme='light'] {
+  --sl-color-accent-low: #f6d9cc;
+  --sl-color-accent: #b5441b;
+  --sl-color-accent-high: #5c2108;
+}

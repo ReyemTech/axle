@@ -1,0 +1,25 @@
+---
+import Default from '@astrojs/starlight/components/MarkdownContent.astro';
+---
+
+<Default><slot /></Default>
+
+<script>
+  // Loads mermaid only on pages with a diagram, and redraws it when the theme changes.
+  const nodes = [...document.querySelectorAll<HTMLElement>('pre.mermaid')];
+  if (nodes.length) {
+    const { default: mermaid } = await import('mermaid');
+    for (const n of nodes) n.dataset.source = n.textContent ?? '';
+    const render = async () => {
+      const dark = document.documentElement.dataset.theme === 'dark';
+      mermaid.initialize({ startOnLoad: false, theme: dark ? 'dark' : 'default' });
+      for (const n of nodes) {
+        n.removeAttribute('data-processed');
+        n.textContent = n.dataset.source ?? '';
+      }
+      await mermaid.run({ nodes });
+    };
+    await render();
+    new MutationObserver(render).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+  }
+</script>

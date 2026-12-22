@@ -18,6 +18,7 @@
 #   shards=<json>       the test shard matrix: [], [1], [1,2] or [1,2,3,4]
 #   helm=true|false     run the Helm chart job
 #   docker=true|false   run the Docker smoke test
+#   site=true|false     build the docs site (site/, from docs/)
 #
 # `--all` (merge queue, nightly, the `ci:full` label) turns everything on and ignores stdin:
 # every binary, the Postgres variants, the slow timing tests and four shards.
@@ -83,6 +84,7 @@ TWO_SHARDS_UNDER=1000
 code=false
 helm=false
 docker=false
+site=false
 pg=false
 # Test binary globs, one per line, in first-seen order.
 globs=""
@@ -163,6 +165,7 @@ if [[ $only_mode == true ]]; then
   pg=true
   docker=true
   helm=true
+  site=true
   for t in $only; do
     case $t in
       lib|axl) ;;
@@ -180,6 +183,12 @@ elif [[ $all == false ]]; then
       src/store/postgres/* | migrations/postgres/* | tests/pg_* | tests/common/* | Cargo.lock | \
         src/store/mod.rs | .github/workflows/ci.yml | .config/nextest.toml)
         pg=true
+        ;;
+    esac
+    case $path in
+      # The docs site builds from these (.github/workflows/docs.yml deploys it).
+      docs/* | site/* | .github/workflows/docs.yml | static/brand/favicon.svg | static/fonts/*)
+        site=true
         ;;
     esac
     case $path in
@@ -265,7 +274,7 @@ elif [[ $all == false ]]; then
 
       # Docs. Checked after src/ and templates/, which hold Markdown the binary embeds
       # (src/install/instructions.md).
-      docs/* | *.md | LICENSE | .github/ISSUE_TEMPLATE/*) ;;
+      docs/* | site/* | .github/workflows/docs.yml | *.md | LICENSE | .github/ISSUE_TEMPLATE/*) ;;
 
       # .github/, .config/, scripts/ci/ and anything unmapped.
       *) all=true ;;
@@ -313,6 +322,7 @@ if [[ $all == true && -z $only ]]; then
   echo "shards=[1,2,3,4]"
   echo "helm=true"
   echo "docker=true"
+  echo "site=true"
   exit 0
 fi
 
@@ -380,3 +390,4 @@ echo "pg=$pg"
 echo "shards=$shards"
 echo "helm=$helm"
 echo "docker=$docker"
+echo "site=$site"

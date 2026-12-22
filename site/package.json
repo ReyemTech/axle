@@ -1,0 +1,20 @@
+{
+  "name": "axle-docs-site",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "sync": "node scripts/sync-docs.mjs",
+    "predev": "npm run sync",
+    "dev": "astro dev",
+    "prebuild": "npm run sync",
+    "build": "astro build",
+    "preview": "astro preview",
+    "test": "node --test src/repo-links.test.mjs"
+  },
+  "dependencies": {
+    "@astrojs/starlight": "0.43.4",
+    "astro": "7.5.3",
+    "mermaid": "13.0.0",
+    "starlight-links-validator": "0.27.2"
+  }
+}
