@@ -5,6 +5,7 @@
 import { existsSync, statSync } from 'node:fs';
 import { dirname, join, posix, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { mermaidPlugin } from './mermaid.mjs';
 
 const site = join(dirname(fileURLToPath(import.meta.url)), '..');
 const repo = join(site, '..');
@@ -61,7 +62,7 @@ export function repoLinksPlugin({ fileURL }) {
   };
 }
 
-// Registers the plugin on the configured Sätteri processor without importing it.
+// Registers the plugins on the configured Sätteri processor without importing it.
 export default function repoLinks() {
   return {
     name: 'repo-links',
@@ -69,7 +70,7 @@ export default function repoLinks() {
       'astro:config:setup'({ config }) {
         const plugins = config.markdown.processor?.options?.mdastPlugins;
         if (!Array.isArray(plugins)) throw new Error('repo-links needs the Sätteri Markdown processor');
-        plugins.push(repoLinksPlugin);
+        plugins.push(repoLinksPlugin, mermaidPlugin);
       },
     },
   };
