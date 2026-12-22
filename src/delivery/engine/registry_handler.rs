@@ -3,7 +3,7 @@
 //!
 //! It runs inside the executor's live path (the outer send is claimed in the ledger, and the
 //! write client spends the engine's GitHub budget). Each live entry also claims its own send
-//! (`engine_sends`, keyed by PR, head, registry, extension and version), so one entry's failure never
+//! (`engine_sends`, keyed by PR, head, registry, extension, version and checksum), so one entry's failure never
 //! repeats another's comment when the decision is retried. A `shadow` entry is recorded in
 //! the decision's detail and never performed.
 
@@ -55,6 +55,15 @@ impl RegistryHandler {
         send_key: &str,
         retry: bool,
     ) -> Result<String, (String, String)> {
+        // On a retry, when the send was first claimed: an earlier attempt's note is newer.
+        let since = if retry {
+            match self.store.engine_send(send_key).await {
+                Ok(row) => row.map(|r| r.created_at),
+                Err(e) => return Err(("store".into(), e.to_string())),
+            }
+        } else {
+            None
+        };
         let number = target.key.number;
         let text = |k: &str| action[k].as_str().unwrap_or_default().to_string();
         let gh = |e: crate::delivery::github::client::GhError| {
@@ -104,7 +113,7 @@ impl RegistryHandler {
                 };
                 match self
                     .delivery
-                    .engine_registry_note(task.into(), number, name, &text("body"))
+                    .engine_registry_note(task.into(), number, name, &text("body"), since)
                     .await
                 {
                     Ok(Effect::Done(what) | Effect::Already(what)) => Ok(what),
@@ -138,10 +147,12 @@ impl ActionHandler for RegistryHandler {
         for e in entries.iter().filter(|e| e["mode"] == "live") {
             let name = e["name"].as_str().unwrap_or_default();
             let version = e["version"].as_str().unwrap_or_default();
-            // Two registries may hold a rule of the same name and version.
+            // Two registries may hold a rule of the same name and version, and a changed
+            // rule (a new checksum) acts again.
             let registry = e["registry"].as_str().unwrap_or_default();
+            let checksum = e["checksum"].as_str().unwrap_or_default();
             let send_key = format!(
-                "registry:{}/{}#{}@{}:{registry}:{name}@{version}",
+                "registry:{}/{}#{}@{}:{registry}:{name}@{version}:{checksum}",
                 target.key.host, target.key.repo_path, target.key.number, target.head_sha
             );
             let now = self.clock.now();
