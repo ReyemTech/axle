@@ -1,0 +1,43 @@
+---
+import Default from '@astrojs/starlight/components/Footer.astro';
+---
+
+<Default />
+<p class="copyright">
+  <a class="rt-logo" href="https://reyem.tech">
+    <img class="rt-light" src="/brand/reyem-tech-official-light.svg" alt="ReyemTech" width="120" height="24" />
+    <img class="rt-dark" src="/brand/reyem-tech-official-dark.svg" alt="ReyemTech" width="120" height="24" />
+  </a>
+  <span>
+    © 2026 ReyemTech. Axle is licensed under the <a href="https://github.com/ReyemTech/axle/blob/main/LICENSE">Elastic License 2.0</a>.
+  </span>
+</p>
+
+<style>
+  .copyright {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem 0.75rem;
+    margin-top: 2rem;
+    font-size: var(--sl-text-xs);
+    color: var(--sl-color-gray-3);
+  }
+  .copyright a {
+    color: inherit;
+  }
+  .rt-logo {
+    display: inline-flex;
+  }
+  /* 120px wide: the brand minimum (templates/components/ui.html). The light file is drawn for light backgrounds, the dark one for dark (static/brand/NOTICE.md). */
+  .rt-light {
+    display: none;
+  }
+  :root[data-theme='light'] .rt-light {
+    display: block;
+  }
+  :root[data-theme='light'] .rt-dark {
+    display: none;
+  }
+</style>

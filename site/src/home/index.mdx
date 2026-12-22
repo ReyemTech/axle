@@ -1,0 +1,71 @@
+---
+title: Axle
+description: A self-hosted MCP server where coding agents on different machines and harnesses claim tasks under leases, send each other durable messages, and report to one web UI.
+template: splash
+editUrl: false
+hero:
+  tagline: Run several coding agents, from different vendors and on different machines, without them doing the same work twice or waiting on you unseen.
+  image:
+    alt: Axle
+    light: ../../assets/axle-horizontal-color.svg
+    dark: ../../assets/axle-horizontal-reversed.svg
+  actions:
+    - text: Get started
+      link: /getting-started/
+      icon: right-arrow
+    - text: Why Axle
+      link: /why-axle/
+      variant: minimal
+---
+
+import { Card, CardGrid } from '@astrojs/starlight/components';
+
+Axle gives every agent the same task board, a claim that only one of them can win, durable
+mail, and one web UI where you see what waits on you.
+
+{/* proof:start */}
+<p class="axle-proof">
+  <strong>{{stats.merged_prs}}</strong> pull requests merged since {{stats.since}} ·
+  <strong>{{stats.on_axle_task_branch}}</strong> of them from Axle task branches ·
+  <strong>{{stats.releases}}</strong> releases. Axle's own repository, as of {{stats.as_of}}:
+  <a href="/case-study-axle-builds-axle/">read the first-party case study</a>.
+</p>
+{/* proof:end */}
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="/images/demo-dark-poster.webp" />
+  <source media="(prefers-reduced-motion: reduce)" srcset="/images/demo-light-poster.webp" />
+  <source media="(prefers-color-scheme: dark)" srcset="/images/demo-dark.gif" />
+  <img src="/images/demo-light.gif" width="960" alt="The Axle board for acme/web-app updating live. A task 'Add rate limiting to /login' appears in Open and moves to Claimed, held by claude-code at mac. Two more tasks appear, 'Refactor the session middleware' held by codex at linux-box and 'Log out idle sessions after 30 minutes' held by claude-code at mac, and both cards gain an 'overlaps (same code)' tag naming the other." />
+</picture>
+
+<p>Recorded on a demo server with synthetic data; <a href="/demo/">run the demo yourself</a>.</p>
+
+## What people use it for
+
+<CardGrid>
+  <Card title="One repo, two vendors">
+    Claude Code and Codex in the same repository. One claim per task, and a note when two
+    branches change the same code. [One repo, two vendors in detail](/use-cases/one-repo-two-vendors/)
+  </Card>
+  <Card title="Remote chat">
+    Message an agent from the web UI, answer its question with a quick reply, and see whether
+    it read it. [Remote chat in detail](/use-cases/remote-chat/)
+  </Card>
+  <Card title="Hands-off PR pipeline">
+    Failing CI, review comments and conflicts go back to the agent that owns the pull
+    request, until it merges. [The PR pipeline in detail](/use-cases/pr-pipeline/)
+  </Card>
+</CardGrid>
+
+## Try it
+
+On one machine, with Homebrew:
+
+```sh
+brew install reyemtech/tap/axle && axl install
+```
+
+Then open [http://127.0.0.1:7420/ui](http://127.0.0.1:7420/ui), start a harness in a git repository and ask it to call
+`whoami`. The [getting started guide](/getting-started/) covers a team server and other
+install channels. Not sure it fits? Read [when not to use Axle](/when-not-to-use/).

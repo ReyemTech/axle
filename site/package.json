@@ -9,7 +9,8 @@
     "prebuild": "npm run sync",
     "build": "astro build",
     "preview": "astro preview",
-    "test": "node --test src/repo-links.test.mjs"
+    "stats": "node scripts/stats.mjs",
+    "test": "node --test src/repo-links.test.mjs scripts/stats.test.mjs"
   },
   "dependencies": {
     "@astrojs/starlight": "0.43.4",

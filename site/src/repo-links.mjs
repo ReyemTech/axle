@@ -1,5 +1,5 @@
 // Rewrites repository-relative links in the synced docs (no extra dependency):
-//   foo.md#x   -> /foo/#x (relative to the page's docs/ directory; README.md -> /)
+//   foo.md#x   -> /foo/#x (relative to the page's docs/ directory; README.md -> /docs/)
 //   images/... -> /images/...
 //   any other repository path -> https://github.com/ReyemTech/axle/blob/main/<path>#x
 import { existsSync, statSync } from 'node:fs';
@@ -12,10 +12,12 @@ const repo = join(site, '..');
 const content = join(site, 'src/content/docs');
 const github = 'https://github.com/ReyemTech/axle';
 
-// The docs/ path a synced page came from: index.md was README.md.
+// The docs/ path a synced page came from: docs.md was README.md. The home page (index.mdx)
+// is not from docs/ and uses absolute links only, so it has none.
 export function sourcePath(file) {
   const p = relative(content, file).split('\\').join('/');
-  return `docs/${p === 'index.md' ? 'README.md' : p}`;
+  if (p === 'index.mdx') return null;
+  return `docs/${p === 'docs.md' ? 'README.md' : p}`;
 }
 
 const published = (p) =>
@@ -29,7 +31,9 @@ export function rewrite(url, from) {
   const target = posix.normalize(posix.join(posix.dirname(from), decodeURI(path)));
   if (target.startsWith('../')) throw new Error(`${from}: link ${url} leaves the repository`);
   if (published(target) && target.endsWith('.md')) {
-    const page = target.slice('docs/'.length).replace(/(^|\/)README\.md$/, '$1').replace(/\.md$/, '/');
+    const page = target === 'docs/README.md'
+      ? 'docs/'
+      : target.slice('docs/'.length).replace(/(^|\/)README\.md$/, '$1').replace(/\.md$/, '/');
     return `/${page}${hash}`;
   }
   if (target.startsWith('docs/images/')) return `/${target.slice('docs/'.length)}${hash}`;
@@ -52,6 +56,7 @@ export function repoLinksPlugin({ fileURL }) {
   const file = fileURL && fileURLToPath(fileURL);
   if (!file?.startsWith(content)) return null;
   const from = sourcePath(file);
+  if (!from) return null;
   const url = (node, ctx) => ctx.setProperty(node, 'url', rewrite(node.url, from));
   return {
     name: 'repo-links',

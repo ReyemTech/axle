@@ -18,7 +18,10 @@ export default defineConfig({
       favicon: '/favicon.svg',
       social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/ReyemTech/axle' }],
       customCss: ['./src/styles/axle.css'],
-      components: { MarkdownContent: './src/components/MarkdownContent.astro' },
+      components: {
+        MarkdownContent: './src/components/MarkdownContent.astro',
+        Footer: './src/components/Footer.astro',
+      },
       plugins: [
         starlightLinksValidator({
           // The docs show the local server's address (http://127.0.0.1:7420) on purpose.
@@ -28,6 +31,25 @@ export default defineConfig({
         }),
       ],
       sidebar: [
+        {
+          label: 'Why Axle',
+          items: [
+            'why-axle',
+            { label: 'Use cases', items: [
+              { label: 'Overview', slug: 'use-cases' },
+              'use-cases/one-repo-two-vendors',
+              'use-cases/across-machines',
+              'use-cases/remote-chat',
+              'use-cases/pr-pipeline',
+              'use-cases/plan-gate',
+              'use-cases/cross-repo-requests',
+              'use-cases/overnight-autonomy',
+            ] },
+            'case-study-axle-builds-axle',
+            'demo',
+            'when-not-to-use',
+          ],
+        },
         { label: 'Start here', items: ['getting-started', 'cli', 'concepts'] },
         {
           label: 'Use',
