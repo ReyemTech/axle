@@ -161,7 +161,7 @@ The delivery engine runs them through one built-in rule, `registry` (Engine page
 name = "acme.licence-gate"
 version = "0.4.0"
 kind = "rule"
-when = { "fact.acme.licence-scan.denied" = { gt = 0 }, "ci.state" = { ne = "pending" } }
+when = { "extra.licences.denied" = { gt = 0 }, "ci.state" = { ne = "pending" } }
 action = { kind = "pr.comment", body = "Denied licences found." }
 ```
 
@@ -170,8 +170,10 @@ action = { kind = "pr.comment", body = "Denied licences found." }
   (a glob; `*` does not cross `/`, `**` does). Fields: `change.files` (how many files),
   `change.additions`, `change.deletions`, `change.paths` (a list), `change.title`,
   `change.draft`, `change.author`, `change.base`, `change.head`, `change.merge_state`,
-  `ci.state` (`passing`, `pending`, `failing`, `none`), `fact.<owner>.<name>.<field>` (a
-  fact extension's output) and `extra.<key>.<field>` (an embedder's observer extension).
+  `ci.state` (`passing`, `pending`, `failing`, `none`) and `extra.<key>.<field>` (a fact an
+  observer extension attached to the snapshot). Facts from a registry's `fact` extensions
+  (`fact.<extension>.<field>`) are not read yet. The file fields are not read from a file
+  list GitHub cut short.
   On a list, `eq`, `in` and `matches` hold when any item does, `ne` when none does, and
   `gt` and `lt` compare its length. A fact that is not there makes its condition false.
 - **One action**: `{ kind = "task.note", body = "…" }` (a note in the task's thread, no

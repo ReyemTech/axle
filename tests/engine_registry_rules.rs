@@ -47,7 +47,7 @@ fn snapshot() -> PrSnapshot {
         "threads":{"items":[],"complete":true},
         "conversation":{"comments":[],"complete":true},
         "taken_at":"2026-12-15T10:00:00Z", "observed_with":"test",
-        "extra": {"registry": {"acme.licence-scan": {"denied": 2}}, "lint": {"warnings": 0}}
+        "extra": {"registry": {"denied": 2}, "lint": {"warnings": 0}}
     }))
     .unwrap()
 }
@@ -79,7 +79,7 @@ fn each_comparison_holds_as_written() {
         ("change.paths", json!({"eq": "src/a.rs"}), true),
         ("change.paths", json!({"ne": "src/a.rs"}), false),
         ("change.paths", json!({"gt": 2}), false),
-        ("fact.acme.licence-scan.denied", json!({"gt": 0}), true),
+        ("extra.registry.denied", json!({"gt": 0}), true),
         ("extra.lint.warnings", json!({"eq": 0}), true),
     ];
     for (path, cmp, want) in cases {
@@ -95,7 +95,7 @@ fn each_comparison_holds_as_written() {
 fn a_missing_fact_is_false_not_an_error() {
     let s = snapshot();
     for cmp in [json!({"eq": 1}), json!({"ne": 1}), json!({"gt": 0}), json!({"lt": 5})] {
-        assert!(!holds(&s, &cond("fact.acme.other.denied", cmp.clone())), "{cmp}");
+        assert!(!holds(&s, &cond("extra.lint.errors", cmp.clone())), "{cmp}");
         assert!(!holds(&s, &cond("extra.gone.field", cmp)));
     }
     // A cut-short file list is not read at all.

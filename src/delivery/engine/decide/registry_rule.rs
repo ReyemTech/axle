@@ -33,8 +33,9 @@ pub const MAX_BODY: usize = 2000;
 /// The most conditions one rule may have.
 pub const MAX_CONDITIONS: usize = 20;
 
-/// The snapshot fields a condition may read; a `fact.<owner>.<name>.<field>` or
-/// `extra.<key>.<field>…` path reads an extension's facts instead.
+/// The snapshot fields a condition may read; an `extra.<key>.<field>…` path reads an
+/// observer extension's facts instead. (`fact.<extension>.<field>`, the registry's own fact
+/// providers, waits for the tier 3 fact observer.)
 pub const FIELDS: &[&str] = &[
     "change.files",
     "change.additions",
@@ -107,14 +108,9 @@ fn known_path(path: &str) -> bool {
     if FIELDS.contains(&path) {
         return true;
     }
-    // fact.<owner>.<name>.<field…> and extra.<key>.<field…>
+    // extra.<key>.<field…>
     let parts: Vec<&str> = path.split('.').collect();
-    let ok = |p: &[&str]| p.iter().all(|s| !s.is_empty());
-    match parts.first() {
-        Some(&"fact") => parts.len() >= 4 && ok(&parts),
-        Some(&"extra") => parts.len() >= 3 && ok(&parts),
-        _ => false,
-    }
+    parts[0] == "extra" && parts.len() >= 3 && parts.iter().all(|s| !s.is_empty())
 }
 
 fn parse_cmp(path: &str, v: &Value) -> Result<Cmp, String> {
@@ -178,8 +174,7 @@ pub fn parse_rule(fields: &Map<String, Value>) -> Result<(Vec<Condition>, RuleAc
     for (path, v) in when {
         if !known_path(path) {
             return Err(format!(
-                "unknown field {path:?}: use one of {}, fact.<owner>.<name>.<field> or \
-                 extra.<key>.<field>",
+                "unknown field {path:?}: use one of {} or extra.<key>.<field>",
                 FIELDS.join(", ")
             ));
         }
@@ -262,16 +257,8 @@ fn field(s: &PrSnapshot, path: &str) -> Option<Value> {
         "change.merge_state" => json!(c.merge_state.as_str()),
         "ci.state" => json!(s.checks.rollup.as_str()),
         _ => {
-            let mut parts = path.split('.');
-            let mut v = match parts.next()? {
-                "fact" => {
-                    let owner = parts.next()?;
-                    let name = parts.next()?;
-                    s.extra.get("registry")?.get(format!("{owner}.{name}"))?
-                }
-                "extra" => s.extra.get(parts.next()?)?,
-                _ => return None,
-            };
+            let mut parts = path.strip_prefix("extra.")?.split('.');
+            let mut v = s.extra.get(parts.next()?)?;
             for p in parts {
                 v = v.get(p)?;
             }
