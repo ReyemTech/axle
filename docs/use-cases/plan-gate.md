@@ -25,6 +25,13 @@ change, a new feature, anything that touches production.
 - **Specs are checked.** `axl check` runs the approved specs; `task_complete` refuses until
   each one passes (or is still marked as not built yet) at the pushed head.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../images/needs-you-dark.webp">
+  <img src="../images/needs-you-light.webp" width="1440" alt="The Needs you page: a Work request card 'Expose /v2/orders' from codex at linux-box with Approve request, Decline and Reply, and an Approve plan card 'Paginate the orders endpoint' from claude-code at mac with the three plan steps, 'Planned on fable', and Approve plan and Request changes buttons.">
+</picture>
+
+A screenshot from a demo server with synthetic data.
+
 ## Features used
 
 - [The plan gate](../concepts.md#the-plan-gate)

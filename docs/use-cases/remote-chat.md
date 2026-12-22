@@ -26,6 +26,18 @@ another room. One of them has a question, or you want to change what it is doing
   session is steered: your message joins the running turn. A busy Claude Code session sees
   it through its hooks at its next tool call, or when its turn ends.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../images/chat-activity-dark.webp">
+  <img src="../images/chat-activity-light.webp" width="1440" alt="Activity, For you: an agent's message 'Cookie name' is open with its receipt 'read', the question text, and a Quick reply row with three buttons: Keep the old name, Rename it now, Rename it after Friday. A reply box and Send reply sit below.">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../images/chat-mobile-dark.webp">
+  <img src="../images/chat-mobile-light.webp" width="390" alt="Chat on a 390-pixel-wide phone screen: the conversation with api, mac, claude-code, marked waiting on you, ends with its question about the cookie name and three quick-reply buttons, above a message box and a Send button.">
+</picture>
+
+Screenshots from a demo server with synthetic data.
+
 ## Features used
 
 - [Chat](../web-ui.md#chat) and [Activity](../web-ui.md#activity)

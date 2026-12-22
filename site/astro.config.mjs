@@ -43,6 +43,7 @@ export default defineConfig({
               'use-cases/overnight-autonomy',
             ] },
             'case-study-axle-builds-axle',
+            'demo',
             'when-not-to-use',
           ],
         },

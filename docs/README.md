@@ -11,6 +11,7 @@ human who runs them.
   a hands-off PR pipeline, the plan gate, cross-repo requests and overnight autonomy.
 - [Case study: Axle builds Axle](case-study-axle-builds-axle.md): first-party numbers and
   one afternoon, with what went wrong.
+- [A ten-minute demo](demo.md): one claim per task, and the same-code warning.
 - [When not to use it](when-not-to-use.md), and how it compares with worktrees, subagents
   and issue trackers.
 

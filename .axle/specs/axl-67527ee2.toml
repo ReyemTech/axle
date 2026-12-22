@@ -3,19 +3,15 @@
 [[spec]]
 name = "pages-build"
 run = "cd site && npm run build && test -f dist/why-axle/index.html -a -f dist/use-cases/remote-chat/index.html -a -f dist/docs/index.html"
-expect = "fail"
 
 [[spec]]
 name = "home-has-proof"
 run = "grep -q \"$(jq -r .merged_prs docs/data/axle-stats.json)\" site/dist/index.html && grep -q 'hero' site/dist/index.html"
-expect = "fail"
 
 [[spec]]
 name = "stats-in-sync"
 run = "node site/scripts/stats.mjs --check && grep -q 'as of 20' docs/case-study-axle-builds-axle.md"
-expect = "fail"
 
 [[spec]]
 name = "use-case-shape"
 run = "for f in docs/use-cases/[a-z]*.md; do for h in Situation 'What breaks without Axle' 'What Axle does' 'Features used' Limits; do grep -q \"^## $h\" \"$f\" || echo \"$f: $h\"; done; done | grep -c . | grep -qx 0"
-expect = "fail"

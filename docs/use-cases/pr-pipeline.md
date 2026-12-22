@@ -31,6 +31,19 @@ automated reviewer and maybe a merge queue before it lands.
   request is green and reviewed clean. If you turn it on, auto-merge merges a pull request
   that passes every gate; run it in `shadow` first to see what it would do.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../images/pipeline-board-dark.webp">
+  <img src="../images/pipeline-board-light.webp" width="1440" alt="The board for acme/api: the Shipping column holds 'Upgrade the date library', delivering, In PR, with PR #42 linked and the tags 'needs your merge' and 'stalled: GitHub token missing'. A work request waits for approval in Open; a plan awaiting approval and a claimed task sit in Claimed.">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../images/pipeline-task-dark.webp">
+  <img src="../images/pipeline-task-light.webp" width="1440" alt="The task page of 'Upgrade the date library': status Delivering, finished by codex at linux-box, a note that the lease does not expire while delivery is tracked, the thread with the agent's post about PR #42, and the evidence with the pull request link.">
+</picture>
+
+Screenshots from a demo server with synthetic data and no GitHub token, so the engine is off
+and the board says delivery is paused.
+
 ## Features used
 
 - [Delivery stages](../delivery.md#stages) and [turning them on](../delivery.md#turn-stages-on)
