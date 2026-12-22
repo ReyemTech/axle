@@ -89,9 +89,16 @@ pub async fn approved_links(store: &dyn Store, project_id: Uuid) -> Result<Vec<E
         .filter(|a| a.state == "enabled")
         .map(|a| (a.registry_id, a.name, a.version, a.checksum))
         .collect();
+    if approvals.is_empty() {
+        return Ok(Vec::new());
+    }
+    let approved_registries: HashSet<_> = approvals
+        .iter()
+        .map(|(registry_id, ..)| *registry_id)
+        .collect();
     let mut entries = Vec::new();
     for registry in store.list_extension_registries().await? {
-        if registry.state != "active" {
+        if registry.state != "active" || !approved_registries.contains(&registry.id) {
             continue;
         }
         let Some(commit) = registry.commit_sha.as_deref() else {
