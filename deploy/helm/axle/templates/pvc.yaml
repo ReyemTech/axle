@@ -7,6 +7,8 @@ metadata:
     {{- include "axle.labels" . | nindent 4 }}
   annotations:
     helm.sh/resource-policy: keep
+    # Argo CD's automated prune would otherwise delete the database if the PVC leaves the render.
+    argocd.argoproj.io/sync-options: Prune=false
 spec:
   accessModes:
     - ReadWriteOnce

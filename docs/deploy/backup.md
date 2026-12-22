@@ -171,7 +171,8 @@ kubectl delete -n axle pod/axle-backup
 kubectl scale -n axle deploy/axle --replicas=1
 ```
 
-The PVC carries `helm.sh/resource-policy: keep`, so `helm uninstall` leaves it (and the data) in place.
+The PVC carries `helm.sh/resource-policy: keep`, so `helm uninstall` leaves it (and the data) in place,
+and `argocd.argoproj.io/sync-options: Prune=false`, so an Argo CD automated prune does not delete it.
 
 ## Postgres
 

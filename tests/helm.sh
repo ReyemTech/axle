@@ -84,6 +84,8 @@ expect "$(doc Deployment -f "$CHART/ci/sqlite-values.yaml" | yq "$init")" null "
 # sqlite: PVC, Recreate, URL on /data
 f="$CHART/ci/sqlite-values.yaml"
 expect "$(count PersistentVolumeClaim -f "$f")" 1 "sqlite PVC count"
+expect "$(doc PersistentVolumeClaim -f "$f" | yq '.metadata.annotations."argocd.argoproj.io/sync-options"')" Prune=false \
+  "sqlite PVC survives an Argo CD prune"
 expect "$(doc Deployment -f "$f" | yq '.spec.strategy.type')" Recreate "sqlite strategy"
 expect "$(doc Deployment -f "$f" | yq '.spec.template.spec.containers[0].env[] | select(.name == "DATABASE_URL") | .value')" \
   "sqlite:///data/axl.db" "sqlite DATABASE_URL"

@@ -4,7 +4,8 @@
 
 Installs the Axle coordination server with SQLite on a PVC (one replica) or an external
 Postgres (one or more replicas). The [Kubernetes guide](../../../docs/deploy/kubernetes.md) covers install,
-database modes and ingress; this page covers the `ui` block. Every value is commented in
+database modes and ingress, and [installing with Argo CD](../../../docs/deploy/kubernetes.md#install-with-argo-cd);
+this page covers the `ui` block. Every value is commented in
 [values.yaml](values.yaml) and checked by [values.schema.json](values.schema.json).
 
 ## Connecting machines (`publicUrl`)
