@@ -3166,6 +3166,7 @@ pub fn parse_local_presets(files: &[(String, String)]) -> Result<Map<String, Val
                         d.get("file").is_some_and(Value::is_string)
                             && d.as_object().is_some_and(|o| {
                                 o.keys().all(|k| ["file", "contains"].contains(&k.as_str()))
+                                    && o.get("contains").is_none_or(Value::is_string)
                             })
                     })
                 })

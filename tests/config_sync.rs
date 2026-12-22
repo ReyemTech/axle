@@ -341,6 +341,20 @@ store_matrix!(repo_local_preset_waits_for_owner_approval, |store: Arc<
         .find(|s| s.path == "axle.toml")
         .unwrap();
     assert_eq!(live.commit_sha, sha('f'));
+    push(&repo, &sha('c'), "version = 1\n", None);
+    repo.lock().unwrap().files.insert(
+        (sha('c'), ".axle/presets/acme.toml".into()),
+        "name = \"acme\"\ndescription = \"Bad detect marker\"\ndefault = \"low\"\nhigh = []\nlow = []\ndetect = [{ file = \"Cargo.toml\", contains = 123 }]\n".into(),
+    );
+    assert_eq!(svc.sync().await.unwrap().outcome, "refused");
+    let live = store
+        .live_config_snapshots()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.path == "axle.toml")
+        .unwrap();
+    assert_eq!(live.commit_sha, sha('f'));
     push(&repo, &sha('9'), "version = 1\n", None);
     {
         let mut r = repo.lock().unwrap();
