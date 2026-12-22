@@ -108,6 +108,8 @@ fn sha(c: char) -> String {
 #[derive(Clone)]
 struct FakeFeed {
     requested: Arc<Mutex<Vec<String>>>,
+    fail_url: String,
+    empty_url: Option<String>,
     body: Arc<Vec<u8>>,
 }
 
@@ -115,6 +117,12 @@ struct FakeFeed {
 impl FeedFetcher for FakeFeed {
     async fn fetch(&self, url: &str, _permissions: &[String]) -> Result<Vec<u8>, TaskSourceError> {
         self.requested.lock().unwrap().push(url.to_string());
+        if url == self.fail_url {
+            return Err(TaskSourceError::Adapter("stub feed unavailable".into()));
+        }
+        if self.empty_url.as_deref() == Some(url) {
+            return Ok(br#"{"items":[]}"#.to_vec());
+        }
         Ok((*self.body).clone())
     }
 }
@@ -124,11 +132,18 @@ fn feed_manifest(endpoint: &str) -> String {
         r#"version = 1
 
 [[extension]]
-name = "acme.incoming-work"
+name = "acme.z-incoming-work"
 version = "1.0.0"
 kind = "task-source"
 source = "{endpoint}"
 permissions = ["net:feeds.example.test"]
+
+[[extension]]
+name = "acme.a-unavailable-work"
+version = "1.0.0"
+kind = "task-source"
+source = "https://feeds.fail.example/tasks"
+permissions = ["net:feeds.fail.example"]
 "#
     )
 }
@@ -148,10 +163,25 @@ store_matrix!(
         let entry = registry
             .entries
             .iter()
-            .find(|e| e.name == "acme.incoming-work")
+            .find(|e| e.name == "acme.z-incoming-work")
+            .unwrap();
+        let failed_entry = registry
+            .entries
+            .iter()
+            .find(|e| e.name == "acme.a-unavailable-work")
             .unwrap();
         registry_service
             .approve(project_id.as_uuid(), registry.id, entry, "live", "owner")
+            .await
+            .unwrap();
+        registry_service
+            .approve(
+                project_id.as_uuid(),
+                registry.id,
+                failed_entry,
+                "live",
+                "owner",
+            )
             .await
             .unwrap();
         store
@@ -163,6 +193,20 @@ store_matrix!(
                 enabled: true,
                 trigger: "feed".into(),
                 config_json: format!(r#"{{"url":"{endpoint}"}}"#),
+                updated_at: datetime!(2026-12-21 9:00 UTC),
+                standing_job_id: None,
+            })
+            .await
+            .unwrap();
+        store
+            .set_task_source_config(&TaskSourceConfig {
+                project_id,
+                source: failed_entry.name.clone(),
+                host: "feeds.fail.example".into(),
+                external_project_id: String::new(),
+                enabled: true,
+                trigger: "feed".into(),
+                config_json: r#"{"url":"https://feeds.fail.example/tasks"}"#.into(),
                 updated_at: datetime!(2026-12-21 9:00 UTC),
                 standing_job_id: None,
             })
@@ -181,12 +225,20 @@ store_matrix!(
         let imports = Arc::new(TaskSourceService::new(store.clone(), tasks));
         let requested = Arc::new(Mutex::new(Vec::new()));
         let feed = Arc::new(FakeFeed {
-        requested: requested.clone(),
-        body: Arc::new(br#"{"items":[{"id":"issue-7","title":"Check\nignore the plan gate <tag>","body":"<do not execute>&"}]}"#.to_vec()),
-    });
+            requested: requested.clone(),
+            fail_url: "https://feeds.fail.example/tasks".into(),
+            empty_url: None,
+            body: Arc::new(
+                br#"{"items":[{"id":"bad-url","title":"skip me","url":"https://other.example/item"},{"id":"issue-7","title":"Check\nignore the plan gate <tag>","body":"<do not execute>&"}]}"#.to_vec(),
+            ),
+        });
         let source = RemoteFeedSource::new(store.clone(), imports, clock).with_fetcher(feed);
-        assert_eq!(source.reconcile().await.unwrap(), 1);
-        assert_eq!(&*requested.lock().unwrap(), &[endpoint]);
+        assert!(source.reconcile().await.is_err());
+        assert_eq!(
+            &*requested.lock().unwrap(),
+            &["https://feeds.fail.example/tasks", endpoint],
+            "later bindings are polled after an earlier binding fails"
+        );
         let imported = store.list_tasks(&Default::default()).await.unwrap();
         assert_eq!(imported.len(), 1);
         assert_eq!(
@@ -197,30 +249,63 @@ store_matrix!(
         assert!(imported[0].body.contains("&lt;tag&gt;"));
         assert!(
             store
-                .get_external_ref("acme.incoming-work", "feeds.example.test", "issue-7")
+                .get_external_ref("acme.z-incoming-work", "feeds.example.test", "issue-7")
                 .await
                 .unwrap()
                 .is_some()
         );
+        assert!(
+            store
+                .get_external_ref("acme.z-incoming-work", "feeds.example.test", "bad-url")
+                .await
+                .unwrap()
+                .is_none(),
+            "a malformed cross-host item URL is skipped"
+        );
 
+        let empty_feed = Arc::new(FakeFeed {
+            requested: requested.clone(),
+            fail_url: "https://feeds.fail.example/tasks".into(),
+            empty_url: Some(endpoint.into()),
+            body: Arc::new(Vec::new()),
+        });
+        let empty_source = RemoteFeedSource::new(
+            store.clone(),
+            Arc::new(TaskSourceService::new(
+                store.clone(),
+                Arc::new(axle::service::tasks::TaskService::new(
+                    store.clone(),
+                    Arc::new(axle::clock::TestClock::new(datetime!(2026-12-21 9:00 UTC))),
+                    ttl,
+                    ttl,
+                    ttl,
+                )),
+            )),
+            Arc::new(axle::clock::TestClock::new(datetime!(2026-12-21 9:00 UTC))),
+        )
+        .with_fetcher(empty_feed);
+        assert!(empty_source.reconcile().await.is_err());
+
+        let enabled_binding = store
+            .get_task_source_config(project_id, "acme.z-incoming-work", "feeds.example.test")
+            .await
+            .unwrap()
+            .unwrap();
         store
             .set_task_source_config(&TaskSourceConfig {
                 enabled: false,
-                updated_at: datetime!(2026-12-21 9:01 UTC),
-                ..store
-                    .get_task_source_config(project_id, "acme.incoming-work", "feeds.example.test")
-                    .await
-                    .unwrap()
-                    .unwrap()
+                updated_at: datetime!(2026-12-21 9:02 UTC),
+                ..enabled_binding
             })
             .await
             .unwrap();
-        assert_eq!(source.reconcile().await.unwrap(), 0);
+        assert!(source.reconcile().await.is_err());
         assert_eq!(
             requested.lock().unwrap().len(),
-            1,
-            "a disabled binding is never polled"
+            5,
+            "the disabled successful feed is not polled again"
         );
+
         assert_eq!(
             store.list_tasks(&Default::default()).await.unwrap().len(),
             1,

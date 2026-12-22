@@ -127,124 +127,158 @@ impl RemoteFeedSource {
         let bindings = self.store.list_all_task_source_configs().await?;
         let registries = self.store.list_extension_registries().await?;
         let mut imported = 0;
+        let mut failures = Vec::new();
         for binding in bindings
             .into_iter()
             .filter(|b| b.enabled && b.trigger == FEED_TRIGGER)
         {
-            let approvals = self
-                .store
-                .extension_approvals(binding.project_id.as_uuid())
-                .await?;
-            for approval in approvals
-                .into_iter()
-                .filter(|a| a.name == binding.source && a.state == "enabled")
-            {
-                let Some(registry) = registries
-                    .iter()
-                    .find(|r| r.id == approval.registry_id && r.state == "active")
-                else {
-                    continue;
-                };
-                let Some(commit) = registry.commit_sha.as_deref() else {
-                    continue;
-                };
-                let Some(snapshot) = self
-                    .store
-                    .latest_config_snapshot(registry.id, commit)
-                    .await?
-                else {
-                    continue;
-                };
-                let Some(parsed) = snapshot.parsed_json else {
-                    continue;
-                };
-                let entries = parsed
-                    .get("entries")
-                    .and_then(serde_json::Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let Some(value) = entries.into_iter().find(|v| {
-                    v.get("name").and_then(serde_json::Value::as_str)
-                        == Some(binding.source.as_str())
-                        && v.get("version").and_then(serde_json::Value::as_str)
-                            == Some(approval.version.as_str())
-                        && v.get("checksum").and_then(serde_json::Value::as_str)
-                            == Some(approval.checksum.as_str())
-                        && v.get("kind").and_then(serde_json::Value::as_str) == Some("task-source")
-                }) else {
-                    continue;
-                };
-                let Some(endpoint) = value.get("source").and_then(serde_json::Value::as_str) else {
-                    continue;
-                };
-                let binding_config: serde_json::Value =
-                    serde_json::from_str(&binding.config_json).unwrap_or_default();
-                if binding_config
-                    .get("url")
-                    .and_then(serde_json::Value::as_str)
-                    != Some(endpoint)
-                {
-                    continue;
+            match self.reconcile_binding(&binding, &registries).await {
+                Ok(count) => imported += count,
+                Err(error) => {
+                    failures.push(format!("{}@{}: {error}", binding.source, binding.host))
                 }
-                let permissions: Vec<String> =
-                    serde_json::from_value(approval.permissions.clone()).unwrap_or_default();
-                let (checked_url, host) = crate::egress::check_url(endpoint, &permissions)
-                    .map_err(|e| TaskSourceError::Adapter(e.to_string()))?;
-                if host != binding.host {
-                    continue;
-                }
-                let bytes = self
-                    .fetcher
-                    .fetch(checked_url.as_str(), &permissions)
-                    .await?;
-                let document: FeedDocument = serde_json::from_slice(&bytes)
-                    .map_err(|e| TaskSourceError::Adapter(format!("invalid feed JSON: {e}")))?;
-                for item in document.items {
-                    if item.id.trim().is_empty() || item.title.trim().is_empty() {
-                        continue;
-                    }
-                    let safe_title = task_title(&item.title);
-                    if safe_title.is_empty() {
-                        continue;
-                    }
-                    let item_url = match item.url {
-                        Some(url) => {
-                            let (checked, item_host) = crate::egress::check_url(&url, &permissions)
-                                .map_err(|e| TaskSourceError::Adapter(e.to_string()))?;
-                            if item_host != host {
-                                continue;
-                            }
-                            checked.to_string()
-                        }
-                        None => endpoint.to_string(),
-                    };
-                    let new = NewTask {
-                        project_id: binding.project_id,
-                        title: format!("[Untrusted remote feed item] {safe_title}"),
-                        body: item.body,
-                        ..Default::default()
-                    };
-                    let now = self.clock.now();
-                    self.imports
-                        .import(
-                            new,
-                            ExternalRefDraft {
-                                source: binding.source.clone(),
-                                host: binding.host.clone(),
-                                external_id: item.id,
-                                canonical_url: item_url,
-                                metadata_json: "{}".into(),
-                                created_at: now,
-                                standing_job_id: None,
-                            },
-                        )
-                        .await?;
-                    imported += 1;
-                }
-                break;
             }
         }
-        Ok(imported)
+        if failures.is_empty() {
+            Ok(imported)
+        } else {
+            Err(TaskSourceError::Adapter(format!(
+                "{} feed binding(s) failed: {}",
+                failures.len(),
+                failures.join("; ")
+            )))
+        }
+    }
+
+    async fn reconcile_binding(
+        &self,
+        binding: &crate::store::TaskSourceConfig,
+        registries: &[crate::store::ExtensionRegistry],
+    ) -> Result<usize, TaskSourceError> {
+        let approvals = self
+            .store
+            .extension_approvals(binding.project_id.as_uuid())
+            .await?;
+        for approval in approvals
+            .into_iter()
+            .filter(|a| a.name == binding.source && a.state == "enabled")
+        {
+            let Some(registry) = registries
+                .iter()
+                .find(|r| r.id == approval.registry_id && r.state == "active")
+            else {
+                continue;
+            };
+            let Some(commit) = registry.commit_sha.as_deref() else {
+                continue;
+            };
+            let Some(snapshot) = self
+                .store
+                .latest_config_snapshot(registry.id, commit)
+                .await?
+            else {
+                continue;
+            };
+            let Some(parsed) = snapshot.parsed_json else {
+                continue;
+            };
+            let entries = parsed
+                .get("entries")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let Some(value) = entries.into_iter().find(|v| {
+                v.get("name").and_then(serde_json::Value::as_str) == Some(binding.source.as_str())
+                    && v.get("version").and_then(serde_json::Value::as_str)
+                        == Some(approval.version.as_str())
+                    && v.get("checksum").and_then(serde_json::Value::as_str)
+                        == Some(approval.checksum.as_str())
+                    && v.get("kind").and_then(serde_json::Value::as_str) == Some("task-source")
+            }) else {
+                continue;
+            };
+            let Some(endpoint) = value.get("source").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let binding_config: serde_json::Value =
+                serde_json::from_str(&binding.config_json).unwrap_or_default();
+            if binding_config
+                .get("url")
+                .and_then(serde_json::Value::as_str)
+                != Some(endpoint)
+            {
+                continue;
+            }
+            let permissions: Vec<String> =
+                serde_json::from_value(approval.permissions.clone()).unwrap_or_default();
+            let (checked_url, host) = crate::egress::check_url(endpoint, &permissions)
+                .map_err(|e| TaskSourceError::Adapter(e.to_string()))?;
+            if host != binding.host {
+                continue;
+            }
+            let bytes = self
+                .fetcher
+                .fetch(checked_url.as_str(), &permissions)
+                .await?;
+            let document: FeedDocument = serde_json::from_slice(&bytes)
+                .map_err(|e| TaskSourceError::Adapter(format!("invalid feed JSON: {e}")))?;
+            let mut imported = 0;
+            let mut item_errors = Vec::new();
+            for item in document.items {
+                if item.id.trim().is_empty() || item.title.trim().is_empty() {
+                    continue;
+                }
+                let safe_title = task_title(&item.title);
+                if safe_title.is_empty() {
+                    continue;
+                }
+                let item_url = match item.url {
+                    Some(url) => {
+                        let Ok((checked, item_host)) = crate::egress::check_url(&url, &permissions)
+                        else {
+                            continue;
+                        };
+                        if item_host != host {
+                            continue;
+                        }
+                        checked.to_string()
+                    }
+                    None => endpoint.to_string(),
+                };
+                let new = NewTask {
+                    project_id: binding.project_id,
+                    title: format!("[Untrusted remote feed item] {safe_title}"),
+                    body: item.body,
+                    ..Default::default()
+                };
+                let now = self.clock.now();
+                if let Err(error) = self
+                    .imports
+                    .import(
+                        new,
+                        ExternalRefDraft {
+                            source: binding.source.clone(),
+                            host: binding.host.clone(),
+                            external_id: item.id.clone(),
+                            canonical_url: item_url,
+                            metadata_json: "{}".into(),
+                            created_at: now,
+                            standing_job_id: None,
+                        },
+                    )
+                    .await
+                {
+                    item_errors.push(format!("item {}: {error}", item.id));
+                    continue;
+                }
+                imported += 1;
+            }
+            if item_errors.is_empty() {
+                return Ok(imported);
+            }
+            return Err(TaskSourceError::Adapter(item_errors.join("; ")));
+        }
+        Ok(0)
     }
 }
 
