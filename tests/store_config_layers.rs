@@ -31,6 +31,7 @@ async fn push(
             blob_sha: commit,
             text,
             trusted,
+            fence: None,
         },
     )
     .await
@@ -377,12 +378,12 @@ store_matrix!(an_applied_snapshot_has_one_race_winner, |store: Arc<
     // Two writers both computed against "nothing live": only the first is written.
     let (a, b) = (snap("a"), snap("b"));
     let first = store
-        .apply_config_snapshot(&a, None, Some("workspace/"), &[pending(&a)])
+        .apply_config_snapshot(&a, None, Some("workspace/"), &[pending(&a)], None)
         .await
         .unwrap();
     assert_eq!(first.map(|s| s.id), Some(a.id));
     let lost = store
-        .apply_config_snapshot(&b, None, Some("workspace/"), &[pending(&b)])
+        .apply_config_snapshot(&b, None, Some("workspace/"), &[pending(&b)], None)
         .await
         .unwrap();
     assert!(lost.is_none());
@@ -393,7 +394,7 @@ store_matrix!(an_applied_snapshot_has_one_race_winner, |store: Arc<
     let c = snap("c");
     assert!(
         store
-            .apply_config_snapshot(&c, Some(a.id), Some("workspace/"), &[pending(&c)])
+            .apply_config_snapshot(&c, Some(a.id), Some("workspace/"), &[pending(&c)], None)
             .await
             .unwrap()
             .is_some()
@@ -570,6 +571,7 @@ store_matrix!(
                 blob_sha: "w2",
                 text: "version = 1\n[settings]\nreview.max_rounds = 3\n",
                 trusted: false,
+                fence: None,
             },
         )
         .await
@@ -639,6 +641,7 @@ store_matrix!(
                     blob_sha: commit,
                     text,
                     trusted: false,
+                    fence: None,
                 },
             )
             .await

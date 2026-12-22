@@ -328,7 +328,7 @@ enum Command {
         #[command(subcommand)]
         command: EngineCommand,
     },
-    /// Validate workspace config files
+    /// Validate config files; bind and sync the workspace config repo as the owner
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
@@ -437,6 +437,39 @@ enum EngineCommand {
 enum ConfigCommand {
     /// Validate a local axle.toml or .axle/config.toml with this server
     Validate { path: Option<std::path::PathBuf> },
+    /// Bind the workspace config repo (owner/repo holding axle.toml) and sync it once
+    Bind {
+        /// owner/repo
+        repo: String,
+        /// The branch to follow (default: the repository's default branch)
+        #[arg(long)]
+        branch: Option<String>,
+        /// Apply gated keys and locks from its merges without owner approval
+        #[arg(long)]
+        trust_merges: bool,
+        #[command(flatten)]
+        owner: ConfigOwnerFlags,
+    },
+    /// The bound repo, the commit in force and the last sync's result
+    Status {
+        #[command(flatten)]
+        owner: ConfigOwnerFlags,
+    },
+    /// Read the bound branch's head now
+    Sync {
+        #[command(flatten)]
+        owner: ConfigOwnerFlags,
+    },
+}
+
+#[derive(clap::Args)]
+struct ConfigOwnerFlags {
+    /// Print the server's answer as JSON
+    #[arg(long)]
+    json: bool,
+    /// Print the owner-approval URL instead of opening a browser
+    #[arg(long)]
+    no_browser: bool,
 }
 
 #[derive(Subcommand)]
@@ -2102,15 +2135,57 @@ async fn engine_cmd(command: EngineCommand) -> ExitCode {
 }
 
 async fn config_cmd(command: ConfigCommand) -> ExitCode {
+    use axle::cli::config::OwnerCommand;
+    let (owner, flags) = match command {
+        ConfigCommand::Validate { path } => return config_validate(path).await,
+        ConfigCommand::Bind {
+            repo,
+            branch,
+            trust_merges,
+            owner,
+        } => (
+            OwnerCommand::Bind {
+                repo,
+                branch,
+                trust_merges,
+            },
+            owner,
+        ),
+        ConfigCommand::Status { owner } => (OwnerCommand::Status, owner),
+        ConfigCommand::Sync { owner } => (OwnerCommand::Sync, owner),
+    };
+    let result: CliResult = async {
+        use axle::cli::github::{GithubEnv, SystemGithubHooks};
+        let mut stdout = std::io::stdout();
+        let mut stderr = std::io::stderr();
+        let mut env = GithubEnv {
+            home: home_dir()?,
+            server_url: std::env::var("AXL_SERVER_URL").ok(),
+            out: &mut stdout,
+            err: &mut stderr,
+            hooks: &SystemGithubHooks,
+        };
+        axle::cli::config::run(&mut env, owner, flags.json, flags.no_browser).await?;
+        Ok(())
+    }
+    .await;
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("axl: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn config_validate(path: Option<std::path::PathBuf>) -> ExitCode {
     let env = axle::cli::config::ConfigEnv {
         vars: axle::bridge::project::Env::from_process(),
         cwd: std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
         home: home_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
         host: axle::client::host_from_process(),
     };
-    let result = match command {
-        ConfigCommand::Validate { path } => axle::cli::config::validate(path, &env).await,
-    };
+    let result = axle::cli::config::validate(path, &env).await;
     match result {
         Ok(line) => {
             println!("{line}");

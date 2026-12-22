@@ -39,8 +39,9 @@ impl PostgresStore {
         replaces: Option<uuid::Uuid>,
         supersede: Option<&str>,
         changes: &[PendingChangeWrite],
+        fence: Option<&str>,
     ) -> StoreResult<Option<ConfigSnapshot>> {
-        self.write_config_snapshot(snapshot, replaces, supersede, changes, None)
+        self.write_config_snapshot(snapshot, replaces, supersede, changes, None, fence)
             .await
     }
     pub(super) async fn approve_pending_change(
@@ -51,7 +52,7 @@ impl PostgresStore {
         replaces: Uuid,
     ) -> StoreResult<bool> {
         Ok(self
-            .write_config_snapshot(snapshot, Some(replaces), None, &[], Some((id, actor)))
+            .write_config_snapshot(snapshot, Some(replaces), None, &[], Some((id, actor)), None)
             .await?
             .is_some())
     }
@@ -64,9 +65,18 @@ impl PostgresStore {
         supersede: Option<&str>,
         changes: &[PendingChangeWrite],
         approve: Option<(Uuid, &str)>,
+        fence: Option<&str>,
     ) -> StoreResult<Option<ConfigSnapshot>> {
         let x = snapshot;
         let mut tx = self.db.write().await?;
+        // The binding row stays locked until commit, so a re-bind waits for this write.
+        if let Some(token) = fence {
+            let held: Option<i32> = sqlx::query_scalar("SELECT 1 FROM config_bindings WHERE scope_id = axl_current_scope() AND sync_lease = $1 FOR UPDATE")
+                .bind(token).fetch_optional(&mut *tx).await?;
+            if held.is_none() {
+                return Err(StoreError::NotFound(LEASE_LOST));
+            }
+        }
         if x.state == "applied" {
             // One writer per scope at a time: the live row read here stays live.
             super::common::scope_lock(&mut tx, super::common::CONFIG_LOCK).await?;
@@ -462,6 +472,67 @@ impl PostgresStore {
             updated_at: r.try_get("updated_at")?,
         }))
     }
+    pub(super) async fn put_config_binding(
+        &self,
+        x: &ConfigBindingWrite,
+    ) -> StoreResult<ConfigBinding> {
+        let mut tx = self.db.write().await?;
+        // Another repo or branch starts afresh; the same one keeps its sync state.
+        let row = sqlx::query("INSERT INTO config_bindings(scope_id,repo_id,repo,branch,trust_merges,created_at,updated_at) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$5) ON CONFLICT(scope_id) DO UPDATE SET pending_commit=CASE WHEN config_bindings.repo_id <> excluded.repo_id OR config_bindings.branch <> excluded.branch THEN NULL ELSE config_bindings.pending_commit END,synced_commit=CASE WHEN config_bindings.repo_id <> excluded.repo_id OR config_bindings.branch <> excluded.branch THEN NULL ELSE config_bindings.synced_commit END,last_error=CASE WHEN config_bindings.repo_id <> excluded.repo_id OR config_bindings.branch <> excluded.branch THEN NULL ELSE config_bindings.last_error END,synced_at=CASE WHEN config_bindings.repo_id <> excluded.repo_id OR config_bindings.branch <> excluded.branch THEN NULL ELSE config_bindings.synced_at END,repo_id=excluded.repo_id,repo=excluded.repo,branch=excluded.branch,trust_merges=excluded.trust_merges,updated_at=excluded.updated_at,sync_lease=NULL,sync_lease_until=NULL RETURNING repo_id,repo,branch,trust_merges,pending_commit,synced_commit,last_error,synced_at,created_at,updated_at,sync_lease")
+            .bind(x.repo_id).bind(&x.repo).bind(&x.branch).bind(x.trust_merges).bind(x.now)
+            .fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        binding_of(&row)
+    }
+    pub(super) async fn get_config_binding(&self) -> StoreResult<Option<ConfigBinding>> {
+        sqlx::query("SELECT repo_id,repo,branch,trust_merges,pending_commit,synced_commit,last_error,synced_at,created_at,updated_at,sync_lease FROM config_bindings WHERE scope_id = axl_current_scope()")
+        .fetch_optional(&mut *self.db.read().await?)
+        .await?
+        .map(|r| binding_of(&r))
+        .transpose()
+    }
+    pub(super) async fn queue_config_sync(
+        &self,
+        repo: &str,
+        branch: &str,
+        commit: &str,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let mut tx = self.db.write().await?;
+        let n = sqlx::query("UPDATE config_bindings SET pending_commit=$3,updated_at=$4 WHERE scope_id = axl_current_scope() AND lower(repo) = lower($1) AND branch = $2")
+            .bind(repo).bind(branch).bind(commit).bind(now)
+            .execute(&mut *tx).await?.rows_affected();
+        tx.commit().await?;
+        Ok(n > 0)
+    }
+    pub(super) async fn claim_config_sync(
+        &self,
+        token: &str,
+        until: time::OffsetDateTime,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<Option<ConfigBinding>> {
+        let mut tx = self.db.write().await?;
+        let row = sqlx::query("UPDATE config_bindings SET sync_lease=$3,sync_lease_until=$1 WHERE scope_id = axl_current_scope() AND (sync_lease_until IS NULL OR sync_lease_until <= $2) RETURNING repo_id,repo,branch,trust_merges,pending_commit,synced_commit,last_error,synced_at,created_at,updated_at,sync_lease")
+            .bind(until).bind(now).bind(token)
+            .fetch_optional(&mut *tx).await?;
+        tx.commit().await?;
+        row.map(|r| binding_of(&r)).transpose()
+    }
+    pub(super) async fn finish_config_sync(
+        &self,
+        token: &str,
+        seen: Option<&str>,
+        synced: Option<&str>,
+        error: Option<&str>,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let mut tx = self.db.write().await?;
+        let n = sqlx::query("UPDATE config_bindings SET pending_commit=CASE WHEN pending_commit IS NOT DISTINCT FROM $2 THEN NULL ELSE pending_commit END,synced_commit=COALESCE($3,synced_commit),last_error=$4,synced_at=CASE WHEN $3::text IS NULL THEN synced_at ELSE $5 END,sync_lease=NULL,sync_lease_until=NULL WHERE scope_id = axl_current_scope() AND sync_lease = $1")
+            .bind(token).bind(seen).bind(synced).bind(error).bind(now)
+            .execute(&mut *tx).await?.rows_affected();
+        tx.commit().await?;
+        Ok(n > 0)
+    }
     pub(super) async fn update_extension_registry(
         &self,
         id: Uuid,
@@ -553,5 +624,22 @@ fn snapshot_of(r: &sqlx::postgres::PgRow) -> StoreResult<ConfigSnapshot> {
         errors: r.try_get("errors")?,
         state: r.try_get("state")?,
         created_at: r.try_get("created_at")?,
+    })
+}
+
+fn binding_of(r: &sqlx::postgres::PgRow) -> StoreResult<ConfigBinding> {
+    use sqlx::Row;
+    Ok(ConfigBinding {
+        repo_id: r.try_get("repo_id")?,
+        repo: r.try_get("repo")?,
+        branch: r.try_get("branch")?,
+        trust_merges: r.try_get("trust_merges")?,
+        pending_commit: r.try_get("pending_commit")?,
+        synced_commit: r.try_get("synced_commit")?,
+        last_error: r.try_get("last_error")?,
+        synced_at: r.try_get("synced_at")?,
+        created_at: r.try_get("created_at")?,
+        updated_at: r.try_get("updated_at")?,
+        sync_lease: r.try_get("sync_lease")?,
     })
 }

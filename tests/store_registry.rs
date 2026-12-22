@@ -559,7 +559,7 @@ store_matrix!(
             let store = store.clone();
             async move {
                 store
-                    .apply_config_snapshot(&x, replaces, None, &[])
+                    .apply_config_snapshot(&x, replaces, None, &[], None)
                     .await
                     .unwrap()
                     .expect("applied")

@@ -718,6 +718,7 @@ store_matrix!(
             blob_sha: "workspace-blob",
             text: "version=1\nlock=['work.stall_minutes']\n",
             trusted: true,
+            fence: None,
         };
         config_files::apply(&*store, datetime!(2026-12-21 9:00 UTC), &file)
             .await
@@ -897,6 +898,7 @@ store_matrix!(
                         blob_sha: layer,
                         text: &text,
                         trusted: workspace,
+                        fence: None,
                     },
                 )
                 .await
@@ -919,6 +921,7 @@ store_matrix!(
                 blob_sha: "new-blob",
                 text: "version=1\n[settings]\nwork.stall_minutes=45 # still 45\n",
                 trusted: false,
+                fence: None,
             },
         )
         .await

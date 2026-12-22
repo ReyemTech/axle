@@ -4,13 +4,13 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH NAME
-axl\-config \- Validate workspace config files
+axl\-config \- Validate config files; bind and sync the workspace config repo as the owner
 .SH SYNOPSIS
 \fBaxl config\fR <\fIcommand\fR>
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH DESCRIPTION
-Validate workspace config files
+Validate config files; bind and sync the workspace config repo as the owner
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH OPTIONS
@@ -21,3 +21,12 @@ Print help
 .TP
 \fBaxl\-config\-validate\fR(1)
 Validate a local axle.toml or .axle/config.toml with this server
+.TP
+\fBaxl\-config\-bind\fR(1)
+Bind the workspace config repo (owner/repo holding axle.toml) and sync it once
+.TP
+\fBaxl\-config\-status\fR(1)
+The bound repo, the commit in force and the last sync's result
+.TP
+\fBaxl\-config\-sync\fR(1)
+Read the bound branch's head now

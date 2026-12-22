@@ -73,3 +73,141 @@ pub async fn validate(path: Option<PathBuf>, env: &ConfigEnv) -> Result<String, 
         ))
     }
 }
+
+/// `axl config bind|status|sync`: the scope's workspace config repo, on the server's
+/// `/v1/admin/config*` routes. Like `axl registry`, each acts as the owner.
+pub enum OwnerCommand {
+    Bind {
+        repo: String,
+        branch: Option<String>,
+        trust_merges: bool,
+    },
+    Status,
+    Sync,
+}
+
+/// Runs one owner command and prints its answer (the server's JSON with `json_out`).
+pub async fn run(
+    env: &mut crate::cli::github::GithubEnv<'_>,
+    command: OwnerCommand,
+    json_out: bool,
+    no_browser: bool,
+) -> Result<serde_json::Value, crate::client::ClientError> {
+    let client = crate::cli::github::OwnerClient::connect(env, no_browser).await?;
+    let answer = match &command {
+        OwnerCommand::Status => client.get("/v1/admin/config").await?,
+        OwnerCommand::Bind {
+            repo,
+            branch,
+            trust_merges,
+        } => {
+            client
+                .post(
+                    "/v1/admin/config/bind",
+                    &serde_json::json!({ "repo": repo, "branch": branch, "trust_merges": trust_merges }),
+                )
+                .await?
+        }
+        OwnerCommand::Sync => {
+            client
+                .post("/v1/admin/config/sync", &serde_json::json!({}))
+                .await?
+        }
+    };
+    let text = if json_out {
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&answer).unwrap_or_default()
+        )
+    } else if matches!(command, OwnerCommand::Sync) {
+        render_sync(&answer)
+    } else {
+        render_status(&answer)
+    };
+    let _ = env.out.write_all(text.as_bytes());
+    Ok(answer)
+}
+
+fn short(v: &serde_json::Value) -> String {
+    let s = v.as_str().unwrap_or("none");
+    s.get(..12).unwrap_or(s).to_string()
+}
+
+/// The binding and its sync state, a line each.
+pub fn render_status(v: &serde_json::Value) -> String {
+    let b = &v["binding"];
+    if b.is_null() {
+        return "No workspace config repo is bound.\n".to_string();
+    }
+    let mut out = format!(
+        "{} @ {}  trust merges: {}\n",
+        b["repo"].as_str().unwrap_or_default(),
+        b["branch"].as_str().unwrap_or_default(),
+        if b["trust_merges"].as_bool() == Some(true) {
+            "yes"
+        } else {
+            "no"
+        },
+    );
+    out.push_str(&format!(
+        "in force: {}  synced: {}  pending push: {}\n",
+        short(&v["live_commit"]),
+        short(&b["synced_commit"]),
+        short(&b["pending_commit"]),
+    ));
+    if let Some(e) = b["last_error"].as_str() {
+        out.push_str(&format!("last sync failed: {e}\n"));
+    }
+    let n = v["pending_changes"].as_u64().unwrap_or(0);
+    if n > 0 {
+        out.push_str(&format!("{n} change(s) wait for approval on Needs you\n"));
+    }
+    out
+}
+
+/// One sync's outcome.
+pub fn render_sync(v: &serde_json::Value) -> String {
+    let mut out = format!(
+        "{} at {}",
+        v["outcome"].as_str().unwrap_or_default(),
+        short(&v["commit"])
+    );
+    if let Some(n) = v["pending"].as_u64().filter(|n| *n > 0) {
+        out.push_str(&format!("; {n} change(s) wait for approval"));
+    }
+    out.push('\n');
+    for e in v["errors"].as_array().into_iter().flatten() {
+        out.push_str(&format!("- {}\n", e.as_str().unwrap_or_default()));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn renders_status_and_sync() {
+        assert_eq!(
+            render_status(&json!({"binding": null})),
+            "No workspace config repo is bound.\n"
+        );
+        let text = render_status(&json!({
+            "binding": {"repo": "acme/ws", "branch": "main", "trust_merges": false,
+                        "synced_commit": "0123456789abcdef", "pending_commit": null,
+                        "last_error": "axle.toml: bad"},
+            "live_commit": "0123456789abcdef", "pending_changes": 2
+        }));
+        assert_eq!(
+            text,
+            "acme/ws @ main  trust merges: no\nin force: 0123456789ab  synced: 0123456789ab  pending push: none\nlast sync failed: axle.toml: bad\n2 change(s) wait for approval on Needs you\n"
+        );
+        assert_eq!(
+            render_sync(
+                &json!({"outcome": "refused", "commit": "abc", "pending": 0, "errors": ["x"]})
+            ),
+            "refused at abc\n- x\n"
+        );
+    }
+}

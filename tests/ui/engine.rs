@@ -2190,7 +2190,7 @@ async fn config_layer(
     let stored = app
         .state
         .store
-        .apply_config_snapshot(&snapshot, None, None, &[])
+        .apply_config_snapshot(&snapshot, None, None, &[], None)
         .await
         .unwrap();
     assert!(stored.is_some());
@@ -2219,6 +2219,7 @@ async fn config_text(
             blob_sha: commit,
             text,
             trusted: false,
+            fence: None,
         },
     )
     .await

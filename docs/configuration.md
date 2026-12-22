@@ -408,6 +408,34 @@ four `knowledge.embeddings_*` keys, `harness.codex.opening_prompt`, `ui.theme` a
 
 Every other key applies as soon as the file is read.
 
+#### The workspace config repo
+
+One repository per workspace holds `axle.toml` at its root. Bind it as the owner with
+`axl config bind owner/repo [--branch <branch>] [--trust-merges]` (or
+`POST /v1/admin/config/bind`); the default branch is used unless `--branch` names another.
+The binding keeps the repository's numeric id, its name, the branch and **trust merges**
+(off by default: gated keys and `lock` changes from it wait for you like any file's). Binding
+again with another repository or branch starts its sync afresh.
+
+- **Sync.** A `push` webhook for the bound branch queues a sync, and a background job (on
+  every worker, per workspace) reads the branch's head within 30 seconds; webhooks can
+  arrive out of order, so the head is always what applies, never an older pushed commit.
+  Every hour, and on the engine's reconcile interval while webhooks are unhealthy (a
+  PAT-only setup has none), the head is read the same way. `axl config sync` reads it at
+  once. A blob that has not changed is a no-op, so a doubled or missed webhook is harmless.
+  One sync runs at a time per workspace, so an older read never lands after a newer one;
+  a sync that was reading when the repo was re-bound applies nothing.
+- **What is read.** `axle.toml` at that commit and, if present, `axle-registry.toml` beside
+  it (checked like a registry index, `docs/extensions.md`; its extensions are not offered
+  yet, so for now it is only validated). A file that fails any check,
+  either of the two, or a missing `axle.toml`, refuses the commit whole: the last good layer
+  stays and the error shows in `axl config status` and on Settings › *Config repo*.
+- **Applying.** Ungated values apply at once; gated ones open pending changes. A sync that
+  changes the layer publishes `SettingsChanged`, so cached settings refresh.
+- A forge error (rate limit, outage) is recorded as the last error and keeps a queued push;
+  the next pass retries.
+- Unbinding, and syncing a project's `.axle/config.toml` from its repo, are not built yet.
+
 Before pushing a config change, run `axl config validate [path]` to check it against the
 server's registered settings and project-specific references. The default path is
 `axle.toml`; pass a path named `config.toml` to validate a project file. Project-independent

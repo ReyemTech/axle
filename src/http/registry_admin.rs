@@ -60,14 +60,14 @@ struct ExtensionStateBody {
     state: String,
 }
 
-/// The service over a forge with the scope's read credential, or none: a public registry
-/// is read anonymously.
-pub(crate) fn service(state: &AppState) -> RegistryService {
+/// A forge with the scope's read credential, or none: a public repository is read
+/// anonymously.
+pub fn read_forge(state: &AppState) -> GithubForge {
     let read: Arc<dyn GithubCredentials> = match &state.github {
         Some(g) => g.read.clone(),
         None => Arc::new(StaticToken(None)),
     };
-    let forge = GithubForge::new(
+    GithubForge::new(
         state.config.github.api_url.clone(),
         read,
         state.clock.clone(),
@@ -75,11 +75,15 @@ pub(crate) fn service(state: &AppState) -> RegistryService {
             concurrency: 2,
             budget_percent: None,
         },
-    );
+    )
+}
+
+/// The service over the read forge.
+pub(crate) fn service(state: &AppState) -> RegistryService {
     RegistryService::new(
         state.store.clone(),
         state.clock.clone(),
-        Arc::new(forge),
+        Arc::new(read_forge(state)),
         state.tasks.clone(),
         state.bus.clone(),
     )

@@ -3,6 +3,7 @@
 
 pub mod admin;
 pub mod backup;
+pub mod config_admin;
 pub mod delivery;
 pub mod embeddings_admin;
 pub mod engine;

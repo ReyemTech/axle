@@ -1230,3 +1230,56 @@ async fn issues_opened_with_the_any_trigger_imports_to_the_standing_job() {
     assert_eq!(task.eligibility.host.as_deref(), Some("mini"));
     assert!(task.body.contains("Triage within the hour."));
 }
+
+#[tokio::test]
+async fn a_push_to_the_bound_config_branch_queues_its_sync() {
+    let a = app().await;
+    a.auto();
+    a.store
+        .put_config_binding(&axle::store::ConfigBindingWrite {
+            repo_id: 9,
+            repo: "acme/workspace".into(),
+            branch: "main".into(),
+            trust_merges: false,
+            now: datetime!(2026-12-09 8:00 UTC),
+        })
+        .await
+        .unwrap();
+    let push = |r: &str, after: &str| {
+        json!({ "ref": r, "after": after, "installation": { "id": 77 },
+                "repository": { "full_name": "Acme/Workspace", "default_branch": "main" } })
+    };
+    let pending = || async {
+        a.store
+            .get_config_binding()
+            .await
+            .unwrap()
+            .unwrap()
+            .pending_commit
+    };
+    // A tag or another branch does not queue it.
+    send(
+        &a,
+        "push",
+        Some("p1"),
+        &push("refs/tags/v1", &"c".repeat(40)),
+    )
+    .await;
+    send(
+        &a,
+        "push",
+        Some("p2"),
+        &push("refs/heads/dev", &"d".repeat(40)),
+    )
+    .await;
+    assert_eq!(pending().await, None);
+    let r = send(
+        &a,
+        "push",
+        Some("p3"),
+        &push("refs/heads/main", &"e".repeat(40)),
+    )
+    .await;
+    assert_eq!(r.body["outcome"], json!("accepted"));
+    assert_eq!(pending().await, Some("e".repeat(40)));
+}

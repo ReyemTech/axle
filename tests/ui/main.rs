@@ -37,6 +37,7 @@ mod brand;
 mod chat;
 mod components;
 mod compression;
+mod config_repo;
 mod contrast;
 mod declutter;
 mod delegations;

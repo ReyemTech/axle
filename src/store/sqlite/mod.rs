@@ -3142,8 +3142,10 @@ impl Store for SqliteStore {
         replaces: Option<uuid::Uuid>,
         supersede: Option<&str>,
         changes: &[PendingChangeWrite],
+        fence: Option<&str>,
     ) -> StoreResult<Option<ConfigSnapshot>> {
-        SqliteStore::apply_config_snapshot(self, snapshot, replaces, supersede, changes).await
+        SqliteStore::apply_config_snapshot(self, snapshot, replaces, supersede, changes, fence)
+            .await
     }
     async fn live_config_snapshots(&self) -> StoreResult<Vec<ConfigSnapshot>> {
         SqliteStore::live_config_snapshots(self).await
@@ -3221,6 +3223,42 @@ impl Store for SqliteStore {
         now: OffsetDateTime,
     ) -> StoreResult<Option<ExtensionRegistry>> {
         SqliteStore::update_extension_registry(self, id, commit_sha, state, now).await
+    }
+    async fn put_config_binding(
+        &self,
+        x: &super::ConfigBindingWrite,
+    ) -> StoreResult<super::ConfigBinding> {
+        SqliteStore::put_config_binding(self, x).await
+    }
+    async fn get_config_binding(&self) -> StoreResult<Option<super::ConfigBinding>> {
+        SqliteStore::get_config_binding(self).await
+    }
+    async fn queue_config_sync(
+        &self,
+        repo: &str,
+        branch: &str,
+        commit: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        SqliteStore::queue_config_sync(self, repo, branch, commit, now).await
+    }
+    async fn claim_config_sync(
+        &self,
+        token: &str,
+        until: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<super::ConfigBinding>> {
+        SqliteStore::claim_config_sync(self, token, until, now).await
+    }
+    async fn finish_config_sync(
+        &self,
+        token: &str,
+        seen: Option<&str>,
+        synced: Option<&str>,
+        error: Option<&str>,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        SqliteStore::finish_config_sync(self, token, seen, synced, error, now).await
     }
     async fn put_extension_approval(&self, x: &ExtensionApprovalWrite) -> StoreResult<()> {
         SqliteStore::put_extension_approval(self, x).await

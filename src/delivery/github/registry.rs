@@ -108,6 +108,22 @@ pub async fn read_file(
     })
 }
 
+/// A repository's identity: its numeric id, `owner/repo` and default branch.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct RepoInfo {
+    pub id: i64,
+    pub full_name: String,
+    pub default_branch: String,
+}
+
+pub async fn repo_info(transport: &Transport, repo: &RepoRef) -> Result<RepoInfo, ObserveError> {
+    let url = format!("/repos/{}/{}", segment(&repo.owner), segment(&repo.name));
+    let (info, _) = transport
+        .rest_get_public_bounded::<RepoInfo>(repo, &url, 256 * 1024)
+        .await?;
+    Ok(info)
+}
+
 #[derive(Deserialize)]
 struct CommitSummary {
     sha: String,

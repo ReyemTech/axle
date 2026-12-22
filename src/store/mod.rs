@@ -2956,13 +2956,17 @@ pub trait Store: Send + Sync {
     /// snapshot's time), and opens `changes`. So a snapshot is never live without the
     /// changes it asks for. An `applied` snapshot is written only while the live one of its
     /// (project, path) is still `replaces` (`None`: none is live); otherwise nothing is
-    /// written and `None` is returned: read the live snapshots again and recompute.
+    /// written and `None` is returned: read the live snapshots again and recompute. With a
+    /// `fence` (a config sync's lease token, `claim_config_sync`), the same transaction first
+    /// checks that the binding still holds that lease, and writes nothing otherwise:
+    /// `StoreError::NotFound(LEASE_LOST)`, which is final (do not retry).
     async fn apply_config_snapshot(
         &self,
         snapshot: &ConfigSnapshotWrite,
         replaces: Option<uuid::Uuid>,
         supersede: Option<&str>,
         changes: &[PendingChangeWrite],
+        fence: Option<&str>,
     ) -> StoreResult<Option<ConfigSnapshot>>;
     /// The newest `applied` snapshot of each (project, path): the config file layers in
     /// force. A refused snapshot never displaces one.
@@ -3033,6 +3037,42 @@ pub trait Store: Send + Sync {
         state: Option<&str>,
         now: OffsetDateTime,
     ) -> StoreResult<Option<ExtensionRegistry>>;
+    /// Binds the scope's workspace config repo, or changes the binding, and releases its
+    /// sync lease. A new repo or branch starts its sync state afresh; the same one keeps it.
+    async fn put_config_binding(&self, binding: &ConfigBindingWrite) -> StoreResult<ConfigBinding>;
+    /// The scope's workspace config repo, if one is bound.
+    async fn get_config_binding(&self) -> StoreResult<Option<ConfigBinding>>;
+    /// A push of `commit` to `branch` of `repo` (`owner/repo`, any case): when it is the
+    /// bound repo and branch, `commit` becomes the pending commit. Whether it was.
+    async fn queue_config_sync(
+        &self,
+        repo: &str,
+        branch: &str,
+        commit: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// Takes the binding's sync lease as `token` until `until` when no other sync holds it
+    /// (its lease is unset or ended by `now`): the binding as claimed, else `None` (none
+    /// bound, or busy). `finish_config_sync` and a re-bind release it.
+    async fn claim_config_sync(
+        &self,
+        token: &str,
+        until: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<ConfigBinding>>;
+    /// Records the sync holding lease `token`: `synced` (when it read a commit, which also
+    /// stamps `synced_at`, so a failed read is retried on the next pass) and `error` (`None`
+    /// clears it), and releases the lease. The pending commit is cleared only while
+    /// it is still `seen`, so a push that lands during the sync stays queued. `false`: the
+    /// lease was lost (expired and taken, or a re-bind), and nothing was written.
+    async fn finish_config_sync(
+        &self,
+        token: &str,
+        seen: Option<&str>,
+        synced: Option<&str>,
+        error: Option<&str>,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
     async fn put_extension_approval(&self, approval: &ExtensionApprovalWrite) -> StoreResult<()>;
     async fn extension_approvals(
         &self,

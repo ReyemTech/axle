@@ -1,0 +1,24 @@
+{% extends "components/shell.html" %}
+{% import "components/layout.html" as layout %}
+{% block title %}Config repo{% endblock %}
+{% block content %}
+{% call layout::page_head("Config repo") %}
+  <p class="muted">The workspace config repo holds <code>axle.toml</code>, the settings layer below your defaults. A merge to its branch syncs within a minute; Axle also re-reads it every hour. Bind or change it with <code>axl config bind owner/repo</code>. Back to <a href="/ui/settings">Settings</a>.</p>
+{% endcall %}
+{% call layout::settings_section("config-repo", "Binding and sync", 1) %}
+{% if let Some(b) = binding %}
+  <dl class="config-repo">
+    <dt>Repository</dt><dd>{{ b.repo }}</dd>
+    <dt>Branch</dt><dd>{{ b.branch }}</dd>
+    <dt>Trust merges</dt><dd>{% if b.trust_merges %}Yes: gated keys and locks apply when merged{% else %}No: gated keys and locks wait for your approval{% endif %}</dd>
+    <dt>In force</dt><dd>{{ live }}</dd>
+    <dt>Last synced commit</dt><dd>{{ synced }}</dd>
+    <dt>Queued push</dt><dd>{{ queued }}</dd>
+    <dt>Last sync</dt><dd>{% if let Some(e) = b.last_error %}Failed: {{ e }}{% else %}{% if b.synced_at.is_some() %}OK{% else %}Not synced yet{% endif %}{% endif %}</dd>
+    <dt>Waiting for approval</dt><dd>{{ pending_changes }} change{% if pending_changes != 1 %}s{% endif %}</dd>
+  </dl>
+{% else %}
+  <p>No workspace config repo is bound.</p>
+{% endif %}
+{% endcall %}
+{% endblock %}

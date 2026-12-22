@@ -886,6 +886,7 @@ store_matrix!(
                 blob_sha: "workspace-blob",
                 text: "version=1\nlock=['work.stall_minutes']\n",
                 trusted: true,
+                fence: None,
             },
         )
         .await

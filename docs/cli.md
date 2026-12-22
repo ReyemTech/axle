@@ -517,6 +517,24 @@ does not write a snapshot or change settings. A repo file can be validated befor
 is registered when it has no project-dependent references; schedules that name standing jobs
 need the project to be registered first.
 
+## `axl config bind|status|sync`
+
+The workspace config repo, as the owner (like `axl registry`: with `AXL_ADMIN_SECRET`, else a
+`github` owner grant approved in the browser):
+
+```sh
+axl config bind <owner/repo> [--branch <branch>] [--trust-merges] [--json] [--no-browser]
+axl config status [--json] [--no-browser]
+axl config sync [--json] [--no-browser]
+```
+
+`bind` reads the repository's id and default branch, stores the binding and syncs it once;
+`status` shows the repo, branch, trust, the commit in force, the last synced commit, a queued
+push, the last sync's error and how many changes wait for approval; `sync` reads the bound
+branch's head now and prints `applied`, `unchanged` or `refused` with the reasons (`busy`
+while another sync runs). See
+[Configuration](configuration.md#the-workspace-config-repo).
+
 ## `axl check`
 
 ```text

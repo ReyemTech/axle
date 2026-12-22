@@ -4408,12 +4408,13 @@ impl Store for MeteredStore {
         replaces: Option<uuid::Uuid>,
         supersede: Option<&str>,
         changes: &[PendingChangeWrite],
+        fence: Option<&str>,
     ) -> StoreResult<Option<ConfigSnapshot>> {
         let out = self
             .timed(
                 "apply_config_snapshot",
                 self.inner
-                    .apply_config_snapshot(snapshot, replaces, supersede, changes),
+                    .apply_config_snapshot(snapshot, replaces, supersede, changes, fence),
             )
             .await;
         self.clear_settings();
@@ -4562,6 +4563,54 @@ impl Store for MeteredStore {
             "update_extension_registry",
             self.inner
                 .update_extension_registry(id, commit_sha, state, now),
+        )
+        .await
+    }
+    async fn put_config_binding(&self, x: &ConfigBindingWrite) -> StoreResult<ConfigBinding> {
+        self.timed("put_config_binding", self.inner.put_config_binding(x))
+            .await
+    }
+    async fn get_config_binding(&self) -> StoreResult<Option<ConfigBinding>> {
+        self.timed("get_config_binding", self.inner.get_config_binding())
+            .await
+    }
+    async fn queue_config_sync(
+        &self,
+        repo: &str,
+        branch: &str,
+        commit: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "queue_config_sync",
+            self.inner.queue_config_sync(repo, branch, commit, now),
+        )
+        .await
+    }
+    async fn claim_config_sync(
+        &self,
+        token: &str,
+        until: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<ConfigBinding>> {
+        self.timed(
+            "claim_config_sync",
+            self.inner.claim_config_sync(token, until, now),
+        )
+        .await
+    }
+    async fn finish_config_sync(
+        &self,
+        token: &str,
+        seen: Option<&str>,
+        synced: Option<&str>,
+        error: Option<&str>,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "finish_config_sync",
+            self.inner
+                .finish_config_sync(token, seen, synced, error, now),
         )
         .await
     }

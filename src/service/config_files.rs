@@ -40,6 +40,9 @@ pub struct FetchedFile<'a> {
     /// The workspace binding trusts merges: its gated keys and locks apply at once. Ignored
     /// for a repo file.
     pub trusted: bool,
+    /// The config sync's lease token: nothing is written once it no longer holds the
+    /// binding (`Store::apply_config_snapshot`).
+    pub fence: Option<&'a str>,
 }
 
 /// What [`apply`] did.
@@ -180,7 +183,7 @@ async fn attempt(
             created_at: at,
         };
         let written = store
-            .apply_config_snapshot(&again, Some(prev.id), None, &[])
+            .apply_config_snapshot(&again, Some(prev.id), None, &[], f.fence)
             .await?;
         return Ok(written.map(|_| Applied::Unchanged));
     }
@@ -208,7 +211,13 @@ async fn attempt(
         Ok(p) => p,
         Err(errors) => {
             store
-                .apply_config_snapshot(&snapshot(REFUSED, None, json!(errors)), None, None, &[])
+                .apply_config_snapshot(
+                    &snapshot(REFUSED, None, json!(errors)),
+                    None,
+                    None,
+                    &[],
+                    f.fence,
+                )
                 .await?;
             return Ok(Some(Applied::Refused(errors)));
         }
@@ -309,7 +318,7 @@ async fn attempt(
         .collect();
     // This file replaces every change an older one of the same layer still asks for.
     let written = store
-        .apply_config_snapshot(&s, replaces, Some(&format!("{layer}/")), &changes)
+        .apply_config_snapshot(&s, replaces, Some(&format!("{layer}/")), &changes, f.fence)
         .await?;
     Ok(written.map(|_| Applied::Applied {
         pending: changes.len(),

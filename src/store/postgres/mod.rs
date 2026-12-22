@@ -3163,8 +3163,10 @@ impl Store for PostgresStore {
         replaces: Option<uuid::Uuid>,
         supersede: Option<&str>,
         changes: &[PendingChangeWrite],
+        fence: Option<&str>,
     ) -> StoreResult<Option<ConfigSnapshot>> {
-        PostgresStore::apply_config_snapshot(self, snapshot, replaces, supersede, changes).await
+        PostgresStore::apply_config_snapshot(self, snapshot, replaces, supersede, changes, fence)
+            .await
     }
     async fn live_config_snapshots(&self) -> StoreResult<Vec<ConfigSnapshot>> {
         PostgresStore::live_config_snapshots(self).await
@@ -3242,6 +3244,42 @@ impl Store for PostgresStore {
         now: OffsetDateTime,
     ) -> StoreResult<Option<ExtensionRegistry>> {
         PostgresStore::update_extension_registry(self, id, commit_sha, state, now).await
+    }
+    async fn put_config_binding(
+        &self,
+        x: &super::ConfigBindingWrite,
+    ) -> StoreResult<super::ConfigBinding> {
+        PostgresStore::put_config_binding(self, x).await
+    }
+    async fn get_config_binding(&self) -> StoreResult<Option<super::ConfigBinding>> {
+        PostgresStore::get_config_binding(self).await
+    }
+    async fn queue_config_sync(
+        &self,
+        repo: &str,
+        branch: &str,
+        commit: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        PostgresStore::queue_config_sync(self, repo, branch, commit, now).await
+    }
+    async fn claim_config_sync(
+        &self,
+        token: &str,
+        until: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<super::ConfigBinding>> {
+        PostgresStore::claim_config_sync(self, token, until, now).await
+    }
+    async fn finish_config_sync(
+        &self,
+        token: &str,
+        seen: Option<&str>,
+        synced: Option<&str>,
+        error: Option<&str>,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        PostgresStore::finish_config_sync(self, token, seen, synced, error, now).await
     }
     async fn put_extension_approval(&self, x: &ExtensionApprovalWrite) -> StoreResult<()> {
         PostgresStore::put_extension_approval(self, x).await

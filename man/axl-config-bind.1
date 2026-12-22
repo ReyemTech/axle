@@ -1,0 +1,34 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-config-bind 1  axl 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-config\-bind \- Bind the workspace config repo (owner/repo holding axle.toml) and sync it once
+.SH SYNOPSIS
+\fBaxl config bind\fR \fIREPO\fR [\fB\-\-branch\fR \fIBRANCH\fR] [\fB\-\-trust\-merges\fR] [\fB\-\-json\fR] [\fB\-\-no\-browser\fR]
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Bind the workspace config repo (owner/repo holding axle.toml) and sync it once
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-branch\fR \fI<BRANCH>\fR
+The branch to follow (default: the repository\*(Aqs default branch)
+.TP
+\fB\-\-trust\-merges\fR
+Apply gated keys and locks from its merges without owner approval
+.TP
+\fB\-\-json\fR
+Print the server\*(Aqs answer as JSON
+.TP
+\fB\-\-no\-browser\fR
+Print the owner\-approval URL instead of opening a browser
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIREPO\fR>
+owner/repo

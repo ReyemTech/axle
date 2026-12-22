@@ -1915,6 +1915,11 @@ to the same addresses as before (`/ui/settings/github/tokens`,
 
 ## Settings
 
+The **Config repo** link opens `/ui/settings/config-repo`: the bound workspace config repo,
+its branch and trust setting, the `axle.toml` commit in force, the last synced commit, a push
+waiting to be read, the last sync's result (with its error) and how many changes wait for
+approval. It is read-only; bind with `axl config bind`.
+
 The **Agent context** link opens `/ui/settings/context`. It shows the workspace instruction
 layer, the selected project's layer, and the exact composed bundle produced by the same
 `service::context::compose` function used by `GET /v1/context` and `whoami`. The selected

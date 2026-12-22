@@ -3657,10 +3657,11 @@ impl Store for PausingStore {
         replaces: Option<uuid::Uuid>,
         supersede: Option<&str>,
         changes: &[PendingChangeWrite],
+        fence: Option<&str>,
     ) -> StoreResult<Option<ConfigSnapshot>> {
         self.before("apply_config_snapshot").await;
         self.inner
-            .apply_config_snapshot(snapshot, replaces, supersede, changes)
+            .apply_config_snapshot(snapshot, replaces, supersede, changes, fence)
             .await
     }
     async fn live_config_snapshots(&self) -> StoreResult<Vec<ConfigSnapshot>> {
@@ -3763,6 +3764,48 @@ impl Store for PausingStore {
         self.before("update_extension_registry").await;
         self.inner
             .update_extension_registry(id, commit_sha, state, now)
+            .await
+    }
+    async fn put_config_binding(&self, x: &ConfigBindingWrite) -> StoreResult<ConfigBinding> {
+        self.before("put_config_binding").await;
+        self.inner.put_config_binding(x).await
+    }
+    async fn get_config_binding(&self) -> StoreResult<Option<ConfigBinding>> {
+        self.before("get_config_binding").await;
+        self.inner.get_config_binding().await
+    }
+    async fn queue_config_sync(
+        &self,
+        repo: &str,
+        branch: &str,
+        commit: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.before("queue_config_sync").await;
+        self.inner
+            .queue_config_sync(repo, branch, commit, now)
+            .await
+    }
+    async fn claim_config_sync(
+        &self,
+        token: &str,
+        until: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<ConfigBinding>> {
+        self.before("claim_config_sync").await;
+        self.inner.claim_config_sync(token, until, now).await
+    }
+    async fn finish_config_sync(
+        &self,
+        token: &str,
+        seen: Option<&str>,
+        synced: Option<&str>,
+        error: Option<&str>,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.before("finish_config_sync").await;
+        self.inner
+            .finish_config_sync(token, seen, synced, error, now)
             .await
     }
     async fn put_extension_approval(&self, x: &ExtensionApprovalWrite) -> StoreResult<()> {
