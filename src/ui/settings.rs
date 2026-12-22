@@ -840,6 +840,9 @@ impl RowContext {
             r.reported = reported_lines(&self.reported);
         }
         r.pending = self.pending_rows(Some(key));
+        if matches!(e.spec.kind, Kind::RiskTiers) {
+            r.pending.extend(self.pending_rows(Some("presets")));
+        }
         if matches!(e.spec.kind, Kind::RiskTiers) && r.editable {
             r.cover = Some(cover(&e.value, &custom, test));
             if let Some(f) = r.fields.iter_mut().find(|f| f.name == TEST_PATH) {

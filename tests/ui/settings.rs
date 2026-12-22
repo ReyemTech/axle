@@ -2949,6 +2949,49 @@ async fn a_pending_change_is_approved_or_rejected_on_its_row() {
 }
 
 #[tokio::test]
+async fn a_pending_local_preset_change_is_rendered_on_the_risk_tiers_row() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let commit = "a".repeat(40);
+    let preset = (
+        ".axle/presets/acme.toml".to_string(),
+        "name = \"acme\"\ndescription = \"Acme tiers\"\ndefault = \"high\"\nhigh = [\"deploy/**\"]\nlow = []\n".to_string(),
+    );
+    axle::service::config_files::apply_with_presets(
+        &*app.state.store,
+        app.state.clock.now(),
+        &axle::service::config_files::FetchedFile {
+            project: None,
+            commit: &commit,
+            blob_sha: &commit,
+            text: "version = 1\n",
+            trusted: false,
+            fence: None,
+        },
+        &[preset],
+    )
+    .await
+    .unwrap();
+
+    let page = app.get("/ui/settings?scope=user", Some(&cookie)).await;
+    let pending = format!("{} [data-pending-change]", row("delivery.auto_merge_tiers"));
+    let text = select_texts(&page, &pending).join(" ");
+    assert!(
+        text.contains("the workspace repo's axle.toml") && text.contains("Acme tiers"),
+        "{text}"
+    );
+    assert_eq!(page.attrs("#setting-presets", "id"), ["setting-presets"]);
+    assert_eq!(
+        select_texts(&page, &format!("{pending} button")),
+        ["Approve change", "Reject change"]
+    );
+    assert_eq!(
+        page.attrs(&format!("{pending} button"), "form"),
+        ["pending-decisions", "pending-decisions"]
+    );
+}
+
+#[tokio::test]
 async fn a_lock_list_change_waits_at_the_top_of_the_page() {
     let app = app().await;
     let cookie = app.login().await;
