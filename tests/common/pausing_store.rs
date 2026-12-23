@@ -1504,6 +1504,15 @@ impl Store for PausingStore {
         self.inner.insert_free_pusher_note(req).await
     }
 
+    async fn insert_request_reply(
+        &self,
+        message: &Message,
+        version: i64,
+    ) -> StoreResult<Option<Message>> {
+        self.before("insert_request_reply").await;
+        self.inner.insert_request_reply(message, version).await
+    }
+
     async fn insert_message_once(&self, message: &Message) -> StoreResult<Option<Message>> {
         self.before("insert_message_once").await;
         self.maybe_fail("insert_message_once")?;

@@ -2257,6 +2257,14 @@ impl Store for PostgresStore {
         PostgresStore::insert_message_once(self, message).await
     }
 
+    async fn insert_request_reply(
+        &self,
+        message: &Message,
+        version: i64,
+    ) -> StoreResult<Option<Message>> {
+        PostgresStore::insert_request_reply(self, message, version).await
+    }
+
     async fn insert_free_pusher_note(
         &self,
         req: &super::PusherNoteRequest,

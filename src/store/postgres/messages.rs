@@ -467,6 +467,29 @@ impl PostgresStore {
         Ok(Some(stored))
     }
 
+    pub(super) async fn insert_request_reply(
+        &self,
+        message: &Message,
+        version: i64,
+    ) -> StoreResult<Option<Message>> {
+        let mut tx = begin(&self.db).await?;
+        // The task row's lock orders the check before any decision on it, on every replica.
+        let pending: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM tasks WHERE id = $1 AND status = 'requested' AND version = $2
+                FOR UPDATE",
+        )
+        .bind(message.task_id.map(|t| t.as_uuid()))
+        .bind(version)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if pending.is_none() {
+            return Ok(None);
+        }
+        let stored = insert_message(&mut tx, message, None).await?;
+        tx.commit().await?;
+        Ok(Some(stored))
+    }
+
     pub(super) async fn insert_human_reply(
         &self,
         message: &Message,

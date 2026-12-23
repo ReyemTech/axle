@@ -1967,6 +1967,18 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn insert_request_reply(
+        &self,
+        message: &Message,
+        version: i64,
+    ) -> StoreResult<Option<Message>> {
+        self.timed(
+            "insert_request_reply",
+            self.inner.insert_request_reply(message, version),
+        )
+        .await
+    }
+
     async fn insert_message_once(&self, message: &Message) -> StoreResult<Option<Message>> {
         self.timed(
             "insert_message_once",

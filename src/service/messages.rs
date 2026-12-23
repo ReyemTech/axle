@@ -326,6 +326,17 @@ pub fn check_body(body: &str) -> Result<(), MessageError> {
     Ok(())
 }
 
+/// How `send_inner` writes a message.
+#[derive(Debug, Clone, Copy)]
+enum Insert {
+    Plain,
+    /// The human's reply to their mail: the original is archived in the same transaction.
+    HumanReply,
+    /// The human's reply in a work request's thread, only while it is pending at this
+    /// version.
+    RequestAt(i64),
+}
+
 pub struct MessageService {
     store: Arc<dyn Store>,
     clock: Arc<dyn Clock>,
@@ -359,7 +370,8 @@ impl MessageService {
     }
 
     pub async fn send(&self, caller: &Actor, new: NewMessage) -> Result<Message, MessageError> {
-        self.send_inner(caller, new, Vec::new(), false).await
+        self.send_inner(caller, new, Vec::new(), Insert::Plain)
+            .await
     }
 
     /// `send`, offering the human quick replies (`check_options`). Only a message to the
@@ -374,7 +386,7 @@ impl MessageService {
         if !options.is_empty() && new.to != Address::Human {
             return Err(MessageError::OptionsNeedHuman);
         }
-        self.send_inner(caller, new, options, false).await
+        self.send_inner(caller, new, options, Insert::Plain).await
     }
 
     /// The human sends a message. When it replies to a message addressed to the human, it
@@ -409,8 +421,13 @@ impl MessageService {
             }
             None => false,
         };
+        let insert = if answers_human {
+            Insert::HumanReply
+        } else {
+            Insert::Plain
+        };
         let message = self
-            .send_inner(&Actor::Human, new, Vec::new(), answers_human)
+            .send_inner(&Actor::Human, new, Vec::new(), insert)
             .await?;
         if answers_human {
             self.archived(message.reply_to.into_iter().collect()).await;
@@ -431,7 +448,7 @@ impl MessageService {
         caller: &Actor,
         new: NewMessage,
         options: Vec<String>,
-        archive_original: bool,
+        insert: Insert,
     ) -> Result<Message, MessageError> {
         check_body(&new.body)?;
         if let Some(subject) = &new.subject {
@@ -460,12 +477,18 @@ impl MessageService {
         };
         // Publish and return the message as stored: an adoption that committed after `place`
         // resolved the recipient has the store redirect it to the survivor.
-        let message = if archive_original {
-            self.store
-                .insert_human_reply(&message, self.clock.now())
+        let message = match insert {
+            Insert::HumanReply => {
+                self.store
+                    .insert_human_reply(&message, self.clock.now())
+                    .await?
+            }
+            Insert::RequestAt(version) => self
+                .store
+                .insert_request_reply(&message, version)
                 .await?
-        } else {
-            self.store.insert_message(&message, token).await?
+                .ok_or(MessageError::RequestChanged)?,
+            Insert::Plain => self.store.insert_message(&message, token).await?,
         };
         if let Some(bus) = &self.events {
             bus.emit(Event::MessageCreated {
@@ -650,19 +673,20 @@ impl MessageService {
             .get_task(task)
             .await?
             .ok_or(MessageError::NotFound("task"))?;
-        // shortcut: checked before the post, not in its transaction; a decision landing
-        // between the two leaves one reply on a just-decided request, which harms nothing.
-        if found.status != crate::domain::TaskStatus::Requested || found.version != version {
-            return Err(MessageError::RequestChanged);
-        }
+        // The version is checked in the insert's transaction (`insert_request_reply`).
         let sent = self
-            .send_as_human(NewMessage {
-                to: Address::Task(task),
-                subject: None,
-                body,
-                importance: Importance::Normal,
-                reply_to: None,
-            })
+            .send_inner(
+                &Actor::Human,
+                NewMessage {
+                    to: Address::Task(task),
+                    subject: None,
+                    body,
+                    importance: Importance::Normal,
+                    reply_to: None,
+                },
+                Vec::new(),
+                Insert::RequestAt(version),
+            )
             .await?;
         if let (Some(requester), Some(wake)) = (found.created_by.ids().0, &self.wake)
             && let Err(e) = wake.wake_agent(requester, WakeTrigger::HumanReply).await

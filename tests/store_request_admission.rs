@@ -308,3 +308,42 @@ store_matrix!(concurrent_requests_stop_at_the_pending_cap, |store: Arc<
         assert_eq!(requested_in(&store, target_id).await, 20, "round {round}");
     }
 });
+
+store_matrix!(a_request_reply_needs_the_version_read, |store: Arc<
+    dyn Store,
+>| async move {
+    let clock = TestClock::new(T0);
+    let a = agent(&store, &clock, "github.com/acme/a", "h").await;
+    let (task, out) = admit(&store, &a, "k", T0, admission(T0, 10, 20)).await;
+    assert_eq!(out, RequestInsert::Inserted);
+    let reply = || Message {
+        id: MessageId::new(),
+        project_id: Some(task.project_id),
+        from: Actor::Human,
+        to: Address::Task(task.id),
+        subject: None,
+        body: "which region?".into(),
+        importance: Importance::Normal,
+        task_id: Some(task.id),
+        reply_to: None,
+        created_at: T0,
+        kind: MessageKind::Message,
+        options: Vec::new(),
+    };
+    let thread = store.task_thread(task.id).await.unwrap().len();
+    assert!(
+        store
+            .insert_request_reply(&reply(), task.version + 1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(store.task_thread(task.id).await.unwrap().len(), thread);
+    let stored = store
+        .insert_request_reply(&reply(), task.version)
+        .await
+        .unwrap()
+        .expect("pending at the version read");
+    assert_eq!(store.task_thread(task.id).await.unwrap().len(), thread + 1);
+    assert_eq!(stored.body, "which region?");
+});

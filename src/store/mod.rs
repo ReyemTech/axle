@@ -2141,6 +2141,15 @@ pub trait Store: Send + Sync {
     /// transaction that locks the task (on Postgres the task row, across replicas; SQLite's
     /// write lock), so concurrent calls insert it once. `None` when it was already there.
     async fn insert_message_once(&self, message: &Message) -> StoreResult<Option<Message>>;
+    /// Inserts `message` (the human's reply in a work request's thread) only while its task
+    /// is still a `requested` task at `version`: the check and the insert are one
+    /// transaction holding the task (the row lock on Postgres, SQLite's write lock). `None`:
+    /// the request changed, nothing was written.
+    async fn insert_request_reply(
+        &self,
+        message: &Message,
+        version: i64,
+    ) -> StoreResult<Option<Message>>;
     /// Inserts a free pusher announcement only while its follow-up remains unheld.
     async fn insert_free_pusher_note(
         &self,
