@@ -12,6 +12,10 @@
 //!   `AXL_SESSION` may never reach the bridge; the bridge and hooks instead read the Codex
 //!   process's own arguments (the nearest `codex` ancestor). The bridge then registers only
 //!   when the run actually calls an Axle tool, and the hooks stay silent.
+//!
+//! A **fleet run** (`axl node`, plan `2026-12-21-fleets-2-run-queue-and-node.md` §9.4) is an
+//! agent session even under `codex exec`: [`fleet_run`] tells it by `AXL_FLEET_RUN`, or by the
+//! `axl-fleet` profile on the Codex command line.
 
 use std::path::Path;
 
@@ -100,6 +104,56 @@ pub fn codex_one_shot(argv: &[String]) -> Option<&str> {
         return matches!(arg.as_str(), "exec" | "e" | "review").then_some(arg.as_str());
     }
     None
+}
+
+/// Whether this Codex command line runs with the fleet profile (`-p axl-fleet`,
+/// `--profile axl-fleet` or `--profile=axl-fleet`), anywhere in its arguments.
+pub fn codex_fleet_profile(argv: &[String]) -> bool {
+    let Some(args) = codex_args(argv) else {
+        return false;
+    };
+    let profile = crate::shared::fleet::CODEX_PROFILE;
+    args.windows(2)
+        .any(|w| matches!(w[0].as_str(), "-p" | "--profile") && w[1] == profile)
+        || args
+            .iter()
+            .any(|a| a.strip_prefix("--profile=") == Some(profile))
+}
+
+/// Whether this is a fleet run: `AXL_FLEET_RUN` (`fleet_env`) is set, or the Codex command
+/// line (`codex_argv`, when there is a Codex ancestor) names the fleet profile.
+pub fn fleet_run(fleet_env: Option<&str>, codex_argv: Option<&[String]>) -> bool {
+    fleet_env.is_some_and(|v| !v.trim().is_empty()) || codex_argv.is_some_and(codex_fleet_profile)
+}
+
+/// The nearest Codex process among this process's ancestors (starting at `start`, at most
+/// `ANCESTOR_DEPTH` deep): its arguments. `None` when there is none or they cannot be read.
+pub fn codex_ancestor_args(start: u32) -> Option<Vec<String>> {
+    let mut pid = start;
+    for _ in 0..ANCESTOR_DEPTH {
+        if pid <= 1 {
+            return None;
+        }
+        let argv = process_args(pid)?;
+        if codex_args(&argv).is_some() {
+            return Some(argv);
+        }
+        pid = parent_of(pid)?;
+    }
+    None
+}
+
+/// The one-shot subcommand of the nearest Codex ancestor (as [`one_shot_codex_ancestor`]),
+/// unless this is a fleet run ([`fleet_run`]): a fleet run is a session, not a one-shot run.
+pub fn one_shot_unless_fleet(start: u32, fleet_env: Option<&str>) -> Option<String> {
+    if fleet_env.is_some_and(|v| !v.trim().is_empty()) {
+        return None;
+    }
+    let argv = codex_ancestor_args(start)?;
+    if fleet_run(None, Some(&argv)) {
+        return None;
+    }
+    codex_one_shot(&argv).map(str::to_string)
 }
 
 /// The nearest Codex process among this process's ancestors (starting at `start`, at most
@@ -261,6 +315,28 @@ mod tests {
         for (args, want) in cases {
             assert_eq!(codex_one_shot(&argv(args)), *want, "{args:?}");
         }
+    }
+
+    #[test]
+    fn fleet_runs_by_env_or_codex_profile() {
+        assert!(fleet_run(Some("0193-run"), None));
+        assert!(!fleet_run(Some("  "), None));
+        assert!(!fleet_run(None, None));
+        for (args, want) in [
+            (
+                &["codex", "exec", "--json", "-p", "axl-fleet", "go"][..],
+                true,
+            ),
+            (&["codex", "--profile", "axl-fleet", "exec", "go"][..], true),
+            (&["codex", "exec", "--profile=axl-fleet", "go"][..], true),
+            (&["codex", "exec", "-p", "other", "go"][..], false),
+            (&["codex", "exec", "axl-fleet"][..], false),
+            (&["claude", "-p", "axl-fleet"][..], false),
+        ] {
+            assert_eq!(fleet_run(None, Some(&argv(args))), want, "{args:?}");
+        }
+        // A fleet run is never one-shot, whatever its ancestors.
+        assert_eq!(one_shot_unless_fleet(std::process::id(), Some("run")), None);
     }
 
     #[test]

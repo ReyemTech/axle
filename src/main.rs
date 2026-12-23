@@ -233,12 +233,22 @@ enum Command {
         /// full uninstall puts it back too)
         #[arg(long, conflicts_with_all = ["harness", "service", "purge", "revoke", "git_guard"])]
         statusline: bool,
+        /// On a fleet node: do not wait for its active runs to finish before removing the
+        /// node service (a full uninstall drains the node and waits by default)
+        #[arg(long, conflicts_with_all = ["harness", "git_guard", "statusline"])]
+        force: bool,
     },
     /// Forget this machine's token (optionally revoking it on the server)
     Logout {
         /// Also revoke the token on the server
         #[arg(long)]
         revoke: bool,
+    },
+    /// Run this machine as an Axle fleet node: enroll it, then take queued runs and work each
+    /// with Claude Code or Codex
+    Node {
+        #[command(subcommand)]
+        command: axle::cli::node::NodeCommand,
     },
     /// Run the server in the background: a launchd agent (macOS) or systemd user unit (Linux)
     Service {
@@ -622,21 +632,47 @@ enum ServiceCommand {
     /// Install the service and start it (also at login)
     Install {
         /// Port to listen on (default 7420, or the one saved by an earlier install)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "node")]
         port: Option<u16>,
+        /// The fleet node daemon's unit (`axl node run`) instead of the server's
+        #[arg(long)]
+        node: bool,
     },
     /// Stop and remove the service; the database is kept
     Uninstall {
         /// Also delete ~/.axl/axl.db
-        #[arg(long)]
+        #[arg(long, conflicts_with = "node")]
         purge: bool,
+        /// The fleet node daemon's unit instead of the server's
+        #[arg(long)]
+        node: bool,
     },
-    Start,
-    Stop,
-    Restart,
-    Status,
-    /// Print the end of ~/.axl/logs/axl.log
-    Logs,
+    Start {
+        /// The fleet node daemon's unit instead of the server's
+        #[arg(long)]
+        node: bool,
+    },
+    Stop {
+        /// The fleet node daemon's unit instead of the server's
+        #[arg(long)]
+        node: bool,
+    },
+    Restart {
+        /// The fleet node daemon's unit instead of the server's
+        #[arg(long)]
+        node: bool,
+    },
+    Status {
+        /// The fleet node daemon's unit instead of the server's
+        #[arg(long)]
+        node: bool,
+    },
+    /// Print the end of ~/.axl/logs/axl.log (with --node, ~/.axl/logs/node.log)
+    Logs {
+        /// The fleet node daemon's log instead of the server's
+        #[arg(long)]
+        node: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -974,12 +1010,19 @@ async fn main() -> ExitCode {
             revoke,
             git_guard,
             statusline,
+            force,
         } => {
             if git_guard {
                 return uninstall_git_guard();
             }
             if statusline {
                 return uninstall_statusline();
+            }
+            if harness.is_empty()
+                && let Err(e) = uninstall_node(force).await
+            {
+                eprintln!("axl: {e}");
+                return ExitCode::FAILURE;
             }
             return uninstall(axle::cli::UninstallArgs {
                 harness,
@@ -993,6 +1036,17 @@ async fn main() -> ExitCode {
         Command::Upgrade { yes, no_install } => return upgrade(yes, no_install).await,
         Command::Logout { revoke } => logout(revoke).await,
         Command::Service { command } => service(command),
+        Command::Node { command } => {
+            let home = match home_dir() {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!("axl: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let code = axle::cli::node::run(&home, command).await;
+            return ExitCode::from(u8::try_from(code).unwrap_or(1));
+        }
         #[cfg(feature = "server")]
         Command::Migrate => migrate().await,
         Command::Man { out } => man(&out),
@@ -2056,6 +2110,21 @@ async fn uninstall(args: axle::cli::UninstallArgs) -> ExitCode {
     }
 }
 
+/// A full `axl uninstall` on a fleet node: drain it, wait for its runs (unless `force`), and
+/// remove the node unit and the Codex fleet profile.
+async fn uninstall_node(force: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let home = home_dir()?;
+    let ctl = axle::daemon::platform_unit(
+        std::env::consts::OS,
+        &home,
+        Box::new(axle::daemon::SystemRunner),
+        axle::daemon::UnitKind::Node,
+    )
+    .ok();
+    axle::node::uninstall(&home, ctl.as_deref(), force, &mut std::io::stdout()).await?;
+    Ok(())
+}
+
 async fn logout(revoke: bool) -> CliResult {
     axle::cli::logout(&home_dir()?, revoke, &mut std::io::stdout()).await?;
     Ok(())
@@ -2063,14 +2132,23 @@ async fn logout(revoke: bool) -> CliResult {
 
 fn service(command: ServiceCommand) -> CliResult {
     use axle::cli::ServiceAction;
-    let action = match command {
-        ServiceCommand::Install { port } => ServiceAction::Install { port },
-        ServiceCommand::Uninstall { purge } => ServiceAction::Uninstall { purge },
-        ServiceCommand::Start => ServiceAction::Start,
-        ServiceCommand::Stop => ServiceAction::Stop,
-        ServiceCommand::Restart => ServiceAction::Restart,
-        ServiceCommand::Status => ServiceAction::Status,
-        ServiceCommand::Logs => ServiceAction::Logs,
+    let unit = |node: bool| {
+        if node {
+            axle::daemon::UnitKind::Node
+        } else {
+            axle::daemon::UnitKind::Server
+        }
+    };
+    let (kind, action) = match command {
+        ServiceCommand::Install { port, node } => (unit(node), ServiceAction::Install { port }),
+        ServiceCommand::Uninstall { purge, node } => {
+            (unit(node), ServiceAction::Uninstall { purge })
+        }
+        ServiceCommand::Start { node } => (unit(node), ServiceAction::Start),
+        ServiceCommand::Stop { node } => (unit(node), ServiceAction::Stop),
+        ServiceCommand::Restart { node } => (unit(node), ServiceAction::Restart),
+        ServiceCommand::Status { node } => (unit(node), ServiceAction::Status),
+        ServiceCommand::Logs { node } => (unit(node), ServiceAction::Logs),
     };
     let exe = std::env::current_exe()?;
     let axl = axle::install::axl_path(&exe, std::env::var_os("PATH").as_deref());
@@ -2079,6 +2157,7 @@ fn service(command: ServiceCommand) -> CliResult {
         &axl,
         std::env::consts::OS,
         Box::new(axle::daemon::SystemRunner),
+        kind,
         action,
         &mut std::io::stdout(),
     )

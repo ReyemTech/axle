@@ -97,6 +97,7 @@ fn spec(home: &Path) -> UnitSpec {
         axl: PathBuf::from("/opt/homebrew/bin/axl"),
         home: home.to_path_buf(),
         port: free_port(),
+        ..UnitSpec::default()
     }
 }
 
@@ -120,6 +121,7 @@ fn default_spec(home: &str) -> UnitSpec {
         axl: PathBuf::from("/opt/homebrew/bin/axl"),
         home: PathBuf::from(home),
         port: 7420,
+        ..UnitSpec::default()
     }
 }
 
@@ -412,6 +414,7 @@ fn uninstall_keeps_db_unless_purge() {
             Path::new("/opt/homebrew/bin/axl"),
             "linux",
             Box::new(Recorder::default()),
+            axle::daemon::UnitKind::Server,
             ServiceAction::Uninstall { purge },
             &mut out,
         )
@@ -508,4 +511,97 @@ fn purge_leaves_other_files_alike_axl_db_bak() {
     axle::daemon::purge_db(&dir).unwrap();
     assert!(!dir.db_path().exists());
     assert!(dir.root.join("axl.db.bak").exists());
+}
+
+#[test]
+fn node_unit_runs_axl_node_run_with_the_installing_path() {
+    use axle::daemon::{UnitKind, plist_path_for, unit_path_for};
+    let spec = UnitSpec::node(
+        PathBuf::from("/opt/homebrew/bin/axl"),
+        PathBuf::from("/Users/tester"),
+        Some("/opt/homebrew/bin:/usr/bin:/bin".into()),
+    );
+    let plist = launchd_plist(&spec);
+    assert!(
+        plist.contains("<string>com.reyemtech.axle.node</string>"),
+        "{plist}"
+    );
+    assert!(
+        plist.contains(
+            "<string>/opt/homebrew/bin/axl</string>\n    <string>node</string>\n    <string>run</string>\n"
+        ),
+        "{plist}"
+    );
+    assert!(
+        plist.contains("<key>PATH</key>\n    <string>/opt/homebrew/bin:/usr/bin:/bin</string>")
+    );
+    assert!(!plist.contains("DATABASE_URL"), "{plist}");
+    assert!(
+        plist.contains("/Users/tester/.axl/logs/node.log"),
+        "{plist}"
+    );
+    let unit = systemd_unit(&spec);
+    assert!(unit.contains("Description=Axle fleet node\n"), "{unit}");
+    assert!(
+        unit.contains("ExecStart=/opt/homebrew/bin/axl node run\n"),
+        "{unit}"
+    );
+    assert!(unit.contains("Environment=\"PATH=/opt/homebrew/bin:/usr/bin:/bin\"\n"));
+    assert!(!unit.contains("AXL_BIND"), "{unit}");
+    // Its own files, beside the server's.
+    let home = Path::new("/Users/tester");
+    assert!(plist_path_for(home, UnitKind::Node).ends_with("com.reyemtech.axle.node.plist"));
+    assert!(unit_path_for(home, UnitKind::Node).ends_with("axle-node.service"));
+    assert_eq!(plist_path_for(home, UnitKind::Server), plist_path(home));
+}
+
+#[test]
+fn service_install_node_writes_the_node_unit_only_on_an_enrolled_machine() {
+    let home = TempHome::new();
+    let run = |action: ServiceAction| {
+        let rec = Recorder::default();
+        let mut out = Vec::new();
+        let r = service(
+            home.path(),
+            Path::new("/opt/homebrew/bin/axl"),
+            "linux",
+            Box::new(rec.clone()),
+            axle::daemon::UnitKind::Node,
+            action,
+            &mut out,
+        );
+        (
+            r.map_err(|e| e.to_string()),
+            rec.calls(),
+            String::from_utf8(out).unwrap(),
+        )
+    };
+    let (r, _, _) = run(ServiceAction::Install { port: None });
+    assert!(r.unwrap_err().contains("axl node enroll"));
+    axle::node::config::NodeConfig::new("https://axle.example", "mini")
+        .save(home.path())
+        .unwrap();
+    let (r, calls, text) = run(ServiceAction::Install { port: None });
+    r.unwrap();
+    assert!(text.contains("node service installed"), "{text}");
+    let unit = axle::daemon::unit_path_for(home.path(), axle::daemon::UnitKind::Node);
+    assert!(unit.is_file());
+    assert!(
+        !unit_path(home.path()).exists(),
+        "the server unit is untouched"
+    );
+    let enable: Vec<String> = [
+        "systemctl",
+        "--user",
+        "enable",
+        "--now",
+        "axle-node.service",
+    ]
+    .map(String::from)
+    .to_vec();
+    assert!(calls.contains(&enable), "{calls:?}");
+    let (r, _, text) = run(ServiceAction::Uninstall { purge: false });
+    r.unwrap();
+    assert!(text.contains("node service removed"), "{text}");
+    assert!(!unit.exists());
 }

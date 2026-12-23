@@ -77,6 +77,8 @@ mod install_openhands;
 mod install_refresh;
 #[path = "../install_script.rs"]
 mod install_script;
+#[path = "../node_exec.rs"]
+mod node_exec;
 #[path = "../statusline.rs"]
 mod statusline;
 #[path = "../watch.rs"]

@@ -59,7 +59,9 @@ pub const SECTIONS: &[Section] = &[
     },
     Section {
         heading: "Run a server",
-        commands: &["serve", "service", "server", "host", "migrate", "db"],
+        commands: &[
+            "serve", "service", "server", "host", "node", "migrate", "db",
+        ],
         layout: Layout::Rows,
     },
     Section {

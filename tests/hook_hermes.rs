@@ -401,6 +401,7 @@ fn maps_each_hermes_session_to_a_private_stable_axle_session_file() {
         scope: None,
         harness_session: None,
         workspace: Some("/tmp/repo".into()),
+        fleet_run: None,
     };
     let (path, first) = stable_session(&home, "hermes-session-1", info.clone()).unwrap();
     let (again_path, again) = stable_session(&home, "hermes-session-1", info).unwrap();

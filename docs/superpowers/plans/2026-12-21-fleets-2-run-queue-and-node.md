@@ -174,6 +174,69 @@ sqlite3 $d/axl.db 'select harness, count(*) from usage_records join sessions on 
 | `gh` resolved through `PATH` | S6/S8 | Also export `GH_TOKEN` at spawn (token refresh then needs the shim anyway, so the plan fails loudly in the run log). |
 | Usage collected by hooks | S10 | Executor flush (9.6). |
 
+### 1.4 Spike results (2026-12-23, macOS, Claude Code 2.1.351, codex-cli 0.179.0)
+
+Run against a scratch `axl serve` (0.3.4, SQLite, `127.0.0.1:7499`) with a scratch token. Two
+deviations from 1.2: no GitHub spike repository (the clone's `origin` was a local bare repo, so
+`gh pr create` and the credential helper were not exercised), and S7's network check was
+`git ls-remote https://github.com/ReyemTech/axle HEAD`. Harnesses ran in a daemon-like
+environment (`env -i` plus the run env) and, after the first S5 run, detached from the
+coordinating session's process tree (reparented to launchd), as under `axl node`.
+
+| Step | Result | Evidence |
+|---|---|---|
+| S1 | pass | `2.1.351 (Claude Code)`, `codex-cli 0.179.0`. |
+| S2 | pass | Logged in: both probes exit 0. Empty `CLAUDE_CONFIG_DIR` / `CODEX_HOME`: exit 1. |
+| S3 | pass | Exact failure output recorded in `tests/fixtures/fleet/` (below). All four exit 1. |
+| S4 | pass | Scratch server ready in 1 s, token created, local origin cloned. |
+| S5 | pass, two corrections | Agent `…/spike.f1/claude-code`, one `axle` MCP server (`source: dynamic`), sessions on the scratch server, `permissionMode: auto`. **The last line is not the result**: a plugin's `{"type":"system","subtype":"ui_status"}` follows it. Without `--verbose`: exit 1, `--output-format=stream-json requires --verbose`. `acceptEdits` + `--allowedTools "Bash(git:*) …"`: `whoami` was denied, so MCP tools need `mcp__axle__*` in the allow list. |
+| S5 (f) | pass | With the 9.3 `settings.json`: a write outside `allowWrite` failed (`Operation not permitted`), `curl https://example.com` failed (`CONNECT tunnel failed, response 403`), and a write in the run dir and `git ls-remote https://github.com/…` worked. Nothing prompted. The sandbox blocks SSH, cloud and GnuPG credential reads by default, so a clone must use HTTPS. |
+| S6 | partial | The push to origin worked, with the machine's git identity and no trailer. The gh shim was found through `PATH`: the model's `gh --version` and the PostToolUse hook's `gh pr view` both reached it. Credential helper: **not verified, needs a GitHub repo**. |
+| S7 | pass (a, c, d); (b) not observable | `-p axl-fleet` merges `env_vars` into the base `[mcp_servers.axle]` (also visible without tokens: `codex -p axl-fleet mcp get axle --json`). `whoami` returned `…/spike.f1/codex` from the scratch server. `git ls-remote` exited 0 in `workspace-write` with `network_access = true`. `last.txt` held the final message. No hook reached the server (one-shot `codex exec`; nothing reads `AXL_FLEET_RUN` yet). |
+| S8 | fail for `sandboxed` | `workspace-write` keeps `<-C dir>/.git` read-only: `git switch -c` was denied by the sandbox. The user's `approval_policy = "on-request"` with `approvals_reviewer = "auto_review"` escalated it, and the command then ran **outside** the sandbox. `gh` was **not** found through `PATH`: Codex runs `/bin/zsh -lc`, and the login shell's profile put `/opt/homebrew/bin` before the shim. A token-free check (`codex sandbox -P :workspace`) showed that a clone's `.git` is writable when the writable root is the clone's parent. |
+| S9 | pass | `setsid` (via perl; macOS has no `setsid` binary), then `kill -TERM -<pgid>` mid-run: claude and its `axl bridge` were in the group, and nothing survived. |
+| S10 | Claude yes, Codex no | `usage_records`: 13 for `claude-code`, 0 for `codex`. |
+
+Spend: Claude `total_cost_usd` about $1.16 in total over S5, S5 repeats and S6 (notional on a Max
+subscription; the killed S9 run is not counted). Codex: S7 103k input (76k cached) and 290 output tokens; S8 150k
+input (117k cached) and 697 output tokens.
+
+**Decisions (the 1.3 rows):**
+
+| Question | Decided |
+|---|---|
+| Auth-error patterns | From the fixtures. Claude: the assistant event's `"error":"authentication_failed"`, and the result texts `Not logged in · Please run /login` and `Invalid API key · Fix external API key` (`is_error: true`, exit 1). Codex: ``Not logged in. Run `codex login` `` (stderr), `auth error: 401`, `invalid_api_key`, and a final `{"type":"turn.failed"}`. Never a bare `401 Unauthorized` or `authentication required`: the axl hook prints `axle server answered 401 Unauthorized` into Claude's stream, and Codex logs other MCP servers' `authentication required` on stderr. |
+| `--verbose` | Required (verified). |
+| Plugin MCP under `--strict-mcp-config` | Suppressed (verified). The plugin's hooks still run. |
+| Hooks under `claude -p` | Fire (verified: the Stop hook reported the turn, and hooks posted usage). |
+| Claude `sandboxed` (Q4) | Applies under `claude -p` (verified). Ship the profile. |
+| Codex profile merge and `env_vars` | Works (verified). Keep `-p axl-fleet`. |
+| Codex hooks see the run env | Not observable yet. Default: hooks detect the run from the Codex argv (`-p axl-fleet`), with `AXL_FLEET_RUN` as a second signal. |
+| Network in the Codex sandbox | Works (verified). New blocker: `.git` is read-only and escalations run unsandboxed (S8). Default until a follow-up spike passes: Codex is offered only with `full`, and the Fleet page says so. Candidate fix to spike: `approval_policy = "never"` in the profile, plus `-C <run dir>` with the clone a subdirectory. |
+| `gh` through `PATH` | Claude: yes. Codex: no. Default: export `GH_TOKEN` at spawn for every run, and keep the shim for Claude and for token refresh. Not tested: Codex `allow_login_shell = false`. |
+| Usage by hooks | Claude: yes. Codex: no. The executor flushes Codex usage (9.6). |
+
+**`shared::fleet::MIN_VERSIONS` (intended):** `claude-code` 2.1.351, `codex` 0.179.0, the versions
+this spike ran. This replaces 9.3's 2.1.259 floor.
+
+**Other findings for PR 2:**
+
+- `axl hook` from a binary newer than the install manifest's `installed_by` runs `install
+  --refresh` in process and rewrites every harness config on the machine to point at itself
+  (the spike hit this once with a worktree build and restored the configs from the `.axl-backup`
+  copies). The executor and the run's `mcp.json` must use the installed `axl`, the same one
+  that wrote the manifest, never a second binary.
+- A SessionStart hook resolves its session by process ancestry. In the one run started inside
+  an interactive session, it found that session's bridge file, because the run's own bridge had
+  not started yet. It then posted to that session's server with the run token, which answered
+  401. Under `axl node` no ancestor has a session file. Even so, a hook that sees
+  `AXL_FLEET_RUN` must take the server from `AXL_SERVER_URL` and never fall back to an
+  ancestor's file.
+- Both harnesses need stdin closed (`/dev/null`). Claude `-p` otherwise waits 3 s and warns.
+  `codex exec` prints `Reading additional input from stdin`.
+- Codex loads the user's whole config: every other `[mcp_servers.*]` starts too, along with
+  their errors on stderr, and `~/.codex/hooks.json` loads beside `config.toml`.
+
 ## 2. Data model and migrations
 
 **One migration pair**, all additive, in PR 1: `migrations/{sqlite,postgres}/<YYYYMMDDHHMM>_fleet.sql`
@@ -595,18 +658,29 @@ The spec's fixed prompt, built by the server, plus "This is a follow-up run: <re
 "A previous run pushed `<branch>`; continue from it" when they apply. Passed as the last
 argv element (`claude -p <prompt>`, `codex exec … <prompt>`): it holds no secret.
 
-### 9.3 Command lines (`local` credentials; spike confirms)
+### 9.3 Command lines (`local` credentials; spike results in 1.4)
 
-| Harness | `sandboxed` (default) | `full` (opt-in per node) | Summary | Assumed until spike |
+| Harness | `sandboxed` (default) | `full` (opt-in per node) | Summary | Spike (1.4) |
 |---|---|---|---|---|
-| Claude Code | `claude -p <prompt> --output-format stream-json --verbose --mcp-config <cfg>/mcp.json --strict-mcp-config --permission-mode auto --permission-prompts none --settings <cfg>/settings.json --add-dir <run dir> -n run-<short>` (Q4; `settings.json` below) | same with `--dangerously-skip-permissions` instead of the two permission flags and no sandbox block | last `{"type":"result"}` line's `result` | `auto` headless; sandbox applies under `-p`; plugin MCP suppressed; `--verbose` needed |
-| Codex | `codex exec --json -C <clone> --add-dir <run dir> -s workspace-write -p axl-fleet -o <tmp>/last.txt <prompt>` | `--dangerously-bypass-approvals-and-sandbox` instead of `-s` | `<tmp>/last.txt` | profile merges `env_vars`; sandbox network on via the profile |
+| Claude Code | `claude -p <prompt> --output-format stream-json --verbose --mcp-config <cfg>/mcp.json --strict-mcp-config --permission-mode auto --permission-prompts none --settings <cfg>/settings.json --add-dir <run dir> -n run-<short>` (Q4; `settings.json` below) | same with `--dangerously-skip-permissions` instead of the two permission flags and no sandbox block | the **last line whose `type` is `result`**: its `result`, plus `is_error` (a plugin's `system` line can follow it) | verified: `auto` works headless, the sandbox applies under `-p`, the plugin MCP is suppressed, and `--verbose` is required |
+| Codex | **not offered** until a follow-up spike passes. Candidate: `codex exec --json -C <run dir> --add-dir <run dir> -s workspace-write -p axl-fleet -o <tmp>/last.txt <prompt>`, with the clone a subdirectory of `<run dir>` and the profile pinning `approval_policy = "never"` | `codex exec --json -C <clone> --add-dir <run dir> --dangerously-bypass-approvals-and-sandbox -p axl-fleet -o <tmp>/last.txt <prompt>`: the only Codex profile in PR 2, and the Fleet page says so | `<tmp>/last.txt` | verified: the profile merges `env_vars` and network works in the sandbox. Failed: `-C <clone>` keeps `.git` read-only, and the user's `on-request` approvals escalate out of the sandbox |
 
-`<cfg>/mcp.json` names the absolute `axl` path and `["bridge","--harness","claude-code"]`;
+Both harnesses start with stdin on `/dev/null`. Every run exports `GH_TOKEN` (the per-run App
+token): under Codex the `PATH` shim loses to the login shell's `PATH` (S8). The shim stays for
+Claude and for refreshing the token.
+
+`<cfg>/mcp.json` names the absolute path of the **installed** `axl` (the one that wrote
+`~/.axl/install-manifest.json`; see 1.4) and `["bridge","--harness","claude-code"]`;
 no secret is written to it (the env carries the token).
 
-**Claude Code `sandboxed` profile (owner decision Q4).** Needs Claude Code 2.1.259 or newer
-(`shared::fleet::MIN_VERSIONS`, set in PR 1). `<cfg>/settings.json`:
+Under `acceptEdits` the allow list must include `mcp__axle__*` (S5). The default profile uses
+`auto`, which needs no allow list.
+
+**Claude Code `sandboxed` profile (owner decision Q4).** Verified under `claude -p` with Claude
+Code 2.1.351, which is `shared::fleet::MIN_VERSIONS` for `claude-code` (the spike's version,
+replacing the earlier 2.1.259 floor; `codex` is 0.179.0). The sandbox blocks credential reads
+such as `~/.ssh` by default, so the clone uses HTTPS with the credential helper.
+`<cfg>/settings.json`:
 
 ```json
 {
@@ -623,7 +697,8 @@ no secret is written to it (the env carries the token).
 }
 ```
 
-The spike (S5 f) confirms the sandbox applies under `claude -p` before PR 2 ships the profile.
+The spike (S5 f) confirmed that the sandbox applies under `claude -p`: a write outside
+`allowWrite` and a fetch to a domain not in `allowedDomains` were both denied without a prompt.
 
 ### 9.4 Environment and session mode
 
@@ -652,16 +727,17 @@ Two signals, both cheap and token-free:
    `auth_failed = true`.
 2. **Patterns.** If the probe still says signed in (a revoked refresh token can look valid
    locally), match the last 64 KiB of output against `shared::fleet::AUTH_PATTERNS[harness]`,
-   filled from the spike's S3 fixtures.
+   filled from the spike's S3 fixtures (`tests/fixtures/fleet/`; the patterns are listed in 1.4).
 
 `auth_failed` marks the node's harness `needs_login`; the daemon stops offering it and
 re-probes every 5 min, offering it again when the probe passes.
 
 ### 9.6 Usage
 
-Hooks post usage under the run token as for any session. If S10 shows a harness's hooks do
-not run headless, `exec-run` calls `usage::collect` for the session's transcript with the run
-token before wiping, as the `SessionEnd` hook does. No `fleet_run_usage` table in phase 2:
+Hooks post usage under the run token as for any session. S10 showed that this works for Claude
+Code but posts nothing for Codex (`codex exec` hooks are silent). So for Codex runs, `exec-run`
+calls `usage::collect` for the session's transcript with the run token before wiping, as the
+`SessionEnd` hook does. No `fleet_run_usage` table in phase 2:
 usage rolls up per session and task as today.
 
 ### 9.7 Commit and PR identity

@@ -1,0 +1,35 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-node 1  axl 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-node \- Run this machine as an Axle fleet node: enroll it, then take queued runs and work each with Claude Code or Codex
+.SH SYNOPSIS
+\fBaxl node\fR <\fIcommand\fR>
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Run this machine as an Axle fleet node: enroll it, then take queued runs and work each with Claude Code or Codex
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH SUBCOMMANDS
+.TP
+\fBaxl\-node\-enroll\fR(1)
+Enroll this machine as a fleet node with a one\-time code from the Fleet page; writes ~/.axl/node.toml and ~/.axl/node\-token (0600)
+.TP
+\fBaxl\-node\-run\fR(1)
+Run the node daemon in the foreground (what `axl service install \-\-node` runs): take queued runs and start Claude Code or Codex on each
+.TP
+\fBaxl\-node\-status\fR(1)
+Show the node's settings and what the daemon last reported
+.TP
+\fBaxl\-node\-drain\fR(1)
+Take no new runs; running ones finish
+.TP
+\fBaxl\-node\-undrain\fR(1)
+Take runs again after `axl node drain`

@@ -36,6 +36,7 @@ pub mod latest_release;
 pub mod mcp;
 #[cfg(feature = "server")]
 pub mod metrics;
+pub mod node;
 #[cfg(feature = "server")]
 pub mod schedule;
 #[cfg(feature = "server")]

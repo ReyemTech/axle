@@ -17,6 +17,7 @@ pub mod host;
 pub mod install;
 pub mod login;
 pub mod move_cmd;
+pub mod node;
 pub mod opencode;
 pub mod prompt;
 pub mod registry;

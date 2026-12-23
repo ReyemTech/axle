@@ -771,9 +771,12 @@ pub async fn run(
         return Output::default();
     }
     if harness == Harness::Codex
-        // SAFETY: getppid has no preconditions and cannot fail.
-        && crate::session_mode::one_shot_codex_ancestor(unsafe { libc::getppid() } as u32)
-            .is_some()
+        && crate::session_mode::one_shot_unless_fleet(
+            // SAFETY: getppid has no preconditions and cannot fail.
+            unsafe { libc::getppid() } as u32,
+            env(crate::shared::fleet::RUN_ENV).as_deref(),
+        )
+        .is_some()
     {
         return Output::default();
     }
@@ -1988,7 +1991,13 @@ async fn upgrade_notices(
     // The refresh starts no process and touches only local files, so it is awaited whole
     // (never left running when the hook exits); only the network checks are under the
     // budget.
+    // Never in a fleet run: its hook may be a different axl than the one that installed the
+    // machine's configs, and a refresh would point every harness config at it.
+    let fleet = env(crate::shared::fleet::RUN_ENV).is_some_and(|v| !v.trim().is_empty());
     let refresh = async {
+        if fleet {
+            return false;
+        }
         tokio::task::spawn_blocking(move || upgrade::refresh_after_upgrade(&refresh_home, path_env))
             .await
             .unwrap_or(false)
@@ -3983,6 +3992,7 @@ pub fn antigravity_watch_text(command: &str) -> String {
 }
 
 fn find_by_ancestry(home: &Path, harness: Harness) -> Option<(u32, SessionInfo)> {
+    let fleet = FleetRun::from_env(&|k| std::env::var(k).ok());
     // SAFETY: getppid has no preconditions and cannot fail.
     let mut pid = unsafe { libc::getppid() } as u32;
     for _ in 0..ANCESTOR_DEPTH {
@@ -3993,11 +4003,48 @@ fn find_by_ancestry(home: &Path, harness: Harness) -> Option<(u32, SessionInfo)>
             && let Ok(info) = serde_json::from_slice::<SessionInfo>(&bytes)
             && harness.owns(&info.harness)
         {
-            return Some((pid, info));
+            // A fleet run's hook takes only its own run's session file, on the run's server;
+            // an ancestor session's file (another server, another token) is never used.
+            return match &fleet {
+                None => Some((pid, info)),
+                Some(f) => f.accept(info).map(|info| (pid, info)),
+            };
         }
         pid = parent_of(pid)?;
     }
     None
+}
+
+/// A fleet run's identity, from its harness environment (`AXL_FLEET_RUN`, `AXL_SERVER_URL`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetRun {
+    pub run: String,
+    /// `None` when `AXL_SERVER_URL` is unset: then no session file is accepted.
+    pub server_url: Option<String>,
+}
+
+impl FleetRun {
+    /// `None` outside a fleet run.
+    pub fn from_env(env: &dyn Fn(&str) -> Option<String>) -> Option<Self> {
+        let run = env(crate::shared::fleet::RUN_ENV)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())?;
+        let server_url = env("AXL_SERVER_URL")
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty());
+        Some(Self { run, server_url })
+    }
+
+    /// `info` when it is this run's own session file, with its server taken from
+    /// `AXL_SERVER_URL`; `None` for any other session's file.
+    pub fn accept(&self, mut info: SessionInfo) -> Option<SessionInfo> {
+        let server = self.server_url.clone()?;
+        if info.fleet_run.as_deref() != Some(self.run.as_str()) {
+            return None;
+        }
+        info.server_url = server;
+        Some(info)
+    }
 }
 
 fn parent_of(pid: u32) -> Option<u32> {

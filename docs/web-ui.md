@@ -1352,10 +1352,8 @@ clones the repository and works the task; the button opens the run's page. When 
 still holds the task the button reads **Run follow-up**. When it cannot run, the button is
 off and says why in words: "Local projects cannot run on a fleet: a node clones the
 repository from GitHub.", "Already running on macmini.", "Already queued for the fleet.",
-"An agent holds this task: it runs on the fleet once released.", "No node offers Claude
-Code or Codex: connect one on the Fleet page.", or, while this release has no `axl node`,
-"No node can be connected yet: connecting one needs the axl node command, which arrives in
-a later release." Below it the task's runs, newest first, each
+"An agent holds this task: it runs on the fleet once released.", or "No node offers Claude
+Code or Codex: connect one on the Fleet page." Below it the task's runs, newest first, each
 with its status, outcome, node, harness and age, and **Cancel run…** on a live one.
 
 - **Priority** (until the task is done or cancelled): pick urgent, high, normal or low and
@@ -1813,11 +1811,10 @@ terminal, the runs queued and running on them, and the last 50 runs that ended. 
 - **Queued and running** and **Recent runs**: each run's short id (`run-1a2b3c4d`, a link to
   its page), task, status and outcome in words, node, harness, and when it was queued and
   ended. The page refreshes itself every 10 seconds.
-- **Connect a node**: connecting a node needs the `axl node` command, which arrives in a
-  later release; until then the panel says so and mints no code. With it, you name the node
-  (letters, digits, dots, dashes or underscores) and **Create node code**: the code is shown
-  once, works once and expires in 15 minutes, with the two commands to run on the node,
-  `axl node enroll --code … --name … --server …`, then `axl service install --node`.
+- **Connect a node**: name the node (letters, digits, dots, dashes or underscores) and
+  **Create node code**. The code is shown once, works once and expires in 15 minutes, with
+  the two commands to run on the node: `axl node enroll --code … --name … --server …`, then
+  `axl service install --node` (see [Fleets](fleets.md)).
 
 Without `AXL_SECRET_KEY` a banner says "Runs use each machine's own GitHub credentials: set
 AXL_SECRET_KEY to give runs short-lived App tokens" (see [configuration](configuration.md)).

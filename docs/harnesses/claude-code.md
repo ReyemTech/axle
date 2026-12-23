@@ -565,6 +565,16 @@ This machine coordinates with other agents through the `axle` MCP tools.
 - When Axle says axl is outdated, ask the user whether to upgrade; only after a yes, run `axl upgrade --yes` (nothing else), then ask them to restart the session.
 ```
 
+## Fleet runs
+
+On a [fleet node](../fleets.md), `axl node` starts Claude Code headless for each run:
+`claude -p <prompt> --output-format stream-json --verbose --mcp-config <run>/cfg/mcp.json
+--strict-mcp-config`, with `--permission-mode auto --permission-prompts none` and a sandbox
+(`--settings`) on a `sandboxed` node, or `--dangerously-skip-permissions` on a `full` one.
+Only the Axle server runs as an MCP server, started by the node's own `axl`; the run's hooks
+post usage as in any session. Claude Code 2.1.351 or newer; the machine's own login
+(`claude auth login`).
+
 ## Troubleshooting
 
 See [troubleshooting](../troubleshooting.md), in particular

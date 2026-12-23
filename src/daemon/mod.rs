@@ -1,5 +1,5 @@
-//! Running `axl serve` as a per-user background service: a launchd agent on macOS, a
-//! systemd user unit on Linux. Every command goes through a [`Runner`], so tests record
+//! Running `axl serve` (or the fleet node daemon, `axl node run`) as a per-user background
+//! service: a launchd agent on macOS, a systemd user unit on Linux. Every command goes through a [`Runner`], so tests record
 //! what would run instead of touching the real service manager.
 
 pub mod launchd;
@@ -12,12 +12,63 @@ use std::process::{Command, Output};
 
 use crate::client::{AxlDir, ClientError, load_config, save_config};
 
-pub use launchd::{Launchd, launchd_plist, plist_path};
-pub use systemd::{Systemd, systemd_unit, unit_path};
+pub use launchd::{Launchd, launchd_plist, plist_path, plist_path_for};
+pub use systemd::{Systemd, systemd_unit, unit_path, unit_path_for};
 
 pub const DEFAULT_PORT: u16 = 7420;
 pub const LABEL: &str = "com.reyemtech.axle";
 pub const UNIT_NAME: &str = "axle.service";
+pub const NODE_LABEL: &str = "com.reyemtech.axle.node";
+pub const NODE_UNIT_NAME: &str = "axle-node.service";
+
+/// Which unit: the server (`axl serve`) or the fleet node daemon (`axl node run`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UnitKind {
+    #[default]
+    Server,
+    Node,
+}
+
+impl UnitKind {
+    /// The launchd label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Server => LABEL,
+            Self::Node => NODE_LABEL,
+        }
+    }
+
+    /// The systemd unit file name.
+    pub fn unit_name(self) -> &'static str {
+        match self {
+            Self::Server => UNIT_NAME,
+            Self::Node => NODE_UNIT_NAME,
+        }
+    }
+
+    /// The arguments after `axl`.
+    pub fn args(self) -> &'static [&'static str] {
+        match self {
+            Self::Server => &["serve"],
+            Self::Node => &["node", "run"],
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Server => "Axle coordination server",
+            Self::Node => "Axle fleet node",
+        }
+    }
+
+    /// The log file name under `~/.axl/logs`.
+    pub fn log_name(self) -> &'static str {
+        match self {
+            Self::Server => "axl.log",
+            Self::Node => "node.log",
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
@@ -41,27 +92,48 @@ pub enum ServiceState {
 }
 
 /// Everything a unit file needs.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct UnitSpec {
     pub axl: PathBuf,
     pub home: PathBuf,
     pub port: u16,
+    pub kind: UnitKind,
+    /// The node unit's `PATH` (the installing shell's), so the daemon finds `claude`,
+    /// `codex`, `git` and `gh`; launchd and systemd start units with a bare one.
+    pub path: Option<String>,
 }
 
 impl UnitSpec {
+    /// The fleet node unit for `axl` under `home`, with `path` as its `PATH`.
+    pub fn node(axl: PathBuf, home: PathBuf, path: Option<String>) -> Self {
+        Self {
+            axl,
+            home,
+            kind: UnitKind::Node,
+            path,
+            ..Self::default()
+        }
+    }
+
     pub fn env(&self) -> Vec<(&'static str, String)> {
-        vec![
-            (
-                "DATABASE_URL",
-                format!("sqlite://{}/.axl/axl.db", self.home.display()),
-            ),
-            ("AXL_BIND", format!("127.0.0.1:{}", self.port)),
-            ("AXL_UI_AUTH", "auto".to_string()),
-        ]
+        match self.kind {
+            UnitKind::Server => vec![
+                (
+                    "DATABASE_URL",
+                    format!("sqlite://{}/.axl/axl.db", self.home.display()),
+                ),
+                ("AXL_BIND", format!("127.0.0.1:{}", self.port)),
+                ("AXL_UI_AUTH", "auto".to_string()),
+            ],
+            UnitKind::Node => self.path.iter().map(|p| ("PATH", p.clone())).collect(),
+        }
     }
 
     pub fn log_path(&self) -> PathBuf {
-        self.home.join(".axl").join("logs").join("axl.log")
+        self.home
+            .join(".axl")
+            .join("logs")
+            .join(self.kind.log_name())
     }
 }
 
@@ -123,9 +195,21 @@ pub fn platform_for(
     home: &Path,
     runner: Box<dyn Runner>,
 ) -> Result<Box<dyn ServiceControl>, NoServiceManager> {
+    platform_unit(os, home, runner, UnitKind::Server)
+}
+
+/// As [`platform_for`], for the unit `kind`.
+pub fn platform_unit(
+    os: &str,
+    home: &Path,
+    runner: Box<dyn Runner>,
+    kind: UnitKind,
+) -> Result<Box<dyn ServiceControl>, NoServiceManager> {
     match os {
-        "macos" => Ok(Box::new(Launchd::new(home, runner, uid()))),
-        "linux" if Systemd::available(runner.as_ref()) => Ok(Box::new(Systemd::new(home, runner))),
+        "macos" => Ok(Box::new(Launchd::new(home, runner, uid()).for_unit(kind))),
+        "linux" if Systemd::available(runner.as_ref()) => {
+            Ok(Box::new(Systemd::new(home, runner).for_unit(kind)))
+        }
         _ => Err(NoServiceManager {
             home: home.to_path_buf(),
             port: DEFAULT_PORT,
@@ -164,6 +248,17 @@ pub fn install_unit(
     ctl.install(spec)?;
     save_port(dir, spec.port)?;
     Ok(())
+}
+
+/// Installs and starts the node unit: no port (the node daemon listens on none).
+pub fn install_node_unit(
+    ctl: &dyn ServiceControl,
+    dir: &AxlDir,
+    spec: &UnitSpec,
+) -> Result<(), DaemonError> {
+    dir.ensure()?;
+    std::fs::create_dir_all(dir.logs_dir())?;
+    ctl.install(spec)
 }
 
 /// Load-modify-save, so a server URL the user chose for a remote server survives.

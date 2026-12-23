@@ -1,0 +1,28 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-node-enroll 1  axl 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-node\-enroll \- Enroll this machine as a fleet node with a one\-time code from the Fleet page; writes ~/.axl/node.toml and ~/.axl/node\-token (0600)
+.SH SYNOPSIS
+\fBaxl node enroll\fR \fB\-\-code\fR \fICODE\fR [\fB\-\-name\fR \fINAME\fR] [\fB\-\-server\fR \fIURL\fR]
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Enroll this machine as a fleet node with a one\-time code from the Fleet page; writes ~/.axl/node.toml and ~/.axl/node\-token (0600)
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-code\fR \fI<CODE>\fR
+The node code shown under Connect a node
+.TP
+\fB\-\-name\fR \fI<NAME>\fR
+The node\*(Aqs name (default: this machine\*(Aqs host name)
+.TP
+\fB\-\-server\fR \fI<URL>\fR
+The Axle server\*(Aqs URL (default: AXL_SERVER_URL, else this machine\*(Aqs current server)
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
