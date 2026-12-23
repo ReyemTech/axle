@@ -100,7 +100,7 @@ pub struct RecentWake {
     /// `resume`, `pick up` or `chain`.
     pub kind: &'static str,
     /// Why, in words.
-    pub why: &'static str,
+    pub why: String,
     pub at: Stamp,
 }
 
@@ -135,7 +135,7 @@ impl AutonomyView {
                     id: t.id.to_string(),
                     title: t.title,
                     kind,
-                    why,
+                    why: a.detail.clone().unwrap_or_else(|| why.into()),
                     at: Stamp::new(now, a.at),
                 }
             })

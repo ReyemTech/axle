@@ -402,6 +402,9 @@ is a `fix:` line with the one command that fixes it, and the last line sums up. 
 separated by a blank line, and a long value wraps to the terminal's width (100 columns when
 piped), its continuation lines indented to the value column:
 
+Wake decisions and their hold reasons are recorded by the server and shown with the wake
+history in the web UI; `axl status` reports the local wake channel and session state.
+
 ```text
 Axle status
 ───────────

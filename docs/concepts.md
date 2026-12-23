@@ -432,14 +432,19 @@ default, `shadow`, only records on the Engine page what Axle would do. See [auto
 
 ## Wake-ups
 
-Axle can start a turn in an idle session instead of waiting for it to poll. A session is
+Axle can start a turn in an idle session instead of waiting for it to poll. Every wake source
+uses the same admission decision, which sends, holds with a reason, or drops an expired or
+ineligible intent. Held intents are reconsidered on each wake tick; caps and routing
+heuristics can delay claimable work but do not permanently strand it. A session is
 **free** for new work when it is live, has reported `idle` for 5 seconds, holds no lease,
 can be woken (its harness reports a wake channel), is not already reserved, is eligible for
 the task and is not the agent that asked for it. A `claimed` or `planning` lease on the
 task's parent or the parent's parent does not count: a coordinator holding its parent is
 still free for that parent's own steps. Any other held lease makes it busy. This applies to
 the router (queue, release, unblock and autonomy placements); the new-task fan-out wakes
-sessions without this check.
+sessions without this check. The session that created a task remains eligible and is tried
+after other eligible sessions. Human Start now bypasses session wake caps; explicit autonomy
+off, paused wake-ups and quiet hours remain hard gates.
 
 When a sanctioned task needs a session, the router picks the free session whose harness
 account has the most subscription headroom (by its usable

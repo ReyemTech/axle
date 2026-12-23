@@ -484,23 +484,7 @@ impl WakeService {
             subscription: opts.allow.is_none() && !human_trigger(trigger),
             router: true,
         };
-        if self.store.server_settings().await?.wake_paused {
-            if !opts.quiet {
-                self.log(Attempt {
-                    trigger,
-                    task: Some(task.id),
-                    session: None,
-                    from: requester,
-                    outcome: WakeOutcome::Skipped,
-                    detail: Some("wake-ups paused".into()),
-                    at: now,
-                })
-                .await?;
-                self.mark_queued(task, &extra, &judge, Some("paused"), now)
-                    .await?;
-            }
-            return Ok(RouteOutcome::Paused);
-        }
+        let wake_paused = self.store.server_settings().await?.wake_paused;
         let quiet_hours = if opts.quiet {
             self.quiet_hours_hold(Some(task.project_id), trigger)
                 .await?
@@ -515,12 +499,58 @@ impl WakeService {
             )
             .await?
         };
-        if quiet_hours {
-            if !opts.quiet {
-                self.mark_queued(task, &extra, &judge, Some("quiet"), now)
+        let origin = decide::origin(trigger);
+        let autonomy_off = origin == decide::Origin::Autonomy
+            && crate::service::autonomy::Mode::parse(
+                crate::service::settings::effective(&*self.store, Some(task.project_id))
+                    .await?
+                    .autonomy()
+                    .mode,
+            ) == crate::service::autonomy::Mode::Off;
+        let decision = decide::decide(
+            decide::Intent {
+                trigger,
+                origin,
+                expires_at: None,
+            },
+            decide::Snapshot {
+                now,
+                wake_paused,
+                autonomy_off,
+                quiet_until: None,
+                quiet: quiet_hours,
+                session_cap_reached: false,
+                claimable_work: true,
+            },
+        );
+        if let decide::Decision::Hold { reason, .. } = decision {
+            if reason == "wake-ups paused" {
+                if !opts.quiet {
+                    self.log(Attempt {
+                        trigger,
+                        task: Some(task.id),
+                        session: None,
+                        from: requester,
+                        outcome: WakeOutcome::Skipped,
+                        detail: Some(reason.into()),
+                        at: now,
+                    })
                     .await?;
+                    self.mark_queued(task, &extra, &judge, Some("paused"), now)
+                        .await?;
+                }
+                return Ok(RouteOutcome::Paused);
             }
-            return Ok(RouteOutcome::Quiet);
+            if reason == "quiet hours" {
+                if !opts.quiet {
+                    self.mark_queued(task, &extra, &judge, Some("quiet"), now)
+                        .await?;
+                }
+                return Ok(RouteOutcome::Quiet);
+            }
+        }
+        if matches!(decision, decide::Decision::Drop { .. }) {
+            return Ok(RouteOutcome::Queued);
         }
         let idle_before = opts.idle_before.unwrap_or(now - IDLE_SETTLE);
         let candidates = self
@@ -564,11 +594,42 @@ impl WakeService {
                 candidates = kept.into_iter().map(|c| c.item).collect();
             }
         }
+        if dropped > 0 {
+            self.log(Attempt {
+                trigger,
+                task: Some(task.id),
+                session: None,
+                from: requester,
+                outcome: WakeOutcome::Skipped,
+                detail: Some("subscription_limit".into()),
+                at: now,
+            })
+            .await?;
+        }
         let ids: Vec<SessionId> = candidates.iter().map(|(_, s)| s.id).collect();
         let caps = self.caps_of(&ids, Some(task.id), now).await?;
         for (agent, session) in candidates {
             let c = caps.get(&session.id);
-            if cap_hold_of(c, true, trigger).is_some() || c.is_some_and(|c| c.task_gave_up > 0) {
+            let reason = if !human_trigger(trigger) {
+                cap_hold_of(c, true, trigger).map(|_| "session_cap")
+            } else {
+                None
+            }
+            .or_else(|| {
+                c.is_some_and(|c| c.task_gave_up > 0)
+                    .then_some("task_gave_up")
+            });
+            if let Some(reason) = reason {
+                self.log(Attempt {
+                    trigger,
+                    task: Some(task.id),
+                    session: Some(session.id),
+                    from: requester,
+                    outcome: WakeOutcome::Skipped,
+                    detail: Some(reason.into()),
+                    at: now,
+                })
+                .await?;
                 continue;
             }
             let reservation = Reservation {
@@ -1259,7 +1320,29 @@ impl WakeService {
         now: OffsetDateTime,
     ) -> StoreResult<Option<SessionId>> {
         let rows = self.store.pending_wakes(Some(session)).await?;
-        if rows.is_empty() || self.store.server_settings().await?.wake_paused {
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let paused = self.store.server_settings().await?.wake_paused;
+        if paused {
+            for row in &rows {
+                let _decision = decide::decide(
+                    decide::Intent {
+                        trigger: row.trigger,
+                        origin: decide::origin(row.trigger),
+                        expires_at: None,
+                    },
+                    decide::Snapshot {
+                        now,
+                        wake_paused: true,
+                        autonomy_off: false,
+                        quiet_until: None,
+                        quiet: false,
+                        session_cap_reached: false,
+                        claimable_work: true,
+                    },
+                );
+            }
             return Ok(None);
         }
         let mut due: Vec<(PendingWake, Option<Task>)> = Vec::new();
@@ -1306,9 +1389,26 @@ impl WakeService {
                     self.store.drop_pending_wake(session, Some(task_id)).await?;
                     continue;
                 }
-                if self
+                let quiet = self
                     .quiet_hours_hold(Some(task.project_id), row.trigger)
-                    .await?
+                    .await?;
+                let decision = decide::decide(
+                    decide::Intent {
+                        trigger: row.trigger,
+                        origin: decide::origin(row.trigger),
+                        expires_at: None,
+                    },
+                    decide::Snapshot {
+                        now,
+                        wake_paused: false,
+                        autonomy_off: false,
+                        quiet_until: None,
+                        quiet,
+                        session_cap_reached: false,
+                        claimable_work: true,
+                    },
+                );
+                if matches!(decision, decide::Decision::Hold { reason: "quiet hours", .. })
                     || self.task_gap(session, task.id, row.trigger, now).await?
                     // A new-task row read after the lock was taken (or a moved task): its
                     // stagger is decided only under its task's lock, on the next pass.
@@ -1346,7 +1446,30 @@ impl WakeService {
                         .and_then(|a| a.project_id),
                     None => None,
                 };
-                if self.quiet_hours_hold(home, row.trigger).await? {
+                let quiet = self.quiet_hours_hold(home, row.trigger).await?;
+                let decision = decide::decide(
+                    decide::Intent {
+                        trigger: row.trigger,
+                        origin: decide::origin(row.trigger),
+                        expires_at: None,
+                    },
+                    decide::Snapshot {
+                        now,
+                        wake_paused: false,
+                        autonomy_off: false,
+                        quiet_until: None,
+                        quiet,
+                        session_cap_reached: false,
+                        claimable_work: true,
+                    },
+                );
+                if matches!(
+                    decision,
+                    decide::Decision::Hold {
+                        reason: "quiet hours",
+                        ..
+                    }
+                ) {
                     continue;
                 }
                 // A peer's direct message counts against the same budgets as a peer's post,
@@ -2808,7 +2931,30 @@ impl WakeService {
         from: Option<AgentId>,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
-        if !self.store.server_settings().await?.wake_paused {
+        let paused = self.store.server_settings().await?.wake_paused;
+        let decision = decide::decide(
+            decide::Intent {
+                trigger,
+                origin: decide::origin(trigger),
+                expires_at: None,
+            },
+            decide::Snapshot {
+                now,
+                wake_paused: paused,
+                autonomy_off: false,
+                quiet_until: None,
+                quiet: false,
+                session_cap_reached: false,
+                claimable_work: true,
+            },
+        );
+        if !matches!(
+            decision,
+            decide::Decision::Hold {
+                reason: "wake-ups paused",
+                ..
+            }
+        ) {
             return Ok(false);
         }
         self.log(Attempt {
@@ -2852,7 +2998,30 @@ impl WakeService {
         from: Option<AgentId>,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
-        if !self.quiet_hours_hold(project, trigger).await? {
+        let quiet = self.quiet_hours_hold(project, trigger).await?;
+        let decision = decide::decide(
+            decide::Intent {
+                trigger,
+                origin: decide::origin(trigger),
+                expires_at: None,
+            },
+            decide::Snapshot {
+                now,
+                wake_paused: false,
+                autonomy_off: false,
+                quiet_until: None,
+                quiet,
+                session_cap_reached: false,
+                claimable_work: true,
+            },
+        );
+        if !matches!(
+            decision,
+            decide::Decision::Hold {
+                reason: "quiet hours",
+                ..
+            }
+        ) {
             return Ok(false);
         }
         self.log(Attempt {

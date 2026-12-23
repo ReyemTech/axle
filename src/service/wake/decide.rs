@@ -9,6 +9,20 @@ pub enum Origin {
     System,
     Peer,
 }
+pub fn origin(trigger: WakeTrigger) -> Origin {
+    if super::human_trigger(trigger) {
+        Origin::Human
+    } else if matches!(
+        trigger,
+        WakeTrigger::AutonomyResume | WakeTrigger::AutonomyPickup | WakeTrigger::AutonomyChain
+    ) {
+        Origin::Autonomy
+    } else if matches!(trigger, WakeTrigger::PeerPost | WakeTrigger::PeerMessage) {
+        Origin::Peer
+    } else {
+        Origin::System
+    }
+}
 #[derive(Debug, Clone, Copy)]
 pub struct Intent {
     pub trigger: WakeTrigger,
@@ -21,10 +35,11 @@ pub struct Snapshot {
     pub wake_paused: bool,
     pub autonomy_off: bool,
     pub quiet_until: Option<OffsetDateTime>,
+    pub quiet: bool,
     pub session_cap_reached: bool,
     pub claimable_work: bool,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
     Send,
     Hold {
@@ -47,7 +62,7 @@ pub fn decide(intent: Intent, snapshot: Snapshot) -> Decision {
             reason: "wake-ups paused",
         };
     }
-    if snapshot.quiet_until.is_some_and(|at| snapshot.now < at) {
+    if snapshot.quiet || snapshot.quiet_until.is_some_and(|at| snapshot.now < at) {
         return Decision::Hold {
             until: snapshot.quiet_until,
             reason: "quiet hours",
@@ -85,6 +100,7 @@ mod tests {
             wake_paused: false,
             autonomy_off: false,
             quiet_until: None,
+            quiet: false,
             session_cap_reached: false,
             claimable_work: true,
         }
@@ -157,6 +173,85 @@ mod tests {
                 s
             ),
             Decision::Send
+        );
+    }
+
+    #[test]
+    fn gates_are_covered_for_each_origin() {
+        for origin in [
+            Origin::Human,
+            Origin::Autonomy,
+            Origin::System,
+            Origin::Peer,
+        ] {
+            let intent = Intent {
+                trigger: WakeTrigger::Queue,
+                origin,
+                expires_at: None,
+            };
+            let mut paused = snap();
+            paused.wake_paused = true;
+            assert!(matches!(
+                decide(intent, paused),
+                Decision::Hold {
+                    reason: "wake-ups paused",
+                    ..
+                }
+            ));
+            let mut quiet = snap();
+            quiet.quiet = true;
+            assert!(matches!(
+                decide(intent, quiet),
+                Decision::Hold {
+                    reason: "quiet hours",
+                    ..
+                }
+            ));
+            let mut capped = snap();
+            capped.session_cap_reached = true;
+            assert_eq!(
+                decide(intent, capped),
+                if origin == Origin::Human {
+                    Decision::Send
+                } else {
+                    Decision::Hold {
+                        until: None,
+                        reason: "session cap",
+                    }
+                }
+            );
+            let mut no_work = snap();
+            no_work.claimable_work = false;
+            assert!(matches!(
+                decide(intent, no_work),
+                Decision::Hold {
+                    reason: "no claimable work",
+                    ..
+                }
+            ));
+            let expired = Intent {
+                expires_at: Some(OffsetDateTime::UNIX_EPOCH),
+                ..intent
+            };
+            assert_eq!(
+                decide(expired, snap()),
+                Decision::Drop { reason: "expired" }
+            );
+        }
+        let mut off = snap();
+        off.autonomy_off = true;
+        assert_eq!(
+            decide(
+                Intent {
+                    trigger: WakeTrigger::AutonomyPickup,
+                    origin: Origin::Autonomy,
+                    expires_at: None
+                },
+                off
+            ),
+            Decision::Drop {
+                reason: "autonomy off"
+            }
         );
     }
 }

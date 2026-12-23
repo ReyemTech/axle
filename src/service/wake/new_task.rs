@@ -63,8 +63,8 @@ pub(super) fn next_line(id: TaskId, project: &str, plan_only: bool) -> String {
 impl WakeService {
     /// Announces `task`, just created, to the agents that may claim it
     /// (`work.wake_on_new_task`, on by default): every live, wakeable session eligible for it
-    /// (its project or one it spans, its host and harness filters), except `creator` (the
-    /// session that created it), staggered by subscription headroom: the first idle session
+    /// (its project or one it spans, its host and harness filters), with the creator session
+    /// ranked last, staggered by subscription headroom: the first idle session
     /// within its caps, most headroom first ([`capacity::rank`]), is woken now (`NewTask`, a
     /// task-less reservation); every other one gets a pending wake, held for [`RESERVATION`]
     /// ([`Self::staggered`]). With nobody woken now, a busy one, or one over its caps, gets a
@@ -117,9 +117,10 @@ impl WakeService {
             .lock_projects(project_ids.iter().copied().map(Some))
             .await?;
         let now = self.clock.now();
+        // The creator remains a fallback candidate; rank them last below.
         let exclude = Exclusion {
             agent: None,
-            sessions: creator.into_iter().collect(),
+            sessions: Vec::new(),
         };
         let judge = Judge {
             trigger,
@@ -130,15 +131,36 @@ impl WakeService {
         // Paused wake-ups and quiet hours announce nothing and log no attempt: no wake was
         // owed to anyone in particular, and the task waits for a pull as before. The task's
         // history says why (`not_routed`).
-        let held = if self.store.server_settings().await?.wake_paused {
-            Some("paused")
-        } else if self
+        let wake_paused = self.store.server_settings().await?.wake_paused;
+        let quiet = self
             .quiet_hours_hold(Some(task.project_id), trigger)
-            .await?
-        {
-            Some("quiet")
-        } else {
-            None
+            .await?;
+        let decision = super::decide::decide(
+            super::decide::Intent {
+                trigger,
+                origin: super::decide::Origin::System,
+                expires_at: None,
+            },
+            super::decide::Snapshot {
+                now,
+                wake_paused,
+                autonomy_off: false,
+                quiet_until: None,
+                quiet,
+                session_cap_reached: false,
+                claimable_work: true,
+            },
+        );
+        let held = match decision {
+            super::decide::Decision::Hold {
+                reason: "wake-ups paused",
+                ..
+            } => Some("paused"),
+            super::decide::Decision::Hold {
+                reason: "quiet hours",
+                ..
+            } => Some("quiet"),
+            _ => None,
         };
         if held.is_some() {
             let marks = self.routing_marks(task.id).await?;
@@ -152,8 +174,7 @@ impl WakeService {
             sessions.extend(self.store.list_sessions(Some(project)).await?);
         }
         sessions.retain(|(agent, session)| {
-            Some(session.id) != creator
-                && session.last_heartbeat_at >= live_since
+            session.last_heartbeat_at >= live_since
                 && session.wake_channel != WakeChannel::None
                 && eligible(task, &extra, &claimant(agent, session))
         });
@@ -171,6 +192,7 @@ impl WakeService {
             capacity::rank(&mut kept);
             sessions = kept.into_iter().map(|c| c.item).collect();
         }
+        sessions.sort_by_key(|(_, session)| Some(session.id) == creator);
         let ids: Vec<SessionId> = sessions.iter().map(|(_, s)| s.id).collect();
         let caps = self.caps_of(&ids, None, now).await?;
         // The pending wakes and the log rows are written together after the loop, one store

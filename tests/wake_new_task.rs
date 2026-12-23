@@ -447,7 +447,7 @@ store_matrix!(two_woken_sessions_race_and_one_wins, |store: Arc<
     assert_eq!((won, lost), (1, 1), "exactly one winner");
 });
 
-store_matrix!(the_creators_own_session_is_not_woken, |store: Arc<
+store_matrix!(the_creators_own_session_is_ranked_last, |store: Arc<
     dyn Store,
 >| async move {
     let env = Env::new(store);
@@ -466,7 +466,7 @@ store_matrix!(the_creators_own_session_is_not_woken, |store: Arc<
         )
         .await;
     assert_eq!(env.woken(&creator, WakeTrigger::NewTask).await, 0);
-    assert!(env.pending(&creator).await.is_empty());
+    assert_eq!(env.pending(&creator).await.len(), 1);
     assert_eq!(env.woken(&peer, WakeTrigger::NewTask).await, 1);
     assert_eq!(
         env.count(Count {
