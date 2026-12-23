@@ -467,7 +467,7 @@ impl SqliteStore {
                  OR EXISTS (SELECT 1 FROM sessions WHERE scope_id = ?1 AND wake_until <= ?2)
                  OR EXISTS (SELECT 1 FROM pending_wakes p WHERE p.scope_id = ?1
                              AND NOT EXISTS (SELECT 1 FROM effects_queue q
-                                              WHERE q.scope_id=p.scope_id AND q.id=p.effect_id
+                                              WHERE q.scope_id = ?1 AND q.scope_id=p.scope_id AND q.id=p.effect_id
                                                 AND q.kind='pending_wake' AND q.state='dead'))
                  OR EXISTS (SELECT 1 FROM tasks
                              WHERE scope_id = ?1 AND sanctioned = 1

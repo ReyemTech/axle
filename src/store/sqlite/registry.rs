@@ -616,9 +616,9 @@ impl SqliteStore {
             .bind(self.db.scope()).bind(ts::enc(now)).execute(&mut *tx).await?;
         sqlx::query("UPDATE effects_queue SET state='dead',lease_token=NULL,lease_until=NULL,updated_at=?2 WHERE scope_id=?1 AND kind='config_sync' AND state='leased' AND lease_until<=?2 AND attempts>=max_attempts")
             .bind(self.db.scope()).bind(ts::enc(now)).execute(&mut *tx).await?;
-        sqlx::query("UPDATE config_bindings SET sync_lease=NULL,sync_lease_until=NULL WHERE scope_id=?1 AND sync_lease_until<=?2 AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.scope_id=config_bindings.scope_id AND q.kind='config_sync' AND q.effect_key='binding' AND q.state='dead')")
+        sqlx::query("UPDATE config_bindings SET sync_lease=NULL,sync_lease_until=NULL WHERE scope_id=?1 AND sync_lease_until<=?2 AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.scope_id=?1 AND q.scope_id=config_bindings.scope_id AND q.kind='config_sync' AND q.effect_key='binding' AND q.state='dead')")
             .bind(self.db.scope()).bind(ts::enc(now)).execute(&mut *tx).await?;
-        let row = sqlx::query("UPDATE config_bindings SET sync_lease=?4,sync_lease_until=?2 WHERE scope_id = ?1 AND (sync_lease_until IS NULL OR sync_lease_until <= ?3) AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.scope_id=config_bindings.scope_id AND q.kind='config_sync' AND q.effect_key='binding' AND q.state IN ('pending','leased') AND q.next_attempt_at<=?3 AND (q.lease_until IS NULL OR q.lease_until<=?3) AND q.attempts<q.max_attempts)")
+        let row = sqlx::query("UPDATE config_bindings SET sync_lease=?4,sync_lease_until=?2 WHERE scope_id = ?1 AND (sync_lease_until IS NULL OR sync_lease_until <= ?3) AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.scope_id=?1 AND q.scope_id=config_bindings.scope_id AND q.kind='config_sync' AND q.effect_key='binding' AND q.state IN ('pending','leased') AND q.next_attempt_at<=?3 AND (q.lease_until IS NULL OR q.lease_until<=?3) AND q.attempts<q.max_attempts)")
             .bind(self.db.scope()).bind(ts::enc(until)).bind(ts::enc(now)).bind(token)
             .execute(&mut *tx).await?;
         let row = if row.rows_affected() > 0 {
@@ -710,7 +710,7 @@ impl SqliteStore {
             .fetch_all(&mut *self.db.read().await?).await?.iter().map(approval_of).collect()
     }
     pub(super) async fn event_sinks(&self) -> StoreResult<Vec<EventSink>> {
-        sqlx::query("SELECT e.project_id,e.registry_id,e.name,e.cursor_seq,e.failures,e.next_attempt_at,e.last_error,e.last_delivered_at,e.lease_holder,q.lease_token,e.lease_until,e.start_after,e.created_at,e.updated_at FROM event_sinks e LEFT JOIN effects_queue q ON q.scope_id=e.scope_id AND q.kind='event_sink' AND q.effect_key=e.project_id || ':' || e.registry_id || ':' || e.name WHERE e.scope_id=?1 ORDER BY e.project_id,e.registry_id,e.name")
+        sqlx::query("SELECT e.project_id,e.registry_id,e.name,e.cursor_seq,e.failures,e.next_attempt_at,e.last_error,e.last_delivered_at,e.lease_holder,q.lease_token,e.lease_until,e.start_after,e.created_at,e.updated_at FROM event_sinks e LEFT JOIN effects_queue q ON q.scope_id=?1 AND q.scope_id=e.scope_id AND q.kind='event_sink' AND q.effect_key=e.project_id || ':' || e.registry_id || ':' || e.name WHERE e.scope_id=?1 ORDER BY e.project_id,e.registry_id,e.name")
             .bind(self.db.scope())
             .fetch_all(&mut *self.db.read().await?).await?.iter().map(sink_of).collect()
     }
@@ -730,12 +730,12 @@ impl SqliteStore {
         // explicit approval written while the lease was active must still reopen this row.
         sqlx::query("UPDATE effects_queue SET state='dead',attempts=max_attempts,lease_token=NULL,lease_until=NULL,last_error_class=COALESCE(last_error_class,'lease_expired') WHERE scope_id=?1 AND kind='event_sink' AND effect_key=?2 AND state='leased' AND lease_until<=?3 AND attempts>=max_attempts")
             .bind(self.db.scope()).bind(&effect_key).bind(&now).execute(&mut *tx).await?;
-        sqlx::query("UPDATE event_sinks SET lease_holder=NULL,lease_until=NULL,updated_at=?4 WHERE scope_id=?1 AND project_id=?2 AND registry_id=?3 AND name=?5 AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.scope_id=event_sinks.scope_id AND q.kind='event_sink' AND q.effect_key=?6 AND q.state='dead')")
+        sqlx::query("UPDATE event_sinks SET lease_holder=NULL,lease_until=NULL,updated_at=?4 WHERE scope_id=?1 AND project_id=?2 AND registry_id=?3 AND name=?5 AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.scope_id=?1 AND q.scope_id=event_sinks.scope_id AND q.kind='event_sink' AND q.effect_key=?6 AND q.state='dead')")
             .bind(self.db.scope()).bind(x.project_id.to_string()).bind(x.registry_id.to_string()).bind(&now).bind(&x.name).bind(&effect_key).execute(&mut *tx).await?;
         // Reapproval is the only path that calls this for a stopped sink; it reopens the
         // shared dead letter at the same event cursor. Polling an enabled sink cannot bypass
         // the attempt cap after a worker crash because its approval predates the dead row.
-        let reopened = sqlx::query("UPDATE effects_queue SET state='pending',attempts=0,next_attempt_at=?3,last_error_class=NULL,updated_at=?3 WHERE scope_id=?1 AND kind='event_sink' AND effect_key=?2 AND state='dead' AND EXISTS (SELECT 1 FROM event_sinks e JOIN extension_approvals a ON a.scope_id=e.scope_id AND a.project_id=e.project_id AND a.registry_id=e.registry_id AND a.name=e.name WHERE e.scope_id=?1 AND e.project_id=?4 AND e.registry_id=?5 AND e.name=?6 AND a.state='enabled' AND a.updated_at>effects_queue.updated_at)")
+        let reopened = sqlx::query("UPDATE effects_queue SET state='pending',attempts=0,next_attempt_at=?3,last_error_class=NULL,updated_at=?3 WHERE scope_id=?1 AND kind='event_sink' AND effect_key=?2 AND state='dead' AND EXISTS (SELECT 1 FROM event_sinks e JOIN extension_approvals a ON a.scope_id=?1 AND a.scope_id=e.scope_id AND a.project_id=e.project_id AND a.registry_id=e.registry_id AND a.name=e.name WHERE e.scope_id=?1 AND e.project_id=?4 AND e.registry_id=?5 AND e.name=?6 AND a.state='enabled' AND a.updated_at>effects_queue.updated_at)")
             .bind(self.db.scope()).bind(&effect_key).bind(&now).bind(x.project_id.to_string()).bind(x.registry_id.to_string()).bind(&x.name).execute(&mut *tx).await?.rows_affected();
         if reopened > 0 {
             sqlx::query("UPDATE event_sinks SET failures=0,next_attempt_at=NULL,last_error=NULL,updated_at=?4 WHERE scope_id=?1 AND project_id=?2 AND registry_id=?3 AND name=?5")
@@ -756,7 +756,7 @@ impl SqliteStore {
                 "claimed event sink has no cursor row".into(),
             ));
         }
-        let row = sqlx::query("SELECT e.project_id,e.registry_id,e.name,e.cursor_seq,e.failures,e.next_attempt_at,e.last_error,e.last_delivered_at,e.lease_holder,q.lease_token,e.lease_until,e.start_after,e.created_at,e.updated_at FROM event_sinks e JOIN effects_queue q ON q.scope_id=e.scope_id AND q.kind='event_sink' AND q.effect_key=?5 WHERE e.scope_id=?1 AND e.project_id=?2 AND e.registry_id=?3 AND e.name=?4")
+        let row = sqlx::query("SELECT e.project_id,e.registry_id,e.name,e.cursor_seq,e.failures,e.next_attempt_at,e.last_error,e.last_delivered_at,e.lease_holder,q.lease_token,e.lease_until,e.start_after,e.created_at,e.updated_at FROM event_sinks e JOIN effects_queue q ON q.scope_id=?1 AND q.scope_id=e.scope_id AND q.kind='event_sink' AND q.effect_key=?5 WHERE e.scope_id=?1 AND e.project_id=?2 AND e.registry_id=?3 AND e.name=?4")
             .bind(self.db.scope()).bind(x.project_id.to_string()).bind(x.registry_id.to_string()).bind(&x.name).bind(&effect_key).fetch_optional(&mut *tx).await?;
         tx.commit().await?;
         row.map(|r| sink_of(&r)).transpose()

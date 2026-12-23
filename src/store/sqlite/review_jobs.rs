@@ -155,12 +155,12 @@ impl SqliteStore {
                 SET state = 'leased', lease_token = ?2, lease_holder = ?3, lease_until = ?4,
                     attempts = CASE WHEN state = 'failed' THEN 1 ELSE attempts + 1 END, updated_at = ?5
               WHERE scope_id = ?1
-                AND (state = 'queued' OR (state = 'leased' AND lease_until < ?5) OR (state = 'failed' AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.scope_id=review_jobs.scope_id AND q.id=review_jobs.id AND q.kind='review_job' AND q.state='pending' AND q.attempts=0)))
+                AND (state = 'queued' OR (state = 'leased' AND lease_until < ?5) OR (state = 'failed' AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.scope_id=?1 AND q.scope_id=review_jobs.scope_id AND q.id=review_jobs.id AND q.kind='review_job' AND q.state='pending' AND q.attempts=0)))
                 AND id = (
                     SELECT j.id FROM review_jobs j
                      WHERE j.scope_id = ?1
-                       AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.scope_id=j.scope_id AND q.id=j.id AND q.kind='review_job' AND q.state IN ('pending','leased') AND q.next_attempt_at<=?5 AND (q.lease_until IS NULL OR q.lease_until<=?5) AND q.attempts<q.max_attempts)
-                       AND (j.state = 'queued' OR (j.state = 'leased' AND j.lease_until < ?5) OR (j.state = 'failed' AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.scope_id=j.scope_id AND q.id=j.id AND q.kind='review_job' AND q.state='pending' AND q.attempts=0)))
+                       AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.scope_id=?1 AND q.scope_id=j.scope_id AND q.id=j.id AND q.kind='review_job' AND q.state IN ('pending','leased') AND q.next_attempt_at<=?5 AND (q.lease_until IS NULL OR q.lease_until<=?5) AND q.attempts<q.max_attempts)
+                       AND (j.state = 'queued' OR (j.state = 'leased' AND j.lease_until < ?5) OR (j.state = 'failed' AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.scope_id=?1 AND q.scope_id=j.scope_id AND q.id=j.id AND q.kind='review_job' AND q.state='pending' AND q.attempts=0)))
                        AND (j.exclude_agent IS NULL OR (
                             (?6 IS NULL OR (?6 <> j.exclude_agent AND ?6 <> COALESCE(
                                 (SELECT a.merged_into FROM agents a
