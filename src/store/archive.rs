@@ -89,6 +89,7 @@ impl TableSpec {
 macro_rules! export {
     ($name:literal, key: [$($k:literal),*], order: $order:literal,
      deferred: [$($d:literal),*], identity: $identity:expr,
+     generated: [$($g:literal),*],
      columns: [$($c:literal => $t:ident),* $(,)?]) => {
         TableSpec {
             name: $name,
@@ -98,9 +99,15 @@ macro_rules! export {
                 order_by: $order,
                 deferred: &[$($d),*],
                 identity: $identity,
-                generated: &[],
+                generated: &[$($g),*],
             }),
         }
+    };
+    ($name:literal, key: [$($k:literal),*], order: $order:literal,
+     deferred: [$($d:literal),*], identity: $identity:expr,
+     columns: [$($c:literal => $t:ident),* $(,)?]) => {
+        export!($name, key: [$($k),*], order: $order, deferred: [$($d),*],
+            identity: $identity, generated: [], columns: [$($c => $t),*])
     };
 }
 
@@ -365,7 +372,7 @@ pub const TABLES: &[TableSpec] = &[
     ]),
     // Wakes deferred while their session was busy; sent once it is idle again.
     export!("pending_wakes", key: ["session_id", "task_id"], order: "session_id, task_id",
-        deferred: [], identity: None, columns: [
+        deferred: [], identity: None, generated: ["effect_id"], columns: [
         "session_id" => Uuid, "task_id" => Uuid, "trigger" => Text, "from_agent_id" => Uuid,
         "at" => Ts,
     ]),
@@ -671,6 +678,12 @@ pub const TABLES: &[TableSpec] = &[
         decision: Decision::Skipped(
             "queued and leased local reviews; the poller queues a job again for any head \
              still waiting on a review",
+        ),
+    },
+    TableSpec {
+        name: "effects_queue",
+        decision: Decision::Skipped(
+            "local retry leases are operational state; domain adapters recreate queued effects",
         ),
     },
     TableSpec {

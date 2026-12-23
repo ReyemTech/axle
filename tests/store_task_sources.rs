@@ -10,14 +10,235 @@ use axle::service::identity::{IdentityInput, IdentityService};
 use axle::service::task_sources::TaskSourceService;
 use axle::service::tasks::{Caller, NewTask, TaskService};
 use axle::store::{
-    ClaimRequest, Claimant, ExternalRef, ExternalRefDraft, LeaseUpdate, NewTaskSourceEffect,
-    StandingJobDraft, StandingJobWrite, Store, TaskSourceConfig, TaskSourceEffectClaim,
+    ClaimRequest, Claimant, EffectClaim, EffectRenewal, EffectSettlement, ExternalRef,
+    ExternalRefDraft, LeaseUpdate, NewQueuedEffect, NewTaskSourceEffect, StandingJobDraft,
+    StandingJobWrite, Store, StuckEffectsQuery, TaskSourceConfig, TaskSourceEffectClaim,
     TransitionRequest,
 };
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
 
 const NOW: OffsetDateTime = datetime!(2026-12-17 9:00 UTC);
+
+store_matrix!(effects_queue_deduplicates_stable_kind_key, |store: Arc<
+    dyn Store,
+>| async move {
+    let item = NewQueuedEffect {
+        id: uuid::Uuid::now_v7(),
+        kind: "task_source.accept".into(),
+        effect_key: "accept:task-1".into(),
+        payload_ref: "task-source-effect:abc".into(),
+        max_attempts: 8,
+        next_attempt_at: NOW,
+        created_at: NOW,
+    };
+    assert!(store.enqueue_effect(&item).await.unwrap());
+    let duplicate = NewQueuedEffect {
+        id: uuid::Uuid::now_v7(),
+        ..item
+    };
+    assert!(!store.enqueue_effect(&duplicate).await.unwrap());
+});
+
+store_matrix!(
+    effects_queue_fences_leases_and_dead_letters_at_limit,
+    |store: Arc<dyn Store>| async move {
+        let item = NewQueuedEffect {
+            id: uuid::Uuid::now_v7(),
+            kind: "test".into(),
+            effect_key: "fenced".into(),
+            payload_ref: "test:1".into(),
+            max_attempts: 2,
+            next_attempt_at: NOW,
+            created_at: NOW,
+        };
+        assert!(store.enqueue_effect(&item).await.unwrap());
+        let claim = |now| EffectClaim {
+            now,
+            lease: Duration::seconds(10),
+            limit: 10,
+        };
+        let first = store
+            .claim_effects(claim(NOW))
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(first.attempts, 1);
+        assert!(
+            store
+                .renew_effect(EffectRenewal {
+                    id: first.id,
+                    lease_token: first.lease_token.unwrap(),
+                    now: NOW + Duration::seconds(1),
+                    lease_until: NOW + Duration::seconds(15)
+                })
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .renew_effect(EffectRenewal {
+                    id: first.id,
+                    lease_token: uuid::Uuid::now_v7(),
+                    now: NOW + Duration::seconds(1),
+                    lease_until: NOW + Duration::seconds(16)
+                })
+                .await
+                .unwrap()
+        );
+        let stale = EffectSettlement {
+            id: first.id,
+            lease_token: uuid::Uuid::now_v7(),
+            now: NOW + Duration::seconds(1),
+            next_attempt_at: None,
+            error_class: None,
+        };
+        assert!(!store.settle_effect(&stale).await.unwrap());
+        let held = EffectSettlement {
+            id: first.id,
+            lease_token: first.lease_token.unwrap(),
+            now: NOW + Duration::seconds(2),
+            next_attempt_at: Some(NOW + Duration::seconds(5)),
+            error_class: None,
+        };
+        assert!(store.hold_effect(&held).await.unwrap());
+        let first = store
+            .claim_effects(claim(NOW + Duration::seconds(5)))
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(
+            first.attempts, 1,
+            "a hold must not consume the retry budget"
+        );
+        let retry = EffectSettlement {
+            id: first.id,
+            lease_token: first.lease_token.unwrap(),
+            now: NOW + Duration::seconds(6),
+            next_attempt_at: Some(NOW + Duration::seconds(10)),
+            error_class: Some("temporary".into()),
+        };
+        assert!(store.settle_effect(&retry).await.unwrap());
+        let second = store
+            .claim_effects(claim(NOW + Duration::seconds(10)))
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(second.attempts, 2);
+        let failed = EffectSettlement {
+            id: second.id,
+            lease_token: second.lease_token.unwrap(),
+            now: NOW + Duration::seconds(11),
+            next_attempt_at: Some(NOW + Duration::seconds(12)),
+            error_class: Some("temporary".into()),
+        };
+        assert!(store.settle_effect(&failed).await.unwrap());
+        assert!(
+            store
+                .claim_effects(claim(NOW + Duration::seconds(20)))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .retry_dead_effect(item.id, NOW + Duration::seconds(21))
+                .await
+                .unwrap()
+        );
+        let manual = store
+            .claim_effects(claim(NOW + Duration::seconds(21)))
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(manual.attempts, 1);
+        assert!(
+            store
+                .settle_effect(&EffectSettlement {
+                    id: manual.id,
+                    lease_token: manual.lease_token.unwrap(),
+                    now: NOW + Duration::seconds(22),
+                    next_attempt_at: None,
+                    error_class: None,
+                })
+                .await
+                .unwrap()
+        );
+        let abandoned = NewQueuedEffect {
+            id: uuid::Uuid::now_v7(),
+            effect_key: "expired-lease".into(),
+            ..item
+        };
+        assert!(store.enqueue_effect(&abandoned).await.unwrap());
+        let expired_owner = store
+            .claim_effects(claim(NOW + Duration::seconds(22)))
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let recovered = store
+            .claim_effects(claim(NOW + Duration::seconds(32)))
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(recovered.id, expired_owner.id);
+        assert_eq!(recovered.attempts, 2);
+        let old_completion = EffectSettlement {
+            id: expired_owner.id,
+            lease_token: expired_owner.lease_token.unwrap(),
+            now: NOW + Duration::seconds(33),
+            next_attempt_at: None,
+            error_class: None,
+        };
+        assert!(!store.settle_effect(&old_completion).await.unwrap());
+        let max_crash = NewQueuedEffect {
+            id: uuid::Uuid::now_v7(),
+            kind: "test".into(),
+            effect_key: "max-at-expiry".into(),
+            payload_ref: "test:2".into(),
+            max_attempts: 1,
+            next_attempt_at: NOW + Duration::seconds(40),
+            created_at: NOW,
+        };
+        assert!(store.enqueue_effect(&max_crash).await.unwrap());
+        let _last_attempt = store
+            .claim_effects(claim(NOW + Duration::seconds(40)))
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(
+            store
+                .claim_effects(claim(NOW + Duration::seconds(50)))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let stuck = store
+            .list_stuck_effects(StuckEffectsQuery {
+                now: NOW + Duration::seconds(50),
+                limit: 50,
+            })
+            .await
+            .unwrap();
+        assert!(
+            stuck
+                .iter()
+                .any(|effect| effect.id == max_crash.id && effect.state == "dead")
+        );
+        assert!(
+            store
+                .retry_dead_effect(max_crash.id, NOW + Duration::seconds(51))
+                .await
+                .unwrap()
+        );
+    }
+);
 
 async fn linked_task(store: &Arc<dyn Store>) -> (ProjectId, axle::domain::TaskId) {
     let clock = TestClock::new(NOW);
@@ -328,6 +549,7 @@ store_matrix!(
                 .retry_task_source_effect(
                     effect_id,
                     1,
+                    first[0].lease_token,
                     NOW + Duration::seconds(40),
                     "timeout:token secret",
                     NOW + Duration::seconds(30)
@@ -359,13 +581,23 @@ store_matrix!(
         assert_eq!(health.retry_at, Some(NOW + Duration::seconds(40)));
         assert!(
             store
-                .complete_task_source_effect(effect_id, 2, NOW + Duration::seconds(50))
+                .complete_task_source_effect(
+                    effect_id,
+                    2,
+                    second[0].lease_token,
+                    NOW + Duration::seconds(50)
+                )
                 .await
                 .unwrap()
         );
         assert!(
             !store
-                .complete_task_source_effect(effect_id, 1, NOW + Duration::seconds(50))
+                .complete_task_source_effect(
+                    effect_id,
+                    1,
+                    first[0].lease_token,
+                    NOW + Duration::seconds(50)
+                )
                 .await
                 .unwrap()
         );
@@ -413,10 +645,8 @@ store_matrix!(
             lease: Duration::seconds(20),
             limit: 1,
         };
-        assert_eq!(
-            store.claim_task_source_effects(claim(NOW)).await.unwrap()[0].attempts,
-            1
-        );
+        let first = store.claim_task_source_effects(claim(NOW)).await.unwrap();
+        assert_eq!(first[0].attempts, 1);
         let reclaimed = store
             .claim_task_source_effects(claim(NOW + Duration::seconds(20)))
             .await
@@ -425,16 +655,120 @@ store_matrix!(
         assert_eq!(reclaimed[0].attempts, 2);
         assert!(
             !store
-                .complete_task_source_effect(id, 1, NOW + Duration::seconds(21))
+                .complete_task_source_effect(
+                    id,
+                    1,
+                    first[0].lease_token,
+                    NOW + Duration::seconds(21)
+                )
                 .await
                 .unwrap()
         );
         assert!(
             store
-                .complete_task_source_effect(id, 2, NOW + Duration::seconds(21))
+                .complete_task_source_effect(
+                    id,
+                    2,
+                    reclaimed[0].lease_token,
+                    NOW + Duration::seconds(21)
+                )
                 .await
                 .unwrap()
         );
+    }
+);
+
+store_matrix!(
+    source_effect_retry_exhaustion_dead_letters_shared_queue_row,
+    |store: Arc<dyn Store>| async move {
+        let (project_id, task_id) = linked_task(&store).await;
+        store
+            .insert_external_ref(&ExternalRef {
+                source: "github".into(),
+                host: "github.com".into(),
+                external_id: "exhausted-issue".into(),
+                task_id,
+                project_id,
+                canonical_url: "https://github.com/owner/repo/issues/9".into(),
+                metadata_json: "{}".into(),
+                created_at: NOW,
+                updated_at: NOW,
+            })
+            .await
+            .unwrap();
+        let id = uuid::Uuid::now_v7();
+        store
+            .enqueue_task_source_effect(&NewTaskSourceEffect {
+                id,
+                source: "github".into(),
+                host: "github.com".into(),
+                external_id: "exhausted-issue".into(),
+                effect_key: "comment:exhausted".into(),
+                kind: "comment".into(),
+                payload_json: "{}".into(),
+                available_at: NOW,
+                created_at: NOW,
+            })
+            .await
+            .unwrap();
+
+        let mut now = NOW;
+        for attempt in 1..=8 {
+            let claimed = store
+                .claim_task_source_effects(TaskSourceEffectClaim {
+                    now,
+                    lease: Duration::seconds(10),
+                    limit: 1,
+                })
+                .await
+                .unwrap();
+            assert_eq!(claimed.len(), 1);
+            assert_eq!(claimed[0].attempts, attempt);
+            assert!(
+                store
+                    .retry_task_source_effect(
+                        id,
+                        attempt,
+                        claimed[0].lease_token,
+                        now + Duration::seconds(1),
+                        "timeout",
+                        now,
+                    )
+                    .await
+                    .unwrap()
+            );
+            now += Duration::seconds(1);
+        }
+        assert!(
+            store
+                .claim_task_source_effects(TaskSourceEffectClaim {
+                    now: now + Duration::minutes(1),
+                    lease: Duration::seconds(10),
+                    limit: 1,
+                })
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .task_source_effect_health(project_id, "github", "github.com")
+                .await
+                .unwrap()
+                .pending,
+            0
+        );
+        let dead = store
+            .list_stuck_effects(StuckEffectsQuery {
+                now: now + Duration::minutes(1),
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(dead.len(), 1);
+        assert_eq!(dead[0].id, id);
+        assert_eq!(dead[0].state, "dead");
+        assert_eq!(dead[0].attempts, 8);
     }
 );
 
@@ -801,7 +1135,7 @@ store_matrix!(
         assert_ne!(effects[0].effect_key, effects[1].effect_key);
         for effect in effects {
             store
-                .complete_task_source_effect(effect.id, effect.attempts, NOW)
+                .complete_task_source_effect(effect.id, effect.attempts, effect.lease_token, NOW)
                 .await
                 .unwrap();
         }
@@ -1010,7 +1344,12 @@ store_matrix!(
         assert_eq!(accepted[0].kind, "comment_accepted");
         assert!(
             store
-                .complete_task_source_effect(accepted[0].id, accepted[0].attempts, NOW)
+                .complete_task_source_effect(
+                    accepted[0].id,
+                    accepted[0].attempts,
+                    accepted[0].lease_token,
+                    NOW
+                )
                 .await
                 .unwrap()
         );

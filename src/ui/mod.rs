@@ -28,6 +28,7 @@ pub mod components;
 pub mod config_repo;
 pub mod connect;
 pub mod delivery;
+pub mod effects;
 mod engine;
 pub mod fleet;
 pub mod github_app;
@@ -941,6 +942,8 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/history", get(activity::history_redirect))
         .route("/ui/usage", get(usage::usage_page))
         .route("/ui/metrics", get(process_metrics::metrics_page))
+        .route("/ui/effects", get(effects::page))
+        .route("/ui/effects/{id}/retry", post(effects::retry_dead))
         .route("/ui/engine", get(engine::engine_page))
         .route("/ui/engine/health", get(engine::engine_page))
         .route("/ui/engine/health/panel", get(engine::health_panel))

@@ -423,12 +423,12 @@ timestamps, and drop an `X-Axle-Delivery` you have seen. No Axle token, forge cr
 **Order and retries.** Delivery is at least once and in order per sink. Axle keeps one cursor
 per sink over the event log, and a worker checks every 10 seconds. Any 2xx answer is a
 delivery; the answer's body is not read. A timeout, an unreachable host, another status, or a
-refusal by the egress guard is a failure: the event is retried first, after 1 minute, then
-2, 4, and so on up to an hour, and the events after it wait. Going over the 60 calls a minute
-limit is not a failure: the next pass goes on. Events are hints, as inside Axle: a sink that
-needs the truth reads the API.
+refusal by the egress guard is a failure: the event is retried first after 5 seconds, then
+10, 20, and so on up to 30 minutes, and the events after it wait. Going over the 60 calls a
+minute limit is not a failure: the next pass goes on. Events are hints, as inside Axle: a sink
+that needs the truth reads the API.
 
-**Switch-off and resume.** After 10 failures of the same event in a row (about four hours),
+**Switch-off and resume.** After 10 failures of the same event in a row (about 45 minutes),
 the approval is set to `stopped`, an `extension.stopped` audit row with outcome
 `sink_failed` is written, a *Needs you* card "Event sink stopped" appears, and nothing more is
 sent. Fix the receiver, then press **Approve again** on the Registry tab: delivery resumes from

@@ -33,6 +33,7 @@ formula carry man pages: `man axl` for the overview in the same sections, `man a
 | [`axl gemini`](#axl-gemini) | Start a Gemini CLI session with Axle setup |
 | [`axl db backup`](#axl-db-backup) | Write a consistent copy of a SQLite server's database to a file |
 | [`axl github`](#axl-github) | Connect the server to GitHub: create a GitHub App, store a token, see which credential serves each repository |
+| [`axl effects`](#axl-effects) | Inspect stuck and dead background effects, and requeue a dead effect |
 | [`axl move`](#moving-to-another-server) | Move all Axle data to another server |
 | [`axl serve`](#server-and-tokens) | Run the server in the foreground |
 | [`axl token`](#server-and-tokens) | Create, list and revoke tokens, and grant them scopes, by hand |
@@ -920,6 +921,23 @@ file is then opened and checked with `PRAGMA integrity_check`, and the command p
 size, SHA-256 and schema version (the highest migration it holds). A PostgreSQL server
 answers 501 and a PostgreSQL `DATABASE_URL` is refused: back those up with `pg_dump` as a
 superuser ([Postgres backups](deploy/backup.md#postgres)).
+
+## `axl effects`
+
+```sh
+axl effects list [--json] [--no-browser]
+axl effects retry <effect-id> [--json] [--no-browser]
+```
+
+Lists effects whose retry is due, whose lease expired, or that reached their attempt limit.
+Automatic retries use capped exponential backoff; attempt limits depend on the effect kind.
+Retry requeues eligible dead effects; the kind-specific handler rechecks current domain state
+before performing its side effect. A stopped event sink must be approved again in Registry.
+One-shot manual engine API sends are excluded because replaying their idempotency key must return
+the original result rather than repeat the action. Commands act as
+the owner using `AXL_ADMIN_SECRET` when set,
+otherwise a one-hour `effects` grant approved in the browser. The same list and retry action
+are available under **Engine → Effects** in the web UI.
 
 ## `axl github`
 

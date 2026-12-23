@@ -39,6 +39,7 @@ pub(super) const ENGINE_TABS: &[(&str, &str, &str)] = &[
     ("health", "Health", "/ui/engine"),
     ("activity", "Activity", "/ui/engine/activity"),
     ("registry", "Registry", "/ui/engine/registry"),
+    ("effects", "Effects", "/ui/effects"),
 ];
 
 const OUTCOMES: [ActionOutcome; 4] = [

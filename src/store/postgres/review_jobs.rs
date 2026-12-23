@@ -151,17 +151,20 @@ impl PostgresStore {
         lease_for: Duration,
     ) -> StoreResult<Option<ReviewJob>> {
         let mut tx = begin(&self.db).await?;
+        sqlx::query("UPDATE review_jobs j SET state='failed',lease_until=NULL,updated_at=$1 FROM effects_queue q WHERE q.id=j.id AND q.kind='review_job' AND q.state='leased' AND q.lease_until<=$1 AND q.attempts>=q.max_attempts AND j.state='leased'").bind(now).execute(&mut *tx).await?;
+        sqlx::query("UPDATE effects_queue SET state='dead',lease_token=NULL,lease_until=NULL,updated_at=$1 WHERE kind='review_job' AND state='leased' AND lease_until<=$1 AND attempts>=max_attempts").bind(now).execute(&mut *tx).await?;
         // One guarded statement: the subquery locks the oldest claimable job this claimer
         // may review, skipping rows another claimer holds, and the outer `WHERE` re-checks
         // claimability on the row it updates.
         let row = sqlx::query(concat!(
             "UPDATE review_jobs
                 SET state = 'leased', lease_token = $1, lease_holder = $2, lease_until = $3,
-                    attempts = attempts + 1, updated_at = $4
-              WHERE (state = 'queued' OR (state = 'leased' AND lease_until < $4))
+                    attempts = CASE WHEN state = 'failed' THEN 1 ELSE attempts + 1 END, updated_at = $4
+              WHERE (state = 'queued' OR (state = 'leased' AND lease_until < $4) OR (state = 'failed' AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.id=review_jobs.id AND q.kind='review_job' AND q.state='pending' AND q.attempts=0)))
                 AND id = (
                     SELECT j.id FROM review_jobs j
-                     WHERE (j.state = 'queued' OR (j.state = 'leased' AND j.lease_until < $4))
+                     WHERE (j.state = 'queued' OR (j.state = 'leased' AND j.lease_until < $4) OR (j.state = 'failed' AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.id=j.id AND q.kind='review_job' AND q.state='pending' AND q.attempts=0)))
+                       AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.id=j.id AND q.kind='review_job' AND q.state IN ('pending','leased') AND q.next_attempt_at<=$4 AND (q.lease_until IS NULL OR q.lease_until<=$4) AND q.attempts<q.max_attempts)
                        AND (j.exclude_agent IS NULL OR (
                             ($5::uuid IS NULL OR ($5 <> j.exclude_agent AND $5 <> COALESCE(
                                 (SELECT a.merged_into FROM agents a WHERE a.id = j.exclude_agent),
@@ -186,6 +189,17 @@ impl PostgresStore {
         .bind(claimer.agent.map(|a| a.as_uuid()))
         .fetch_optional(&mut *tx)
         .await?;
+        if let Some(row) = row.as_ref() {
+            let id: Uuid = row.try_get("id")?;
+            let token: Uuid = row.try_get("lease_token")?;
+            let attempts: i32 = row.try_get("attempts")?;
+            let synced = sqlx::query("UPDATE effects_queue SET state='leased',attempts=$2,lease_token=$3,lease_until=$4,updated_at=$5 WHERE id=$1 AND kind='review_job'").bind(id).bind(attempts).bind(token).bind(now+lease_for).bind(now).execute(&mut *tx).await?.rows_affected();
+            if synced != 1 {
+                return Err(StoreError::Corrupt(
+                    "review job queue row missing during claim".into(),
+                ));
+            }
+        }
         tx.commit().await?;
         row.as_ref().map(job_from).transpose()
     }
@@ -209,6 +223,14 @@ impl PostgresStore {
         .execute(&mut *tx)
         .await?
         .rows_affected();
+        if n == 1 {
+            let synced = sqlx::query("UPDATE effects_queue SET lease_until=$3,updated_at=$4 WHERE id=$1 AND kind='review_job' AND state='leased' AND lease_token=$2").bind(id).bind(lease_token).bind(now+lease_for).bind(now).execute(&mut *tx).await?.rows_affected();
+            if synced != 1 {
+                return Err(StoreError::Corrupt(
+                    "review job queue row missing during renewal".into(),
+                ));
+            }
+        }
         tx.commit().await?;
         Ok(n == 1)
     }
@@ -232,6 +254,14 @@ impl PostgresStore {
         .execute(&mut *tx)
         .await?
         .rows_affected();
+        if n == 1 {
+            let synced = sqlx::query("UPDATE effects_queue SET state='done',lease_token=NULL,lease_until=NULL,updated_at=$3 WHERE id=$1 AND kind='review_job' AND state='leased' AND lease_token=$2").bind(id).bind(lease_token).bind(now).execute(&mut *tx).await?.rows_affected();
+            if synced != 1 {
+                return Err(StoreError::Corrupt(
+                    "review job queue row missing during finish".into(),
+                ));
+            }
+        }
         tx.commit().await?;
         Ok(n == 1)
     }
@@ -247,7 +277,7 @@ impl PostgresStore {
         let n = sqlx::query(
             "UPDATE review_jobs SET state = 'cancelled', lease_until = NULL, updated_at = $4
               WHERE repo = $1 AND number = $2 AND head_sha <> $3
-                AND state IN ('queued', 'leased')",
+                AND state IN ('queued', 'leased', 'failed')",
         )
         .bind(repo)
         .bind(number)
@@ -256,6 +286,7 @@ impl PostgresStore {
         .execute(&mut *tx)
         .await?
         .rows_affected();
+        sqlx::query("UPDATE effects_queue q SET state='cancelled',lease_token=NULL,lease_until=NULL,updated_at=$1 FROM review_jobs j WHERE j.id=q.id AND q.kind='review_job' AND j.repo=$2 AND j.number=$3 AND j.head_sha<>$4 AND j.state='cancelled'").bind(now).bind(repo).bind(number).bind(current_head).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(n)
     }

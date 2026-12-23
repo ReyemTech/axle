@@ -1,6 +1,7 @@
 //! Session reservations for the wake queue.
 
 use time::OffsetDateTime;
+use uuid::Uuid;
 
 use crate::domain::{AgentId, SessionId, TaskId, WakeTrigger};
 
@@ -70,4 +71,38 @@ pub struct PendingWake {
     pub from: Option<AgentId>,
     /// When the newest trigger arrived.
     pub at: OffsetDateTime,
+}
+
+/// A pending wake claimed through its shared effects queue lease.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingWakeEffect {
+    pub wake: PendingWake,
+    pub effect_id: Uuid,
+    pub lease_token: Uuid,
+    pub lease_until: OffsetDateTime,
+    pub attempts: i64,
+    pub max_attempts: i64,
+}
+
+/// What to do with a claimed pending wake. Holds refund the claim attempt; retries charge it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingWakeEffectOutcome {
+    Complete,
+    Hold {
+        next_attempt_at: OffsetDateTime,
+    },
+    Retry {
+        next_attempt_at: OffsetDateTime,
+        error_class: String,
+    },
+}
+
+/// A settlement fenced by both the queue lease and the pending-wake generation timestamp.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingWakeEffectSettlement {
+    pub effect_id: Uuid,
+    pub lease_token: Uuid,
+    pub generation_at: OffsetDateTime,
+    pub now: OffsetDateTime,
+    pub outcome: PendingWakeEffectOutcome,
 }

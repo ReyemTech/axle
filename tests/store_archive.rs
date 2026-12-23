@@ -274,11 +274,45 @@ async fn round_trip(src: Arc<dyn Store>, src_raw: RawDb, dst: Arc<dyn Store>, ds
             .any(|(t, _)| t == "enrollments" || t == "github_cache")
     );
 
+    // The queue is local and not archived. A prior completed row with the same stable key
+    // must be reactivated when the imported domain wake is reconnected to it.
+    dst_raw
+        .execute(&format!(
+            "INSERT INTO effects_queue (id,kind,effect_key,payload_ref,state,attempts,max_attempts,\
+         next_attempt_at,created_at,updated_at) VALUES ('01900000-0000-7000-8000-000000000f91',\
+         'pending_wake','session:{S1}:task:{K1}','pending_wakes:{S1}:{K1}','done',4,8,{}, {}, {})",
+            ts(18),
+            ts(18),
+            ts(18)
+        ))
+        .await;
+
     let outcome = import(&*dst, &first, &plan(snapshot.outbox_seq))
         .await
         .unwrap();
     assert_eq!(outcome, ImportOutcome::Imported(snapshot.counts.clone()));
     assert_eq!(dst.archive_counts().await.unwrap(), snapshot.counts);
+    assert_eq!(
+        dst_raw
+            .count("SELECT COUNT(*) FROM pending_wakes WHERE effect_id IS NOT NULL")
+            .await,
+        1,
+        "imported deferred wakes must reconnect to the local effects queue"
+    );
+    assert_eq!(
+        dst_raw
+            .count("SELECT COUNT(*) FROM effects_queue WHERE kind = 'pending_wake'")
+            .await,
+        1,
+        "imported deferred wakes must recreate local scheduling rows"
+    );
+    assert_eq!(
+        dst_raw
+            .count("SELECT COUNT(*) FROM effects_queue WHERE kind = 'pending_wake' AND state = 'pending' AND attempts = 0")
+            .await,
+        1,
+        "an existing completed wake effect must be reactivated for the imported wake"
+    );
 
     // Exactly the same rows, ids, timestamps and history.
     let second = export(&*dst).await;
@@ -1062,7 +1096,7 @@ async fn check_backfill(raw: &RawDb) {
         ))
         .await
     };
-    assert_eq!(tables.len(), 45, "{tables:?}");
+    assert_eq!(tables.len(), 46, "{tables:?}");
     // Process observations start with the first poll under the new schema.
     assert!(tables.iter().any(|t| t == "process_observations"));
     assert_eq!(

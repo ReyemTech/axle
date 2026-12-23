@@ -214,6 +214,83 @@ async fn routes_need_owner() {
         .call("GET", "/v1/admin/info", Auth::Bearer(&github), None)
         .await;
     assert_eq!(status, 401);
+    let effects = grant(&s.state, GrantPurpose::Effects).await;
+    let (status, body) = s
+        .call("GET", "/v1/admin/effects", Auth::Bearer(&effects), None)
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body["effects"].is_array());
+    let (status, _) = s
+        .call("GET", "/v1/admin/info", Auth::Bearer(&effects), None)
+        .await;
+    assert_eq!(
+        status, 401,
+        "effects grant cannot export or inspect server info"
+    );
+}
+
+#[tokio::test]
+async fn effects_grant_can_retry_dead_effect_and_records_audit() {
+    let s = server().await;
+    let now = s.state.clock.now();
+    let effect = axle::store::NewQueuedEffect {
+        id: uuid::Uuid::now_v7(),
+        kind: "test.effect".into(),
+        effect_key: "test:retry".into(),
+        payload_ref: "test:payload".into(),
+        max_attempts: 1,
+        next_attempt_at: now,
+        created_at: now,
+    };
+    s.state.store.enqueue_effect(&effect).await.unwrap();
+    let claimed = s
+        .state
+        .store
+        .claim_effects(axle::store::EffectClaim {
+            now,
+            lease: time::Duration::seconds(10),
+            limit: 1,
+        })
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    s.state
+        .store
+        .settle_effect(&axle::store::EffectSettlement {
+            id: claimed.id,
+            lease_token: claimed.lease_token.unwrap(),
+            now: now + time::Duration::seconds(1),
+            next_attempt_at: Some(now + time::Duration::seconds(1)),
+            error_class: Some("temporary".into()),
+        })
+        .await
+        .unwrap();
+
+    let grant = grant(&s.state, GrantPurpose::Effects).await;
+    let (status, body) = s
+        .call(
+            "POST",
+            &format!("/v1/admin/effects/{}/retry", effect.id),
+            Auth::Bearer(&grant),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["requeued"], true);
+    let rows = s
+        .state
+        .store
+        .list_stuck_effects(axle::store::StuckEffectsQuery {
+            now: now + time::Duration::seconds(1),
+            limit: 10,
+        })
+        .await
+        .unwrap();
+    assert!(
+        rows.iter()
+            .any(|row| row.id == effect.id && row.state == "pending")
+    );
 }
 
 #[tokio::test]

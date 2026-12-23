@@ -1,0 +1,32 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-effects 1  axl 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-effects \- Inspect and retry durable background effects as the owner
+.SH SYNOPSIS
+\fBaxl effects\fR [\fB\-\-json\fR] [\fB\-\-no\-browser\fR] <\fIcommand\fR>
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Inspect and retry durable background effects as the owner
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-json\fR
+Print the server\*(Aqs answer as JSON
+.TP
+\fB\-\-no\-browser\fR
+Print the owner\-approval URL instead of opening a browser
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH SUBCOMMANDS
+.TP
+\fBaxl\-effects\-list\fR(1)
+List stuck and dead effects in this server scope
+.TP
+\fBaxl\-effects\-retry\fR(1)
+Requeue a dead effect by its ID; its handler rechecks current state

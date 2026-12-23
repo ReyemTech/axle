@@ -6,20 +6,12 @@ use uuid::Uuid;
 
 use crate::domain::{Agent, Session, SessionId, Task, TaskId, TurnState, WakeChannel, WakeTrigger};
 use crate::store::{
-    OrphanAdoption, PendingWake, Reservation, StoreError, StoreResult, TurnReportOutcome,
+    EffectClaim, OrphanAdoption, PendingWake, PendingWakeEffect, PendingWakeEffectOutcome,
+    PendingWakeEffectSettlement, Reservation, StoreError, StoreResult, TurnReportOutcome,
 };
 
 use super::PostgresStore;
 use super::common::{agent_from, begin, parse_text, session_from, task_from, task_lock};
-
-/// The values of `col` whose row `new` says was not inserted.
-fn not_new<T: Copy>(col: &[T], new: &[bool]) -> Vec<T> {
-    col.iter()
-        .zip(new)
-        .filter(|(_, n)| !**n)
-        .map(|(v, _)| *v)
-        .collect()
-}
 
 impl PostgresStore {
     pub(super) async fn release_stuck_turn(
@@ -399,7 +391,10 @@ impl PostgresStore {
                              WHERE receiver_id IS NOT NULL
                                AND (receiver_until IS NULL OR receiver_until <= $1))
                  OR EXISTS (SELECT 1 FROM sessions WHERE wake_until <= $1)
-                 OR EXISTS (SELECT 1 FROM pending_wakes)
+                 OR EXISTS (SELECT 1 FROM pending_wakes p
+                             WHERE NOT EXISTS (SELECT 1 FROM effects_queue q
+                                                WHERE q.scope_id=p.scope_id AND q.id=p.effect_id
+                                                  AND q.kind='pending_wake' AND q.state='dead'))
                  OR EXISTS (SELECT 1 FROM tasks
                              WHERE sanctioned
                                AND (status = 'open'
@@ -459,15 +454,17 @@ impl PostgresStore {
         let mut tx = begin(&self.db).await?;
         let from = w.from.map(|a| a.as_uuid());
         let task = w.task.map(|t| t.as_uuid());
+        let effect_id = Uuid::now_v7();
         let inserted = sqlx::query(
-            "INSERT INTO pending_wakes (session_id, task_id, trigger, from_agent_id, at)
-             VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
+            "INSERT INTO pending_wakes (session_id, task_id, trigger, from_agent_id, at, effect_id)
+             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
         )
         .bind(w.session.as_uuid())
         .bind(task)
         .bind(w.trigger.as_str())
         .bind(from)
         .bind(w.at)
+        .bind(effect_id)
         .execute(&mut *tx)
         .await?
         .rows_affected()
@@ -487,6 +484,50 @@ impl PostgresStore {
             .execute(&mut *tx)
             .await?;
         }
+        let effect_id: Uuid = sqlx::query_scalar(
+            "SELECT effect_id FROM pending_wakes
+              WHERE session_id=$1 AND task_id IS NOT DISTINCT FROM $2",
+        )
+        .bind(w.session.as_uuid())
+        .bind(task)
+        .fetch_one(&mut *tx)
+        .await?;
+        let key = format!(
+            "session:{}:task:{}",
+            w.session,
+            w.task.map_or_else(|| "inbox".to_owned(), |t| t.to_string())
+        );
+        sqlx::query(
+            "INSERT INTO effects_queue
+                (scope_id,id,kind,effect_key,payload_ref,state,attempts,max_attempts,
+                 next_attempt_at,created_at,updated_at)
+             VALUES (axl_current_scope(),$1,'pending_wake',$2,$3,'pending',0,8,$4,$4,$4)
+             ON CONFLICT (scope_id,kind,effect_key) DO UPDATE SET
+                state=CASE WHEN effects_queue.state='leased' THEN 'leased' ELSE 'pending' END,
+                attempts=CASE WHEN effects_queue.state='leased' THEN effects_queue.attempts ELSE 0 END,
+                next_attempt_at=CASE WHEN effects_queue.state='leased'
+                                     THEN effects_queue.next_attempt_at ELSE excluded.next_attempt_at END,
+                lease_token=CASE WHEN effects_queue.state='leased' THEN effects_queue.lease_token ELSE NULL END,
+                lease_until=CASE WHEN effects_queue.state='leased' THEN effects_queue.lease_until ELSE NULL END,
+                last_error_class=CASE WHEN effects_queue.state='leased'
+                                      THEN effects_queue.last_error_class ELSE NULL END,
+                updated_at=excluded.updated_at",
+        )
+        .bind(effect_id)
+        .bind(&key)
+        .bind(format!("pending_wakes:{key}"))
+        .bind(w.at)
+        .execute(&mut *tx)
+        .await?;
+        let queue_id: Uuid = sqlx::query_scalar(
+            "SELECT id FROM effects_queue WHERE scope_id=axl_current_scope() AND kind='pending_wake' AND effect_key=$1",
+        )
+        .bind(&key)
+        .fetch_one(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE pending_wakes SET effect_id=$3 WHERE session_id=$1 AND task_id IS NOT DISTINCT FROM $2")
+            .bind(w.session.as_uuid()).bind(task).bind(queue_id)
+            .execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(inserted)
     }
@@ -495,51 +536,87 @@ impl PostgresStore {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
-        let sessions: Vec<Uuid> = rows.iter().map(|w| w.session.as_uuid()).collect();
-        let tasks: Vec<Option<Uuid>> = rows.iter().map(|w| w.task.map(|t| t.as_uuid())).collect();
-        let triggers: Vec<&str> = rows.iter().map(|w| w.trigger.as_str()).collect();
-        let from: Vec<Option<Uuid>> = rows.iter().map(|w| w.from.map(|a| a.as_uuid())).collect();
-        let at: Vec<OffsetDateTime> = rows.iter().map(|w| w.at).collect();
         let mut tx = begin(&self.db).await?;
-        // As `defer_wake` row by row: insert the new keys, then replace the rest.
-        let inserted: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
-            "INSERT INTO pending_wakes (session_id, task_id, trigger, from_agent_id, at)
-             SELECT * FROM UNNEST($1::uuid[], $2::uuid[], $3::text[], $4::uuid[],
-                                  $5::timestamptz[])
-             ON CONFLICT DO NOTHING RETURNING session_id, task_id",
-        )
-        .bind(&sessions)
-        .bind(&tasks)
-        .bind(&triggers)
-        .bind(&from)
-        .bind(&at)
-        .fetch_all(&mut *tx)
-        .await?;
-        let new: Vec<bool> = sessions
-            .iter()
-            .zip(&tasks)
-            .map(|(s, t)| inserted.contains(&(*s, *t)))
-            .collect();
-        if new.contains(&false) {
-            sqlx::query(
-                "UPDATE pending_wakes p
-                    SET trigger = r.trigger, from_agent_id = r.from_agent_id, at = r.at
-                   FROM UNNEST($1::uuid[], $2::uuid[], $3::text[], $4::uuid[],
-                               $5::timestamptz[])
-                     AS r(session_id, task_id, trigger, from_agent_id, at)
-                  WHERE p.session_id = r.session_id
-                    AND p.task_id IS NOT DISTINCT FROM r.task_id",
+        let mut inserted = Vec::with_capacity(rows.len());
+        for wake in rows {
+            let effect_id = Uuid::now_v7();
+            let n = sqlx::query(
+                "INSERT INTO pending_wakes
+                    (session_id,task_id,trigger,from_agent_id,at,effect_id)
+                 VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
             )
-            .bind(not_new(&sessions, &new))
-            .bind(not_new(&tasks, &new))
-            .bind(not_new(&triggers, &new))
-            .bind(not_new(&from, &new))
-            .bind(not_new(&at, &new))
+            .bind(wake.session.as_uuid())
+            .bind(wake.task.map(|t| t.as_uuid()))
+            .bind(wake.trigger.as_str())
+            .bind(wake.from.map(|a| a.as_uuid()))
+            .bind(wake.at)
+            .bind(effect_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+                == 1;
+            if !n {
+                sqlx::query(
+                    "UPDATE pending_wakes SET trigger=$3,from_agent_id=$4,at=$5
+                      WHERE session_id=$1 AND task_id IS NOT DISTINCT FROM $2",
+                )
+                .bind(wake.session.as_uuid())
+                .bind(wake.task.map(|t| t.as_uuid()))
+                .bind(wake.trigger.as_str())
+                .bind(wake.from.map(|a| a.as_uuid()))
+                .bind(wake.at)
+                .execute(&mut *tx)
+                .await?;
+            }
+            let effect_id: Uuid = sqlx::query_scalar(
+                "SELECT effect_id FROM pending_wakes
+                  WHERE session_id=$1 AND task_id IS NOT DISTINCT FROM $2",
+            )
+            .bind(wake.session.as_uuid())
+            .bind(wake.task.map(|t| t.as_uuid()))
+            .fetch_one(&mut *tx)
+            .await?;
+            let key = format!(
+                "session:{}:task:{}",
+                wake.session,
+                wake.task
+                    .map_or_else(|| "inbox".to_owned(), |t| t.to_string())
+            );
+            sqlx::query(
+                "INSERT INTO effects_queue
+                    (scope_id,id,kind,effect_key,payload_ref,state,attempts,max_attempts,
+                     next_attempt_at,created_at,updated_at)
+                 VALUES (axl_current_scope(),$1,'pending_wake',$2,$3,'pending',0,8,$4,$4,$4)
+                 ON CONFLICT (scope_id,kind,effect_key) DO UPDATE SET
+                    state=CASE WHEN effects_queue.state='leased' THEN 'leased' ELSE 'pending' END,
+                    attempts=CASE WHEN effects_queue.state='leased' THEN effects_queue.attempts ELSE 0 END,
+                    next_attempt_at=CASE WHEN effects_queue.state='leased'
+                                         THEN effects_queue.next_attempt_at ELSE excluded.next_attempt_at END,
+                    lease_token=CASE WHEN effects_queue.state='leased' THEN effects_queue.lease_token ELSE NULL END,
+                    lease_until=CASE WHEN effects_queue.state='leased' THEN effects_queue.lease_until ELSE NULL END,
+                    last_error_class=CASE WHEN effects_queue.state='leased'
+                                          THEN effects_queue.last_error_class ELSE NULL END,
+                    updated_at=excluded.updated_at",
+            )
+            .bind(effect_id)
+            .bind(&key)
+            .bind(format!("pending_wakes:{key}"))
+            .bind(wake.at)
             .execute(&mut *tx)
             .await?;
+            let queue_id: Uuid = sqlx::query_scalar(
+                "SELECT id FROM effects_queue WHERE scope_id=axl_current_scope() AND kind='pending_wake' AND effect_key=$1",
+            )
+            .bind(&key)
+            .fetch_one(&mut *tx)
+            .await?;
+            sqlx::query("UPDATE pending_wakes SET effect_id=$3 WHERE session_id=$1 AND task_id IS NOT DISTINCT FROM $2")
+                .bind(wake.session.as_uuid()).bind(wake.task.map(|t| t.as_uuid())).bind(queue_id)
+                .execute(&mut *tx).await?;
+            inserted.push(n);
         }
         tx.commit().await?;
-        Ok(new)
+        Ok(inserted)
     }
 
     pub(super) async fn pending_wakes(
@@ -569,12 +646,167 @@ impl PostgresStore {
         .collect()
     }
 
+    pub(super) async fn claim_pending_wake_effects(
+        &self,
+        session: SessionId,
+        claim: EffectClaim,
+    ) -> StoreResult<Vec<PendingWakeEffect>> {
+        if claim.lease <= time::Duration::ZERO || claim.limit == 0 {
+            return Err(StoreError::Conflict(
+                "effect lease and claim limit must be positive".into(),
+            ));
+        }
+        let mut tx = self.db.write().await?;
+        sqlx::query(
+            "UPDATE effects_queue q SET state='dead',lease_token=NULL,lease_until=NULL,updated_at=$2
+              WHERE q.scope_id=axl_current_scope() AND q.kind='pending_wake' AND q.state='leased'
+                AND q.lease_until<=$1 AND q.attempts>=q.max_attempts
+                AND q.effect_key LIKE $3",
+        )
+        .bind(claim.now)
+        .bind(claim.now)
+        .bind(format!("session:{}:%", session))
+        .execute(&mut *tx)
+        .await?;
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT q.id FROM pending_wakes p JOIN effects_queue q
+                ON q.scope_id=p.scope_id AND q.id=p.effect_id
+              WHERE p.session_id=$1 AND q.kind='pending_wake'
+                AND q.state IN ('pending','leased') AND q.next_attempt_at<=$2
+                AND (q.lease_until IS NULL OR q.lease_until<=$2) AND q.attempts<q.max_attempts
+              ORDER BY p.at,p.task_id LIMIT $3 FOR UPDATE OF q SKIP LOCKED",
+        )
+        .bind(session.as_uuid())
+        .bind(claim.now)
+        .bind(i64::from(claim.limit))
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut claimed = Vec::with_capacity(ids.len());
+        for id in ids {
+            let token = Uuid::now_v7();
+            let queue = sqlx::query(
+                "UPDATE effects_queue SET state='leased',attempts=attempts+1,
+                    lease_token=$2,lease_until=$3,updated_at=$4
+                  WHERE scope_id=axl_current_scope() AND id=$1 AND kind='pending_wake'
+                    AND state IN ('pending','leased')
+                    AND (lease_until IS NULL OR lease_until<=$4)
+                    AND next_attempt_at<=$4 AND attempts<max_attempts
+                  RETURNING lease_until,attempts,max_attempts",
+            )
+            .bind(id)
+            .bind(token)
+            .bind(claim.now + claim.lease)
+            .bind(claim.now)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(queue) = queue else { continue };
+            let row = sqlx::query(
+                "SELECT session_id,task_id,trigger,from_agent_id,at FROM pending_wakes
+                  WHERE effect_id=$1",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(row) = row else {
+                sqlx::query("UPDATE effects_queue SET state='cancelled',lease_token=NULL,lease_until=NULL,updated_at=$2 WHERE scope_id=axl_current_scope() AND id=$1 AND lease_token=$3")
+                    .bind(id).bind(claim.now).bind(token).execute(&mut *tx).await?;
+                continue;
+            };
+            claimed.push(PendingWakeEffect {
+                wake: PendingWake {
+                    session: row.try_get::<Uuid, _>("session_id")?.into(),
+                    task: row.try_get::<Option<Uuid>, _>("task_id")?.map(Into::into),
+                    trigger: parse_text(row.try_get("trigger")?)?,
+                    from: row
+                        .try_get::<Option<Uuid>, _>("from_agent_id")?
+                        .map(Into::into),
+                    at: row.try_get("at")?,
+                },
+                effect_id: id,
+                lease_token: token,
+                lease_until: queue.try_get("lease_until")?,
+                attempts: queue.try_get("attempts")?,
+                max_attempts: queue.try_get("max_attempts")?,
+            });
+        }
+        tx.commit().await?;
+        Ok(claimed)
+    }
+
+    pub(super) async fn settle_pending_wake_effect(
+        &self,
+        settlement: &PendingWakeEffectSettlement,
+    ) -> StoreResult<bool> {
+        let mut tx = self.db.write().await?;
+        let current: Option<OffsetDateTime> = sqlx::query_scalar(
+            "SELECT p.at FROM effects_queue q JOIN pending_wakes p
+                ON p.scope_id=q.scope_id AND p.effect_id=q.id
+              WHERE q.scope_id=axl_current_scope() AND q.id=$1 AND q.kind='pending_wake'
+                AND q.state='leased' AND q.lease_token=$2 AND q.lease_until>$3",
+        )
+        .bind(settlement.effect_id)
+        .bind(settlement.lease_token)
+        .bind(settlement.now)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(current) = current else {
+            tx.rollback().await?;
+            return Ok(false);
+        };
+        if current != settlement.generation_at {
+            sqlx::query("UPDATE effects_queue SET state='pending',attempts=0,next_attempt_at=$3,lease_token=NULL,lease_until=NULL,last_error_class=NULL,updated_at=$3 WHERE scope_id=axl_current_scope() AND id=$1 AND state='leased' AND lease_token=$2")
+                .bind(settlement.effect_id).bind(settlement.lease_token).bind(settlement.now).execute(&mut *tx).await?;
+            tx.commit().await?;
+            return Ok(false);
+        }
+        match &settlement.outcome {
+            PendingWakeEffectOutcome::Complete => {
+                let n = sqlx::query("UPDATE effects_queue SET state='done',lease_token=NULL,lease_until=NULL,updated_at=$3 WHERE scope_id=axl_current_scope() AND id=$1 AND state='leased' AND lease_token=$2 AND lease_until>$3")
+                    .bind(settlement.effect_id).bind(settlement.lease_token).bind(settlement.now).execute(&mut *tx).await?.rows_affected();
+                if n != 1 {
+                    tx.rollback().await?;
+                    return Ok(false);
+                }
+                sqlx::query("DELETE FROM pending_wakes WHERE effect_id=$1 AND at=$2")
+                    .bind(settlement.effect_id)
+                    .bind(settlement.generation_at)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            PendingWakeEffectOutcome::Hold { next_attempt_at } => {
+                sqlx::query("UPDATE effects_queue SET state='pending',attempts=GREATEST(0,attempts-1),next_attempt_at=$3,lease_token=NULL,lease_until=NULL,updated_at=$4 WHERE scope_id=axl_current_scope() AND id=$1 AND state='leased' AND lease_token=$2 AND lease_until>$4")
+                    .bind(settlement.effect_id).bind(settlement.lease_token).bind(next_attempt_at).bind(settlement.now).execute(&mut *tx).await?;
+            }
+            PendingWakeEffectOutcome::Retry {
+                next_attempt_at,
+                error_class,
+            } => {
+                sqlx::query("UPDATE effects_queue SET state=CASE WHEN attempts>=max_attempts THEN 'dead' ELSE 'pending' END,next_attempt_at=$3,lease_token=NULL,lease_until=NULL,last_error_class=$4,updated_at=$5 WHERE scope_id=axl_current_scope() AND id=$1 AND state='leased' AND lease_token=$2 AND lease_until>$5")
+                    .bind(settlement.effect_id).bind(settlement.lease_token).bind(next_attempt_at).bind(error_class).bind(settlement.now).execute(&mut *tx).await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
     pub(super) async fn drop_pending_wake(
         &self,
         session: SessionId,
         task: Option<TaskId>,
     ) -> StoreResult<bool> {
         let mut tx = self.db.write().await?;
+        sqlx::query(
+            "UPDATE effects_queue SET state='cancelled',lease_token=NULL,lease_until=NULL,
+                    updated_at=(SELECT at FROM pending_wakes
+                                 WHERE session_id=$1 AND task_id IS NOT DISTINCT FROM $2)
+              WHERE scope_id=axl_current_scope() AND kind='pending_wake'
+                AND id=(SELECT effect_id FROM pending_wakes
+                          WHERE session_id=$1 AND task_id IS NOT DISTINCT FROM $2)",
+        )
+        .bind(session.as_uuid())
+        .bind(task.map(|t| t.as_uuid()))
+        .execute(&mut *tx)
+        .await?;
         let done = sqlx::query(
             "DELETE FROM pending_wakes WHERE session_id = $1 AND task_id IS NOT DISTINCT FROM $2",
         )
@@ -592,6 +824,16 @@ impl PostgresStore {
         trigger: WakeTrigger,
     ) -> StoreResult<u64> {
         let mut tx = self.db.write().await?;
+        sqlx::query(
+            "UPDATE effects_queue SET state='cancelled',lease_token=NULL,lease_until=NULL,
+                    updated_at=(SELECT MAX(at) FROM pending_wakes WHERE task_id=$1 AND trigger=$2)
+              WHERE scope_id=axl_current_scope() AND kind='pending_wake'
+                AND id IN (SELECT effect_id FROM pending_wakes WHERE task_id=$1 AND trigger=$2)",
+        )
+        .bind(task.as_uuid())
+        .bind(trigger.as_str())
+        .execute(&mut *tx)
+        .await?;
         let done = sqlx::query("DELETE FROM pending_wakes WHERE task_id = $1 AND trigger = $2")
             .bind(task.as_uuid())
             .bind(trigger.as_str())

@@ -447,8 +447,10 @@ again with another repository or branch starts its sync afresh.
   stays and the error shows in `axl config status` and on Settings › *Config repo*.
 - **Applying.** Ungated values apply at once; gated ones open pending changes. A sync that
   changes the layer publishes `SettingsChanged`, so cached settings refresh.
-- A forge error (rate limit, outage) is recorded as the last error and keeps a queued push;
-  the next pass retries.
+- A forge error (rate limit, outage) is recorded as the last error and keeps a queued push.
+  The shared effects queue retries after 5 seconds, doubling to 30 minutes, and stops after
+  10 attempts. A newer push resets the budget and is tried immediately. An exhausted sync is
+  visible under **Engine → Effects** for an owner retry.
 - Unbinding, and syncing a project's `.axle/config.toml` from its repo, are not built yet.
 
 Before pushing a config change, run `axl config validate [path]` to check it against the

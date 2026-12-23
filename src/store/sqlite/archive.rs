@@ -671,6 +671,17 @@ impl SqliteStore {
             // Imported agents the target knows under its machine's current name take that name.
             m.settle_hosts(&mut MergeConn(&mut tx, in_scope)).await?;
         }
+        // `effects_queue` is local operational state and is deliberately not archived.
+        // Recreate the scheduling rows for imported deferred wakes and reconnect the
+        // domain rows before committing, so imported wakes remain dispatchable.
+        sqlx::query("INSERT INTO effects_queue (scope_id,id,kind,effect_key,payload_ref,max_attempts,next_attempt_at,created_at,updated_at) SELECT p.scope_id,lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-' || lower(hex(randomblob(2))) || '-' || lower(hex(randomblob(2))) || '-' || lower(hex(randomblob(6))),'pending_wake','session:' || p.session_id || ':task:' || COALESCE(p.task_id,'inbox'),'pending_wakes:' || p.session_id || ':' || COALESCE(p.task_id,'inbox'),8,p.at,p.at,p.at FROM pending_wakes p WHERE p.scope_id = ?1 AND p.effect_id IS NULL ON CONFLICT(scope_id,kind,effect_key) DO UPDATE SET state='pending',attempts=0,max_attempts=excluded.max_attempts,next_attempt_at=excluded.next_attempt_at,lease_token=NULL,lease_until=NULL,last_error_class=NULL,updated_at=excluded.updated_at")
+            .bind(in_scope)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE pending_wakes SET effect_id=(SELECT q.id FROM effects_queue q WHERE q.scope_id = ?1 AND q.scope_id=pending_wakes.scope_id AND q.kind='pending_wake' AND q.effect_key='session:' || pending_wakes.session_id || ':task:' || COALESCE(pending_wakes.task_id,'inbox')) WHERE scope_id = ?1 AND effect_id IS NULL")
+            .bind(in_scope)
+            .execute(&mut *tx)
+            .await?;
         // A merge's own rows (its settings decisions) go in last, numbered after every event.
         let mut added: BTreeMap<String, u64> =
             exported_tables().map(|(t, _)| (t.to_string(), 0)).collect();

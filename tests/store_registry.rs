@@ -773,12 +773,18 @@ fn sink_claim(
     }
 }
 
-fn sink_settle(project: uuid::Uuid, registry: uuid::Uuid, holder: &str) -> EventSinkSettle {
+fn sink_settle(
+    project: uuid::Uuid,
+    registry: uuid::Uuid,
+    holder: &str,
+    lease_token: uuid::Uuid,
+) -> EventSinkSettle {
     EventSinkSettle {
         project_id: project,
         registry_id: registry,
         name: "acme.hook".into(),
         holder: holder.into(),
+        lease_token,
         cursor_seq: 0,
         failures: 0,
         next_attempt_at: None,
@@ -825,23 +831,26 @@ store_matrix!(
         let row = store.claim_event_sink(&none_since).await.unwrap().unwrap();
         assert_eq!(row.cursor_seq, before + 1);
         assert_eq!(row.lease_holder.as_deref(), Some("a"));
-        let mut done = sink_settle(project, registry, "a");
+        let mut done = sink_settle(project, registry, "a", row.lease_token.unwrap());
+        done.name = "acme.other".into();
         done.cursor_seq = 44;
-        done.delivered_at = Some(SINK_T0);
+        done.delivered_at = Some(at(1));
+        done.now = at(10);
         assert!(store.settle_event_sink(&done).await.unwrap());
         // An existing row keeps its cursor and its cutoff: the start applies only to a new
         // sink, not to a later approval ("Approve again").
         let row = store
             .claim_event_sink(&EventSinkClaim {
+                name: "acme.other".into(),
                 start_after: at(30),
-                ..sink_claim(project, registry, "b", SINK_T0)
+                ..sink_claim(project, registry, "b", at(30))
             })
             .await
             .unwrap()
             .unwrap();
         assert_eq!(row.cursor_seq, 44);
-        assert_eq!(row.start_after, Some(SINK_T0));
-        assert_eq!(row.last_delivered_at, Some(SINK_T0));
+        assert_eq!(row.start_after, Some(at(10)));
+        assert_eq!(row.last_delivered_at, Some(at(1)));
         let listed = store.event_sinks().await.unwrap();
         assert_eq!(listed.len(), 2);
         assert_eq!(listed[0].name, "acme.hook");
@@ -889,8 +898,8 @@ store_matrix!(event_sink_claim_waits_for_next_attempt, |store: Arc<
                 .unwrap()
         }
     };
-    claim("a", SINK_T0).await.unwrap();
-    let mut failed = sink_settle(project, registry, "a");
+    let first = claim("a", SINK_T0).await.unwrap();
+    let mut failed = sink_settle(project, registry, "a", first.lease_token.unwrap());
     failed.failures = 1;
     failed.last_error = Some("timeout".into());
     failed.next_attempt_at = Some(SINK_T0 + time::Duration::minutes(1));
@@ -916,29 +925,48 @@ store_matrix!(event_sink_settle_needs_the_lease, |store: Arc<
     // No row at all, then a row held by another.
     assert!(
         !store
-            .settle_event_sink(&sink_settle(project, registry, "a"))
+            .settle_event_sink(&sink_settle(project, registry, "a", uuid::Uuid::nil()))
             .await
             .unwrap()
     );
-    store
+    let held = store
         .claim_event_sink(&sink_claim(project, registry, "a", SINK_T0))
         .await
         .unwrap()
         .unwrap();
-    let mut stale = sink_settle(project, registry, "z");
+    let reclaimed = store
+        .claim_event_sink(&sink_claim(
+            project,
+            registry,
+            "a",
+            SINK_T0 + time::Duration::minutes(2),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut stale = sink_settle(project, registry, "z", uuid::Uuid::now_v7());
     stale.cursor_seq = 9;
     stale.stop = Some(("1".into(), "sha256:a".into()));
     assert!(!store.settle_event_sink(&stale).await.unwrap());
+    // A matching holder string cannot settle a lease after a reclaim; the queue token fences it.
+    let mut expired = sink_settle(project, registry, "a", held.lease_token.unwrap());
+    expired.cursor_seq = 8;
+    assert!(!store.settle_event_sink(&expired).await.unwrap());
     assert_eq!(store.event_sinks().await.unwrap()[0].cursor_seq, 0);
     // Nothing of a refused settle lands: the approval is still enabled.
     assert_eq!(
         store.extension_approvals(project).await.unwrap()[0].state,
         "enabled"
     );
-    // The holder's settle frees the lease.
+    // Only the current token can settle and free the lease.
     assert!(
         store
-            .settle_event_sink(&sink_settle(project, registry, "a"))
+            .settle_event_sink(&sink_settle(
+                project,
+                registry,
+                "a",
+                reclaimed.lease_token.unwrap(),
+            ))
             .await
             .unwrap()
     );
@@ -952,12 +980,12 @@ store_matrix!(
         let all = store.all_extension_approvals().await.unwrap();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].project_id, project);
-        store
+        let held = store
             .claim_event_sink(&sink_claim(project, registry, "a", SINK_T0))
             .await
             .unwrap()
             .unwrap();
-        let mut stop = sink_settle(project, registry, "a");
+        let mut stop = sink_settle(project, registry, "a", held.lease_token.unwrap());
         stop.last_error = Some("status".into());
         // A stop names the approved version and checksum; another checksum is left alone.
         stop.stop = Some(("1".into(), "sha256:a".into()));
@@ -988,5 +1016,74 @@ store_matrix!(
             store.event_sinks().await.unwrap()[0].last_error.as_deref(),
             Some("status")
         );
+        let stuck = store
+            .list_stuck_effects(StuckEffectsQuery {
+                now: SINK_T0 + time::Duration::minutes(1),
+                limit: 100,
+            })
+            .await
+            .unwrap();
+        let dead = stuck
+            .iter()
+            .find(|effect| effect.kind == "event_sink")
+            .expect("stopped sink is represented as a dead effect");
+        assert_eq!(dead.state, "dead");
+        assert!(
+            !store
+                .retry_dead_effect(dead.id, SINK_T0 + time::Duration::minutes(1))
+                .await
+                .unwrap()
+        );
+    }
+);
+
+store_matrix!(
+    event_sink_exhausted_expired_lease_needs_reapproval,
+    |store: Arc<dyn Store>| async move {
+        let (project, registry) = sink_setup(&store).await;
+        let mut now = SINK_T0;
+        for failures in 1..=9 {
+            let row = store
+                .claim_event_sink(&sink_claim(project, registry, "worker", now))
+                .await
+                .unwrap()
+                .expect("attempt before the cap is claimable");
+            let mut settle = sink_settle(project, registry, "worker", row.lease_token.unwrap());
+            settle.failures = failures;
+            settle.last_error = Some("timeout".into());
+            settle.next_attempt_at = Some(now + time::Duration::seconds(1));
+            assert!(store.settle_event_sink(&settle).await.unwrap());
+            now += time::Duration::seconds(2);
+        }
+
+        store
+            .claim_event_sink(&sink_claim(project, registry, "crashed", now))
+            .await
+            .unwrap()
+            .expect("the final attempt is claimable");
+        let lease_end = now + time::Duration::minutes(2);
+        // A fresh approval can arrive while the final worker lease is still active. The
+        // expiry transition must retain that approval so the next poll can reopen the queue.
+        store
+            .put_extension_approval(&ExtensionApprovalWrite {
+                project_id: project,
+                registry_id: registry,
+                name: "acme.hook".into(),
+                version: "1".into(),
+                checksum: "sha256:a".into(),
+                permissions: json!(["net:hooks.acme.dev"]),
+                mode: "live".into(),
+                state: "enabled".into(),
+                now: now + time::Duration::minutes(1),
+                clears_pin: true,
+            })
+            .await
+            .unwrap();
+        let reapproved = store
+            .claim_event_sink(&sink_claim(project, registry, "after-crash", lease_end))
+            .await
+            .unwrap()
+            .expect("a later explicit approval reopens the queue at the preserved cursor");
+        assert_eq!(reapproved.failures, 0);
     }
 );

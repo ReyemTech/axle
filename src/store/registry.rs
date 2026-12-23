@@ -341,6 +341,9 @@ pub struct EventSink {
     pub last_delivered_at: Option<OffsetDateTime>,
     #[serde(skip)]
     pub lease_holder: Option<String>,
+    /// Shared effects-queue token; never sent to clients.
+    #[serde(skip)]
+    pub lease_token: Option<Uuid>,
     #[serde(skip)]
     pub lease_until: Option<OffsetDateTime>,
     /// The first approval's time (`EventSinkClaim::start_after`), set once: no event written
@@ -377,6 +380,7 @@ pub struct EventSinkSettle {
     pub registry_id: Uuid,
     pub name: String,
     pub holder: String,
+    pub lease_token: Uuid,
     pub cursor_seq: i64,
     pub failures: i32,
     pub next_attempt_at: Option<OffsetDateTime>,

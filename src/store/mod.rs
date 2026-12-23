@@ -27,6 +27,7 @@ mod delegations;
 mod delivery;
 mod delivery_merges;
 mod delivery_waits;
+mod effects;
 mod engine;
 mod events;
 mod fleet;
@@ -75,6 +76,7 @@ pub use delegations::*;
 pub use delivery::*;
 pub use delivery_merges::*;
 pub use delivery_waits::*;
+pub use effects::*;
 pub use engine::*;
 pub use events::*;
 pub use fleet::*;
@@ -403,6 +405,7 @@ pub trait Store: Send + Sync {
         &self,
         id: uuid::Uuid,
         attempt: i64,
+        lease_token: uuid::Uuid,
         now: OffsetDateTime,
     ) -> StoreResult<bool>;
     /// Schedules a retry only for its current attempt and unexpired lease.
@@ -410,6 +413,7 @@ pub trait Store: Send + Sync {
         &self,
         id: uuid::Uuid,
         attempt: i64,
+        lease_token: uuid::Uuid,
         available_at: OffsetDateTime,
         last_error: &str,
         now: OffsetDateTime,
@@ -420,6 +424,28 @@ pub trait Store: Send + Sync {
         source: &str,
         host: &str,
     ) -> StoreResult<TaskSourceEffectHealth>;
+    /// Adds shared scheduling metadata once per kind and stable domain key.
+    async fn enqueue_effect(&self, effect: &NewQueuedEffect) -> StoreResult<bool>;
+    /// Claims due rows, fencing each claim with a fresh token and a finite lease.
+    async fn claim_effects(&self, claim: EffectClaim) -> StoreResult<Vec<QueuedEffect>>;
+    /// Settles a leased row. `next_attempt_at = None` completes it; otherwise it retries or
+    /// dead-letters after its configured attempt limit.
+    async fn settle_effect(&self, settlement: &EffectSettlement) -> StoreResult<bool>;
+    /// Releases a claim as a hold without charging an attempt.
+    async fn hold_effect(&self, settlement: &EffectSettlement) -> StoreResult<bool>;
+    /// Extends a live lease only for its current fencing token.
+    async fn renew_effect(&self, renewal: EffectRenewal) -> StoreResult<bool>;
+    /// Reopens a dead row for an authorized, audited manual retry.
+    async fn retry_dead_effect(&self, id: uuid::Uuid, now: OffsetDateTime) -> StoreResult<bool>;
+    /// Reopens a dead row and records its owner retry audit in the same transaction.
+    async fn retry_dead_effect_audited(
+        &self,
+        id: uuid::Uuid,
+        now: OffsetDateTime,
+        audit: &ExtensionAuditWrite,
+    ) -> StoreResult<bool>;
+    /// Lists dead rows and effects whose retry or lease is due for attention.
+    async fn list_stuck_effects(&self, query: StuckEffectsQuery) -> StoreResult<Vec<QueuedEffect>>;
     /// The newest task, message or linked pull-request snapshot timestamp for each project.
     async fn project_activity(&self) -> StoreResult<Vec<ProjectActivity>>;
     /// Changes only the display name; `NotFound` if the project does not exist.
@@ -1540,6 +1566,17 @@ pub trait Store: Send + Sync {
     async fn defer_wakes(&self, rows: &[PendingWake]) -> StoreResult<Vec<bool>>;
     /// Deferred wakes of `session` (every session's with `None`), oldest first, then by task.
     async fn pending_wakes(&self, session: Option<SessionId>) -> StoreResult<Vec<PendingWake>>;
+    /// Claims due pending wakes for one session only, fencing each claim with a queue lease.
+    async fn claim_pending_wake_effects(
+        &self,
+        session: SessionId,
+        claim: EffectClaim,
+    ) -> StoreResult<Vec<PendingWakeEffect>>;
+    /// Settles a wake only while both its queue lease and wake generation still match.
+    async fn settle_pending_wake_effect(
+        &self,
+        settlement: &PendingWakeEffectSettlement,
+    ) -> StoreResult<bool>;
     /// Deletes the deferred wake of `session` about `task`; `false` when there was none.
     async fn drop_pending_wake(
         &self,

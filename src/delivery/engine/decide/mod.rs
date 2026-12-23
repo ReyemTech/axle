@@ -470,8 +470,8 @@ impl ActionKind {
     /// long as the rule keeps deciding it, instead of being given up after
     /// `execute::MAX_SEND_ATTEMPTS`: an auto-merge whose PR GitHub does not read as ready yet,
     /// or whose forge was unreachable, would otherwise never merge at that head again. The
-    /// backoff still grows, up to `execute::MAX_BACKOFF`, and a refusal (`retry: false`) is
-    /// finished for good as before.
+    /// backoff uses the shared effects-queue policy, and a refusal (`retry: false`) is finished
+    /// for good as before.
     pub fn retries_while_decided(&self) -> bool {
         matches!(
             self,

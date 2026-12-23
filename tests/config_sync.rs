@@ -5,18 +5,20 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use axle::clock::TestClock;
 use axle::delivery::engine::github::{GithubForge, GithubForgeOptions};
 use axle::delivery::github::credentials::StaticToken;
 use axle::service::config_sync::ConfigSyncService;
 use axle::service::settings;
 use axle::settings::Source;
-use axle::store::{ConfigBindingWrite, Store};
+use axle::store::{ConfigBindingWrite, Store, StuckEffectsQuery};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::{Value, json};
+use time::Duration;
 use time::macros::datetime;
 
 /// The re-read interval while webhooks are unhealthy (no webhook is recorded here).
@@ -103,8 +105,11 @@ async fn stub(repo: Shared) -> String {
     url
 }
 
-async fn service(store: Arc<dyn Store>, repo: Shared) -> ConfigSyncService {
-    let clock = Arc::new(axle::clock::TestClock::new(NOW));
+async fn service_with_clock(
+    store: Arc<dyn Store>,
+    repo: Shared,
+    clock: Arc<axle::clock::TestClock>,
+) -> ConfigSyncService {
     let forge = GithubForge::new(
         stub(repo).await,
         Arc::new(StaticToken(None)),
@@ -194,13 +199,13 @@ store_matrix!(
         assert_eq!(b.pending_commit, Some(sha('b')));
         assert_eq!(b.synced_commit, Some(sha('a')));
         assert_eq!((b.synced_at, b.sync_lease), (Some(NOW), None));
-        // A failure keeps the synced commit, the queue and the sync time (so the next pass
-        // retries); the next good sync clears the error.
+        // A failure keeps the synced commit and sync time; the queue owns the retry while
+        // pending_commit is cleared for the commit that was just processed.
         s.claim_config_sync("t2", later, NOW)
             .await
             .unwrap()
             .unwrap();
-        s.finish_config_sync("t2", None, None, Some("boom"), later)
+        s.finish_config_sync("t2", Some(&sha('b')), None, Some("boom"), later)
             .await
             .unwrap();
         let b = s.get_config_binding().await.unwrap().unwrap();
@@ -211,21 +216,63 @@ store_matrix!(
                 b.synced_commit.as_deref(),
                 b.last_error.as_deref()
             ),
-            (
-                Some(sha('b').as_str()),
-                Some(sha('a').as_str()),
-                Some("boom")
-            )
+            (None, Some(sha('a').as_str()), Some("boom"))
         );
-        s.claim_config_sync("t3", later, NOW)
+        // Error settlement uses the queue's retry delay; it is not immediately claimable.
+        assert!(
+            s.claim_config_sync("too-soon", later + time::Duration::minutes(1), later)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let retry_at =
+            later + axle::service::effects::EffectsService::backoff(2) + time::Duration::seconds(1);
+        s.claim_config_sync("t3", retry_at + time::Duration::minutes(2), retry_at)
             .await
             .unwrap()
-            .unwrap();
+            .expect("config sync should be claimable after shared backoff");
         s.finish_config_sync("t3", Some(&sha('b')), Some(&sha('b')), None, NOW)
             .await
             .unwrap();
         let b = s.get_config_binding().await.unwrap().unwrap();
         assert_eq!((b.pending_commit, b.last_error), (None, None));
+        // Periodic syncs have no pending commit. A failure still requeues the shared
+        // effect, and a later periodic invocation rearms a successful (done) effect.
+        s.claim_config_sync("periodic-error", later, NOW)
+            .await
+            .unwrap()
+            .unwrap();
+        s.finish_config_sync("periodic-error", None, None, Some("periodic boom"), NOW)
+            .await
+            .unwrap();
+        assert!(
+            s.claim_config_sync("periodic-early", later, NOW)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let periodic_retry =
+            NOW + axle::service::effects::EffectsService::backoff(1) + time::Duration::seconds(1);
+        s.claim_config_sync(
+            "periodic-retry",
+            periodic_retry + time::Duration::minutes(2),
+            periodic_retry,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        s.finish_config_sync("periodic-retry", None, None, None, periodic_retry)
+            .await
+            .unwrap();
+        assert!(
+            s.claim_config_sync("periodic-next", later, NOW)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        s.finish_config_sync("periodic-next", None, None, None, NOW)
+            .await
+            .unwrap();
         // One sync holds the binding at a time, until it finishes or its lease ends; a sync
         // whose lease ended and was taken writes nothing.
         assert!(
@@ -283,11 +330,71 @@ store_matrix!(
     }
 );
 
+store_matrix!(
+    config_sync_exhausted_expired_lease_becomes_dead,
+    |store: Arc<dyn Store>| async move {
+        let binding = ConfigBindingWrite {
+            repo_id: 7,
+            repo: "acme/ws".into(),
+            branch: "main".into(),
+            trust_merges: false,
+            now: NOW,
+        };
+        store.put_config_binding(&binding).await.unwrap();
+        let lease = time::Duration::minutes(2);
+        for attempt in 0..10 {
+            let now = NOW + lease * attempt;
+            assert!(
+                store
+                    .claim_config_sync("crashed", now + lease, now)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "claim {attempt} should be available"
+            );
+        }
+
+        let expired = NOW + lease * 10;
+        assert!(
+            store
+                .claim_config_sync("after-crash", expired + lease, expired)
+                .await
+                .unwrap()
+                .is_none(),
+            "the exhausted lease must not be claimed again"
+        );
+        let stuck = store
+            .list_stuck_effects(StuckEffectsQuery {
+                now: expired,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        let effect = stuck
+            .iter()
+            .find(|effect| effect.kind == "config_sync")
+            .expect("exhausted config sync appears in the stuck effects view");
+        assert_eq!(effect.state, "dead");
+        assert_eq!(effect.attempts, effect.max_attempts);
+        assert_eq!(
+            store
+                .get_config_binding()
+                .await
+                .unwrap()
+                .unwrap()
+                .sync_lease,
+            None,
+            "the compatibility lease mirror is cleared"
+        );
+    }
+);
+
 store_matrix!(repo_local_preset_waits_for_owner_approval, |store: Arc<
     dyn Store,
 >| async move {
     let repo: Shared = Arc::default();
-    let svc = service(store.clone(), repo.clone()).await;
+    let clock = Arc::new(TestClock::new(NOW));
+    let svc = service_with_clock(store.clone(), repo.clone(), clock.clone()).await;
     let preset = "name = \"acme\"\ndescription = \"Acme tiers\"\ndefault = \"high\"\nhigh = [\"./deploy/\"]\nlow = [\"docs/**\"]\n";
     push(&repo, &sha('f'), "version = 1\n", None);
     repo.lock()
@@ -326,11 +433,16 @@ store_matrix!(repo_local_preset_waits_for_owner_approval, |store: Arc<
     assert_eq!(approved["low"], json!(["docs/**"]));
     assert_eq!(approved["high"], json!(["deploy/**"]));
     push(&repo, &sha('b'), "version = 1\n", None);
+    store
+        .queue_config_sync("acme/workspace", "main", &sha('b'), NOW)
+        .await
+        .unwrap();
     repo.lock().unwrap().files.insert(
         (sha('b'), ".axle/presets".into()),
         "a regular file, not a directory".into(),
     );
     assert_eq!(svc.sync().await.unwrap().outcome, "refused");
+    clock.advance(Duration::seconds(5));
     let live = store
         .live_config_snapshots()
         .await
@@ -340,12 +452,17 @@ store_matrix!(repo_local_preset_waits_for_owner_approval, |store: Arc<
         .unwrap();
     assert_eq!(live.commit_sha, sha('f'));
     push(&repo, &sha('d'), "version = 1\n", None);
+    store
+        .queue_config_sync("acme/workspace", "main", &sha('d'), NOW)
+        .await
+        .unwrap();
     repo.lock().unwrap().files.insert(
         (sha('d'), ".axle/presets/acme.toml".into()),
         "not = [toml".into(),
     );
     let refused = svc.sync().await.unwrap();
     assert_eq!(refused.outcome, "refused");
+    clock.advance(Duration::seconds(5));
     let live = store
         .live_config_snapshots()
         .await
@@ -355,11 +472,16 @@ store_matrix!(repo_local_preset_waits_for_owner_approval, |store: Arc<
         .unwrap();
     assert_eq!(live.commit_sha, sha('f'));
     push(&repo, &sha('e'), "version = 1\n", None);
+    store
+        .queue_config_sync("acme/workspace", "main", &sha('e'), NOW)
+        .await
+        .unwrap();
     repo.lock().unwrap().files.insert(
         (sha('e'), ".axle/presets/acme.toml".into()),
         "name = \"acme\"\ndescription = \"Bad glob\"\ndefault = \"low\"\nhigh = [\"src/[\"]\nlow = []\n".into(),
     );
     assert_eq!(svc.sync().await.unwrap().outcome, "refused");
+    clock.advance(Duration::seconds(5));
     let live = store
         .live_config_snapshots()
         .await
@@ -369,11 +491,16 @@ store_matrix!(repo_local_preset_waits_for_owner_approval, |store: Arc<
         .unwrap();
     assert_eq!(live.commit_sha, sha('f'));
     push(&repo, &sha('c'), "version = 1\n", None);
+    store
+        .queue_config_sync("acme/workspace", "main", &sha('c'), NOW)
+        .await
+        .unwrap();
     repo.lock().unwrap().files.insert(
         (sha('c'), ".axle/presets/acme.toml".into()),
         "name = \"acme\"\ndescription = \"Bad detect marker\"\ndefault = \"low\"\nhigh = []\nlow = []\ndetect = [{ file = \"Cargo.toml\", contains = 123 }]\n".into(),
     );
     assert_eq!(svc.sync().await.unwrap().outcome, "refused");
+    clock.advance(Duration::seconds(5));
     let live = store
         .live_config_snapshots()
         .await
@@ -383,6 +510,10 @@ store_matrix!(repo_local_preset_waits_for_owner_approval, |store: Arc<
         .unwrap();
     assert_eq!(live.commit_sha, sha('f'));
     push(&repo, &sha('9'), "version = 1\n", None);
+    store
+        .queue_config_sync("acme/workspace", "main", &sha('9'), NOW)
+        .await
+        .unwrap();
     {
         let mut r = repo.lock().unwrap();
         for index in 0..51 {
@@ -405,7 +536,8 @@ store_matrix!(
     sync_applies_refuses_and_noops,
     |store: Arc<dyn Store>| async move {
         let repo: Shared = Arc::default();
-        let svc = service(store.clone(), repo.clone()).await;
+        let clock = Arc::new(TestClock::new(NOW));
+        let svc = service_with_clock(store.clone(), repo.clone(), clock.clone()).await;
         let s = store.as_ref();
         push(
             &repo,
@@ -437,6 +569,11 @@ store_matrix!(
             "version = 1\n[settings]\nwork.stall_minutes = 45\nreview.max_rounds = 7\n",
             None,
         );
+        assert!(
+            s.queue_config_sync("acme/workspace", "main", &sha('b'), NOW)
+                .await
+                .unwrap()
+        );
         assert_eq!(svc.sync().await.unwrap().outcome, "unchanged");
 
         // A malformed file is refused whole; the last good layer stays.
@@ -446,6 +583,11 @@ store_matrix!(
             "version = 1\n[settings]\nwork.stall_minutes = \"x\"\n",
             None,
         );
+        assert!(
+            s.queue_config_sync("acme/workspace", "main", &sha('c'), NOW)
+                .await
+                .unwrap()
+        );
         let out = svc.sync().await.unwrap();
         assert_eq!(out.outcome, "refused");
         assert!(!out.errors.is_empty());
@@ -454,6 +596,7 @@ store_matrix!(
         assert!(b.last_error.is_some());
         assert_eq!(svc.status().await.unwrap().live_commit, Some(sha('a')));
         assert_eq!(effective(s, "work.stall_minutes").await.0, json!(45));
+        clock.advance(Duration::seconds(5));
 
         // A bad registry index beside a good axle.toml refuses the commit too.
         push(
@@ -462,10 +605,16 @@ store_matrix!(
             "version = 1\n[settings]\nwork.stall_minutes = 50\n",
             Some("version = 2\n"),
         );
+        assert!(
+            s.queue_config_sync("acme/workspace", "main", &sha('d'), NOW)
+                .await
+                .unwrap()
+        );
         let out = svc.sync().await.unwrap();
         assert_eq!(out.outcome, "refused");
         assert!(out.errors[0].starts_with("axle-registry.toml: "), "{out:?}");
         assert_eq!(effective(s, "work.stall_minutes").await.0, json!(45));
+        clock.advance(Duration::seconds(5));
 
         // A pushed commit is read by the next tick, and leaves the queue.
         push(

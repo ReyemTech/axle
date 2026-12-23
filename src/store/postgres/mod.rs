@@ -13,19 +13,20 @@ use super::scopes::DEFAULT_SCOPE_NAME;
 use super::{
     AddProjectsRequest, AttemptQuery, CapabilityProfile, CiWrite, CiWritten, ClaimAttempt,
     ClaimRequest, Claimable, Claimant, CompleteRequest, Completed, ConfigBlobWrite, ConfigSnapshot,
-    ConfigSnapshotWrite, ConversationItem, DeliveryHook, EditRequest, EventSink, EventSinkClaim,
-    EventSinkSettle, ExtensionApproval, ExtensionApprovalWrite, ExtensionAudit,
+    ConfigSnapshotWrite, ConversationItem, DeliveryHook, EditRequest, EffectClaim, EventSink,
+    EventSinkClaim, EventSinkSettle, ExtensionApproval, ExtensionApprovalWrite, ExtensionAudit,
     ExtensionAuditWrite, ExtensionConfigReviewWrite, ExtensionRegistry, ExtensionRegistryWrite,
     InFlight, InboxFilter, InsertParentRequest, LinkOutcome, LinkPrRequest, LinkedTransition,
     MessageReceipt, MoveRequest, Moved, NewEnrollment, NewToken, OutboxCursor, OutboxRow,
-    PackSetting, ParentInserted, PendingChange, PendingChangeWrite, PollOutcome, PrSnapshot,
-    Priced, Pricer, PriorityOutcome, PriorityRequest, ProjectActivity, ProjectsAdded, PushWrite,
-    RankWrite, Recipient, RegistryConfigReviewWrite, RelateRequest, Related, RepriceRow,
-    RequestAdmission, RequestInsert, RequirementsOutcome, RequirementsRequest, Reservation,
-    ReviewMarkWrite, ReviewWrite, ReviseTaskEstimateRequest, SignalInsert, SnapshotFileWrite,
-    StageMove, StageMoved, StagesApplied, Store, StoreResult, StoredUsage, TaskFilter, TaskInsert,
-    TaskPush, TransitionRequest, Transitioned, UnblockRule, UsageBatch, UsageFilter, UsageGroup,
-    UsageRow, UsageWritten, WorkspaceWrite,
+    PackSetting, ParentInserted, PendingChange, PendingChangeWrite, PendingWakeEffect,
+    PendingWakeEffectSettlement, PollOutcome, PrSnapshot, Priced, Pricer, PriorityOutcome,
+    PriorityRequest, ProjectActivity, ProjectsAdded, PushWrite, RankWrite, Recipient,
+    RegistryConfigReviewWrite, RelateRequest, Related, RepriceRow, RequestAdmission, RequestInsert,
+    RequirementsOutcome, RequirementsRequest, Reservation, ReviewMarkWrite, ReviewWrite,
+    ReviseTaskEstimateRequest, SignalInsert, SnapshotFileWrite, StageMove, StageMoved,
+    StagesApplied, Store, StoreResult, StoredUsage, TaskFilter, TaskInsert, TaskPush,
+    TransitionRequest, Transitioned, UnblockRule, UsageBatch, UsageFilter, UsageGroup, UsageRow,
+    UsageWritten, WorkspaceWrite,
 };
 use super::{AgentMatch, ForgeRepoSync, ForgeRepoSyncOutcome, OptionSearch, TaskMatch};
 use super::{ClaimReceiver, Cover, ReceiverClaim, ReceiverLease};
@@ -62,6 +63,7 @@ mod delivery;
 mod delivery_merges;
 mod delivery_waits;
 mod done_ack;
+mod effects;
 mod engine;
 mod engine_sends;
 mod events;
@@ -465,20 +467,30 @@ impl Store for PostgresStore {
         &self,
         id: uuid::Uuid,
         attempt: i64,
+        lease_token: uuid::Uuid,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
-        PostgresStore::complete_task_source_effect(self, id, attempt, now).await
+        PostgresStore::complete_task_source_effect(self, id, attempt, lease_token, now).await
     }
     async fn retry_task_source_effect(
         &self,
         id: uuid::Uuid,
         attempt: i64,
+        lease_token: uuid::Uuid,
         available_at: OffsetDateTime,
         last_error: &str,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
-        PostgresStore::retry_task_source_effect(self, id, attempt, available_at, last_error, now)
-            .await
+        PostgresStore::retry_task_source_effect(
+            self,
+            id,
+            attempt,
+            lease_token,
+            available_at,
+            last_error,
+            now,
+        )
+        .await
     }
     async fn task_source_effect_health(
         &self,
@@ -487,6 +499,41 @@ impl Store for PostgresStore {
         host: &str,
     ) -> StoreResult<super::TaskSourceEffectHealth> {
         PostgresStore::task_source_effect_health(self, project, source, host).await
+    }
+    async fn enqueue_effect(&self, effect: &super::NewQueuedEffect) -> StoreResult<bool> {
+        PostgresStore::enqueue_effect(self, effect).await
+    }
+    async fn claim_effects(
+        &self,
+        claim: super::EffectClaim,
+    ) -> StoreResult<Vec<super::QueuedEffect>> {
+        PostgresStore::claim_effects(self, claim).await
+    }
+    async fn settle_effect(&self, settlement: &super::EffectSettlement) -> StoreResult<bool> {
+        PostgresStore::settle_effect(self, settlement).await
+    }
+    async fn hold_effect(&self, settlement: &super::EffectSettlement) -> StoreResult<bool> {
+        PostgresStore::hold_effect(self, settlement).await
+    }
+    async fn renew_effect(&self, renewal: super::EffectRenewal) -> StoreResult<bool> {
+        PostgresStore::renew_effect(self, renewal).await
+    }
+    async fn retry_dead_effect(&self, id: uuid::Uuid, now: OffsetDateTime) -> StoreResult<bool> {
+        PostgresStore::retry_dead_effect(self, id, now).await
+    }
+    async fn retry_dead_effect_audited(
+        &self,
+        id: uuid::Uuid,
+        now: OffsetDateTime,
+        audit: &super::ExtensionAuditWrite,
+    ) -> StoreResult<bool> {
+        PostgresStore::retry_dead_effect_audited(self, id, now, audit).await
+    }
+    async fn list_stuck_effects(
+        &self,
+        query: super::StuckEffectsQuery,
+    ) -> StoreResult<Vec<super::QueuedEffect>> {
+        PostgresStore::list_stuck_effects(self, query).await
     }
 
     async fn project_activity(&self) -> StoreResult<Vec<ProjectActivity>> {
@@ -1572,6 +1619,21 @@ impl Store for PostgresStore {
         session: Option<SessionId>,
     ) -> StoreResult<Vec<super::PendingWake>> {
         PostgresStore::pending_wakes(self, session).await
+    }
+
+    async fn claim_pending_wake_effects(
+        &self,
+        session: SessionId,
+        claim: EffectClaim,
+    ) -> StoreResult<Vec<PendingWakeEffect>> {
+        PostgresStore::claim_pending_wake_effects(self, session, claim).await
+    }
+
+    async fn settle_pending_wake_effect(
+        &self,
+        settlement: &PendingWakeEffectSettlement,
+    ) -> StoreResult<bool> {
+        PostgresStore::settle_pending_wake_effect(self, settlement).await
     }
 
     async fn drop_pending_wake(

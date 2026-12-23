@@ -403,7 +403,7 @@ store_matrix!(
         assert_eq!(row.error_class.as_deref(), Some("installation_suspended"));
         assert!(row.reason.contains("next attempt at"), "{}", row.reason);
         // Inside the backoff: not tried again.
-        f.clock.advance(Duration::seconds(30));
+        f.clock.advance(Duration::seconds(2));
         f.pass(&ex).await;
         assert_eq!(fake.count("review_round"), 1);
         // After it: tried again.

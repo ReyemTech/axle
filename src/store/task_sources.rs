@@ -58,6 +58,8 @@ pub struct ExternalRef {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskSourceEffect {
     pub id: uuid::Uuid,
+    /// Queue lease token used to fence completion and retry against stale workers.
+    pub lease_token: uuid::Uuid,
     pub source: String,
     pub host: String,
     pub external_id: String,

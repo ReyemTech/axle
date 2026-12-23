@@ -18,9 +18,9 @@
 //! - `/v1/admin/config*`: the workspace config repo for `axl config bind|status|sync`
 //!   (`super::config_admin`), behind the same `github` grant.
 //!
-//! A grant carries its purpose: a `move` grant opens every owner route, a `host-rename`
-//! grant only the rename, a `backup` grant only the backup and a `github` grant only the
-//! GitHub credential routes (none of them can export or import).
+//! A grant carries its purpose: a `move` grant opens every owner route, and each narrower
+//! grant (`host-rename`, `backup`, `github`, `effects`) opens only its named routes (none can
+//! export or import).
 //!
 //! Owner auth is never an agent token. A request is the owner's when it carries a live
 //! owner grant (`Authorization: Bearer axlo_…`) or the server's admin secret
@@ -126,6 +126,8 @@ pub enum GrantPurpose {
     /// `axl github …`: store, check, revoke and inspect GitHub credentials
     /// (`/v1/admin/github*`, `super::forge_admin`), nothing else.
     Github,
+    /// `axl effects`: inspect stuck effects and request an audited manual retry, nothing else.
+    Effects,
 }
 
 impl GrantPurpose {
@@ -134,6 +136,7 @@ impl GrantPurpose {
             "host-rename" => Self::HostRename,
             "backup" => Self::Backup,
             "github" => Self::Github,
+            "effects" => Self::Effects,
             _ => Self::Move,
         }
     }
@@ -145,6 +148,7 @@ impl GrantPurpose {
             Self::HostRename => "host-rename",
             Self::Backup => "backup",
             Self::Github => "github",
+            Self::Effects => "effects",
         }
     }
 }
@@ -343,6 +347,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
             state.clone(),
             require_backup_owner,
         ));
+    let effects = super::effects_admin::routes().route_layer(middleware::from_fn_with_state(
+        state.clone(),
+        require_effects_owner,
+    ));
     let github = super::forge_admin::routes()
         .merge(super::registry_admin::routes())
         .merge(super::config_admin::routes())
@@ -353,6 +361,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .merge(owner)
         .merge(rename)
         .merge(backup)
+        .merge(effects)
         .merge(github)
         .layer(middleware::map_response(no_store))
 }
@@ -412,6 +421,21 @@ pub async fn require_github_owner(
         req,
         next,
         &[GrantPurpose::Move, GrantPurpose::Github],
+    )
+    .await
+}
+
+/// As `require_owner`, also accepting an `effects` grant.
+pub async fn require_effects_owner(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    owner_gate(
+        &state,
+        req,
+        next,
+        &[GrantPurpose::Move, GrantPurpose::Effects],
     )
     .await
 }
@@ -641,7 +665,7 @@ async fn import(
 struct StartRequest {
     #[serde(default)]
     host: String,
-    /// `move` (the default), `host-rename`, `backup` or `github`.
+    /// `move` (the default), `host-rename`, `backup`, `github` or `effects`.
     #[serde(default)]
     purpose: String,
 }

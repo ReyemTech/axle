@@ -72,7 +72,7 @@ async fn linked_pr_effect_appends_non_closing_source_issue_reference() {
         .unwrap()
     {
         store
-            .complete_task_source_effect(effect.id, effect.attempts, T0)
+            .complete_task_source_effect(effect.id, effect.attempts, effect.lease_token, T0)
             .await
             .unwrap();
     }
@@ -164,7 +164,12 @@ async fn cancellation_effect_comments_with_reason_and_closes_the_issue() {
     assert_eq!(accepted[0].kind, "comment_accepted");
     assert!(
         store
-            .complete_task_source_effect(accepted[0].id, accepted[0].attempts, T0)
+            .complete_task_source_effect(
+                accepted[0].id,
+                accepted[0].attempts,
+                accepted[0].lease_token,
+                T0,
+            )
             .await
             .unwrap()
     );

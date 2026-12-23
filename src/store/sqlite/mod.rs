@@ -17,19 +17,20 @@ use super::scopes::DEFAULT_SCOPE_NAME;
 use super::{
     AddProjectsRequest, AttemptQuery, CapabilityProfile, CiWrite, CiWritten, ClaimAttempt,
     ClaimRequest, Claimable, Claimant, CompleteRequest, Completed, ConfigBlobWrite, ConfigSnapshot,
-    ConfigSnapshotWrite, ConversationItem, DeliveryHook, EditRequest, EventSink, EventSinkClaim,
-    EventSinkSettle, ExtensionApproval, ExtensionApprovalWrite, ExtensionAudit,
+    ConfigSnapshotWrite, ConversationItem, DeliveryHook, EditRequest, EffectClaim, EventSink,
+    EventSinkClaim, EventSinkSettle, ExtensionApproval, ExtensionApprovalWrite, ExtensionAudit,
     ExtensionAuditWrite, ExtensionConfigReviewWrite, ExtensionRegistry, ExtensionRegistryWrite,
     InFlight, InboxFilter, InsertParentRequest, LinkOutcome, LinkPrRequest, LinkedTransition,
     MessageReceipt, MoveRequest, Moved, NewEnrollment, NewToken, OutboxCursor, OutboxRow,
-    PackSetting, ParentInserted, PendingChange, PendingChangeWrite, PollOutcome, PrSnapshot,
-    Priced, Pricer, PriorityOutcome, PriorityRequest, ProjectActivity, ProjectsAdded, PushWrite,
-    RankWrite, Recipient, RegistryConfigReviewWrite, RelateRequest, Related, RepriceRow,
-    RequestAdmission, RequestInsert, RequirementsOutcome, RequirementsRequest, Reservation,
-    ReviewMarkWrite, ReviewWrite, ReviseTaskEstimateRequest, SignalInsert, SnapshotFileWrite,
-    StageMove, StageMoved, StagesApplied, Store, StoreResult, StoredUsage, TaskFilter, TaskInsert,
-    TaskPush, TransitionRequest, Transitioned, UnblockRule, UsageBatch, UsageFilter, UsageGroup,
-    UsageRow, UsageWritten, WorkspaceWrite,
+    PackSetting, ParentInserted, PendingChange, PendingChangeWrite, PendingWakeEffect,
+    PendingWakeEffectSettlement, PollOutcome, PrSnapshot, Priced, Pricer, PriorityOutcome,
+    PriorityRequest, ProjectActivity, ProjectsAdded, PushWrite, RankWrite, Recipient,
+    RegistryConfigReviewWrite, RelateRequest, Related, RepriceRow, RequestAdmission, RequestInsert,
+    RequirementsOutcome, RequirementsRequest, Reservation, ReviewMarkWrite, ReviewWrite,
+    ReviseTaskEstimateRequest, SignalInsert, SnapshotFileWrite, StageMove, StageMoved,
+    StagesApplied, Store, StoreResult, StoredUsage, TaskFilter, TaskInsert, TaskPush,
+    TransitionRequest, Transitioned, UnblockRule, UsageBatch, UsageFilter, UsageGroup, UsageRow,
+    UsageWritten, WorkspaceWrite,
 };
 use super::{AgentMatch, ForgeRepoSync, ForgeRepoSyncOutcome, OptionSearch, TaskMatch};
 use super::{ClaimReceiver, Cover, ReceiverClaim, ReceiverLease};
@@ -66,6 +67,7 @@ mod delivery;
 mod delivery_merges;
 mod delivery_waits;
 mod done_ack;
+mod effects;
 mod engine;
 mod engine_sends;
 mod events;
@@ -446,20 +448,30 @@ impl Store for SqliteStore {
         &self,
         id: uuid::Uuid,
         attempt: i64,
+        lease_token: uuid::Uuid,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
-        SqliteStore::complete_task_source_effect(self, id, attempt, now).await
+        SqliteStore::complete_task_source_effect(self, id, attempt, lease_token, now).await
     }
     async fn retry_task_source_effect(
         &self,
         id: uuid::Uuid,
         attempt: i64,
+        lease_token: uuid::Uuid,
         available_at: OffsetDateTime,
         last_error: &str,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
-        SqliteStore::retry_task_source_effect(self, id, attempt, available_at, last_error, now)
-            .await
+        SqliteStore::retry_task_source_effect(
+            self,
+            id,
+            attempt,
+            lease_token,
+            available_at,
+            last_error,
+            now,
+        )
+        .await
     }
     async fn task_source_effect_health(
         &self,
@@ -468,6 +480,41 @@ impl Store for SqliteStore {
         host: &str,
     ) -> StoreResult<super::TaskSourceEffectHealth> {
         SqliteStore::task_source_effect_health(self, project, source, host).await
+    }
+    async fn enqueue_effect(&self, effect: &super::NewQueuedEffect) -> StoreResult<bool> {
+        SqliteStore::enqueue_effect(self, effect).await
+    }
+    async fn claim_effects(
+        &self,
+        claim: super::EffectClaim,
+    ) -> StoreResult<Vec<super::QueuedEffect>> {
+        SqliteStore::claim_effects(self, claim).await
+    }
+    async fn settle_effect(&self, settlement: &super::EffectSettlement) -> StoreResult<bool> {
+        SqliteStore::settle_effect(self, settlement).await
+    }
+    async fn hold_effect(&self, settlement: &super::EffectSettlement) -> StoreResult<bool> {
+        SqliteStore::hold_effect(self, settlement).await
+    }
+    async fn renew_effect(&self, renewal: super::EffectRenewal) -> StoreResult<bool> {
+        SqliteStore::renew_effect(self, renewal).await
+    }
+    async fn retry_dead_effect(&self, id: uuid::Uuid, now: OffsetDateTime) -> StoreResult<bool> {
+        SqliteStore::retry_dead_effect(self, id, now).await
+    }
+    async fn retry_dead_effect_audited(
+        &self,
+        id: uuid::Uuid,
+        now: OffsetDateTime,
+        audit: &super::ExtensionAuditWrite,
+    ) -> StoreResult<bool> {
+        SqliteStore::retry_dead_effect_audited(self, id, now, audit).await
+    }
+    async fn list_stuck_effects(
+        &self,
+        query: super::StuckEffectsQuery,
+    ) -> StoreResult<Vec<super::QueuedEffect>> {
+        SqliteStore::list_stuck_effects(self, query).await
     }
     async fn project_activity(&self) -> StoreResult<Vec<ProjectActivity>> {
         SqliteStore::project_activity(self).await
@@ -1551,6 +1598,21 @@ impl Store for SqliteStore {
         session: Option<SessionId>,
     ) -> StoreResult<Vec<super::PendingWake>> {
         SqliteStore::pending_wakes(self, session).await
+    }
+
+    async fn claim_pending_wake_effects(
+        &self,
+        session: SessionId,
+        claim: EffectClaim,
+    ) -> StoreResult<Vec<PendingWakeEffect>> {
+        SqliteStore::claim_pending_wake_effects(self, session, claim).await
+    }
+
+    async fn settle_pending_wake_effect(
+        &self,
+        settlement: &PendingWakeEffectSettlement,
+    ) -> StoreResult<bool> {
+        SqliteStore::settle_pending_wake_effect(self, settlement).await
     }
 
     async fn drop_pending_wake(

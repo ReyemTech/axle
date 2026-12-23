@@ -47,6 +47,7 @@ fn effect_from(r: &SqliteRow) -> StoreResult<TaskSourceEffect> {
     };
     Ok(TaskSourceEffect {
         id: uuid_of::<uuid::Uuid>(r.try_get("id")?)?,
+        lease_token: uuid::Uuid::nil(),
         source: r.try_get("source")?,
         host: r.try_get("host")?,
         external_id: r.try_get("external_id")?,
@@ -207,19 +208,39 @@ impl SqliteStore {
         &self,
         c: TaskSourceEffectClaim,
     ) -> StoreResult<Vec<TaskSourceEffect>> {
+        if c.lease <= time::Duration::ZERO || c.limit == 0 {
+            return Err(crate::store::StoreError::Conflict(
+                "task source effect lease and claim limit must be positive".into(),
+            ));
+        }
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let now = ts::enc(c.now);
         let until = ts::enc(c.now + c.lease);
         let limit = c.limit.min(100) as i64;
-        let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM task_source_effects WHERE scope_id = ?1 AND completed_at IS NULL AND available_at<=?2 AND (lease_until IS NULL OR lease_until<=?2) ORDER BY available_at,id LIMIT ?3")
+        sqlx::query("UPDATE effects_queue SET state='dead',lease_token=NULL,lease_until=NULL,updated_at=?2 WHERE scope_id=?1 AND kind LIKE 'task_source.%' AND state='leased' AND lease_until<=?2 AND attempts>=max_attempts")
+            .bind(in_scope).bind(&now).execute(&mut *tx).await?;
+        sqlx::query("UPDATE task_source_effects SET claimed_at=NULL,lease_until=NULL WHERE scope_id=?1 AND completed_at IS NULL AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.scope_id=?1 AND q.scope_id=task_source_effects.scope_id AND q.id=task_source_effects.id AND q.state='dead')")
+            .bind(in_scope).execute(&mut *tx).await?;
+        let ids: Vec<String> = sqlx::query_scalar("SELECT q.id FROM effects_queue q JOIN task_source_effects d ON d.scope_id=?1 AND d.scope_id=q.scope_id AND d.id=q.id WHERE q.scope_id=?1 AND q.kind LIKE 'task_source.%' AND q.state IN ('pending','leased') AND q.next_attempt_at<=?2 AND (q.lease_until IS NULL OR q.lease_until<=?2) AND q.attempts<q.max_attempts AND d.completed_at IS NULL ORDER BY q.next_attempt_at,q.id LIMIT ?3")
             .bind(in_scope).bind(&now).bind(limit).fetch_all(&mut *tx).await?;
         let mut claimed = Vec::with_capacity(ids.len());
         for id in ids {
-            let row = sqlx::query("UPDATE task_source_effects SET attempts=attempts+1, claimed_at=?3, lease_until=?4 WHERE scope_id = ?1 AND id=?2 AND completed_at IS NULL AND (lease_until IS NULL OR lease_until<=?3) RETURNING id,source,host,external_id,effect_key,kind,payload_json,attempts,available_at,claimed_at,lease_until,completed_at,last_error,created_at")
-                .bind(in_scope).bind(id).bind(&now).bind(&until).fetch_optional(&mut *tx).await?;
+            let token = uuid::Uuid::now_v7();
+            let queue = sqlx::query("UPDATE effects_queue SET state='leased',attempts=attempts+1,lease_token=?3,lease_until=?4,updated_at=?5 WHERE scope_id=?1 AND id=?2 AND kind LIKE 'task_source.%' AND state IN ('pending','leased') AND next_attempt_at<=?5 AND (lease_until IS NULL OR lease_until<=?5) AND attempts<max_attempts RETURNING attempts,lease_token,next_attempt_at")
+                .bind(in_scope).bind(&id).bind(token.to_string()).bind(&until).bind(&now).fetch_optional(&mut *tx).await?;
+            let Some(queue) = queue else { continue };
+            let attempts: i64 = queue.try_get("attempts")?;
+            let next_attempt_at: String = queue.try_get("next_attempt_at")?;
+            let row = sqlx::query("UPDATE task_source_effects SET attempts=?3, available_at=?4, claimed_at=?5, lease_until=?6 WHERE scope_id=?1 AND id=?2 AND completed_at IS NULL RETURNING id,source,host,external_id,effect_key,kind,payload_json,attempts,available_at,claimed_at,lease_until,completed_at,last_error,created_at")
+                .bind(in_scope).bind(&id).bind(attempts).bind(next_attempt_at).bind(&now).bind(&until).fetch_optional(&mut *tx).await?;
             if let Some(row) = row {
-                claimed.push(effect_from(&row)?);
+                let mut effect = effect_from(&row)?;
+                effect.lease_token = uuid_of::<uuid::Uuid>(queue.try_get("lease_token")?)?;
+                claimed.push(effect);
+            } else {
+                sqlx::query("UPDATE effects_queue SET state='cancelled',lease_token=NULL,lease_until=NULL,updated_at=?3 WHERE scope_id=?1 AND id=?2")
+                    .bind(in_scope).bind(&id).bind(&now).execute(&mut *tx).await?;
             }
         }
         tx.commit().await?;
@@ -230,29 +251,53 @@ impl SqliteStore {
         &self,
         id: uuid::Uuid,
         attempt: i64,
+        lease_token: uuid::Uuid,
         now: time::OffsetDateTime,
     ) -> StoreResult<bool> {
         let mut tx = self.db.write().await?;
-        let n = sqlx::query("UPDATE task_source_effects SET completed_at=?4, claimed_at=NULL, lease_until=NULL WHERE scope_id = ?1 AND id=?2 AND attempts=?3 AND claimed_at IS NOT NULL AND lease_until>?4 AND completed_at IS NULL")
+        let n = sqlx::query("UPDATE effects_queue SET state='done',lease_token=NULL,lease_until=NULL,updated_at=?4 WHERE scope_id=?1 AND id=?2 AND lease_token=?3 AND state='leased' AND lease_until>?4")
+            .bind(self.db.scope()).bind(id.to_string()).bind(lease_token.to_string()).bind(ts::enc(now)).execute(&mut *tx).await?.rows_affected();
+        if n != 1 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let domain_n = sqlx::query("UPDATE task_source_effects SET completed_at=?4, claimed_at=NULL, lease_until=NULL WHERE scope_id=?1 AND id=?2 AND attempts=?3 AND claimed_at IS NOT NULL AND lease_until>?4 AND completed_at IS NULL")
             .bind(self.db.scope()).bind(id.to_string()).bind(attempt).bind(ts::enc(now)).execute(&mut *tx).await?.rows_affected();
+        if domain_n != 1 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
         tx.commit().await?;
-        Ok(n == 1)
+        Ok(true)
     }
 
     pub(super) async fn retry_task_source_effect(
         &self,
         id: uuid::Uuid,
         attempt: i64,
+        lease_token: uuid::Uuid,
         available_at: time::OffsetDateTime,
         last_error: &str,
         now: time::OffsetDateTime,
     ) -> StoreResult<bool> {
         let mut tx = self.db.write().await?;
-        let n = sqlx::query("UPDATE task_source_effects SET available_at=?5, last_error=?4, claimed_at=NULL, lease_until=NULL WHERE scope_id = ?1 AND id=?2 AND attempts=?3 AND claimed_at IS NOT NULL AND lease_until>?6 AND completed_at IS NULL")
-            .bind(self.db.scope()).bind(id.to_string()).bind(attempt).bind(safe_error(last_error)).bind(ts::enc(available_at)).bind(ts::enc(now))
+        let error_class = safe_error(last_error);
+        let n = sqlx::query("UPDATE effects_queue SET state=CASE WHEN attempts>=max_attempts THEN 'dead' ELSE 'pending' END,next_attempt_at=?4,lease_token=NULL,lease_until=NULL,last_error_class=?5,updated_at=?6 WHERE scope_id=?1 AND id=?2 AND lease_token=?3 AND state='leased' AND lease_until>?6")
+            .bind(self.db.scope()).bind(id.to_string()).bind(lease_token.to_string()).bind(ts::enc(available_at)).bind(&error_class).bind(ts::enc(now))
             .execute(&mut *tx).await?.rows_affected();
+        if n != 1 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let domain_n = sqlx::query("UPDATE task_source_effects SET available_at=?5,last_error=?4,claimed_at=NULL,lease_until=NULL WHERE scope_id=?1 AND id=?2 AND attempts=?3 AND claimed_at IS NOT NULL AND lease_until>?6 AND completed_at IS NULL")
+            .bind(self.db.scope()).bind(id.to_string()).bind(attempt).bind(error_class).bind(ts::enc(available_at)).bind(ts::enc(now))
+            .execute(&mut *tx).await?.rows_affected();
+        if domain_n != 1 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
         tx.commit().await?;
-        Ok(n == 1)
+        Ok(true)
     }
 
     pub(super) async fn task_source_effect_health(
@@ -262,7 +307,7 @@ impl SqliteStore {
         host: &str,
     ) -> StoreResult<TaskSourceEffectHealth> {
         let mut conn = self.db.read().await?;
-        let row = sqlx::query("SELECT (SELECT COUNT(*) FROM task_source_effects e JOIN external_refs r ON r.scope_id=e.scope_id AND r.source=e.source AND r.host=e.host AND r.external_id=e.external_id WHERE e.scope_id = ?1 AND r.scope_id = ?1 AND r.project_id=?2 AND e.source=?3 AND e.host=?4 AND e.completed_at IS NULL) AS pending,(SELECT last_error FROM task_source_effects e JOIN external_refs r ON r.scope_id=e.scope_id AND r.source=e.source AND r.host=e.host AND r.external_id=e.external_id WHERE e.scope_id = ?1 AND r.scope_id = ?1 AND r.project_id=?2 AND e.source=?3 AND e.host=?4 AND e.completed_at IS NULL AND e.last_error IS NOT NULL ORDER BY e.available_at DESC LIMIT 1) AS last_error,(SELECT available_at FROM task_source_effects e JOIN external_refs r ON r.scope_id=e.scope_id AND r.source=e.source AND r.host=e.host AND r.external_id=e.external_id WHERE e.scope_id = ?1 AND r.scope_id = ?1 AND r.project_id=?2 AND e.source=?3 AND e.host=?4 AND e.completed_at IS NULL AND e.last_error IS NOT NULL ORDER BY e.available_at DESC LIMIT 1) AS retry_at")
+        let row = sqlx::query("SELECT (SELECT COUNT(*) FROM task_source_effects e JOIN effects_queue q ON q.scope_id=?1 AND q.scope_id=e.scope_id AND q.id=e.id JOIN external_refs r ON r.scope_id=e.scope_id AND r.source=e.source AND r.host=e.host AND r.external_id=e.external_id WHERE e.scope_id=?1 AND r.scope_id=?1 AND r.project_id=?2 AND e.source=?3 AND e.host=?4 AND q.state IN ('pending','leased')) AS pending,(SELECT e.last_error FROM task_source_effects e JOIN effects_queue q ON q.scope_id=?1 AND q.scope_id=e.scope_id AND q.id=e.id JOIN external_refs r ON r.scope_id=e.scope_id AND r.source=e.source AND r.host=e.host AND r.external_id=e.external_id WHERE e.scope_id=?1 AND r.scope_id=?1 AND r.project_id=?2 AND e.source=?3 AND e.host=?4 AND q.state IN ('pending','leased') AND e.last_error IS NOT NULL ORDER BY q.next_attempt_at DESC LIMIT 1) AS last_error,(SELECT q.next_attempt_at FROM task_source_effects e JOIN effects_queue q ON q.scope_id=?1 AND q.scope_id=e.scope_id AND q.id=e.id JOIN external_refs r ON r.scope_id=e.scope_id AND r.source=e.source AND r.host=e.host AND r.external_id=e.external_id WHERE e.scope_id=?1 AND r.scope_id=?1 AND r.project_id=?2 AND e.source=?3 AND e.host=?4 AND q.state IN ('pending','leased') AND e.last_error IS NOT NULL ORDER BY q.next_attempt_at DESC LIMIT 1) AS retry_at")
             .bind(self.db.scope()).bind(project.to_string()).bind(source).bind(host).fetch_one(&mut *conn).await?;
         let retry: Option<String> = row.try_get("retry_at")?;
         Ok(TaskSourceEffectHealth {

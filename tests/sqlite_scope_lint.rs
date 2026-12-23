@@ -286,10 +286,22 @@ fn table_refs(sql: &str) -> Vec<(&'static str, &str, usize)> {
 
 /// How many times `sql` filters on the scope: `scope_id = ?1` (any alias), not `?10`.
 fn scope_filters(sql: &str) -> usize {
-    const FILTER: &str = "scope_id = ?1";
-    sql.match_indices(FILTER)
-        .filter(|(k, _)| !sql[k + FILTER.len()..].starts_with(|c: char| c.is_ascii_digit()))
-        .count()
+    let mut filters = 0;
+    let mut rest = sql;
+    while let Some((start, _)) = rest.match_indices("scope_id").next() {
+        let after_name = &rest[start + "scope_id".len()..];
+        let after_space = after_name.trim_start();
+        if let Some(after_equals) = after_space.strip_prefix('=') {
+            let after_equals = after_equals.trim_start();
+            if let Some(after_scope) = after_equals.strip_prefix("?1")
+                && !after_scope.starts_with(|c: char| c.is_ascii_digit())
+            {
+                filters += 1;
+            }
+        }
+        rest = &rest[start + "scope_id".len()..];
+    }
+    filters
 }
 
 /// Every `?N` number in `sql`, and whether it holds an anonymous `?`.
