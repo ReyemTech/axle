@@ -559,8 +559,9 @@ approved work request never go to the session that created the task or last rele
 They also never go to the creator's agent when it asked from another project (a work
 request, or a home project other than the task's). An agent's task for its own project can
 go to another session of the same agent. Both session exclusions end once the task is
-unblocked: a step a session queued behind its own work goes back to that session. A release
-after that excludes the releaser again.
+unblocked or the human starts it from the backlog: a step a session queued behind its own
+work goes back to that session, and so does a task it parked that the human then started. A
+release after that excludes the releaser again.
 
 **When nobody is woken.** A routable task that woke and reserved nobody (no session woken
 now, none given a pending wake) records a `not_routed` event once per routing episode. Its

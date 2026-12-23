@@ -2569,3 +2569,85 @@ store_matrix!(
         assert_eq!(env.woken(&idle, WakeTrigger::Queue).await, 1);
     }
 );
+
+// Production axl-da7c3299: an agent filed a backlog task, the human pressed Start, and its
+// creator (the only idle session) was still excluded as the creator, so nobody was woken.
+store_matrix!(a_started_backlog_task_wakes_its_creator, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let maker = env.session_of(PA, "m").await;
+    let busy = env.session_of(PA, "b").await;
+    env.busy(&busy).await;
+    let parked = env
+        .create(
+            Caller::Agent(&maker),
+            PA,
+            NewTask {
+                title: "parked by an agent".into(),
+                backlog: true,
+                ..NewTask::default()
+            },
+        )
+        .await;
+    env.idle(&maker).await;
+    env.tasks.start(parked.id).await.unwrap();
+    env.advance(Duration::seconds(6));
+    env.beat(&maker).await;
+    env.wake.tick().await.unwrap();
+    assert_eq!(reserved(&env, &maker).await, Some(parked.id));
+});
+
+// Production axl-0aa3247f: Plan this on a task blocked by another said nothing about the
+// blocker. The request says what it waits on, and is offered for planning once it is done.
+store_matrix!(
+    plan_this_on_a_blocked_task_names_the_blocker_and_waits_for_it,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let holder = env.session_of(PA, "h").await;
+        let planner = env.session_of(PA, "p").await;
+        let blocker = env.human_task(PA, "blocker").await;
+        assert!(matches!(
+            env.tasks.claim(&holder, blocker.id).await.unwrap(),
+            ClaimOutcome::Claimed(_)
+        ));
+        let parked = env
+            .create(
+                Caller::Human,
+                PA,
+                NewTask {
+                    title: "plan me".into(),
+                    backlog: true,
+                    blocked_by: vec![blocker.id],
+                    ..NewTask::default()
+                },
+            )
+            .await;
+        env.idle(&planner).await;
+        env.tasks.plan_this(parked.id).await.unwrap();
+        let note = env
+            .store
+            .task_events_page(
+                parked.id,
+                Some(axle::domain::TaskEventKind::PlanRequested),
+                None,
+                1,
+            )
+            .await
+            .unwrap()
+            .remove(0)
+            .note
+            .unwrap();
+        assert!(note.contains(&axle::domain::short_id(blocker.id)), "{note}");
+        let woken = async |env: &Env| {
+            env.woken(&planner, WakeTrigger::NewTask).await
+                + env.woken(&planner, WakeTrigger::Queue).await
+        };
+        assert_eq!(woken(&env).await, 0);
+        finish(&env, &holder, blocker.id).await;
+        env.advance(Duration::seconds(6));
+        env.beat(&planner).await;
+        env.wake.tick().await.unwrap();
+        assert_eq!(woken(&env).await, 1);
+    }
+);

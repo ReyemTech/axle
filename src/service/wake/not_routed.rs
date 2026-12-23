@@ -30,8 +30,9 @@ const MAX_SCOPE_KEYS: usize = 4;
 /// projects (a work request, `request_depth > 0`, or its home project is not the task's);
 /// otherwise just the session that created it and the session that last released it, so a
 /// task an agent made for its own project can go to that agent's other sessions. Both session
-/// exclusions end once the task is unblocked: a blocked step its creator queued is that
-/// session's own next step. A release after the latest unblock excludes the releaser again.
+/// exclusions end once the task is unblocked or the human starts it from the backlog: a
+/// blocked step its creator queued is that session's own next step, and a started backlog task
+/// is the human's ask. A release after the latest of those excludes the releaser again.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Exclusion {
     pub agent: Option<AgentId>,
@@ -283,14 +284,21 @@ impl WakeService {
             .await?
             .into_iter()
             .next();
-        // Both end at the latest unblock, read only when there is a session to exclude.
+        // Both end at the latest unblock or human Start (a task its creator parked in the
+        // backlog is news to it once started), read only when there is a session to exclude.
         // The store's own event order: `at`, then the v7 id when the clock ties.
         let unblocked = if creator.is_some() || released.is_some() {
-            self.store
-                .task_events_page(task.id, Some(TaskEventKind::Unblocked), None, 1)
-                .await?
-                .first()
-                .map(|e| (e.at, e.id))
+            let mut latest = None;
+            for kind in [TaskEventKind::Unblocked, TaskEventKind::Started] {
+                let at = self
+                    .store
+                    .task_events_page(task.id, Some(kind), None, 1)
+                    .await?
+                    .first()
+                    .map(|e| (e.at, e.id));
+                latest = latest.max(at);
+            }
+            latest
         } else {
             None
         };
