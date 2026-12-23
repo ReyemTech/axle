@@ -117,6 +117,8 @@ pub struct Config {
     pub resumed: bool,
     /// When this bridge enrols its session (`crate::session_mode`).
     pub enrol: Enrol,
+    /// `AXL_FLEET_RUN`: the fleet run this bridge serves, written to the session file.
+    pub fleet_run: Option<String>,
 }
 
 /// When a bridge enrols its Axle session.
@@ -217,6 +219,7 @@ impl Config {
                 Enrol::AtStart
             },
             resumed: false,
+            fleet_run: env.get(crate::shared::fleet::RUN_ENV).map(str::to_string),
         }
     }
 
@@ -263,6 +266,7 @@ impl Config {
             scope: self.scope.clone(),
             harness_session: self.harness_session.clone(),
             workspace: self.workspace.clone(),
+            fleet_run: self.fleet_run.clone(),
         }
     }
 }
@@ -1846,12 +1850,14 @@ pub async fn run(harness: &str, stop: impl Future<Output = ()>) {
         config.apply_resume(r);
     }
     // Codex starts its MCP servers for `codex exec` and `codex review` too, with only a few
-    // environment variables: its own arguments tell a one-shot run.
+    // environment variables: its own arguments tell a one-shot run. A fleet run is a session.
     if config.enrol == Enrol::AtStart
         && !config.resumed
         && config.harness == "codex"
-        && let Some(command) =
-            crate::session_mode::one_shot_codex_ancestor(std::os::unix::process::parent_id())
+        && let Some(command) = crate::session_mode::one_shot_unless_fleet(
+            std::os::unix::process::parent_id(),
+            env.get(crate::shared::fleet::RUN_ENV),
+        )
     {
         config.enrol = Enrol::OnFirstCall(command);
     }

@@ -346,3 +346,93 @@ async fn the_refresh_never_waits_for_a_slow_codex() {
         "kept the installed (no delegation) choice: {config}"
     );
 }
+
+/// The session file of this test process with `fleet_run`, as a fleet run's bridge writes it.
+fn write_fleet_session(home: &Path, server: &str, fleet_run: &str) {
+    let path = axle::bridge::session_file::path(home, std::process::id());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        json!({
+            "session_id": SessionId::new(),
+            "project_key": "github.com/acme/x",
+            "server_url": server,
+            "harness": "claude-code",
+            "fleet_run": fleet_run,
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+/// A fleet run's hook (`AXL_FLEET_RUN`) never takes an ancestor session's file, whose server
+/// and token are another session's (the harness spike sent a run token to the wrong server
+/// that way); it takes only its own run's, and its server from `AXL_SERVER_URL`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fleet_run_hook_uses_only_its_own_run_session_on_the_run_server() {
+    let home = TempHome::new();
+    let newer = server("999.4.0").await;
+    let notice = format!("axl {VERSION} is older than 999.4.0");
+    // An interactive session's file (no fleet run) on a newer server: not this run's.
+    write_session(home.path(), &newer);
+    let h = home.path().to_path_buf();
+    let fleet = [
+        ("AXL_FLEET_RUN", "0193a1b2-run"),
+        ("AXL_SERVER_URL", "http://127.0.0.1:9"),
+        ("AXL_TOKEN", "axl_run_token"),
+    ];
+    let (ctx, _) = blocking(move || session_start(&h, "{}", &fleet)).await;
+    assert!(
+        !ctx.contains(&notice),
+        "the ancestor's server was asked: {ctx}"
+    );
+    // Another run's file: not this one's either.
+    write_fleet_session(home.path(), &newer, "another-run");
+    let h = home.path().to_path_buf();
+    let (ctx, _) = blocking(move || session_start(&h, "{}", &fleet)).await;
+    assert!(!ctx.contains(&notice), "{ctx}");
+    // Its own run's file: the server is AXL_SERVER_URL, whatever the file says.
+    write_fleet_session(home.path(), "http://127.0.0.1:9", "0193a1b2-run");
+    let h = home.path().to_path_buf();
+    let url = newer.clone();
+    let (ctx, _) = blocking(move || {
+        session_start(
+            &h,
+            "{}",
+            &[
+                ("AXL_FLEET_RUN", "0193a1b2-run"),
+                ("AXL_SERVER_URL", &url),
+                ("AXL_TOKEN", "axl_run_token"),
+            ],
+        )
+    })
+    .await;
+    assert!(ctx.contains(&notice), "{ctx}");
+}
+
+/// A fleet run's hook never runs the `install --refresh` self-upgrade: it may be another
+/// `axl` than the one that installed the machine's harness configs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fleet_run_hook_never_refreshes_the_installed_configs() {
+    let home = TempHome::new();
+    let old = install_codex_with_old_binary(home.path());
+    let config = home.path().join(".codex/config.toml");
+    stamp(home.path(), Some("0.0.1"));
+    let h = home.path().to_path_buf();
+    let (ctx, _) = blocking(move || {
+        session_start(
+            &h,
+            "{}",
+            &[
+                ("AXL_FLEET_RUN", "0193a1b2-run"),
+                ("AXL_SERVER_URL", "http://127.0.0.1:9"),
+            ],
+        )
+    })
+    .await;
+    assert!(!ctx.contains("Axle updated its hooks"), "{ctx}");
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains(&*old.to_string_lossy()), "{text}");
+    let m = Manifest::load(&AxlDir::new(home.path())).unwrap();
+    assert_eq!(m.installed_by.as_deref(), Some("0.0.1"));
+}

@@ -1,4 +1,5 @@
-//! `axl service install | uninstall | start | stop | restart | status | logs`.
+//! `axl service install | uninstall | start | stop | restart | status | logs`, for the server
+//! unit or (`--node`) the fleet node daemon's.
 
 use std::io::Write;
 use std::path::Path;
@@ -6,7 +7,7 @@ use std::path::Path;
 use crate::client::{AxlDir, load_config};
 use crate::daemon::{
     self, DEFAULT_PORT, DaemonError, NoServiceManager, Runner, ServiceControl, ServiceState,
-    UnitSpec, install_unit, purge_db,
+    UnitKind, UnitSpec, install_node_unit, install_unit, purge_db,
 };
 
 pub enum ServiceAction {
@@ -27,12 +28,17 @@ pub fn run(
     axl: &Path,
     os: &str,
     runner: Box<dyn Runner>,
+    kind: UnitKind,
     action: ServiceAction,
     out: &mut dyn Write,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let dir = AxlDir::new(home);
     if let ServiceAction::Logs = action {
-        return logs(&dir, out);
+        return logs(&dir, kind, out);
+    }
+    if kind == UnitKind::Node {
+        let ctl = daemon::platform_unit(os, home, runner, kind)?;
+        return node(ctl.as_ref(), &dir, home, axl, action, out);
     }
     let port = match &action {
         ServiceAction::Install { port } => port.or(load_config(&dir)?.port).unwrap_or(DEFAULT_PORT),
@@ -45,6 +51,7 @@ pub fn run(
                 axl: axl.to_path_buf(),
                 home: home.to_path_buf(),
                 port,
+                ..UnitSpec::default()
             };
             install_unit(ctl.as_ref(), &dir, &spec)?;
             writeln!(
@@ -83,6 +90,51 @@ pub fn run(
     Ok(())
 }
 
+/// The node unit's actions: no port and no database.
+fn node(
+    ctl: &dyn ServiceControl,
+    dir: &AxlDir,
+    home: &Path,
+    axl: &Path,
+    action: ServiceAction,
+    out: &mut dyn Write,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match action {
+        ServiceAction::Install { .. } => {
+            if !crate::node::config::NodeConfig::path(home).exists() {
+                return Err(
+                    "this machine is not enrolled as a node; run `axl node enroll` first".into(),
+                );
+            }
+            let spec = UnitSpec::node(
+                axl.to_path_buf(),
+                home.to_path_buf(),
+                std::env::var("PATH").ok(),
+            );
+            install_node_unit(ctl, dir, &spec)?;
+            writeln!(out, "axl: node service installed and started")?;
+            writeln!(out, "axl: logs at {}", spec.log_path().display())?;
+        }
+        ServiceAction::Uninstall { .. } => {
+            ctl.uninstall()?;
+            writeln!(out, "axl: node service removed")?;
+        }
+        ServiceAction::Start => simple(ctl, |c| c.start(), "started", out)?,
+        ServiceAction::Stop => simple(ctl, |c| c.stop(), "stopped", out)?,
+        ServiceAction::Restart => simple(ctl, |c| c.restart(), "restarted", out)?,
+        ServiceAction::Status => {
+            let word = match ctl.status()? {
+                ServiceState::Running => "running",
+                ServiceState::Stopped => "installed but not running",
+                ServiceState::NotInstalled => "not installed (run `axl service install --node`)",
+            };
+            writeln!(out, "axl: node service {word}")?;
+        }
+        ServiceAction::Logs => unreachable!("handled by the caller"),
+    }
+    Ok(())
+}
+
 fn simple(
     ctl: &dyn ServiceControl,
     f: impl Fn(&dyn ServiceControl) -> Result<(), DaemonError>,
@@ -94,8 +146,12 @@ fn simple(
     Ok(())
 }
 
-fn logs(dir: &AxlDir, out: &mut dyn Write) -> Result<(), Box<dyn std::error::Error>> {
-    let path = dir.logs_dir().join("axl.log");
+fn logs(
+    dir: &AxlDir,
+    kind: UnitKind,
+    out: &mut dyn Write,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let path = dir.logs_dir().join(kind.log_name());
     match std::fs::read_to_string(&path) {
         Ok(text) => {
             let lines: Vec<&str> = text.lines().collect();

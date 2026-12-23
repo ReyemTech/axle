@@ -314,6 +314,18 @@ both ways update the same windows (with no named account, or several, they stay 
 and no Codex traffic goes through Axle. Sending a reading is fail-open: a refusal or an outage
 is dropped quietly, and the next reading follows.
 
+## Fleet runs
+
+On a [fleet node](../fleets.md) whose `permission_profile` is `full`, `axl node` starts Codex
+for each run: `codex exec --json -C <clone> --dangerously-bypass-approvals-and-sandbox -p
+axl-fleet -o <run>/tmp/last.txt <prompt>`. The `axl-fleet` profile
+(`~/.codex/axl-fleet.config.toml`, written by the node daemon and removed by `axl uninstall`)
+runs the Axle MCP server with the node's `axl` and forwards the run's variables to it; with it
+the bridge and hooks treat the `codex exec` as a session, not a one-shot run. Codex's hooks
+post no usage under `codex exec`, so the node sends the run's usage from its rollout file when
+it ends. Codex is not offered on a `sandboxed` node: its sandbox keeps the clone's `.git`
+read-only. Codex 0.179.0 or newer; the machine's own login (`codex login`).
+
 ## Manual setup
 
 Create a token on the server and put it in `~/.axl/token` on this machine (`axl login <url>`

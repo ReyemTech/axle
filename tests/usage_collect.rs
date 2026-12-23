@@ -97,6 +97,7 @@ fn session_at(url: &str, mtime: SystemTime) -> Option<(SessionInfo, SystemTime)>
             scope: None,
             harness_session: None,
             workspace: None,
+            fleet_run: None,
         },
         mtime,
     ))
@@ -879,6 +880,7 @@ async fn end_to_end_against_the_server() {
             scope: None,
             harness_session: None,
             workspace: None,
+            fleet_run: None,
         },
         SystemTime::UNIX_EPOCH,
     ));

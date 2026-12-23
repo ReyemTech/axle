@@ -6,7 +6,7 @@
 .SH NAME
 axl\-service\-uninstall \- Stop and remove the service; the database is kept
 .SH SYNOPSIS
-\fBaxl service uninstall\fR [\fB\-\-purge\fR]
+\fBaxl service uninstall\fR [\fB\-\-purge\fR] [\fB\-\-node\fR]
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH DESCRIPTION
@@ -17,6 +17,9 @@ Stop and remove the service; the database is kept
 .TP
 \fB\-\-purge\fR
 Also delete ~/.axl/axl.db
+.TP
+\fB\-\-node\fR
+The fleet node daemon\*(Aqs unit instead of the server\*(Aqs
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

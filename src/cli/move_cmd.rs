@@ -1155,6 +1155,7 @@ impl MoveHooks for SystemMoveHooks {
             axl: self.axl.clone(),
             home: self.home.clone(),
             port,
+            ..crate::daemon::UnitSpec::default()
         };
         crate::daemon::install_unit(ctl.as_ref(), &dir, &spec)
             .map_err(|e| usage(format!("cannot start the local service on {url}: {e}")))?;

@@ -1,0 +1,865 @@
+//! `axl node exec-run --run R` (plan §7.5): one run, as the daemon's child in its own
+//! session. The claim (with the run token) arrives on stdin, never argv. Prepare the run
+//! directory, clone, start the harness with the run's environment, stream its output to the
+//! server, then finish and wipe the scratch directories.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::mpsc;
+
+use super::api::{ApiError, GitTokenReply, NodeApi};
+use super::config::NodeConfig;
+use super::harness::{self, LaunchEnv, RunDirs};
+use crate::shared::fleet::{self as wire, ClaimedRun, LogChunk, LogUpload};
+
+/// Marker files the executor leaves in the run directory for the daemon.
+pub const FINISHED_MARK: &str = "finished";
+pub const AUTH_FAILED_MARK: &str = "auth_failed";
+
+/// Log batches go up at least this often.
+const FLUSH_EVERY: Duration = Duration::from_secs(2);
+/// A batch is sent once its JSON text reaches this size (the server takes 64 KiB a body).
+const BATCH_BYTES: usize = 32 * 1024;
+/// Output kept for the auth patterns (plan §9.5).
+const TAIL_BYTES: usize = 64 * 1024;
+/// The tail sent with `finish`.
+const FINISH_TAIL_BYTES: usize = 16 * 1024;
+/// Output kept while the server cannot take it.
+const PENDING_MAX: usize = 1024 * 1024;
+/// Tries for the last log batch and for `finish`.
+const FINAL_TRIES: u32 = 5;
+/// A lost run's group gets `SIGKILL` this long after `SIGTERM` (as the daemon's cancel).
+const KILL_GRACE: Duration = Duration::from_secs(10);
+
+/// This process's own binary, canonical: the run's `mcp.json`, the credential helper and the
+/// `gh` shim name it, never another `axl` found on `PATH` (plan §1.4).
+pub fn self_exe() -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(std::env::current_exe()?)
+}
+
+/// `s` cut to at most `max` bytes, on a character boundary.
+fn cut(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// The last `max` bytes of `s`, on a character boundary.
+fn tail_of(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut start = s.len() - max;
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
+/// Single-quoted for `sh`.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Masks the secrets this run knows (its token, the GitHub token) in a log line.
+#[derive(Clone, Default)]
+struct Masks(Arc<Mutex<Vec<String>>>);
+
+impl Masks {
+    fn add(&self, secret: &str) {
+        if secret.len() >= 8 {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(secret.to_string());
+        }
+    }
+
+    fn apply(&self, line: &str) -> String {
+        let mut out = line.to_string();
+        for s in self.0.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            out = out.replace(s.as_str(), "<redacted>");
+        }
+        out
+    }
+}
+
+/// Lines not yet accepted by the server. A failed upload keeps them for the next try.
+struct Upload {
+    api: NodeApi,
+    run: uuid::Uuid,
+    token: String,
+    epoch: i64,
+    batch: std::collections::VecDeque<LogChunk>,
+    size: usize,
+    capped: bool,
+    lost: tokio::sync::watch::Sender<bool>,
+}
+
+impl Upload {
+    fn push(&mut self, chunk: LogChunk) {
+        if self.capped {
+            return;
+        }
+        self.size += chunk.text.len() + 32;
+        self.batch.push_back(chunk);
+        // A long outage: keep the newest lines only.
+        while self.size > PENDING_MAX {
+            match self.batch.pop_front() {
+                Some(c) => self.size -= c.text.len() + 32,
+                None => break,
+            }
+        }
+    }
+
+    /// Sends what is pending, `BATCH_BYTES` at a time; `false` when an upload failed (the
+    /// lines stay pending).
+    async fn flush(&mut self) -> bool {
+        while !self.batch.is_empty() && !self.capped {
+            let mut take = 0;
+            let mut bytes = 0;
+            for c in &self.batch {
+                if take > 0 && bytes + c.text.len() + 32 > BATCH_BYTES {
+                    break;
+                }
+                bytes += c.text.len() + 32;
+                take += 1;
+            }
+            let upload = LogUpload {
+                chunks: self.batch.iter().take(take).cloned().collect(),
+            };
+            match self
+                .api
+                .log(self.run, &self.token, self.epoch, &upload)
+                .await
+            {
+                Ok(reply) => {
+                    self.batch.drain(..take);
+                    self.size = self.size.saturating_sub(bytes);
+                    self.capped = reply.capped;
+                }
+                Err(ApiError::Lost) => {
+                    let _ = self.lost.send(true);
+                    self.capped = true;
+                }
+                Err(e) => {
+                    eprintln!("axl node: could not upload run output (kept for a retry): {e}");
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// The run's output: masked and cut lines, batched to the server, and the tail kept here.
+struct Logger {
+    tx: Option<mpsc::UnboundedSender<(&'static str, String)>>,
+    masks: Masks,
+    tail: Arc<Mutex<String>>,
+    uploader: Option<tokio::task::JoinHandle<()>>,
+    /// Set when the server answered `run_lost`.
+    lost: tokio::sync::watch::Receiver<bool>,
+}
+
+impl Logger {
+    fn start(api: NodeApi, claim: &ClaimedRun, masks: Masks) -> Self {
+        let (tx, mut rx) = mpsc::unbounded_channel::<(&'static str, String)>();
+        let (lost_tx, lost) = tokio::sync::watch::channel(false);
+        let (run, token, epoch) = (claim.run, claim.token.clone(), claim.epoch);
+        let uploader = tokio::spawn(async move {
+            let mut up = Upload {
+                api,
+                run,
+                token,
+                epoch,
+                batch: std::collections::VecDeque::new(),
+                size: 0,
+                capped: false,
+                lost: lost_tx,
+            };
+            let mut seq = 0i64;
+            let mut last = Instant::now();
+            let mut tick = tokio::time::interval(FLUSH_EVERY);
+            loop {
+                let closed = tokio::select! {
+                    got = rx.recv() => match got {
+                        Some((stream, text)) => {
+                            up.push(LogChunk { seq, stream: stream.to_string(), text });
+                            seq += 1;
+                            false
+                        }
+                        None => true,
+                    },
+                    _ = tick.tick() => false,
+                };
+                if closed {
+                    // The last lines: a few tries, so a short outage loses nothing.
+                    for attempt in 0..FINAL_TRIES {
+                        if up.flush().await {
+                            break;
+                        }
+                        if attempt + 1 < FINAL_TRIES {
+                            tokio::time::sleep(FLUSH_EVERY).await;
+                        }
+                    }
+                    return;
+                }
+                if up.size >= BATCH_BYTES || last.elapsed() >= FLUSH_EVERY {
+                    last = Instant::now();
+                    up.flush().await;
+                }
+            }
+        });
+        Self {
+            tx: Some(tx),
+            masks,
+            tail: Arc::default(),
+            uploader: Some(uploader),
+            lost,
+        }
+    }
+
+    fn line(&self, stream: &'static str, text: &str) {
+        let masked = self.masks.apply(text);
+        let line = cut(&masked, wire::LOG_LINE_MAX).to_string();
+        {
+            let mut tail = self.tail.lock().unwrap_or_else(|e| e.into_inner());
+            tail.push_str(&line);
+            tail.push('\n');
+            if tail.len() > 2 * TAIL_BYTES {
+                *tail = tail_of(&tail, TAIL_BYTES).to_string();
+            }
+        }
+        if let Some(tx) = &self.tx {
+            let _ = tx.send((stream, line));
+        }
+    }
+
+    fn node(&self, text: &str) {
+        self.line("node", text);
+    }
+
+    fn tail(&self, max: usize) -> String {
+        let tail = self.tail.lock().unwrap_or_else(|e| e.into_inner());
+        tail_of(&tail, max).to_string()
+    }
+
+    /// Sends what is left.
+    async fn close(&mut self) {
+        self.tx.take();
+        if let Some(u) = self.uploader.take() {
+            let _ = u.await;
+        }
+    }
+}
+
+/// The environment a run's git and harness get on top of the daemon's (plan §9.4).
+fn run_env(
+    claim: &ClaimedRun,
+    cfg: &NodeConfig,
+    axl: &Path,
+    github: Option<&str>,
+    shim_dir: Option<&Path>,
+) -> Vec<(String, String)> {
+    let mut env = vec![
+        ("AXL_SERVER_URL".to_string(), cfg.server_url.clone()),
+        ("AXL_TOKEN".into(), claim.token.clone()),
+        ("AXL_HOST".into(), format!("{}.f{}", cfg.name, claim.slot)),
+        (wire::RUN_ENV.into(), claim.run.to_string()),
+        (wire::EPOCH_ENV.into(), claim.epoch.to_string()),
+        ("GIT_TERMINAL_PROMPT".into(), "0".into()),
+    ];
+    if let Some(token) = github {
+        // The helper through env only, never `.git/config`; an empty `credential.helper`
+        // first resets the machine's own helpers.
+        env.extend([
+            ("GIT_CONFIG_COUNT".into(), "2".into()),
+            ("GIT_CONFIG_KEY_0".into(), "credential.helper".into()),
+            ("GIT_CONFIG_VALUE_0".into(), String::new()),
+            (
+                "GIT_CONFIG_KEY_1".into(),
+                "credential.https://github.com.helper".into(),
+            ),
+            (
+                "GIT_CONFIG_VALUE_1".into(),
+                format!(
+                    "!{} node git-credential",
+                    sh_quote(&axl.display().to_string())
+                ),
+            ),
+            // Codex's login shell can put another `gh` ahead of the shim (spike S8).
+            ("GH_TOKEN".into(), token.to_string()),
+        ]);
+    }
+    if let Some(dir) = shim_dir {
+        let path = std::env::var("PATH").unwrap_or_default();
+        env.push(("PATH".into(), format!("{}:{path}", dir.display())));
+    }
+    env
+}
+
+/// The real `gh` on `PATH`, if any.
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
+}
+
+/// `<tmp>/bin/gh`: refreshes `GH_TOKEN` from the run's App token, then runs the real `gh`.
+fn write_gh_shim(dirs: &RunDirs, axl: &Path) -> std::io::Result<Option<PathBuf>> {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(real) = find_on_path("gh") else {
+        return Ok(None);
+    };
+    let bin = dirs.tmp.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    let script = format!(
+        "#!/bin/sh\nt=\"$({} node git-credential --print-token 2>/dev/null)\" && export GH_TOKEN=\"$t\"\nexec {} \"$@\"\n",
+        sh_quote(&axl.display().to_string()),
+        sh_quote(&real.display().to_string()),
+    );
+    let path = bin.join("gh");
+    std::fs::write(&path, script)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
+    Ok(Some(bin))
+}
+
+fn make_private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir)?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+}
+
+/// Runs `git` with `env`, its output into the log; its exit code.
+async fn git_logged(args: &[&str], cwd: &Path, env: &[(String, String)], log: &Logger) -> i32 {
+    let out = tokio::process::Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await;
+    match out {
+        Ok(o) => {
+            for l in String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .chain(String::from_utf8_lossy(&o.stderr).lines())
+            {
+                log.node(l);
+            }
+            o.status.code().unwrap_or(-1)
+        }
+        Err(e) => {
+            log.node(&format!("could not run git: {e}"));
+            -1
+        }
+    }
+}
+
+async fn git_out(args: &[&str], cwd: &Path) -> Option<String> {
+    let o = tokio::process::Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    o.status
+        .success()
+        .then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+/// The branch and head the run left (plan §7.5 step 5): the newest worktree with commits
+/// ahead of `origin/HEAD`, else the clone's own.
+pub async fn branch_and_head(clone: &Path) -> (Option<String>, Option<String>) {
+    let mut best: Option<(i64, Option<String>, String)> = None;
+    if let Some(list) = git_out(&["worktree", "list", "--porcelain"], clone).await {
+        for block in list.split("\n\n") {
+            let path = block.lines().find_map(|l| l.strip_prefix("worktree "));
+            let Some(path) = path.map(PathBuf::from) else {
+                continue;
+            };
+            let branch = block
+                .lines()
+                .find_map(|l| l.strip_prefix("branch refs/heads/"))
+                .map(str::to_string);
+            let ahead = git_out(&["rev-list", "--count", "origin/HEAD..HEAD"], &path)
+                .await
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or(0);
+            if ahead == 0 {
+                continue;
+            }
+            let (Some(head), Some(at)) = (
+                git_out(&["rev-parse", "HEAD"], &path).await,
+                git_out(&["log", "-1", "--format=%ct"], &path)
+                    .await
+                    .and_then(|t| t.parse::<i64>().ok()),
+            ) else {
+                continue;
+            };
+            if best.as_ref().is_none_or(|(t, _, _)| at > *t) {
+                best = Some((at, branch, head));
+            }
+        }
+    }
+    if let Some((_, branch, head)) = best {
+        return (branch, Some(head));
+    }
+    // No commits ahead of `origin/HEAD` it can see (no such ref, or none yet): the newest
+    // worktree other than the clone, which is where the Axle flow works.
+    if let Some(list) = git_out(&["worktree", "list", "--porcelain"], clone).await {
+        let clone_real = std::fs::canonicalize(clone).ok();
+        let mut newest: Option<(i64, Option<String>, String)> = None;
+        for block in list.split("\n\n") {
+            let Some(path) = block.lines().find_map(|l| l.strip_prefix("worktree ")) else {
+                continue;
+            };
+            let path = PathBuf::from(path);
+            if std::fs::canonicalize(&path).ok() == clone_real {
+                continue;
+            }
+            let branch = block
+                .lines()
+                .find_map(|l| l.strip_prefix("branch refs/heads/"))
+                .map(str::to_string);
+            let (Some(head), Some(at)) = (
+                git_out(&["rev-parse", "HEAD"], &path).await,
+                git_out(&["log", "-1", "--format=%ct"], &path)
+                    .await
+                    .and_then(|t| t.parse::<i64>().ok()),
+            ) else {
+                continue;
+            };
+            if newest.as_ref().is_none_or(|(t, _, _)| at > *t) {
+                newest = Some((at, branch, head));
+            }
+        }
+        if let Some((_, branch, head)) = newest {
+            return (branch, Some(head));
+        }
+    }
+    (
+        git_out(&["rev-parse", "--abbrev-ref", "HEAD"], clone)
+            .await
+            .filter(|b| b != "HEAD"),
+        git_out(&["rev-parse", "HEAD"], clone).await,
+    )
+}
+
+/// The Codex rollout file of `thread` under `$CODEX_HOME/sessions` (newest first).
+fn codex_rollout(codex_home: &Path, thread: &str) -> Option<PathBuf> {
+    fn walk(dir: &Path, thread: &str, depth: u32) -> Option<PathBuf> {
+        let mut entries: Vec<_> = std::fs::read_dir(dir).ok()?.flatten().collect();
+        entries.sort_by_key(|e| std::cmp::Reverse(e.file_name()));
+        for e in entries {
+            let p = e.path();
+            if p.is_dir() && depth > 0 {
+                if let Some(found) = walk(&p, thread, depth - 1) {
+                    return Some(found);
+                }
+            } else if p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(&format!("{thread}.jsonl")))
+            {
+                return Some(p);
+            }
+        }
+        None
+    }
+    walk(&codex_home.join("sessions"), thread, 3)
+}
+
+/// Codex's hooks post no usage under `codex exec` (spike S10): send it as `SessionEnd` would.
+async fn flush_codex_usage(
+    home: &Path,
+    claim: &ClaimedRun,
+    session: Option<crate::bridge::session_file::SessionInfo>,
+    thread: Option<&str>,
+    log: &Logger,
+) {
+    let (Some(info), Some(thread)) = (session, thread) else {
+        log.node("no Codex session to report usage for");
+        return;
+    };
+    let codex_home = harness::codex_home(home, &|k| std::env::var(k).ok());
+    let Some(rollout) = codex_rollout(&codex_home, thread) else {
+        log.node("no Codex rollout file to report usage from");
+        return;
+    };
+    let stdin = serde_json::json!({
+        "transcript_path": rollout.display().to_string(),
+        "session_id": thread,
+    })
+    .to_string();
+    let token = claim.token.clone();
+    let env = move |k: &str| {
+        if k == "AXL_TOKEN" {
+            Some(token.clone())
+        } else {
+            std::env::var(k).ok()
+        }
+    };
+    let collect = crate::usage::collect::Collect {
+        harness: crate::hook::Harness::Codex,
+        home,
+        stdin: &stdin,
+        session: Some((info, std::time::SystemTime::now())),
+        env: &env,
+        session_end: true,
+    };
+    if let Some(line) = crate::usage::collect::collect(collect).await {
+        log.node(&format!("usage: {line}"));
+    }
+}
+
+/// Runs one run; the process exit code.
+pub async fn exec_run(home: &Path, run: uuid::Uuid) -> i32 {
+    let mut input = String::new();
+    if std::io::stdin().read_to_string(&mut input).is_err() {
+        eprintln!("axl node exec-run: could not read the claim on stdin");
+        return 2;
+    }
+    let claim: ClaimedRun = match serde_json::from_str(&input) {
+        Ok(c) => c,
+        Err(_) => {
+            eprintln!("axl node exec-run: stdin is not a claimed run");
+            return 2;
+        }
+    };
+    drop(input);
+    if claim.run != run {
+        eprintln!(
+            "axl node exec-run: stdin holds run {}, not {run}",
+            claim.run
+        );
+        return 2;
+    }
+    let cfg = match NodeConfig::load(home) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("axl node exec-run: {e}");
+            return 2;
+        }
+    };
+    let api = NodeApi::new(&cfg.server_url);
+    let masks = Masks::default();
+    masks.add(&claim.token);
+    let mut log = Logger::start(api.clone(), &claim, masks.clone());
+    let report = execute(home, &cfg, &api, &claim, &masks, &mut log).await;
+    let dirs = RunDirs::new(&cfg.work_root(home), claim.run);
+    if let Some(mut report) = report {
+        log.close().await;
+        report.log_tail = Some(log.tail(FINISH_TAIL_BYTES));
+        let mut reported = false;
+        for attempt in 0..FINAL_TRIES {
+            match api
+                .finish(claim.run, &claim.token, claim.epoch, &report)
+                .await
+            {
+                Ok(()) | Err(ApiError::Lost) => {
+                    reported = true;
+                    break;
+                }
+                Err(e) => {
+                    eprintln!("axl node exec-run: could not report the end of the run: {e}");
+                    if attempt + 1 < FINAL_TRIES {
+                        tokio::time::sleep(Duration::from_secs(2u64 << attempt)).await;
+                    }
+                }
+            }
+        }
+        if report.auth_failed {
+            let _ = std::fs::write(dirs.root.join(AUTH_FAILED_MARK), claim.harness.as_bytes());
+        }
+        // Unreported, the daemon ends the run itself (as an executor that crashed).
+        if reported {
+            let _ = std::fs::write(dirs.root.join(FINISHED_MARK), b"");
+        }
+    } else {
+        log.close().await;
+    }
+    for d in [&dirs.tmp, &dirs.cfg] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+    0
+}
+
+/// Everything up to `finish`; `None` when the run was lost (nothing to report).
+async fn execute(
+    home: &Path,
+    cfg: &NodeConfig,
+    api: &NodeApi,
+    claim: &ClaimedRun,
+    masks: &Masks,
+    log: &mut Logger,
+) -> Option<wire::FinishReport> {
+    let fail = |error: String| {
+        Some(wire::FinishReport {
+            exit_code: -1,
+            error: Some(error),
+            ..wire::FinishReport::default()
+        })
+    };
+    let dirs = RunDirs::new(&cfg.work_root(home), claim.run);
+    for d in [&dirs.root, &dirs.tmp, &dirs.cfg] {
+        if let Err(e) = make_private_dir(d) {
+            return fail(format!("cannot create {}: {e}", d.display()));
+        }
+    }
+    match api
+        .phase(claim.run, &claim.token, claim.epoch, Some("cloning"))
+        .await
+    {
+        Err(ApiError::Lost) => return None,
+        Err(e) => log.node(&format!("could not report preparing: {e}")),
+        Ok(()) => {}
+    }
+    let axl = match self_exe() {
+        Ok(p) => p,
+        Err(e) => return fail(format!("cannot find this axl: {e}")),
+    };
+    let github = match api.git_token(claim.run, &claim.token, claim.epoch).await {
+        Ok(GitTokenReply::Token(t)) => {
+            masks.add(&t.token);
+            Some(t.token)
+        }
+        Ok(GitTokenReply::NoApp(why)) => {
+            log.node(&format!("using this machine's GitHub credentials: {why}"));
+            None
+        }
+        Err(ApiError::Lost) => return None,
+        // Only an explicit `no_app` falls back to the machine's own credentials: an outage
+        // must not switch a run to another GitHub identity.
+        Err(e) => return fail(format!("could not get the run's GitHub token: {e}")),
+    };
+    let shim = match github {
+        Some(_) => write_gh_shim(&dirs, &axl).unwrap_or_else(|e| {
+            log.node(&format!("no gh shim: {e}"));
+            None
+        }),
+        None => None,
+    };
+    let env = run_env(claim, cfg, &axl, github.as_deref(), shim.as_deref());
+
+    // The clone, over HTTPS (the sandbox blocks SSH keys).
+    let clone = dirs.clone.display().to_string();
+    let mut args = vec!["clone", "--filter=blob:none"];
+    if let Some(b) = claim.base_branch.as_deref() {
+        args.extend(["--branch", b]);
+    }
+    args.extend([claim.repo_url.as_str(), clone.as_str()]);
+    let code = git_logged(&args, &dirs.root, &env, log).await;
+    if code != 0 {
+        return fail(format!("git clone failed (exit {code})"));
+    }
+
+    let launch_env = LaunchEnv {
+        axl: &axl,
+        server_url: &cfg.server_url,
+        cargo_dirs: ["CARGO_HOME", "CARGO_TARGET_DIR"]
+            .iter()
+            .filter_map(|k| std::env::var_os(k).map(PathBuf::from))
+            .chain(
+                std::env::var_os("CARGO_HOME")
+                    .is_none()
+                    .then(|| home.join(".cargo")),
+            )
+            .collect(),
+    };
+    let launch = harness::launch(cfg, claim, &dirs, &launch_env);
+    for (path, text) in &launch.files {
+        if let Err(e) = crate::client::config::write_private(path, text.as_bytes()) {
+            return fail(format!("cannot write {}: {e}", path.display()));
+        }
+    }
+    let mut child = match tokio::process::Command::new(&launch.program)
+        .args(&launch.args)
+        .current_dir(&dirs.clone)
+        .env_remove(crate::session_mode::SESSION_ENV)
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return fail(format!("cannot start {}: {e}", launch.program)),
+    };
+    let pid = child.id().unwrap_or(0);
+    log.node(&format!("started {} (pid {pid})", launch.program));
+    let mut out = BufReader::new(child.stdout.take().expect("piped")).lines();
+    let mut err = BufReader::new(child.stderr.take().expect("piped")).lines();
+    let (mut out_done, mut err_done) = (false, false);
+    let mut result: Option<(String, bool)> = None;
+    let mut thread: Option<String> = None;
+    let mut session = None;
+    let mut lost = log.lost.clone();
+    let mut lost_closed = false;
+    let mut lost_at: Option<Instant> = None;
+    let mut grace = tokio::time::interval(Duration::from_secs(1));
+    let mut look = tokio::time::interval(Duration::from_secs(2));
+    let status = loop {
+        tokio::select! {
+            line = out.next_line(), if !out_done => match line {
+                Ok(Some(l)) => {
+                    if let Some(r) = harness::claude_result(&l) {
+                        result = Some(r);
+                    }
+                    if thread.is_none() {
+                        thread = harness::codex_thread(&l);
+                    }
+                    log.line("stdout", &l);
+                }
+                _ => out_done = true,
+            },
+            line = err.next_line(), if !err_done => match line {
+                Ok(Some(l)) => log.line("stderr", &l),
+                _ => err_done = true,
+            },
+            changed = lost.changed(), if !lost_closed => {
+                if changed.is_err() {
+                    lost_closed = true;
+                } else if *lost.borrow() {
+                    lost_closed = true;
+                    log.node("the server says this run is no longer live; stopping it");
+                    // The whole group, as a cancel would: this executor stays to reap it.
+                    // SAFETY: plain signal calls; SIGTERM is ignored here only.
+                    unsafe {
+                        libc::signal(libc::SIGTERM, libc::SIG_IGN);
+                        libc::kill(-libc::getpgrp(), libc::SIGTERM);
+                    }
+                    lost_at = Some(Instant::now());
+                }
+            }
+            _ = grace.tick(), if lost_at.is_some_and(|t| t.elapsed() >= KILL_GRACE) => {
+                // SAFETY: as above; this ends the executor too, which has nothing to report.
+                unsafe { libc::kill(-libc::getpgrp(), libc::SIGKILL) };
+            }
+            _ = look.tick(), if session.is_none() && claim.harness == "codex" => {
+                session = std::fs::read(crate::bridge::session_file::path(home, pid))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok());
+            }
+            s = child.wait(), if out_done && err_done => break s,
+        }
+    };
+    if *log.lost.borrow() {
+        return None;
+    }
+    let exit_code = match status {
+        Ok(s) => s.code().unwrap_or(-1),
+        Err(_) => -1,
+    };
+    log.node(&format!("{} exited with {exit_code}", launch.program));
+    if claim.harness == "codex" {
+        flush_codex_usage(home, claim, session, thread.as_deref(), log).await;
+    }
+    let (branch, head_sha) = branch_and_head(&dirs.clone).await;
+    let summary = if claim.harness == "codex" {
+        std::fs::read_to_string(dirs.tmp.join("last.txt"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        result.as_ref().map(|(text, _)| text.clone())
+    };
+    // Re-probe first (exit 1 means signed out); the patterns catch a login that only looks
+    // valid locally (plan §9.5).
+    let auth_failed = exit_code != 0
+        && (!harness::signed_in(&claim.harness, &cfg.bin(&claim.harness)).await
+            || wire::auth_failed_in(&claim.harness, &log.tail(TAIL_BYTES)));
+    let error = if auth_failed {
+        Some(format!(
+            "{} is signed out on {}: sign in there and retry",
+            claim.harness, cfg.name
+        ))
+    } else if exit_code != 0 {
+        Some(format!("{} exited with {exit_code}", launch.program))
+    } else {
+        result
+            .filter(|(_, is_error)| *is_error)
+            .map(|(text, _)| text)
+    };
+    // The harness's own words can quote a secret: mask them as the log is.
+    Some(wire::FinishReport {
+        exit_code,
+        summary: summary.map(|s| masks.apply(&s)),
+        branch,
+        head_sha,
+        error: error.map(|e| masks.apply(&e)),
+        log_tail: None,
+        auth_failed,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cuts_on_char_boundaries_and_masks() {
+        assert_eq!(cut("héllo", 2), "h");
+        assert_eq!(tail_of("héllo", 4), "llo");
+        let m = Masks::default();
+        m.add("axl_secret_token");
+        m.add("short");
+        assert_eq!(m.apply("t=axl_secret_token short"), "t=<redacted> short");
+        assert_eq!(sh_quote("/a b/it's"), "'/a b/it'\\''s'");
+    }
+
+    #[tokio::test]
+    async fn the_branch_is_the_run_worktree_s_not_the_clone_s() {
+        let root = std::env::temp_dir().join(format!("axl-node-br-{}", uuid::Uuid::now_v7()));
+        let clone = root.join("clone");
+        std::fs::create_dir_all(&clone).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(dir)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&clone, &["init", "-q", "-b", "main"]);
+        git(&clone, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        let (branch, _) = branch_and_head(&clone).await;
+        assert_eq!(branch.as_deref(), Some("main"));
+        git(
+            &clone,
+            &["worktree", "add", "-q", "-b", "axl-12345678", "../wt"],
+        );
+        git(
+            &root.join("wt"),
+            &["commit", "-q", "--allow-empty", "-m", "work"],
+        );
+        let (branch, head) = branch_and_head(&clone).await;
+        assert_eq!(branch.as_deref(), Some("axl-12345678"));
+        let want = git_out(&["rev-parse", "HEAD"], &root.join("wt")).await;
+        assert_eq!(head, want);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

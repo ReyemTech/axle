@@ -15,9 +15,47 @@ pub const RUN_LOST: &str = "run_lost";
 /// The harnesses a fleet runs in phase 2.
 pub const HARNESSES: [&str; 2] = ["claude-code", "codex"];
 
-/// The oldest harness version a node may offer, per harness (the versions the spike ran;
-/// Claude Code's `sandboxed` profile needs `--permission-prompts none`, v2.1.259).
-pub const MIN_VERSIONS: [(&str, &str); 2] = [("claude-code", "2.1.259"), ("codex", "0.179.0")];
+/// The oldest harness version a node may offer, per harness: the versions the harness spike
+/// ran (plan §1.4).
+pub const MIN_VERSIONS: [(&str, &str); 2] = [("claude-code", "2.1.351"), ("codex", "0.179.0")];
+
+/// Set in a fleet run's harness environment: the run's id. Hooks and the bridge read it.
+pub const RUN_ENV: &str = "AXL_FLEET_RUN";
+/// Set beside [`RUN_ENV`]: the run's lease epoch (sent as [`EPOCH_HEADER`]).
+pub const EPOCH_ENV: &str = "AXL_FLEET_EPOCH";
+/// The Codex profile a fleet run starts with (`codex exec -p axl-fleet`), written by the node
+/// daemon to `$CODEX_HOME/axl-fleet.config.toml`.
+pub const CODEX_PROFILE: &str = "axl-fleet";
+
+/// Text in a harness's output that means its login failed (plan §1.4, from the recorded
+/// fixtures in `tests/fixtures/fleet/`). Never a bare `401 Unauthorized` or `authentication
+/// required`: the axl hook and other MCP servers print those into the same streams.
+pub const AUTH_PATTERNS: [(&str, &[&str]); 2] = [
+    (
+        "claude-code",
+        &[
+            "\"error\":\"authentication_failed\"",
+            "Not logged in · Please run /login",
+            "Invalid API key · Fix external API key",
+        ],
+    ),
+    (
+        "codex",
+        &[
+            "Not logged in. Run `codex login`",
+            "auth error: 401",
+            "invalid_api_key",
+        ],
+    ),
+];
+
+/// Whether `output` (a harness run's output) shows that `harness`'s login failed.
+pub fn auth_failed_in(harness: &str, output: &str) -> bool {
+    AUTH_PATTERNS
+        .iter()
+        .find(|(h, _)| *h == harness)
+        .is_some_and(|(_, pats)| pats.iter().any(|p| output.contains(p)))
+}
 
 /// Most bytes of one log line the server keeps; longer lines are cut.
 pub const LOG_LINE_MAX: usize = 8 * 1024;
@@ -245,7 +283,8 @@ mod tests {
     #[test]
     fn versions_compare_numerically() {
         assert!(version_accepted("claude-code", "2.1.351 (Claude Code)"));
-        assert!(version_accepted("claude-code", "2.1.259"));
+        assert!(version_accepted("claude-code", "2.1.351"));
+        assert!(!version_accepted("claude-code", "2.1.259"));
         assert!(!version_accepted("claude-code", "2.1.99"));
         assert!(version_accepted("codex", "codex-cli 0.179.0"));
         assert!(!version_accepted("codex", "codex-cli 0.98.0"));

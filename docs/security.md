@@ -65,6 +65,13 @@ Fleet nodes (`axl node`) run tasks headless with the node machine's own harness 
   revoked at GitHub when the run ends or is lost. Without `AXL_SECRET_KEY`, without an App
   installation with write access, or with `delivery.write_credential = pat`, there is none:
   the node uses the machine's own git and `gh` credentials, which Axle cannot cut off.
+- **On the node.** Each run is its own process group (`setsid`): cancel, timeout and loss
+  stop the whole tree. The run's `mcp.json`, credential helper and `gh` wrapper name the
+  node's own `axl`. Inside a run (`AXL_FLEET_RUN`) the hooks use only that run's own session
+  file and the server in `AXL_SERVER_URL`, never an ancestor session's, and never rewrite the
+  machine's harness configs (`install --refresh`). `sandboxed` Claude Code runs write only in
+  the run's directory and reach only GitHub, the Axle server and the package registries;
+  `full` is opt-in per node.
 - **The human wins.** Cancelling, marking done or force-releasing a task cancels its live run
   in the same transaction; a lost or timed-out run's token is revoked by the scheduler.
 - **Audit.** Run events (queued, claimed, preparing, session bound, log capped, finished,

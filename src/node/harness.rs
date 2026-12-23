@@ -1,0 +1,446 @@
+//! Per harness (plan §9): the version and login probes, the command line and the files it
+//! needs, and reading the run's summary. Claude Code runs `sandboxed` or `full`; Codex runs
+//! `full` only (the harness spike, §1.4: its sandbox keeps the clone's `.git` read-only).
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use super::config::NodeConfig;
+use crate::shared::fleet::{self as wire, HarnessOffer};
+
+/// A probe (`--version`, the login check) gets this long.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The run's directories: `<work_root>/<run>/{clone,tmp,cfg}`.
+#[derive(Debug, Clone)]
+pub struct RunDirs {
+    pub root: PathBuf,
+    pub clone: PathBuf,
+    pub tmp: PathBuf,
+    pub cfg: PathBuf,
+}
+
+impl RunDirs {
+    pub fn new(work_root: &Path, run: uuid::Uuid) -> Self {
+        let root = work_root.join(run.to_string());
+        Self {
+            clone: root.join("clone"),
+            tmp: root.join("tmp"),
+            cfg: root.join("cfg"),
+            root,
+        }
+    }
+}
+
+/// Runs `bin args…` with stdin closed; `(exit success, stdout)`, `None` when it could not
+/// start or ran out of time.
+async fn probe_cmd(bin: &str, args: &[&str]) -> Option<(bool, String)> {
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .env_remove(crate::session_mode::SESSION_ENV)
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(PROBE_TIMEOUT, cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    Some((
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    ))
+}
+
+/// The harness's login check (plan §1.1): `claude auth status --json` and `codex login
+/// status` exit 0 when signed in.
+pub async fn signed_in(harness: &str, bin: &str) -> bool {
+    let args: &[&str] = match harness {
+        "claude-code" => &["auth", "status", "--json"],
+        "codex" => &["login", "status"],
+        _ => return false,
+    };
+    probe_cmd(bin, args).await.is_some_and(|(ok, _)| ok)
+}
+
+/// What this node offers of `harness`: `None` when it is disabled, not installed, older
+/// than `MIN_VERSIONS`, or (Codex) the node is not `full`.
+pub async fn probe(cfg: &NodeConfig, harness: &str) -> Option<HarnessOffer> {
+    if cfg.harness(harness).enabled == Some(false) || (harness == "codex" && !cfg.full()) {
+        return None;
+    }
+    let bin = cfg.bin(harness);
+    let (ok, out) = probe_cmd(&bin, &["--version"]).await?;
+    let version = out.lines().next().unwrap_or_default().trim().to_string();
+    if !ok || !wire::version_accepted(harness, &version) {
+        return None;
+    }
+    let login = if signed_in(harness, &bin).await {
+        "ok"
+    } else {
+        "needs_login"
+    };
+    Some(HarnessOffer {
+        name: harness.to_string(),
+        version,
+        login: login.to_string(),
+    })
+}
+
+/// A harness launch: the program, its arguments, and files to write first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Launch {
+    pub program: String,
+    pub args: Vec<String>,
+    pub files: Vec<(PathBuf, String)>,
+}
+
+/// The hosts a `sandboxed` Claude run may reach: GitHub, the Axle server and the package
+/// registries (owner decision Q4).
+const ALLOWED_DOMAINS: [&str; 9] = [
+    "github.com",
+    "api.github.com",
+    "*.githubusercontent.com",
+    "crates.io",
+    "static.crates.io",
+    "index.crates.io",
+    "registry.npmjs.org",
+    "pypi.org",
+    "files.pythonhosted.org",
+];
+
+/// What a launch needs beyond the config and the claim.
+pub struct LaunchEnv<'a> {
+    /// The installed `axl` (this process's own canonical path).
+    pub axl: &'a Path,
+    pub server_url: &'a str,
+    /// `CARGO_HOME`, `CARGO_TARGET_DIR`: also writable under the sandbox.
+    pub cargo_dirs: Vec<PathBuf>,
+}
+
+/// The command line and files for `claim` (plan §9.3).
+pub fn launch(
+    cfg: &NodeConfig,
+    claim: &wire::ClaimedRun,
+    dirs: &RunDirs,
+    env: &LaunchEnv<'_>,
+) -> Launch {
+    let bin = cfg.bin(&claim.harness);
+    let run_dir = dirs.root.display().to_string();
+    if claim.harness == "codex" {
+        let last = dirs.tmp.join("last.txt").display().to_string();
+        return Launch {
+            program: bin,
+            args: vec![
+                "exec".into(),
+                "--json".into(),
+                "-C".into(),
+                dirs.clone.display().to_string(),
+                "--add-dir".into(),
+                run_dir,
+                "--dangerously-bypass-approvals-and-sandbox".into(),
+                "-p".into(),
+                wire::CODEX_PROFILE.into(),
+                "-o".into(),
+                last,
+                claim.prompt.clone(),
+            ],
+            files: Vec::new(),
+        };
+    }
+    let mcp = dirs.cfg.join("mcp.json");
+    let mcp_json = json!({"mcpServers": {"axle": {
+        "command": env.axl.display().to_string(),
+        "args": ["bridge", "--harness", "claude-code"],
+    }}});
+    let mut files = vec![(mcp.clone(), mcp_json.to_string())];
+    let mut args = vec![
+        "-p".to_string(),
+        claim.prompt.clone(),
+        "--output-format".into(),
+        "stream-json".into(),
+        "--verbose".into(),
+        "--mcp-config".into(),
+        mcp.display().to_string(),
+        "--strict-mcp-config".into(),
+    ];
+    if cfg.full() {
+        args.push("--dangerously-skip-permissions".into());
+    } else {
+        let settings = dirs.cfg.join("settings.json");
+        files.push((settings.clone(), sandbox_settings(dirs, env).to_string()));
+        let accept_edits =
+            cfg.harness("claude-code").permission_mode.as_deref() == Some("acceptEdits");
+        if accept_edits {
+            // `auto` needs no list; `acceptEdits` denies the MCP tools unless listed (S5).
+            let mut allow = vec!["mcp__axle__*".to_string()];
+            allow.extend(cfg.allow.iter().cloned());
+            args.extend(["--permission-mode".into(), "acceptEdits".into()]);
+            args.extend(["--allowedTools".into(), allow.join(" ")]);
+        } else {
+            args.extend(["--permission-mode".into(), "auto".into()]);
+        }
+        args.extend([
+            "--permission-prompts".into(),
+            "none".into(),
+            "--settings".into(),
+            settings.display().to_string(),
+        ]);
+    }
+    args.extend([
+        "--add-dir".into(),
+        run_dir,
+        "-n".into(),
+        format!("run-{}", claim.short),
+    ]);
+    Launch {
+        program: bin,
+        args,
+        files,
+    }
+}
+
+/// Claude Code's `sandboxed` settings (plan §9.3).
+fn sandbox_settings(dirs: &RunDirs, env: &LaunchEnv<'_>) -> Value {
+    let mut write = vec![dirs.root.display().to_string()];
+    write.extend(env.cargo_dirs.iter().map(|d| d.display().to_string()));
+    let mut domains: Vec<String> = ALLOWED_DOMAINS.iter().map(|d| d.to_string()).collect();
+    if let Some(host) = url::Url::parse(env.server_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+    {
+        domains.push(host);
+    }
+    json!({
+        "permissions": { "denyInsteadOfPrompting": true },
+        "sandbox": {
+            "enabled": true,
+            "failIfUnavailable": true,
+            "allowUnsandboxedCommands": false,
+            "filesystem": { "allowWrite": write },
+            "network": { "allowedDomains": domains },
+        }
+    })
+}
+
+/// `$CODEX_HOME/axl-fleet.config.toml`, the profile every Codex run starts with: the axle
+/// MCP server is this `axl`, and gets the run's variables (Codex forwards only those listed).
+pub fn codex_profile(axl: &Path) -> String {
+    let q = |s: &str| serde_json::to_string(s).unwrap_or_default();
+    format!(
+        "# Written by `axl node` for Axle fleet runs (`codex exec -p {profile}`); `axl uninstall` \
+         removes it.\n[mcp_servers.axle]\ncommand = {axl}\nargs = [\"bridge\", \"--harness\", \
+         \"codex\"]\nenv_vars = [\"AXL_SERVER_URL\", \"AXL_TOKEN\", \"AXL_HOST\", {run}, \
+         {epoch}]\n\n[sandbox_workspace_write]\nnetwork_access = true\n",
+        profile = wire::CODEX_PROFILE,
+        axl = q(&axl.display().to_string()),
+        run = q(wire::RUN_ENV),
+        epoch = q(wire::EPOCH_ENV),
+    )
+}
+
+/// Where Codex reads profiles: `$CODEX_HOME`, else `~/.codex`.
+pub fn codex_home(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
+    env("CODEX_HOME")
+        .filter(|h| !h.trim().is_empty())
+        .map_or_else(|| home.join(".codex"), PathBuf::from)
+}
+
+/// The fleet profile's path under `codex_home`.
+pub fn codex_profile_path(codex_home: &Path) -> PathBuf {
+    codex_home.join(format!("{}.config.toml", wire::CODEX_PROFILE))
+}
+
+/// Claude Code's result: the **last** line whose `type` is `result` (a plugin's `system` line
+/// can follow it, S5): its `result` text and `is_error`.
+pub fn claude_result(line: &str) -> Option<(String, bool)> {
+    let v: Value = serde_json::from_str(line.trim()).ok()?;
+    if v["type"] != "result" {
+        return None;
+    }
+    Some((
+        v["result"].as_str().unwrap_or_default().to_string(),
+        v["is_error"].as_bool().unwrap_or(false),
+    ))
+}
+
+/// Codex's `thread.started` line: the thread id (its rollout file ends in it).
+pub fn codex_thread(line: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(line.trim()).ok()?;
+    (v["type"] == "thread.started")
+        .then(|| v["thread_id"].as_str().map(str::to_string))
+        .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claim(harness: &str) -> wire::ClaimedRun {
+        wire::ClaimedRun {
+            run: uuid::Uuid::now_v7(),
+            epoch: 1,
+            token: "axl_run_secret".into(),
+            expires_at: time::OffsetDateTime::UNIX_EPOCH,
+            task: uuid::Uuid::now_v7(),
+            short: "axl-12345678".into(),
+            project_key: "github.com/acme/web".into(),
+            repo_url: "https://github.com/acme/web.git".into(),
+            base_branch: None,
+            harness: harness.into(),
+            purpose: "work".into(),
+            slot: 1,
+            prompt: "[axl fleet] work it".into(),
+        }
+    }
+
+    fn env() -> LaunchEnv<'static> {
+        LaunchEnv {
+            axl: Path::new("/opt/homebrew/bin/axl"),
+            server_url: "https://axle.example:7420",
+            cargo_dirs: vec![PathBuf::from("/Users/n/.cargo")],
+        }
+    }
+
+    #[test]
+    fn claude_sandboxed_full_and_accept_edits() {
+        let dirs = RunDirs::new(Path::new("/w"), uuid::Uuid::nil());
+        let mut cfg = NodeConfig::new("https://axle.example", "mini");
+        let l = launch(&cfg, &claim("claude-code"), &dirs, &env());
+        assert_eq!(l.program, "claude");
+        assert_eq!(&l.args[..2], ["-p", "[axl fleet] work it"]);
+        let joined = l.args.join(" ");
+        for want in [
+            "--output-format stream-json --verbose",
+            "--strict-mcp-config",
+            "--permission-mode auto --permission-prompts none --settings",
+            "-n run-axl-12345678",
+        ] {
+            assert!(joined.contains(want), "{want}: {joined}");
+        }
+        assert!(!joined.contains("axl_run_secret"), "no token in argv");
+        let mcp: Value = serde_json::from_str(&l.files[0].1).unwrap();
+        assert_eq!(
+            mcp["mcpServers"]["axle"]["command"],
+            "/opt/homebrew/bin/axl"
+        );
+        let settings: Value = serde_json::from_str(&l.files[1].1).unwrap();
+        assert_eq!(settings["sandbox"]["failIfUnavailable"], true);
+        let domains = settings["sandbox"]["network"]["allowedDomains"].to_string();
+        assert!(domains.contains("\"axle.example\""), "{domains}");
+        let write = settings["sandbox"]["filesystem"]["allowWrite"].to_string();
+        assert!(write.contains("/Users/n/.cargo"), "{write}");
+
+        cfg.harness.insert(
+            "claude-code".into(),
+            super::super::config::HarnessConfig {
+                permission_mode: Some("acceptEdits".into()),
+                ..Default::default()
+            },
+        );
+        cfg.allow = vec!["Bash(cargo:*)".into()];
+        let joined = launch(&cfg, &claim("claude-code"), &dirs, &env())
+            .args
+            .join(" ");
+        assert!(
+            joined.contains(
+                "--permission-mode acceptEdits --allowedTools mcp__axle__* Bash(cargo:*)"
+            ),
+            "{joined}"
+        );
+
+        cfg.permission_profile = "full".into();
+        let l = launch(&cfg, &claim("claude-code"), &dirs, &env());
+        let joined = l.args.join(" ");
+        assert!(
+            joined.contains("--dangerously-skip-permissions"),
+            "{joined}"
+        );
+        assert!(!joined.contains("--settings"), "{joined}");
+        assert_eq!(l.files.len(), 1);
+    }
+
+    #[test]
+    fn codex_runs_full_with_the_fleet_profile() {
+        let dirs = RunDirs::new(Path::new("/w"), uuid::Uuid::nil());
+        let cfg = NodeConfig::new("https://axle.example", "mini");
+        let l = launch(&cfg, &claim("codex"), &dirs, &env());
+        assert_eq!(l.program, "codex");
+        let joined = l.args.join(" ");
+        assert!(
+            joined.starts_with("exec --json -C /w/00000000-0000-0000-0000-000000000000/clone"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("--dangerously-bypass-approvals-and-sandbox -p axl-fleet -o"),
+            "{joined}"
+        );
+        assert_eq!(l.args.last().unwrap(), "[axl fleet] work it");
+        let profile = codex_profile(Path::new("/opt/homebrew/bin/axl"));
+        let parsed: toml::Table = toml::from_str(&profile).unwrap();
+        assert_eq!(
+            parsed["mcp_servers"]["axle"]["command"].as_str(),
+            Some("/opt/homebrew/bin/axl")
+        );
+        assert_eq!(
+            parsed["mcp_servers"]["axle"]["env_vars"]
+                .as_array()
+                .unwrap()
+                .len(),
+            5
+        );
+        assert_eq!(
+            parsed["sandbox_workspace_write"]["network_access"].as_bool(),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn the_result_is_the_last_result_line_not_the_last_line() {
+        let out = include_str!("../../tests/fixtures/fleet/claude-not-logged-in.jsonl");
+        let last = out.lines().filter_map(claude_result).next_back().unwrap();
+        assert!(last.1, "is_error");
+        assert!(last.0.contains("Not logged in"), "{}", last.0);
+        assert_eq!(
+            claude_result(r#"{"type":"system","subtype":"ui_status"}"#),
+            None
+        );
+        assert_eq!(
+            codex_thread(r#"{"type":"thread.started","thread_id":"t1"}"#),
+            Some("t1".into())
+        );
+    }
+
+    #[test]
+    fn auth_patterns_match_the_spike_fixtures_only() {
+        for (harness, text) in [
+            (
+                "claude-code",
+                include_str!("../../tests/fixtures/fleet/claude-not-logged-in.jsonl"),
+            ),
+            (
+                "claude-code",
+                include_str!("../../tests/fixtures/fleet/claude-invalid-api-key.jsonl"),
+            ),
+            (
+                "codex",
+                include_str!("../../tests/fixtures/fleet/codex-not-logged-in.stderr.txt"),
+            ),
+            (
+                "codex",
+                include_str!("../../tests/fixtures/fleet/codex-invalid-api-key.jsonl"),
+            ),
+        ] {
+            assert!(wire::auth_failed_in(harness, text), "{harness}: {text}");
+        }
+        for noise in [
+            "axl: axle server answered 401 Unauthorized",
+            "mcp server github: authentication required",
+            "{\"type\":\"turn.failed\",\"error\":{\"message\":\"stream disconnected\"}}",
+        ] {
+            assert!(!wire::auth_failed_in("claude-code", noise), "{noise}");
+            assert!(!wire::auth_failed_in("codex", noise), "{noise}");
+        }
+    }
+}

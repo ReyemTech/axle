@@ -7,7 +7,7 @@ set up a machine. This page covers the setup commands and the server and token c
 `axl --help` lists the commands in sections: **Get started** (install, login, status,
 upgrade, uninstall, logout), **Projects & work** (project, scope, report, usage, move, check),
 **GitHub & delivery** (github, token, stats), **Run a server** (serve, service, server, host,
-migrate, db) and, on one line, the **agent plumbing** harnesses run (bridge, hook, watch,
+node, migrate, db) and, on one line, the **agent plumbing** harnesses run (bridge, hook, watch,
 guard, statusline, codex, copilot, opencode, gemini). `axl help <command>` and
 `axl <command> --help` show a command's own options. The release archives and the Homebrew
 formula carry man pages: `man axl` for the overview in the same sections, `man axl-install`
@@ -367,7 +367,7 @@ it stops working everywhere.
 ## `axl uninstall`
 
 ```sh
-axl uninstall [--harness NAME]... [--service [--purge]] [--revoke]
+axl uninstall [--harness NAME]... [--service [--purge]] [--revoke] [--force]
 axl uninstall --git-guard
 axl uninstall --statusline
 ```
@@ -375,7 +375,9 @@ axl uninstall --statusline
 Removes what `axl install` added to each harness, using the manifest it kept. Edits you made
 to those files are left alone. Without `--harness` it also removes every
 [git guard](#git-pre-commit-guard) it recorded and puts back the statusline the
-[statusline reader](#claude-code-statusline-reader) wrapped.
+[statusline reader](#claude-code-statusline-reader) wrapped. On a [fleet node](#axl-node)
+it also drains the node, waits for its runs to finish, and removes the node service and the
+Codex fleet profile (`~/.codex/axl-fleet.config.toml`); the node's settings and token stay.
 
 | Flag | Meaning |
 |---|---|
@@ -385,6 +387,7 @@ to those files are left alone. Without `--harness` it also removes every
 | `--revoke` | Revoke this machine's token on the server and forget it. |
 | `--git-guard` | Only remove the git pre-commit and pre-push guards, in every repository they were installed in. |
 | `--statusline` | Only put back the Claude Code statusline `axl install --statusline` wrapped. |
+| `--force` | On a fleet node: remove the node service without waiting for its runs. |
 
 ## `axl wake explain`
 
@@ -1243,12 +1246,20 @@ with `use`. The server is `--server`, then the binding, then `current`.
 ```sh
 axl service install [--port PORT]
 axl service uninstall | start | stop | restart | status | logs
+axl service install --node
+axl service uninstall | start | stop | restart | status | logs --node
 ```
 
 Runs the server in the background on this machine: a launchd agent
 (`com.reyemtech.axle`) on macOS, a systemd user unit (`axle.service`) on Linux. It starts at
 login and listens on loopback, port 7420 unless `--port` says otherwise (the port is
 remembered for later installs).
+
+With `--node`, every subcommand acts on the [fleet node](#axl-node) daemon's unit instead: a
+launchd agent `com.reyemtech.axle.node` or a systemd user unit `axle-node.service` running
+`axl node run`, beside the server's unit. It needs `axl node enroll` first, keeps the
+installing shell's `PATH` (so it finds `claude`, `codex`, `git` and `gh`), and logs to
+`~/.axl/logs/node.log`. It has no port and no database.
 
 | Subcommand | Meaning |
 |---|---|
@@ -1262,6 +1273,31 @@ The unit runs `axl serve`, which supervises two processes, the web server and th
 ([process roles](architecture.md#process-roles)); the service manager sees one. Their lines
 in the log start with `[web]` and `[worker]`. The worker listens on a free loopback port (its
 `starting on` line in the log names it).
+
+## `axl node`
+
+```sh
+axl node enroll --code CODE [--name NAME] [--server URL]
+axl node run
+axl node status
+axl node drain | undrain
+```
+
+Runs this machine as a [fleet node](fleets.md): it takes queued fleet runs from one Axle
+server and works each with Claude Code or Codex headless, with the machine's own harness
+login.
+
+| Subcommand | Meaning |
+|---|---|
+| `enroll` | Redeem a node code from the Fleet page's **Connect a node**. Writes `~/.axl/node.toml` (settings) and `~/.axl/node-token` (mode 0600). `--name` defaults to the host name; `--server` to `AXL_SERVER_URL`, else this machine's current server. Enrolling again keeps the other settings. |
+| `run` | The node daemon, in the foreground: what `axl service install --node` runs. It heartbeats every 30 seconds, claims runs on a hint or every 30 seconds, and starts each in its own process group. Stops on `SIGTERM` or Ctrl-C, stopping its runs. |
+| `status` | The node's settings and what the daemon last reported: harnesses and their sign-in, runs at work, draining. |
+| `drain`, `undrain` | Stop taking new runs (running ones finish), or take them again. The same as **Drain** and **Undrain** on the Fleet page. |
+
+The daemon runs two hidden subcommands of its own: `axl node exec-run --run R` (one run; the
+claim, with the run's token, arrives on its standard input) and `axl node git-credential`
+(the run's git credential helper, and `--print-token` for its `gh` wrapper). See
+[Fleets](fleets.md) for `node.toml`, the permission profiles and what a run does.
 
 ## `axl engine`
 

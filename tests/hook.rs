@@ -1921,6 +1921,7 @@ fn bridge_session_file_removal_takes_the_hook_files_with_it() {
         scope: None,
         harness_session: None,
         workspace: None,
+        fleet_run: None,
     };
     let file = SessionFile::write(path.clone(), &info).unwrap();
     let dir = path.parent().unwrap().to_path_buf();
@@ -5084,6 +5085,7 @@ mod openhands_pairing {
             scope: None,
             harness_session: recorded.map(str::to_string),
             workspace: Some(workspace.into()),
+            fleet_run: None,
         };
         let path = axle::bridge::session_file::path(home, pid);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

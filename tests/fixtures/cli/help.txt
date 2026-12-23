@@ -32,6 +32,7 @@ Run a server:
   service    Run the server in the background: a launchd agent (macOS) or systemd user unit (Linux)
   server     The servers this machine can talk to: list, add, switch
   host       This machine's name: the host part of every agent label
+  node       Run this machine as an Axle fleet node: enroll it, then take queued runs and work each with Claude Code or Codex
   migrate    Run database migrations (needs DATABASE_URL)
   db         The database: back it up
 

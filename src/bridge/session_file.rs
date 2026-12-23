@@ -33,6 +33,10 @@ pub struct SessionInfo {
     /// descendants and pair with it by workspace (OpenHands: `hook::openhands_session`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
+    /// The fleet run this bridge serves (`AXL_FLEET_RUN`): a fleet run's hooks take only the
+    /// session file of their own run, never an ancestor session's (`hook::find_session`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fleet_run: Option<String>,
 }
 
 impl SessionInfo {

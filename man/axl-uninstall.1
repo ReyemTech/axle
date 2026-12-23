@@ -6,7 +6,7 @@
 .SH NAME
 axl\-uninstall \- Undo `axl install`: remove what it added to each harness (optionally also the local service and this machine\*(Aqs token)
 .SH SYNOPSIS
-\fBaxl uninstall\fR [\fB\-\-harness\fR \fINAME\fR] [\fB\-\-service\fR] [\fB\-\-purge\fR] [\fB\-\-revoke\fR] [\fB\-\-git\-guard\fR] [\fB\-\-statusline\fR]
+\fBaxl uninstall\fR [\fB\-\-harness\fR \fINAME\fR] [\fB\-\-service\fR] [\fB\-\-purge\fR] [\fB\-\-revoke\fR] [\fB\-\-git\-guard\fR] [\fB\-\-statusline\fR] [\fB\-\-force\fR]
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH DESCRIPTION
@@ -70,6 +70,9 @@ Only remove the git pre\-commit guards `axl install \-\-git\-guard` installed (a
 .TP
 \fB\-\-statusline\fR
 Only put back the Claude Code statusline `axl install \-\-statusline` wrapped (a full uninstall puts it back too)
+.TP
+\fB\-\-force\fR
+On a fleet node: do not wait for its active runs to finish before removing the node service (a full uninstall drains the node and waits by default)
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

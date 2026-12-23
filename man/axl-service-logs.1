@@ -4,16 +4,19 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH NAME
-axl\-service\-logs \- Print the end of ~/.axl/logs/axl.log
+axl\-service\-logs \- Print the end of ~/.axl/logs/axl.log (with \-\-node, ~/.axl/logs/node.log)
 .SH SYNOPSIS
-\fBaxl service logs\fR
+\fBaxl service logs\fR [\fB\-\-node\fR]
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH DESCRIPTION
-Print the end of ~/.axl/logs/axl.log
+Print the end of ~/.axl/logs/axl.log (with \-\-node, ~/.axl/logs/node.log)
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH OPTIONS
+.TP
+\fB\-\-node\fR
+The fleet node daemon\*(Aqs log instead of the server\*(Aqs
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

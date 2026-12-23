@@ -203,6 +203,23 @@ If a session start says "Axle updated its hooks after an upgrade", the binary wa
 underneath (Homebrew, the installer) and the hook ran `axl install --refresh` for you: restart
 the session it names.
 
+## A fleet node takes no runs, or a run fails at once
+
+- **Needs sign-in** on the Fleet page or in Needs you: a run found Claude Code or Codex
+  signed out on that node. Sign in there (`claude auth login`, `codex login`); the node
+  offers the harness again within 5 minutes.
+- **A harness is not offered**: the node finds it only on its service's `PATH`, at Claude
+  Code 2.1.351 or Codex 0.179.0 or newer, and Codex only when the node's
+  `permission_profile` is `full`. Run `axl node status` on the node, and `axl service install
+  --node` again from a shell whose `PATH` finds the harness.
+- **`run_lost`**: the node stopped reporting (asleep, offline) long enough for the run's
+  lease to lapse, or the run was cancelled; the node stops the run when it hears this, and
+  Axle retries it as `fleet.max_retries` allows.
+- **"using this machine's GitHub credentials"** in a run's log: Axle had no App token for the
+  run (no `AXL_SECRET_KEY`, a PAT write credential, or no App installation covering the
+  repository), so the run's `git` and `gh` used the node's own login.
+- The node daemon's own log: `axl service logs --node`. See [Fleets](fleets.md).
+
 ## Still stuck
 
 Search the [issues](https://github.com/ReyemTech/axle/issues) or open one with the

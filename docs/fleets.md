@@ -1,61 +1,170 @@
 # Fleets
 
-A fleet is a set of machines intended to run Axle tasks without an agent session open at a
-terminal. Each machine is a **node**: it advertises its installed harnesses and takes queued
-runs that match. A node clones the task's GitHub repository, starts the selected harness on
-the task, and reports status and output to Axle. Local projects cannot run on a fleet because
-nodes need to clone the repository from GitHub.
+A fleet is a set of machines that run Axle tasks without an agent session open at a
+terminal. Each machine is a **node**: it runs `axl node run`, advertises the harnesses it
+has installed and signed in, and takes queued runs that match. For each run the node clones
+the task's GitHub repository, starts Claude Code or Codex headless on the task with the
+machine's own harness login, and reports the run's output and how it ended to Axle. The
+harness works the task through the normal Axle flow: it claims the task, works in a
+worktree, opens a pull request and calls `task_complete`. Local projects cannot run on a
+fleet because a node clones the repository from GitHub.
 
-**New node enrollment is not available in this release.** The Fleet page's Connect a node
-section explains that it needs the `axl node` command, which arrives in a later release;
-submitting the form does not issue an enrollment code. If a deployment already has an enrolled
-node, the task page may still queue a run, but this release does not include the node command
-needed to execute it. The sections below describe the intended pages and flows once node
-support ships.
+If `AXL_SECRET_KEY` is configured, Axle gives each run a short-lived GitHub App token for
+that one repository; otherwise a run uses the node machine's own `git` and `gh` credentials,
+and the Fleet page says so. See [Security](security.md#fleets) and the
+[fleet settings](configuration.md#fleets).
 
-Nodes are designed to use their own signed-in harness accounts and machine environment,
-without sharing an agent's session or credentials. If `AXL_SECRET_KEY` is configured, Axle can
-also issue a short-lived GitHub App token to a run for repository access. See
-[Security](security.md#fleets) and the [fleet settings](configuration.md#fleets).
+## Connect a node
 
-## Fleet page
+A node needs `axl` installed, and Claude Code (2.1.351 or newer) or Codex (0.179.0 or newer)
+installed and signed in on that machine (`claude auth login`, `codex login`).
 
-The Fleet page (`/ui/fleet`) shows enrolled nodes, queued and running runs, and recent runs.
-The Nodes section reports each machine's state, capacity, harnesses and versions, sign-in
-state, last heartbeat, and `axl` and platform versions. The run sections link to run detail
-pages; Recent runs is limited to the last 50 ended runs. The page refreshes its live content
-periodically.
+1. On the **Fleet** page, under **Connect a node**, name the node and press **Create node
+   code**. The code works once and expires in 15 minutes.
+2. On the node, run the two commands the page shows:
 
-The page also has a **Connect a node** section. Node enrollment is not available in this
-release, so the page explains that the `axl node` command is needed and does not offer a
-working enrollment flow. Once node support ships, the intended flow is to name a machine,
-create a one-time enrollment code, then run the displayed enrollment and service commands on
-that machine. The code is designed to work once and expire after 15 minutes. A node needs
-`axl` installed and its harnesses signed in.
+   ```sh
+   axl node enroll --code <code> --name macmini --server https://axle.example.com
+   axl service install --node
+   ```
+
+`axl node enroll` writes `~/.axl/node.toml` (the node's settings) and `~/.axl/node-token`
+(its token, mode 0600). `axl service install --node` installs a launchd agent
+(`com.reyemtech.axle.node`) on macOS or a systemd user unit (`axle-node.service`) on Linux
+that runs `axl node run`, beside the server's unit if the machine has one. The unit keeps the
+`PATH` of the shell that installed it, so the daemon finds `claude`, `codex`, `git` and `gh`;
+run the install again after moving them. Its log is `~/.axl/logs/node.log`
+(`axl service logs --node`). To try a node in the foreground instead, run `axl node run`.
+
+`axl node status` shows the node's settings and what the daemon last reported: its
+harnesses, how many runs it is working, and whether it is draining. `axl node drain` stops
+it taking new runs (running ones finish); `axl node undrain` starts it again. The Fleet
+page's **Drain** and **Undrain** do the same.
+
+## `node.toml`
+
+```toml
+server_url = "https://axle.example.com"
+name = "macmini"                 # each run's agent is <name>.f<slot>, e.g. macmini.f1
+capacity = 1                     # runs at once
+work_root = "~/.axl/runs"        # one directory per run
+labels = ["arm64"]
+permission_profile = "sandboxed" # or "full"
+allow = ["Bash(cargo:*)"]        # Claude Code's extra tools under acceptEdits
+
+[harness.claude-code]
+bin = "claude"                   # default: claude on PATH
+permission_mode = "auto"         # or "acceptEdits" (with `allow`)
+
+[harness.codex]
+bin = "codex"
+enabled = true                   # false: never offered
+```
+
+The daemon reads it at start; restart the service after a change
+(`axl service restart --node`).
+
+## Permission profiles
+
+Nobody watches a fleet run, so it never stops at a prompt. The node's `permission_profile`
+decides what a run may do:
+
+| Profile | Claude Code | Codex |
+|---|---|---|
+| `sandboxed` (default) | `--permission-mode auto --permission-prompts none` and a sandbox: writes only in the run's directory and the cargo directories, network only to GitHub, the Axle server and the package registries (crates.io, npm, PyPI). Anything else is denied, not asked. | Not offered. |
+| `full` | `--dangerously-skip-permissions`: no prompts, no sandbox. | `--dangerously-bypass-approvals-and-sandbox`: no prompts, no sandbox. |
+
+Codex runs only on a `full` node: under its sandbox a run cannot write the clone's `.git`,
+and the approvals it then asks for run outside the sandbox. Claude Code under `sandboxed`
+uses `auto`; if `auto` is not available on the account, set
+`permission_mode = "acceptEdits"` for Claude Code and list the extra tools a run needs in
+`allow` (the Axle tools are always allowed). The Fleet page shows each node's profile in
+words.
+
+## What a run does on the node
+
+When the node claims a run it starts `axl node exec-run` as a child in its own session. The
+claim, with the run's token, arrives on that child's standard input, never on its command
+line. The executor then:
+
+1. creates `<work_root>/<run>/` (mode 0700) with `clone/`, `tmp/` and `cfg/`;
+2. asks Axle for the run's GitHub token, and clones the repository over HTTPS into `clone/`
+   (`git clone --filter=blob:none`);
+3. starts the harness in the clone with its standard input closed and this environment
+   added: `AXL_SERVER_URL`, `AXL_TOKEN` (the run's token), `AXL_HOST` (`<node>.f<slot>`),
+   `AXL_FLEET_RUN` and `AXL_FLEET_EPOCH`; with an App token also `GH_TOKEN`, a git
+   credential helper (`axl node git-credential`, set through `GIT_CONFIG_*`, never in
+   `.git/config`) and a `gh` wrapper first on `PATH` that refreshes the token;
+4. sends the harness's output to Axle in batches, with the run's token and GitHub token
+   masked, and keeps the last 16 KiB for the run page;
+5. when the harness exits, reports the exit code, the summary (Claude Code's final result,
+   Codex's last message), the branch and commit it left, and whether its login failed;
+6. removes `tmp/` and `cfg/`. The clone is kept for the
+   `fleet.keep_workdir_hours` setting, then removed.
+
+Claude Code starts with `--mcp-config <cfg>/mcp.json --strict-mcp-config`: only the Axle
+server, run by the node's own `axl`, and none of the user's other MCP servers. Both
+harnesses otherwise use the machine's own configuration (its plugins, `CLAUDE.md`,
+`AGENTS.md` and hooks), as a second interactive session on that machine would.
+
+Commits use the machine's git identity. With an App token, the pull request's author is the
+GitHub App.
+
+**The Codex profile.** For Codex the daemon writes `~/.codex/axl-fleet.config.toml` (or
+under `CODEX_HOME`), which every Codex run starts with (`codex exec -p axl-fleet`): it runs
+the Axle MCP server with this node's `axl`, forwards the run's variables to it, and allows
+network access. Interactive Codex sessions never load it. `axl uninstall` removes it.
+
+**Stopping.** A cancelled run, one past its time limit, or one Axle no longer counts as this
+node's (`run_lost`) is stopped with `SIGTERM` to its whole process group, then `SIGKILL`
+after 10 seconds. When the daemon itself stops, its runs stop with it; Axle then retries
+them once their lease lapses.
 
 ## Run a task on the fleet
 
-Once node support ships, the task page's **Fleet** panel will let you choose a harness and
-queue the task with **Run on fleet**. A matching node will claim it, clone the repository, and
-start the harness; the action will open the run detail page. Until then, an already enrolled
-node can allow a run to be queued, but a supported node command is not available to execute
-it. The project's `fleet.default_harness` setting selects the initial
-harness.
+The task page's **Fleet** panel lets you choose a harness and queue the task with **Run on
+fleet**. A matching node claims it, clones the repository, and starts the harness; the
+action opens the run detail page. The project's `fleet.default_harness` setting selects the
+initial harness.
 
-The panel is designed to explain when a task cannot run, such as when it is already queued or
-running, an agent currently holds it, no node offers the selected harness, or the project has
-no GitHub repository. A task held by an ended fleet run can offer **Run follow-up** to queue
-another run on that task. Fleet activity can appear in the task's history and raise notices in
+The panel explains when a task cannot run, such as when it is already queued or running, an
+agent currently holds it, no node offers the selected harness, or the project has no GitHub
+repository. A task held by an ended fleet run can offer **Run follow-up** to queue another
+run on that task. Fleet activity appears in the task's history and raises notices in
 **Needs you**.
 
 ## Run detail page
 
-Once fleet runs are available, a run page (`/ui/runs/{id}`) shows the run state and outcome,
-task, node, harness, attempt, requester, timing, branch and any pull request. While a run is
-live, the page refreshes every five seconds. It also displays the event history, summary or
-error when available, and node and harness log output.
+A run page (`/ui/runs/{id}`) shows the run state and outcome, task, node, harness, attempt,
+requester, timing, branch and any pull request. While a run is live, the page refreshes
+every five seconds. It also displays the event history, summary or error when available,
+and node and harness log output.
 
-The intended controls let you cancel a live run or retry an ended run with the same harness.
-A retry is a new attempt linked to the previous run. Runs can end successfully, fail, time
-out, be cancelled, or be lost when a node stops reporting. Retry limits and runtime limits are
-set per project in [Configuration](configuration.md#fleets).
+You can cancel a live run or retry an ended run with the same harness. A retry is a new
+attempt linked to the previous run. Runs can end successfully, fail, time out, be cancelled,
+or be lost when a node stops reporting. Retry limits and runtime limits are set per project
+in [Configuration](configuration.md#fleets).
+
+## Removing a node
+
+`axl uninstall` on a node drains it, waits for its runs to finish (`--force` stops waiting),
+then removes the node service and the Codex fleet profile. `axl service uninstall --node`
+removes only the service. **Remove** on the Fleet page revokes the node's token on the
+server.
+
+## Troubleshooting
+
+- **Needs sign-in.** A run found the harness signed out (or its key refused): the node stops
+  offering that harness and checks again every 5 minutes. Sign in on the node
+  (`claude auth login`, `codex login`); Needs you says which node and harness.
+- **A harness is missing on the Fleet page.** The node offers only harnesses it finds on the
+  service's `PATH` at the supported versions, and Codex only on a `full` node. Check
+  `axl node status`, then reinstall the unit from a shell whose `PATH` finds the harness
+  (`axl service install --node`).
+- **"using this machine's GitHub credentials"** in a run's log: Axle had no App token for
+  the run (no `AXL_SECRET_KEY`, a PAT write credential, or no installation covering the
+  repository), so `git` and `gh` used the node's own login.
+- **`run_lost`.** The node stopped reporting (asleep, offline) long enough for the lease to
+  lapse, or the run was cancelled. The node stops the run when it hears this; Axle retries
+  it as the project's `fleet.max_retries` allows.
+- **The daemon's log.** `axl service logs --node`, or `~/.axl/logs/node.log`.

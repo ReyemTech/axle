@@ -3,13 +3,18 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::{DaemonError, LABEL, Runner, ServiceControl, ServiceState, UnitSpec, run_ok};
+use super::{DaemonError, Runner, ServiceControl, ServiceState, UnitKind, UnitSpec, run_ok};
 use crate::install::fsutil::write_atomic;
 
 pub fn plist_path(home: &Path) -> PathBuf {
+    plist_path_for(home, UnitKind::Server)
+}
+
+/// The plist of unit `kind`.
+pub fn plist_path_for(home: &Path, kind: UnitKind) -> PathBuf {
     home.join("Library")
         .join("LaunchAgents")
-        .join(format!("{LABEL}.plist"))
+        .join(format!("{}.plist", kind.label()))
 }
 
 fn xml_escape(s: &str) -> String {
@@ -36,7 +41,14 @@ pub fn launchd_plist(spec: &UnitSpec) -> String {
             xml_escape(&v)
         ));
     }
-    let axl = xml_escape(&spec.axl.display().to_string());
+    let mut program = format!(
+        "    <string>{}</string>\n",
+        xml_escape(&spec.axl.display().to_string())
+    );
+    for a in spec.kind.args() {
+        program.push_str(&format!("    <string>{}</string>\n", xml_escape(a)));
+    }
+    let label = spec.kind.label();
     let head = concat!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
         "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" ",
@@ -45,7 +57,7 @@ pub fn launchd_plist(spec: &UnitSpec) -> String {
         "<dict>\n",
     );
     format!(
-        "{head}  <key>Label</key>\n  <string>{LABEL}</string>\n  <key>ProgramArguments</key>\n  <array>\n    <string>{axl}</string>\n    <string>serve</string>\n  </array>\n  <key>EnvironmentVariables</key>\n  <dict>\n{env}  </dict>\n  <key>RunAtLoad</key>\n  <true/>\n  <key>KeepAlive</key>\n  <true/>\n  <key>StandardOutPath</key>\n  <string>{log}</string>\n  <key>StandardErrorPath</key>\n  <string>{log}</string>\n</dict>\n</plist>\n"
+        "{head}  <key>Label</key>\n  <string>{label}</string>\n  <key>ProgramArguments</key>\n  <array>\n{program}  </array>\n  <key>EnvironmentVariables</key>\n  <dict>\n{env}  </dict>\n  <key>RunAtLoad</key>\n  <true/>\n  <key>KeepAlive</key>\n  <true/>\n  <key>StandardOutPath</key>\n  <string>{log}</string>\n  <key>StandardErrorPath</key>\n  <string>{log}</string>\n</dict>\n</plist>\n"
     )
 }
 
@@ -61,6 +73,7 @@ pub struct Launchd {
     runner: Box<dyn Runner>,
     uid: u32,
     sleep: Box<dyn Fn(Duration)>,
+    kind: UnitKind,
 }
 
 impl Launchd {
@@ -70,7 +83,14 @@ impl Launchd {
             runner,
             uid,
             sleep: Box::new(std::thread::sleep),
+            kind: UnitKind::Server,
         }
+    }
+
+    /// Controls unit `kind` instead of the server's.
+    pub fn for_unit(mut self, kind: UnitKind) -> Self {
+        self.kind = kind;
+        self
     }
 
     /// Replaces the delay between polls and retries, so tests do not wait.
@@ -84,11 +104,11 @@ impl Launchd {
     }
 
     fn target(&self) -> String {
-        format!("gui/{}/{LABEL}", self.uid)
+        format!("gui/{}/{}", self.uid, self.kind.label())
     }
 
     fn plist(&self) -> String {
-        plist_path(&self.home).display().to_string()
+        plist_path_for(&self.home, self.kind).display().to_string()
     }
 
     fn loaded(&self) -> bool {
@@ -129,7 +149,7 @@ impl Launchd {
 
 impl ServiceControl for Launchd {
     fn install(&self, spec: &UnitSpec) -> Result<(), DaemonError> {
-        let path = plist_path(&self.home);
+        let path = plist_path_for(&self.home, self.kind);
         write_atomic(&path, launchd_plist(spec).as_bytes(), 0o644)?;
         // Bootstrapping an already loaded label fails, so unload a previous copy first;
         // that also makes a re-install pick up a changed binary or port.
@@ -148,7 +168,7 @@ impl ServiceControl for Launchd {
                 &["bootout", &self.target()],
             )?;
         }
-        match std::fs::remove_file(plist_path(&self.home)) {
+        match std::fs::remove_file(plist_path_for(&self.home, self.kind)) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),
@@ -191,7 +211,7 @@ impl ServiceControl for Launchd {
     fn status(&self) -> Result<ServiceState, DaemonError> {
         let out = self.runner.run("launchctl", &["print", &self.target()])?;
         if !out.status.success() {
-            return Ok(if plist_path(&self.home).exists() {
+            return Ok(if plist_path_for(&self.home, self.kind).exists() {
                 ServiceState::Stopped
             } else {
                 ServiceState::NotInstalled

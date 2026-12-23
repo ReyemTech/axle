@@ -101,36 +101,41 @@ async fn fleet_page_lists_nodes_runs_and_the_no_key_banner() {
 }
 
 #[tokio::test]
-async fn connect_a_node_waits_for_the_node_command_and_mints_no_code() {
-    // shortcut: this release has no `axl node` (`ui::fleet::NODE_CLI_AVAILABLE`); the node
-    // daemon's PR turns Connect a node on and tests its commands.
-    const { assert!(!axle::ui::fleet::NODE_CLI_AVAILABLE) };
+async fn connect_a_node_shows_the_enroll_and_service_commands_once() {
+    const { assert!(axle::ui::fleet::NODE_CLI_AVAILABLE) };
     let app = app().await;
     let cookie = app.login().await;
-    let page = app.get("/ui/fleet", Some(&cookie)).await;
-    assert!(
-        page.text().contains("arrives in a later release"),
-        "{}",
-        page.body
-    );
-    assert!(
-        page.attrs("form[action='/ui/fleet/connect']", "action")
-            .is_empty()
-    );
-    let csrf = csrf_of(&page);
-    let res = app
+    let csrf = csrf_for(&app, &cookie).await;
+    let bad = app
+        .post_form(
+            "/ui/fleet/connect",
+            Some(&cookie),
+            &form(&csrf, &[("name", "mac mini; rm")]),
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", bad.body);
+    assert!(bad.text().contains("letters, digits, dots"), "{}", bad.body);
+    let page = app
         .post_form(
             "/ui/fleet/connect",
             Some(&cookie),
             &form(&csrf, &[("name", "macmini")]),
         )
         .await;
-    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.body);
-    assert!(select_texts(&res, "#cmd-node-enroll").is_empty());
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let enroll = select_texts(&page, "#cmd-node-enroll");
+    assert_eq!(enroll.len(), 1, "{}", page.body);
     assert!(
-        app.state.enroll.pending().await.unwrap().is_empty(),
-        "no code minted"
+        enroll[0].starts_with("axl node enroll --code ") && enroll[0].contains("--name macmini"),
+        "{enroll:?}"
     );
+    assert_eq!(
+        select_texts(&page, "#cmd-node-service"),
+        ["axl service install --node"]
+    );
+    // The code is never shown again.
+    let again = app.get("/ui/fleet", Some(&cookie)).await;
+    assert!(select_texts(&again, "#cmd-node-enroll").is_empty());
 }
 
 #[tokio::test]

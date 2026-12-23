@@ -42,8 +42,7 @@ const NAME_MAX: usize = 64;
 const BY_HUMAN: &str = "human";
 /// Whether this release ships `axl node` (enroll, run, the service unit). Without it a node
 /// code could not be used, so Connect a node mints none and says why instead.
-// shortcut: off until the node daemon lands (Fleets 2/7 PR 2, axl-c0f4ec56); that PR sets it true.
-pub const NODE_CLI_AVAILABLE: bool = false;
+pub const NODE_CLI_AVAILABLE: bool = true;
 /// A run page keeps refreshing this long after its run ended while its outcome is unrecorded
 /// (settlement runs apart from the node's finish).
 const SETTLE_POLL: time::Duration = time::Duration::minutes(10);

@@ -693,6 +693,7 @@ mod tests {
             scope: None,
             harness_session: None,
             workspace: None,
+            fleet_run: None,
         };
         let live = session_file::path(&home, std::process::id());
         std::fs::create_dir_all(live.parent().unwrap()).unwrap();

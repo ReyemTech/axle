@@ -664,6 +664,7 @@ async fn local_mode(
         axl: axl_path(&env.current_exe, env.path_env.as_deref()),
         home: env.home.clone(),
         port,
+        ..UnitSpec::default()
     };
     install_unit(service.as_ref(), dir, &spec).map_err(|e| usage(e.to_string()))?;
     let f = super::flow::current();
