@@ -1,6 +1,7 @@
 use super::SqliteStore;
 use super::common::ts;
 use crate::store::*;
+use sqlx::Row;
 use uuid::Uuid;
 
 impl SqliteStore {
@@ -570,6 +571,9 @@ impl SqliteStore {
         let row = sqlx::query("INSERT INTO config_bindings(scope_id,repo_id,repo,branch,trust_merges,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?6) ON CONFLICT(scope_id) DO UPDATE SET pending_commit=CASE WHEN config_bindings.repo_id <> excluded.repo_id OR config_bindings.branch <> excluded.branch THEN NULL ELSE config_bindings.pending_commit END,synced_commit=CASE WHEN config_bindings.repo_id <> excluded.repo_id OR config_bindings.branch <> excluded.branch THEN NULL ELSE config_bindings.synced_commit END,last_error=CASE WHEN config_bindings.repo_id <> excluded.repo_id OR config_bindings.branch <> excluded.branch THEN NULL ELSE config_bindings.last_error END,synced_at=CASE WHEN config_bindings.repo_id <> excluded.repo_id OR config_bindings.branch <> excluded.branch THEN NULL ELSE config_bindings.synced_at END,repo_id=excluded.repo_id,repo=excluded.repo,branch=excluded.branch,trust_merges=excluded.trust_merges,updated_at=excluded.updated_at,sync_lease=NULL,sync_lease_until=NULL RETURNING repo_id,repo,branch,trust_merges,pending_commit,synced_commit,last_error,synced_at,created_at,updated_at,sync_lease")
             .bind(self.db.scope()).bind(x.repo_id).bind(&x.repo).bind(&x.branch).bind(x.trust_merges).bind(ts::enc(x.now))
             .fetch_one(&mut *tx).await?;
+        sqlx::query("INSERT OR IGNORE INTO effects_queue(scope_id,id,kind,effect_key,payload_ref,max_attempts,next_attempt_at,created_at,updated_at) VALUES(?1,?2,'config_sync','binding','config_binding',10,?3,?3,?3)")
+            .bind(self.db.scope()).bind(uuid::Uuid::new_v4().to_string()).bind(ts::enc(x.now))
+            .execute(&mut *tx).await?;
         tx.commit().await?;
         binding_of(&row)
     }
@@ -592,6 +596,11 @@ impl SqliteStore {
         let n = sqlx::query("UPDATE config_bindings SET pending_commit=?4,updated_at=?5 WHERE scope_id = ?1 AND lower(repo) = lower(?2) AND branch = ?3")
             .bind(self.db.scope()).bind(repo).bind(branch).bind(commit).bind(ts::enc(now))
             .execute(&mut *tx).await?.rows_affected();
+        if n > 0 {
+            let id = uuid::Uuid::new_v4().to_string();
+            sqlx::query("INSERT INTO effects_queue(scope_id,id,kind,effect_key,payload_ref,max_attempts,next_attempt_at,created_at,updated_at) VALUES(?1,?2,'config_sync','binding','config_binding',10,?3,?3,?3) ON CONFLICT(scope_id,kind,effect_key) DO UPDATE SET state=CASE WHEN effects_queue.state='leased' THEN 'leased' ELSE 'pending' END,attempts=CASE WHEN effects_queue.state='leased' THEN effects_queue.attempts ELSE 0 END,next_attempt_at=CASE WHEN effects_queue.state='leased' THEN effects_queue.next_attempt_at ELSE excluded.next_attempt_at END,updated_at=excluded.updated_at")
+                .bind(self.db.scope()).bind(id).bind(ts::enc(now)).execute(&mut *tx).await?;
+        }
         tx.commit().await?;
         Ok(n > 0)
     }
@@ -602,9 +611,18 @@ impl SqliteStore {
         now: time::OffsetDateTime,
     ) -> StoreResult<Option<ConfigBinding>> {
         let mut tx = self.db.write().await?;
-        let row = sqlx::query("UPDATE config_bindings SET sync_lease=?4,sync_lease_until=?2 WHERE scope_id = ?1 AND (sync_lease_until IS NULL OR sync_lease_until <= ?3) RETURNING repo_id,repo,branch,trust_merges,pending_commit,synced_commit,last_error,synced_at,created_at,updated_at,sync_lease")
+        let qtoken = uuid::Uuid::new_v4().to_string();
+        let row = sqlx::query("UPDATE config_bindings SET sync_lease=?4,sync_lease_until=?2 WHERE scope_id = ?1 AND (sync_lease_until IS NULL OR sync_lease_until <= ?3) AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.scope_id=config_bindings.scope_id AND q.kind='config_sync' AND q.effect_key='binding' AND q.state IN ('pending','leased') AND q.next_attempt_at<=?3 AND (q.lease_until IS NULL OR q.lease_until<=?3) AND q.attempts<q.max_attempts)")
             .bind(self.db.scope()).bind(ts::enc(until)).bind(ts::enc(now)).bind(token)
-            .fetch_optional(&mut *tx).await?;
+            .execute(&mut *tx).await?;
+        let row = if row.rows_affected() > 0 {
+            sqlx::query("UPDATE effects_queue SET state='leased',attempts=attempts+1,lease_token=?2,lease_until=?3,updated_at=?4 WHERE scope_id=?1 AND kind='config_sync' AND effect_key='binding' AND (lease_until IS NULL OR lease_until<=?4) AND attempts<max_attempts")
+                .bind(self.db.scope()).bind(qtoken).bind(ts::enc(until)).bind(ts::enc(now)).execute(&mut *tx).await?;
+            sqlx::query("SELECT repo_id,repo,branch,trust_merges,pending_commit,synced_commit,last_error,synced_at,created_at,updated_at,sync_lease FROM config_bindings WHERE scope_id=?1 AND sync_lease=?2")
+                .bind(self.db.scope()).bind(token).fetch_optional(&mut *tx).await?
+        } else {
+            None
+        };
         tx.commit().await?;
         row.map(|r| binding_of(&r)).transpose()
     }
@@ -620,6 +638,32 @@ impl SqliteStore {
         let n = sqlx::query("UPDATE config_bindings SET pending_commit=CASE WHEN pending_commit IS ?3 THEN NULL ELSE pending_commit END,synced_commit=COALESCE(?4,synced_commit),last_error=?5,synced_at=CASE WHEN ?4 IS NULL THEN synced_at ELSE ?6 END,sync_lease=NULL,sync_lease_until=NULL WHERE scope_id = ?1 AND sync_lease = ?2")
             .bind(self.db.scope()).bind(token).bind(seen).bind(synced).bind(error).bind(ts::enc(now))
             .execute(&mut *tx).await?.rows_affected();
+        if n > 0 {
+            let queue = sqlx::query("SELECT id,attempts,max_attempts FROM effects_queue WHERE scope_id=?1 AND kind='config_sync' AND effect_key='binding' AND state='leased'")
+                .bind(self.db.scope()).fetch_optional(&mut *tx).await?;
+            if let Some(queue) = queue {
+                let id: String = queue.try_get("id")?;
+                let attempts: i64 = queue.try_get("attempts")?;
+                let max_attempts: i64 = queue.try_get("max_attempts")?;
+                let latest: Option<String> = sqlx::query_scalar(
+                    "SELECT pending_commit FROM config_bindings WHERE scope_id=?1",
+                )
+                .bind(self.db.scope())
+                .fetch_one(&mut *tx)
+                .await?;
+                let newer_push = latest.is_some() && latest.as_deref() != seen;
+                let dead = error.is_some() && attempts >= max_attempts && !newer_push;
+                let next = if newer_push || error.is_none() || dead {
+                    now
+                } else {
+                    now + crate::service::effects::EffectsService::backoff(attempts)
+                };
+                sqlx::query("UPDATE effects_queue SET state=?3,lease_token=NULL,lease_until=NULL,next_attempt_at=?4,last_error_class=?5,updated_at=?6 WHERE scope_id=?1 AND id=?2 AND state='leased'")
+                    .bind(self.db.scope()).bind(id).bind(if dead { "dead" } else if latest.is_none() { "done" } else { "pending" })
+                    .bind(ts::enc(next)).bind(error.map(|_| "config_sync")).bind(ts::enc(now))
+                    .execute(&mut *tx).await?;
+            }
+        }
         tx.commit().await?;
         Ok(n > 0)
     }

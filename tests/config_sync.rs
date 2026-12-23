@@ -200,7 +200,7 @@ store_matrix!(
             .await
             .unwrap()
             .unwrap();
-        s.finish_config_sync("t2", None, None, Some("boom"), later)
+        s.finish_config_sync("t2", Some(&sha('b')), None, Some("boom"), later)
             .await
             .unwrap();
         let b = s.get_config_binding().await.unwrap().unwrap();
@@ -217,10 +217,19 @@ store_matrix!(
                 Some("boom")
             )
         );
-        s.claim_config_sync("t3", later, NOW)
+        // Error settlement uses the queue's retry delay; it is not immediately claimable.
+        assert!(
+            s.claim_config_sync("too-soon", later + time::Duration::minutes(1), later)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let retry_at =
+            later + axle::service::effects::EffectsService::backoff(2) + time::Duration::seconds(1);
+        s.claim_config_sync("t3", retry_at + time::Duration::minutes(2), retry_at)
             .await
             .unwrap()
-            .unwrap();
+            .expect("config sync should be claimable after shared backoff");
         s.finish_config_sync("t3", Some(&sha('b')), Some(&sha('b')), None, NOW)
             .await
             .unwrap();
