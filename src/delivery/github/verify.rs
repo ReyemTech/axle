@@ -268,7 +268,13 @@ impl TokenVerifier {
                     }
                 }
                 Outcome::Refused(what) => {
-                    check.checked.push(describe(&p.permission));
+                    let own = describe(&p.permission);
+                    check.checked.push(own.clone());
+                    // GitHub named another permission (or alternatives): the probed one
+                    // is refused too, but not by name, so it is not confirmed.
+                    if what != own && !check.unverified.contains(&own) {
+                        check.unverified.push(own);
+                    }
                     if !check.missing.contains(&what) {
                         check.missing.push(what);
                     }

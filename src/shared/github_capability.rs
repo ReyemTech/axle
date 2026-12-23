@@ -420,6 +420,10 @@ pub fn from_token_check(
         );
     }
     let probed = if check.checked.is_empty() {
+        // An older check that ended early does not say which probes finished.
+        if let Some(error) = &check.error {
+            return Verdict::unknown(cap, format!("the token check did not finish ({error})"));
+        }
         LEGACY_CHECKED.contains(&cap)
     } else {
         check.checked.contains(&w)
@@ -598,6 +602,19 @@ mod tests {
         ));
         // A check from before `checked` was recorded: what it probed then counts.
         let legacy = check(&[], &[], &[]);
+        let unfinished = RepoCheck {
+            error: Some("request timed out".into()),
+            ..legacy.clone()
+        };
+        assert!(matches!(
+            from_token_check(
+                Some(&unfinished),
+                CredentialKind::Token,
+                Capability::PullsRead,
+                "acme/web"
+            ),
+            Verdict::Unknown { .. }
+        ));
         assert_eq!(
             from_token_check(
                 Some(&legacy),

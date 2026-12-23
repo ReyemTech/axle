@@ -114,6 +114,30 @@ async fn merge_write_probes() {
     assert!(methods.contains(&"PATCH /repos/acme/web/issues/0".to_string()));
 }
 
+// A 403 that names another permission refuses the probed one too: not confirmed.
+#[tokio::test]
+async fn refusal_naming_another_permission_leaves_the_probed_one_unconfirmed() {
+    let stub = GithubStub::start().await;
+    readable(&stub);
+    stub.on(
+        "PATCH",
+        "/repos/acme/web/issues/0",
+        vec![
+            StubResponse::json(403, json!({ "message": "Resource not accessible" })).header(
+                "x-accepted-github-permissions",
+                "issues=write; pull_requests=write",
+            ),
+        ],
+    );
+    let check = TokenVerifier::new(stub.url.clone())
+        .check(&token(), "acme/web", TokenPurpose::Merge)
+        .await;
+    assert!(
+        check.unverified.contains(&"Issues: write".to_string()),
+        "{check:?}"
+    );
+}
+
 // The probes follow `needed`, so the check cannot drift from what status asks for; what
 // it probed is recorded, and Projects (no per-repository probe) is not among it.
 #[tokio::test]
