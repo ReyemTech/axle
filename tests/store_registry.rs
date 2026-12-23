@@ -895,7 +895,7 @@ store_matrix!(event_sink_claim_waits_for_next_attempt, |store: Arc<
                 .unwrap()
         }
     };
-    let first = claim("a", SINK_T0).await.unwrap().unwrap();
+    let first = claim("a", SINK_T0).await.unwrap();
     let mut failed = sink_settle(project, registry, "a", first.lease_token.unwrap());
     failed.failures = 1;
     failed.last_error = Some("timeout".into());

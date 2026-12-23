@@ -236,17 +236,19 @@ store_matrix!(
         // The process died before finishing: once the lease runs out the next attempt takes
         // it over and learns when the lost attempt started.
         let later = T0 + LEASE + Duration::seconds(1);
-        assert!(matches!(
-            store
-                .claim_engine_send(&claim(&k, "t/a", later))
-                .await
-                .unwrap(),
+        let resumed_from = match store
+            .claim_engine_send(&claim(&k, "t/a", later))
+            .await
+            .unwrap()
+        {
             SendClaim::Claimed {
                 attempt: 2,
-                resumed_from: Some(T0),
+                resumed_from,
                 ..
-            }
-        ));
+            } => resumed_from,
+            other => panic!("expected second claimed attempt, got {other:?}"),
+        };
+        assert_eq!(resumed_from, Some(T0));
         // The lost attempt can no longer finish it.
         assert!(!finish(&store, "t/a", 1, SendState::Sent, None, later).await);
         assert!(finish(&store, "t/a", 2, SendState::Sent, None, later).await);
