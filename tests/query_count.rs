@@ -827,7 +827,9 @@ async fn store_calls_per_route() {
     // are enabled; this fixed cost keeps the page bounded as tasks and links grow.
     // The wake engine's "Wake decisions" list reads the task's last ten wake attempts (one
     // read).
-    budget("task page", &task, 74);
+    // Operator API 2/3: the history's "you, via <device>" reads the task's device-made
+    // events once, when the page shows an event of the human's (one read).
+    budget("task page", &task, 75);
     // The Timeline panel (a fragment): the session, the task, one children read per level of
     // its tree (one here, a leaf) and one page of spans. Nothing per span or per task.
     budget("timeline fragment", &timeline, 4);
