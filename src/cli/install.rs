@@ -931,40 +931,58 @@ fn configure_harnesses(
     let mut rows = Vec::new();
     let mut planned: Vec<Planned> = Vec::new();
     let mut manual: Vec<String> = Vec::new();
+    // `manifest.axl` is machine-wide, so an install from another axl also repoints every
+    // recorded harness it was not asked for; otherwise those keep naming the old binary.
+    let repath = !refresh && manifest.axl.as_deref() != Some(axl);
+    let recorded_harnesses = manifest.harnesses();
+    let mut extra: Vec<Harness> = Vec::new();
     for h in Harness::ALL {
-        if !args.harness.is_empty() && !args.harness.contains(&h) {
+        let asked = args.harness.is_empty() || args.harness.contains(&h);
+        let also = !asked && repath && recorded_harnesses.contains(&h);
+        if !asked && !also {
             continue;
         }
         // A refresh goes to the directory the manifest recorded for a harness whose
         // directory comes from the environment (`$COPILOT_HOME`, `$DSH_HOME`, `$OPENCLAW_*`), never to
         // wherever the current environment points.
-        let recorded = if refresh {
+        let recorded = if refresh || also {
             recorded_dirs(h, manifest)
         } else {
             Vec::new()
         };
         let plan = if recorded.is_empty() {
             h.detect(&env.home, env.path_env.as_deref()).then(|| {
+                // A repointed Codex keeps the delegation hooks it has, without probing `codex`.
+                let delegations = if also && h == Harness::Codex {
+                    Some(codex::installed_delegations(&env.home))
+                } else {
+                    codex_delegations
+                };
                 plan_for(
                     h,
                     &env.home,
                     axl,
                     manifest,
                     env.path_env.as_deref(),
-                    codex_delegations,
+                    delegations,
                 )
             })
         } else {
             plan_dirs(h, &recorded, axl, manifest)
         };
         let Some(plan) = plan else {
-            rows.push(HarnessRow {
-                harness: h,
-                outcome: Outcome::NotFound,
-                next_step: None,
-            });
+            if !also {
+                rows.push(HarnessRow {
+                    harness: h,
+                    outcome: Outcome::NotFound,
+                    next_step: None,
+                });
+            }
             continue;
         };
+        if also {
+            extra.push(h);
+        }
         match plan {
             Ok((plan, entries, adopted)) => planned.push(Planned {
                 harness: h,
@@ -1065,12 +1083,26 @@ fn configure_harnesses(
         dir.ensure()?;
         apply_and_record(&planned, dir, axl, manifest, env.now)?;
     }
-    if !refresh && planned.iter().any(|p| p.harness == Harness::Codex) {
+    if !refresh
+        && planned
+            .iter()
+            .any(|p| p.harness == Harness::Codex && !extra.contains(&p.harness))
+    {
         codex_remote_control(env, dir, args, manifest)?;
     }
 
     for p in &planned {
         let changed = changes_something(&p.plan);
+        if changed && !args.dry_run && extra.contains(&p.harness) {
+            f.say(
+                env.out,
+                Level::Info,
+                format!(
+                    "{}: also updated, its config named another axl",
+                    display_name(p.harness)
+                ),
+            );
+        }
         rows.push(HarnessRow {
             harness: p.harness,
             outcome: if changed {

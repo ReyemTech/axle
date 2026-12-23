@@ -3,19 +3,15 @@
 [[spec]]
 name = "partial-install-repoints-all"
 run = "cargo nextest run --test client -E 'test(/^hook_upgrade::a_partial_install_from_another_axl_repoints_every_recorded_harness/)'"
-expect = "fail"
 
 [[spec]]
 name = "new-axl-refreshes-every-harness"
 run = "cargo nextest run --test client -E 'test(/^hook_upgrade::after_a_partial_install_the_new_axl_refreshes_every_harness/)'"
-expect = "fail"
 
 [[spec]]
 name = "same-axl-leaves-others-alone"
 run = "cargo nextest run --test client -E 'test(/^hook_upgrade::a_partial_install_from_the_same_axl_leaves_other_harnesses_alone/)'"
-expect = "fail"
 
 [[spec]]
 name = "pathless-manifest-repointed"
 run = "cargo nextest run --test client -E 'test(/^hook_upgrade::a_partial_install_over_a_pathless_manifest_repoints_every_recorded_harness/)'"
-expect = "fail"

@@ -63,6 +63,8 @@ pub struct Manifest {
     pub installed_by: Option<String>,
     /// The `axl` the harness configs run, as install wrote it. Only that file refreshes them
     /// after an upgrade (`hook::upgrade`). Absent in manifests written before it existed.
+    /// One machine, one axl: every recorded harness names this path, so an install from
+    /// another axl, even with `--harness`, repoints them all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub axl: Option<PathBuf>,
     pub entries: Vec<ManifestEntry>,
