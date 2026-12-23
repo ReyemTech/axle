@@ -375,6 +375,16 @@ store_matrix!(
             .expect("exhausted config sync appears in the stuck effects view");
         assert_eq!(effect.state, "dead");
         assert_eq!(effect.attempts, effect.max_attempts);
+        assert_eq!(
+            store
+                .get_config_binding()
+                .await
+                .unwrap()
+                .unwrap()
+                .sync_lease,
+            None,
+            "the compatibility lease mirror is cleared"
+        );
     }
 );
 
