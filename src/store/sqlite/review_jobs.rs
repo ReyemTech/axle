@@ -143,18 +143,24 @@ impl SqliteStore {
     ) -> StoreResult<Option<ReviewJob>> {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
+        // Expired leases that used their final attempt are terminal in both ledgers.
+        sqlx::query("UPDATE review_jobs SET state='failed',lease_until=NULL,updated_at=?2 WHERE scope_id=?1 AND state='leased' AND id IN (SELECT id FROM effects_queue WHERE scope_id=?1 AND kind='review_job' AND state='leased' AND lease_until<=?2 AND attempts>=max_attempts)")
+            .bind(in_scope).bind(ts::enc(now)).execute(&mut *tx).await?;
+        sqlx::query("UPDATE effects_queue SET state='dead',lease_token=NULL,lease_until=NULL,updated_at=?2 WHERE scope_id=?1 AND kind='review_job' AND state='leased' AND lease_until<=?2 AND attempts>=max_attempts")
+            .bind(in_scope).bind(ts::enc(now)).execute(&mut *tx).await?;
         // One guarded statement: the subquery picks the oldest claimable job this claimer
         // may review, and the outer `WHERE` re-checks claimability on the row it updates.
         let row = sqlx::query(concat!(
             "UPDATE review_jobs
                 SET state = 'leased', lease_token = ?2, lease_holder = ?3, lease_until = ?4,
-                    attempts = attempts + 1, updated_at = ?5
+                    attempts = CASE WHEN state = 'failed' THEN 1 ELSE attempts + 1 END, updated_at = ?5
               WHERE scope_id = ?1
-                AND (state = 'queued' OR (state = 'leased' AND lease_until < ?5))
+                AND (state = 'queued' OR (state = 'leased' AND lease_until < ?5) OR (state = 'failed' AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.scope_id=review_jobs.scope_id AND q.id=review_jobs.id AND q.kind='review_job' AND q.state='pending' AND q.attempts=0)))
                 AND id = (
                     SELECT j.id FROM review_jobs j
                      WHERE j.scope_id = ?1
-                       AND (j.state = 'queued' OR (j.state = 'leased' AND j.lease_until < ?5))
+                       AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.scope_id=j.scope_id AND q.id=j.id AND q.kind='review_job' AND q.state IN ('pending','leased') AND q.next_attempt_at<=?5 AND (q.lease_until IS NULL OR q.lease_until<=?5) AND q.attempts<q.max_attempts)
+                       AND (j.state = 'queued' OR (j.state = 'leased' AND j.lease_until < ?5) OR (j.state = 'failed' AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.scope_id=j.scope_id AND q.id=j.id AND q.kind='review_job' AND q.state='pending' AND q.attempts=0)))
                        AND (j.exclude_agent IS NULL OR (
                             (?6 IS NULL OR (?6 <> j.exclude_agent AND ?6 <> COALESCE(
                                 (SELECT a.merged_into FROM agents a
@@ -181,6 +187,18 @@ impl SqliteStore {
         .bind(claimer.agent.map(|a| a.to_string()))
         .fetch_optional(&mut *tx)
         .await?;
+        if let Some(row) = row.as_ref() {
+            let id: String = row.try_get("id")?;
+            let token: String = row.try_get("lease_token")?;
+            let attempts: i64 = row.try_get("attempts")?;
+            let synced = sqlx::query("UPDATE effects_queue SET state='leased',attempts=?3,lease_token=?4,lease_until=?5,updated_at=?6 WHERE scope_id=?1 AND id=?2 AND kind='review_job'")
+                .bind(in_scope).bind(id).bind(attempts).bind(token).bind(ts::enc(now+lease_for)).bind(ts::enc(now)).execute(&mut *tx).await?.rows_affected();
+            if synced != 1 {
+                return Err(StoreError::Corrupt(
+                    "review job queue row missing during claim".into(),
+                ));
+            }
+        }
         tx.commit().await?;
         row.as_ref().map(job_from).transpose()
     }
@@ -206,6 +224,14 @@ impl SqliteStore {
         .execute(&mut *tx)
         .await?
         .rows_affected();
+        if n == 1 {
+            let synced = sqlx::query("UPDATE effects_queue SET lease_until=?4,updated_at=?5 WHERE scope_id=?1 AND id=?2 AND kind='review_job' AND state='leased' AND lease_token=?3").bind(in_scope).bind(id.to_string()).bind(lease_token.to_string()).bind(ts::enc(now+lease_for)).bind(ts::enc(now)).execute(&mut *tx).await?.rows_affected();
+            if synced != 1 {
+                return Err(StoreError::Corrupt(
+                    "review job queue row missing during renewal".into(),
+                ));
+            }
+        }
         tx.commit().await?;
         Ok(n == 1)
     }
@@ -231,6 +257,14 @@ impl SqliteStore {
         .execute(&mut *tx)
         .await?
         .rows_affected();
+        if n == 1 {
+            let synced = sqlx::query("UPDATE effects_queue SET state='done',lease_token=NULL,lease_until=NULL,updated_at=?4 WHERE scope_id=?1 AND id=?2 AND kind='review_job' AND state='leased' AND lease_token=?3").bind(in_scope).bind(id.to_string()).bind(lease_token.to_string()).bind(ts::enc(now)).execute(&mut *tx).await?.rows_affected();
+            if synced != 1 {
+                return Err(StoreError::Corrupt(
+                    "review job queue row missing during finish".into(),
+                ));
+            }
+        }
         tx.commit().await?;
         Ok(n == 1)
     }
@@ -247,7 +281,7 @@ impl SqliteStore {
         let n = sqlx::query(
             "UPDATE review_jobs SET state = 'cancelled', lease_until = NULL, updated_at = ?5
               WHERE scope_id = ?1 AND repo = ?2 AND number = ?3 AND head_sha <> ?4
-                AND state IN ('queued', 'leased')",
+                AND state IN ('queued', 'leased', 'failed')",
         )
         .bind(in_scope)
         .bind(repo)
@@ -257,6 +291,8 @@ impl SqliteStore {
         .execute(&mut *tx)
         .await?
         .rows_affected();
+        sqlx::query("UPDATE effects_queue SET state='cancelled',lease_token=NULL,lease_until=NULL,updated_at=?4 WHERE scope_id=?1 AND kind='review_job' AND id IN (SELECT id FROM review_jobs WHERE scope_id=?1 AND repo=?2 AND number=?3 AND head_sha<>?5 AND state='cancelled')")
+            .bind(in_scope).bind(repo).bind(number).bind(ts::enc(now)).bind(current_head).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(n)
     }

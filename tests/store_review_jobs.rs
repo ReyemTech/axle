@@ -13,7 +13,7 @@ use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{Caller, ClaimOutcome, NewTask, TaskService};
 use axle::store::{
     NewReviewJob, NewReviewReceipt, ReviewClaimer, ReviewJob, ReviewJobEnd, ReviewJobState,
-    ReviewerKind, Store, StoreError,
+    ReviewerKind, Store, StoreError, StuckEffectsQuery,
 };
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
@@ -658,6 +658,145 @@ store_matrix!(
                 .await
                 .unwrap()
                 .is_empty()
+        );
+    }
+);
+
+store_matrix!(
+    review_jobs_mirror_queue_retry_and_terminal_states,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store.clone());
+        let author = env.session("laptop", "claude-code", None).await;
+        let task = env.claimed(&author).await;
+        let queued = env.enqueue(&task, 7, "head1", T0).await;
+        let stuck = store
+            .list_stuck_effects(StuckEffectsQuery {
+                now: T0,
+                limit: 100,
+            })
+            .await
+            .unwrap();
+        let effect = stuck.iter().find(|e| e.id == queued.id).unwrap();
+        assert_eq!(effect.kind, "review_job");
+        assert_eq!(effect.payload_ref, format!("review_job:{}", queued.id));
+        assert_eq!(effect.max_attempts, 8);
+
+        let w = worker(&*store).await;
+        let first = store.claim_review_job(w, T0, LEASE).await.unwrap().unwrap();
+        assert_eq!(first.attempts, 1);
+        assert!(
+            store
+                .list_stuck_effects(StuckEffectsQuery {
+                    now: T0,
+                    limit: 100
+                })
+                .await
+                .unwrap()
+                .iter()
+                .all(|e| e.id != queued.id)
+        );
+        let lapse = T0 + LEASE + Duration::seconds(1);
+        let second = store
+            .claim_review_job(w, lapse, LEASE)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.id, queued.id);
+        assert_eq!(second.attempts, 2);
+        assert!(
+            !store
+                .finish_review_job(
+                    queued.id,
+                    first.lease_token.unwrap(),
+                    ReviewJobEnd::Done,
+                    lapse,
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .finish_review_job(
+                    queued.id,
+                    second.lease_token.unwrap(),
+                    ReviewJobEnd::Failed,
+                    lapse,
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .list_stuck_effects(StuckEffectsQuery {
+                    now: lapse + LEASE,
+                    limit: 100,
+                })
+                .await
+                .unwrap()
+                .iter()
+                .all(|e| e.id != queued.id)
+        );
+    }
+);
+
+store_matrix!(
+    review_job_lease_exhaustion_dead_letters_then_manual_retry_reopens,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store.clone());
+        let author = env.session("laptop", "claude-code", None).await;
+        let task = env.claimed(&author).await;
+        let queued = env.enqueue(&task, 8, "head8", T0).await;
+        let w = worker(&*store).await;
+        let mut now = T0;
+        for attempt in 1..=8 {
+            let job = store
+                .claim_review_job(w, now, Duration::seconds(1))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(job.id, queued.id);
+            assert_eq!(job.attempts, attempt);
+            now += Duration::seconds(2);
+        }
+        assert!(
+            store
+                .claim_review_job(w, now, Duration::seconds(1))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store.review_job(queued.id).await.unwrap().unwrap().state,
+            ReviewJobState::Failed
+        );
+        let stuck = store
+            .list_stuck_effects(StuckEffectsQuery { now, limit: 100 })
+            .await
+            .unwrap();
+        assert!(
+            stuck
+                .iter()
+                .any(|effect| effect.id == queued.id && effect.state == "dead")
+        );
+
+        assert!(store.retry_dead_effect(queued.id, now).await.unwrap());
+        let retried = store
+            .claim_review_job(w, now, Duration::seconds(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retried.id, queued.id);
+        assert_eq!(retried.attempts, 1);
+        assert!(
+            store
+                .finish_review_job(
+                    queued.id,
+                    retried.lease_token.unwrap(),
+                    ReviewJobEnd::Done,
+                    now
+                )
+                .await
+                .unwrap()
         );
     }
 );
