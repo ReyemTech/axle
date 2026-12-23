@@ -691,6 +691,15 @@ impl PostgresStore {
             // Imported agents the target knows under its machine's current name take that name.
             m.settle_hosts(&mut MergeConn(&mut tx)).await?;
         }
+        // `effects_queue` is local operational state and is deliberately not archived.
+        // Recreate the scheduling rows for imported deferred wakes and reconnect the
+        // domain rows before committing, so imported wakes remain dispatchable.
+        sqlx::query("INSERT INTO effects_queue (scope_id,id,kind,effect_key,payload_ref,max_attempts,next_attempt_at,created_at,updated_at) SELECT p.scope_id,gen_random_uuid(),'pending_wake','session:' || p.session_id::text || ':task:' || COALESCE(p.task_id::text,'inbox'),'pending_wakes:' || p.session_id::text || ':' || COALESCE(p.task_id::text,'inbox'),8,p.at,p.at,p.at FROM pending_wakes p WHERE p.effect_id IS NULL ON CONFLICT (scope_id,kind,effect_key) DO UPDATE SET state='pending',attempts=0,max_attempts=EXCLUDED.max_attempts,next_attempt_at=EXCLUDED.next_attempt_at,lease_token=NULL,lease_until=NULL,last_error_class=NULL,updated_at=EXCLUDED.updated_at")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE pending_wakes p SET effect_id=q.id FROM effects_queue q WHERE p.effect_id IS NULL AND q.scope_id=p.scope_id AND q.kind='pending_wake' AND q.effect_key='session:' || p.session_id::text || ':task:' || COALESCE(p.task_id::text,'inbox')")
+            .execute(&mut *tx)
+            .await?;
         // A merge's own rows (its settings decisions) go in last, numbered after every event,
         // before the identity counters move past them.
         let mut added: BTreeMap<String, u64> =

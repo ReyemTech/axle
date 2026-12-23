@@ -1,4 +1,5 @@
 -- `axl effects retry` uses the same short-lived owner grant as other admin actions.
+-- axl:rebuild SQLite needs to recreate the CHECK constraint; every grant column and row is retained.
 CREATE TABLE admin_grants_effects (
     scope_id          TEXT NOT NULL DEFAULT '',
     id                TEXT NOT NULL,
