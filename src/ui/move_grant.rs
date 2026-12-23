@@ -24,6 +24,8 @@ pub struct GrantRequestCard {
     pub backup: bool,
     /// An `axl github …` request.
     pub github: bool,
+    /// An `axl effects` request.
+    pub effects: bool,
     pub host: String,
     pub ip: Option<String>,
     pub requested: Stamp,
@@ -104,6 +106,7 @@ pub async fn lookup(
             rename: card.purpose == crate::http::admin::GrantPurpose::HostRename,
             backup: card.purpose == crate::http::admin::GrantPurpose::Backup,
             github: card.purpose == crate::http::admin::GrantPurpose::Github,
+            effects: card.purpose == crate::http::admin::GrantPurpose::Effects,
             host: card.host,
             ip: card.ip,
             requested: Stamp::new(now, card.created_at),
