@@ -2450,22 +2450,41 @@ async fn config_needs(
 }
 
 /// "Event sink stopped" cards, one per sink approval switched off by failed deliveries: a
-/// `stopped` approval with a delivery row (a stopped `mcp-tool` has none). One read of the
-/// approvals; the delivery rows only when one is stopped.
+/// `stopped` approval of the `event-sink` an active registry lists now, at its version and
+/// checksum (the filter delivery uses), with a delivery row. A stopped approval of an older
+/// version, superseded by a newer approval, shows nothing. One read of the approvals; the
+/// rest only when one is stopped.
 async fn sink_needs(
     state: &AppState,
     labels: &Labels<'_>,
     now: OffsetDateTime,
 ) -> StoreResult<Vec<NeedCard>> {
-    let stopped: Vec<_> = state
+    let mut projects: Vec<uuid::Uuid> = state
         .store
         .all_extension_approvals()
         .await?
         .into_iter()
         .filter(|a| a.state == "stopped")
+        .map(|a| a.project_id)
         .collect();
-    if stopped.is_empty() {
+    if projects.is_empty() {
         return Ok(Vec::new());
+    }
+    projects.sort_unstable();
+    projects.dedup();
+    let mut stopped = Vec::new();
+    for project in projects {
+        stopped.extend(
+            crate::service::registry::packs::approved_in(
+                &*state.store,
+                ProjectId::from(project),
+                "event-sink",
+                "stopped",
+            )
+            .await?
+            .into_iter()
+            .map(|(_, a)| a),
+        );
     }
     let sinks = state.store.event_sinks().await?;
     let mut cards = Vec::new();

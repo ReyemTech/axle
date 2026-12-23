@@ -2964,4 +2964,39 @@ async fn registry_event_sink_shows_events_status_and_needs_card() {
     assert_eq!(select_texts(&needs, card).len(), 1, "{}", needs.body);
     assert!(needs.body.contains("Event sink stopped"));
     assert!(needs.body.contains("Open the Registry tab"));
+
+    // The registry lists version 2 and the owner approves it: v1's stopped approval is
+    // superseded (the sink row is shared), so no card stays for it.
+    let v2 = axle::service::registry::parse_index(
+        b"version=1\n[[extension]]\nname='acme.hook'\nversion='2'\nkind='event-sink'\n\
+          source='https://hooks.acme.dev/axle'\npermissions=['net:hooks.acme.dev']\n\
+          events=['task.changed']",
+    )
+    .unwrap();
+    store
+        .put_config_snapshot(&ConfigSnapshotWrite {
+            id: uuid::Uuid::new_v4(),
+            project_id: None,
+            source_id: Some(id),
+            commit_sha: "b".repeat(40),
+            path: "axle-registry.toml".into(),
+            blob_sha: None,
+            parsed_json: Some(serde_json::json!({"entries": v2})),
+            errors: serde_json::json!([]),
+            state: "valid".into(),
+            created_at: NOW + time::Duration::minutes(1),
+        })
+        .await
+        .unwrap();
+    store
+        .put_extension_approval(&ExtensionApprovalWrite {
+            version: "2".into(),
+            checksum: v2[0].checksum.clone(),
+            state: "enabled".into(),
+            ..approve("stopped")
+        })
+        .await
+        .unwrap();
+    let needs = app.get("/ui/needs", Some(&cookie)).await;
+    assert!(select_texts(&needs, card).is_empty(), "{}", needs.body);
 }
