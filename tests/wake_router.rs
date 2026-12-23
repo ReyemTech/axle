@@ -15,6 +15,7 @@ use axle::domain::{
 use axle::events::{Event, EventBus};
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::settings;
+use axle::service::wake::decide::{Origin, Target, WakeIntent};
 use axle::service::wake::{RouteOutcome, WakeService, wake_text};
 use axle::settings::SettingScope;
 use axle::store::{
@@ -346,6 +347,74 @@ fn routed_to(outcome: RouteOutcome) -> SessionId {
         RouteOutcome::Routed { session, .. } => session,
         other => panic!("expected Routed, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn expired_submitted_intent_is_visible_in_wake_explain() {
+    let env = Env::new().await;
+    let task = env.task("expired intent").await;
+    let intent = WakeIntent {
+        target: Target::Task(task.id),
+        task: Some(task.id),
+        trigger: WakeTrigger::NewTask,
+        priority: None,
+        origin: Origin::System,
+        expires_at: Some(env.now()),
+        stable_id: Some("expired-new-task".into()),
+        text: None,
+        idle_before: None,
+    };
+
+    let outcome = env
+        .wake
+        .submit_intent(intent, Some(&task), None, None, &RouteOpts::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        axle::service::wake::SubmitOutcome::Dropped("expired")
+    );
+
+    let attempts = env.wake.explain(Some(task.id), None, 10).await.unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].trigger, WakeTrigger::NewTask);
+    assert_eq!(attempts[0].outcome, WakeOutcome::Expired);
+    assert_eq!(attempts[0].detail.as_deref(), Some("expired"));
+}
+
+#[tokio::test]
+async fn held_handoff_continue_does_not_add_retained_history() {
+    let env = Env::new().await;
+    let session = env.session("handoff-continue").await;
+    env.store
+        .put_server_settings(
+            &ServerSettings {
+                wake_paused: true,
+                headless_paused: false,
+            },
+            env.now(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        env.wake
+            .wake_handoff(
+                session.session.id,
+                WakeTrigger::HandoffContinue,
+                "continue from handoff".into(),
+            )
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(
+        env.wake
+            .explain(None, Some(session.session.id), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -1853,12 +1922,25 @@ fn pickup_opts(now: OffsetDateTime) -> RouteOpts {
     }
 }
 
+async fn enable_pickup(env: &Env, task: &Task) {
+    settings::set(
+        &*env.store,
+        env.now(),
+        SettingScope::Project(task.project_id),
+        "work.autonomy",
+        &serde_json::json!("pickup"),
+    )
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn route_with_unsanctioned_needs_the_flag() {
     let env = Env::new().await;
     let s = env.session("a").await;
     env.idle_for(&s, Duration::minutes(20)).await;
     let task = env.unsanctioned("loose work").await;
+    enable_pickup(&env, &task).await;
     assert!(!task.sanctioned);
     let without = RouteOpts {
         allow_unsanctioned: false,
@@ -2035,6 +2117,7 @@ async fn route_with_idle_threshold_skips_recently_idle() {
     let settled = env.session("b").await;
     env.idle_for(&recent, Duration::minutes(2)).await;
     let task = env.unsanctioned("loose work").await;
+    enable_pickup(&env, &task).await;
     assert_eq!(
         env.route_with(&task, &pickup_opts(env.now())).await,
         RouteOutcome::Queued
@@ -2054,6 +2137,7 @@ async fn route_with_allow_list() {
     env.idle_for(&a, Duration::minutes(30)).await;
     env.idle_for(&b, Duration::minutes(20)).await;
     let task = env.unsanctioned("loose work").await;
+    enable_pickup(&env, &task).await;
     let only_b = RouteOpts {
         allow: Some(vec![b.session.id]),
         ..pickup_opts(env.now())
@@ -2064,6 +2148,7 @@ async fn route_with_allow_list() {
     );
     // An empty allow-list routes to nobody.
     let task2 = env.unsanctioned("more").await;
+    enable_pickup(&env, &task2).await;
     let nobody = RouteOpts {
         allow: Some(vec![]),
         ..pickup_opts(env.now())
@@ -2083,6 +2168,7 @@ async fn route_with_quiet_leaves_no_trace() {
     assert_eq!(env.count_kind(task.id, TaskEventKind::Queued).await, 0);
     assert_eq!(env.attempts(WakeOutcome::Skipped, None).await, 0);
     // Paused: neither.
+    enable_pickup(&env, &task).await;
     env.store
         .put_server_settings(
             &axle::domain::ServerSettings {
@@ -2107,6 +2193,7 @@ async fn route_with_text_and_autonomy_tag() {
     let s = env.session("a").await;
     env.idle_for(&s, Duration::minutes(20)).await;
     let task = env.unsanctioned("loose work").await;
+    enable_pickup(&env, &task).await;
     env.wakes();
     assert_eq!(
         routed_to(env.route_with(&task, &pickup_opts(env.now())).await),

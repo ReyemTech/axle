@@ -564,6 +564,70 @@ store_matrix!(
 );
 
 store_matrix!(
+    autonomy_off_drops_a_pending_autonomy_wake_before_delivery,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let s = env.session_of(PA, "autonomy-pending").await;
+        env.idle(&s).await;
+        let task = env.task(PA, "resume pending task", false).await;
+        env.claim(&s, task.id).await;
+        axle::service::settings::set(
+            &*env.store,
+            env.now(),
+            axle::settings::SettingScope::Project(task.project_id),
+            "work.autonomy",
+            &serde_json::json!("resume"),
+        )
+        .await
+        .unwrap();
+        env.store
+            .defer_wakes(&[PendingWake {
+                session: s.session.id,
+                task: Some(task.id),
+                trigger: WakeTrigger::AutonomyResume,
+                from: None,
+                at: env.now(),
+            }])
+            .await
+            .unwrap();
+
+        axle::service::settings::set(
+            &*env.store,
+            env.now(),
+            axle::settings::SettingScope::Project(task.project_id),
+            "work.autonomy",
+            &serde_json::json!("off"),
+        )
+        .await
+        .unwrap();
+        env.wake.fire_pending(s.session.id).await.unwrap();
+
+        assert!(env.pending(&s).await.is_empty());
+        assert_eq!(
+            env.count(WakeOutcome::Refused, Some(s.session.id), Some(task.id))
+                .await,
+            1
+        );
+        assert_eq!(
+            env.store
+                .count_wake_attempts(&AttemptQuery {
+                    kind: WakeKind::Wake,
+                    outcome: WakeOutcome::Sent,
+                    session: Some(s.session.id),
+                    task: Some(task.id),
+                    from_agent: None,
+                    triggers: Some(vec![WakeTrigger::AutonomyResume]),
+                    since: T0 - Duration::days(1),
+                    per_prompt: false,
+                })
+                .await
+                .unwrap(),
+            0
+        );
+    }
+);
+
+store_matrix!(
     a_deferred_peer_wake_counts_against_the_peer_budget,
     |store: Arc<dyn Store>| async move {
         let env = Env::new(store);

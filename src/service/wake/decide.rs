@@ -1,5 +1,5 @@
 //! Pure admission policy shared by wake producers.
-use crate::domain::WakeTrigger;
+use crate::domain::{AgentId, Priority, ProjectId, SessionId, TaskId, WakeTrigger};
 use time::OffsetDateTime;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -8,6 +8,50 @@ pub enum Origin {
     Autonomy,
     System,
     Peer,
+}
+
+/// The concrete audience of a wake request; project fan-out and taskless inbox wakes stay
+/// distinct from task routing while sharing the policy gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Task(TaskId),
+    Session(SessionId),
+    Agent(AgentId),
+    Project(ProjectId),
+    Broadcast,
+}
+
+impl WakeIntent {
+    pub fn gate(trigger: WakeTrigger, task: Option<TaskId>, session: Option<SessionId>) -> Self {
+        Self {
+            target: task
+                .map(Target::Task)
+                .or_else(|| session.map(Target::Session))
+                .unwrap_or(Target::Broadcast),
+            task,
+            trigger,
+            priority: None,
+            origin: origin(trigger),
+            expires_at: None,
+            stable_id: None,
+            text: None,
+            idle_before: None,
+        }
+    }
+}
+
+/// Metadata every producer submits before the channel-specific perform step.
+#[derive(Debug, Clone)]
+pub struct WakeIntent {
+    pub target: Target,
+    pub task: Option<TaskId>,
+    pub trigger: WakeTrigger,
+    pub priority: Option<Priority>,
+    pub origin: Origin,
+    pub expires_at: Option<OffsetDateTime>,
+    pub stable_id: Option<String>,
+    pub text: Option<String>,
+    pub idle_before: Option<OffsetDateTime>,
 }
 pub fn origin(trigger: WakeTrigger) -> Origin {
     if super::human_trigger(trigger) {
@@ -34,9 +78,12 @@ pub struct Snapshot {
     pub now: OffsetDateTime,
     pub wake_paused: bool,
     pub autonomy_off: bool,
+    /// An active delegation belongs to the target session.
+    pub session_has_open_delegation: bool,
     pub quiet_until: Option<OffsetDateTime>,
     pub quiet: bool,
     pub session_cap_reached: bool,
+    pub session_cap_reason: Option<&'static str>,
     pub claimable_work: bool,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +103,14 @@ pub fn decide(intent: Intent, snapshot: Snapshot) -> Decision {
     if intent.expires_at.is_some_and(|at| snapshot.now >= at) {
         return Decision::Drop { reason: "expired" };
     }
+    // Autonomy being switched off is terminal for an autonomy-origin intent. It must win
+    // over temporary holds so a held row cannot become deliverable after quiet hours or a
+    // pause clears.
+    if intent.origin == Origin::Autonomy && snapshot.autonomy_off {
+        return Decision::Drop {
+            reason: "autonomy off",
+        };
+    }
     if snapshot.wake_paused {
         return Decision::Hold {
             until: None,
@@ -68,9 +123,10 @@ pub fn decide(intent: Intent, snapshot: Snapshot) -> Decision {
             reason: "quiet hours",
         };
     }
-    if intent.origin == Origin::Autonomy && snapshot.autonomy_off {
-        return Decision::Drop {
-            reason: "autonomy off",
+    if intent.origin == Origin::Autonomy && snapshot.session_has_open_delegation {
+        return Decision::Hold {
+            until: None,
+            reason: "subagent working",
         };
     }
     if snapshot.session_cap_reached
@@ -79,7 +135,7 @@ pub fn decide(intent: Intent, snapshot: Snapshot) -> Decision {
     {
         return Decision::Hold {
             until: None,
-            reason: "session cap",
+            reason: snapshot.session_cap_reason.unwrap_or("session cap"),
         };
     }
     if !snapshot.claimable_work {
@@ -91,6 +147,17 @@ pub fn decide(intent: Intent, snapshot: Snapshot) -> Decision {
     Decision::Send
 }
 
+pub fn decide_intent(intent: WakeIntent, snapshot: Snapshot) -> Decision {
+    decide(
+        Intent {
+            trigger: intent.trigger,
+            origin: intent.origin,
+            expires_at: intent.expires_at,
+        },
+        snapshot,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,9 +166,11 @@ mod tests {
             now: OffsetDateTime::UNIX_EPOCH,
             wake_paused: false,
             autonomy_off: false,
+            session_has_open_delegation: false,
             quiet_until: None,
             quiet: false,
             session_cap_reached: false,
+            session_cap_reason: None,
             claimable_work: true,
         }
     }
@@ -251,6 +320,54 @@ mod tests {
             ),
             Decision::Drop {
                 reason: "autonomy off"
+            }
+        );
+    }
+
+    #[test]
+    fn autonomy_off_drops_before_quiet_hours_and_pause_holds() {
+        let intent = Intent {
+            trigger: WakeTrigger::AutonomyResume,
+            origin: Origin::Autonomy,
+            expires_at: None,
+        };
+        let mut paused = snap();
+        paused.autonomy_off = true;
+        paused.wake_paused = true;
+        assert_eq!(
+            decide(intent, paused),
+            Decision::Drop {
+                reason: "autonomy off"
+            }
+        );
+
+        let mut quiet = snap();
+        quiet.autonomy_off = true;
+        quiet.quiet = true;
+        assert_eq!(
+            decide(intent, quiet),
+            Decision::Drop {
+                reason: "autonomy off"
+            }
+        );
+    }
+
+    #[test]
+    fn an_open_delegation_holds_autonomy_wakes() {
+        let mut snapshot = snap();
+        snapshot.session_has_open_delegation = true;
+        assert_eq!(
+            decide(
+                Intent {
+                    trigger: WakeTrigger::AutonomyResume,
+                    origin: Origin::Autonomy,
+                    expires_at: None,
+                },
+                snapshot,
+            ),
+            Decision::Hold {
+                until: None,
+                reason: "subagent working",
             }
         );
     }

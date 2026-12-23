@@ -1150,6 +1150,11 @@ async fn waiting_on_agents_entry_and_wake_now() {
         "{}",
         cards[0]
     );
+    assert!(
+        cards[0].contains("Why no wake: Usage cap until"),
+        "{}",
+        cards[0]
+    );
     assert!(cards[0].contains("Usage cap until "), "{}", cards[0]);
     // Wake now: a labelled button in a form (keyboard reachable), with its CSRF token.
     let project = a.agent.project_id.unwrap();

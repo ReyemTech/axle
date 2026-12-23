@@ -84,6 +84,38 @@ impl WakeService {
         task: &Task,
         creator: Option<SessionId>,
     ) -> StoreResult<Announced> {
+        let intent = super::decide::WakeIntent {
+            target: super::decide::Target::Project(task.project_id),
+            task: Some(task.id),
+            trigger: WakeTrigger::NewTask,
+            priority: Some(task.priority),
+            origin: super::decide::Origin::System,
+            expires_at: None,
+            stable_id: None,
+            text: None,
+            idle_before: None,
+        };
+        match self
+            .submit_intent(
+                intent,
+                Some(task),
+                None,
+                creator,
+                &super::RouteOpts::default(),
+            )
+            .await?
+        {
+            super::SubmitOutcome::Project(out) => Ok(out),
+            _ => Ok(Announced::default()),
+        }
+    }
+
+    pub(super) async fn perform_project_fanout(
+        &self,
+        task: &Task,
+        creator: Option<SessionId>,
+        decision: super::decide::Decision,
+    ) -> StoreResult<Announced> {
         let none = Announced::default();
         if !claimable(task) {
             return Ok(none);
@@ -128,29 +160,8 @@ impl WakeService {
             subscription: true,
             router: false,
         };
-        // Paused wake-ups and quiet hours announce nothing and log no attempt: no wake was
-        // owed to anyone in particular, and the task waits for a pull as before. The task's
-        // history says why (`not_routed`).
-        let wake_paused = self.store.server_settings().await?.wake_paused;
-        let quiet = self
-            .quiet_hours_hold(Some(task.project_id), trigger)
-            .await?;
-        let decision = super::decide::decide(
-            super::decide::Intent {
-                trigger,
-                origin: super::decide::Origin::System,
-                expires_at: None,
-            },
-            super::decide::Snapshot {
-                now,
-                wake_paused,
-                autonomy_off: false,
-                quiet_until: None,
-                quiet,
-                session_cap_reached: false,
-                claimable_work: true,
-            },
-        );
+        // Paused wake-ups and quiet hours defer this project intent. The queued task is
+        // reconsidered by the wake tick after the hold clears.
         let held = match decision {
             super::decide::Decision::Hold {
                 reason: "wake-ups paused",
@@ -163,9 +174,7 @@ impl WakeService {
             _ => None,
         };
         if held.is_some() {
-            let marks = self.routing_marks(task.id).await?;
-            self.mark_not_routed(task, &extra, &judge, held, marks, now)
-                .await?;
+            self.mark_queued(task, &extra, &judge, held, now).await?;
             return Ok(none);
         }
         let live_since = now - self.presence_stale;
@@ -486,16 +495,22 @@ impl WakeService {
             .await?;
             return Ok(None);
         }
-        match session {
-            Some(s) => {
-                self.wake_session_locked(s, WakeTrigger::PeerMessage, Some(poster), now)
-                    .await
-            }
-            None => {
-                self.wake_agent_locked(recipient, WakeTrigger::PeerMessage, Some(poster), now, None)
-                    .await
-            }
-        }
+        let intent = match session {
+            Some(s) => super::decide::WakeIntent::gate(WakeTrigger::PeerMessage, None, Some(s)),
+            None => super::decide::WakeIntent {
+                target: super::decide::Target::Agent(recipient),
+                task: None,
+                trigger: WakeTrigger::PeerMessage,
+                priority: None,
+                origin: super::decide::Origin::Peer,
+                expires_at: None,
+                stable_id: None,
+                text: None,
+                idle_before: None,
+            },
+        };
+        self.submit_locked_inbox_intent(intent, None, Some(poster))
+            .await
     }
 
     /// Wakes `session` itself, with no task, to read its inbox: mail addressed to that
@@ -508,15 +523,24 @@ impl WakeService {
         session: SessionId,
         trigger: WakeTrigger,
     ) -> StoreResult<Option<SessionId>> {
-        let project = self.project_for_session(session).await?;
-        let _routing = self.lock_projects([project]).await?;
-        self.wake_session_locked(session, trigger, None, self.clock.now())
-            .await
+        match self
+            .submit_intent(
+                super::decide::WakeIntent::gate(trigger, None, Some(session)),
+                None,
+                None,
+                None,
+                &super::RouteOpts::default(),
+            )
+            .await?
+        {
+            super::SubmitOutcome::Session(sent) => Ok(sent),
+            _ => Ok(None),
+        }
     }
 
     /// `wake_session` once the routing lock is held, for a wake `from` a peer (then the
     /// session must also be within its per-session peer budget, else it is `skipped`) or not.
-    async fn wake_session_locked(
+    pub(super) async fn wake_session_locked(
         &self,
         session: SessionId,
         trigger: WakeTrigger,

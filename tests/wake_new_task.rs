@@ -1302,11 +1302,94 @@ store_matrix!(
         assert_eq!(
             env.count(Count {
                 outcome: Some(WakeOutcome::Skipped),
+                trigger: Some(WakeTrigger::NewTask),
                 ..Count::default()
             })
             .await,
-            0
+            1
         );
+    }
+);
+
+store_matrix!(
+    a_held_project_new_task_intent_retries_with_its_original_trigger,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        // Create a sanctioned, claimable task before a worker is present. StartNow queues
+        // it for the ordinary wake tick; explicitly submit its NewTask fan-out below.
+        let task = env
+            .create(
+                Caller::Human,
+                PA,
+                NewTask {
+                    title: "held NewTask retry".into(),
+                    start_now: true,
+                    ..NewTask::default()
+                },
+            )
+            .await;
+        let idle = env.session_of(PA, "i").await;
+        env.idle(&idle).await;
+        env.setting(
+            PA,
+            "work.quiet_hours",
+            serde_json::json!({"ranges": [{"start": "08:00", "end": "10:00"}],
+                               "human_mail_only": false}),
+        )
+        .await;
+
+        env.wake.announce_new_task(&task, None).await.unwrap();
+        assert_eq!(env.woken(&idle, WakeTrigger::NewTask).await, 0);
+        let held = env
+            .store
+            .wake_attempts(
+                &AttemptQuery {
+                    kind: WakeKind::Wake,
+                    outcome: WakeOutcome::Skipped,
+                    session: None,
+                    task: Some(task.id),
+                    from_agent: None,
+                    triggers: Some(vec![WakeTrigger::NewTask]),
+                    since: T0,
+                    per_prompt: false,
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].detail.as_deref(), Some("quiet hours"));
+        assert!(
+            env.store
+                .list_queued(env.now())
+                .await
+                .unwrap()
+                .iter()
+                .any(|queued| queued.id == task.id)
+        );
+
+        env.setting(
+            PA,
+            "work.quiet_hours",
+            serde_json::json!({"ranges": [], "human_mail_only": false}),
+        )
+        .await;
+        env.wake.tick().await.unwrap();
+
+        let attempts = env
+            .store
+            .retained_wake_attempts(Some(task.id), Some(idle.session.id), 10)
+            .await
+            .unwrap();
+        assert!(
+            attempts
+                .iter()
+                .any(|attempt| attempt.outcome == WakeOutcome::Sent
+                    && attempt.trigger == WakeTrigger::NewTask),
+            "attempts after tick: {attempts:?}"
+        );
+        assert_eq!(env.woken(&idle, WakeTrigger::NewTask).await, 1);
+        assert_eq!(env.woken(&idle, WakeTrigger::Queue).await, 0);
     }
 );
 

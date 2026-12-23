@@ -1268,6 +1268,62 @@ store_matrix!(wake_attempts_newest_first_filtered, |store: Arc<
     );
 });
 
+store_matrix!(retained_wake_attempts_filter_and_limit, |store: Arc<
+    dyn Store,
+>| async move {
+    let clock = TestClock::new(T0);
+    let a = agent(&store, &clock).await;
+    let session = a.session.id;
+    let project = a.project.unwrap().id;
+    let task = task_in(project, "retained wakes", T0);
+    let other_task = task_in(project, "other retained wakes", T0);
+    insert(&store, &task).await;
+    insert(&store, &other_task).await;
+    let task_id = task.id;
+    let other_task_id = other_task.id;
+    let row = |s, t, outcome, minute| {
+        let mut r = attempt(
+            s,
+            WakeTrigger::HumanPost,
+            outcome,
+            T0 + Duration::minutes(minute),
+        );
+        r.task_id = Some(t);
+        r
+    };
+    let rows = [
+        row(session, task_id, WakeOutcome::Sent, 1),
+        row(session, task_id, WakeOutcome::Failed, 2),
+        row(session, other_task_id, WakeOutcome::Held, 3),
+        row(session, task_id, WakeOutcome::Refused, 4),
+    ];
+    for r in &rows {
+        store.insert_wake_attempt(r).await.unwrap();
+    }
+    let ids = |got: Vec<WakeAttempt>| got.into_iter().map(|r| r.id).collect::<Vec<_>>();
+    assert_eq!(
+        ids(store
+            .retained_wake_attempts(Some(task_id), Some(session), 10)
+            .await
+            .unwrap()),
+        vec![rows[3].id, rows[1].id, rows[0].id]
+    );
+    assert_eq!(
+        ids(store
+            .retained_wake_attempts(Some(task_id), None, 10)
+            .await
+            .unwrap()),
+        vec![rows[3].id, rows[1].id, rows[0].id]
+    );
+    assert_eq!(
+        ids(store
+            .retained_wake_attempts(None, Some(session), 1)
+            .await
+            .unwrap()),
+        vec![rows[3].id]
+    );
+});
+
 store_matrix!(
     wake_due_at_tracks_timers,
     |store: Arc<dyn Store>| async move {

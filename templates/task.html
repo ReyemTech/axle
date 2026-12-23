@@ -43,6 +43,11 @@
       <span class="muted">created by {{ task.created_by }} <time datetime="{{ task.created_at.iso }}" title="{{ task.created_at.text }}">{{ task.created_at.ago }}</time></span>
     </div>
     <p class="lease-summary">{{ task.lease }}</p>
+    {% if !task.wake_reasons.is_empty() %}
+    <details class="wake-explain"><summary>Wake decisions</summary><ol>
+      {% for row in task.wake_reasons %}<li><time datetime="{{ row.at.iso }}" title="{{ row.at.text }}">{{ row.at.ago }}</time> · {{ row.trigger }} · {{ row.outcome }} · {{ row.reason }}</li>{% endfor %}
+    </ol></details>
+    {% endif %}
     {% if let Some(l) = task.lease_bar %}
     <div class="lease-meter lease-wide task-header-lease" data-line="{{ task.project.line }}" data-lease-left="{{ l.left }}" data-lease-ttl="{{ l.ttl }}" data-lease-state="{% if l.left <= 0 %}expired{% else if l.left * 5 < l.ttl %}low{% else %}ok{% endif %}">
       <span class="lease-text">lease <span class="lease-left">{{ l.text }}</span></span>

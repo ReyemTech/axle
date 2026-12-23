@@ -59,7 +59,8 @@ pub(crate) fn route_specs() -> Vec<RouteSpec> {
                 .get("/health", health)
                 .get("/activity", activity)
                 .get("/shadow", shadow)
-                .get("/rules", rules),
+                .get("/rules", rules)
+                .get("/wake/explain", wake_explain),
         ),
         RouteSpec::new(
             "core-engine-owner",
@@ -78,6 +79,53 @@ pub(crate) fn route_specs() -> Vec<RouteSpec> {
             ExtRoutes::new().post("/actions", act),
         ),
     ]
+}
+
+#[derive(Debug, Deserialize)]
+struct WakeExplainQuery {
+    task: Option<crate::domain::TaskId>,
+    session: Option<crate::domain::SessionId>,
+    limit: Option<u32>,
+}
+
+async fn wake_explain(
+    State(server): State<ServerContext>,
+    Extension(caller): Extension<Caller>,
+    Query(q): Query<WakeExplainQuery>,
+) -> Response {
+    let Some(scope) = caller.scope_context(&server) else {
+        return not_served();
+    };
+    if q.task.is_none() && q.session.is_none() {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "Provide task or session.",
+        );
+    }
+    let rows = match scope
+        .wake()
+        .explain(q.task, q.session, q.limit.unwrap_or(50).clamp(1, 100))
+        .await
+    {
+        Ok(rows) => rows,
+        Err(e) => return super::ApiError::internal(e).into_response(),
+    };
+    let rows = rows
+        .into_iter()
+        .map(|row| {
+            json!({
+                "id": row.id,
+                "trigger": row.trigger.as_str(),
+                "task": row.task_id,
+                "session": row.session_id,
+                "outcome": row.outcome.as_str(),
+                "reason": row.detail,
+                "at": row.at.format(&time::format_description::well_known::Rfc3339).ok(),
+            })
+        })
+        .collect::<Vec<_>>();
+    Json(json!({ "rows": rows })).into_response()
 }
 
 fn fail(status: StatusCode, code: &str, detail: &str) -> Response {

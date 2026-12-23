@@ -2389,6 +2389,15 @@ impl Store for PostgresStore {
         PostgresStore::wake_attempts(self, q, limit).await
     }
 
+    async fn retained_wake_attempts(
+        &self,
+        task: Option<TaskId>,
+        session: Option<SessionId>,
+        limit: u32,
+    ) -> StoreResult<Vec<WakeAttempt>> {
+        PostgresStore::retained_wake_attempts(self, task, session, limit).await
+    }
+
     async fn project_wake_attempts(
         &self,
         project: ProjectId,

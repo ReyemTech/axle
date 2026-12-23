@@ -768,6 +768,9 @@ without waiting out the idle minutes.
 **Never on a working agent.** A nudge goes only to an idle session: not mid-turn, not with a
 subagent still open, and not while its machine already runs `work.max_parallel_builds` busy
 (or just woken) sessions, counting the turns the same pass starts. It never steers a running turn.
+The wake dispatcher checks the session's active delegation again immediately before it sends,
+so a subagent started during the autonomy pass still holds the nudge. Inspect its recorded
+state with [`delegation_list`](mcp-tools.md#delegation_list) filtered by session.
 The same check, and the spend gate below, apply to every pick up and chain.
 
 **What holds it.** Everything that holds a wake-up holds autonomy, and more: wake-ups

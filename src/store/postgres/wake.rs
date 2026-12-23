@@ -432,6 +432,29 @@ impl PostgresStore {
         rows.iter().map(attempt_from).collect()
     }
 
+    pub(super) async fn retained_wake_attempts(
+        &self,
+        task: Option<crate::domain::TaskId>,
+        session: Option<crate::domain::SessionId>,
+        limit: u32,
+    ) -> StoreResult<Vec<WakeAttempt>> {
+        let mut b = QueryBuilder::<Postgres>::new(
+            "SELECT id, kind, trigger, task_id, session_id, from_agent_id, runner_id, run_id,
+                    outcome, detail, pr_url, created_at
+               FROM wake_attempts WHERE kind = 'wake'",
+        );
+        if let Some(task) = task {
+            b.push(" AND task_id = ").push_bind(task.as_uuid());
+        }
+        if let Some(session) = session {
+            b.push(" AND session_id = ").push_bind(session.as_uuid());
+        }
+        b.push(" ORDER BY created_at DESC, id DESC LIMIT ")
+            .push_bind(i64::from(limit));
+        let rows = b.build().fetch_all(&mut *self.db.read().await?).await?;
+        rows.iter().map(attempt_from).collect()
+    }
+
     pub(super) async fn prune_wake_attempts(
         &self,
         before: OffsetDateTime,

@@ -205,6 +205,19 @@ pub enum RouteOutcome {
     Quiet,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubmitOutcome {
+    Task(RouteOutcome),
+    Project(new_task::Announced),
+    Session(Option<SessionId>),
+    Nudge(NudgeOutcome),
+    Handoff(Option<SessionId>),
+    Agent(Option<SessionId>),
+    Broadcast(Vec<SessionId>),
+    Held(&'static str),
+    Dropped(&'static str),
+}
+
 pub struct WakeService {
     store: Arc<dyn Store>,
     clock: Arc<dyn Clock>,
@@ -349,6 +362,502 @@ pub(super) fn cap_hold_of(
 }
 
 impl WakeService {
+    /// Evaluate the shared admission policy for an inbox or fan-out recipient before any
+    /// channel performer runs. Channel performers still own durable deferral bookkeeping
+    /// for held results (pending row plus wake-attempt detail).
+    async fn decide_inbox_intent(
+        &self,
+        intent: &decide::WakeIntent,
+        task: Option<&Task>,
+        project: Option<ProjectId>,
+        session: Option<SessionId>,
+    ) -> StoreResult<decide::Decision> {
+        let now = self.clock.now();
+        let wake_paused = self.store.server_settings().await?.wake_paused;
+        let quiet = self.quiet_hours_hold(project, intent.trigger).await?;
+        let autonomy_off = self.autonomy_off(project, intent.trigger).await?;
+        let session_has_open_delegation = self
+            .session_has_open_delegation(session, intent.trigger, now)
+            .await?;
+        let session_cap_reason = match session {
+            Some(session) => self.session_cap(session, intent.trigger, now).await?,
+            None => None,
+        };
+        Ok(decide::decide_intent(
+            intent.clone(),
+            decide::Snapshot {
+                now,
+                wake_paused,
+                autonomy_off,
+                session_has_open_delegation,
+                quiet_until: None,
+                quiet,
+                session_cap_reached: session_cap_reason.is_some(),
+                session_cap_reason,
+                // Taskless inbox wakes have work to do even when no task is claimable.
+                claimable_work: intent.task.is_none() || task.is_some(),
+            },
+        ))
+    }
+
+    async fn autonomy_off(
+        &self,
+        project: Option<ProjectId>,
+        trigger: WakeTrigger,
+    ) -> StoreResult<bool> {
+        if decide::origin(trigger) != decide::Origin::Autonomy {
+            return Ok(false);
+        }
+        Ok(crate::service::autonomy::Mode::parse(
+            crate::service::settings::effective(&*self.store, project)
+                .await?
+                .autonomy()
+                .mode,
+        ) == crate::service::autonomy::Mode::Off)
+    }
+
+    async fn session_has_open_delegation(
+        &self,
+        session: Option<SessionId>,
+        trigger: WakeTrigger,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        if decide::origin(trigger) != decide::Origin::Autonomy {
+            return Ok(false);
+        }
+        let Some(session) = session else {
+            return Ok(false);
+        };
+        Ok(self
+            .store
+            .open_delegations(now)
+            .await?
+            .iter()
+            .any(|delegation| delegation.session_id == session))
+    }
+
+    async fn log_dropped_intent(
+        &self,
+        intent: &decide::WakeIntent,
+        session: Option<SessionId>,
+        from: Option<AgentId>,
+        reason: &'static str,
+    ) -> StoreResult<()> {
+        self.log(Attempt {
+            trigger: intent.trigger,
+            task: intent.task,
+            session,
+            from,
+            outcome: if reason == "expired" {
+                WakeOutcome::Expired
+            } else {
+                WakeOutcome::Refused
+            },
+            detail: Some(reason.into()),
+            at: self.clock.now(),
+        })
+        .await
+    }
+
+    async fn log_held_intent(
+        &self,
+        intent: &decide::WakeIntent,
+        session: Option<SessionId>,
+        from: Option<AgentId>,
+        reason: &'static str,
+    ) -> StoreResult<()> {
+        self.log(Attempt {
+            trigger: intent.trigger,
+            task: intent.task,
+            session,
+            from,
+            outcome: if matches!(reason, "quiet hours" | "wake-ups paused") {
+                WakeOutcome::Skipped
+            } else {
+                WakeOutcome::Held
+            },
+            detail: Some(reason.into()),
+            at: self.clock.now(),
+        })
+        .await
+    }
+
+    /// The central wake submit/perform dispatcher. Task routing, project fan-out, and
+    /// session/agent inbox wakes retain their distinct admission semantics while using one
+    /// metadata-rich intent and one guarded channel performer per target.
+    pub async fn submit_intent(
+        &self,
+        intent: decide::WakeIntent,
+        task: Option<&Task>,
+        requester: Option<AgentId>,
+        creator: Option<SessionId>,
+        opts: &RouteOpts,
+    ) -> StoreResult<SubmitOutcome> {
+        if intent.expires_at.is_some_and(|at| self.clock.now() >= at) {
+            let session = match intent.target {
+                decide::Target::Session(session) => Some(session),
+                _ => None,
+            };
+            self.log_dropped_intent(&intent, session, requester, "expired")
+                .await?;
+            return Ok(SubmitOutcome::Dropped("expired"));
+        }
+        match intent.target {
+            decide::Target::Task(id) => {
+                let Some(task) = task.filter(|task| task.id == id) else {
+                    return Ok(SubmitOutcome::Dropped("task_missing"));
+                };
+                Ok(SubmitOutcome::Task(
+                    self.submit_task_intent(intent, task, requester, opts)
+                        .await?,
+                ))
+            }
+            decide::Target::Project(project) => {
+                let Some(task) = task.filter(|task| {
+                    task.id == intent.task.unwrap_or(task.id) && task.project_id == project
+                }) else {
+                    return Ok(SubmitOutcome::Dropped("task_missing"));
+                };
+                let decision = self
+                    .decide_inbox_intent(&intent, Some(task), Some(project), None)
+                    .await?;
+                if let decide::Decision::Drop { reason } = decision {
+                    self.log_dropped_intent(&intent, None, requester, reason)
+                        .await?;
+                    return Ok(SubmitOutcome::Dropped(reason));
+                }
+                if let decide::Decision::Hold { reason, .. } = decision {
+                    self.log_held_intent(&intent, None, requester, reason)
+                        .await?;
+                }
+                Ok(SubmitOutcome::Project(
+                    self.perform_project_fanout(task, creator, decision).await?,
+                ))
+            }
+            decide::Target::Session(session) => {
+                let project = self.project_for_session(session).await?;
+                let task_project = task.map(|task| Some(task.project_id));
+                let _routing = self
+                    .lock_projects([project, task_project.unwrap_or(None)])
+                    .await?;
+                match self
+                    .decide_inbox_intent(&intent, task, project, Some(session))
+                    .await?
+                {
+                    decide::Decision::Drop { reason } => {
+                        self.log_dropped_intent(&intent, Some(session), requester, reason)
+                            .await?;
+                        return Ok(SubmitOutcome::Dropped(reason));
+                    }
+                    decide::Decision::Hold { reason, .. } => {
+                        if let Some(task) = task.filter(|task| intent.task == Some(task.id)) {
+                            if matches!(
+                                intent.trigger,
+                                WakeTrigger::AutonomyResume | WakeTrigger::HandoffCompose
+                            ) {
+                                self.log_held_intent(&intent, Some(session), requester, reason)
+                                    .await?;
+                            } else {
+                                self.defer(
+                                    task,
+                                    session,
+                                    intent.trigger,
+                                    requester,
+                                    reason,
+                                    self.clock.now(),
+                                )
+                                .await?;
+                            }
+                        } else if matches!(intent.trigger, WakeTrigger::HandoffCompose) {
+                            self.log_held_intent(&intent, Some(session), requester, reason)
+                                .await?;
+                        } else {
+                            self.defer_inbox(
+                                session,
+                                intent.trigger,
+                                requester,
+                                reason,
+                                self.clock.now(),
+                            )
+                            .await?;
+                        }
+                        return Ok(SubmitOutcome::Held(reason));
+                    }
+                    decide::Decision::Send => {}
+                }
+                let now = self.clock.now();
+                if matches!(
+                    intent.trigger,
+                    WakeTrigger::HandoffCompose | WakeTrigger::HandoffContinue
+                ) {
+                    return Ok(SubmitOutcome::Handoff(
+                        self.perform_handoff_locked(
+                            session,
+                            intent.trigger,
+                            intent.text.unwrap_or_default(),
+                        )
+                        .await?,
+                    ));
+                }
+                if intent.trigger == WakeTrigger::AutonomyResume
+                    && let Some(id) = intent.task
+                    && let Some(task) = task.filter(|task| task.id == id)
+                {
+                    return Ok(SubmitOutcome::Nudge(
+                        self.nudge_owner_locked(
+                            task,
+                            session,
+                            intent.trigger,
+                            intent.idle_before.unwrap_or(now - IDLE_SETTLE),
+                            intent.text.unwrap_or_default(),
+                        )
+                        .await?,
+                    ));
+                }
+                let sent = if let Some(id) = intent.task {
+                    match task.filter(|task| task.id == id) {
+                        Some(task) => {
+                            self.wake_owner_locked(
+                                task,
+                                session,
+                                intent.trigger,
+                                requester,
+                                now,
+                                intent.stable_id.as_deref(),
+                            )
+                            .await?
+                        }
+                        None => None,
+                    }
+                } else {
+                    self.wake_session_locked(session, intent.trigger, requester, now)
+                        .await?
+                };
+                Ok(SubmitOutcome::Session(sent))
+            }
+            decide::Target::Agent(agent) => {
+                let agent = survivor(&*self.store, agent).await?;
+                let project = self
+                    .store
+                    .get_agent(agent)
+                    .await?
+                    .and_then(|a| a.project_id);
+                let _routing = self.lock_projects([project]).await?;
+                match self
+                    .decide_inbox_intent(&intent, None, project, None)
+                    .await?
+                {
+                    decide::Decision::Drop { reason } => {
+                        self.log_dropped_intent(&intent, None, requester, reason)
+                            .await?;
+                        return Ok(SubmitOutcome::Dropped(reason));
+                    }
+                    decide::Decision::Hold { reason, .. } => {
+                        for (_, session) in self.store.list_sessions(project).await? {
+                            if session.agent_id == agent {
+                                self.defer_inbox(
+                                    session.id,
+                                    intent.trigger,
+                                    requester,
+                                    reason,
+                                    self.clock.now(),
+                                )
+                                .await?;
+                            }
+                        }
+                        return Ok(SubmitOutcome::Held(reason));
+                    }
+                    decide::Decision::Send => {}
+                }
+                Ok(SubmitOutcome::Agent(
+                    self.wake_agent_locked(
+                        agent,
+                        intent.trigger,
+                        requester,
+                        self.clock.now(),
+                        intent.stable_id.as_deref(),
+                    )
+                    .await?,
+                ))
+            }
+            decide::Target::Broadcast => {
+                let mut sessions = Vec::new();
+                for project in self.store.list_projects().await? {
+                    for (_, session) in self.store.list_sessions(Some(project.id)).await? {
+                        sessions.push(session.id);
+                    }
+                }
+                sessions.sort_unstable();
+                sessions.dedup();
+                let mut sent = Vec::new();
+                for session in sessions {
+                    let project = self.project_for_session(session).await?;
+                    let _routing = self.lock_projects([project]).await?;
+                    match self
+                        .decide_inbox_intent(&intent, None, project, Some(session))
+                        .await?
+                    {
+                        decide::Decision::Drop { reason } => {
+                            self.log_dropped_intent(&intent, Some(session), requester, reason)
+                                .await?;
+                            continue;
+                        }
+                        decide::Decision::Hold { reason, .. } => {
+                            self.defer_inbox(
+                                session,
+                                intent.trigger,
+                                requester,
+                                reason,
+                                self.clock.now(),
+                            )
+                            .await?;
+                            continue;
+                        }
+                        decide::Decision::Send => {}
+                    }
+                    if self
+                        .wake_session_locked(session, intent.trigger, requester, self.clock.now())
+                        .await?
+                        .is_some()
+                    {
+                        sent.push(session);
+                    }
+                }
+                Ok(SubmitOutcome::Broadcast(sent))
+            }
+        }
+    }
+
+    /// Session/agent perform arm for a producer that already holds every required routing
+    /// lock (notably peer-message budget admission).
+    pub(super) async fn submit_locked_inbox_intent(
+        &self,
+        intent: decide::WakeIntent,
+        task: Option<&Task>,
+        from: Option<AgentId>,
+    ) -> StoreResult<Option<SessionId>> {
+        match intent.target {
+            decide::Target::Session(session) => {
+                let project = self.project_for_session(session).await?;
+                match self
+                    .decide_inbox_intent(&intent, task, project, Some(session))
+                    .await?
+                {
+                    decide::Decision::Drop { reason } => {
+                        self.log_dropped_intent(&intent, Some(session), from, reason)
+                            .await?;
+                        return Ok(None);
+                    }
+                    decide::Decision::Hold { reason, .. } => {
+                        if let Some(task) = task.filter(|task| intent.task == Some(task.id)) {
+                            if matches!(
+                                intent.trigger,
+                                WakeTrigger::AutonomyResume | WakeTrigger::HandoffCompose
+                            ) {
+                                self.log_held_intent(&intent, Some(session), from, reason)
+                                    .await?;
+                            } else {
+                                self.defer(
+                                    task,
+                                    session,
+                                    intent.trigger,
+                                    from,
+                                    reason,
+                                    self.clock.now(),
+                                )
+                                .await?;
+                            }
+                        } else if matches!(intent.trigger, WakeTrigger::HandoffCompose) {
+                            self.log_held_intent(&intent, Some(session), from, reason)
+                                .await?;
+                        } else {
+                            self.defer_inbox(
+                                session,
+                                intent.trigger,
+                                from,
+                                reason,
+                                self.clock.now(),
+                            )
+                            .await?;
+                        }
+                        return Ok(None);
+                    }
+                    decide::Decision::Send => {}
+                }
+                let now = self.clock.now();
+                if let Some(id) = intent.task
+                    && let Some(task) = task.filter(|task| task.id == id)
+                {
+                    self.wake_owner_locked(
+                        task,
+                        session,
+                        intent.trigger,
+                        from,
+                        now,
+                        intent.stable_id.as_deref(),
+                    )
+                    .await
+                } else {
+                    self.wake_session_locked(session, intent.trigger, from, now)
+                        .await
+                }
+            }
+            decide::Target::Agent(agent) => {
+                let project = self
+                    .store
+                    .get_agent(agent)
+                    .await?
+                    .and_then(|a| a.project_id);
+                match self
+                    .decide_inbox_intent(&intent, task, project, None)
+                    .await?
+                {
+                    decide::Decision::Drop { reason } => {
+                        self.log_dropped_intent(&intent, None, from, reason).await?;
+                        return Ok(None);
+                    }
+                    decide::Decision::Hold { reason, .. } => {
+                        for (_, session) in self.store.list_sessions(project).await? {
+                            if session.agent_id == agent {
+                                self.defer_inbox(
+                                    session.id,
+                                    intent.trigger,
+                                    from,
+                                    reason,
+                                    self.clock.now(),
+                                )
+                                .await?;
+                            }
+                        }
+                        return Ok(None);
+                    }
+                    decide::Decision::Send => {}
+                }
+                self.wake_agent_locked(
+                    agent,
+                    intent.trigger,
+                    from,
+                    self.clock.now(),
+                    intent.stable_id.as_deref(),
+                )
+                .await
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Read retained attempts for a task or session for `wake explain` and the UI.
+    pub async fn explain(
+        &self,
+        task: Option<TaskId>,
+        session: Option<SessionId>,
+        limit: u32,
+    ) -> StoreResult<Vec<WakeAttempt>> {
+        self.store
+            .retained_wake_attempts(task, session, limit)
+            .await
+    }
+
     pub fn new(store: Arc<dyn Store>, clock: Arc<dyn Clock>, cfg: &ServerConfig) -> Self {
         Self {
             store,
@@ -458,6 +967,42 @@ impl WakeService {
         requester: Option<AgentId>,
         opts: &RouteOpts,
     ) -> StoreResult<RouteOutcome> {
+        let intent = decide::WakeIntent {
+            target: decide::Target::Task(task.id),
+            task: Some(task.id),
+            trigger,
+            priority: Some(task.priority),
+            origin: decide::origin(trigger),
+            expires_at: None,
+            stable_id: None,
+            text: opts.text.clone(),
+            idle_before: opts.idle_before,
+        };
+        match self
+            .submit_intent(intent, Some(task), requester, None, opts)
+            .await?
+        {
+            SubmitOutcome::Task(outcome) => Ok(outcome),
+            _ => Ok(RouteOutcome::Queued),
+        }
+    }
+
+    /// The task-target arm of the common submit path. Channel reservations and event
+    /// emission remain in this one guarded performer.
+    async fn submit_task_intent(
+        &self,
+        intent: decide::WakeIntent,
+        task: &Task,
+        requester: Option<AgentId>,
+        opts: &RouteOpts,
+    ) -> StoreResult<RouteOutcome> {
+        debug_assert_eq!(intent.target, decide::Target::Task(task.id));
+        debug_assert_eq!(intent.task, Some(task.id));
+        let mut routed_opts = opts.clone();
+        routed_opts.text = intent.text.clone();
+        routed_opts.idle_before = intent.idle_before;
+        let opts = &routed_opts;
+        let trigger = intent.trigger;
         // Exclusions compare survivors: the requester may be an agent a merge folded away.
         let requester = match requester {
             Some(a) => Some(survivor(&*self.store, a).await?),
@@ -499,27 +1044,18 @@ impl WakeService {
             )
             .await?
         };
-        let origin = decide::origin(trigger);
-        let autonomy_off = origin == decide::Origin::Autonomy
-            && crate::service::autonomy::Mode::parse(
-                crate::service::settings::effective(&*self.store, Some(task.project_id))
-                    .await?
-                    .autonomy()
-                    .mode,
-            ) == crate::service::autonomy::Mode::Off;
-        let decision = decide::decide(
-            decide::Intent {
-                trigger,
-                origin,
-                expires_at: None,
-            },
+        let autonomy_off = self.autonomy_off(Some(task.project_id), trigger).await?;
+        let decision = decide::decide_intent(
+            intent,
             decide::Snapshot {
                 now,
                 wake_paused,
                 autonomy_off,
+                session_has_open_delegation: false,
                 quiet_until: None,
                 quiet: quiet_hours,
                 session_cap_reached: false,
+                session_cap_reason: None,
                 claimable_work: true,
             },
         );
@@ -734,10 +1270,24 @@ impl WakeService {
         {
             return Ok(None);
         }
-        let project = self.project_for_session(session).await?;
-        let _routing = self.lock_projects([Some(task.project_id), project]).await?;
-        self.wake_owner_locked(task, session, trigger, from, self.clock.now(), None)
-            .await
+        let intent = decide::WakeIntent {
+            target: decide::Target::Session(session),
+            task: Some(task.id),
+            trigger,
+            priority: Some(task.priority),
+            origin: decide::origin(trigger),
+            expires_at: None,
+            stable_id: None,
+            text: None,
+            idle_before: None,
+        };
+        match self
+            .submit_intent(intent, Some(task), from, None, &RouteOpts::default())
+            .await?
+        {
+            SubmitOutcome::Session(sent) => Ok(sent),
+            _ => Ok(None),
+        }
     }
 
     /// Sends the owner a restack prompt with an id stable for this task and rewritten head.
@@ -751,7 +1301,6 @@ impl WakeService {
         };
         let project = self.project_for_session(session).await?;
         let _routing = self.lock_projects([Some(task.project_id), project]).await?;
-        let now = self.clock.now();
         let existing = self.store.last_wake_sent(session).await?;
         if existing.is_some_and(|attempt| {
             attempt.trigger == WakeTrigger::Restack
@@ -761,9 +1310,23 @@ impl WakeService {
             self.publish_restack_wake(session, task, id).await?;
             return Ok(true);
         }
-        self.wake_owner_locked(task, session, WakeTrigger::Restack, None, now, Some(id))
-            .await
-            .map(|sent| sent.is_some())
+        self.submit_locked_inbox_intent(
+            decide::WakeIntent {
+                target: decide::Target::Session(session),
+                task: Some(task.id),
+                trigger: WakeTrigger::Restack,
+                priority: Some(task.priority),
+                origin: decide::Origin::System,
+                expires_at: None,
+                stable_id: Some(id.to_owned()),
+                text: None,
+                idle_before: None,
+            },
+            Some(task),
+            None,
+        )
+        .await
+        .map(|sent| sent.is_some())
     }
 
     /// Logs a wake of `task`'s owner about `trigger` as `skipped` ([`CAUSED_BY_OWNER`])
@@ -847,13 +1410,20 @@ impl WakeService {
             .await?;
             return Ok(None);
         }
-        self.wake_owner_locked(
-            task,
-            session,
-            WakeTrigger::PeerPost,
+        self.submit_locked_inbox_intent(
+            decide::WakeIntent {
+                target: decide::Target::Session(session),
+                task: Some(task.id),
+                trigger: WakeTrigger::PeerPost,
+                priority: Some(task.priority),
+                origin: decide::Origin::Peer,
+                expires_at: None,
+                stable_id: None,
+                text: None,
+                idle_before: None,
+            },
+            Some(task),
             Some(poster),
-            now,
-            None,
         )
         .await
     }
@@ -967,8 +1537,39 @@ impl WakeService {
         let Some(session) = task.owner_session_id else {
             return Ok(NudgeOutcome::Held("no owner session"));
         };
-        let project = self.project_for_session(session).await?;
-        let _routing = self.lock_projects([Some(task.project_id), project]).await?;
+        let intent = decide::WakeIntent {
+            target: decide::Target::Session(session),
+            task: Some(task.id),
+            trigger,
+            priority: Some(task.priority),
+            origin: decide::origin(trigger),
+            expires_at: None,
+            stable_id: None,
+            text: Some(text),
+            idle_before: Some(idle_before),
+        };
+        match self
+            .submit_intent(intent, Some(task), None, None, &RouteOpts::default())
+            .await?
+        {
+            SubmitOutcome::Nudge(outcome) => Ok(outcome),
+            SubmitOutcome::Held(reason) | SubmitOutcome::Dropped(reason) => {
+                Ok(NudgeOutcome::Held(reason))
+            }
+            _ => Ok(NudgeOutcome::Held("wake not routed")),
+        }
+    }
+
+    /// Performs the autonomy resume wake after the central dispatcher has admitted it and
+    /// acquired the project routing lock.
+    async fn nudge_owner_locked(
+        &self,
+        task: &Task,
+        session: SessionId,
+        trigger: WakeTrigger,
+        idle_before: OffsetDateTime,
+        text: String,
+    ) -> StoreResult<NudgeOutcome> {
         let now = self.clock.now();
         if self.store.server_settings().await?.wake_paused {
             return Ok(NudgeOutcome::Held("wake-ups paused"));
@@ -1260,7 +1861,11 @@ impl WakeService {
             task: Some(task.id),
             session: Some(session),
             from,
-            outcome: WakeOutcome::Deferred,
+            outcome: if matches!(why, "quiet hours" | "wake-ups paused") {
+                WakeOutcome::Skipped
+            } else {
+                WakeOutcome::Deferred
+            },
             detail: Some(why.into()),
             at: now,
         })
@@ -1326,22 +1931,43 @@ impl WakeService {
         let paused = self.store.server_settings().await?.wake_paused;
         if paused {
             for row in &rows {
-                let _decision = decide::decide(
-                    decide::Intent {
-                        trigger: row.trigger,
-                        origin: decide::origin(row.trigger),
-                        expires_at: None,
-                    },
+                let project = if let Some(task_id) = row.task {
+                    self.store
+                        .get_task(task_id)
+                        .await?
+                        .map(|task| task.project_id)
+                } else {
+                    self.project_for_session(session).await?
+                };
+                let _decision = decide::decide_intent(
+                    decide::WakeIntent::gate(row.trigger, row.task, Some(session)),
                     decide::Snapshot {
                         now,
                         wake_paused: true,
-                        autonomy_off: false,
+                        autonomy_off: self.autonomy_off(project, row.trigger).await?,
+                        session_has_open_delegation: self
+                            .session_has_open_delegation(Some(session), row.trigger, now)
+                            .await?,
                         quiet_until: None,
                         quiet: false,
                         session_cap_reached: false,
+                        session_cap_reason: None,
                         claimable_work: true,
                     },
                 );
+                if let decide::Decision::Drop { reason } = _decision {
+                    self.store.drop_pending_wake(session, row.task).await?;
+                    self.log(Attempt {
+                        trigger: row.trigger,
+                        task: row.task,
+                        session: Some(session),
+                        from: row.from,
+                        outcome: WakeOutcome::Refused,
+                        detail: Some(reason.into()),
+                        at: now,
+                    })
+                    .await?;
+                }
             }
             return Ok(None);
         }
@@ -1392,23 +2018,45 @@ impl WakeService {
                 let quiet = self
                     .quiet_hours_hold(Some(task.project_id), row.trigger)
                     .await?;
-                let decision = decide::decide(
-                    decide::Intent {
-                        trigger: row.trigger,
-                        origin: decide::origin(row.trigger),
-                        expires_at: None,
-                    },
+                let decision = decide::decide_intent(
+                    decide::WakeIntent::gate(row.trigger, Some(task.id), Some(session)),
                     decide::Snapshot {
                         now,
                         wake_paused: false,
-                        autonomy_off: false,
+                        autonomy_off: self
+                            .autonomy_off(Some(task.project_id), row.trigger)
+                            .await?,
+                        session_has_open_delegation: self
+                            .session_has_open_delegation(Some(session), row.trigger, now)
+                            .await?,
                         quiet_until: None,
                         quiet,
                         session_cap_reached: false,
+                        session_cap_reason: None,
                         claimable_work: true,
                     },
                 );
-                if matches!(decision, decide::Decision::Hold { reason: "quiet hours", .. })
+                if let decide::Decision::Drop { reason } = decision {
+                    self.store.drop_pending_wake(session, Some(task.id)).await?;
+                    self.log(Attempt {
+                        trigger: row.trigger,
+                        task: Some(task.id),
+                        session: Some(session),
+                        from: row.from,
+                        outcome: WakeOutcome::Refused,
+                        detail: Some(reason.into()),
+                        at: now,
+                    })
+                    .await?;
+                    continue;
+                }
+                if matches!(
+                    decision,
+                    decide::Decision::Hold {
+                        reason: "quiet hours" | "subagent working",
+                        ..
+                    }
+                )
                     || self.task_gap(session, task.id, row.trigger, now).await?
                     // A new-task row read after the lock was taken (or a moved task): its
                     // stagger is decided only under its task's lock, on the next pass.
@@ -1447,26 +2095,40 @@ impl WakeService {
                     None => None,
                 };
                 let quiet = self.quiet_hours_hold(home, row.trigger).await?;
-                let decision = decide::decide(
-                    decide::Intent {
-                        trigger: row.trigger,
-                        origin: decide::origin(row.trigger),
-                        expires_at: None,
-                    },
+                let decision = decide::decide_intent(
+                    decide::WakeIntent::gate(row.trigger, None, Some(session)),
                     decide::Snapshot {
                         now,
                         wake_paused: false,
-                        autonomy_off: false,
+                        autonomy_off: self.autonomy_off(home, row.trigger).await?,
+                        session_has_open_delegation: self
+                            .session_has_open_delegation(Some(session), row.trigger, now)
+                            .await?,
                         quiet_until: None,
                         quiet,
                         session_cap_reached: false,
+                        session_cap_reason: None,
                         claimable_work: true,
                     },
                 );
+                if let decide::Decision::Drop { reason } = decision {
+                    self.store.drop_pending_wake(session, None).await?;
+                    self.log(Attempt {
+                        trigger: row.trigger,
+                        task: None,
+                        session: Some(session),
+                        from: row.from,
+                        outcome: WakeOutcome::Refused,
+                        detail: Some(reason.into()),
+                        at: now,
+                    })
+                    .await?;
+                    continue;
+                }
                 if matches!(
                     decision,
                     decide::Decision::Hold {
-                        reason: "quiet hours",
+                        reason: "quiet hours" | "subagent working",
                         ..
                     }
                 ) {
@@ -1713,15 +2375,24 @@ impl WakeService {
         agent: AgentId,
         trigger: WakeTrigger,
     ) -> StoreResult<Option<SessionId>> {
-        let agent = survivor(&*self.store, agent).await?;
-        let project = self
-            .store
-            .get_agent(agent)
+        let intent = decide::WakeIntent {
+            target: decide::Target::Agent(agent),
+            task: None,
+            trigger,
+            priority: None,
+            origin: decide::origin(trigger),
+            expires_at: None,
+            stable_id: None,
+            text: None,
+            idle_before: None,
+        };
+        match self
+            .submit_intent(intent, None, None, None, &RouteOpts::default())
             .await?
-            .and_then(|a| a.project_id);
-        let _routing = self.lock_projects([project]).await?;
-        self.wake_agent_locked(agent, trigger, None, self.clock.now(), None)
-            .await
+        {
+            SubmitOutcome::Agent(sent) => Ok(sent),
+            _ => Ok(None),
+        }
     }
 
     /// Agent-only restack owners use the same stable event id and retry behavior as session
@@ -1734,7 +2405,6 @@ impl WakeService {
             .await?
             .and_then(|a| a.project_id);
         let _routing = self.lock_projects([project]).await?;
-        let now = self.clock.now();
         for (owner, session) in self.store.list_sessions(project).await? {
             if owner.id != agent
                 || !self
@@ -1752,9 +2422,23 @@ impl WakeService {
             self.publish_restack_agent_wake(session.id, id).await?;
             return Ok(true);
         }
-        self.wake_agent_locked(agent, WakeTrigger::Restack, None, now, Some(id))
-            .await
-            .map(|sent| sent.is_some())
+        self.submit_locked_inbox_intent(
+            decide::WakeIntent {
+                target: decide::Target::Agent(agent),
+                task: None,
+                trigger: WakeTrigger::Restack,
+                priority: None,
+                origin: decide::Origin::System,
+                expires_at: None,
+                stable_id: Some(id.to_owned()),
+                text: None,
+                idle_before: None,
+            },
+            None,
+            None,
+        )
+        .await
+        .map(|sent| sent.is_some())
     }
 
     /// `wake_agent` once the routing lock is held, for a wake `from` a peer (a direct
@@ -2020,7 +2704,11 @@ impl WakeService {
             task: None,
             session: Some(session),
             from,
-            outcome: WakeOutcome::Deferred,
+            outcome: if matches!(why, "quiet hours" | "wake-ups paused") {
+                WakeOutcome::Skipped
+            } else {
+                WakeOutcome::Deferred
+            },
             detail: Some(why.into()),
             at: now,
         })
@@ -2038,8 +2726,33 @@ impl WakeService {
         trigger: WakeTrigger,
         text: String,
     ) -> StoreResult<Option<SessionId>> {
-        let project = self.project_for_session(session).await?;
-        let _routing = self.lock_projects([project]).await?;
+        let intent = decide::WakeIntent {
+            target: decide::Target::Session(session),
+            task: None,
+            trigger,
+            priority: None,
+            origin: decide::origin(trigger),
+            expires_at: None,
+            stable_id: None,
+            text: Some(text),
+            idle_before: None,
+        };
+        match self
+            .submit_intent(intent, None, None, None, &RouteOpts::default())
+            .await?
+        {
+            SubmitOutcome::Handoff(result) => Ok(result),
+            _ => Ok(None),
+        }
+    }
+
+    /// Performs a handoff wake after the central dispatcher has acquired its routing lock.
+    async fn perform_handoff_locked(
+        &self,
+        session: SessionId,
+        trigger: WakeTrigger,
+        text: String,
+    ) -> StoreResult<Option<SessionId>> {
         let now = self.clock.now();
         // A continue prompt is retried by the handoff ticker, so nothing that holds it back is
         // logged: its only `skipped` row is `skip_continue`'s, which ends the retries.
@@ -2551,13 +3264,61 @@ impl WakeService {
             {
                 continue;
             }
-            if let RouteOutcome::Routed { .. } =
-                self.route_queued(&task, WakeTrigger::Queue).await?
-            {
+            let trigger = self.queued_retry_trigger(task.id).await?;
+            if let RouteOutcome::Routed { .. } = self.route_queued(&task, trigger).await? {
                 routed += 1;
             }
         }
         Ok(routed)
+    }
+
+    /// A project-level NewTask hold is retried from the queued task list, which has no
+    /// pending session row when every recipient is unavailable. Preserve that intent's
+    /// trigger while its latest held decision is newer than any successful NewTask send.
+    async fn queued_retry_trigger(&self, task: TaskId) -> StoreResult<WakeTrigger> {
+        let query = |outcome| AttemptQuery {
+            kind: WakeKind::Wake,
+            outcome,
+            session: None,
+            task: Some(task),
+            from_agent: None,
+            triggers: Some(vec![WakeTrigger::NewTask]),
+            since: OffsetDateTime::UNIX_EPOCH,
+            per_prompt: false,
+        };
+        let held = self
+            .store
+            .wake_attempts(&query(WakeOutcome::Held), 1)
+            .await?
+            .into_iter()
+            .next();
+        // Quiet hours and paused wake-ups retain their user-facing `skipped` outcome.
+        // They still represent a pending NewTask project intent and must keep that trigger
+        // when the queued task is reconsidered on a later tick.
+        let skipped = self
+            .store
+            .wake_attempts(&query(WakeOutcome::Skipped), 1)
+            .await?
+            .into_iter()
+            .next();
+        let sent = self
+            .store
+            .wake_attempts(&query(WakeOutcome::Sent), 1)
+            .await?
+            .into_iter()
+            .next();
+        Ok(
+            if held
+                .into_iter()
+                .chain(skipped)
+                .max_by_key(|attempt| (attempt.at, attempt.id))
+                .is_some_and(|held| sent.is_none_or(|sent| (held.at, held.id) > (sent.at, sent.id)))
+            {
+                WakeTrigger::NewTask
+            } else {
+                WakeTrigger::Queue
+            },
+        )
     }
 
     /// Clears lapsed receiver leases (and their `monitor` channels), expires lapsed
@@ -2932,19 +3693,19 @@ impl WakeService {
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
         let paused = self.store.server_settings().await?.wake_paused;
-        let decision = decide::decide(
-            decide::Intent {
-                trigger,
-                origin: decide::origin(trigger),
-                expires_at: None,
-            },
+        let decision = decide::decide_intent(
+            decide::WakeIntent::gate(trigger, task, session),
             decide::Snapshot {
                 now,
                 wake_paused: paused,
                 autonomy_off: false,
+                session_has_open_delegation: self
+                    .session_has_open_delegation(session, trigger, now)
+                    .await?,
                 quiet_until: None,
                 quiet: false,
                 session_cap_reached: false,
+                session_cap_reason: None,
                 claimable_work: true,
             },
         );
@@ -2999,19 +3760,19 @@ impl WakeService {
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
         let quiet = self.quiet_hours_hold(project, trigger).await?;
-        let decision = decide::decide(
-            decide::Intent {
-                trigger,
-                origin: decide::origin(trigger),
-                expires_at: None,
-            },
+        let decision = decide::decide_intent(
+            decide::WakeIntent::gate(trigger, task, session),
             decide::Snapshot {
                 now,
                 wake_paused: false,
                 autonomy_off: false,
+                session_has_open_delegation: self
+                    .session_has_open_delegation(session, trigger, now)
+                    .await?,
                 quiet_until: None,
                 quiet,
                 session_cap_reached: false,
+                session_cap_reason: None,
                 claimable_work: true,
             },
         );

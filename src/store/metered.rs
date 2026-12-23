@@ -2157,6 +2157,19 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn retained_wake_attempts(
+        &self,
+        task: Option<TaskId>,
+        session: Option<SessionId>,
+        limit: u32,
+    ) -> StoreResult<Vec<WakeAttempt>> {
+        self.timed(
+            "retained_wake_attempts",
+            self.inner.retained_wake_attempts(task, session, limit),
+        )
+        .await
+    }
+
     async fn project_wake_attempts(
         &self,
         project: ProjectId,
