@@ -1237,3 +1237,42 @@ store_matrix!(
         assert_eq!(store.setting_events(scope, 10).await.unwrap().len(), 2);
     }
 );
+
+/// An `event-sink` lists one or more known event types, each once; anything else refuses
+/// the whole index.
+#[test]
+fn event_sink_needs_known_events() {
+    use axle::service::registry::parse_index;
+    let index = |events: &str| {
+        format!(
+            "version = 1\n[[extension]]\nname = \"acme.hook\"\nversion = \"1\"\nkind = \"event-sink\"\n\
+             source = \"https://hooks.acme.dev/axle\"\npermissions = [\"net:hooks.acme.dev\"]\n{events}"
+        )
+    };
+    let ok = parse_index(index("events = [\"task.changed\", \"request.decided\"]\n").as_bytes())
+        .unwrap();
+    assert_eq!(
+        ok[0].fields["events"],
+        json!(["task.changed", "request.decided"])
+    );
+    for (events, why) in [
+        ("", "needs events"),
+        ("events = []\n", "needs events"),
+        ("events = \"task.changed\"\n", "needs events"),
+        ("events = [\"task.created\"]\n", "unknown event type"),
+        (
+            "events = [\"task.changed\", \"task.changed\"]\n",
+            "duplicate event",
+        ),
+        ("events = [1]\n", "list of strings"),
+    ] {
+        let err = parse_index(index(events).as_bytes()).unwrap_err();
+        assert!(
+            matches!(&err, RegistryError::Invalid(_)) && err.to_string().contains(why),
+            "{events:?}: {err}"
+        );
+    }
+    // The list is in the checksum: another set is another approval.
+    let other = parse_index(index("events = [\"task.changed\"]\n").as_bytes()).unwrap();
+    assert_ne!(ok[0].checksum, other[0].checksum);
+}

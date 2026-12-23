@@ -591,6 +591,10 @@ language. An update with unchanged permissions can be approved in one click; if 
 changed, the full list and added/removed permissions appear for review first. Registry and
 extension kill switches stop their selected scope, and the audit view records subscriptions,
 refreshes, approvals and switches. Every form submission includes the session CSRF token.
+An [event sink](extensions.md#event-sinks) entry lists the event types it receives in words,
+says that it sends task, request and message ids and states for the project to its host, and,
+once approved, shows its delivery state as text: "Delivering", "Retrying after N failed
+deliveries (timeout), next attempt …", or "Stopped after 10 failed deliveries in a row".
 For [project packs](extensions.md#project-packs), inspect the pinned content before approving.
 Settings and tier presets show current and proposed values. After approval, confirm any gated
 changes and select **Apply reviewed changes**. Check rules create a task for a human-reviewed
@@ -1046,6 +1050,10 @@ CI escalation applies using the configured delay.
   axle.toml @ abc1234 was refused"), with each reason and what stays in force ("The last good
   version, @ 1a2b3c4, is still in use until a fixed file is merged") and **Open in
   Settings**. It goes away when a fixed file is read.
+- **Event sink stopped**: an approved [event sink](extensions.md#event-sinks) failed to take
+  the same event 10 times in a row and was switched off. One card per sink, titled with its
+  name, with the last error and **Open the Registry tab**; **Approve again** there resumes it
+  from the first event not delivered, and the card goes away.
 - **Handoff ready**: a session saved its [session handoff](concepts.md#session-handoff) and
   waits for you to type `/clear` in it ("Handoff ready — type /clear in claude-code on mac",
   with the herdr or tmux pane when known). **Cancel handoff** keeps the session as it is.

@@ -122,6 +122,34 @@ pub async fn approved_remote(
         .collect())
 }
 
+/// `project`'s enabled `event-sink` approvals that an active registry still lists at the
+/// approved version and checksum, each with the event types its entry lists (the checksum
+/// covers them, so they are the approved set) and when it was last approved or switched.
+pub async fn approved_event_sinks(
+    store: &dyn Store,
+    project: ProjectId,
+) -> Result<Vec<(Approved, Vec<String>, OffsetDateTime)>, StoreError> {
+    Ok(approved(store, project, "event-sink")
+        .await?
+        .into_iter()
+        .filter_map(|(e, a)| {
+            let events = serde_json::from_value(e.fields.get("events")?.clone()).ok()?;
+            Some((
+                Approved {
+                    registry_id: a.registry_id,
+                    name: e.name,
+                    version: e.version,
+                    checksum: e.checksum,
+                    source: e.source?,
+                    permissions: serde_json::from_value(a.permissions).unwrap_or_default(),
+                },
+                events,
+                a.updated_at,
+            ))
+        })
+        .collect())
+}
+
 /// The signed, guarded, rate-limited HTTP path every remote extension call takes.
 pub struct Remote {
     store: Arc<dyn Store>,

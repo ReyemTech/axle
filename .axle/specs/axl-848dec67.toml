@@ -3,24 +3,19 @@
 [[spec]]
 name = "public-event-mapping"
 run = "cargo nextest run --lib -E 'test(/events_public::tests::/)'"
-expect = "fail"
 
 [[spec]]
 name = "sink-store-both-backends"
 run = "cargo nextest run --features pg-tests -E 'test(/^store_registry::event_sink/)'"
-expect = "fail"
 
 [[spec]]
 name = "sink-delivery-signing-retry"
 run = "cargo nextest run -E 'test(/^event_sinks::/)'"
-expect = "fail"
 
 [[spec]]
 name = "sink-index-validation"
 run = "cargo nextest run -E 'test(/^registry_service::event_sink_needs_known_events/)'"
-expect = "fail"
 
 [[spec]]
 name = "sink-docs"
 run = "grep -q 'axle.event/1' docs/extensions.md && grep -q 'axle.event/1' docs/http-api.md"
-expect = "fail"

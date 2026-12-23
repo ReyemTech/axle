@@ -638,18 +638,56 @@ impl SqliteStore {
         &self,
         project_id: Uuid,
     ) -> StoreResult<Vec<ExtensionApproval>> {
-        use sqlx::Row;
         sqlx::query("SELECT project_id,registry_id,name,version,checksum,permissions,mode,state,updated_at,tools_hash FROM extension_approvals WHERE scope_id = ?1 AND project_id=?2 ORDER BY registry_id,name,version")
             .bind(self.db.scope()).bind(project_id.to_string())
-            .fetch_all(&mut *self.db.read().await?).await?.iter().map(|r| {
-                Ok(ExtensionApproval {
-                    project_id: Uuid::parse_str(&r.try_get::<String, _>("project_id")?).map_err(|e| StoreError::Corrupt(e.to_string()))?,
-                    registry_id: Uuid::parse_str(&r.try_get::<String, _>("registry_id")?).map_err(|e| StoreError::Corrupt(e.to_string()))?,
-                    name: r.try_get("name")?, version: r.try_get("version")?, checksum: r.try_get("checksum")?,
-                    permissions: serde_json::from_str(&r.try_get::<String, _>("permissions")?).map_err(|e| StoreError::Corrupt(e.to_string()))?,
-                    mode: r.try_get("mode")?, state: r.try_get("state")?, updated_at: ts::dec(r.try_get("updated_at")?)?, tools_hash: r.try_get("tools_hash")?,
-                })
-            }).collect()
+            .fetch_all(&mut *self.db.read().await?).await?.iter().map(approval_of).collect()
+    }
+    pub(super) async fn all_extension_approvals(&self) -> StoreResult<Vec<ExtensionApproval>> {
+        sqlx::query("SELECT project_id,registry_id,name,version,checksum,permissions,mode,state,updated_at,tools_hash FROM extension_approvals WHERE scope_id = ?1 ORDER BY project_id,registry_id,name,version")
+            .bind(self.db.scope())
+            .fetch_all(&mut *self.db.read().await?).await?.iter().map(approval_of).collect()
+    }
+    pub(super) async fn event_sinks(&self) -> StoreResult<Vec<EventSink>> {
+        sqlx::query("SELECT project_id,registry_id,name,cursor_seq,failures,next_attempt_at,last_error,last_delivered_at,lease_holder,lease_until,created_at,updated_at FROM event_sinks WHERE scope_id = ?1 ORDER BY project_id,registry_id,name")
+            .bind(self.db.scope())
+            .fetch_all(&mut *self.db.read().await?).await?.iter().map(sink_of).collect()
+    }
+    pub(super) async fn claim_event_sink(
+        &self,
+        x: &EventSinkClaim,
+    ) -> StoreResult<Option<EventSink>> {
+        let mut tx = self.db.write().await?;
+        let now = ts::enc(x.now);
+        sqlx::query("INSERT INTO event_sinks(scope_id,project_id,registry_id,name,cursor_seq,created_at,updated_at) VALUES(?1,?2,?3,?4,COALESCE((SELECT MIN(seq) FROM outbox WHERE scope_id = ?1 AND created_at >= ?5) - 1,(SELECT COALESCE(MAX(seq),0) FROM outbox WHERE scope_id = ?1)),?6,?6) ON CONFLICT(scope_id,project_id,registry_id,name) DO NOTHING")
+            .bind(self.db.scope()).bind(x.project_id.to_string()).bind(x.registry_id.to_string()).bind(&x.name).bind(ts::enc(x.start_after)).bind(&now)
+            .execute(&mut *tx).await?;
+        let row = sqlx::query("UPDATE event_sinks SET lease_holder=?5,lease_until=?6 WHERE scope_id = ?1 AND project_id=?2 AND registry_id=?3 AND name=?4 AND (lease_until IS NULL OR lease_until <= ?7) AND (next_attempt_at IS NULL OR next_attempt_at <= ?7) RETURNING project_id,registry_id,name,cursor_seq,failures,next_attempt_at,last_error,last_delivered_at,lease_holder,lease_until,created_at,updated_at")
+            .bind(self.db.scope()).bind(x.project_id.to_string()).bind(x.registry_id.to_string()).bind(&x.name).bind(&x.holder).bind(ts::enc(x.until)).bind(&now)
+            .fetch_optional(&mut *tx).await?;
+        tx.commit().await?;
+        row.map(|r| sink_of(&r)).transpose()
+    }
+    pub(super) async fn settle_event_sink(&self, x: &EventSinkSettle) -> StoreResult<bool> {
+        let mut tx = self.db.write().await?;
+        let now = ts::enc(x.now);
+        let n = sqlx::query("UPDATE event_sinks SET cursor_seq=?6,failures=?7,next_attempt_at=?8,last_error=?9,last_delivered_at=COALESCE(?10,last_delivered_at),lease_holder=NULL,lease_until=NULL,updated_at=?11 WHERE scope_id = ?1 AND project_id=?2 AND registry_id=?3 AND name=?4 AND lease_holder=?5")
+            .bind(self.db.scope()).bind(x.project_id.to_string()).bind(x.registry_id.to_string()).bind(&x.name).bind(&x.holder)
+            .bind(x.cursor_seq).bind(x.failures).bind(x.next_attempt_at.map(ts::enc)).bind(&x.last_error).bind(x.delivered_at.map(ts::enc)).bind(&now)
+            .execute(&mut *tx).await?.rows_affected();
+        if n == 0 {
+            return Ok(false);
+        }
+        if let Some((version, checksum)) = &x.stop {
+            sqlx::query("UPDATE extension_approvals SET state='stopped',updated_at=?7 WHERE scope_id = ?1 AND project_id=?2 AND registry_id=?3 AND name=?4 AND version=?5 AND checksum=?6 AND state='enabled'")
+                .bind(self.db.scope()).bind(x.project_id.to_string()).bind(x.registry_id.to_string()).bind(&x.name).bind(version).bind(checksum).bind(&now)
+                .execute(&mut *tx).await?;
+        }
+        if let Some(a) = &x.audit {
+            sqlx::query("INSERT INTO extension_audit(scope_id,id,project_id,registry_id,extension_name,action,outcome,actor,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)")
+                .bind(self.db.scope()).bind(a.id.to_string()).bind(a.project_id.map(|v|v.to_string())).bind(a.registry_id.map(|v|v.to_string())).bind(&a.extension_name).bind(&a.action).bind(&a.outcome).bind(&a.actor).bind(ts::enc(a.created_at)).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
     }
     pub(super) async fn set_registry_secret(
         &self,
@@ -702,6 +740,52 @@ impl SqliteStore {
                 Ok(ExtensionAudit { id: uuid(Some(r.try_get("id")?))?.ok_or_else(|| StoreError::Corrupt("audit id".into()))?, project_id: uuid(r.try_get("project_id")?)?, registry_id: uuid(r.try_get("registry_id")?)?, extension_name: r.try_get("extension_name")?, action: r.try_get("action")?, outcome: r.try_get("outcome")?, actor: r.try_get("actor")?, created_at: ts::dec(r.try_get("created_at")?)? })
             }).collect()
     }
+}
+
+fn approval_of(r: &sqlx::sqlite::SqliteRow) -> StoreResult<ExtensionApproval> {
+    use sqlx::Row;
+    let uuid = |k: &str| -> StoreResult<Uuid> {
+        Uuid::parse_str(&r.try_get::<String, _>(k)?).map_err(|e| StoreError::Corrupt(e.to_string()))
+    };
+    Ok(ExtensionApproval {
+        project_id: uuid("project_id")?,
+        registry_id: uuid("registry_id")?,
+        name: r.try_get("name")?,
+        version: r.try_get("version")?,
+        checksum: r.try_get("checksum")?,
+        permissions: serde_json::from_str(&r.try_get::<String, _>("permissions")?)
+            .map_err(|e| StoreError::Corrupt(e.to_string()))?,
+        mode: r.try_get("mode")?,
+        state: r.try_get("state")?,
+        updated_at: ts::dec(r.try_get("updated_at")?)?,
+        tools_hash: r.try_get("tools_hash")?,
+    })
+}
+
+fn sink_of(r: &sqlx::sqlite::SqliteRow) -> StoreResult<EventSink> {
+    use sqlx::Row;
+    let uuid = |k: &str| -> StoreResult<Uuid> {
+        Uuid::parse_str(&r.try_get::<String, _>(k)?).map_err(|e| StoreError::Corrupt(e.to_string()))
+    };
+    let at = |k: &str| -> StoreResult<Option<time::OffsetDateTime>> {
+        r.try_get::<Option<String>, _>(k)?
+            .map(|s| ts::dec(&s))
+            .transpose()
+    };
+    Ok(EventSink {
+        project_id: uuid("project_id")?,
+        registry_id: uuid("registry_id")?,
+        name: r.try_get("name")?,
+        cursor_seq: r.try_get("cursor_seq")?,
+        failures: r.try_get("failures")?,
+        next_attempt_at: at("next_attempt_at")?,
+        last_error: r.try_get("last_error")?,
+        last_delivered_at: at("last_delivered_at")?,
+        lease_holder: r.try_get("lease_holder")?,
+        lease_until: at("lease_until")?,
+        created_at: ts::dec(r.try_get("created_at")?)?,
+        updated_at: ts::dec(r.try_get("updated_at")?)?,
+    })
 }
 
 fn snapshot_of(r: &sqlx::sqlite::SqliteRow) -> StoreResult<ConfigSnapshot> {

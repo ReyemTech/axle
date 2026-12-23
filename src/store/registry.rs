@@ -322,3 +322,66 @@ impl PackSetting<'_> {
         })
     }
 }
+
+/// One `event-sink`'s delivery state for the project that approved it (spec section 10).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct EventSink {
+    pub project_id: Uuid,
+    pub registry_id: Uuid,
+    pub name: String,
+    /// The last outbox `seq` delivered or skipped; the next event is after it.
+    pub cursor_seq: i64,
+    /// Consecutive failed attempts of the event after the cursor.
+    pub failures: i32,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub next_attempt_at: Option<OffsetDateTime>,
+    /// The class of the last failure (`RemoteError::class`), never remote text.
+    pub last_error: Option<String>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_delivered_at: Option<OffsetDateTime>,
+    #[serde(skip)]
+    pub lease_holder: Option<String>,
+    #[serde(skip)]
+    pub lease_until: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
+}
+
+/// `Store::claim_event_sink`: when the sink has no row, one is created whose cursor is just
+/// before the first outbox event written at or after `start_after` (its approval), else at
+/// the newest event, so no event since is skipped even when timestamps and sequence numbers
+/// order a little differently; then its lease is taken as `holder` until `until` when it is free and the sink
+/// is due.
+#[derive(Debug, Clone)]
+pub struct EventSinkClaim {
+    pub project_id: Uuid,
+    pub registry_id: Uuid,
+    pub name: String,
+    pub start_after: OffsetDateTime,
+    pub holder: String,
+    pub until: OffsetDateTime,
+    pub now: OffsetDateTime,
+}
+
+/// `Store::settle_event_sink`: the outcome of one delivery pass of the sink `holder` leases.
+#[derive(Debug, Clone)]
+pub struct EventSinkSettle {
+    pub project_id: Uuid,
+    pub registry_id: Uuid,
+    pub name: String,
+    pub holder: String,
+    pub cursor_seq: i64,
+    pub failures: i32,
+    pub next_attempt_at: Option<OffsetDateTime>,
+    pub last_error: Option<String>,
+    /// Set when the pass delivered an event; `None` keeps the stored time.
+    pub delivered_at: Option<OffsetDateTime>,
+    /// Switches the sink off: the `enabled` approval of this version and checksum becomes
+    /// `stopped`, in the same transaction.
+    pub stop: Option<(String, String)>,
+    /// Appended in the same transaction (a state change: first failure, stopped).
+    pub audit: Option<ExtensionAuditWrite>,
+    pub now: OffsetDateTime,
+}

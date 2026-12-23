@@ -2818,3 +2818,150 @@ async fn a_live_rule_change_shows_the_rule_text_before_and_after() {
         "{shown_now:?}"
     );
 }
+
+/// An event sink's entry names its event types and the metadata it sends; a stopped sink
+/// says why on the Registry tab and shows a Needs you card; a retrying one says so in words.
+#[tokio::test]
+async fn registry_event_sink_shows_events_status_and_needs_card() {
+    use axle::store::{
+        ConfigSnapshotWrite, EventSinkClaim, EventSinkSettle, ExtensionApprovalWrite,
+        ExtensionRegistryWrite,
+    };
+    let app = app().await;
+    let cookie = app.login().await;
+    let p = app
+        .agent("github.com/acme/infra", "mac", "claude-code")
+        .await
+        .agent
+        .project_id
+        .unwrap();
+    let csrf = csrf_for(&app, &cookie).await;
+    let (_, cookies) = super::nav::post_cookies(
+        &app,
+        "/ui/scope",
+        &cookie,
+        &form(&csrf, &[("project", &p.to_string())]),
+        "http://localhost/ui/engine/registry",
+    )
+    .await;
+    let cookie = format!("{cookie}; {}", super::nav::scope_pair(&cookies));
+    let id = uuid::Uuid::new_v4();
+    let commit = "b".repeat(40);
+    let store = &app.state.store;
+    store
+        .put_extension_registry(&ExtensionRegistryWrite {
+            id,
+            forge: "github".into(),
+            host: "github.com".into(),
+            repo: "acme/sinks".into(),
+            commit_sha: Some(commit.clone()),
+            rev: None,
+            state: "active".into(),
+            now: NOW,
+        })
+        .await
+        .unwrap();
+    let entries = axle::service::registry::parse_index(
+        b"version=1\n[[extension]]\nname='acme.hook'\nversion='1'\nkind='event-sink'\n\
+          source='https://hooks.acme.dev/axle'\npermissions=['net:hooks.acme.dev']\n\
+          events=['task.changed','message.created']",
+    )
+    .unwrap();
+    store
+        .put_config_snapshot(&ConfigSnapshotWrite {
+            id: uuid::Uuid::new_v4(),
+            project_id: None,
+            source_id: Some(id),
+            commit_sha: commit,
+            path: "axle-registry.toml".into(),
+            blob_sha: None,
+            parsed_json: Some(serde_json::json!({"entries": entries})),
+            errors: serde_json::json!([]),
+            state: "valid".into(),
+            created_at: NOW,
+        })
+        .await
+        .unwrap();
+    let approve = |state: &'static str| ExtensionApprovalWrite {
+        project_id: p.as_uuid(),
+        registry_id: id,
+        name: "acme.hook".into(),
+        version: "1".into(),
+        checksum: entries[0].checksum.clone(),
+        permissions: serde_json::json!(["net:hooks.acme.dev"]),
+        mode: "live".into(),
+        state: state.into(),
+        now: NOW,
+        clears_pin: true,
+    };
+    store
+        .put_extension_approval(&approve("enabled"))
+        .await
+        .unwrap();
+    store
+        .claim_event_sink(&EventSinkClaim {
+            project_id: p.as_uuid(),
+            registry_id: id,
+            name: "acme.hook".into(),
+            start_after: NOW,
+            holder: "w".into(),
+            until: NOW + time::Duration::minutes(2),
+            now: NOW,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .settle_event_sink(&EventSinkSettle {
+            project_id: p.as_uuid(),
+            registry_id: id,
+            name: "acme.hook".into(),
+            holder: "w".into(),
+            cursor_seq: 0,
+            failures: 2,
+            next_attempt_at: Some(NOW + time::Duration::minutes(2)),
+            last_error: Some("timeout".into()),
+            delivered_at: None,
+            stop: None,
+            audit: None,
+            now: NOW,
+        })
+        .await
+        .unwrap();
+
+    let page = app.get("/ui/engine/registry", Some(&cookie)).await;
+    assert!(page.body.contains("Task status changes"), "{}", page.body);
+    assert!(
+        page.body
+            .contains("New messages: message id and recipient kind")
+    );
+    assert!(page.body.contains(
+        "This sends task, request and message ids and states for this project to hooks.acme.dev."
+    ));
+    assert!(
+        page.body
+            .contains("Retrying after 2 failed deliveries (timeout), next attempt"),
+        "{}",
+        page.body
+    );
+
+    store
+        .put_extension_approval(&approve("stopped"))
+        .await
+        .unwrap();
+    let page = app.get("/ui/engine/registry", Some(&cookie)).await;
+    assert!(
+        page.body
+            .contains("Stopped after 10 failed deliveries in a row (last error: timeout)."),
+        "{}",
+        page.body
+    );
+    assert!(!page.body.contains("tool list changed"));
+    assert!(page.body.contains("Approve again"));
+
+    let needs = app.get("/ui/needs", Some(&cookie)).await;
+    let card = "#needs-you .need-card[data-need=sink-stopped]";
+    assert_eq!(select_texts(&needs, card).len(), 1, "{}", needs.body);
+    assert!(needs.body.contains("Event sink stopped"));
+    assert!(needs.body.contains("Open the Registry tab"));
+}

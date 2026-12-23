@@ -9,6 +9,8 @@ mod common;
 
 #[path = "../config_sync.rs"]
 mod config_sync;
+#[path = "../event_sinks.rs"]
+mod event_sinks;
 #[path = "../events.rs"]
 mod events;
 #[path = "../handoff_service.rs"]

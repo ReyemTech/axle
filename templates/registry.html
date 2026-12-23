@@ -37,6 +37,9 @@
 <button type="submit">Apply reviewed changes</button></form>
 {% else %}<p>Approve and enable this pack before applying changes.</p>{% endif %}
 {% endif %}
+{% if e.kind == "event-sink" %}<h3>Events sent</h3><ul>{% for ev in e.events %}<li>{{ ev }}</li>{% endfor %}</ul>
+<p class="notice warning">This sends task, request and message ids and states for this project to {{ e.sink_host }}. It never sends a title, body, path or prompt.</p>
+{% if let Some(status) = e.sink_status %}<p><strong>Delivery:</strong> {{ status }}</p>{% endif %}{% endif %}
 <h3>Permissions</h3><ul>{% for permission in e.permissions %}<li>{{ permission }}</li>{% endfor %}{% if e.permissions.is_empty() %}<li>No additional permissions</li>{% endif %}</ul>
 {% if let Some(d) = e.permission_diff %}<section class="notice warning"><h3>Permissions changed since the previous approval</h3><p>Review these differences before approving this update.</p>
 {% if !d.added.is_empty() %}<h4>Added</h4><ul>{% for x in d.added %}<li>{{ x }}</li>{% endfor %}</ul>{% endif %}
@@ -44,7 +47,7 @@
 {% if !d.unchanged.is_empty() %}<h4>Unchanged</h4><ul>{% for x in d.unchanged %}<li>{{ x }}</li>{% endfor %}</ul>{% endif %}</section>{% endif %}
 {% if no_project %}<p>Choose a project to approve this extension.</p>{% else %}
 {% if e.checksum_changed %}<p class="notice warning">The content changed. Review the current entry and permissions before approving.</p>{% endif %}
-{% if e.stopped %}<p class="notice warning">Stopped: the extension's tool list changed since it was approved. Approve it again to serve the new tools.</p>{% endif %}
+{% if e.stopped %}<p class="notice warning">{{ e.stopped_reason }}</p>{% endif %}
 {% if !e.approved || e.stopped %}<form method="post" action="/ui/engine/registry/approve">{% call ui::csrf(csrf) %}{% endcall %}<input type="hidden" name="registry_id" value="{{ r.id }}"><input type="hidden" name="name" value="{{ e.name }}"><input type="hidden" name="version" value="{{ e.version }}"><input type="hidden" name="project" value="{{ project }}"><input type="hidden" name="checksum" value="{{ e.checksum }}"><button type="submit">{% if e.stopped %}Approve again{% else if e.update_available %}Approve update{% else %}Approve for this project{% endif %}</button></form>{% endif %}
 {% if e.approved && !e.stopped %}<form method="post" action="/ui/engine/registry/extension-switch">{% call ui::csrf(csrf) %}{% endcall %}<input type="hidden" name="registry_id" value="{{ r.id }}"><input type="hidden" name="name" value="{{ e.name }}"><input type="hidden" name="version" value="{{ e.version }}"><input type="hidden" name="state" value="{{ e.next_state }}"><button class="secondary" type="submit">{% if e.enabled %}Switch off extension{% else %}Enable extension{% endif %}</button></form>{% endif %}
 {% endif %}</details>{% endfor %}</article>{% endfor %}

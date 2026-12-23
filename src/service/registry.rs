@@ -342,6 +342,29 @@ pub fn parse_index(bytes: &[u8]) -> Result<Vec<Entry>, RegistryError> {
                 fail(&why);
             }
         }
+        // A sink's events are part of its checksum, so the approved set cannot change unseen.
+        if kind == "event-sink" {
+            let types = crate::events_public::TYPES;
+            match json.get("events").and_then(|v| v.as_array()) {
+                Some(list) if !list.is_empty() => {
+                    let mut named = HashSet::new();
+                    for v in list {
+                        match v.as_str() {
+                            Some(t) if !types.contains(&t) => {
+                                fail(&format!("unknown event type {t:?}"))
+                            }
+                            Some(t) if !named.insert(t) => fail(&format!("duplicate event {t:?}")),
+                            Some(_) => {}
+                            None => fail("events must be a list of strings"),
+                        }
+                    }
+                }
+                _ => fail(&format!(
+                    "an event sink needs events: a list of one or more of {}",
+                    types.join(", ")
+                )),
+            }
+        }
         // read_entries adds any pack file at this exact commit.
         let checksum = format!("sha256:{}", sha256_hex(json.to_string().as_bytes()));
         let mut fields = json.as_object().cloned().unwrap_or_default();

@@ -48,9 +48,11 @@ const FLEET_PRUNE_EVERY: std::time::Duration = std::time::Duration::from_secs(60
 
 /// Syncs the workspace config repo (`service::config_sync`).
 pub(crate) const CONFIG_SYNC: &str = "config-sync";
+/// Delivers public events to approved event sinks (`service::event_sinks`).
+pub(crate) const EVENT_SINKS: &str = "event-sinks";
 
 /// Names an extension cannot register.
-pub(crate) const RESERVED: [&str; 12] = [
+pub(crate) const RESERVED: [&str; 13] = [
     HANDOFF,
     SETTINGS_CACHE,
     GITHUB_APP_CHECKS,
@@ -63,6 +65,7 @@ pub(crate) const RESERVED: [&str; 12] = [
     TASK_SPANS_BACKFILL,
     FLEET_SCHEDULER,
     CONFIG_SYNC,
+    EVENT_SINKS,
 ];
 
 /// The built-in subscribers, registered by `ServerBuilder::new`.
@@ -232,6 +235,52 @@ impl Job for ConfigSync {
     }
 }
 
+/// Per scope, on workers: each sink is leased for its pass, so workers that run it together
+/// send each event once. One `Remote` per scope is kept, so its rate limit holds across
+/// passes.
+#[derive(Default)]
+struct EventSinks {
+    remotes: std::sync::Mutex<
+        std::collections::HashMap<
+            Option<crate::domain::ScopeId>,
+            Arc<crate::service::registry::remote::Remote>,
+        >,
+    >,
+}
+
+#[async_trait::async_trait]
+impl Job for EventSinks {
+    async fn run(&self, ctx: JobContext) -> Result<(), JobError> {
+        let Some(scope) = ctx.scope else {
+            return Ok(());
+        };
+        let s = &scope.state;
+        let remote = self
+            .remotes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(scope.id())
+            .or_insert_with(|| {
+                Arc::new(crate::service::registry::remote::Remote::new(
+                    s.store.clone(),
+                    s.clock.clone(),
+                    s.config.secret_key.clone(),
+                ))
+            })
+            .clone();
+        let service = crate::service::event_sinks::EventSinkService::new(
+            s.store.clone(),
+            s.clock.clone(),
+            remote,
+            scope.id().map(|id| id.to_string()).unwrap_or_default(),
+        );
+        if let Err(e) = service.tick().await {
+            eprintln!("axl: event sinks: {e}");
+        }
+        Ok(())
+    }
+}
+
 /// Per scope, on workers, in the background: never holds up startup. Each batch's writes
 /// are idempotent, so workers that run it together write each span once; progress is
 /// stored, so a restart resumes.
@@ -332,6 +381,15 @@ pub(crate) async fn startup(state: &AppState) -> Startup {
             CONFIG_SYNC,
             crate::service::config_sync::POLL,
             Arc::new(ConfigSync),
+        )
+        .on_workers()
+        .per_scope(),
+    );
+    jobs.push(
+        JobSpec::every(
+            EVENT_SINKS,
+            crate::service::event_sinks::EVERY,
+            Arc::new(EventSinks::default()),
         )
         .on_workers()
         .per_scope(),

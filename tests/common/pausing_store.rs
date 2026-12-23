@@ -3824,6 +3824,22 @@ impl Store for PausingStore {
         self.before("extension_approvals").await;
         self.inner.extension_approvals(project_id).await
     }
+    async fn all_extension_approvals(&self) -> StoreResult<Vec<ExtensionApproval>> {
+        self.before("all_extension_approvals").await;
+        self.inner.all_extension_approvals().await
+    }
+    async fn event_sinks(&self) -> StoreResult<Vec<EventSink>> {
+        self.before("event_sinks").await;
+        self.inner.event_sinks().await
+    }
+    async fn claim_event_sink(&self, claim: &EventSinkClaim) -> StoreResult<Option<EventSink>> {
+        self.before("claim_event_sink").await;
+        self.inner.claim_event_sink(claim).await
+    }
+    async fn settle_event_sink(&self, settle: &EventSinkSettle) -> StoreResult<bool> {
+        self.before("settle_event_sink").await;
+        self.inner.settle_event_sink(settle).await
+    }
     async fn set_registry_secret(
         &self,
         id: uuid::Uuid,

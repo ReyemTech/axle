@@ -42,8 +42,17 @@ pub(super) struct ExtensionRow {
     pub update_available: bool,
     pub enabled: bool,
     pub checksum_changed: bool,
-    /// A proxied `mcp-tool` whose tool list changed: only a new approval resumes it.
+    /// A proxied `mcp-tool` whose tool list changed, or an `event-sink` switched off by
+    /// failed deliveries: only a new approval resumes it.
     pub stopped: bool,
+    /// Why it stopped, in words.
+    pub stopped_reason: String,
+    /// An `event-sink`'s event types, in words; empty for other kinds.
+    pub events: Vec<String>,
+    /// The host an `event-sink` sends to.
+    pub sink_host: String,
+    /// An approved `event-sink`'s delivery state, in words.
+    pub sink_status: Option<String>,
     pub next_state: String,
 }
 #[derive(Debug)]
@@ -97,6 +106,41 @@ fn permission_words(s: &str) -> String {
     }
 }
 
+fn event_words(t: &str) -> String {
+    match t {
+        "task.changed" => "Task status changes: task id, status and kind of change".into(),
+        "request.created" => "New work requests: task id and state".into(),
+        "request.decided" => "Work request decisions: task id and approved or declined".into(),
+        "message.created" => "New messages: message id and recipient kind, never the text".into(),
+        "delivery.health_changed" => "This project's GitHub delivery health: the state".into(),
+        "settings.changed" => "This project's setting changes: the key, never the value".into(),
+        _ => format!("Event {t}"),
+    }
+}
+
+/// An approved sink's delivery line: always a text label, never a colour alone.
+fn sink_status(row: Option<&crate::store::EventSink>) -> String {
+    let at = |t: time::OffsetDateTime| {
+        t.format(time::macros::format_description!(
+            "[year]-[month]-[day] [hour]:[minute] UTC"
+        ))
+        .unwrap_or_default()
+    };
+    match row {
+        None => "Waiting for the next event".into(),
+        Some(r) if r.failures > 0 => format!(
+            "Retrying after {} failed deliveries ({}), next attempt {}",
+            r.failures,
+            r.last_error.as_deref().unwrap_or("error"),
+            r.next_attempt_at.map(at).unwrap_or_else(|| "now".into())
+        ),
+        Some(r) => match r.last_delivered_at {
+            Some(t) => format!("Delivering; last event sent {}", at(t)),
+            None => "Delivering; nothing sent yet".into(),
+        },
+    }
+}
+
 fn diff(current: &[String], old: &[String]) -> PermissionDiff {
     PermissionDiff {
         added: current
@@ -130,6 +174,16 @@ pub(super) async fn section(state: &AppState, session: &SessionCtx, q: Filter) -
         state.store.extension_approvals(id).await?
     } else {
         vec![]
+    };
+    let sinks: Vec<_> = match project_id {
+        Some(id) => state
+            .store
+            .event_sinks()
+            .await?
+            .into_iter()
+            .filter(|s| s.project_id == id)
+            .collect(),
+        None => vec![],
     };
     let filter = q.from.unwrap_or_default();
     let mut rows = vec![];
@@ -185,7 +239,45 @@ pub(super) async fn section(state: &AppState, session: &SessionCtx, q: Filter) -
                     Err(error) => pack_error = Some(error.to_string()),
                 }
             }
+            let is_sink = e.kind == "event-sink";
+            let sink_row = sinks
+                .iter()
+                .find(|s| s.registry_id == r.id && s.name == e.name);
+            let stopped = current_approval.is_some_and(|a| a.state == "stopped");
             entries.push(ExtensionRow {
+                stopped,
+                stopped_reason: if is_sink {
+                    format!(
+                        "Stopped after {} failed deliveries in a row{}. Approve it again to resume from the first event not delivered.",
+                        crate::service::event_sinks::MAX_FAILURES,
+                        sink_row
+                            .and_then(|s| s.last_error.as_deref())
+                            .map(|e| format!(" (last error: {e})"))
+                            .unwrap_or_default()
+                    )
+                } else {
+                    "Stopped: the extension's tool list changed since it was approved. Approve it again to serve the new tools.".into()
+                },
+                events: if is_sink {
+                    e.fields
+                        .get("events")
+                        .and_then(|v| v.as_array())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|v| v.as_str().map(event_words))
+                        .collect()
+                } else {
+                    vec![]
+                },
+                sink_host: e
+                    .source
+                    .as_deref()
+                    .and_then(|u| reqwest::Url::parse(u).ok())
+                    .and_then(|u| u.host_str().map(str::to_owned))
+                    .unwrap_or_default(),
+                sink_status: (is_sink
+                    && current_approval.is_some_and(|a| a.state == "enabled"))
+                .then(|| sink_status(sink_row)),
                 content: e.pack_text().map(str::to_owned),
                 kind: e.kind,
                 checksum: e.checksum.clone(),
@@ -204,7 +296,6 @@ pub(super) async fn section(state: &AppState, session: &SessionCtx, q: Filter) -
                 update_available,
                 enabled: current_approval.is_some_and(|a| a.state == "enabled"),
                 checksum_changed: prior_approval.is_some_and(|a| a.checksum != e.checksum),
-                stopped: current_approval.is_some_and(|a| a.state == "stopped"),
                 next_state: if current_approval.is_some_and(|a| a.state == "enabled") {
                     "enabled".into()
                 } else {

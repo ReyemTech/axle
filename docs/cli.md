@@ -1078,7 +1078,9 @@ approve in the browser.
   the registry and its entries, every one marked
   **untrusted**: adding a registry installs nothing. Run on a registry you already have, it
   reads it again at the new revision and turns it back on.
-- **`list`** shows each registry with its revision, commit, state and entries.
+- **`list`** shows each registry with its revision, commit, state and entries; an event
+  sink's line ends with the event types it asks for (`events: task.changed, …`). Its delivery
+  state per project is on the Registry tab.
 - **`refresh`** reads the registry again at the revision it was added at. It is refused, and
   the last good read is kept, when the index is invalid or an entry changed while keeping
   its name and version.

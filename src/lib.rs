@@ -24,6 +24,8 @@ pub mod embed;
 #[cfg(feature = "server")]
 pub mod events;
 #[cfg(feature = "server")]
+pub mod events_public;
+#[cfg(feature = "server")]
 pub mod health;
 pub mod hook;
 #[cfg(feature = "server")]

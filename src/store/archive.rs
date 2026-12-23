@@ -657,6 +657,10 @@ pub const TABLES: &[TableSpec] = &[
         ),
     },
     TableSpec {
+        name: "event_sinks",
+        decision: Decision::Skipped("delivery cursors are local to the source server's outbox"),
+    },
+    TableSpec {
         name: "extension_audit",
         decision: Decision::Skipped(
             "extension audit records belong to the source server's local trust history",
