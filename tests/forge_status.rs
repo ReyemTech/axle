@@ -129,6 +129,23 @@ impl Fx {
         );
     }
 
+    async fn stored_merge(&self, check: serde_json::Value) {
+        self.stub.on(
+            "GET",
+            "/user",
+            vec![StubResponse::ok(json!({ "login": "mario" }))],
+        );
+        self.svc
+            .store_pat(
+                TokenPurpose::Merge,
+                SecretString::from("ghp_storedMERGE"),
+                "owner",
+                Some(check),
+            )
+            .await
+            .unwrap();
+    }
+
     async fn stored_read(&self, missing_on_api: &[&str]) {
         self.stub.on(
             "GET",
@@ -251,6 +268,31 @@ async fn status_pat_missing_from_check() {
             .unwrap()
             .contains("axl github token")
     );
+}
+
+#[tokio::test]
+async fn status_write_lane_keeps_a_refused_read() {
+    let f = fx(None, false).await;
+    f.stored_merge(json!({ "checked_at": "2026-12-09T09:00:00Z", "repos": [{
+        "repo": "acme/api", "visible": true, "error": null,
+        "missing": ["Issues: read", "Deployments: read"],
+        "unverified": ["Issues: write"],
+        "checked": ["Metadata: read", "Contents: read", "Contents: write",
+            "Pull requests: read", "Pull requests: write", "Issues: read", "Issues: write"]
+    }]}))
+    .await;
+    f.rate_limit("Bearer ghp_storedMERGE", 4000);
+    let s = f.status().await;
+    let api = repo(&s, "acme/api");
+    assert_eq!(
+        api.write.missing,
+        Some(vec![
+            "Issues: write".to_string(),
+            "Issues: read".to_string(),
+            "Deployments: read".to_string()
+        ])
+    );
+    assert!(!api.write.unverified.contains(&"Issues: write".to_string()));
 }
 
 #[tokio::test]

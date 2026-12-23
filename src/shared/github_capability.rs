@@ -404,10 +404,16 @@ pub fn from_token_check(
             fix(CredentialKind::FineGrained, cap, repo, None),
         );
     }
-    if check.missing.contains(&w) {
+    // A write includes its read, so a refused read is a missing write too.
+    let refused = [Some(cap), cap.read_of()]
+        .into_iter()
+        .flatten()
+        .map(Capability::words)
+        .find(|r| check.missing.contains(r));
+    if let Some(r) = refused {
         return Verdict::missing(
             cap,
-            format!("GitHub refused {w} to the token on {repo}."),
+            format!("GitHub refused {r} to the token on {repo}."),
             fix(kind, cap, repo, None),
         );
     }
@@ -554,6 +560,53 @@ mod tests {
                 Verdict::Unknown { .. }
             ));
         }
+    }
+
+    #[test]
+    fn refused_read_or_write_makes_the_write_missing() {
+        // The issue-#0 write probe answered 404, but the read was refused by name.
+        let c = check(
+            &["Issues: read"],
+            &["Issues: write"],
+            &[Capability::IssuesRead, Capability::IssuesWrite],
+        );
+        let v = from_token_check(
+            Some(&c),
+            CredentialKind::FineGrained,
+            Capability::IssuesWrite,
+            "acme/web",
+        );
+        let Verdict::Missing { what, cause, .. } = v else {
+            panic!("{v:?}")
+        };
+        assert_eq!(what, "Issues: write");
+        assert!(cause.contains("refused Issues: read"), "{cause}");
+        // The write itself refused.
+        let c = check(
+            &["Issues: write"],
+            &[],
+            &[Capability::IssuesRead, Capability::IssuesWrite],
+        );
+        let v = from_token_check(
+            Some(&c),
+            CredentialKind::FineGrained,
+            Capability::IssuesWrite,
+            "acme/web",
+        );
+        let Verdict::Missing { cause, .. } = v else {
+            panic!("{v:?}")
+        };
+        assert!(cause.contains("refused Issues: write"), "{cause}");
+        // A refused write does not make the read missing.
+        assert_eq!(
+            from_token_check(
+                Some(&c),
+                CredentialKind::FineGrained,
+                Capability::IssuesRead,
+                "acme/web"
+            ),
+            Verdict::Allowed
+        );
     }
 
     #[test]

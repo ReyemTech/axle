@@ -163,7 +163,14 @@ async fn lane(
     match resolver.capabilities(repo, purpose, None).await {
         Ok(Some(judged)) => {
             let verdicts: Vec<Verdict> = judged.verdicts.into_iter().map(|(_, v)| v).collect();
-            let (missing, unverified, fix) = capability_lane(&verdicts);
+            let (mut missing, unverified, fix) = capability_lane(&verdicts);
+            // Keep every refusal the check recorded, even one no asked capability names.
+            for r in &judged.refused {
+                let m = missing.get_or_insert_with(Vec::new);
+                if !m.contains(r) {
+                    m.push(r.clone());
+                }
+            }
             let why = verdicts.iter().find_map(|v| match v {
                 Verdict::Unknown { why, .. } => Some(why.clone()),
                 _ => None,
