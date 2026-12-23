@@ -2298,13 +2298,13 @@ impl WakeService {
                 };
                 let quiet = self.quiet_hours_hold(home, row.trigger).await?;
                 let decision = decide::decide_intent(
-                    decide::WakeIntent::gate(row.wake.trigger, None, Some(session)),
+                    decide::WakeIntent::gate(row.trigger, None, Some(session)),
                     decide::Snapshot {
                         now,
                         wake_paused: false,
-                        autonomy_off: self.autonomy_off(home, row.wake.trigger).await?,
+                        autonomy_off: self.autonomy_off(home, row.trigger).await?,
                         session_has_open_delegation: self
-                            .session_has_open_delegation(Some(session), row.wake.trigger, now)
+                            .session_has_open_delegation(Some(session), row.trigger, now)
                             .await?,
                         quiet_until: None,
                         quiet,
@@ -2319,7 +2319,7 @@ impl WakeService {
                         .await?
                     {
                         self.log(Attempt {
-                            trigger: row.wake.trigger,
+                            trigger: row.trigger,
                             task: None,
                             session: Some(session),
                             from: row.from,
@@ -2350,7 +2350,7 @@ impl WakeService {
                 }
                 // A peer's direct message counts against the same budgets as a peer's post,
                 // rechecked now that it would be sent.
-                if row.wake.trigger == WakeTrigger::PeerMessage
+                if row.trigger == WakeTrigger::PeerMessage
                     && let Some(poster) = row.from
                     && let Some(s) = self.store.get_session(session).await?
                 {
