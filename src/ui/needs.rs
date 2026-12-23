@@ -129,6 +129,9 @@ pub enum Need {
     ConfigChange,
     /// A config file's newest version was refused; the last good one stays in force.
     ConfigRefused,
+    /// An approved event sink was switched off after repeated failed deliveries
+    /// (`service::event_sinks`); "Approve again" on the Registry tab resumes it.
+    SinkStopped,
 }
 
 impl Need {
@@ -149,7 +152,8 @@ impl Need {
             | Need::ReviewRound
             | Need::NodeNeedsLogin
             | Need::ConfigChange
-            | Need::ConfigRefused => Class::Decision,
+            | Need::ConfigRefused
+            | Need::SinkStopped => Class::Decision,
             Need::CiFailing
             | Need::PrClosedUnmerged
             | Need::MergedElsewhere
@@ -196,6 +200,7 @@ impl Need {
             Need::NodeOffline => "node-offline",
             Need::ConfigChange => "config-change",
             Need::ConfigRefused => "config-refused",
+            Need::SinkStopped => "sink-stopped",
         }
     }
 
@@ -229,6 +234,7 @@ impl Need {
             Need::NodeOffline => "Node offline",
             Need::ConfigChange => "Config change",
             Need::ConfigRefused => "Config file refused",
+            Need::SinkStopped => "Event sink stopped",
         }
     }
 
@@ -264,6 +270,7 @@ impl Need {
             Need::NodeOffline => ("node offline", "nodes offline"),
             Need::ConfigChange => ("config change", "config changes"),
             Need::ConfigRefused => ("config file refused", "config files refused"),
+            Need::SinkStopped => ("event sink stopped", "event sinks stopped"),
         };
         format!("{n} {}", if n == 1 { one } else { many })
     }
@@ -846,7 +853,7 @@ pub(super) async fn card_by_key(state: &AppState, key: &str) -> StoreResult<Opti
         "run-failed" | "run-unclaimed" | "node-login" | "node-offline" => {
             (&[Source::Fleet], Vec::new())
         }
-        "config-change" | "config-refused" => (&[Source::Config], Vec::new()),
+        "config-change" | "config-refused" | "sink-stopped" => (&[Source::Config], Vec::new()),
         "reply" => return reply_card(state, subject).await,
         _ => return Ok(None),
     };
@@ -1241,6 +1248,7 @@ async fn cards_from(
     }
     if want(Source::Config) {
         cards.extend(config_needs(state, labels, now).await?);
+        cards.extend(sink_needs(state, labels, now).await?);
     }
 
     if want(Source::Replies) {
@@ -2437,6 +2445,105 @@ async fn config_needs(
             f.id,
             ConfigCard::Refused(e),
         ));
+    }
+    Ok(cards)
+}
+
+/// "Event sink stopped" cards, one per sink approval switched off by failed deliveries: a
+/// `stopped` approval of the `event-sink` an active registry lists now, at its version and
+/// checksum (the filter delivery uses), with a delivery row. A stopped approval of an older
+/// version, superseded by a newer approval, shows nothing. One read of the approvals; the
+/// rest only when one is stopped.
+async fn sink_needs(
+    state: &AppState,
+    labels: &Labels<'_>,
+    now: OffsetDateTime,
+) -> StoreResult<Vec<NeedCard>> {
+    let mut projects: Vec<uuid::Uuid> = state
+        .store
+        .all_extension_approvals()
+        .await?
+        .into_iter()
+        .filter(|a| a.state == "stopped")
+        .map(|a| a.project_id)
+        .collect();
+    if projects.is_empty() {
+        return Ok(Vec::new());
+    }
+    projects.sort_unstable();
+    projects.dedup();
+    let mut stopped = Vec::new();
+    for project in projects {
+        stopped.extend(
+            crate::service::registry::packs::approved_in(
+                &*state.store,
+                ProjectId::from(project),
+                "event-sink",
+                "stopped",
+            )
+            .await?
+            .into_iter()
+            .map(|(_, a)| a),
+        );
+    }
+    let sinks = state.store.event_sinks().await?;
+    let mut cards = Vec::new();
+    for a in &stopped {
+        let Some(sink) = sinks.iter().find(|s| {
+            s.project_id == a.project_id && s.registry_id == a.registry_id && s.name == a.name
+        }) else {
+            continue;
+        };
+        let project = ProjectId::from(a.project_id);
+        let id = format!("{}:{}:{}", a.project_id, a.registry_id, a.name);
+        cards.push(NeedCard {
+            need: Need::SinkStopped,
+            class: Need::SinkStopped.class(),
+            aspect: "blocked",
+            title: a.name.clone(),
+            href: "/ui/engine/registry".into(),
+            project: Some(labels.project(project)),
+            agent: None,
+            task_title: None,
+            preview: Some(format!(
+                "Stopped after {} failed deliveries in a row{}. Nothing more is sent until you approve it again on the Registry tab; it resumes from the first event not delivered.",
+                crate::service::event_sinks::MAX_FAILURES,
+                sink.last_error
+                    .as_deref()
+                    .map(|e| format!(" (last error: {e})"))
+                    .unwrap_or_default()
+            )),
+            plan_html: None,
+            plan_only: false,
+            plan_model: None,
+            plan_specs: Vec::new(),
+            waited: waited(now, a.updated_at),
+            since: a.updated_at.format(&Rfc3339).unwrap_or_default(),
+            task_id: None,
+            plan_id: None,
+            message_id: None,
+            importance: "high",
+            options: Vec::new(),
+            reply: None,
+            reply_task: None,
+            request_head: None,
+            request_version: None,
+            pr_url: None,
+            autonomy_project: None,
+            stall: None,
+            handoff_id: None,
+            app_checklist: None,
+            config: None,
+            key: format!("{}:{id}", Need::SinkStopped.key()),
+            // A later stop of the same sink is a new card, even after a dismissal.
+            fingerprint: fingerprint(&[&id, &a.updated_at.unix_timestamp().to_string()]),
+            about: None,
+            also_unblocks: Vec::new(),
+            stall_line: None,
+            lost_work: None,
+            subject: None,
+            priority: None,
+        });
     }
     Ok(cards)
 }

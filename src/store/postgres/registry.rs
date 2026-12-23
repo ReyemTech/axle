@@ -577,11 +577,50 @@ impl PostgresStore {
         &self,
         project_id: Uuid,
     ) -> StoreResult<Vec<ExtensionApproval>> {
-        use sqlx::Row;
         sqlx::query("SELECT project_id,registry_id,name,version,checksum,permissions,mode,state,updated_at,tools_hash FROM extension_approvals WHERE scope_id=axl_current_scope() AND project_id=$1 ORDER BY registry_id,name,version")
-            .bind(project_id).fetch_all(&mut *self.db.read().await?).await?.iter().map(|r| {
-                Ok(ExtensionApproval { project_id:r.try_get("project_id")?, registry_id:r.try_get("registry_id")?, name:r.try_get("name")?, version:r.try_get("version")?, checksum:r.try_get("checksum")?, permissions:r.try_get("permissions")?, mode:r.try_get("mode")?, state:r.try_get("state")?, updated_at:r.try_get("updated_at")?, tools_hash:r.try_get("tools_hash")? })
-            }).collect()
+            .bind(project_id).fetch_all(&mut *self.db.read().await?).await?.iter().map(approval_of).collect()
+    }
+    pub(super) async fn all_extension_approvals(&self) -> StoreResult<Vec<ExtensionApproval>> {
+        sqlx::query("SELECT project_id,registry_id,name,version,checksum,permissions,mode,state,updated_at,tools_hash FROM extension_approvals WHERE scope_id=axl_current_scope() ORDER BY project_id,registry_id,name,version")
+            .fetch_all(&mut *self.db.read().await?).await?.iter().map(approval_of).collect()
+    }
+    pub(super) async fn event_sinks(&self) -> StoreResult<Vec<EventSink>> {
+        sqlx::query("SELECT project_id,registry_id,name,cursor_seq,failures,next_attempt_at,last_error,last_delivered_at,lease_holder,lease_until,start_after,created_at,updated_at FROM event_sinks WHERE scope_id=axl_current_scope() ORDER BY project_id,registry_id,name")
+            .fetch_all(&mut *self.db.read().await?).await?.iter().map(sink_of).collect()
+    }
+    pub(super) async fn claim_event_sink(
+        &self,
+        x: &EventSinkClaim,
+    ) -> StoreResult<Option<EventSink>> {
+        let mut tx = self.db.write().await?;
+        sqlx::query("INSERT INTO event_sinks(scope_id,project_id,registry_id,name,cursor_seq,start_after,created_at,updated_at) VALUES(axl_current_scope(),$1,$2,$3,COALESCE((SELECT MIN(seq) FROM outbox WHERE scope_id = axl_current_scope() AND created_at >= $4) - 1,(SELECT COALESCE(MAX(seq),0) FROM outbox WHERE scope_id = axl_current_scope())),$4,$5,$5) ON CONFLICT(scope_id,project_id,registry_id,name) DO NOTHING")
+            .bind(x.project_id).bind(x.registry_id).bind(&x.name).bind(x.start_after).bind(x.now)
+            .execute(&mut *tx).await?;
+        let row = sqlx::query("UPDATE event_sinks SET lease_holder=$4,lease_until=$5 WHERE scope_id=axl_current_scope() AND project_id=$1 AND registry_id=$2 AND name=$3 AND (lease_until IS NULL OR lease_until <= $6) AND (next_attempt_at IS NULL OR next_attempt_at <= $6) RETURNING project_id,registry_id,name,cursor_seq,failures,next_attempt_at,last_error,last_delivered_at,lease_holder,lease_until,start_after,created_at,updated_at")
+            .bind(x.project_id).bind(x.registry_id).bind(&x.name).bind(&x.holder).bind(x.until).bind(x.now)
+            .fetch_optional(&mut *tx).await?;
+        tx.commit().await?;
+        row.map(|r| sink_of(&r)).transpose()
+    }
+    pub(super) async fn settle_event_sink(&self, x: &EventSinkSettle) -> StoreResult<bool> {
+        let mut tx = self.db.write().await?;
+        let n = sqlx::query("UPDATE event_sinks SET cursor_seq=$5,failures=$6,next_attempt_at=$7,last_error=$8,last_delivered_at=COALESCE($9,last_delivered_at),lease_holder=NULL,lease_until=NULL,updated_at=$10 WHERE scope_id=axl_current_scope() AND project_id=$1 AND registry_id=$2 AND name=$3 AND lease_holder=$4")
+            .bind(x.project_id).bind(x.registry_id).bind(&x.name).bind(&x.holder)
+            .bind(x.cursor_seq).bind(x.failures).bind(x.next_attempt_at).bind(&x.last_error).bind(x.delivered_at).bind(x.now)
+            .execute(&mut *tx).await?.rows_affected();
+        if n == 0 {
+            return Ok(false);
+        }
+        if let Some((version, checksum)) = &x.stop {
+            sqlx::query("UPDATE extension_approvals SET state='stopped',updated_at=$6 WHERE scope_id=axl_current_scope() AND project_id=$1 AND registry_id=$2 AND name=$3 AND version=$4 AND checksum=$5 AND state='enabled'")
+                .bind(x.project_id).bind(x.registry_id).bind(&x.name).bind(version).bind(checksum).bind(x.now)
+                .execute(&mut *tx).await?;
+        }
+        if let Some(a) = &x.audit {
+            sqlx::query("INSERT INTO extension_audit(scope_id,id,project_id,registry_id,extension_name,action,outcome,actor,created_at) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$8)").bind(a.id).bind(a.project_id).bind(a.registry_id).bind(&a.extension_name).bind(&a.action).bind(&a.outcome).bind(&a.actor).bind(a.created_at).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
     }
     pub(super) async fn set_registry_secret(
         &self,
@@ -628,6 +667,41 @@ impl PostgresStore {
                 Ok(ExtensionAudit { id:r.try_get("id")?, project_id:r.try_get("project_id")?, registry_id:r.try_get("registry_id")?, extension_name:r.try_get("extension_name")?, action:r.try_get("action")?, outcome:r.try_get("outcome")?, actor:r.try_get("actor")?, created_at:r.try_get("created_at")? })
             }).collect()
     }
+}
+
+fn approval_of(r: &sqlx::postgres::PgRow) -> StoreResult<ExtensionApproval> {
+    use sqlx::Row;
+    Ok(ExtensionApproval {
+        project_id: r.try_get("project_id")?,
+        registry_id: r.try_get("registry_id")?,
+        name: r.try_get("name")?,
+        version: r.try_get("version")?,
+        checksum: r.try_get("checksum")?,
+        permissions: r.try_get("permissions")?,
+        mode: r.try_get("mode")?,
+        state: r.try_get("state")?,
+        updated_at: r.try_get("updated_at")?,
+        tools_hash: r.try_get("tools_hash")?,
+    })
+}
+
+fn sink_of(r: &sqlx::postgres::PgRow) -> StoreResult<EventSink> {
+    use sqlx::Row;
+    Ok(EventSink {
+        project_id: r.try_get("project_id")?,
+        registry_id: r.try_get("registry_id")?,
+        name: r.try_get("name")?,
+        cursor_seq: r.try_get("cursor_seq")?,
+        failures: r.try_get("failures")?,
+        next_attempt_at: r.try_get("next_attempt_at")?,
+        last_error: r.try_get("last_error")?,
+        last_delivered_at: r.try_get("last_delivered_at")?,
+        lease_holder: r.try_get("lease_holder")?,
+        lease_until: r.try_get("lease_until")?,
+        start_after: r.try_get("start_after")?,
+        created_at: r.try_get("created_at")?,
+        updated_at: r.try_get("updated_at")?,
+    })
 }
 
 fn snapshot_of(r: &sqlx::postgres::PgRow) -> StoreResult<ConfigSnapshot> {

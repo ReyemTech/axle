@@ -17,18 +17,19 @@ use super::scopes::DEFAULT_SCOPE_NAME;
 use super::{
     AddProjectsRequest, AttemptQuery, CapabilityProfile, CiWrite, CiWritten, ClaimAttempt,
     ClaimRequest, Claimable, Claimant, CompleteRequest, Completed, ConfigBlobWrite, ConfigSnapshot,
-    ConfigSnapshotWrite, ConversationItem, DeliveryHook, EditRequest, ExtensionApproval,
-    ExtensionApprovalWrite, ExtensionAudit, ExtensionAuditWrite, ExtensionConfigReviewWrite,
-    ExtensionRegistry, ExtensionRegistryWrite, InFlight, InboxFilter, InsertParentRequest,
-    LinkOutcome, LinkPrRequest, LinkedTransition, MessageReceipt, MoveRequest, Moved,
-    NewEnrollment, NewToken, OutboxCursor, OutboxRow, PackSetting, ParentInserted, PendingChange,
-    PendingChangeWrite, PollOutcome, PrSnapshot, Priced, Pricer, PriorityOutcome, PriorityRequest,
-    ProjectActivity, ProjectsAdded, PushWrite, RankWrite, Recipient, RegistryConfigReviewWrite,
-    RelateRequest, Related, RepriceRow, RequestAdmission, RequestInsert, RequirementsOutcome,
-    RequirementsRequest, Reservation, ReviewMarkWrite, ReviewWrite, ReviseTaskEstimateRequest,
-    SignalInsert, SnapshotFileWrite, StageMove, StageMoved, StagesApplied, Store, StoreResult,
-    StoredUsage, TaskFilter, TaskInsert, TaskPush, TransitionRequest, Transitioned, UnblockRule,
-    UsageBatch, UsageFilter, UsageGroup, UsageRow, UsageWritten, WorkspaceWrite,
+    ConfigSnapshotWrite, ConversationItem, DeliveryHook, EditRequest, EventSink, EventSinkClaim,
+    EventSinkSettle, ExtensionApproval, ExtensionApprovalWrite, ExtensionAudit,
+    ExtensionAuditWrite, ExtensionConfigReviewWrite, ExtensionRegistry, ExtensionRegistryWrite,
+    InFlight, InboxFilter, InsertParentRequest, LinkOutcome, LinkPrRequest, LinkedTransition,
+    MessageReceipt, MoveRequest, Moved, NewEnrollment, NewToken, OutboxCursor, OutboxRow,
+    PackSetting, ParentInserted, PendingChange, PendingChangeWrite, PollOutcome, PrSnapshot,
+    Priced, Pricer, PriorityOutcome, PriorityRequest, ProjectActivity, ProjectsAdded, PushWrite,
+    RankWrite, Recipient, RegistryConfigReviewWrite, RelateRequest, Related, RepriceRow,
+    RequestAdmission, RequestInsert, RequirementsOutcome, RequirementsRequest, Reservation,
+    ReviewMarkWrite, ReviewWrite, ReviseTaskEstimateRequest, SignalInsert, SnapshotFileWrite,
+    StageMove, StageMoved, StagesApplied, Store, StoreResult, StoredUsage, TaskFilter, TaskInsert,
+    TaskPush, TransitionRequest, Transitioned, UnblockRule, UsageBatch, UsageFilter, UsageGroup,
+    UsageRow, UsageWritten, WorkspaceWrite,
 };
 use super::{AgentMatch, ForgeRepoSync, ForgeRepoSyncOutcome, OptionSearch, TaskMatch};
 use super::{ClaimReceiver, Cover, ReceiverClaim, ReceiverLease};
@@ -3271,6 +3272,18 @@ impl Store for SqliteStore {
         project_id: uuid::Uuid,
     ) -> StoreResult<Vec<ExtensionApproval>> {
         SqliteStore::extension_approvals(self, project_id).await
+    }
+    async fn all_extension_approvals(&self) -> StoreResult<Vec<ExtensionApproval>> {
+        SqliteStore::all_extension_approvals(self).await
+    }
+    async fn event_sinks(&self) -> StoreResult<Vec<EventSink>> {
+        SqliteStore::event_sinks(self).await
+    }
+    async fn claim_event_sink(&self, claim: &EventSinkClaim) -> StoreResult<Option<EventSink>> {
+        SqliteStore::claim_event_sink(self, claim).await
+    }
+    async fn settle_event_sink(&self, settle: &EventSinkSettle) -> StoreResult<bool> {
+        SqliteStore::settle_event_sink(self, settle).await
     }
     async fn set_registry_secret(
         &self,

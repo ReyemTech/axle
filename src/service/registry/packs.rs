@@ -424,11 +424,22 @@ pub(super) async fn approved(
     project: ProjectId,
     kind: &str,
 ) -> StoreResult<Vec<(Entry, ExtensionApproval)>> {
+    approved_in(store, project, kind, "enabled").await
+}
+
+/// `approved`, for approvals in `state`: the entries an active registry lists at the
+/// version and checksum of an approval of `project` in that state.
+pub(crate) async fn approved_in(
+    store: &dyn Store,
+    project: ProjectId,
+    kind: &str,
+    state: &str,
+) -> StoreResult<Vec<(Entry, ExtensionApproval)>> {
     let approvals: Vec<_> = store
         .extension_approvals(project.as_uuid())
         .await?
         .into_iter()
-        .filter(|a| a.state == "enabled" && (kind != "tier-preset" || a.mode == "live"))
+        .filter(|a| a.state == state && (kind != "tier-preset" || a.mode == "live"))
         .collect();
     if approvals.is_empty() {
         return Ok(vec![]);
@@ -450,9 +461,13 @@ pub(super) async fn approved(
             continue;
         };
         entries.extend(parsed.entries.into_iter().filter_map(|e| {
-            let a = approvals
-                .iter()
-                .find(|a| e.kind == kind && a.registry_id == registry.id && enabled(a, &e))?;
+            let a = approvals.iter().find(|a| {
+                e.kind == kind
+                    && a.registry_id == registry.id
+                    && a.name == e.name
+                    && a.version == e.version
+                    && a.checksum == e.checksum
+            })?;
             Some((e, a.clone()))
         }));
     }

@@ -215,6 +215,22 @@ The routes `axl registry` uses, behind the same owner auth as `/v1/admin/github*
 `github` or `move` grant, or the admin secret). Listed in
 [Extensions and registries](extensions.md#http-routes).
 
+## Public events: `axle.event/1`
+
+What an approved [event sink](extensions.md#event-sinks) receives: a signed JSON `POST` per
+event, `{schema, id, type, occurred_at, project, data}`. It is a public contract, unlike the
+`/v1/events` stream, whose event names and fields follow the server's internals and may
+change in any release.
+
+- `schema` is `"axle.event/1"`; `type` is one of `task.changed`, `request.created`,
+  `request.decided`, `message.created`, `delivery.health_changed`, `settings.changed`, each
+  with its own `data` (ids and states only, listed in
+  [Event sinks](extensions.md#event-sinks)).
+- `id` (`evt_` and 32 hex digits) is stable for the event and equals the `X-Axle-Delivery`
+  header, so a receiver drops repeats; `occurred_at` is RFC 3339 UTC, to the second.
+- Versioning: a new field or a new `type` keeps `axle.event/1`, so receivers ignore what they
+  do not know. A field or type removed or renamed is `axle.event/2`.
+
 ## Workspace config repo: `/v1/admin/config*`
 
 The routes `axl config bind|status|sync` use, behind the same owner auth as

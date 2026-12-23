@@ -268,8 +268,9 @@ approval. Presets are never auto-applied because they change merge risk.
 ## The egress guard
 
 Axle's server usually sits on a private network or tailnet, so an extension that could make
-the server call any address would be a way into it. Every call to a remote extension will be
-made with a client from one module, `src/egress.rs`, and from nowhere else:
+the server call any address would be a way into it. Every call to a remote extension (facts,
+actions, proxied MCP tools, task-source feeds and event sinks) is made with a client from one
+module, `src/egress.rs`, and from nowhere else:
 
 | Check | Rule |
 |---|---|
@@ -357,6 +358,88 @@ action = { kind = "remote.action", extension = "acme.notify", payload = { level 
   `extension.action_call` audit row with its outcome; fact calls are not audited.
 - **Repo-local rules** cannot use `remote.action`.
 
+## Event sinks
+
+An `event-sink` entry receives a signed `POST` for each public event of a project that
+approved it, of the types it lists. It is how a chat bot, a dashboard or an audit store hears
+what Axle does without polling.
+
+```toml
+[[extension]]
+name = "acme.audit"
+version = "1.0.0"
+kind = "event-sink"
+source = "https://hooks.acme.dev/axle"
+permissions = ["net:hooks.acme.dev"]
+events = ["task.changed", "request.created", "request.decided"]
+```
+
+`events` is required: one or more of the types below, each once. An index whose sink lists
+none, an unknown type or a duplicate is refused whole. The list is part of the entry's
+checksum, so a sink that asks for more needs a new approval (**Approve update**). The owner
+approves the listed set for a project or does not approve the entry; there is no partial
+approval.
+
+**What is sent: `axle.event/1`.** Ids and states only. Never a title, body, path, prompt,
+message text, address, agent, session or setting value. It leaks this metadata on purpose,
+and the approval screen says so.
+
+```json
+{
+  "schema": "axle.event/1",
+  "id": "evt_9f2c41d0b7a84e1c9d3f6a2b5e7c8d01",
+  "type": "task.changed",
+  "occurred_at": "2026-12-22T08:00:00Z",
+  "project": "github.com/acme/web-app",
+  "data": { "task": "axl-1a2b3c4d", "status": "review", "kind": "review" }
+}
+```
+
+| `type` | `data` | Sent when |
+|---|---|---|
+| `task.changed` | `task` (short id), `status`, `kind` (what changed) | a task of the project changes |
+| `request.created` | `task`, `state` (`queued`, `planning`, …) | a work request is filed in the project |
+| `request.decided` | `task`, `approved` (true or false) | the owner decides a work request |
+| `message.created` | `message` (id), `to_kind` (`agent`, `project` or `human`) | a message about the project is sent |
+| `delivery.health_changed` | `state` | the project's GitHub delivery health changes |
+| `settings.changed` | `key` | a project setting is set or reset |
+
+- `project` is the project's key; `id` is stable for the event, and the same on every retry.
+- Only the approving project's own events are sent. Events with no project (a user-scope
+  setting, the GitHub token's health) are not sent. A task's other projects do not count:
+  only its home project.
+- Every other internal event (wakes, fleet hints, engine activity, …) is never sent.
+- A new field or a new type is not a new version, so ignore what you do not know. Removing
+  or renaming one would be `axle.event/2`. See also the [HTTP API](http-api.md#public-events-axleevent1).
+
+**Headers.** The same as every remote call, and only these: `Content-Type: application/json`,
+`X-Axle-Timestamp` (Unix seconds), `X-Axle-Delivery` (the event `id`) and
+`X-Axle-Signature: sha256=<hex HMAC-SHA256 of timestamp + "." + body>`, under the registry's
+secret (`axl registry secret owner/repo`). Verify the signature over the raw body, reject old
+timestamps, and drop an `X-Axle-Delivery` you have seen. No Axle token, forge credential or
+`X-Axl-*` header is sent. Until the registry has a secret, and on a server without
+`AXL_SECRET_KEY`, nothing is sent and the sink waits where it is.
+
+**Order and retries.** Delivery is at least once and in order per sink. Axle keeps one cursor
+per sink over the event log, and a worker checks every 10 seconds. Any 2xx answer is a
+delivery; the answer's body is not read. A timeout, an unreachable host, another status, or a
+refusal by the egress guard is a failure: the event is retried first, after 1 minute, then
+2, 4, and so on up to an hour, and the events after it wait. Going over the 60 calls a minute
+limit is not a failure: the next pass goes on. Events are hints, as inside Axle: a sink that
+needs the truth reads the API.
+
+**Switch-off and resume.** After 10 failures of the same event in a row (about four hours),
+the approval is set to `stopped`, an `extension.stopped` audit row with outcome
+`sink_failed` is written, a *Needs you* card "Event sink stopped" appears, and nothing more is
+sent. Fix the receiver, then press **Approve again** on the Registry tab: delivery resumes from
+the first event not delivered. The first failure of a streak adds one
+`extension.sink_failing` audit row; deliveries themselves are not audited.
+
+**Limits.** A new sink starts at its approval: events from before it are never sent, and
+events since are, even those written before a worker first ran. An event older than
+24 hours when its turn comes is skipped, so a resume or a late secret never floods a sink with
+a backlog. The event log itself is kept for `AXL_OUTBOX_RETENTION_DAYS`.
+
 ## Proxied MCP tools
 
 An `mcp-tool` entry's `source` is a remote MCP server (Streamable HTTP). Axle connects to it
@@ -439,6 +522,11 @@ When an entry has an update, the page compares its current permissions with the 
 If the permissions are unchanged, **Approve update** approves the update with one click. When
 they differ, the page shows the full current permission list plus added and removed permissions
 before the owner approves. Approval records the exact version and checksum.
+
+An `event-sink` entry also lists, in words, each event type it receives, the line "This sends
+task, request and message ids and states for this project to <host>", and once approved its
+delivery state: "Delivering; last event sent …", "Retrying after N failed deliveries (timeout),
+next attempt …" or, when stopped, "Stopped after 10 failed deliveries in a row (last error: …)".
 
 **Disable registry** stops every extension from that registry. The per-extension switch
 stops one approved entry while preserving its approval. **Audit history** lists recent

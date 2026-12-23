@@ -98,7 +98,7 @@ impl PostgresStore {
         limit: u32,
     ) -> StoreResult<Vec<OutboxRow>> {
         let rows = sqlx::query(
-            "SELECT seq, kind, payload FROM outbox
+            "SELECT seq, kind, payload, created_at FROM outbox
               WHERE scope_id = axl_current_scope() AND seq > $1
               ORDER BY seq LIMIT $2",
         )
@@ -112,6 +112,7 @@ impl PostgresStore {
                     seq: row.try_get("seq")?,
                     kind: row.try_get("kind")?,
                     payload: row.try_get("payload")?,
+                    created_at: row.try_get("created_at")?,
                 })
             })
             .collect()

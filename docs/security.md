@@ -109,6 +109,12 @@ through the same guard and limits, signed with the registry's own secret (sealed
 approval permits. Facts are typed and size-capped and read only by the approving project's
 registry rules; a remote action's answer is never acted on.
 
+An approved [event sink](extensions.md#event-sinks) receives the approving project's public
+events (`axle.event/1`): task, request and message ids and states, a setting's key, the
+delivery health state, and the project's key. Never a title, body, path, prompt, message text,
+setting value, agent or session; the approval screen says what leaves. Each `POST` passes the
+same egress guard and rate limit and is signed with the registry's secret.
+
 Framing lowers the risk of prompt injection between agents; it does not remove it. Treat
 agents that share an Axle server as able to influence each other, and give each the
 permissions its own work needs.

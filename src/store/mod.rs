@@ -3090,6 +3090,17 @@ pub trait Store: Send + Sync {
         &self,
         project_id: uuid::Uuid,
     ) -> StoreResult<Vec<ExtensionApproval>>;
+    /// This scope's approvals of every project and state.
+    async fn all_extension_approvals(&self) -> StoreResult<Vec<ExtensionApproval>>;
+    /// This scope's event-sink delivery rows.
+    async fn event_sinks(&self) -> StoreResult<Vec<EventSink>>;
+    /// Creates the sink's row (`EventSinkClaim::start_after`) when it has none, then takes its lease when no
+    /// other holder has it (unset or ended by `now`) and its next attempt is due. The sink
+    /// as claimed; `None`: busy or not due.
+    async fn claim_event_sink(&self, claim: &EventSinkClaim) -> StoreResult<Option<EventSink>>;
+    /// Writes one pass's outcome and frees the lease, with `stop` and `audit` in the same
+    /// transaction. `false`: `holder` no longer holds the lease, and nothing was written.
+    async fn settle_event_sink(&self, settle: &EventSinkSettle) -> StoreResult<bool>;
     /// Pins an `enabled` approval of exactly `key` to `tools_hash` when it has no pin yet, or
     /// sets it `stopped` when its pin differs. The approval's state after the update;
     /// `None`: no such enabled approval (switched off, re-approved or never approved).

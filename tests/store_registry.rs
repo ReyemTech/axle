@@ -719,3 +719,274 @@ store_matrix!(registry_signing_secret_round_trip, |store: Arc<
             .unwrap()
     );
 });
+
+const SINK_T0: time::OffsetDateTime = datetime!(2026-12-23 1:00 UTC);
+
+/// A registry and an `enabled` approval of `acme.hook` for a new project.
+async fn sink_setup(store: &Arc<dyn Store>) -> (uuid::Uuid, uuid::Uuid) {
+    let registry = store
+        .put_extension_registry(&ExtensionRegistryWrite {
+            id: uuid::Uuid::new_v4(),
+            forge: "github".into(),
+            host: "github.com".into(),
+            repo: "acme/sinks".into(),
+            commit_sha: Some("c1".into()),
+            rev: None,
+            state: "active".into(),
+            now: SINK_T0,
+        })
+        .await
+        .unwrap();
+    let project = uuid::Uuid::new_v4();
+    store
+        .put_extension_approval(&ExtensionApprovalWrite {
+            project_id: project,
+            registry_id: registry.id,
+            name: "acme.hook".into(),
+            version: "1".into(),
+            checksum: "sha256:a".into(),
+            permissions: json!(["net:hooks.acme.dev"]),
+            mode: "live".into(),
+            state: "enabled".into(),
+            now: SINK_T0,
+            clears_pin: true,
+        })
+        .await
+        .unwrap();
+    (project, registry.id)
+}
+
+fn sink_claim(
+    project: uuid::Uuid,
+    registry: uuid::Uuid,
+    holder: &str,
+    now: time::OffsetDateTime,
+) -> EventSinkClaim {
+    EventSinkClaim {
+        project_id: project,
+        registry_id: registry,
+        name: "acme.hook".into(),
+        start_after: SINK_T0,
+        holder: holder.into(),
+        until: now + time::Duration::minutes(2),
+        now,
+    }
+}
+
+fn sink_settle(project: uuid::Uuid, registry: uuid::Uuid, holder: &str) -> EventSinkSettle {
+    EventSinkSettle {
+        project_id: project,
+        registry_id: registry,
+        name: "acme.hook".into(),
+        holder: holder.into(),
+        cursor_seq: 0,
+        failures: 0,
+        next_attempt_at: None,
+        last_error: None,
+        delivered_at: None,
+        stop: None,
+        audit: None,
+        now: SINK_T0,
+    }
+}
+
+store_matrix!(
+    event_sink_claim_creates_at_the_start_cursor,
+    |store: Arc<dyn Store>| async move {
+        let (project, registry) = sink_setup(&store).await;
+        assert!(store.event_sinks().await.unwrap().is_empty());
+        // Two events before the approval (`start_after`), one after.
+        let at = |m: i64| SINK_T0 + time::Duration::minutes(m);
+        store
+            .insert_outbox("ProjectsChanged", None, &json!({"changed": 1}), at(-2))
+            .await
+            .unwrap();
+        let before = store
+            .insert_outbox("ProjectsChanged", None, &json!({"changed": 1}), at(-1))
+            .await
+            .unwrap();
+        store
+            .insert_outbox("ProjectsChanged", None, &json!({"changed": 1}), at(1))
+            .await
+            .unwrap();
+        let row = store
+            .claim_event_sink(&sink_claim(project, registry, "a", at(5)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((row.cursor_seq, row.failures), (before, 0));
+        assert_eq!(row.start_after, Some(SINK_T0));
+        // With nothing since the approval, a new sink starts at the newest event.
+        let none_since = EventSinkClaim {
+            name: "acme.other".into(),
+            start_after: at(10),
+            ..sink_claim(project, registry, "a", at(10))
+        };
+        let row = store.claim_event_sink(&none_since).await.unwrap().unwrap();
+        assert_eq!(row.cursor_seq, before + 1);
+        assert_eq!(row.lease_holder.as_deref(), Some("a"));
+        let mut done = sink_settle(project, registry, "a");
+        done.cursor_seq = 44;
+        done.delivered_at = Some(SINK_T0);
+        assert!(store.settle_event_sink(&done).await.unwrap());
+        // An existing row keeps its cursor and its cutoff: the start applies only to a new
+        // sink, not to a later approval ("Approve again").
+        let row = store
+            .claim_event_sink(&EventSinkClaim {
+                start_after: at(30),
+                ..sink_claim(project, registry, "b", SINK_T0)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.cursor_seq, 44);
+        assert_eq!(row.start_after, Some(SINK_T0));
+        assert_eq!(row.last_delivered_at, Some(SINK_T0));
+        let listed = store.event_sinks().await.unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].name, "acme.hook");
+    }
+);
+
+store_matrix!(
+    event_sink_claim_has_one_winner,
+    |store: Arc<dyn Store>| async move {
+        let (project, registry) = sink_setup(&store).await;
+        let claim = |holder: &'static str, now| {
+            let store = store.clone();
+            async move {
+                store
+                    .claim_event_sink(&sink_claim(project, registry, holder, now))
+                    .await
+                    .unwrap()
+            }
+        };
+        assert!(claim("a", SINK_T0).await.is_some());
+        assert!(
+            claim("b", SINK_T0 + time::Duration::seconds(30))
+                .await
+                .is_none()
+        );
+        // Once the lease ends, another worker takes it.
+        assert!(
+            claim("b", SINK_T0 + time::Duration::minutes(2))
+                .await
+                .is_some()
+        );
+    }
+);
+
+store_matrix!(event_sink_claim_waits_for_next_attempt, |store: Arc<
+    dyn Store,
+>| async move {
+    let (project, registry) = sink_setup(&store).await;
+    let claim = |holder: &'static str, now| {
+        let store = store.clone();
+        async move {
+            store
+                .claim_event_sink(&sink_claim(project, registry, holder, now))
+                .await
+                .unwrap()
+        }
+    };
+    claim("a", SINK_T0).await.unwrap();
+    let mut failed = sink_settle(project, registry, "a");
+    failed.failures = 1;
+    failed.last_error = Some("timeout".into());
+    failed.next_attempt_at = Some(SINK_T0 + time::Duration::minutes(1));
+    assert!(store.settle_event_sink(&failed).await.unwrap());
+    assert!(
+        claim("b", SINK_T0 + time::Duration::seconds(59))
+            .await
+            .is_none()
+    );
+    let row = claim("b", SINK_T0 + time::Duration::minutes(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        (row.failures, row.last_error.as_deref()),
+        (1, Some("timeout"))
+    );
+});
+
+store_matrix!(event_sink_settle_needs_the_lease, |store: Arc<
+    dyn Store,
+>| async move {
+    let (project, registry) = sink_setup(&store).await;
+    // No row at all, then a row held by another.
+    assert!(
+        !store
+            .settle_event_sink(&sink_settle(project, registry, "a"))
+            .await
+            .unwrap()
+    );
+    store
+        .claim_event_sink(&sink_claim(project, registry, "a", SINK_T0))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut stale = sink_settle(project, registry, "z");
+    stale.cursor_seq = 9;
+    stale.stop = Some(("1".into(), "sha256:a".into()));
+    assert!(!store.settle_event_sink(&stale).await.unwrap());
+    assert_eq!(store.event_sinks().await.unwrap()[0].cursor_seq, 0);
+    // Nothing of a refused settle lands: the approval is still enabled.
+    assert_eq!(
+        store.extension_approvals(project).await.unwrap()[0].state,
+        "enabled"
+    );
+    // The holder's settle frees the lease.
+    assert!(
+        store
+            .settle_event_sink(&sink_settle(project, registry, "a"))
+            .await
+            .unwrap()
+    );
+    assert!(store.event_sinks().await.unwrap()[0].lease_holder.is_none());
+});
+
+store_matrix!(
+    event_sink_stop_sets_the_approval_and_audit_together,
+    |store: Arc<dyn Store>| async move {
+        let (project, registry) = sink_setup(&store).await;
+        let all = store.all_extension_approvals().await.unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].project_id, project);
+        store
+            .claim_event_sink(&sink_claim(project, registry, "a", SINK_T0))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut stop = sink_settle(project, registry, "a");
+        stop.last_error = Some("status".into());
+        // A stop names the approved version and checksum; another checksum is left alone.
+        stop.stop = Some(("1".into(), "sha256:a".into()));
+        stop.audit = Some(ExtensionAuditWrite {
+            id: uuid::Uuid::now_v7(),
+            project_id: Some(project),
+            registry_id: Some(registry),
+            extension_name: Some("acme.hook".into()),
+            action: "extension.stopped".into(),
+            outcome: Some("sink_failed".into()),
+            actor: Some("engine".into()),
+            created_at: SINK_T0,
+        });
+        assert!(store.settle_event_sink(&stop).await.unwrap());
+        assert_eq!(
+            store.extension_approvals(project).await.unwrap()[0].state,
+            "stopped"
+        );
+        let audit = store.extension_audit(10).await.unwrap();
+        assert!(
+            audit
+                .iter()
+                .any(|a| a.action == "extension.stopped"
+                    && a.outcome.as_deref() == Some("sink_failed")),
+            "{audit:?}"
+        );
+        assert_eq!(
+            store.event_sinks().await.unwrap()[0].last_error.as_deref(),
+            Some("status")
+        );
+    }
+);

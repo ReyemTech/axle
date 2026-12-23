@@ -944,6 +944,13 @@ pub async fn seed_registry(raw: &RawDb) {
     ))
     .await;
     raw.execute(&format!(
+        "INSERT INTO event_sinks (project_id, registry_id, name, cursor_seq, created_at, \
+         updated_at) VALUES ('{P1}', '{registry}', 'fixture', 0, {}, {})",
+        ts(43),
+        ts(43)
+    ))
+    .await;
+    raw.execute(&format!(
         "INSERT INTO extension_audit (id, project_id, registry_id, extension_name, action, \
          outcome, actor, created_at) VALUES ('01900000-0000-7000-8000-000000002504', '{P1}', \
          '{registry}', 'fixture', 'install', 'ok', 'test', {})",

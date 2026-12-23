@@ -20,6 +20,8 @@ pub struct OutboxRow {
     pub seq: i64,
     pub kind: String,
     pub payload: serde_json::Value,
+    /// When the row was written: an event sink's `occurred_at`.
+    pub created_at: OffsetDateTime,
 }
 
 /// A relay's startup position and the recent rows visible in the same database snapshot.

@@ -90,19 +90,23 @@ pub fn render(r: &Value) -> String {
     if entries.is_empty() {
         out.push_str("  no extensions\n");
     }
-    for e in entries {
-        let perms = e["permissions"]
-            .as_array()
+    let list = |v: &Value| {
+        v.as_array()
             .map(|p| {
                 p.iter()
                     .filter_map(Value::as_str)
                     .collect::<Vec<_>>()
                     .join(", ")
             })
-            .unwrap_or_default();
+            .unwrap_or_default()
+    };
+    for e in entries {
+        let perms = list(&e["permissions"]);
+        // An event sink's event types: what leaves the server once a project approves it.
+        let events = list(&e["events"]);
         let _ = writeln!(
             out,
-            "  {} {}  {}  untrusted{}",
+            "  {} {}  {}  untrusted{}{}",
             s(&e, "name"),
             s(&e, "version"),
             s(&e, "kind"),
@@ -110,6 +114,11 @@ pub fn render(r: &Value) -> String {
                 String::new()
             } else {
                 format!("  permissions: {perms}")
+            },
+            if events.is_empty() {
+                String::new()
+            } else {
+                format!("  events: {events}")
             }
         );
     }
@@ -131,6 +140,20 @@ mod tests {
         assert_eq!(
             text,
             "acme/registry@v1  active  commit 0123456789ab\n  acme.scan 0.4.0  fact  untrusted  permissions: pr.read_meta, net:api.acme.dev\n"
+        );
+    }
+
+    #[test]
+    fn renders_an_event_sinks_events() {
+        let text = render(&json!({
+            "repo": "acme/registry", "state": "active", "commit": "abc",
+            "entries": [{"name": "acme.hook", "version": "1", "kind": "event-sink",
+                         "permissions": ["net:hooks.acme.dev"],
+                         "events": ["task.changed", "request.created"]}]
+        }));
+        assert!(
+            text.contains("event-sink  untrusted  permissions: net:hooks.acme.dev  events: task.changed, request.created\n"),
+            "{text}"
         );
     }
 }

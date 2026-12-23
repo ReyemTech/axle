@@ -4639,6 +4639,24 @@ impl Store for MeteredStore {
         )
         .await
     }
+    async fn all_extension_approvals(&self) -> StoreResult<Vec<ExtensionApproval>> {
+        self.timed(
+            "all_extension_approvals",
+            self.inner.all_extension_approvals(),
+        )
+        .await
+    }
+    async fn event_sinks(&self) -> StoreResult<Vec<EventSink>> {
+        self.timed("event_sinks", self.inner.event_sinks()).await
+    }
+    async fn claim_event_sink(&self, claim: &EventSinkClaim) -> StoreResult<Option<EventSink>> {
+        self.timed("claim_event_sink", self.inner.claim_event_sink(claim))
+            .await
+    }
+    async fn settle_event_sink(&self, settle: &EventSinkSettle) -> StoreResult<bool> {
+        self.timed("settle_event_sink", self.inner.settle_event_sink(settle))
+            .await
+    }
     async fn set_registry_secret(
         &self,
         id: uuid::Uuid,

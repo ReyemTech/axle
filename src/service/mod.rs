@@ -15,6 +15,7 @@ pub mod embeddings;
 pub mod engine_api;
 pub mod engine_health;
 pub mod enroll;
+pub mod event_sinks;
 pub mod fleet;
 pub mod forge_credentials;
 pub mod forge_projects;

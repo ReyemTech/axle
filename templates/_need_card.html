@@ -177,6 +177,9 @@
   {% else if n.need.key() == "config-refused" %}
     <a class="button-like" href="{{ n.href }}">Open in Settings</a>
     <span class="hint muted">Merge a fixed file to clear this; Axle reads it on its next sync.</span>
+  {% else if n.need.key() == "sink-stopped" %}
+    <a class="button-like" href="{{ n.href }}">Open the Registry tab</a>
+    <span class="hint muted">Fix the receiving endpoint, then press Approve again on the sink's entry.</span>
   {% else if n.need.key() == "pr-conflict" %}
     {% if let Some(u) = n.pr_url %}<a class="button-like" href="{{ u }}" rel="noopener noreferrer" target="_blank">Open the PR</a>{% endif %}
     {% if let Some(st) = n.stall %}{% call confirm::dialog("need-" ~ idx ~ "-stale-release", "Release the task…", "Release this task?", n.release_consequence(), "/ui/stalls/task/" ~ st.id ~ "/release", "Release the task", token) %}<input type="hidden" name="back" value="{{ back }}">{% endcall %}{% endif %}

@@ -92,7 +92,7 @@ impl SqliteStore {
     ) -> StoreResult<Vec<OutboxRow>> {
         let in_scope = self.db.scope();
         let rows = sqlx::query(
-            "SELECT seq, kind, payload FROM outbox
+            "SELECT seq, kind, payload, created_at FROM outbox
               WHERE scope_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
         )
         .bind(in_scope)
@@ -108,6 +108,7 @@ impl SqliteStore {
                     kind: row.try_get("kind")?,
                     payload: serde_json::from_str(&payload)
                         .map_err(|e| crate::store::StoreError::Corrupt(e.to_string()))?,
+                    created_at: ts::dec(row.try_get("created_at")?)?,
                 })
             })
             .collect()

@@ -114,6 +114,8 @@
         <a class="button-like" href="{{ needs_href }}#need-{{ idx }}">See the change</a>
       {% else if n.need.key() == "config-refused" %}
         <a class="button-like" href="{{ n.href }}">Open in Settings</a>
+      {% else if n.need.key() == "sink-stopped" %}
+        <a class="button-like" href="{{ n.href }}">Open the Registry tab</a>
       {% else if n.need.key() == "handoff-ready" %}
         <a class="button-like" href="{{ needs_href }}#need-{{ idx }}">See the steps</a>
       {% else %}
