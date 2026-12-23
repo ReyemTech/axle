@@ -75,7 +75,7 @@ impl SqliteStore {
         let queue_id = uuid::Uuid::now_v7();
         sqlx::query("INSERT OR IGNORE INTO effects_queue (scope_id,id,kind,effect_key,payload_ref,max_attempts,next_attempt_at,created_at,updated_at) VALUES (?1,?2,'engine_send',?3,?4,?5,?6,?6,?6)")
             .bind(in_scope).bind(queue_id.to_string()).bind(c.send_key).bind(format!("engine_send:{}", c.send_key)).bind(c.max_attempts).bind(&now).execute(&mut *tx).await?;
-        let queued = sqlx::query("SELECT state,attempts,max_attempts,next_attempt_at,lease_token,lease_until FROM effects_queue WHERE scope_id=?1 AND kind='engine_send' AND effect_key=?2")
+        let queued = sqlx::query("SELECT state,attempts,max_attempts,next_attempt_at,lease_token,lease_until FROM effects_queue WHERE scope_id = ?1 AND kind='engine_send' AND effect_key=?2")
             .bind(in_scope).bind(c.send_key).fetch_one(&mut *tx).await?;
         let row = sqlx::query(concat!(
             "SELECT ",
@@ -122,7 +122,7 @@ impl SqliteStore {
             })?;
             SendClaim::Waiting(row)
         } else if attempts >= max_attempts {
-            sqlx::query("UPDATE effects_queue SET state='dead',lease_token=NULL,lease_until=NULL,updated_at=?3 WHERE scope_id=?1 AND kind='engine_send' AND effect_key=?2")
+            sqlx::query("UPDATE effects_queue SET state='dead',lease_token=NULL,lease_until=NULL,updated_at=?3 WHERE scope_id = ?1 AND kind='engine_send' AND effect_key=?2")
                 .bind(in_scope).bind(c.send_key).bind(&now).execute(&mut *tx).await?;
             if row.is_some() {
                 sqlx::query("UPDATE engine_sends SET state='failed',lease_token=NULL,lease_until=NULL,updated_at=?3 WHERE scope_id=?1 AND send_key=?2")
