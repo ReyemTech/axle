@@ -456,7 +456,12 @@ store_matrix!(
             .into_iter()
             .map(|w| {
                 let store = store.clone();
-                tokio::spawn(async move { store.claim_review_job(w, T0, LEASE).await.unwrap() })
+                tokio::spawn(async move {
+                    store
+                        .claim_review_job(w, T0 + Duration::seconds(3), LEASE)
+                        .await
+                        .unwrap()
+                })
             })
             .collect();
         let mut got = Vec::new();

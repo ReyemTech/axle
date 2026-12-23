@@ -105,6 +105,14 @@ async fn stub(repo: Shared) -> String {
 
 async fn service(store: Arc<dyn Store>, repo: Shared) -> ConfigSyncService {
     let clock = Arc::new(axle::clock::TestClock::new(NOW));
+    service_with_clock(store, repo, clock).await
+}
+
+async fn service_with_clock(
+    store: Arc<dyn Store>,
+    repo: Shared,
+    clock: Arc<axle::clock::TestClock>,
+) -> ConfigSyncService {
     let forge = GithubForge::new(
         stub(repo).await,
         Arc::new(StaticToken(None)),
@@ -194,8 +202,8 @@ store_matrix!(
         assert_eq!(b.pending_commit, Some(sha('b')));
         assert_eq!(b.synced_commit, Some(sha('a')));
         assert_eq!((b.synced_at, b.sync_lease), (Some(NOW), None));
-        // A failure keeps the synced commit, the queue and the sync time (so the next pass
-        // retries); the next good sync clears the error.
+        // A failure keeps the synced commit and sync time; the queue owns the retry while
+        // pending_commit is cleared for the commit that was just processed.
         s.claim_config_sync("t2", later, NOW)
             .await
             .unwrap()
@@ -211,11 +219,7 @@ store_matrix!(
                 b.synced_commit.as_deref(),
                 b.last_error.as_deref()
             ),
-            (
-                Some(sha('b').as_str()),
-                Some(sha('a').as_str()),
-                Some("boom")
-            )
+            (None, Some(sha('a').as_str()), Some("boom"))
         );
         // Error settlement uses the queue's retry delay; it is not immediately claimable.
         assert!(
@@ -392,7 +396,8 @@ store_matrix!(repo_local_preset_waits_for_owner_approval, |store: Arc<
     dyn Store,
 >| async move {
     let repo: Shared = Arc::default();
-    let svc = service(store.clone(), repo.clone()).await;
+    let clock = Arc::new(TestClock::new(NOW));
+    let svc = service_with_clock(store.clone(), repo.clone(), clock.clone()).await;
     let preset = "name = \"acme\"\ndescription = \"Acme tiers\"\ndefault = \"high\"\nhigh = [\"./deploy/\"]\nlow = [\"docs/**\"]\n";
     push(&repo, &sha('f'), "version = 1\n", None);
     repo.lock()
@@ -440,6 +445,7 @@ store_matrix!(repo_local_preset_waits_for_owner_approval, |store: Arc<
         "a regular file, not a directory".into(),
     );
     assert_eq!(svc.sync().await.unwrap().outcome, "refused");
+    clock.advance(Duration::seconds(5));
     let live = store
         .live_config_snapshots()
         .await
@@ -459,6 +465,7 @@ store_matrix!(repo_local_preset_waits_for_owner_approval, |store: Arc<
     );
     let refused = svc.sync().await.unwrap();
     assert_eq!(refused.outcome, "refused");
+    clock.advance(Duration::seconds(5));
     let live = store
         .live_config_snapshots()
         .await
@@ -477,6 +484,7 @@ store_matrix!(repo_local_preset_waits_for_owner_approval, |store: Arc<
         "name = \"acme\"\ndescription = \"Bad glob\"\ndefault = \"low\"\nhigh = [\"src/[\"]\nlow = []\n".into(),
     );
     assert_eq!(svc.sync().await.unwrap().outcome, "refused");
+    clock.advance(Duration::seconds(5));
     let live = store
         .live_config_snapshots()
         .await
@@ -486,11 +494,16 @@ store_matrix!(repo_local_preset_waits_for_owner_approval, |store: Arc<
         .unwrap();
     assert_eq!(live.commit_sha, sha('f'));
     push(&repo, &sha('c'), "version = 1\n", None);
+    store
+        .queue_config_sync("acme/workspace", "main", &sha('c'), NOW)
+        .await
+        .unwrap();
     repo.lock().unwrap().files.insert(
         (sha('c'), ".axle/presets/acme.toml".into()),
         "name = \"acme\"\ndescription = \"Bad detect marker\"\ndefault = \"low\"\nhigh = []\nlow = []\ndetect = [{ file = \"Cargo.toml\", contains = 123 }]\n".into(),
     );
     assert_eq!(svc.sync().await.unwrap().outcome, "refused");
+    clock.advance(Duration::seconds(5));
     let live = store
         .live_config_snapshots()
         .await
@@ -500,6 +513,10 @@ store_matrix!(repo_local_preset_waits_for_owner_approval, |store: Arc<
         .unwrap();
     assert_eq!(live.commit_sha, sha('f'));
     push(&repo, &sha('9'), "version = 1\n", None);
+    store
+        .queue_config_sync("acme/workspace", "main", &sha('9'), NOW)
+        .await
+        .unwrap();
     {
         let mut r = repo.lock().unwrap();
         for index in 0..51 {
@@ -522,7 +539,8 @@ store_matrix!(
     sync_applies_refuses_and_noops,
     |store: Arc<dyn Store>| async move {
         let repo: Shared = Arc::default();
-        let svc = service(store.clone(), repo.clone()).await;
+        let clock = Arc::new(TestClock::new(NOW));
+        let svc = service_with_clock(store.clone(), repo.clone(), clock.clone()).await;
         let s = store.as_ref();
         push(
             &repo,
@@ -554,6 +572,11 @@ store_matrix!(
             "version = 1\n[settings]\nwork.stall_minutes = 45\nreview.max_rounds = 7\n",
             None,
         );
+        assert!(
+            s.queue_config_sync("acme/workspace", "main", &sha('b'), NOW)
+                .await
+                .unwrap()
+        );
         assert_eq!(svc.sync().await.unwrap().outcome, "unchanged");
 
         // A malformed file is refused whole; the last good layer stays.
@@ -563,6 +586,11 @@ store_matrix!(
             "version = 1\n[settings]\nwork.stall_minutes = \"x\"\n",
             None,
         );
+        assert!(
+            s.queue_config_sync("acme/workspace", "main", &sha('c'), NOW)
+                .await
+                .unwrap()
+        );
         let out = svc.sync().await.unwrap();
         assert_eq!(out.outcome, "refused");
         assert!(!out.errors.is_empty());
@@ -571,6 +599,7 @@ store_matrix!(
         assert!(b.last_error.is_some());
         assert_eq!(svc.status().await.unwrap().live_commit, Some(sha('a')));
         assert_eq!(effective(s, "work.stall_minutes").await.0, json!(45));
+        clock.advance(Duration::seconds(5));
 
         // A bad registry index beside a good axle.toml refuses the commit too.
         push(
@@ -579,10 +608,16 @@ store_matrix!(
             "version = 1\n[settings]\nwork.stall_minutes = 50\n",
             Some("version = 2\n"),
         );
+        assert!(
+            s.queue_config_sync("acme/workspace", "main", &sha('d'), NOW)
+                .await
+                .unwrap()
+        );
         let out = svc.sync().await.unwrap();
         assert_eq!(out.outcome, "refused");
         assert!(out.errors[0].starts_with("axle-registry.toml: "), "{out:?}");
         assert_eq!(effective(s, "work.stall_minutes").await.0, json!(45));
+        clock.advance(Duration::seconds(5));
 
         // A pushed commit is read by the next tick, and leaves the queue.
         push(

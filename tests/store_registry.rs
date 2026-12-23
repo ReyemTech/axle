@@ -834,21 +834,23 @@ store_matrix!(
         let mut done = sink_settle(project, registry, "a", row.lease_token.unwrap());
         done.name = "acme.other".into();
         done.cursor_seq = 44;
-        done.delivered_at = Some(SINK_T0);
+        done.delivered_at = Some(at(1));
+        done.now = at(10);
         assert!(store.settle_event_sink(&done).await.unwrap());
         // An existing row keeps its cursor and its cutoff: the start applies only to a new
         // sink, not to a later approval ("Approve again").
         let row = store
             .claim_event_sink(&EventSinkClaim {
+                name: "acme.other".into(),
                 start_after: at(30),
-                ..sink_claim(project, registry, "b", SINK_T0)
+                ..sink_claim(project, registry, "b", at(30))
             })
             .await
             .unwrap()
             .unwrap();
         assert_eq!(row.cursor_seq, 44);
-        assert_eq!(row.start_after, Some(SINK_T0));
-        assert_eq!(row.last_delivered_at, Some(SINK_T0));
+        assert_eq!(row.start_after, Some(at(10)));
+        assert_eq!(row.last_delivered_at, Some(at(1)));
         let listed = store.event_sinks().await.unwrap();
         assert_eq!(listed.len(), 2);
         assert_eq!(listed[0].name, "acme.hook");

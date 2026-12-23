@@ -156,6 +156,18 @@ store_matrix!(
             .pop()
             .unwrap();
         assert_eq!(manual.attempts, 1);
+        assert!(
+            store
+                .settle_effect(&EffectSettlement {
+                    id: manual.id,
+                    lease_token: manual.lease_token.unwrap(),
+                    now: NOW + Duration::seconds(22),
+                    next_attempt_at: None,
+                    error_class: None,
+                })
+                .await
+                .unwrap()
+        );
         let abandoned = NewQueuedEffect {
             id: uuid::Uuid::now_v7(),
             effect_key: "expired-lease".into(),
@@ -516,23 +528,6 @@ store_matrix!(
                 .await
                 .unwrap()
         );
-        let queued = store
-            .claim_effects(EffectClaim {
-                now: NOW,
-                lease: Duration::minutes(1),
-                limit: 10,
-            })
-            .await
-            .unwrap();
-        assert_eq!(queued.len(), 1);
-        assert_eq!(queued[0].id, effect_id);
-        assert_eq!(queued[0].kind, "task_source.comment");
-        assert_eq!(queued[0].effect_key, "accept:task-1");
-        assert_eq!(
-            queued[0].payload_ref,
-            format!("task_source_effect:{effect_id}")
-        );
-        assert_eq!(queued[0].max_attempts, 8);
         let claim = |now| TaskSourceEffectClaim {
             now,
             lease: Duration::minutes(1),

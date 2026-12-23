@@ -54,10 +54,10 @@ pub struct PurgeProgress {
     pub done: bool,
 }
 
-/// The order a purge empties the 98 scoped tables in: every table comes before the tables
+/// The order a purge empties the 99 scoped tables in: every table comes before the tables
 /// it references (read from the foreign-key graph; `tests/pg_rls.rs` pins it), so no
 /// delete waits on a child row or fires an `ON DELETE` action.
-pub const PURGE_ORDER: [&str; 98] = [
+pub const PURGE_ORDER: [&str; 99] = [
     // Derived rollups and snapshots: they reference nothing and nothing references them.
     "autonomy_snapshots",
     "rollup_state",
@@ -75,6 +75,7 @@ pub const PURGE_ORDER: [&str; 98] = [
     "agent_cursors",
     "delegations",
     "dependency_notices",
+    "effects_queue",
     "delivery_hooks",
     "delivery_signals",
     "delivery_versions",

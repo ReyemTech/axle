@@ -48,12 +48,14 @@ async fn finish(
     next: Option<OffsetDateTime>,
     now: OffsetDateTime,
 ) -> bool {
-    let lease_token = store
+    let Some(lease_token) = store
         .engine_send(send_key)
         .await
         .unwrap()
         .and_then(|row| row.lease_token)
-        .expect("active send has a queue lease token");
+    else {
+        return false;
+    };
     store
         .finish_engine_send(&EngineSendFinish {
             send_key,

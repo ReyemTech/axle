@@ -227,7 +227,7 @@ async fn engine_tabs_mark_the_current_one() {
         assert_eq!(page.status, StatusCode::OK, "{path}");
         assert_eq!(
             select_texts(&page, "nav[aria-label='Engine views'] a"),
-            ["Health", "Activity", "Registry"]
+            ["Health", "Activity", "Registry", "Effects"]
         );
         assert_eq!(
             select_texts(
