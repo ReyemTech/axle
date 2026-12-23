@@ -10,7 +10,6 @@ use super::SessionCtx;
 use super::components::{Nav, Shell};
 use super::views::{UiError, UiResult, html};
 use crate::http::AppState;
-use crate::service::effects::EffectsService;
 use crate::store::{ExtensionAuditWrite, QueuedEffect};
 
 #[derive(Template)]
@@ -27,6 +26,7 @@ struct EffectRow {
     kind: String,
     key: String,
     state: String,
+    dead: bool,
     attempts: i64,
     max_attempts: i64,
     next: String,
@@ -42,6 +42,7 @@ impl From<QueuedEffect> for EffectRow {
             kind: effect.kind,
             key: effect.effect_key,
             state: effect.state.clone(),
+            dead: effect.state == "dead",
             attempts: effect.attempts,
             max_attempts: effect.max_attempts,
             next: effect.next_attempt_at.to_string(),
@@ -79,24 +80,27 @@ pub async fn retry_dead(
 ) -> UiResult<Response> {
     let id = Uuid::parse_str(&id).map_err(|_| UiError::NotFound("No such effect."))?;
     let now = state.clock.now();
-    let effects = EffectsService::new(state.store.clone());
-    if !effects.retry_dead(id, now).await? {
+    if !state
+        .store
+        .retry_dead_effect_audited(
+            id,
+            now,
+            &ExtensionAuditWrite {
+                id: Uuid::now_v7(),
+                project_id: session.scope.map(|project| project.as_uuid()),
+                registry_id: None,
+                extension_name: None,
+                action: "effect_retry".into(),
+                outcome: Some("requeued".into()),
+                actor: Some("owner".into()),
+                created_at: now,
+            },
+        )
+        .await?
+    {
         return Err(UiError::Conflict(
             "This effect is no longer dead. Refresh the list before retrying it.".into(),
         ));
     }
-    state
-        .store
-        .append_extension_audit(&ExtensionAuditWrite {
-            id: Uuid::now_v7(),
-            project_id: session.scope.map(|project| project.as_uuid()),
-            registry_id: None,
-            extension_name: None,
-            action: "effect_retry".into(),
-            outcome: Some("requeued".into()),
-            actor: Some("owner".into()),
-            created_at: now,
-        })
-        .await?;
     Ok(Redirect::to("/ui/effects").into_response())
 }

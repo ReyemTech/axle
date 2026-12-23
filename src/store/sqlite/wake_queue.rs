@@ -466,7 +466,10 @@ impl SqliteStore {
                              WHERE scope_id = ?1 AND receiver_id IS NOT NULL
                                AND (receiver_until IS NULL OR receiver_until <= ?2))
                  OR EXISTS (SELECT 1 FROM sessions WHERE scope_id = ?1 AND wake_until <= ?2)
-                 OR EXISTS (SELECT 1 FROM pending_wakes WHERE scope_id = ?1)
+                 OR EXISTS (SELECT 1 FROM pending_wakes p WHERE p.scope_id = ?1
+                             AND NOT EXISTS (SELECT 1 FROM effects_queue q
+                                              WHERE q.scope_id=p.scope_id AND q.id=p.effect_id
+                                                AND q.kind='pending_wake' AND q.state='dead'))
                  OR EXISTS (SELECT 1 FROM tasks
                              WHERE scope_id = ?1 AND sanctioned = 1
                                AND (status = 'open'
@@ -739,7 +742,7 @@ impl SqliteStore {
                 task: opt_uuid(row, "task_id")?,
                 trigger: parse_text(row.try_get("trigger")?)?,
                 from: opt_uuid(row, "from_agent_id")?,
-                at: ts::dec(row.try_get("at")?)?,
+                at: ts::dec(&row.try_get::<String, _>("at")?)?,
             })
         })
         .collect()

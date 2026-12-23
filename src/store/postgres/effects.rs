@@ -92,6 +92,23 @@ impl PostgresStore {
         Ok(n == 1)
     }
 
+    pub(super) async fn retry_dead_effect_audited(
+        &self,
+        id: uuid::Uuid,
+        now: time::OffsetDateTime,
+        audit: &crate::store::ExtensionAuditWrite,
+    ) -> StoreResult<bool> {
+        let mut tx = begin(&self.db).await?;
+        let n = sqlx::query("UPDATE effects_queue q SET state='pending',attempts=0,next_attempt_at=$2,last_error_class=NULL,lease_token=NULL,lease_until=NULL,updated_at=$2 WHERE q.scope_id=axl_current_scope() AND q.id=$1 AND q.state='dead' AND q.kind<>'event_sink' AND NOT (q.kind='engine_send' AND EXISTS (SELECT 1 FROM engine_sends s WHERE s.scope_id=q.scope_id AND s.send_key=q.effect_key AND s.rule='manual'))")
+            .bind(id).bind(now).execute(&mut *tx).await?.rows_affected();
+        if n == 1 {
+            sqlx::query("INSERT INTO extension_audit(scope_id,id,project_id,registry_id,extension_name,action,outcome,actor,created_at) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$8)")
+                .bind(audit.id).bind(audit.project_id).bind(audit.registry_id).bind(&audit.extension_name).bind(&audit.action).bind(&audit.outcome).bind(&audit.actor).bind(audit.created_at).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(n == 1)
+    }
+
     pub(super) async fn list_stuck_effects(
         &self,
         query: crate::store::StuckEffectsQuery,

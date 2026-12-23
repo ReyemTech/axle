@@ -10,7 +10,6 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::{AppState, admin::Owner};
-use crate::service::effects::EffectsService;
 use crate::store::{ExtensionAuditWrite, QueuedEffect};
 
 pub(super) fn routes() -> Router<AppState> {
@@ -68,29 +67,25 @@ async fn retry(
         return super::ApiError::new(StatusCode::NOT_FOUND, "no such effect").into_response();
     };
     let now = state.clock.now();
-    match EffectsService::new(state.store.clone())
-        .retry_dead(id, now)
+    match state
+        .store
+        .retry_dead_effect_audited(
+            id,
+            now,
+            &ExtensionAuditWrite {
+                id: Uuid::now_v7(),
+                project_id: None,
+                registry_id: None,
+                extension_name: None,
+                action: "effect_retry".into(),
+                outcome: Some("requeued".into()),
+                actor: Some("owner".into()),
+                created_at: now,
+            },
+        )
         .await
     {
-        Ok(true) => {
-            if let Err(error) = state
-                .store
-                .append_extension_audit(&ExtensionAuditWrite {
-                    id: Uuid::now_v7(),
-                    project_id: None,
-                    registry_id: None,
-                    extension_name: None,
-                    action: "effect_retry".into(),
-                    outcome: Some("requeued".into()),
-                    actor: Some("owner".into()),
-                    created_at: now,
-                })
-                .await
-            {
-                return super::ApiError::internal(error).into_response();
-            }
-            Json(json!({ "requeued": true })).into_response()
-        }
+        Ok(true) => Json(json!({ "requeued": true })).into_response(),
         Ok(false) => super::ApiError::new(
             StatusCode::CONFLICT,
             "effect is not dead or was already retried",

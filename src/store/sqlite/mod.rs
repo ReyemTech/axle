@@ -17,19 +17,20 @@ use super::scopes::DEFAULT_SCOPE_NAME;
 use super::{
     AddProjectsRequest, AttemptQuery, CapabilityProfile, CiWrite, CiWritten, ClaimAttempt,
     ClaimRequest, Claimable, Claimant, CompleteRequest, Completed, ConfigBlobWrite, ConfigSnapshot,
-    ConfigSnapshotWrite, ConversationItem, DeliveryHook, EditRequest, EventSink, EventSinkClaim,
-    EventSinkSettle, ExtensionApproval, ExtensionApprovalWrite, ExtensionAudit,
+    ConfigSnapshotWrite, ConversationItem, DeliveryHook, EditRequest, EffectClaim, EventSink,
+    EventSinkClaim, EventSinkSettle, ExtensionApproval, ExtensionApprovalWrite, ExtensionAudit,
     ExtensionAuditWrite, ExtensionConfigReviewWrite, ExtensionRegistry, ExtensionRegistryWrite,
     InFlight, InboxFilter, InsertParentRequest, LinkOutcome, LinkPrRequest, LinkedTransition,
     MessageReceipt, MoveRequest, Moved, NewEnrollment, NewToken, OutboxCursor, OutboxRow,
-    PackSetting, ParentInserted, PendingChange, PendingChangeWrite, PollOutcome, PrSnapshot,
-    Priced, Pricer, PriorityOutcome, PriorityRequest, ProjectActivity, ProjectsAdded, PushWrite,
-    RankWrite, Recipient, RegistryConfigReviewWrite, RelateRequest, Related, RepriceRow,
-    RequestAdmission, RequestInsert, RequirementsOutcome, RequirementsRequest, Reservation,
-    ReviewMarkWrite, ReviewWrite, ReviseTaskEstimateRequest, SignalInsert, SnapshotFileWrite,
-    StageMove, StageMoved, StagesApplied, Store, StoreResult, StoredUsage, TaskFilter, TaskInsert,
-    TaskPush, TransitionRequest, Transitioned, UnblockRule, UsageBatch, UsageFilter, UsageGroup,
-    UsageRow, UsageWritten, WorkspaceWrite,
+    PackSetting, ParentInserted, PendingChange, PendingChangeWrite, PendingWakeEffect,
+    PendingWakeEffectSettlement, PollOutcome, PrSnapshot, Priced, Pricer, PriorityOutcome,
+    PriorityRequest, ProjectActivity, ProjectsAdded, PushWrite, RankWrite, Recipient,
+    RegistryConfigReviewWrite, RelateRequest, Related, RepriceRow, RequestAdmission, RequestInsert,
+    RequirementsOutcome, RequirementsRequest, Reservation, ReviewMarkWrite, ReviewWrite,
+    ReviseTaskEstimateRequest, SignalInsert, SnapshotFileWrite, StageMove, StageMoved,
+    StagesApplied, Store, StoreResult, StoredUsage, TaskFilter, TaskInsert, TaskPush,
+    TransitionRequest, Transitioned, UnblockRule, UsageBatch, UsageFilter, UsageGroup, UsageRow,
+    UsageWritten, WorkspaceWrite,
 };
 use super::{AgentMatch, ForgeRepoSync, ForgeRepoSyncOutcome, OptionSearch, TaskMatch};
 use super::{ClaimReceiver, Cover, ReceiverClaim, ReceiverLease};
@@ -500,6 +501,14 @@ impl Store for SqliteStore {
     }
     async fn retry_dead_effect(&self, id: uuid::Uuid, now: OffsetDateTime) -> StoreResult<bool> {
         SqliteStore::retry_dead_effect(self, id, now).await
+    }
+    async fn retry_dead_effect_audited(
+        &self,
+        id: uuid::Uuid,
+        now: OffsetDateTime,
+        audit: &super::ExtensionAuditWrite,
+    ) -> StoreResult<bool> {
+        SqliteStore::retry_dead_effect_audited(self, id, now, audit).await
     }
     async fn list_stuck_effects(
         &self,

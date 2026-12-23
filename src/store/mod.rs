@@ -437,6 +437,13 @@ pub trait Store: Send + Sync {
     async fn renew_effect(&self, renewal: EffectRenewal) -> StoreResult<bool>;
     /// Reopens a dead row for an authorized, audited manual retry.
     async fn retry_dead_effect(&self, id: uuid::Uuid, now: OffsetDateTime) -> StoreResult<bool>;
+    /// Reopens a dead row and records its owner retry audit in the same transaction.
+    async fn retry_dead_effect_audited(
+        &self,
+        id: uuid::Uuid,
+        now: OffsetDateTime,
+        audit: &ExtensionAuditWrite,
+    ) -> StoreResult<bool>;
     /// Lists dead rows and effects whose retry or lease is due for attention.
     async fn list_stuck_effects(&self, query: StuckEffectsQuery) -> StoreResult<Vec<QueuedEffect>>;
     /// The newest task, message or linked pull-request snapshot timestamp for each project.

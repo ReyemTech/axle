@@ -689,6 +689,18 @@ impl Store for MeteredStore {
         self.timed("retry_dead_effect", self.inner.retry_dead_effect(id, now))
             .await
     }
+    async fn retry_dead_effect_audited(
+        &self,
+        id: uuid::Uuid,
+        now: OffsetDateTime,
+        audit: &ExtensionAuditWrite,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "retry_dead_effect_audited",
+            self.inner.retry_dead_effect_audited(id, now, audit),
+        )
+        .await
+    }
     async fn list_stuck_effects(&self, query: StuckEffectsQuery) -> StoreResult<Vec<QueuedEffect>> {
         self.timed("list_stuck_effects", self.inner.list_stuck_effects(query))
             .await

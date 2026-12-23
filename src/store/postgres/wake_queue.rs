@@ -391,7 +391,10 @@ impl PostgresStore {
                              WHERE receiver_id IS NOT NULL
                                AND (receiver_until IS NULL OR receiver_until <= $1))
                  OR EXISTS (SELECT 1 FROM sessions WHERE wake_until <= $1)
-                 OR EXISTS (SELECT 1 FROM pending_wakes)
+                 OR EXISTS (SELECT 1 FROM pending_wakes p
+                             WHERE NOT EXISTS (SELECT 1 FROM effects_queue q
+                                                WHERE q.scope_id=p.scope_id AND q.id=p.effect_id
+                                                  AND q.kind='pending_wake' AND q.state='dead'))
                  OR EXISTS (SELECT 1 FROM tasks
                              WHERE sanctioned
                                AND (status = 'open'
