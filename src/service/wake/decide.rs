@@ -117,7 +117,9 @@ pub fn decide(intent: Intent, snapshot: Snapshot) -> Decision {
             reason: "wake-ups paused",
         };
     }
-    if snapshot.quiet || snapshot.quiet_until.is_some_and(|at| snapshot.now < at) {
+    if intent.trigger != WakeTrigger::HandoffContinue
+        && (snapshot.quiet || snapshot.quiet_until.is_some_and(|at| snapshot.now < at))
+    {
         return Decision::Hold {
             until: snapshot.quiet_until,
             reason: "quiet hours",
@@ -348,6 +350,28 @@ mod tests {
             decide(intent, quiet),
             Decision::Drop {
                 reason: "autonomy off"
+            }
+        );
+    }
+
+    #[test]
+    fn handoff_continue_bypasses_quiet_hours_but_not_pause() {
+        let intent = Intent {
+            trigger: WakeTrigger::HandoffContinue,
+            origin: Origin::System,
+            expires_at: None,
+        };
+        let mut quiet = snap();
+        quiet.quiet = true;
+        assert_eq!(decide(intent, quiet), Decision::Send);
+
+        let mut paused = snap();
+        paused.wake_paused = true;
+        assert_eq!(
+            decide(intent, paused),
+            Decision::Hold {
+                until: None,
+                reason: "wake-ups paused"
             }
         );
     }

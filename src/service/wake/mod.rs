@@ -551,7 +551,10 @@ impl WakeService {
                     }
                     decide::Decision::Hold { reason, .. } => {
                         if let Some(task) = task.filter(|task| intent.task == Some(task.id)) {
-                            if matches!(
+                            if intent.trigger == WakeTrigger::HandoffContinue {
+                                // The handoff ticker retries continue prompts until one is
+                                // sent or explicitly skipped, so holds leave no log row.
+                            } else if matches!(
                                 intent.trigger,
                                 WakeTrigger::AutonomyResume | WakeTrigger::HandoffCompose
                             ) {
@@ -568,6 +571,8 @@ impl WakeService {
                                 )
                                 .await?;
                             }
+                        } else if intent.trigger == WakeTrigger::HandoffContinue {
+                            // Leave retryable continue prompts out of retained wake history.
                         } else if matches!(intent.trigger, WakeTrigger::HandoffCompose) {
                             self.log_held_intent(&intent, Some(session), requester, reason)
                                 .await?;
@@ -750,7 +755,10 @@ impl WakeService {
                     }
                     decide::Decision::Hold { reason, .. } => {
                         if let Some(task) = task.filter(|task| intent.task == Some(task.id)) {
-                            if matches!(
+                            if intent.trigger == WakeTrigger::HandoffContinue {
+                                // The handoff ticker retries continue prompts until one is
+                                // sent or explicitly skipped, so holds leave no log row.
+                            } else if matches!(
                                 intent.trigger,
                                 WakeTrigger::AutonomyResume | WakeTrigger::HandoffCompose
                             ) {
@@ -767,6 +775,8 @@ impl WakeService {
                                 )
                                 .await?;
                             }
+                        } else if intent.trigger == WakeTrigger::HandoffContinue {
+                            // Leave retryable continue prompts out of retained wake history.
                         } else if matches!(intent.trigger, WakeTrigger::HandoffCompose) {
                             self.log_held_intent(&intent, Some(session), from, reason)
                                 .await?;
@@ -1003,6 +1013,7 @@ impl WakeService {
         routed_opts.idle_before = intent.idle_before;
         let opts = &routed_opts;
         let trigger = intent.trigger;
+        let autonomy_origin = intent.origin == decide::Origin::Autonomy;
         // Exclusions compare survivors: the requester may be an agent a merge folded away.
         let requester = match requester {
             Some(a) => Some(survivor(&*self.store, a).await?),
@@ -1046,7 +1057,7 @@ impl WakeService {
         };
         let autonomy_off = self.autonomy_off(Some(task.project_id), trigger).await?;
         let decision = decide::decide_intent(
-            intent,
+            intent.clone(),
             decide::Snapshot {
                 now,
                 wake_paused,
@@ -1144,29 +1155,120 @@ impl WakeService {
         }
         let ids: Vec<SessionId> = candidates.iter().map(|(_, s)| s.id).collect();
         let caps = self.caps_of(&ids, Some(task.id), now).await?;
+        let candidate_policy = if autonomy_origin && !candidates.is_empty() {
+            // Re-read the shared gates once after candidate selection/cap reads. This closes
+            // the window where a delegation starts after the task-level decision without
+            // querying the project settings and delegation table once per candidate.
+            let effective =
+                crate::service::settings::effective(&*self.store, Some(task.project_id)).await?;
+            let quiet_hours = effective.quiet_hours();
+            let quiet = !quiet_hours.ranges.is_empty()
+                && quiet_hours.quiet_at(self.clock.local_now().time());
+            let autonomy_off = crate::service::autonomy::Mode::parse(effective.autonomy().mode)
+                == crate::service::autonomy::Mode::Off;
+            let wake_paused = self.store.server_settings().await?.wake_paused;
+            let decision_now = self.clock.now();
+            let open_delegations = self.store.open_delegations(decision_now).await?;
+            Some((
+                decision_now,
+                wake_paused,
+                autonomy_off,
+                quiet,
+                open_delegations,
+            ))
+        } else {
+            None
+        };
         for (agent, session) in candidates {
             let c = caps.get(&session.id);
-            let reason = if !human_trigger(trigger) {
-                cap_hold_of(c, true, trigger).map(|_| "session_cap")
+            if autonomy_origin {
+                let cap_reason = cap_hold_of(c, true, trigger);
+                let (decision_now, wake_paused, autonomy_off, quiet, delegations) =
+                    candidate_policy
+                        .as_ref()
+                        .expect("autonomy candidate policy was captured");
+                let has_open_delegation = delegations
+                    .iter()
+                    .any(|delegation| delegation.session_id == session.id);
+                let decision = decide::decide_intent(
+                    intent.clone(),
+                    decide::Snapshot {
+                        now: *decision_now,
+                        wake_paused: *wake_paused,
+                        autonomy_off: *autonomy_off,
+                        session_has_open_delegation: has_open_delegation,
+                        quiet_until: None,
+                        quiet: *quiet,
+                        session_cap_reached: cap_reason.is_some(),
+                        session_cap_reason: cap_reason,
+                        claimable_work: true,
+                    },
+                );
+                match decision {
+                    decide::Decision::Send => {
+                        if c.is_some_and(|c| c.task_gave_up > 0) {
+                            self.log(Attempt {
+                                trigger,
+                                task: Some(task.id),
+                                session: Some(session.id),
+                                from: requester,
+                                outcome: WakeOutcome::Skipped,
+                                detail: Some("task_gave_up".into()),
+                                at: now,
+                            })
+                            .await?;
+                            continue;
+                        }
+                    }
+                    decide::Decision::Hold { reason, .. }
+                        if cap_reason.is_some_and(|cap_reason| cap_reason == reason) =>
+                    {
+                        self.log(Attempt {
+                            trigger,
+                            task: Some(task.id),
+                            session: Some(session.id),
+                            from: requester,
+                            outcome: WakeOutcome::Skipped,
+                            detail: Some("session_cap".into()),
+                            at: *decision_now,
+                        })
+                        .await?;
+                        continue;
+                    }
+                    decide::Decision::Hold { reason, .. } => {
+                        self.log_held_intent(&intent, Some(session.id), requester, reason)
+                            .await?;
+                        continue;
+                    }
+                    decide::Decision::Drop { reason } => {
+                        self.log_dropped_intent(&intent, Some(session.id), requester, reason)
+                            .await?;
+                        continue;
+                    }
+                }
             } else {
-                None
-            }
-            .or_else(|| {
-                c.is_some_and(|c| c.task_gave_up > 0)
-                    .then_some("task_gave_up")
-            });
-            if let Some(reason) = reason {
-                self.log(Attempt {
-                    trigger,
-                    task: Some(task.id),
-                    session: Some(session.id),
-                    from: requester,
-                    outcome: WakeOutcome::Skipped,
-                    detail: Some(reason.into()),
-                    at: now,
-                })
-                .await?;
-                continue;
+                let reason = if !human_trigger(trigger) {
+                    cap_hold_of(c, true, trigger).map(|_| "session_cap")
+                } else {
+                    None
+                }
+                .or_else(|| {
+                    c.is_some_and(|c| c.task_gave_up > 0)
+                        .then_some("task_gave_up")
+                });
+                if let Some(reason) = reason {
+                    self.log(Attempt {
+                        trigger,
+                        task: Some(task.id),
+                        session: Some(session.id),
+                        from: requester,
+                        outcome: WakeOutcome::Skipped,
+                        detail: Some(reason.into()),
+                        at: now,
+                    })
+                    .await?;
+                    continue;
+                }
             }
             let reservation = Reservation {
                 idle_before,

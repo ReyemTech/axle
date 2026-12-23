@@ -408,12 +408,50 @@ async fn held_handoff_continue_does_not_add_retained_history() {
             .unwrap(),
         None
     );
+    let attempts = env
+        .wake
+        .explain(None, Some(session.session.id), 10)
+        .await
+        .unwrap();
     assert!(
+        attempts.is_empty(),
+        "unexpected retained attempts: {attempts:?}"
+    );
+}
+
+#[tokio::test]
+async fn handoff_continue_sends_during_quiet_hours() {
+    let env = Env::new().await;
+    let session = env.session("handoff-continue-quiet").await;
+    env.idle(&session).await;
+    settings::set(
+        &*env.store,
+        env.now(),
+        SettingScope::Project(session.agent.project_id.unwrap()),
+        "work.quiet_hours",
+        &serde_json::json!({
+            "ranges": [{"start": "00:00", "end": "23:59"}],
+            "human_mail_only": false
+        }),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
         env.wake
-            .explain(None, Some(session.session.id), 10)
+            .wake_handoff(
+                session.session.id,
+                WakeTrigger::HandoffContinue,
+                "continue from handoff".into(),
+            )
             .await
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+        Some(session.session.id)
+    );
+    assert_eq!(
+        env.attempts(WakeOutcome::Sent, Some(session.session.id))
+            .await,
+        1
     );
 }
 

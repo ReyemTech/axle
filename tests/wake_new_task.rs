@@ -20,7 +20,7 @@ use axle::service::tasks::{
     Caller, ClaimOutcome, Completion, FollowUp, FollowUpOutcome, NewRequest, NewTask, TaskService,
 };
 use axle::service::wake::WakeService;
-use axle::store::{AttemptQuery, PendingWake, Store};
+use axle::store::{AttemptQuery, DelegationDispatch, PendingWake, Store};
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
 use tokio::sync::broadcast;
@@ -2344,6 +2344,71 @@ store_matrix!(
             })
             .await;
         assert_eq!(sent, 1, "one first wake inside the window");
+    }
+);
+
+store_matrix!(
+    autonomy_task_route_rechecks_delegation_before_reserving,
+    |store: Arc<dyn Store>| async move {
+        let pausing = common::pausing_store::PausingStore::new(store);
+        let mut env = Env::new(pausing.clone());
+        let worker = env.session_of(PA, "worker").await;
+        env.idle(&worker).await;
+        env.setting(PA, "work.wake_on_new_task", serde_json::json!(false))
+            .await;
+        env.setting(PA, "work.autonomy", serde_json::json!("pickup"))
+            .await;
+        let task = env.human_task(PA, "pick up after delegation opens").await;
+
+        // Candidate selection and the first task-level policy check have completed when
+        // the router reaches wake_caps. Open the delegation before its per-session gate.
+        let mut paused = pausing.pause_at("wake_caps");
+        let wake = env.wake.clone();
+        let routed_task = task.clone();
+        let route = tokio::spawn(async move {
+            wake.route(&routed_task, WakeTrigger::AutonomyPickup, None)
+                .await
+        });
+        paused.reached().await;
+        env.store
+            .record_delegation(&DelegationDispatch {
+                session: worker.session.id,
+                agent: worker.agent.id,
+                project: worker.agent.project_id,
+                call_id: Some("background-build"),
+                description: "build the task while the parent reviews output",
+                brief: "run the build and report its result",
+                model: None,
+                subagent_type: Some("general-purpose"),
+                isolation: None,
+                task_hints: &[],
+                launch: None,
+                now: env.now(),
+            })
+            .await
+            .unwrap();
+        paused.resume();
+
+        assert_eq!(
+            route.await.unwrap().unwrap(),
+            axle::service::wake::RouteOutcome::Queued
+        );
+        assert_eq!(env.woken(&worker, WakeTrigger::AutonomyPickup).await, 0);
+        assert_eq!(reserved(&env, &worker).await, None);
+        assert_eq!(pausing.calls("reserve_session"), 0);
+        assert_eq!(pausing.calls("open_delegations"), 1);
+        assert_eq!(
+            env.count(Count {
+                outcome: Some(WakeOutcome::Held),
+                session: Some(worker.session.id),
+                task: Some(task.id),
+                trigger: Some(WakeTrigger::AutonomyPickup),
+                ..Count::default()
+            })
+            .await,
+            1
+        );
+        assert!(env.wakes(worker.session.id).is_empty());
     }
 );
 
