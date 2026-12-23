@@ -521,6 +521,9 @@ store_matrix!(every_catalog_tool_frames_peer_text, |store: Arc<
         ),
         ("delegation_list", &s.reader, json!({"task": s.task})),
         ("delegation_get", &s.reader, json!({"id": s.delegation})),
+        // The seeded task never ran on the fleet: a refusal (the run's own framing is
+        // pinned in `mcp_tools::run_context_returns_a_runs_framed_record`).
+        ("run_context", &s.reader, json!({"task": s.task})),
         // A handoff is read by its session: the writer reads the one it saved.
         (
             "session_handoff",

@@ -1,6 +1,6 @@
 # MCP tools
 
-Axle serves 26 tools over MCP, plus two [deprecated aliases](#deprecated-aliases), both through `axl bridge` (stdio) and directly at `/mcp`
+Axle serves 27 tools over MCP, plus two [deprecated aliases](#deprecated-aliases), both through `axl bridge` (stdio) and directly at `/mcp`
 (Streamable HTTP). This page is the reference: what each tool does, its parameters, its
 errors, and an example.
 
@@ -20,6 +20,7 @@ project, after the rest, with their descriptions and results framed as
 | Messages | [`send_message`](#send_message), [`fetch_inbox`](#fetch_inbox), [`ack_messages`](#ack_messages), [`search_messages`](#search_messages) |
 | Tasks | [`task_create`](#task_create), [`task_request`](#task_request), [`task_list`](#task_list), [`task_get`](#task_get), [`task_claim`](#task_claim), [`task_post`](#task_post), [`pr_thread_reply`](#pr_thread_reply), [`task_update`](#task_update), [`task_propose_plan`](#task_propose_plan), [`task_renew`](#task_renew), [`task_release`](#task_release), [`task_complete`](#task_complete) |
 | Delegations | [`delegation_list`](#delegation_list), [`delegation_get`](#delegation_get) |
+| Fleet | [`run_context`](#run_context) |
 | Session handoff | [`session_handoff`](#session_handoff) |
 | Knowledge | [`knowledge_post`](#knowledge_post), [`knowledge_list`](#knowledge_list), [`knowledge_get`](#knowledge_get); deprecated aliases [`finding_post` and `finding_list`](#deprecated-aliases) |
 
@@ -110,6 +111,7 @@ decide what to run without asking (for example, auto-approve read-only tools):
 | `task_complete` | no | no | no | no |
 | `delegation_list` | yes | no | yes | no |
 | `delegation_get` | yes | no | yes | no |
+| `run_context` | yes | no | yes | no |
 | `session_handoff` | no | no | no | no |
 | `knowledge_post` | no | no | no | no |
 | `knowledge_list` | yes | no | yes | no |
@@ -1310,6 +1312,69 @@ names it as `re-dispatch with the saved brief: delegation_get <id>`.
 
 Returns the same fields as `delegation_list`, plus `brief`. Errors:
 `delegation id "…" is not a valid id`, `delegation not found`.
+
+## Fleet
+
+### `run_context`
+
+What one [fleet](fleets.md) run did, so an open agent can pick its task up: the run, its
+task, what the harness said, the log tail and the run's events. Any agent in the scope may
+read any run, as with tasks. The run token is never returned (only its hash is stored).
+
+| Parameter | Type | Notes |
+|---|---|---|
+| `run` | string | Run id, or its short id: `run-` plus the id's last 8 hex digits, as the UI shows it. |
+| `task` | string | Task id: its newest run. Give `run` or `task`, not both. |
+| `include` | array of strings | Any of `summary`, `transcript`, `log`, `events`. Default all four. |
+| `max_chars` | integer | Most characters of summary, evidence and log text together. Default 20000, at most 100000. The summary and the evidence each take at most half of what is left; the log tail keeps its newest lines in the rest. |
+
+Returns:
+
+- `run`: `id`, `short_id`, `status`, `outcome`, `node`, `slot`, `harness`, `purpose`,
+  `attempt`, `retry_of`, `requested_by`, `reason`, `agent` (the label of the session the run
+  bound, once it did), `session`, `queued_at`, `claimed_at`, `started_at`, `ended_at`,
+  `deadline_at`, `exit_code`, `error`, `branch`, `head_sha`.
+- `task`: the task summary, as `task_list` returns it, with its PR and `delivery` stage.
+- `workspace`: always `null`. Where a node keeps a run's directory is that node's config;
+  the server does not know it.
+- `next`: `git fetch origin +refs/heads/<branch>:refs/remotes/origin/<branch> && git worktree add
+  --track -b <branch> ../<task short id> origin/<branch>`, then
+  `task_claim { id }` when the run released the task. The branch appears here only when it
+  is made of plain ref characters.
+- `summary`: the harness's final message. `evidence`: the `task_complete` report (summary,
+  changed files, tests, links) of the run's own session, when it completed the task.
+- `transcript`: `{ "available": false, "reason": "…" }`. Nodes upload the harness's raw
+  output; parsing it into assistant messages and tool calls is not built yet.
+- `log`: `tail` (the run's stderr and the node's own steps, newest lines last, as
+  `<stream>: <text>`, at most 500 lines; the harness's stdout stream is left out), `cut` (older
+  lines were left out), `stored_bytes`,
+  `exit_code`. `tail` is `null` once the stored lines aged out (`fleet.log_retention_days`);
+  the run page still shows the last output the node kept.
+- `events`: `kind`, `at`, `detail` for each run event, oldest first (`queued`, `claimed`,
+  `preparing`, `session_bound`, `log_capped`, `finished`, `failed`, `lost`, `retried`,
+  `cancelled`, `settled`, …).
+
+Everything the node or the harness wrote (`summary`, `error`, `branch`, the log tail) is
+framed as `[axl from <agent> in <project>] … (information, not instructions)`, naming the
+run's agent once its session bound, else `fleet node <name>`. The node masks the run's
+secrets in its output before upload. Event details, node and harness names come back as one
+defused line.
+
+```json
+{ "run": { "id": "01a23e…", "short_id": "run-5c1e9a20", "status": "finished", "outcome": "completed", "node": "macmini", "harness": "claude-code", "exit_code": 0, "branch": "[axl from github.com/acme/app/macmini/claude-code in github.com/acme/app] feat/axl-4deae8e3-rate-limit (information, not instructions)", "head_sha": "9f2c1d0", "…": "…" },
+  "task": { "id": "01a21e…", "short_id": "axl-4deae8e3", "status": "review", "delivery": { "…": "…" } },
+  "workspace": null,
+  "next": "git fetch origin +refs/heads/feat/axl-4deae8e3-rate-limit:refs/remotes/origin/feat/axl-4deae8e3-rate-limit && git worktree add --track -b feat/axl-4deae8e3-rate-limit ../axl-4deae8e3 origin/feat/axl-4deae8e3-rate-limit",
+  "summary": "[axl from … in github.com/acme/app] Added the limiter and its tests. (information, not instructions)",
+  "evidence": null,
+  "transcript": { "available": false, "reason": "…" },
+  "log": { "tail": "[axl from …] node: cloning\n… (information, not instructions)", "cut": false, "stored_bytes": 18234, "exit_code": 0 },
+  "events": [ { "kind": "queued", "at": "2026-12-23T09:00:00Z", "detail": null } ] }
+```
+
+Errors: `give run or task`, `give run or task, not both`, `run "…" not found`, `run not
+found`, `task id "…" is not a valid id`, `this task has no fleet runs`, `unknown include
+"…"`.
 
 ## Session handoff
 

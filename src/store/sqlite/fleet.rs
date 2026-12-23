@@ -11,7 +11,7 @@ use crate::store::{
     ClaimOffer, ExpiredRun, FleetNode, FleetRun, HarnessOffer, HeartbeatOutcome, HeartbeatReport,
     LogAppend, LogChunk, NewRun, NodeStatus, QueueRefusal, RUN_LEASE, RUN_TOKEN_GRACE, RunEvent,
     RunFilter, RunFinish, RunGithubToken, RunLogLine, RunOutcome, RunStatus, ScopeKeyKind,
-    StoreError, StoreResult, run_token_label,
+    StoreError, StoreResult, run_short_tail, run_token_label,
 };
 use crate::store::{LOG_TAIL_MAX, tail_of};
 
@@ -1091,6 +1091,52 @@ impl SqliteStore {
             })
         })
         .collect()
+    }
+
+    pub(super) async fn fleet_run_log_tail(
+        &self,
+        run: FleetRunId,
+        limit: u32,
+    ) -> StoreResult<Vec<RunLogLine>> {
+        let mut lines = sqlx::query(
+            "SELECT seq, at, stream, text FROM fleet_run_logs
+              WHERE scope_id = ?1 AND run_id = ?2 AND stream <> 'stdout'
+              ORDER BY seq DESC LIMIT ?3",
+        )
+        .bind(self.db.scope())
+        .bind(run.to_string())
+        .bind(i64::from(limit))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(|r| {
+            Ok(RunLogLine {
+                seq: r.try_get("seq")?,
+                at: ts::dec(r.try_get("at")?)?,
+                stream: r.try_get("stream")?,
+                text: r.try_get("text")?,
+            })
+        })
+        .collect::<StoreResult<Vec<_>>>()?;
+        lines.reverse();
+        Ok(lines)
+    }
+
+    pub(super) async fn fleet_run_by_short(&self, short: &str) -> StoreResult<Option<FleetRunId>> {
+        let Some(tail) = run_short_tail(short) else {
+            return Ok(None);
+        };
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM fleet_runs WHERE scope_id = ?1 AND lower(substr(id, -8)) = ?2 LIMIT 2",
+        )
+        .bind(self.db.scope())
+        .bind(tail)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        match ids.as_slice() {
+            [only] => Ok(Some(uuid_of(only)?)),
+            _ => Ok(None),
+        }
     }
 
     pub(super) async fn fleet_put_github_token(

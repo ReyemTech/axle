@@ -305,6 +305,13 @@ pub fn run_short(run: FleetRunId) -> String {
     format!("run-{}", &hex[hex.len() - 8..])
 }
 
+/// The 8 lowercase hex digits of a `run-xxxxxxxx` short id.
+pub fn run_short_tail(short: &str) -> Option<String> {
+    let lower = short.trim().to_ascii_lowercase();
+    let hex = lower.strip_prefix("run-")?;
+    (hex.len() == 8 && hex.chars().all(|c| c.is_ascii_hexdigit())).then(|| hex.to_string())
+}
+
 /// The label of a run token.
 pub fn run_token_label(run: FleetRunId) -> String {
     format!("fleet {}", run_short(run))

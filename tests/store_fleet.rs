@@ -1001,3 +1001,76 @@ store_matrix!(ended_runs_list_the_latest_ended_first, |store: Arc<
         .collect();
     assert_eq!(ended, [a.id, b.id], "the run queued first ended last");
 });
+
+store_matrix!(log_tail_skips_stdout_and_short_ids_resolve, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let creator = env.agent("mac").await;
+    let task = env.task(&creator, None).await;
+    env.queue(&task, "claude-code", 1).await;
+    let node = env.node("macmini", 1).await;
+    let (run, _) = env.claim(&node).await.unwrap();
+    let chunks = [
+        ("node", "cloning"),
+        ("stdout", "{\"type\":\"assistant\"}"),
+        ("stderr", "warn one"),
+        ("stdout", "{\"type\":\"result\"}"),
+        ("stderr", "warn two"),
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, (stream, text))| LogChunk {
+        seq: i as i64 + 1,
+        stream: (*stream).into(),
+        text: (*text).into(),
+    })
+    .collect::<Vec<_>>();
+    env.store
+        .fleet_append_log(run.id, run.lease_epoch, &chunks, 1 << 20, env.now())
+        .await
+        .unwrap()
+        .unwrap();
+    let tail: Vec<String> = env
+        .store
+        .fleet_run_log_tail(run.id, 2)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|l| l.text)
+        .collect();
+    assert_eq!(
+        tail,
+        ["warn one", "warn two"],
+        "the newest non-stdout lines, in order"
+    );
+    assert_eq!(
+        env.store
+            .fleet_run_log_tail(run.id, 10)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+
+    let short = axle::store::run_short(run.id);
+    assert_eq!(
+        env.store.fleet_run_by_short(&short).await.unwrap(),
+        Some(run.id)
+    );
+    assert_eq!(
+        env.store
+            .fleet_run_by_short(&short.to_uppercase())
+            .await
+            .unwrap(),
+        Some(run.id)
+    );
+    assert_eq!(
+        env.store.fleet_run_by_short("run-00000000").await.unwrap(),
+        None
+    );
+    assert_eq!(
+        env.store.fleet_run_by_short("axl-12345678").await.unwrap(),
+        None
+    );
+});
