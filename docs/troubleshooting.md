@@ -203,6 +203,16 @@ If a session start says "Axle updated its hooks after an upgrade", the binary wa
 underneath (Homebrew, the installer) and the hook ran `axl install --refresh` for you: restart
 the session it names.
 
+If the hook's stderr says "harness configs were written by axl 0.3.1; this axl 0.3.4 (…) is
+not the installed one, so they were not refreshed", the hook ran as an `axl` other than the
+one `axl install` recorded (a development build, a copy, a second install). Nothing was
+changed. Run `axl install --refresh` with the `axl` you want the harnesses to use.
+
+If an agent's hooks show no mail or status while `AXL_SERVER_URL` or `AXL_TOKEN` is set in the
+harness's environment, that environment resolves another server than the bridge's session
+file names, so the hooks ignore the session. Unset the variable, or point it at the same
+server as the bridge.
+
 ## A fleet node takes no runs, or a run fails at once
 
 - **Needs sign-in** on the Fleet page or in Needs you: a run found Claude Code or Codex

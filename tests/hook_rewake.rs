@@ -3,6 +3,8 @@
 //! server, with a temp `HOME`. The test process is the hook's parent, so the session file
 //! is `<this pid>.json`.
 
+use crate::common;
+
 use std::future::IntoFuture;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -85,6 +87,7 @@ fn write_session(home: &Path, session: SessionId, server_url: &str) -> PathBuf {
         .to_string(),
     )
     .unwrap();
+    common::bridge_config(home, server_url);
     path
 }
 

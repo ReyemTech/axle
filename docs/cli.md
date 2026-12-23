@@ -210,8 +210,19 @@ A second run reports `no harness config changed`. A recorded harness that is no 
 this machine is skipped and named; one whose config needs a manual step makes the command
 exit 1. [`axl upgrade`](#axl-upgrade) runs it with the new binary after every upgrade.
 
-The manifest records which `axl` version last wrote it (`installed_by`). Manifests from
-before that field load as before and gain it on the next write.
+The manifest records which `axl` version last wrote it (`installed_by`) and the `axl` path the
+harness configs run (`axl`). Manifests from before those fields load as before and gain them
+on the next write.
+
+When the SessionStart hook finds a manifest from an older `axl`, it refreshes the configs
+itself, but only when it runs as the installed `axl`: the same file (device and inode,
+following symlinks, so a `brew upgrade` behind `/opt/homebrew/bin/axl` still counts) as the
+recorded `axl` (the last `axl install` or refresh decides which that is), and the configs keep
+naming that path. A manifest without that path accepts a
+known install (Homebrew, the shell installer, `cargo install`) or the `axl` on `PATH`. Any
+other `axl`, such as a development build, or any `axl` once the recorded one is gone, leaves
+the configs alone and prints one line on stderr. A fleet run
+(`AXL_FLEET_RUN`) never refreshes.
 
 ### Git pre-commit guard
 
@@ -243,7 +254,8 @@ overlap (a server that sends no `severity` gets this advice for every overlap):
 ```
 
 At most five tasks are listed. When the commit runs under an agent session (the hook finds
-the session file of an ancestor process, as the harness hooks do), the tasks that session
+the session file of an ancestor process, as the harness hooks do; with `AXL_SERVER_URL`,
+`AXL_TOKEN` or `AXL_FLEET_RUN` set, only one on the server that environment resolves), the tasks that session
 holds are left out: they are its own work. A commit made outside any session (by you, in a
 terminal) is checked against every live task. The project is the repository's, resolved like
 the bridge does (`AXL_PROJECT`, `.axl`, git `origin`, else the local project), whichever
@@ -622,7 +634,7 @@ holds the lease, so each wake is printed once.
 | `--once` | Prints the first wake on stdout and exits 0 (a one-shot background task). |
 | `--rewake` | An `asyncRewake` hook: takes the lease over from an older waiter, prints the first wake on stderr and exits 2. |
 | `--session <id>` | The session to watch. The Stop hook's reminder prints the command with it filled in, since a background task may not inherit the session's environment. |
-| `--session-from-hook` | Find the session as a hook does: read the hook payload on stdin, then use the session file of the nearest ancestor process. |
+| `--session-from-hook` | Find the session as a hook does: read the hook payload on stdin, then use the session file of the nearest ancestor process (with `AXL_SERVER_URL`, `AXL_TOKEN` or `AXL_FLEET_RUN` set, only if it is on the server that environment resolves). |
 
 - **One watcher per session.** Without `--rewake`, a watcher that finds another live one
   holding the lease refuses to start: one line on stderr, exit 1.

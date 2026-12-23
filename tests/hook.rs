@@ -134,6 +134,7 @@ fn write_session_for(
         .to_string(),
     )
     .unwrap();
+    common::bridge_config(home, server_url);
     path
 }
 
@@ -4998,6 +4999,7 @@ async fn antigravity_asks_for_the_watcher_once_per_gap() {
         std::fs::read_to_string(&path).unwrap().replace(&up, &down),
     )
     .unwrap();
+    common::bridge_config(&home.0, &down);
     let o = agy_hook(&home.0, &args, &pre).await;
     assert!(injected(&o).contains("axl watch --once"), "{o:?}");
 }
@@ -5051,6 +5053,7 @@ async fn antigravity_falls_back_to_the_conversation() {
             .to_string(),
         )
         .unwrap();
+        common::bridge_config(&home.0, &server);
     };
     let args = ["user-prompt-submit", "--harness", "antigravity"];
     let pre = agy_payload("PreInvocation", json!({}));
@@ -5348,6 +5351,7 @@ async fn openhands_hooks_pair_with_the_bridge_by_workspace() {
         .to_string(),
     )
     .unwrap();
+    common::bridge_config(&home.0, &server);
     let stop = json!({"event_type": "Stop", "session_id": "conv1", "working_dir": ws,
         "metadata": {"reason": "agent_finished"}})
     .to_string();
@@ -6180,3 +6184,72 @@ store_matrix!(
         );
     }
 );
+
+/// A server that counts every request and answers 404.
+async fn counting_server() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = hits.clone();
+    let app = axum::Router::new().fallback(move || {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async { axum::http::StatusCode::NOT_FOUND }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app).into_future());
+    (server, hits)
+}
+
+/// A SessionStart with `envs` and the token `tok`, the test process's session file on
+/// `session_on`, and the config naming `configured` (else `session_on`).
+async fn start_with(
+    home: &Path,
+    session_on: &str,
+    envs: Vec<(&'static str, String)>,
+    configured: Option<&str>,
+) -> Out {
+    write_session(home, SessionId::new(), session_on, "github.com/acme/x");
+    if let Some(url) = configured {
+        common::bridge_config(home, url);
+    }
+    let h = home.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mut envs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        envs.extend_from_slice(SLOW_OK);
+        hook_envs(&h, &["session-start"], "{}", Some("tok"), &envs)
+    })
+    .await
+    .unwrap()
+}
+
+/// An agent's shell runs another agent (a fleet run, a nested harness) against another
+/// server: its hooks never send that run's token to the outer agent's server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explicit_server_ignores_an_ancestor_session_on_another_server() {
+    let home = TempDir::new();
+    let (a, a_hits) = counting_server().await;
+    let (b, _) = counting_server().await;
+    let out = start_with(&home.0, &a, vec![("AXL_SERVER_URL", b)], None).await;
+    assert_eq!(out.code, 0, "{out:?}");
+    rules_only(&out, "SessionStart");
+    assert_eq!(a_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explicit_env_keeps_its_own_session() {
+    let home = TempDir::new();
+    let (b, b_hits) = counting_server().await;
+    let out = start_with(&home.0, &b, vec![("AXL_SERVER_URL", format!("{b}/"))], None).await;
+    assert_eq!(out.code, 0, "{out:?}");
+    assert!(b_hits.load(std::sync::atomic::Ordering::SeqCst) > 0);
+}
+
+/// `AXL_TOKEN` alone pins the run to the configured server, as the bridge resolves it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explicit_token_alone_checks_the_configured_server() {
+    let home = TempDir::new();
+    let (a, a_hits) = counting_server().await;
+    let (b, _) = counting_server().await;
+    let out = start_with(&home.0, &a, Vec::new(), Some(&b)).await;
+    assert_eq!(out.code, 0, "{out:?}");
+    assert_eq!(a_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+}

@@ -811,7 +811,7 @@ axl: slow ui request GET /ui/board status=200 total=8312ms store=7904ms calls=81
 | Variable | Default | Meaning |
 |---|---|---|
 | `AXL_TOKEN` | read from `~/.axl/token` (`~/.axl/tokens/<name>` for a named server) | The agent's bearer token. Prefer the file (mode 0600), so the token is not in the harness's environment or config. |
-| `AXL_SERVER_URL` | the selected server's URL, else `http://127.0.0.1:7420` | The server's base URL. Used by the bridge; hooks use the URL the bridge recorded in its session file. |
+| `AXL_SERVER_URL` | the selected server's URL, else `http://127.0.0.1:7420` | The server's base URL. Used by the bridge; hooks use the URL the bridge recorded in its session file. When a hook's own environment sets `AXL_SERVER_URL`, `AXL_TOKEN` or `AXL_FLEET_RUN`, it uses a session file only if that file's server is the one this environment resolves (`AXL_SERVER_URL`, else the selected server); otherwise it acts as if there were no session, so a token is never sent to another agent's server. A fleet run's hook takes only its own run's session file, on `AXL_SERVER_URL`. |
 | `AXL_PROJECT` | from `.axl` or git `origin` | Pin the session's project key. See [projects and identity](concepts.md#projects-and-identity). |
 | `AXL_OPENCODE_BIN` | first `opencode` on `PATH` | The `opencode` binary the bridge runs to wake OpenCode chats. See [OpenCode: waking an idle session](harnesses/opencode.md#waking-an-idle-session). |
 | `AXL_OPENCODE_SERVER` | unset | Passed as `opencode api --server <url>` when waking OpenCode chats. |

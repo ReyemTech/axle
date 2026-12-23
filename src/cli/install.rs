@@ -344,16 +344,18 @@ impl RefreshReport {
 /// (whatever `env.interactive` says), and does nothing when nothing is installed. Run by
 /// `axl upgrade` through the upgraded binary, so harness configs match the new axl.
 pub fn refresh(env: &mut InstallEnv<'_>, dry_run: bool) -> Result<RefreshReport, ClientError> {
-    refresh_with(env, dry_run, true)
+    refresh_with(env, dry_run, true, None)
 }
 
 /// `refresh`. Without `probe_codex` it starts no process: Codex keeps the delegation hooks
 /// its config already has instead of asking `codex --version` (which may take seconds), so
-/// a SessionStart hook can run it inside its budget.
+/// a SessionStart hook can run it inside its budget. `axl` is the path the configs name, as
+/// is; `None` resolves it from `current_exe` and PATH, as `axl install` does.
 pub fn refresh_with(
     env: &mut InstallEnv<'_>,
     dry_run: bool,
     probe_codex: bool,
+    axl: Option<PathBuf>,
 ) -> Result<RefreshReport, ClientError> {
     let dir = AxlDir::new(&env.home);
     let mut manifest = Manifest::load(&dir).map_err(|e| usage(e.to_string()))?;
@@ -381,7 +383,7 @@ pub fn refresh_with(
         codex_remote_control: false,
         codex_launcher: false,
     };
-    let axl = axl_path(&env.current_exe, env.path_env.as_deref());
+    let axl = axl.unwrap_or_else(|| axl_path(&env.current_exe, env.path_env.as_deref()));
     let delegations = (!probe_codex).then(|| codex::installed_delegations(&env.home));
     let rows = configure_harnesses(env, &dir, &axl, &args, &mut manifest, true, delegations)?;
     let report = RefreshReport { rows: Some(rows) };
@@ -1061,7 +1063,7 @@ fn configure_harnesses(
         // Also tightens an existing ~/.axl to 0700, and must precede apply, which would
         // otherwise create it with the default mode.
         dir.ensure()?;
-        apply_and_record(&planned, dir, manifest, env.now)?;
+        apply_and_record(&planned, dir, axl, manifest, env.now)?;
     }
     if !refresh && planned.iter().any(|p| p.harness == Harness::Codex) {
         codex_remote_control(env, dir, args, manifest)?;
@@ -1191,6 +1193,7 @@ fn dry_run_files(f: Flow, merged: &Plan, home: &Path) {
 fn apply_and_record(
     planned: &[Planned],
     dir: &AxlDir,
+    axl: &Path,
     manifest: &mut Manifest,
     now: OffsetDateTime,
 ) -> Result<(), ClientError> {
@@ -1226,9 +1229,12 @@ fn apply_and_record(
             manifest.record(e.clone());
         }
     }
-    // Also when only the stamp is stale, so `installed_by` names the axl that last ran.
-    if manifest.entries.len() != before || (!manifest.entries.is_empty() && manifest.stale_stamp())
+    // Also when only the stamp is stale, so `installed_by` and `axl` name the axl that last
+    // ran.
+    if manifest.entries.len() != before
+        || (!manifest.entries.is_empty() && manifest.stale_stamp(axl))
     {
+        manifest.axl = Some(axl.to_path_buf());
         manifest.save(dir)?;
         manifest.installed_by = Some(crate::version::VERSION.to_string());
     }
