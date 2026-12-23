@@ -337,6 +337,33 @@ async fn an_upgrade_underneath_refreshes_the_hooks_and_says_so() {
     assert!(!ctx.contains("Axle updated its hooks"), "{ctx}");
 }
 
+/// An earlier alias of the same binary on PATH never replaces the recorded path: the
+/// alias may move or go, and every harness config would then break with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upgrade_underneath_keeps_the_recorded_path_over_a_path_alias() {
+    let home = TempHome::new();
+    let link = install_codex_via_link(home.path());
+    age_config(home.path(), &link);
+    stamp(home.path(), Some("0.0.1"));
+    let alias_dir = home.path().join("alias");
+    std::fs::create_dir_all(&alias_dir).unwrap();
+    let alias = alias_dir.join("axl");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_axl"), &alias).unwrap();
+    let path = format!(
+        "{}:{}:/usr/bin:/bin",
+        alias_dir.display(),
+        link.parent().unwrap().display()
+    );
+    let h = home.path().to_path_buf();
+    let (ctx, _) = blocking(move || session_start(&h, "{}", &[("PATH", &path)])).await;
+    assert!(ctx.contains("Axle updated its hooks"), "{ctx}");
+    let text = std::fs::read_to_string(home.path().join(".codex/config.toml")).unwrap();
+    assert!(text.contains(&*link.to_string_lossy()), "{text}");
+    assert!(!text.contains(&*alias.to_string_lossy()), "{text}");
+    let m = Manifest::load(&AxlDir::new(home.path())).unwrap();
+    assert_eq!(m.axl.as_deref(), Some(link.as_path()));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_manifest_without_a_stamp_is_refreshed_but_a_newer_one_is_not() {
     let home = TempHome::new();

@@ -182,7 +182,8 @@ pub fn refresh_after_upgrade(home: &Path, env: &dyn Fn(&str) -> Option<String>) 
     };
     // No `codex --version` probe: it can take seconds, and the hook has fewer. Codex keeps
     // the delegation hooks its config has. Every write is atomic (temp file and rename).
-    if crate::cli::install::refresh_with(&mut env, false, false)
+    // A recorded axl is kept as is: PATH may hold an alias of the same file that could move.
+    if crate::cli::install::refresh_with(&mut env, false, false, m.axl.clone())
         .is_ok_and(|r| !r.changed().is_empty())
     {
         Refresh::Changed

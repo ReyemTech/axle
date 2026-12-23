@@ -344,16 +344,18 @@ impl RefreshReport {
 /// (whatever `env.interactive` says), and does nothing when nothing is installed. Run by
 /// `axl upgrade` through the upgraded binary, so harness configs match the new axl.
 pub fn refresh(env: &mut InstallEnv<'_>, dry_run: bool) -> Result<RefreshReport, ClientError> {
-    refresh_with(env, dry_run, true)
+    refresh_with(env, dry_run, true, None)
 }
 
 /// `refresh`. Without `probe_codex` it starts no process: Codex keeps the delegation hooks
 /// its config already has instead of asking `codex --version` (which may take seconds), so
-/// a SessionStart hook can run it inside its budget.
+/// a SessionStart hook can run it inside its budget. `axl` is the path the configs name, as
+/// is; `None` resolves it from `current_exe` and PATH, as `axl install` does.
 pub fn refresh_with(
     env: &mut InstallEnv<'_>,
     dry_run: bool,
     probe_codex: bool,
+    axl: Option<PathBuf>,
 ) -> Result<RefreshReport, ClientError> {
     let dir = AxlDir::new(&env.home);
     let mut manifest = Manifest::load(&dir).map_err(|e| usage(e.to_string()))?;
@@ -381,7 +383,7 @@ pub fn refresh_with(
         codex_remote_control: false,
         codex_launcher: false,
     };
-    let axl = axl_path(&env.current_exe, env.path_env.as_deref());
+    let axl = axl.unwrap_or_else(|| axl_path(&env.current_exe, env.path_env.as_deref()));
     let delegations = (!probe_codex).then(|| codex::installed_delegations(&env.home));
     let rows = configure_harnesses(env, &dir, &axl, &args, &mut manifest, true, delegations)?;
     let report = RefreshReport { rows: Some(rows) };
