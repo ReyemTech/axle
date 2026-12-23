@@ -554,14 +554,11 @@ impl WakeService {
                             if intent.trigger == WakeTrigger::HandoffContinue {
                                 // The handoff ticker retries continue prompts until one is
                                 // sent or explicitly skipped, so holds leave no log row.
-                            } else if intent.trigger == WakeTrigger::Restack {
-                                // Restack retries retain their stable head ID at the producer;
-                                // a generic pending wake has nowhere to store it.
-                                self.log_held_intent(&intent, Some(session), requester, reason)
-                                    .await?;
                             } else if matches!(
                                 intent.trigger,
-                                WakeTrigger::AutonomyResume | WakeTrigger::HandoffCompose
+                                WakeTrigger::AutonomyResume
+                                    | WakeTrigger::HandoffCompose
+                                    | WakeTrigger::Restack
                             ) {
                                 self.log_held_intent(&intent, Some(session), requester, reason)
                                     .await?;
@@ -578,10 +575,10 @@ impl WakeService {
                             }
                         } else if intent.trigger == WakeTrigger::HandoffContinue {
                             // Leave retryable continue prompts out of retained wake history.
-                        } else if intent.trigger == WakeTrigger::Restack {
-                            self.log_held_intent(&intent, Some(session), requester, reason)
-                                .await?;
-                        } else if matches!(intent.trigger, WakeTrigger::HandoffCompose) {
+                        } else if matches!(
+                            intent.trigger,
+                            WakeTrigger::Restack | WakeTrigger::HandoffCompose
+                        ) {
                             self.log_held_intent(&intent, Some(session), requester, reason)
                                 .await?;
                         } else {
@@ -771,14 +768,11 @@ impl WakeService {
                             if intent.trigger == WakeTrigger::HandoffContinue {
                                 // The handoff ticker retries continue prompts until one is
                                 // sent or explicitly skipped, so holds leave no log row.
-                            } else if intent.trigger == WakeTrigger::Restack {
-                                // Restack retries retain their stable head ID at the producer;
-                                // a generic pending wake has nowhere to store it.
-                                self.log_held_intent(&intent, Some(session), from, reason)
-                                    .await?;
                             } else if matches!(
                                 intent.trigger,
-                                WakeTrigger::AutonomyResume | WakeTrigger::HandoffCompose
+                                WakeTrigger::AutonomyResume
+                                    | WakeTrigger::HandoffCompose
+                                    | WakeTrigger::Restack
                             ) {
                                 self.log_held_intent(&intent, Some(session), from, reason)
                                     .await?;
@@ -795,10 +789,10 @@ impl WakeService {
                             }
                         } else if intent.trigger == WakeTrigger::HandoffContinue {
                             // Leave retryable continue prompts out of retained wake history.
-                        } else if intent.trigger == WakeTrigger::Restack {
-                            self.log_held_intent(&intent, Some(session), from, reason)
-                                .await?;
-                        } else if matches!(intent.trigger, WakeTrigger::HandoffCompose) {
+                        } else if matches!(
+                            intent.trigger,
+                            WakeTrigger::Restack | WakeTrigger::HandoffCompose
+                        ) {
                             self.log_held_intent(&intent, Some(session), from, reason)
                                 .await?;
                         } else {
