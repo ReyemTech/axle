@@ -17,6 +17,7 @@ use axle::config::ServerConfig;
 use axle::domain::{SessionId, TurnState, WakeChannel};
 use axle::http::{AppState, router};
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
+use axle::service::tasks::{Caller, NewTask};
 use axle::store::Store;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
@@ -191,6 +192,42 @@ fn counts(pairs: &[(&str, u64)]) -> BTreeMap<String, u64> {
 // routing an idle report triggers, then reads the summary. Postgres mode writes presence
 // every other beat and skips an unchanged report; a bridge that reads no summary costs the
 // token check, the session row, and the presence and lease checks when due.
+#[tokio::test]
+async fn live_workspace_renews_until_cap() {
+    let store = Arc::new(
+        axle::store::sqlite::SqliteStore::connect("sqlite::memory:")
+            .await
+            .unwrap(),
+    );
+    let bridge = Bridge::new(store, false).await;
+    let task = bridge
+        .state
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: bridge.me.project.as_ref().unwrap().id,
+                title: "live workspace lease test".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    bridge.state.tasks.claim(&bridge.me, task.id).await.unwrap();
+
+    for _ in 1..=18 {
+        bridge.clock.advance(Duration::minutes(10));
+        bridge
+            .beat(json!({ "summary": false, "workspace_live": true }))
+            .await;
+    }
+    let live = bridge.state.store.get_task(task.id).await.unwrap().unwrap();
+    assert_eq!(
+        live.lease_expires_at,
+        Some(T0 + Duration::hours(3) + Duration::minutes(15))
+    );
+}
+
 store_matrix!(
     heartbeat_calls_by_mode,
     |store: Arc<dyn Store>| async move {

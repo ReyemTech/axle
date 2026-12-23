@@ -482,6 +482,8 @@ struct Inner {
     /// The limits file as last sent, and when: an unchanged file is not sent again, and a
     /// changed one at most once per `LIMITS_FILE_EVERY`.
     limits_sent: StdMutex<(Option<Vec<u8>>, Option<Instant>)>,
+    /// Last time held leases were read to inspect local worktree activity.
+    lease_check: WorkspaceLiveCache,
     /// Urgent message IDs already shown, per Axle session.
     urgent_notices_seen: StdMutex<HashMap<SessionId, UrgentNoticeState>>,
     /// `Enrol::OnFirstCall`: the presence loop the first tool call started.
@@ -503,6 +505,32 @@ struct Inner {
     events_too_old: std::sync::atomic::AtomicBool,
     /// The warnings logged so far (`Bridge::warn`), oldest first.
     warnings: StdMutex<Vec<String>>,
+}
+
+#[derive(Default)]
+struct WorkspaceLiveCache {
+    checks: StdMutex<HashMap<SessionId, (Instant, Option<bool>)>>,
+}
+
+impl WorkspaceLiveCache {
+    fn begin(&self, session: SessionId, now: Instant) -> (bool, Option<bool>) {
+        let mut checks = self.checks.lock().expect("lease check lock");
+        if let Some((checked_at, cached)) = checks.get(&session)
+            && now.duration_since(*checked_at)
+                < Duration::from_secs(if cached.is_some() { 5 * 60 } else { 60 })
+        {
+            return (false, *cached);
+        }
+        checks.insert(session, (now, None));
+        (true, None)
+    }
+
+    fn finish(&self, session: SessionId, result: Option<bool>) {
+        let mut checks = self.checks.lock().expect("lease check lock");
+        if let Some((_, cached)) = checks.get_mut(&session) {
+            *cached = result;
+        }
+    }
 }
 
 /// How many times a bridge probes Claude Code for its models before it gives up.
@@ -611,6 +639,7 @@ impl Bridge {
                 too_old: StdMutex::new(None),
                 limits_file,
                 limits_sent: StdMutex::new((None, None)),
+                lease_check: WorkspaceLiveCache::default(),
                 urgent_notices_seen: Default::default(),
                 late_presence: StdMutex::new(None),
                 busy: reexec::Busy::default(),
@@ -1230,6 +1259,18 @@ impl Bridge {
             };
             // The bridge reads no unread count or leases back: a Postgres server skips them.
             let mut body = json!({ "session_id": session, "summary": false });
+            let (check_workspace, cached_live) =
+                self.inner.lease_check.begin(session, Instant::now());
+            let live = if check_workspace {
+                let result = self.local_workspace_live(http, session).await;
+                self.inner.lease_check.finish(session, result);
+                result
+            } else {
+                cached_live
+            };
+            if let Some(live) = live {
+                body["workspace_live"] = json!(live);
+            }
             if let Some((turn, at)) = turn {
                 body["turn_state"] = json!(turn);
                 // Sent as written, so the server can drop it if a newer report arrived.
@@ -1286,6 +1327,46 @@ impl Bridge {
                 false
             }
         }
+    }
+
+    async fn local_workspace_live(
+        &self,
+        http: &reqwest::Client,
+        session: SessionId,
+    ) -> Option<bool> {
+        #[derive(serde::Deserialize)]
+        struct Lease {
+            workspace_host: Option<String>,
+            workspace_path: Option<String>,
+        }
+        let token = self.inner.config.token().ok()?;
+        let url = format!("{}/v1/leases", self.inner.config.server_url);
+        let leases: Vec<Lease> = http
+            .get(url)
+            .bearer_auth(token)
+            .header(SESSION_HEADER, session.to_string())
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?
+            .json()
+            .await
+            .ok()?;
+        let host = &self.inner.config.host;
+        let cutoff = std::time::SystemTime::now().checked_sub(Duration::from_secs(10 * 60))?;
+        for lease in leases {
+            let Some(workspace_host) = lease.workspace_host else {
+                continue;
+            };
+            let Some(path) = lease.workspace_path else {
+                continue;
+            };
+            if recent_worktree_activity(&workspace_host, host, Path::new(&path), cutoff) {
+                return Some(true);
+            }
+        }
+        Some(false)
     }
 
     /// Sends the harness's newest rate-limit reading, when there is one the server has not
@@ -1460,6 +1541,42 @@ impl Bridge {
             .and_then(serde_json::Value::as_bool)
             .ok_or_else(|| Rejected::Other("wake validation response omitted `valid`".into()))
     }
+}
+
+fn recent_worktree_activity(
+    workspace_host: &str,
+    own_host: &str,
+    root: &Path,
+    cutoff: std::time::SystemTime,
+) -> bool {
+    if workspace_host != own_host {
+        return false;
+    }
+    let dotgit = root.join(".git");
+    let gitdir = match std::fs::metadata(&dotgit) {
+        Ok(meta) if meta.is_dir() => dotgit,
+        Ok(_) => {
+            let Ok(text) = std::fs::read_to_string(&dotgit) else {
+                return false;
+            };
+            let Some(value) = text.trim().strip_prefix("gitdir: ") else {
+                return false;
+            };
+            let path = PathBuf::from(value);
+            if path.is_absolute() {
+                path
+            } else {
+                root.join(path)
+            }
+        }
+        Err(_) => return false,
+    };
+    ["HEAD", "index", "logs/HEAD"].into_iter().any(|relative| {
+        std::fs::metadata(gitdir.join(relative))
+            .ok()
+            .and_then(|metadata| metadata.modified().ok())
+            .is_some_and(|modified| modified >= cutoff)
+    })
 }
 
 impl Bridge {
@@ -2016,6 +2133,71 @@ async fn serve_stdio(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_live_result_is_carried_until_the_next_five_minute_check() {
+        let cache = WorkspaceLiveCache::default();
+        let session = SessionId::new();
+        let start = Instant::now();
+
+        assert_eq!(cache.begin(session, start), (true, None));
+        cache.finish(session, Some(true));
+        assert_eq!(
+            cache.begin(session, start + Duration::from_secs(30)),
+            (false, Some(true))
+        );
+        assert_eq!(
+            cache.begin(session, start + Duration::from_secs(5 * 60)),
+            (true, None)
+        );
+        cache.finish(session, None);
+        assert_eq!(
+            cache.begin(session, start + Duration::from_secs(5 * 60 + 30)),
+            (false, None)
+        );
+        assert_eq!(
+            cache.begin(session, start + Duration::from_secs(6 * 60)),
+            (true, None)
+        );
+    }
+
+    #[test]
+    fn worktree_activity_checks_own_host_and_resolves_gitdir_file() {
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root =
+            std::env::temp_dir().join(format!("axl-bridge-worktree-test-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir(&root).unwrap();
+        let _cleanup = TempDir(root.clone());
+        let gitdir = root.join("gitdir");
+        std::fs::create_dir_all(gitdir.join("logs")).unwrap();
+        std::fs::write(gitdir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir(root.join("worktree")).unwrap();
+        std::fs::write(
+            root.join("worktree/.git"),
+            format!("gitdir: {}\n", gitdir.display()),
+        )
+        .unwrap();
+        let cutoff = std::time::SystemTime::now() - Duration::from_secs(10 * 60);
+
+        assert!(recent_worktree_activity(
+            "creed",
+            "creed",
+            &root.join("worktree"),
+            cutoff
+        ));
+        assert!(!recent_worktree_activity(
+            "other-host",
+            "creed",
+            &root.join("missing-worktree"),
+            cutoff
+        ));
+    }
 
     fn urgent_item(id: &str) -> crate::hook::Item {
         crate::hook::Item {

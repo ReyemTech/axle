@@ -1088,6 +1088,23 @@ async fn leases_lists_held_tasks_with_titles_and_renews_nothing() {
             "project": "github.com/acme/platform-infra",
         }])
     );
+    let (status, _) = app
+        .post(
+            &token,
+            "/v1/workspace",
+            json!({
+                "session_id": session,
+                "cwd": "/w/axle/src",
+                "worktree": "/w/axle",
+                "branch": "main"
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = get(format!("/v1/leases?session={session}")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body[0]["workspace_host"], "mac");
+    assert_eq!(body[0]["workspace_path"], "/w/axle");
     // The title's last editor, when not its author, is named so hooks can frame it.
     app.state
         .tasks

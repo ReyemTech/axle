@@ -334,7 +334,10 @@ A **lease** lasts 15 minutes. It renews in three ways:
 - **Heartbeats.** While the owning session is alive, each heartbeat extends its `claimed`
   and `planning` leases, so a long edit that never touches the task does not lose it. This
   stops once the session has made no tool call for 2 hours, so a hung session cannot hold
-  work forever.
+  work forever. A bridge also checks its held tasks' local worktrees every 5 minutes. The
+  signal is a recent modification time on Git's `HEAD`, `index` or `logs/HEAD` in a worktree
+  recorded on that bridge's host. A positive signal lets the heartbeat renew the lease until
+  6 hours after the last tool call, while still bounding a forgotten session.
 - **Tool calls.** Any tool call by the session renews its leases. The server renews them
   at most once a minute per session (more often for a lease shorter than four minutes:
   every quarter of its TTL), which keeps them as fresh as renewing on every call.

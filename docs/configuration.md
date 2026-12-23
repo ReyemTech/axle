@@ -623,6 +623,7 @@ These are not configurable yet:
 |---|---|
 | Task lease | 15 minutes |
 | Heartbeat renewal stops after no tool call for (every `axl hook` event counts as one) | 2 hours |
+| Heartbeat renewal with recent activity in a task's local worktree stops after | 6 hours without a tool call (the bridge checks `HEAD`, `index` and `logs/HEAD` every 5 minutes) |
 | A delegation reads as `quiet` after no activity for | 5 minutes (it shows in Needs you as stalled after the project's `work.stall_minutes`, a setting, unless its task is done or cancelled or its task's PR merged or closed) |
 | A delegation's brief | 64 KB |
 | Delegations listed per task in a resume block | 5 (open ones first) |

@@ -500,21 +500,25 @@ impl AppState {
             self.throttle.touch_failed(session);
             return Err(e.into());
         }
-        self.tasks.renew_if_due(session).await?;
+        self.tasks.renew_if_due(session, false).await?;
         Ok(())
     }
 
     /// Records a heartbeat of `session` now: `touch_heartbeat`, at most every
     /// `throttle::TOUCH_EVERY` per session (half `presence_stale` in Postgres mode; a
     /// tool-call touch counts), then the lease renewal if it is due.
-    pub async fn record_heartbeat(&self, session: SessionId) -> Result<(), TaskError> {
+    pub async fn record_heartbeat(
+        &self,
+        session: SessionId,
+        workspace_live: bool,
+    ) -> Result<(), TaskError> {
         if self.throttle.heartbeat_due(session)
             && let Err(e) = self.store.touch_heartbeat(session, self.clock.now()).await
         {
             self.throttle.touch_failed(session);
             return Err(e.into());
         }
-        self.tasks.renew_if_due(session).await?;
+        self.tasks.renew_if_due(session, workspace_live).await?;
         Ok(())
     }
 
