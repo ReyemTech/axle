@@ -3,6 +3,8 @@
 -- failed attempts of the event at the cursor; `next_attempt_at` is when it is due again.
 -- `lease_holder` (until `lease_until`) lets one worker deliver a sink at a time and fences an
 -- expired one's writes. Not keyed by version, so an approved update keeps its cursor.
+-- `start_after` is the first approval's time: no event written before it is sent, even one
+-- whose seq is after the cursor. Set once, when the row is created.
 CREATE TABLE event_sinks (
     scope_id TEXT NOT NULL,
     project_id TEXT NOT NULL,
@@ -15,6 +17,7 @@ CREATE TABLE event_sinks (
     last_delivered_at TEXT,
     lease_holder TEXT,
     lease_until TEXT,
+    start_after TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (scope_id, project_id, registry_id, name),

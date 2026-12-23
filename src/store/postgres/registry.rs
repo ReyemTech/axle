@@ -585,7 +585,7 @@ impl PostgresStore {
             .fetch_all(&mut *self.db.read().await?).await?.iter().map(approval_of).collect()
     }
     pub(super) async fn event_sinks(&self) -> StoreResult<Vec<EventSink>> {
-        sqlx::query("SELECT project_id,registry_id,name,cursor_seq,failures,next_attempt_at,last_error,last_delivered_at,lease_holder,lease_until,created_at,updated_at FROM event_sinks WHERE scope_id=axl_current_scope() ORDER BY project_id,registry_id,name")
+        sqlx::query("SELECT project_id,registry_id,name,cursor_seq,failures,next_attempt_at,last_error,last_delivered_at,lease_holder,lease_until,start_after,created_at,updated_at FROM event_sinks WHERE scope_id=axl_current_scope() ORDER BY project_id,registry_id,name")
             .fetch_all(&mut *self.db.read().await?).await?.iter().map(sink_of).collect()
     }
     pub(super) async fn claim_event_sink(
@@ -593,10 +593,10 @@ impl PostgresStore {
         x: &EventSinkClaim,
     ) -> StoreResult<Option<EventSink>> {
         let mut tx = self.db.write().await?;
-        sqlx::query("INSERT INTO event_sinks(scope_id,project_id,registry_id,name,cursor_seq,created_at,updated_at) VALUES(axl_current_scope(),$1,$2,$3,COALESCE((SELECT MIN(seq) FROM outbox WHERE scope_id = axl_current_scope() AND created_at >= $4) - 1,(SELECT COALESCE(MAX(seq),0) FROM outbox WHERE scope_id = axl_current_scope())),$5,$5) ON CONFLICT(scope_id,project_id,registry_id,name) DO NOTHING")
+        sqlx::query("INSERT INTO event_sinks(scope_id,project_id,registry_id,name,cursor_seq,start_after,created_at,updated_at) VALUES(axl_current_scope(),$1,$2,$3,COALESCE((SELECT MIN(seq) FROM outbox WHERE scope_id = axl_current_scope() AND created_at >= $4) - 1,(SELECT COALESCE(MAX(seq),0) FROM outbox WHERE scope_id = axl_current_scope())),$4,$5,$5) ON CONFLICT(scope_id,project_id,registry_id,name) DO NOTHING")
             .bind(x.project_id).bind(x.registry_id).bind(&x.name).bind(x.start_after).bind(x.now)
             .execute(&mut *tx).await?;
-        let row = sqlx::query("UPDATE event_sinks SET lease_holder=$4,lease_until=$5 WHERE scope_id=axl_current_scope() AND project_id=$1 AND registry_id=$2 AND name=$3 AND (lease_until IS NULL OR lease_until <= $6) AND (next_attempt_at IS NULL OR next_attempt_at <= $6) RETURNING project_id,registry_id,name,cursor_seq,failures,next_attempt_at,last_error,last_delivered_at,lease_holder,lease_until,created_at,updated_at")
+        let row = sqlx::query("UPDATE event_sinks SET lease_holder=$4,lease_until=$5 WHERE scope_id=axl_current_scope() AND project_id=$1 AND registry_id=$2 AND name=$3 AND (lease_until IS NULL OR lease_until <= $6) AND (next_attempt_at IS NULL OR next_attempt_at <= $6) RETURNING project_id,registry_id,name,cursor_seq,failures,next_attempt_at,last_error,last_delivered_at,lease_holder,lease_until,start_after,created_at,updated_at")
             .bind(x.project_id).bind(x.registry_id).bind(&x.name).bind(&x.holder).bind(x.until).bind(x.now)
             .fetch_optional(&mut *tx).await?;
         tx.commit().await?;
@@ -698,6 +698,7 @@ fn sink_of(r: &sqlx::postgres::PgRow) -> StoreResult<EventSink> {
         last_delivered_at: r.try_get("last_delivered_at")?,
         lease_holder: r.try_get("lease_holder")?,
         lease_until: r.try_get("lease_until")?,
+        start_after: r.try_get("start_after")?,
         created_at: r.try_get("created_at")?,
         updated_at: r.try_get("updated_at")?,
     })

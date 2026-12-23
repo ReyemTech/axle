@@ -648,7 +648,7 @@ impl SqliteStore {
             .fetch_all(&mut *self.db.read().await?).await?.iter().map(approval_of).collect()
     }
     pub(super) async fn event_sinks(&self) -> StoreResult<Vec<EventSink>> {
-        sqlx::query("SELECT project_id,registry_id,name,cursor_seq,failures,next_attempt_at,last_error,last_delivered_at,lease_holder,lease_until,created_at,updated_at FROM event_sinks WHERE scope_id = ?1 ORDER BY project_id,registry_id,name")
+        sqlx::query("SELECT project_id,registry_id,name,cursor_seq,failures,next_attempt_at,last_error,last_delivered_at,lease_holder,lease_until,start_after,created_at,updated_at FROM event_sinks WHERE scope_id = ?1 ORDER BY project_id,registry_id,name")
             .bind(self.db.scope())
             .fetch_all(&mut *self.db.read().await?).await?.iter().map(sink_of).collect()
     }
@@ -658,10 +658,10 @@ impl SqliteStore {
     ) -> StoreResult<Option<EventSink>> {
         let mut tx = self.db.write().await?;
         let now = ts::enc(x.now);
-        sqlx::query("INSERT INTO event_sinks(scope_id,project_id,registry_id,name,cursor_seq,created_at,updated_at) VALUES(?1,?2,?3,?4,COALESCE((SELECT MIN(seq) FROM outbox WHERE scope_id = ?1 AND created_at >= ?5) - 1,(SELECT COALESCE(MAX(seq),0) FROM outbox WHERE scope_id = ?1)),?6,?6) ON CONFLICT(scope_id,project_id,registry_id,name) DO NOTHING")
+        sqlx::query("INSERT INTO event_sinks(scope_id,project_id,registry_id,name,cursor_seq,start_after,created_at,updated_at) VALUES(?1,?2,?3,?4,COALESCE((SELECT MIN(seq) FROM outbox WHERE scope_id = ?1 AND created_at >= ?5) - 1,(SELECT COALESCE(MAX(seq),0) FROM outbox WHERE scope_id = ?1)),?5,?6,?6) ON CONFLICT(scope_id,project_id,registry_id,name) DO NOTHING")
             .bind(self.db.scope()).bind(x.project_id.to_string()).bind(x.registry_id.to_string()).bind(&x.name).bind(ts::enc(x.start_after)).bind(&now)
             .execute(&mut *tx).await?;
-        let row = sqlx::query("UPDATE event_sinks SET lease_holder=?5,lease_until=?6 WHERE scope_id = ?1 AND project_id=?2 AND registry_id=?3 AND name=?4 AND (lease_until IS NULL OR lease_until <= ?7) AND (next_attempt_at IS NULL OR next_attempt_at <= ?7) RETURNING project_id,registry_id,name,cursor_seq,failures,next_attempt_at,last_error,last_delivered_at,lease_holder,lease_until,created_at,updated_at")
+        let row = sqlx::query("UPDATE event_sinks SET lease_holder=?5,lease_until=?6 WHERE scope_id = ?1 AND project_id=?2 AND registry_id=?3 AND name=?4 AND (lease_until IS NULL OR lease_until <= ?7) AND (next_attempt_at IS NULL OR next_attempt_at <= ?7) RETURNING project_id,registry_id,name,cursor_seq,failures,next_attempt_at,last_error,last_delivered_at,lease_holder,lease_until,start_after,created_at,updated_at")
             .bind(self.db.scope()).bind(x.project_id.to_string()).bind(x.registry_id.to_string()).bind(&x.name).bind(&x.holder).bind(ts::enc(x.until)).bind(&now)
             .fetch_optional(&mut *tx).await?;
         tx.commit().await?;
@@ -783,6 +783,7 @@ fn sink_of(r: &sqlx::sqlite::SqliteRow) -> StoreResult<EventSink> {
         last_delivered_at: at("last_delivered_at")?,
         lease_holder: r.try_get("lease_holder")?,
         lease_until: at("lease_until")?,
+        start_after: at("start_after")?,
         created_at: ts::dec(r.try_get("created_at")?)?,
         updated_at: ts::dec(r.try_get("updated_at")?)?,
     })

@@ -343,6 +343,10 @@ pub struct EventSink {
     pub lease_holder: Option<String>,
     #[serde(skip)]
     pub lease_until: Option<OffsetDateTime>,
+    /// The first approval's time (`EventSinkClaim::start_after`), set once: no event written
+    /// before it is sent, whatever its `seq`.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub start_after: Option<OffsetDateTime>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
@@ -352,7 +356,8 @@ pub struct EventSink {
 /// `Store::claim_event_sink`: when the sink has no row, one is created whose cursor is just
 /// before the first outbox event written at or after `start_after` (its approval), else at
 /// the newest event, so no event since is skipped even when timestamps and sequence numbers
-/// order a little differently; then its lease is taken as `holder` until `until` when it is free and the sink
+/// order a little differently, and `start_after` is kept on the row as its cutoff (never
+/// changed after); then its lease is taken as `holder` until `until` when it is free and the sink
 /// is due.
 #[derive(Debug, Clone)]
 pub struct EventSinkClaim {

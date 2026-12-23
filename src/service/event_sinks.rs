@@ -161,7 +161,13 @@ impl EventSinkService {
                 break;
             }
             let id = event_id(&self.scope, event.seq);
-            let body = (now - event.created_at <= MAX_AGE)
+            // Not before the first approval, even when a late insert or clock skew put an
+            // older event after the cursor.
+            let fresh = now - event.created_at <= MAX_AGE
+                && row
+                    .start_after
+                    .is_none_or(|cutoff| event.created_at >= cutoff);
+            let body = fresh
                 .then(|| {
                     public_event(
                         &event.kind,

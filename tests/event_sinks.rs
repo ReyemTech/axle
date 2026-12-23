@@ -290,6 +290,21 @@ async fn a_new_sink_gets_no_history_but_nothing_since_its_approval_is_missed() {
 }
 
 #[tokio::test]
+async fn an_event_from_before_the_approval_inserted_late_is_never_sent() {
+    let h = Harness::new().await;
+    h.tick().await;
+    // After the cursor by seq, but written before the approval (clock skew, a late insert).
+    let late = h
+        .emit_at(h.task(TaskId::new()), T0 - Duration::seconds(1))
+        .await;
+    let task = TaskId::new();
+    h.emit(h.task(task)).await;
+    assert_eq!(h.tick().await, 1);
+    assert_eq!(h.bodies()[0]["data"]["task"], short_id(task));
+    assert!(h.sink_row().await.cursor_seq > late);
+}
+
+#[tokio::test]
 async fn a_failed_event_blocks_the_ones_after_it_and_is_retried_first() {
     let h = Harness::new().await;
     h.tick().await;
@@ -372,7 +387,8 @@ async fn ten_failures_stop_the_sink_and_approve_again_resumes_from_the_cursor() 
     h.tick().await;
     assert_eq!(h.calls(), MAX_FAILURES as usize);
 
-    // "Approve again" continues from the cursor: the failed event first, then the next.
+    // "Approve again" continues from the cursor: the failed event first, then the next,
+    // though written before this approval (the cutoff is the first approval's).
     h.approve("enabled", &h.checksum.clone()).await;
     assert_eq!(h.tick().await, 2);
     let bodies = h.bodies();
