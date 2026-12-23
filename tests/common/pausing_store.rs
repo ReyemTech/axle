@@ -490,6 +490,15 @@ impl Store for PausingStore {
         self.before("retry_dead_effect").await;
         self.inner.retry_dead_effect(id, now).await
     }
+    async fn retry_dead_effect_audited(
+        &self,
+        id: uuid::Uuid,
+        now: OffsetDateTime,
+        audit: &ExtensionAuditWrite,
+    ) -> StoreResult<bool> {
+        self.before("retry_dead_effect_audited").await;
+        self.inner.retry_dead_effect_audited(id, now, audit).await
+    }
     async fn list_stuck_effects(&self, query: StuckEffectsQuery) -> StoreResult<Vec<QueuedEffect>> {
         self.before("list_stuck_effects").await;
         self.inner.list_stuck_effects(query).await
