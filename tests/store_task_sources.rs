@@ -516,6 +516,23 @@ store_matrix!(
                 .await
                 .unwrap()
         );
+        let queued = store
+            .claim_effects(EffectClaim {
+                now: NOW,
+                lease: Duration::minutes(1),
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].id, effect_id);
+        assert_eq!(queued[0].kind, "task_source.comment");
+        assert_eq!(queued[0].effect_key, "accept:task-1");
+        assert_eq!(
+            queued[0].payload_ref,
+            format!("task_source_effect:{effect_id}")
+        );
+        assert_eq!(queued[0].max_attempts, 8);
         let claim = |now| TaskSourceEffectClaim {
             now,
             lease: Duration::minutes(1),
