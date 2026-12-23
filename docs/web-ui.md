@@ -961,8 +961,9 @@ A card is one of:
   harness. It shows at once.
 - **Fleet run waiting**: a run queued longer than its project's
   [`fleet.unclaimed_alert_minutes`](configuration.md), with why no node takes it: no node
-  is online, no node offers the harness, every node that offers it is draining, or the
-  harness needs sign-in on every node that offers it. **Open the run** goes to its page.
+  is online, no node matches its selector ("No node matches its selector (labels gpu)"),
+  no node offers the harness, every node that offers it is draining, or the harness needs
+  sign-in on every node that offers it. **Open the run** goes to its page.
 - **Node needs sign-in**: one per node and harness whose sign-in lapsed, "Sign in to
   Claude Code on macmini", with the command to run there (`claude auth login`,
   `codex login`). Until then the node runs nothing with that harness. A decision: it shows
@@ -1357,7 +1358,9 @@ they change the task.
 
 Under it, once a [fleet](#fleet) node is enrolled (or the task has run on one), the **Fleet**
 panel offers **Run on fleet**: pick the harness (the project's `fleet.default_harness` is
-selected; one no node offers reads "(no node offers it)" and cannot be picked) and a node
+selected; one no node offers reads "(no node offers it)" and cannot be picked), optionally
+a **Node** and **Labels** that the node must match (blank: the project's `fleet.node` and
+`fleet.labels`, shown as placeholders; see [placement](fleets.md#placement-which-node-takes-a-run)), and a node
 clones the repository and works the task; the button opens the run's page. When an ended run
 still holds the task the button reads **Run follow-up**. When it cannot run, the button is
 off and says why in words: "Local projects cannot run on a fleet: a node clones the
@@ -1815,12 +1818,15 @@ terminal, the runs queued and running on them, and the last 50 runs that ended. 
   14:02 UTC", "Draining", "Not connected yet"), how busy it is ("1 of 2 busy"), each harness
   it offers with its version and "Signed in" or "Needs sign-in", its permission profile in
   words ("Sandboxed: edits and listed commands only" or "Full: no prompts, no sandbox"), its
-  last heartbeat, its axl version and platform. **Drain** stops it taking new runs (the runs
+  last heartbeat, its axl version and platform, its executor ("Executor local", from a
+  label `executor:<name>`) and each label as a chip. A node whose executor is not `local`
+  adds "Its scripts run with the rights of the user who runs `axl node`". **Drain** stops it taking new runs (the runs
   it holds finish); **Undrain** lets it take them again; **Remove…** revokes its token after
   a confirm, and a run it holds is lost.
 - **Queued and running** and **Recent runs**: each run's short id (`run-1a2b3c4d`, a link to
   its page), task, status and outcome in words, node, harness, and when it was queued and
-  ended. The page refreshes itself every 10 seconds.
+  ended. A run with a selector says what it needs ("Needs labels arm64"), and a queued run
+  says why it waits ("Waiting because: No node is online"). The page refreshes itself every 10 seconds.
 - **Connect a node**: name the node (letters, digits, dots, dashes or underscores) and
   **Create node code**. The code is shown once, works once and expires in 15 minutes, with
   the two commands to run on the node: `axl node enroll --code … --name … --server …`, then

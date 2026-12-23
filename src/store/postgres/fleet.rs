@@ -15,7 +15,7 @@ use crate::store::{
     RunFilter, RunFinish, RunGithubToken, RunLogLine, RunOutcome, RunStatus, ScopeKeyKind,
     StoreError, StoreResult, run_short_tail, run_token_label,
 };
-use crate::store::{LOG_TAIL_MAX, tail_of};
+use crate::store::{LOG_TAIL_MAX, labels_json, tail_of};
 
 use super::PostgresStore;
 use super::common::{begin, drop_scope_key, opt_id, parse_text, write_token_scope};
@@ -26,7 +26,7 @@ macro_rules! run_cols {
          status, outcome, attempt, retry_of, requested_by, reason, max_runtime_minutes, \
          max_retries, lease_expires_at, lease_epoch, deadline_at, queued_at, claimed_at, \
          started_at, ended_at, exit_code, branch, head_sha, summary, error, log_tail, run_token_id, \
-         log_bytes"
+         log_bytes, require_node, require_labels_json"
     };
 }
 
@@ -84,6 +84,11 @@ fn run_from(r: &PgRow) -> StoreResult<FleetRun> {
         log_tail: r.try_get("log_tail")?,
         run_token_id: opt_id(r, "run_token_id")?,
         log_bytes: r.try_get("log_bytes")?,
+        require_node: r.try_get("require_node")?,
+        require_labels: r
+            .try_get::<Option<String>, _>("require_labels_json")?
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default(),
     })
 }
 
@@ -342,8 +347,8 @@ impl PostgresStore {
         let inserted = sqlx::query(
             "INSERT INTO fleet_runs (id, task_id, project_id, harness, purpose, status,
                                      requested_by, reason, max_runtime_minutes, max_retries,
-                                     queued_at)
-             SELECT $1, t.id, t.project_id, $2, $3, 'queued', $4, $5, $6, $7, $8
+                                     queued_at, require_node, require_labels_json)
+             SELECT $1, t.id, t.project_id, $2, $3, 'queued', $4, $5, $6, $7, $8, $10, $11
                FROM tasks t
               WHERE t.id = $9
                 AND (t.status = 'open'
@@ -365,6 +370,8 @@ impl PostgresStore {
         .bind(run.max_retries as i32)
         .bind(run.now)
         .bind(run.task.as_uuid())
+        .bind(&run.require_node)
+        .bind(labels_json(&run.require_labels))
         .execute(&mut *tx)
         .await?
         .rows_affected()
@@ -401,7 +408,8 @@ impl PostgresStore {
         let mut tx = begin(&self.db).await?;
         // The node's row lock serialises its claims, so two never take the same slot.
         let Some(n) = sqlx::query(
-            "SELECT name, capacity FROM fleet_nodes WHERE id = $1 AND status = 'active' FOR UPDATE",
+            "SELECT name, capacity, labels_json FROM fleet_nodes
+              WHERE id = $1 AND status = 'active' FOR UPDATE",
         )
         .bind(node.as_uuid())
         .fetch_optional(&mut *tx)
@@ -411,6 +419,7 @@ impl PostgresStore {
         };
         let name: String = n.try_get("name")?;
         let capacity: i32 = n.try_get("capacity")?;
+        let labels: serde_json::Value = n.try_get("labels_json")?;
         let used: Vec<i32> = sqlx::query_scalar(concat!(
             "SELECT slot FROM fleet_runs WHERE node_id = $1 AND status IN ",
             held!()
@@ -424,11 +433,16 @@ impl PostgresStore {
         let picked = sqlx::query(concat!(
             "SELECT r.id, r.max_runtime_minutes FROM fleet_runs r JOIN tasks t ON t.id = r.task_id
               WHERE r.status = 'queued' AND r.harness = ANY($1)
+                AND (r.require_node IS NULL OR r.require_node = $2)
+                AND (r.require_labels_json IS NULL
+                     OR $3::jsonb @> r.require_labels_json::jsonb)
               ORDER BY ",
             priority_rank!(),
             " DESC, r.queued_at, r.id LIMIT 1 FOR UPDATE OF r SKIP LOCKED"
         ))
         .bind(&offer.harnesses)
+        .bind(&name)
+        .bind(&labels)
         .fetch_optional(&mut *tx)
         .await?;
         let Some(picked) = picked else {
@@ -801,9 +815,11 @@ impl PostgresStore {
                 let added = sqlx::query(
                     "INSERT INTO fleet_runs (id, task_id, project_id, harness, purpose, status,
                                              attempt, retry_of, requested_by, reason,
-                                             max_runtime_minutes, max_retries, queued_at)
+                                             max_runtime_minutes, max_retries, queued_at,
+                                             require_node, require_labels_json)
                      SELECT $1, task_id, project_id, harness, purpose, 'queued', attempt + 1,
-                            id, requested_by, reason, max_runtime_minutes, max_retries, $2
+                            id, requested_by, reason, max_runtime_minutes, max_retries, $2,
+                            require_node, require_labels_json
                        FROM fleet_runs WHERE id = $3
                      ON CONFLICT DO NOTHING",
                 )

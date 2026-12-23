@@ -191,9 +191,41 @@ pub async fn queue_followup(
             reason: "followup".to_string(),
             max_runtime_minutes: settings.fleet_max_runtime_minutes(),
             max_retries: settings.fleet_max_retries(),
+            require_node: settings.fleet_node(),
+            require_labels: settings.fleet_labels(),
             now,
         })
         .await
+}
+
+/// Where a run may go: the node it must run on and the labels that node must carry. Empty
+/// fields fall back to the project's settings.
+#[derive(Debug, Clone, Default)]
+pub struct Placement {
+    pub node: Option<String>,
+    pub labels: Vec<String>,
+}
+
+impl Placement {
+    /// The placement checked by the same rules as `fleet.node` and `fleet.labels`.
+    fn checked(self) -> Result<Self, FleetError> {
+        let check = |key: &str, v: serde_json::Value| {
+            crate::settings::spec(key)
+                .expect("a registered key")
+                .validate(&v)
+                .map_err(|why| FleetError::Refused(format!("The {key} selector {why}.")))
+        };
+        let node = match self.node {
+            Some(n) => check("fleet.node", serde_json::json!(n))?
+                .as_str()
+                .filter(|n| !n.is_empty())
+                .map(str::to_string),
+            None => None,
+        };
+        let labels = serde_json::from_value(check("fleet.labels", serde_json::json!(self.labels))?)
+            .unwrap_or_default();
+        Ok(Self { node, labels })
+    }
 }
 
 /// `https://github.com/<owner>/<name>.git` for a `github.com/<owner>/<name>` project key.
@@ -245,15 +277,30 @@ impl FleetService {
             .await;
     }
 
-    /// Queues task `task` on the fleet (**Run on fleet**). Only a GitHub project's task
-    /// runs on a fleet; `harness` defaults to the project's `fleet.default_harness`. A task
-    /// held by the session of an ended run of it queues a `followup` run that takes it over.
+    /// `request_run_placed` with the project's own placement (`fleet.node`, `fleet.labels`).
     pub async fn request_run(
         &self,
         task: TaskId,
         harness: Option<&str>,
         requested_by: &str,
     ) -> Result<FleetRun, FleetError> {
+        self.request_run_placed(task, harness, Placement::default(), requested_by)
+            .await
+    }
+
+    /// Queues task `task` on the fleet (**Run on fleet**). Only a GitHub project's task
+    /// runs on a fleet; `harness` defaults to the project's `fleet.default_harness`. A task
+    /// held by the session of an ended run of it queues a `followup` run that takes it over.
+    /// `placement`'s node and labels each win over the project's `fleet.node` and
+    /// `fleet.labels`; left empty, the project's apply.
+    pub async fn request_run_placed(
+        &self,
+        task: TaskId,
+        harness: Option<&str>,
+        placement: Placement,
+        requested_by: &str,
+    ) -> Result<FleetRun, FleetError> {
+        let placement = placement.checked()?;
         let t = self.store.get_task(task).await?.ok_or(FleetError::NoTask)?;
         let project = self
             .store
@@ -302,6 +349,12 @@ impl FleetService {
             reason: "manual".to_string(),
             max_runtime_minutes: settings.fleet_max_runtime_minutes(),
             max_retries: settings.fleet_max_retries(),
+            require_node: placement.node.or_else(|| settings.fleet_node()),
+            require_labels: if placement.labels.is_empty() {
+                settings.fleet_labels()
+            } else {
+                placement.labels
+            },
             now: self.clock.now(),
         };
         match self.store.fleet_queue_run(&run).await? {

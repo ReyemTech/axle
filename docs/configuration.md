@@ -466,6 +466,8 @@ Fleet runs read these settings (Settings page, **Work and wake-ups** section):
 | Key | Values | What it does |
 |---|---|---|
 | `fleet.default_harness` | `claude-code` or `codex`, per project | The harness **Run on fleet** starts when none is picked. |
+| `fleet.node` | A node name, blank for any (the default), per project | The node **Run on fleet** places the project's runs on. A node typed into the form wins. See [placement](fleets.md#placement-which-node-takes-a-run). |
+| `fleet.labels` | A list of labels, default `[]`, per project | Labels a node must carry to run the project's runs, such as `["arm64", "executor:docker"]`. Labels typed into the form win. |
 | `fleet.max_runtime_minutes` | 10 to 1440, default 120, per project | A run past it is stopped as `timed_out` (not retried). Its run token expires 15 minutes later. |
 | `fleet.max_retries` | 0 to 5, default 1, per project | How often a `lost` run (its node stopped heartbeating for 2 minutes) is queued again. |
 | `fleet.unclaimed_alert_minutes` | 1 to 1440, default 10, per project | How long a queued run waits for a node before Needs you says why. |

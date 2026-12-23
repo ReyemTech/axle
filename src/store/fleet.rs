@@ -156,6 +156,10 @@ pub struct FleetRun {
     pub log_tail: Option<String>,
     pub run_token_id: Option<TokenId>,
     pub log_bytes: i64,
+    /// Placement: only the node of this name claims the run.
+    pub require_node: Option<String>,
+    /// Placement: only a node carrying every one of these labels claims the run.
+    pub require_labels: Vec<String>,
 }
 
 /// A run to queue (`Store::fleet_queue_run`).
@@ -170,7 +174,37 @@ pub struct NewRun {
     pub reason: String,
     pub max_runtime_minutes: u32,
     pub max_retries: u32,
+    /// Placement (`FleetRun::require_node`).
+    pub require_node: Option<String>,
+    /// Placement (`FleetRun::require_labels`); empty means any.
+    pub require_labels: Vec<String>,
     pub now: OffsetDateTime,
+}
+
+impl FleetRun {
+    /// The run's selector in words (`node macmini, labels arm64, executor:docker`), `None`
+    /// when any node may claim it.
+    pub fn selector(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(node) = &self.require_node {
+            parts.push(format!("node {node}"));
+        }
+        if !self.require_labels.is_empty() {
+            parts.push(format!("labels {}", self.require_labels.join(", ")));
+        }
+        (!parts.is_empty()).then(|| parts.join("; "))
+    }
+
+    /// Whether `node` matches the run's selector (the claim's own rule).
+    pub fn placeable_on(&self, node: &FleetNode) -> bool {
+        self.require_node.as_ref().is_none_or(|n| *n == node.name)
+            && self.require_labels.iter().all(|l| node.labels.contains(l))
+    }
+}
+
+/// Labels as stored in `require_labels_json`: `NULL` for none.
+pub fn labels_json(labels: &[String]) -> Option<String> {
+    (!labels.is_empty()).then(|| serde_json::to_string(labels).unwrap_or_default())
 }
 
 /// Why `fleet_queue_run` queued nothing.

@@ -1299,6 +1299,14 @@ pub(super) fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
             }
         }
         Kind::Text { .. } | Kind::Login => v.as_str().unwrap_or_default().to_string(),
+        Kind::NodeName => match v.as_str().unwrap_or_default() {
+            "" => "Any node".into(),
+            n => n.to_string(),
+        },
+        Kind::Labels => match labels_text(v) {
+            t if t.is_empty() => "None".into(),
+            t => t,
+        },
         Kind::Instructions => match v.as_str().map(str::trim).unwrap_or_default() {
             "" => "None".into(),
             t => format!(
@@ -1620,6 +1628,20 @@ fn fields(e: &EffectiveSetting, all: &[Project], custom: &Value) -> Vec<Field> {
                 _ => "@codex review",
             },
             rows: 0,
+            ..Field::default()
+        }],
+        Kind::NodeName | Kind::Labels => vec![Field {
+            name: "value".into(),
+            label: "Value",
+            control: "text",
+            value: match e.spec.kind {
+                Kind::Labels => labels_text(v),
+                _ => v.as_str().unwrap_or_default().to_string(),
+            },
+            placeholder: match e.spec.kind {
+                Kind::Labels => "arm64, executor:docker",
+                _ => "macmini",
+            },
             ..Field::default()
         }],
         Kind::Instructions => vec![Field {
@@ -2351,6 +2373,8 @@ fn first_field(kind: Kind) -> &'static str {
         | Kind::Choice(_)
         | Kind::Text { .. }
         | Kind::Login
+        | Kind::NodeName
+        | Kind::Labels
         | Kind::Instructions => "value",
         // The empty group is always there, so `s0:name` is always posted.
         Kind::Schedules => "s0:name",
@@ -2383,7 +2407,8 @@ fn form_value(key: &str, kind: Kind, form: &HashMap<String, String>) -> UiResult
             Ok(n) if n.is_finite() => json!(n),
             _ => return Err(UiError::Invalid("Not saved: enter a number.".into())),
         },
-        Kind::Choice(_) | Kind::Login => json!(get("value")),
+        Kind::Choice(_) | Kind::Login | Kind::NodeName => json!(get("value")),
+        Kind::Labels => json!(split_labels(get("value"))),
         // A textarea posts its line breaks as CRLF; store them as LF.
         Kind::Text { .. } | Kind::Instructions => json!(get("value").replace("\r\n", "\n")),
         Kind::DefaultView => json!({
@@ -3011,6 +3036,21 @@ pub async fn save_section(
         write(&state, scope, key, Write::Set(value)).await?;
     }
     Ok(Redirect::to(&back(scope, &format!("section-{section}"))).into_response())
+}
+
+/// A `Kind::Labels` value as the comma list its text field shows.
+fn labels_text(v: &Value) -> String {
+    let list: Vec<String> = serde_json::from_value(v.clone()).unwrap_or_default();
+    list.join(", ")
+}
+
+/// Labels typed as one line, split on commas and spaces.
+pub(crate) fn split_labels(text: &str) -> Vec<String> {
+    text.split([',', ' ', '\n', '\t'])
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 #[cfg(test)]

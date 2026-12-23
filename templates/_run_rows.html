@@ -7,7 +7,7 @@
   <tbody>
   {% for r in runs %}
   <tr data-run="{{ r.id }}">
-    <td><a class="mono" href="{{ r.href }}">{{ r.short }}</a> <span class="muted">{{ r.purpose }}</span></td>
+    <td><a class="mono" href="{{ r.href }}">{{ r.short }}</a> <span class="muted">{{ r.purpose }}</span>{% if let Some(sel) = r.selector %}<br><span class="muted run-selector">Needs {{ sel }}</span>{% endif %}{% if let Some(w) = r.waiting %}<br><span class="muted run-waiting">Waiting because: {{ w }}</span>{% endif %}</td>
     {% if with_task %}<td><a href="{{ r.task_href }}">{{ r.task_title }}</a></td>{% endif %}
     <td><span class="state run-state">{% call ui::state(r.aspect, r.state) %}{% endcall %}</span></td>
     <td>{% if let Some(o) = r.outcome %}{{ o }}{% else %}<span class="muted">{% if r.live %}not yet{% else %}not recorded{% endif %}</span>{% endif %}</td>

@@ -138,6 +138,17 @@ impl Env {
         active: &[(FleetRunId, i64)],
         drain: Option<bool>,
     ) -> axle::store::HeartbeatOutcome {
+        self.beat_labelled(node, capacity, active, drain, &[]).await
+    }
+
+    async fn beat_labelled(
+        &self,
+        node: &FleetNode,
+        capacity: u32,
+        active: &[(FleetRunId, i64)],
+        drain: Option<bool>,
+        labels: &[&str],
+    ) -> axle::store::HeartbeatOutcome {
         self.store
             .fleet_heartbeat(
                 node.id,
@@ -150,7 +161,7 @@ impl Env {
                         })
                         .to_vec(),
                     capacity,
-                    labels: Vec::new(),
+                    labels: labels.iter().map(|l| l.to_string()).collect(),
                     active: active.to_vec(),
                     version: "0.3.0".into(),
                     os: "macos".into(),
@@ -183,6 +194,8 @@ impl Env {
             reason: "manual".into(),
             max_runtime_minutes: 10,
             max_retries: retries,
+            require_node: None,
+            require_labels: Vec::new(),
             now: self.now(),
         }
     }
@@ -1074,3 +1087,64 @@ store_matrix!(log_tail_skips_stdout_and_short_ids_resolve, |store: Arc<
         None
     );
 });
+
+store_matrix!(
+    a_run_goes_only_to_a_node_its_selector_matches,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let creator = env.agent("mac").await;
+        let task = env.task(&creator, None).await;
+        let plain = env.node("macmini", 1).await;
+        env.beat_labelled(&plain, 1, &[], None, &["arm64"]).await;
+        let boxed = env.node("buildbox", 1).await;
+        env.beat_labelled(&boxed, 1, &[], None, &["arm64", "executor:docker"])
+            .await;
+        let mut wanted = env.new_run(&task, "claude-code", 1);
+        wanted.require_labels = vec!["executor:docker".into()];
+        let queued = env
+            .store
+            .fleet_queue_run(&wanted)
+            .await
+            .unwrap()
+            .expect("queued");
+        assert_eq!(queued.require_labels, vec!["executor:docker".to_string()]);
+        assert_eq!(queued.require_node, None);
+
+        assert!(
+            env.claim(&plain).await.is_none(),
+            "a node without the label never gets the run"
+        );
+        let (run, _) = env
+            .claim(&boxed)
+            .await
+            .expect("the matching node claims it");
+        assert_eq!(run.id, queued.id);
+
+        // The node goes quiet: the retry keeps the selector, so only the matching node takes it.
+        env.clock.advance(Duration::minutes(3));
+        let expired = env.store.fleet_expire(env.now()).await.unwrap();
+        let retry = expired[0].retry.clone().expect("a retry");
+        assert_eq!(retry.require_labels, vec!["executor:docker".to_string()]);
+        env.beat_labelled(&plain, 1, &[], None, &["arm64"]).await;
+        env.beat_labelled(&boxed, 1, &[], None, &["arm64", "executor:docker"])
+            .await;
+        assert!(env.claim(&plain).await.is_none());
+        let (again, _) = env.claim(&boxed).await.expect("the retry");
+        assert_eq!(again.id, retry.id);
+
+        // A run naming a node goes to that node only, labels or not.
+        let named = env.task(&creator, None).await;
+        let mut on_mini = env.new_run(&named, "claude-code", 0);
+        on_mini.require_node = Some("macmini".into());
+        on_mini.require_labels = vec!["arm64".into()];
+        env.store.fleet_queue_run(&on_mini).await.unwrap().unwrap();
+        let other = env.node("spare", 1).await;
+        env.beat_labelled(&other, 1, &[], None, &["arm64"]).await;
+        assert!(
+            env.claim(&other).await.is_none(),
+            "another name never gets it"
+        );
+        let (mine, _) = env.claim(&plain).await.expect("the named node claims it");
+        assert_eq!(mine.require_node.as_deref(), Some("macmini"));
+    }
+);

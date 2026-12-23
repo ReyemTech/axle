@@ -335,6 +335,10 @@
         <select id="fleet-harness" name="harness"{% if f.refusal.is_some() %} disabled{% endif %}>
           {% for h in f.harnesses %}<option value="{{ h.value }}"{% if h.selected %} selected{% endif %}{% if !h.offered %} disabled{% endif %}>{{ h.label }}{% if !h.offered %} (no node offers it){% endif %}</option>{% endfor %}
         </select>
+        <label for="fleet-node">Node <span class="muted">(optional)</span></label>
+        <input id="fleet-node" name="node" type="text" maxlength="100" placeholder="{{ f.node_default }}" autocomplete="off"{% if f.refusal.is_some() %} disabled{% endif %}>
+        <label for="fleet-labels">Labels <span class="muted">(optional, comma separated)</span></label>
+        <input id="fleet-labels" name="labels" type="text" placeholder="{{ f.labels_default }}" autocomplete="off"{% if f.refusal.is_some() %} disabled{% endif %}>
         <button type="submit"{% if let Some(r) = f.refusal %} disabled aria-describedby="fleet-refusal"{% endif %}>{{ f.verb }}</button>
         {% if let Some(r) = f.refusal %}<p class="hint" id="fleet-refusal">{{ r }}</p>{% else %}<p class="hint">A node clones the repository and starts the harness on this task; the run page shows its log.</p>{% endif %}
       </form>

@@ -197,6 +197,8 @@ async fn queue(store: &dyn Store, clock: &TestClock, task: &Task) -> FleetRun {
             reason: "manual".into(),
             max_runtime_minutes: 60,
             max_retries: 1,
+            require_node: None,
+            require_labels: Vec::new(),
             now: clock.now(),
         })
         .await
@@ -569,6 +571,8 @@ async fn queue_run(store: &dyn Store, clock: &TestClock, task: &Task) -> FleetRu
             reason: "manual".into(),
             max_runtime_minutes: 60,
             max_retries: 1,
+            require_node: None,
+            require_labels: Vec::new(),
             now: clock.now(),
         })
         .await

@@ -13,7 +13,7 @@ use crate::store::{
     RunFilter, RunFinish, RunGithubToken, RunLogLine, RunOutcome, RunStatus, ScopeKeyKind,
     StoreError, StoreResult, run_short_tail, run_token_label,
 };
-use crate::store::{LOG_TAIL_MAX, tail_of};
+use crate::store::{LOG_TAIL_MAX, labels_json, tail_of};
 
 use super::SqliteStore;
 use super::common::{drop_scope_key, opt_uuid, parse_text, ts, uuid_of, write_token_scope};
@@ -24,7 +24,7 @@ macro_rules! run_cols {
          status, outcome, attempt, retry_of, requested_by, reason, max_runtime_minutes, \
          max_retries, lease_expires_at, lease_epoch, deadline_at, queued_at, claimed_at, \
          started_at, ended_at, exit_code, branch, head_sha, summary, error, log_tail, run_token_id, \
-         log_bytes"
+         log_bytes, require_node, require_labels_json"
     };
 }
 
@@ -88,6 +88,11 @@ fn run_from(r: &SqliteRow) -> StoreResult<FleetRun> {
         log_tail: r.try_get("log_tail")?,
         run_token_id: opt_uuid(r, "run_token_id")?,
         log_bytes: r.try_get("log_bytes")?,
+        require_node: r.try_get("require_node")?,
+        require_labels: r
+            .try_get::<Option<String>, _>("require_labels_json")?
+            .map(|t| json_list(&t))
+            .unwrap_or_default(),
     })
 }
 
@@ -364,8 +369,9 @@ impl SqliteStore {
         let inserted = sqlx::query(
             "INSERT INTO fleet_runs (scope_id, id, task_id, project_id, harness, purpose,
                                      status, requested_by, reason, max_runtime_minutes,
-                                     max_retries, queued_at)
-             SELECT ?1, ?2, t.id, t.project_id, ?3, ?4, 'queued', ?5, ?6, ?7, ?8, ?9
+                                     max_retries, queued_at, require_node,
+                                     require_labels_json)
+             SELECT ?1, ?2, t.id, t.project_id, ?3, ?4, 'queued', ?5, ?6, ?7, ?8, ?9, ?11, ?12
                FROM tasks t
               WHERE t.scope_id = ?1 AND t.id = ?10
                 AND (t.status = 'open'
@@ -388,6 +394,8 @@ impl SqliteStore {
         .bind(i64::from(run.max_retries))
         .bind(&now)
         .bind(run.task.to_string())
+        .bind(&run.require_node)
+        .bind(labels_json(&run.require_labels))
         .execute(&mut *tx)
         .await?
         .rows_affected()
@@ -434,7 +442,7 @@ impl SqliteStore {
         let now = offer.now;
         let mut tx = self.db.write().await?;
         let Some(n) = sqlx::query(
-            "SELECT name, capacity FROM fleet_nodes
+            "SELECT name, capacity, labels_json FROM fleet_nodes
               WHERE scope_id = ?1 AND id = ?2 AND status = 'active'",
         )
         .bind(in_scope)
@@ -446,6 +454,7 @@ impl SqliteStore {
         };
         let name: String = n.try_get("name")?;
         let capacity: i64 = n.try_get("capacity")?;
+        let labels: String = n.try_get("labels_json")?;
         let used: Vec<i64> = sqlx::query_scalar(concat!(
             "SELECT slot FROM fleet_runs WHERE scope_id = ?1 AND node_id = ?2 AND status IN ",
             held!()
@@ -462,12 +471,18 @@ impl SqliteStore {
             "SELECT r.id FROM fleet_runs r JOIN tasks t ON t.scope_id = ?1 AND t.id = r.task_id
               WHERE r.scope_id = ?1 AND r.status = 'queued'
                 AND r.harness IN (SELECT value FROM json_each(?2))
+                AND (r.require_node IS NULL OR r.require_node = ?3)
+                AND (r.require_labels_json IS NULL
+                     OR NOT EXISTS (SELECT 1 FROM json_each(r.require_labels_json) w
+                                     WHERE w.value NOT IN (SELECT value FROM json_each(?4))))
               ORDER BY ",
             priority_rank!(),
             " DESC, r.queued_at, r.id LIMIT 1"
         ))
         .bind(in_scope)
         .bind(&harnesses)
+        .bind(&name)
+        .bind(&labels)
         .fetch_optional(&mut *tx)
         .await?;
         let Some(picked) = picked else {
@@ -874,9 +889,11 @@ impl SqliteStore {
                 let added = sqlx::query(
                     "INSERT INTO fleet_runs (scope_id, id, task_id, project_id, harness, purpose,
                                              status, attempt, retry_of, requested_by, reason,
-                                             max_runtime_minutes, max_retries, queued_at)
+                                             max_runtime_minutes, max_retries, queued_at,
+                                             require_node, require_labels_json)
                      SELECT ?1, ?2, task_id, project_id, harness, purpose, 'queued', attempt + 1,
-                            id, requested_by, reason, max_runtime_minutes, max_retries, ?3
+                            id, requested_by, reason, max_runtime_minutes, max_retries, ?3,
+                            require_node, require_labels_json
                        FROM fleet_runs WHERE scope_id = ?1 AND id = ?4
                      ON CONFLICT DO NOTHING",
                 )
