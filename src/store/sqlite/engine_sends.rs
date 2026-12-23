@@ -204,9 +204,7 @@ impl SqliteStore {
         let mut tx = self.db.write().await?;
         let finished = (f.state != SendState::Failed).then(|| ts::enc(f.now));
         let now = ts::enc(f.now);
-        let queue_state = if f.refund {
-            "pending"
-        } else if f.state == SendState::Failed {
+        let queue_state = if f.refund || f.state == SendState::Failed {
             "pending"
         } else {
             "done"

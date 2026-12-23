@@ -2196,7 +2196,7 @@ impl WakeService {
                     continue;
                 }
                 // What it reports went away meanwhile (CI fixed, review answered, PR closed).
-                if !self.still_needed(&row, &task).await? {
+                if !self.still_needed(row, &task).await? {
                     self.settle_pending_wake_effect(
                         effect,
                         now,
@@ -2256,7 +2256,7 @@ impl WakeService {
                     // stagger is decided only under its task's lock, on the next pass.
                     || (row.trigger == WakeTrigger::NewTask
                         && !locked.contains(&Some(task.project_id)))
-                    || self.staggered(&row, now).await?
+                    || self.staggered(row, now).await?
                 {
                     self.settle_pending_wake_effect(
                         effect,
