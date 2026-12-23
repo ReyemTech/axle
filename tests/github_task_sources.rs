@@ -4,13 +4,14 @@ use std::sync::Arc;
 
 use axle::clock::TestClock;
 use axle::delivery::github::client::{GhError, GithubClient};
-use axle::delivery::github::credentials::{PurposeTokens, SecretToken};
+use axle::delivery::github::credentials::{PurposeTokens, SecretToken, TokenPurpose};
 use axle::delivery::github::permissions::{APP_EVENTS, APP_PERMISSIONS, READ_TOKEN_PERMISSIONS};
 use axle::delivery::github::task_sources::GithubTaskSource;
 use axle::delivery::links::RepoRef;
 use axle::domain::{Priority, ProjectId};
 use axle::service::task_sources::{SourceHint, TaskSourceAdapter, TaskSourceService};
 use axle::service::tasks::{NewTask, TaskService};
+use axle::shared::github_capability::{Capability, Verdict};
 use axle::store::{
     ExternalRefDraft, NewTaskSourceEffect, Store, TaskSourceConfig, TaskSourceEffectClaim,
 };
@@ -303,6 +304,15 @@ async fn reads_issue_and_follows_complete_pages() {
     );
 }
 
+async fn issues_write(client: &GithubClient) -> Verdict {
+    client
+        .capability_probed(&repo(), TokenPurpose::Merge, Capability::IssuesWrite)
+        .await
+}
+
+// An env token is not checked, so the save asks GitHub for its role with the write
+// credential: a role below triage proves Issues: write missing; a sufficient one proves
+// nothing about the token's own permissions (`Unknown`), never `Allowed`.
 #[tokio::test]
 async fn issue_write_probe_requires_triage_or_higher_on_the_write_credential() {
     let stub = GithubStub::start().await;
@@ -311,7 +321,10 @@ async fn issue_write_probe_requires_triage_or_higher_on_the_write_credential() {
         vec![StubResponse::ok(json!({"permissions":{"triage":true}}))],
     );
     let (gh_client, _db) = client(&stub).await;
-    assert_eq!(gh_client.probe_issue_write_access(&repo()).await, Ok(true));
+    assert!(
+        matches!(issues_write(&gh_client).await, Verdict::Unknown { .. }),
+        "a sufficient role is not proof"
+    );
     assert_eq!(
         stub.requests()[0].authorization.as_deref(),
         Some("Bearer ghp_merge")
@@ -323,7 +336,11 @@ async fn issue_write_probe_requires_triage_or_higher_on_the_write_credential() {
         vec![StubResponse::ok(json!({"permissions":{"pull":true}}))],
     );
     let (client, _db) = client(&denied).await;
-    assert_eq!(client.probe_issue_write_access(&repo()).await, Ok(false));
+    let v = issues_write(&client).await;
+    assert!(
+        matches!(&v, Verdict::Missing { cause, .. } if cause.contains("read access")),
+        "{v:?}"
+    );
 }
 
 #[tokio::test]
@@ -334,15 +351,14 @@ async fn issue_write_probe_reports_a_missing_repo_as_an_error() {
         vec![StubResponse::json(404, json!({"message":"Not Found"}))],
     );
     let (client, _db) = client(&stub).await;
-    assert_eq!(
-        client.probe_issue_write_access(&repo()).await,
-        Err(GhError::NotFound)
+    let v = issues_write(&client).await;
+    assert!(
+        matches!(&v, Verdict::Missing { cause, .. } if cause.starts_with("acme/web: ")),
+        "{v:?}"
     );
 }
 
-// Step 0 could not read `GET /repos/{repo}` with a real installation token, so this pins the
-// worst case: a body with no `permissions` object reads as no role, not as an error. The
-// App path never reaches this probe; it checks the installation's stored grants instead.
+// A body with no `permissions` object reads as no role: missing, not an error.
 #[tokio::test]
 async fn issue_write_probe_app_shaped_response() {
     let stub = GithubStub::start().await;
@@ -353,7 +369,10 @@ async fn issue_write_probe_app_shaped_response() {
         )],
     );
     let (client, _db) = client(&stub).await;
-    assert_eq!(client.probe_issue_write_access(&repo()).await, Ok(false));
+    assert!(matches!(
+        issues_write(&client).await,
+        Verdict::Missing { .. }
+    ));
 }
 
 #[tokio::test]

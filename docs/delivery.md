@@ -666,8 +666,26 @@ fails, Axle reports that failure by name and does not try the next one**: a susp
 removed App installation, a stored token GitHub rejected (it is marked invalid until you
 store a new one), a stored token sealed under another `AXL_SECRET_KEY` (`key_mismatch`,
 naming the key it was stored under), a stored token without `AXL_SECRET_KEY`
-(`no_secret_key`), or a permission the credential lacks ("App missing Pull requests: write
-on acme/web"). A server with only the env tokens behaves exactly as before.
+(`no_secret_key`), or a permission the credential lacks ("App missing Pull requests: write").
+A server with only the env tokens behaves exactly as before.
+
+### What each credential can prove
+
+Every permission check (the task-source save, `axl github status`, the refusal notes for
+labels, merges and stacks) goes through one capability check, which says what is
+missing and where to fix it, or says plainly that Axle cannot tell:
+
+| Credential | What decides | When Axle cannot tell |
+|---|---|---|
+| App installation | Its stored grants (no GitHub call). The fix: give the App the permission and accept it for the installation, in Settings → GitHub | Never |
+| Stored token | Its check from `axl github token`: a 403 is missing; a probe answered 404 or 422 is "not confirmed" | A permission the check does not test (Organization projects), a repository it was never checked on |
+| Env token (`AXL_GITHUB_TOKEN`, `AXL_GITHUB_MERGE_TOKEN`) | Nothing recorded: store it with `axl github token` to check it | Always, unless a check you start asks GitHub for the role |
+| Any token, by role (`GET /repos`, only for the task-source save) | A role below the one the permission needs (triage for Issues: write, write for Contents or Pull requests: write) proves it missing | A role that is enough: GitHub's docs do not say whether the role reflects a fine-grained token's own permissions, so it is never taken as proof |
+
+A fine-grained token cannot hold Checks; Axle reads checks through GraphQL, so no token is
+asked for it. The token's kind (fine-grained `github_pat_`, classic `ghp_`) is kept with its
+check, so a fix names the fine-grained token's repository permissions or the classic
+token's `repo` scope.
 
 **The App.** Set `AXL_GITHUB_APP_ID` and `AXL_GITHUB_APP_PRIVATE_KEY`
 ([configuration](configuration.md)), or create and store it with `axl github app create`

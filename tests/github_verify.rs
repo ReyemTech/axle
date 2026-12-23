@@ -21,6 +21,7 @@ fn readable(stub: &GithubStub) {
         )],
     );
     for p in [
+        "/repos/acme/web/issues?per_page=1",
         "/repos/acme/web/pulls?per_page=1",
         "/repos/acme/web/commits?per_page=1",
         "/repos/acme/web/deployments?per_page=1",
@@ -95,8 +96,14 @@ async fn merge_write_probes() {
         .check(&token(), "acme/web", TokenPurpose::Merge)
         .await;
     assert_eq!(check.missing, vec!["Contents: write".to_string()]);
-    // A 404 on PR #0 proves nothing: unverified, not granted.
-    assert_eq!(check.unverified, vec!["Pull requests: write".to_string()]);
+    // A 404 on PR #0 (and issue #0) proves nothing: unverified, not granted.
+    assert_eq!(
+        check.unverified,
+        vec![
+            "Pull requests: write".to_string(),
+            "Issues: write".to_string()
+        ]
+    );
     let methods: Vec<String> = stub
         .requests()
         .iter()
@@ -104,6 +111,25 @@ async fn merge_write_probes() {
         .collect();
     assert!(methods.contains(&"PUT /repos/acme/web/pulls/0/merge".to_string()));
     assert!(methods.contains(&"PATCH /repos/acme/web/pulls/0".to_string()));
+    assert!(methods.contains(&"PATCH /repos/acme/web/issues/0".to_string()));
+}
+
+// The probes follow `needed`, so the check cannot drift from what status asks for; what
+// it probed is recorded, and Projects (no per-repository probe) is not among it.
+#[tokio::test]
+async fn probes_follow_needed_and_record_what_they_checked() {
+    use axle::shared::github_capability::{Capability, CredentialKind, needed};
+    for purpose in [TokenPurpose::Read, TokenPurpose::Merge] {
+        let stub = GithubStub::start().await;
+        readable(&stub);
+        let check = TokenVerifier::new(stub.url.clone())
+            .check(&token(), "acme/web", purpose)
+            .await;
+        for cap in needed(purpose == TokenPurpose::Merge, CredentialKind::Classic) {
+            let probed = check.checked.contains(&cap.words());
+            assert_eq!(probed, cap != Capability::ProjectsRead, "{cap:?} {check:?}");
+        }
+    }
 }
 
 #[tokio::test]

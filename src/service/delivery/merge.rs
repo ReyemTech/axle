@@ -181,8 +181,9 @@ pub enum MergeError {
     Delivery(#[from] DeliveryError),
 }
 
-fn refusal_hint(r: &MergeRefused) -> &'static str {
-    match r {
+fn refusal_hint(r: &MergeRefused) -> std::borrow::Cow<'static, str> {
+    use crate::shared::github_capability::{Capability, CredentialKind, fix};
+    let hint: &'static str = match r {
         MergeRefused::HeadMoved => {
             "wait for the delivery engine to read the new head, then try again."
         }
@@ -194,11 +195,28 @@ fn refusal_hint(r: &MergeRefused) -> &'static str {
             "open the PR on GitHub to see what its merge queue needs."
         }
         MergeRefused::Forbidden => {
-            "give AXL_GITHUB_MERGE_TOKEN the Contents repository permission set to write here."
+            return format!(
+                "for AXL_GITHUB_MERGE_TOKEN: {}",
+                fix(
+                    CredentialKind::Token,
+                    Capability::ContentsWrite,
+                    "this repository",
+                    None
+                )
+            )
+            .into();
         }
-        MergeRefused::ForbiddenBy { .. } => {
-            "give that credential the Contents repository permission set to write here, or set \
-             delivery.write_credential to pat for this project."
+        MergeRefused::ForbiddenBy { credential } => {
+            return format!(
+                "{} Or set delivery.write_credential to pat for this project.",
+                fix(
+                    CredentialKind::from_words(credential),
+                    Capability::ContentsWrite,
+                    "this repository",
+                    None
+                )
+            )
+            .into();
         }
         MergeRefused::NoMergeToken => {
             "install the GitHub App on this repository, store a merge token, or set \
@@ -206,7 +224,8 @@ fn refusal_hint(r: &MergeRefused) -> &'static str {
         }
         MergeRefused::NoAccess => "check the merge token's repository access.",
         MergeRefused::Gh(_) => "try again shortly.",
-    }
+    };
+    hint.into()
 }
 
 impl From<crate::store::StoreError> for MergeError {

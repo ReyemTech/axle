@@ -12,8 +12,10 @@ use async_trait::async_trait;
 use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
 
+use super::capability::Judged;
 use crate::delivery::links::RepoRef;
 use crate::domain::{AgentId, ProjectId, TaskId};
+use crate::shared::github_capability::Capability;
 
 /// The task a review request or review-thread reply is posted for, passed to
 /// `GithubCredentials::resolve_pat` and `pat_login`. Axle's own providers ignore it (one
@@ -289,6 +291,22 @@ pub trait GithubCredentials: Send + Sync {
     async fn pat_login(&self, _ctx: &ReviewContext) -> Option<String> {
         None
     }
+
+    /// What the credential `resolve` would use may do on `repo`: a verdict for each of
+    /// `caps` (`None`: what `needed` asks of its kind), from what Axle has recorded, with no
+    /// GitHub call. `None` when there is no credential. The default records nothing, so
+    /// every verdict is `Unknown` (`delivery::github::capability`).
+    async fn capabilities(
+        &self,
+        repo: &RepoRef,
+        purpose: TokenPurpose,
+        caps: Option<&[Capability]>,
+    ) -> Result<Option<Judged>, CredentialError> {
+        Ok(self
+            .source_for(repo, purpose)
+            .await?
+            .map(|source| super::capability::unrecorded(&source, purpose, caps)))
+    }
 }
 
 /// One token per purpose, the same for every repo: `AXL_GITHUB_TOKEN` reads,
@@ -418,6 +436,18 @@ impl GithubCredentials for ByPurpose {
     ) -> Result<Option<Resolved>, CredentialError> {
         match &self.0.merge {
             Some(p) => p.resolve_pat(repo, ctx).await,
+            None => Ok(None),
+        }
+    }
+
+    async fn capabilities(
+        &self,
+        repo: &RepoRef,
+        purpose: TokenPurpose,
+        caps: Option<&[Capability]>,
+    ) -> Result<Option<Judged>, CredentialError> {
+        match self.provider(purpose) {
+            Some(p) => p.capabilities(repo, purpose, caps).await,
             None => Ok(None),
         }
     }

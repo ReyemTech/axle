@@ -418,7 +418,7 @@ work queue.
 | `no_credential` | no credential covers the repository | configure one ([Turn it on](#turn-it-on)) |
 | `no_write_credential` | an action that writes to GitHub found no write credential | install the App with write access, store a merge token (`axl github token --merge`) or set `AXL_GITHUB_MERGE_TOKEN` |
 | `invalid_credential` | GitHub rejected the token | store a new one; a rejected stored token stays invalid until you do |
-| `missing_permission` | the credential lacks a permission ("App missing Pull requests: write on acme/web") | grant it ([the token](delivery.md#the-token), [the merge token](delivery.md#the-merge-token)) |
+| `missing_permission` | the credential lacks a permission ("App missing Pull requests: write") | grant it ([the token](delivery.md#the-token), [the merge token](delivery.md#the-merge-token)) |
 | `not_found` | the credential cannot see the repository (a PR the repository no longer has is marked gone instead, see [Guarantees](#guarantees)) | add the repository to the token or the App installation |
 | `installation_suspended`, `installation_missing` | the App installation is suspended or was removed | unsuspend or reinstall the App on GitHub |
 | `rate_limited`, `secondary_limit` | GitHub's limits | wait for the reset; set up webhooks so the reconcile runs every 10 minutes; use the App for its own limit |

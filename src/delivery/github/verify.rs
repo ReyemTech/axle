@@ -14,6 +14,7 @@ use time::OffsetDateTime;
 use super::client::{REQUEST_TIMEOUT, rate_limit};
 use super::credentials::{CredentialError, SecretToken, TokenPurpose};
 use super::permissions::describe;
+use crate::shared::github_capability::{Capability, CredentialKind, needed};
 
 const REST_API_VERSION: &str = "2022-11-28";
 
@@ -51,7 +52,7 @@ fn repo_path(repo: &str) -> String {
 struct Probe {
     method: reqwest::Method,
     path: String,
-    permission: &'static str,
+    permission: String,
 }
 
 enum Outcome {
@@ -59,6 +60,34 @@ enum Outcome {
     Refused(String),
     NotFound,
     Failed(String),
+}
+
+/// The probe that stands for `cap` on `repo`, or `None` when none is per repository (or
+/// `GET /repos` itself, for Metadata). Writes go to PR #0 and issue #0, which never exist.
+fn probe_for(cap: Capability, repo: &str, default_branch: &str) -> Option<Probe> {
+    use reqwest::Method;
+    let (method, path) = match cap {
+        Capability::IssuesRead => (Method::GET, format!("/repos/{repo}/issues?per_page=1")),
+        Capability::PullsRead => (Method::GET, format!("/repos/{repo}/pulls?per_page=1")),
+        Capability::ContentsRead => (Method::GET, format!("/repos/{repo}/commits?per_page=1")),
+        Capability::DeploymentsRead => {
+            (Method::GET, format!("/repos/{repo}/deployments?per_page=1"))
+        }
+        Capability::StatusesRead => (
+            Method::GET,
+            format!("/repos/{repo}/commits/{default_branch}/status"),
+        ),
+        Capability::ContentsWrite => (Method::PUT, format!("/repos/{repo}/pulls/0/merge")),
+        Capability::PullsWrite => (Method::PATCH, format!("/repos/{repo}/pulls/0")),
+        Capability::IssuesWrite => (Method::PATCH, format!("/repos/{repo}/issues/0")),
+        _ => return None,
+    };
+    let (name, level) = cap.pair();
+    Some(Probe {
+        method,
+        path,
+        permission: format!("{name}={level}"),
+    })
 }
 
 pub struct TokenVerifier {
@@ -136,7 +165,7 @@ impl TokenVerifier {
                         .and_then(|v| v.to_str().ok())
                         .map(describe)
                         .filter(|d| !d.is_empty());
-                    Outcome::Refused(named.unwrap_or_else(|| describe(p.permission)))
+                    Outcome::Refused(named.unwrap_or_else(|| describe(&p.permission)))
                 }
                 s => Outcome::Failed(format!("HTTP {s}")),
             },
@@ -154,6 +183,7 @@ impl TokenVerifier {
             missing: Vec::new(),
             error: None,
             unverified: Vec::new(),
+            checked: Vec::new(),
         };
         let sent = self
             .send(token, reqwest::Method::GET, &format!("/repos/{repo}"))
@@ -189,6 +219,7 @@ impl TokenVerifier {
             }
             Ok((403, headers, _)) => {
                 check.visible = true;
+                check.checked.push(Capability::MetadataRead.words());
                 let named = headers
                     .get("x-accepted-github-permissions")
                     .and_then(|v| v.to_str().ok())
@@ -204,58 +235,40 @@ impl TokenVerifier {
             }
         };
         check.visible = true;
-        let get = |path: String, permission| Probe {
-            method: reqwest::Method::GET,
-            path,
-            permission,
-        };
-        // No Checks probe: a fine-grained token cannot hold Checks (GitHub's form has no such
-        // permission) and the engine reads checks through GraphQL's `statusCheckRollup`, so a
-        // `/check-runs` 403 would report a permission no token can get.
-        let mut probes = vec![
-            get(
-                format!("/repos/{repo}/pulls?per_page=1"),
-                "pull_requests=read",
-            ),
-            get(format!("/repos/{repo}/commits?per_page=1"), "contents=read"),
-            get(
-                format!("/repos/{repo}/deployments?per_page=1"),
-                "deployments=read",
-            ),
-            get(
-                format!("/repos/{repo}/commits/{default_branch}/status"),
-                "statuses=read",
-            ),
-        ];
-        if purpose == TokenPurpose::Merge {
-            // A merge token needs only these reads; the rest belong to the read token.
-            probes.retain(|p| {
-                p.permission == "pull_requests=read" || p.permission == "contents=read"
-            });
-            probes.push(Probe {
-                method: reqwest::Method::PUT,
-                path: format!("/repos/{repo}/pulls/0/merge"),
-                permission: "contents=write",
-            });
-            probes.push(Probe {
-                method: reqwest::Method::PATCH,
-                path: format!("/repos/{repo}/pulls/0"),
-                permission: "pull_requests=write",
-            });
+        check.checked.push(Capability::MetadataRead.words());
+        // The probes follow `needed`, so the check tests what status asks for. A write also
+        // probes the read it includes. There is no Checks probe (a token cannot hold Checks)
+        // and no Projects probe (none is per repository): those stay unconfirmed.
+        let kind = CredentialKind::from_token(token.expose());
+        let mut caps: Vec<Capability> = Vec::new();
+        for cap in needed(purpose == TokenPurpose::Merge, kind) {
+            for c in cap.read_of().into_iter().chain([cap]) {
+                if !caps.contains(&c) {
+                    caps.push(c);
+                }
+            }
         }
+        let probes: Vec<Probe> = caps
+            .into_iter()
+            .filter_map(|cap| probe_for(cap, repo, &default_branch))
+            .collect();
         for p in &probes {
             match self.probe(token, p).await {
-                Outcome::Allowed => {}
+                Outcome::Allowed => {
+                    check.checked.push(describe(&p.permission));
+                }
                 // The repository is visible, so a read probe's 404 (or 422) likely means the
                 // permission is missing; a write probe on PR #0 proves nothing either way.
                 // Neither is granted.
                 Outcome::NotFound => {
-                    let what = describe(p.permission);
+                    check.checked.push(describe(&p.permission));
+                    let what = describe(&p.permission);
                     if !check.unverified.contains(&what) {
                         check.unverified.push(what);
                     }
                 }
                 Outcome::Refused(what) => {
+                    check.checked.push(describe(&p.permission));
                     if !check.missing.contains(&what) {
                         check.missing.push(what);
                     }

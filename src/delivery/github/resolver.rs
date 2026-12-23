@@ -391,7 +391,7 @@ impl CredentialResolver {
         Ok(accounts)
     }
 
-    async fn stored_pat(
+    pub(super) async fn stored_pat(
         &self,
         purpose: TokenPurpose,
     ) -> Result<Option<SealedForgeCredential>, CredentialError> {
@@ -664,6 +664,15 @@ fn open_error(e: OpenError, what: String) -> CredentialError {
 
 #[async_trait]
 impl GithubCredentials for CredentialResolver {
+    async fn capabilities(
+        &self,
+        repo: &RepoRef,
+        purpose: TokenPurpose,
+        caps: Option<&[crate::shared::github_capability::Capability]>,
+    ) -> Result<Option<super::capability::Judged>, CredentialError> {
+        self.judge(repo, purpose, caps).await
+    }
+
     async fn token_for(
         &self,
         repo: &RepoRef,

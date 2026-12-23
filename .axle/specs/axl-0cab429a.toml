@@ -3,19 +3,15 @@
 [[spec]]
 name = "capability-table-per-kind"
 run = "cargo nextest run --no-tests=fail -E 'test(/github_capability::tests::/)'"
-expect = "fail"
 
 [[spec]]
 name = "app-capability-makes-no-github-call"
 run = "cargo nextest run --no-tests=fail -E 'binary(delivery) & test(/^github_resolver::capability_/)'"
-expect = "fail"
 
 [[spec]]
 name = "status-lanes-come-from-capability"
 run = "cargo nextest run --no-tests=fail -E 'binary(delivery) & test(/^forge_status::capability_/)'"
-expect = "fail"
 
 [[spec]]
 name = "cli-status-names-where-to-fix"
 run = "cargo nextest run --no-tests=fail -E 'binary(cli) & test(/^cli_github::status_names_where_to_fix/)'"
-expect = "fail"

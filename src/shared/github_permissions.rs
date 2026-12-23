@@ -24,15 +24,6 @@ pub fn describe(accepted: &str) -> String {
         .join(", or ")
 }
 
-/// "App missing Pull requests: write on acme/web"; without a permission,
-/// "App lacks a permission on acme/web".
-pub fn missing_message(source_short: &str, permission: Option<&str>, repo: &str) -> String {
-    match permission.map(describe).filter(|p| !p.is_empty()) {
-        Some(p) => format!("{source_short} missing {p} on {repo}"),
-        None => format!("{source_short} lacks a permission on {repo}"),
-    }
-}
-
 /// What a credential that reads needs on each repository; an App installation's grants are
 /// checked against it. A fine-grained token cannot hold Checks, so the token form asks for
 /// [`READ_TOKEN_PERMISSIONS`] instead.
@@ -127,15 +118,7 @@ pub const APP_EVENTS: &[&str] = &[
     "merge_group",
 ];
 
-/// `read` < `write` < `admin`; anything else ranks as none.
-fn rank(level: &str) -> u8 {
-    match level.trim() {
-        "read" => 1,
-        "write" => 2,
-        "admin" => 3,
-        _ => 0,
-    }
-}
+use crate::shared::github_capability::rank;
 
 /// The permissions of `wanted` that `grants` (GitHub's `{"contents": "write", …}` object)
 /// does not give at that level or higher, in words ("Contents: write").
@@ -338,21 +321,5 @@ mod tests {
             assert_eq!(expected.len(), token.len(), "{token:?} vs {full:?}");
             assert!(expected.iter().all(|p| token.contains(p)), "{token:?}");
         }
-    }
-
-    #[test]
-    fn missing_message_names_repo() {
-        assert_eq!(
-            missing_message("App", Some("pull_requests=write"), "acme/web"),
-            "App missing Pull requests: write on acme/web"
-        );
-        assert_eq!(
-            missing_message("AXL_GITHUB_TOKEN", None, "acme/web"),
-            "AXL_GITHUB_TOKEN lacks a permission on acme/web"
-        );
-        assert_eq!(
-            missing_message("App", Some(" "), "acme/web"),
-            "App lacks a permission on acme/web"
-        );
     }
 }

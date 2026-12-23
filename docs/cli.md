@@ -1009,14 +1009,14 @@ and `create` when it hands off, also exit 3 while something is still missing.
 **`axl github token`** stores a fine-grained personal token: the read token, or with
 `--merge` the token that writes (merges, review requests, retargets). It opens GitHub's
 new-token form with the name, a 90-day expiry and the permissions Axle needs already
-filled in, the same ones as the web UI's create links: Pull requests, Contents, Commit
-statuses and Deployments (read) for the read token, Contents and Pull requests (write) for
-the merge token, with no Checks (GitHub's form has none for fine-grained tokens) and no
+filled in, the same ones as the web UI's create links: Issues, Organization projects, Pull
+requests, Contents, Commit statuses and Deployments (read) for the read token, Contents,
+Pull requests and Issues (write) for the merge token, with no Checks (GitHub's form has none for fine-grained tokens) and no
 Metadata (always granted) ([the token](delivery.md#the-token), [the merge token](delivery.md#the-merge-token);
 `--org` sets the resource owner, `--workflows` adds Workflows to a merge token). Choose the
 repositories of your projects, click **Generate**, and paste the token into the hidden
 prompt. The server checks it against every project repository (reads; for a merge token,
-also writes to PR #0, which never exists, so nothing changes: a refusal names the missing
+also writes to PR #0 and issue #0, which never exist, so nothing changes: a refusal names the missing
 permission, and any other answer leaves the write permission "not confirmed" until the
 first real write; a read that answers 404 on a visible repository is reported "likely
 missing", since GitHub answers 404 to a token without that permission) and stores it
@@ -1038,7 +1038,11 @@ token is never taken as an argument.
 **`axl github status`** shows the server's GitHub setup, then per project repository: the
 credential that reads and the one that writes (`app:installation/7`,
 `pat:stored/read/…`, `env:AXL_GITHUB_TOKEN`), the permissions each lacks (from the App
-installation's grants or the stored token's check; `unknown` for an env token), the read
+installation's grants or the stored token's check, through the one capability check in
+[what each credential can prove](delivery.md#what-each-credential-can-prove); `unknown` for an
+env token; "not confirmed" for what the check could not prove), and under **Problems** a
+`<repo> (read|write) fix: …` line that names where to fix what a lane lacks, or how to
+check an env token, the read
 credential's rate limit, webhook health over the last day (`healthy` or `unhealthy` with the last delivery and
 failure, from the deliveries of the installation that reads the repository and of its
 projects' repository webhooks; `not set up` when none arrived) and when

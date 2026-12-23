@@ -119,6 +119,7 @@
   <p class="muted">Saving an enabled source checks that GitHub can read its Issues and, for writing, that the GitHub App's installation grants Issues: write, or that a write token has triage access or higher. A token's role cannot prove a fine-grained token's Issues: write; the lifecycle effects below report that.</p>
   <p class="source-health" data-source="task-effects">{{ sources.pending }} lifecycle effect{% if sources.pending != 1 %}s{% endif %} pending.{% if let Some(error) = sources.last_error %} Last sanitized failure: <code>{{ error }}</code>{% if let Some(retry) = sources.retry_at %}; next retry <time datetime="{{ retry }}">{{ retry }}</time>{% endif %}.{% endif %}</p>
   {% if let Some(e) = sources.error %}<p class="error" id="source-error" role="alert">{{ e }}</p>{% endif %}
+  {% if let Some(n) = sources.write_note %}<p class="hint" id="source-note" role="status">{{ n }}</p>{% endif %}
   <form class="stack" method="post" action="/ui/projects/{{ p.id }}/sources">
     {% call ui::csrf(token) %}{% endcall %}
     <label>Repository <input name="repo" value="{{ sources.repo }}" placeholder="{{ sources.repo_placeholder }}"{% if sources.invalid == "repo" %} aria-invalid="true" aria-describedby="source-error" autofocus{% endif %}></label>

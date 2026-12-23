@@ -1274,11 +1274,28 @@ async fn source_form_names_the_real_probe_failure() {
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
     assert!(
         select_texts(&r, "#source-error").join(" ").contains(
-            "AXL_GITHUB_MERGE_TOKEN has less than triage access to acme/web-app, so it cannot comment on or close issues."
+            "AXL_GITHUB_MERGE_TOKEN has read access to acme/web-app; Issues: write needs the triage role or higher."
         ),
         "{:?}",
         select_texts(&r, "#source-error")
     );
+
+    // A token whose role is enough saves, with a note: the role is its user's, so GitHub
+    // does not confirm the token's own Issues: write.
+    let stub = GithubStub::start().await;
+    stub.get(ISSUES_PROBE, vec![StubResponse::ok(serde_json::json!([]))]);
+    stub.get(
+        "/repos/acme/web-app",
+        vec![StubResponse::ok(
+            serde_json::json!({"permissions": {"triage": true, "pull": true}}),
+        )],
+    );
+    let (app, cookie, csrf, url) = source_fx(&stub, None).await;
+    let r = enable(&app, &cookie, &csrf, &url).await;
+    assert!(r.status.is_redirection(), "{} {}", r.status, r.body);
+    let page = app.get(&url.replace("/sources", ""), Some(&cookie)).await;
+    let note = select_texts(&page, "#source-note").join(" ");
+    assert!(note.contains("Issues: write is not confirmed"), "{note}");
 
     // An App is decided by its installation's grant, without asking for a role.
     let stub = GithubStub::start().await;
@@ -1288,7 +1305,7 @@ async fn source_form_names_the_real_probe_failure() {
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
     assert!(
         select_texts(&r, "#source-error").join(" ").contains(
-            "The GitHub App's installation on acme does not grant Issues: write for acme/web-app. Accept it on GitHub; see GitHub in Settings."
+            "The GitHub App's installation on acme does not grant Issues: write for acme/web-app. Give the GitHub App Issues: write and accept it for its installation on acme; see GitHub in Settings."
         ),
         "{:?}",
         select_texts(&r, "#source-error")
