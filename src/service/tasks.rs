@@ -4126,6 +4126,18 @@ impl TaskService {
                 "its plan is already approved: press Start to build it",
             ));
         }
+        // A plan-only claim still waits on `blocked-by` (axl-0aa3247f): say so, not silence.
+        let blockers = self.store.unsatisfied_blockers(id).await?;
+        let note = if blockers.is_empty() {
+            "the human wants a plan, not the work; queued for planning".to_string()
+        } else {
+            let ids: Vec<String> = blockers.iter().map(|b| short_id(b.id)).collect();
+            format!(
+                "the human wants a plan, not the work; it waits on blocked-by {} and is \
+                 queued for planning once each is done",
+                ids.join(", ")
+            )
+        };
         let req = TransitionRequest {
             end_live_run: false,
             task: id,
@@ -4140,7 +4152,7 @@ impl TaskService {
                 id,
                 Actor::Human,
                 TaskEventKind::PlanRequested,
-                Some("the human wants a plan, not the work; queued for planning".into()),
+                Some(note),
                 None,
             ),
             plan_from: Some(vec![

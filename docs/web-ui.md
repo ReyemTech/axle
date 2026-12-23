@@ -459,9 +459,11 @@ Each row's buttons:
 - **Plan this** (no approved plan yet): an agent writes a plan only. The task joins the board
   marked **Plan only**; approving the plan (**Approve plan (stays in backlog)**) brings it
   back here with the plan kept. An eligible live session is woken with a plan-only prompt;
-  claiming the task starts planning, not implementation.
+  claiming the task starts planning, not implementation. A task with a `blocked-by` blocker
+  still open waits for it: its history names the blocker, and the plan-only wake goes out
+  once the blocker is done.
 - **Start**: the task becomes ordinary work the wake queue places on an idle session under
-  the usual caps. On an epic it starts every parked subtask: a confirm dialog says how many
+  the usual caps, the session that parked it included. On an epic it starts every parked subtask: a confirm dialog says how many
   and how many wait on blockers still parked. Leaves become work; the epic and any subtask
   with subtasks wait as containers.
 - **drag**, **Move up**, **Move down** and **Clear rank**, as in the [Queue](#queue), within
