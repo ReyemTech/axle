@@ -2297,6 +2297,147 @@ store_matrix!(defer_wakes_matches_defer_wake_per_row, |store: Arc<
     assert_eq!(stored, want);
 });
 
+store_matrix!(
+    pending_wake_effect_holds_and_stale_generations_are_fenced,
+    |store: Arc<dyn Store>| async move {
+        use axle::store::{
+            EffectClaim, PendingWake, PendingWakeEffectOutcome, PendingWakeEffectSettlement,
+        };
+
+        let clock = TestClock::new(T0);
+        let a = agent(&store, &clock).await;
+        let b = agent(&store, &clock).await;
+        let task = task_in(a.agent.project_id.unwrap(), "pending effect", T0);
+        insert(&store, &task).await;
+        let wake = PendingWake {
+            session: a.session.id,
+            task: Some(task.id),
+            trigger: WakeTrigger::CiFailing,
+            from: None,
+            at: T0,
+        };
+        store.defer_wake(&wake).await.unwrap();
+
+        let claim = EffectClaim {
+            now: T0,
+            lease: Duration::seconds(30),
+            limit: 10,
+        };
+        let mut held = store
+            .claim_pending_wake_effects(a.session.id, claim)
+            .await
+            .unwrap();
+        assert_eq!(held.len(), 1);
+        assert!(
+            store
+                .claim_pending_wake_effects(b.session.id, claim)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let effect = held.pop().unwrap();
+        assert_eq!(effect.wake, wake);
+        assert_eq!(effect.attempts, 1);
+
+        let held_until = T0 + Duration::seconds(10);
+        assert!(
+            store
+                .settle_pending_wake_effect(&PendingWakeEffectSettlement {
+                    effect_id: effect.effect_id,
+                    lease_token: effect.lease_token,
+                    generation_at: effect.wake.at,
+                    now: T0,
+                    outcome: PendingWakeEffectOutcome::Hold {
+                        next_attempt_at: held_until,
+                    },
+                })
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .claim_pending_wake_effects(
+                    a.session.id,
+                    EffectClaim {
+                        now: held_until - Duration::seconds(1),
+                        ..claim
+                    },
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let held_again = store
+            .claim_pending_wake_effects(
+                a.session.id,
+                EffectClaim {
+                    now: held_until,
+                    ..claim
+                },
+            )
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(held_again.attempts, 1, "holds refund their claim attempt");
+
+        let newer = PendingWake {
+            at: held_until + Duration::seconds(1),
+            trigger: WakeTrigger::HumanPost,
+            ..wake
+        };
+        store.defer_wake(&newer).await.unwrap();
+        assert!(
+            !store
+                .settle_pending_wake_effect(&PendingWakeEffectSettlement {
+                    effect_id: held_again.effect_id,
+                    lease_token: held_again.lease_token,
+                    generation_at: held_again.wake.at,
+                    now: held_until,
+                    outcome: PendingWakeEffectOutcome::Complete,
+                })
+                .await
+                .unwrap()
+        );
+        let fresh = store
+            .claim_pending_wake_effects(
+                a.session.id,
+                EffectClaim {
+                    now: newer.at,
+                    ..claim
+                },
+            )
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(fresh.wake, newer);
+        assert_eq!(
+            fresh.attempts, 1,
+            "a coalesced generation starts a fresh budget"
+        );
+        assert!(
+            store
+                .settle_pending_wake_effect(&PendingWakeEffectSettlement {
+                    effect_id: fresh.effect_id,
+                    lease_token: fresh.lease_token,
+                    generation_at: fresh.wake.at,
+                    now: newer.at,
+                    outcome: PendingWakeEffectOutcome::Complete,
+                })
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .pending_wakes(Some(a.session.id))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+);
+
 store_matrix!(insert_wake_attempts_logs_every_row, |store: Arc<
     dyn Store,
 >| async move {

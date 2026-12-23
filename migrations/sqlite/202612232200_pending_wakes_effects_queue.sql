@@ -7,7 +7,9 @@ CREATE UNIQUE INDEX pending_wakes_effect_id ON pending_wakes(scope_id, effect_id
 INSERT OR IGNORE INTO effects_queue
     (scope_id, id, kind, effect_key, payload_ref, max_attempts, next_attempt_at, created_at, updated_at)
 SELECT p.scope_id,
-       lower(hex(randomblob(16))),
+       lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-' ||
+       lower(hex(randomblob(2))) || '-' || lower(hex(randomblob(2))) || '-' ||
+       lower(hex(randomblob(6))),
        'pending_wake',
        'session:' || p.session_id || ':task:' || COALESCE(p.task_id, 'inbox'),
        'pending_wakes:' || p.session_id || ':' || COALESCE(p.task_id, 'inbox'),

@@ -1591,6 +1591,21 @@ impl Store for SqliteStore {
         SqliteStore::pending_wakes(self, session).await
     }
 
+    async fn claim_pending_wake_effects(
+        &self,
+        session: SessionId,
+        claim: EffectClaim,
+    ) -> StoreResult<Vec<PendingWakeEffect>> {
+        SqliteStore::claim_pending_wake_effects(self, session, claim).await
+    }
+
+    async fn settle_pending_wake_effect(
+        &self,
+        settlement: &PendingWakeEffectSettlement,
+    ) -> StoreResult<bool> {
+        SqliteStore::settle_pending_wake_effect(self, settlement).await
+    }
+
     async fn drop_pending_wake(
         &self,
         session: SessionId,

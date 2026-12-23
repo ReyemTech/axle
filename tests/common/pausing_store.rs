@@ -1176,6 +1176,23 @@ impl Store for PausingStore {
         self.inner.pending_wakes(session).await
     }
 
+    async fn claim_pending_wake_effects(
+        &self,
+        session: SessionId,
+        claim: EffectClaim,
+    ) -> StoreResult<Vec<PendingWakeEffect>> {
+        self.before("claim_pending_wake_effects").await;
+        self.inner.claim_pending_wake_effects(session, claim).await
+    }
+
+    async fn settle_pending_wake_effect(
+        &self,
+        settlement: &PendingWakeEffectSettlement,
+    ) -> StoreResult<bool> {
+        self.before("settle_pending_wake_effect").await;
+        self.inner.settle_pending_wake_effect(settlement).await
+    }
+
     async fn drop_pending_wake(
         &self,
         session: SessionId,

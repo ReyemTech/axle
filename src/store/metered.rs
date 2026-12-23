@@ -1595,6 +1595,29 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn claim_pending_wake_effects(
+        &self,
+        session: SessionId,
+        claim: EffectClaim,
+    ) -> StoreResult<Vec<PendingWakeEffect>> {
+        self.timed(
+            "claim_pending_wake_effects",
+            self.inner.claim_pending_wake_effects(session, claim),
+        )
+        .await
+    }
+
+    async fn settle_pending_wake_effect(
+        &self,
+        settlement: &PendingWakeEffectSettlement,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "settle_pending_wake_effect",
+            self.inner.settle_pending_wake_effect(settlement),
+        )
+        .await
+    }
+
     async fn drop_pending_wake(
         &self,
         session: SessionId,

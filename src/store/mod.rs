@@ -1559,6 +1559,17 @@ pub trait Store: Send + Sync {
     async fn defer_wakes(&self, rows: &[PendingWake]) -> StoreResult<Vec<bool>>;
     /// Deferred wakes of `session` (every session's with `None`), oldest first, then by task.
     async fn pending_wakes(&self, session: Option<SessionId>) -> StoreResult<Vec<PendingWake>>;
+    /// Claims due pending wakes for one session only, fencing each claim with a queue lease.
+    async fn claim_pending_wake_effects(
+        &self,
+        session: SessionId,
+        claim: EffectClaim,
+    ) -> StoreResult<Vec<PendingWakeEffect>>;
+    /// Settles a wake only while both its queue lease and wake generation still match.
+    async fn settle_pending_wake_effect(
+        &self,
+        settlement: &PendingWakeEffectSettlement,
+    ) -> StoreResult<bool>;
     /// Deletes the deferred wake of `session` about `task`; `false` when there was none.
     async fn drop_pending_wake(
         &self,
