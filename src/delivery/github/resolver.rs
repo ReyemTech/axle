@@ -460,6 +460,20 @@ impl CredentialResolver {
         }
     }
 
+    /// What the App installation that would serve `repo` for `purpose` grants
+    /// (`{"issues": "write", …}`) and its account login; `None` when the App tier is skipped
+    /// (a token serves it). Reads stored grants only: no GitHub call.
+    pub async fn app_grants(
+        &self,
+        repo: &RepoRef,
+        purpose: TokenPurpose,
+    ) -> Result<Option<(String, serde_json::Value)>, CredentialError> {
+        Ok(self
+            .app_tier(repo, purpose)
+            .await?
+            .map(|c| (c.account, c.permissions)))
+    }
+
     /// The App tier for `repo`: `None` when it is skipped (no covering installation, no App,
     /// or `pat` for writes).
     async fn app_tier(

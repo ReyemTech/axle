@@ -9,6 +9,8 @@ use super::SessionCtx;
 use super::projects::project_of;
 use super::views::{UiError, UiResult};
 use crate::delivery::engine::github::github_host;
+use crate::delivery::github::client::{GhError, GithubClient};
+use crate::delivery::github::credentials::{GithubCredentials, TokenPurpose};
 use crate::delivery::links::RepoRef;
 use crate::http::AppState;
 use crate::store::TaskSourceConfig;
@@ -76,12 +78,7 @@ pub async fn save(
                 "Connect a GitHub write credential before enabling issue intake.".into(),
             )
         })?;
-        client.probe_issue_access(&repo).await.map_err(|_| {
-            UiError::Invalid("GitHub cannot read Issues in this repository.".into())
-        })?;
-        client.probe_issue_write_access(&repo).await.map_err(|_| {
-            UiError::Invalid("The connected GitHub credential needs Issues: write access.".into())
-        })?;
+        probe(&state, client, &repo).await.map_err(UiError::Invalid)?;
         if trigger == "project_status" {
             let config: serde_json::Value = serde_json::from_str(&config_json).unwrap_or_default();
             client
@@ -118,6 +115,51 @@ pub async fn save(
         })
         .await?;
     Ok(Redirect::to(&format!("/ui/projects/{id}#sources")).into_response())
+}
+
+/// Issues read with the read credential, then Issues write with the write credential: by
+/// the installation's stored grant for an App, by the token's role otherwise. Each failure
+/// is reported in its own words.
+async fn probe(state: &AppState, client: &GithubClient, repo: &RepoRef) -> Result<(), String> {
+    match client.probe_issue_access(repo).await {
+        Ok(()) => {}
+        Err(GhError::NotFound) => {
+            return Err(format!(
+                "GitHub cannot read Issues in {repo} (no access, or Issues are off)."
+            ));
+        }
+        Err(e) => return Err(format!("{repo}: {e}.")),
+    }
+    let grants = match &state.credentials {
+        Some(c) => c.app_grants(repo, TokenPurpose::Merge).await,
+        None => Ok(None),
+    };
+    match grants {
+        Err(e) => Err(format!("{repo}: {e}.")),
+        Ok(Some((account, granted))) => {
+            if granted["issues"].as_str() == Some("write") {
+                Ok(())
+            } else {
+                Err(format!(
+                    "The GitHub App's installation on {account} does not grant Issues: write for {repo}. Accept it on GitHub; see GitHub in Settings."
+                ))
+            }
+        }
+        Ok(None) => match client.probe_issue_write_access(repo).await {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                let who = match &state.credentials {
+                    Some(c) => c.source_for(repo, TokenPurpose::Merge).await.ok().flatten(),
+                    None => None,
+                }
+                .map_or_else(|| "The write token".to_string(), |s| s.short());
+                Err(format!(
+                    "{who} has less than triage access to {repo}, so it cannot comment on or close issues."
+                ))
+            }
+            Err(e) => Err(format!("{repo}: {e}.")),
+        },
+    }
 }
 
 pub struct SourceView {

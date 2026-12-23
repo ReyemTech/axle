@@ -311,7 +311,7 @@ async fn issue_write_probe_requires_triage_or_higher_on_the_write_credential() {
         vec![StubResponse::ok(json!({"permissions":{"triage":true}}))],
     );
     let (gh_client, _db) = client(&stub).await;
-    gh_client.probe_issue_write_access(&repo()).await.unwrap();
+    assert_eq!(gh_client.probe_issue_write_access(&repo()).await, Ok(true));
     assert_eq!(
         stub.requests()[0].authorization.as_deref(),
         Some("Bearer ghp_merge")
@@ -323,10 +323,32 @@ async fn issue_write_probe_requires_triage_or_higher_on_the_write_credential() {
         vec![StubResponse::ok(json!({"permissions":{"pull":true}}))],
     );
     let (client, _db) = client(&denied).await;
+    assert_eq!(client.probe_issue_write_access(&repo()).await, Ok(false));
+}
+
+#[tokio::test]
+async fn issue_write_probe_reports_a_missing_repo_as_an_error() {
+    let stub = GithubStub::start().await;
+    stub.get("/repos/acme/web", vec![StubResponse::json(404, json!({"message":"Not Found"}))]);
+    let (client, _db) = client(&stub).await;
     assert_eq!(
-        client.probe_issue_write_access(&repo()).await.unwrap_err(),
-        GhError::NotFound
+        client.probe_issue_write_access(&repo()).await,
+        Err(GhError::NotFound)
     );
+}
+
+// Step 0 could not read `GET /repos/{repo}` with a real installation token, so this pins the
+// worst case: a body with no `permissions` object reads as no role, not as an error. The
+// App path never reaches this probe; it checks the installation's stored grants instead.
+#[tokio::test]
+async fn issue_write_probe_app_shaped_response() {
+    let stub = GithubStub::start().await;
+    stub.get(
+        "/repos/acme/web",
+        vec![StubResponse::ok(json!({"full_name":"acme/web","private":true}))],
+    );
+    let (client, _db) = client(&stub).await;
+    assert_eq!(client.probe_issue_write_access(&repo()).await, Ok(false));
 }
 
 #[tokio::test]
