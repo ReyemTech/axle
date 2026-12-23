@@ -445,6 +445,30 @@ pub async fn run(home: &Path) -> i32 {
         eprintln!("axl node: cannot create {}: {e}", work_root.display());
         return 1;
     }
+    // One daemon per work root, held until it exits: a second one would wipe the scratch of
+    // the first one's live runs.
+    let lock_path = work_root.join(".node.lock");
+    let _lock = match std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .map_err(std::fs::TryLockError::Error)
+        .and_then(|f| f.try_lock().map(|()| f))
+    {
+        Ok(f) => f,
+        Err(std::fs::TryLockError::WouldBlock) => {
+            eprintln!(
+                "axl node: another axl node is already running here ({} is locked)",
+                lock_path.display()
+            );
+            return 1;
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            eprintln!("axl node: cannot lock {}: {e}", lock_path.display());
+            return 1;
+        }
+    };
     wipe_scratch(&work_root);
     let api = NodeApi::new(&cfg.server_url);
     eprintln!(

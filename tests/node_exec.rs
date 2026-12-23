@@ -67,6 +67,11 @@ case "$mode" in
   crash)
     kill -9 $PPID
     exit 0 ;;
+  background)
+    sleep 60 &
+    echo $! > "$d/bg.pid"
+    echo '{"type":"result","result":"left one behind","is_error":false}'
+    exit 0 ;;
 esac
 echo "the token is $AXL_TOKEN"
 echo '{"type":"result","result":"did the work","is_error":false}'
@@ -421,4 +426,36 @@ async fn cancel_kills_the_run_group_and_a_crashed_executor_is_reported() {
         Some("executor crashed"),
         "{ended:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_harness_that_leaves_a_process_holding_its_output_still_finishes() {
+    let mut node = Node::new().await;
+    node.mode("background");
+    let run = node.queue().await;
+    node.start();
+    let ended = node.wait_ended(run).await;
+    assert_eq!(ended.status, RunStatus::Finished, "{ended:?}");
+    assert_eq!(ended.exit_code, Some(0), "{ended:?}");
+    assert_eq!(ended.summary.as_deref(), Some("left one behind"));
+    let pid: i32 = node.file("bg.pid").trim().parse().unwrap();
+    // The daemon stops what the executor left in the run's group.
+    wait_for("the background process to be stopped", || !alive(pid)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_daemon_refuses_to_start_and_leaves_the_runs_alone() {
+    let mut node = Node::new().await;
+    node.mode("sleep");
+    let run = node.queue().await;
+    node.start();
+    let pid_file = node.bin.join("claude.pid");
+    wait_for("the harness to start", || pid_file.exists()).await;
+    let tmp = node.run_dir(run).join("tmp");
+    assert!(tmp.exists());
+    let out = node.axl(&["node", "run"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("another axl node is already running"), "{err}");
+    assert!(tmp.exists(), "the second daemon wiped a live run's scratch");
 }

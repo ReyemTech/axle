@@ -1290,7 +1290,7 @@ login.
 | Subcommand | Meaning |
 |---|---|
 | `enroll` | Redeem a node code from the Fleet page's **Connect a node**. Writes `~/.axl/node.toml` (settings) and `~/.axl/node-token` (mode 0600). `--name` defaults to the host name; `--server` to `AXL_SERVER_URL`, else this machine's current server. Enrolling again keeps the other settings. |
-| `run` | The node daemon, in the foreground: what `axl service install --node` runs. It heartbeats every 30 seconds, claims runs on a hint or every 30 seconds, and starts each in its own process group. Stops on `SIGTERM` or Ctrl-C, stopping its runs. |
+| `run` | The node daemon, in the foreground: what `axl service install --node` runs. It heartbeats every 30 seconds, claims runs on a hint or every 30 seconds, and starts each in its own process group. Stops on `SIGTERM` or Ctrl-C, stopping its runs. One daemon per work root: a second exits with an error while the first holds `<work root>/.node.lock`. |
 | `status` | The node's settings and what the daemon last reported: harnesses and their sign-in, runs at work, draining. |
 | `drain`, `undrain` | Stop taking new runs (running ones finish), or take them again. The same as **Drain** and **Undrain** on the Fleet page. |
 

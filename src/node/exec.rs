@@ -34,6 +34,12 @@ const PENDING_MAX: usize = 1024 * 1024;
 const FINAL_TRIES: u32 = 5;
 /// A lost run's group gets `SIGKILL` this long after `SIGTERM` (as the daemon's cancel).
 const KILL_GRACE: Duration = Duration::from_secs(10);
+/// Lines queued for the uploader; past this, lines are dropped (and counted), never blocking
+/// the pipe readers, so a slow server cannot stall the harness.
+const LOG_QUEUE: usize = 1024;
+/// After the harness exits, how long its output may still drain (a background process can
+/// hold the pipes open forever); the daemon stops what is left of the group.
+const DRAIN_GRACE: Duration = Duration::from_secs(3);
 
 /// This process's own binary, canonical: the run's `mcp.json`, the credential helper and the
 /// `gh` shim name it, never another `axl` found on `PATH` (plan §1.4).
@@ -163,7 +169,9 @@ impl Upload {
 
 /// The run's output: masked and cut lines, batched to the server, and the tail kept here.
 struct Logger {
-    tx: Option<mpsc::UnboundedSender<(&'static str, String)>>,
+    tx: Option<mpsc::Sender<(&'static str, String)>>,
+    /// Bytes dropped since the uploader last noted it, with the queue full.
+    dropped: Arc<std::sync::atomic::AtomicUsize>,
     masks: Masks,
     tail: Arc<Mutex<String>>,
     uploader: Option<tokio::task::JoinHandle<()>>,
@@ -173,7 +181,9 @@ struct Logger {
 
 impl Logger {
     fn start(api: NodeApi, claim: &ClaimedRun, masks: Masks) -> Self {
-        let (tx, mut rx) = mpsc::unbounded_channel::<(&'static str, String)>();
+        let (tx, mut rx) = mpsc::channel::<(&'static str, String)>(LOG_QUEUE);
+        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let uploader_dropped = dropped.clone();
         let (lost_tx, lost) = tokio::sync::watch::channel(false);
         let (run, token, epoch) = (claim.run, claim.token.clone(), claim.epoch);
         let uploader = tokio::spawn(async move {
@@ -191,17 +201,27 @@ impl Logger {
             let mut last = Instant::now();
             let mut tick = tokio::time::interval(FLUSH_EVERY);
             loop {
-                let closed = tokio::select! {
-                    got = rx.recv() => match got {
-                        Some((stream, text)) => {
-                            up.push(LogChunk { seq, stream: stream.to_string(), text });
-                            seq += 1;
-                            false
-                        }
-                        None => true,
-                    },
-                    _ = tick.tick() => false,
+                let got = tokio::select! {
+                    got = rx.recv() => Some(got),
+                    _ = tick.tick() => None,
                 };
+                let closed = matches!(got, Some(None));
+                if let Some(text) = dropped_marker(&uploader_dropped) {
+                    up.push(LogChunk {
+                        seq,
+                        stream: "node".into(),
+                        text,
+                    });
+                    seq += 1;
+                }
+                if let Some(Some((stream, text))) = got {
+                    up.push(LogChunk {
+                        seq,
+                        stream: stream.to_string(),
+                        text,
+                    });
+                    seq += 1;
+                }
                 if closed {
                     // The last lines: a few tries, so a short outage loses nothing.
                     for attempt in 0..FINAL_TRIES {
@@ -222,6 +242,7 @@ impl Logger {
         });
         Self {
             tx: Some(tx),
+            dropped,
             masks,
             tail: Arc::default(),
             uploader: Some(uploader),
@@ -240,8 +261,11 @@ impl Logger {
                 *tail = tail_of(&tail, TAIL_BYTES).to_string();
             }
         }
-        if let Some(tx) = &self.tx {
-            let _ = tx.send((stream, line));
+        if let Some(tx) = &self.tx
+            && let Err(mpsc::error::TrySendError::Full((_, line))) = tx.try_send((stream, line))
+        {
+            self.dropped
+                .fetch_add(line.len(), std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -261,6 +285,12 @@ impl Logger {
             let _ = u.await;
         }
     }
+}
+
+/// The note for output the queue had no room for, once (it resets the count).
+fn dropped_marker(dropped: &std::sync::atomic::AtomicUsize) -> Option<String> {
+    let n = dropped.swap(0, std::sync::atomic::Ordering::Relaxed);
+    (n > 0).then(|| format!("{n} bytes of output dropped: the upload fell behind"))
 }
 
 /// The environment a run's git and harness get on top of the daemon's (plan §9.4).
@@ -711,7 +741,13 @@ async fn execute(
     let mut lost_at: Option<Instant> = None;
     let mut grace = tokio::time::interval(Duration::from_secs(1));
     let mut look = tokio::time::interval(Duration::from_secs(2));
-    let status = loop {
+    let mut status = None;
+    let mut exited_at: Option<Instant> = None;
+    let mut drain = tokio::time::interval(Duration::from_millis(200));
+    loop {
+        if status.is_some() && out_done && err_done {
+            break;
+        }
         tokio::select! {
             line = out.next_line(), if !out_done => match line {
                 Ok(Some(l)) => {
@@ -744,24 +780,37 @@ async fn execute(
                     lost_at = Some(Instant::now());
                 }
             }
-            _ = grace.tick(), if lost_at.is_some_and(|t| t.elapsed() >= KILL_GRACE) => {
-                // SAFETY: as above; this ends the executor too, which has nothing to report.
-                unsafe { libc::kill(-libc::getpgrp(), libc::SIGKILL) };
+            // A `select!` condition is read once per pass: test the time inside the branch,
+            // or a pass with nothing else to wake it never ends.
+            _ = grace.tick(), if lost_at.is_some() => {
+                if lost_at.is_some_and(|t| t.elapsed() >= KILL_GRACE) {
+                    // SAFETY: as above; this ends the executor too, which has nothing to report.
+                    unsafe { libc::kill(-libc::getpgrp(), libc::SIGKILL) };
+                }
             }
             _ = look.tick(), if session.is_none() && claim.harness == "codex" => {
                 session = std::fs::read(crate::bridge::session_file::path(home, pid))
                     .ok()
                     .and_then(|b| serde_json::from_slice(&b).ok());
             }
-            s = child.wait(), if out_done && err_done => break s,
+            s = child.wait(), if status.is_none() => {
+                status = Some(s);
+                exited_at = Some(Instant::now());
+            }
+            _ = drain.tick(), if exited_at.is_some() => {
+                if exited_at.is_some_and(|t| t.elapsed() >= DRAIN_GRACE) {
+                    log.node("output still open after the harness exited; not waiting for it");
+                    break;
+                }
+            }
         }
-    };
+    }
     if *log.lost.borrow() {
         return None;
     }
     let exit_code = match status {
-        Ok(s) => s.code().unwrap_or(-1),
-        Err(_) => -1,
+        Some(Ok(s)) => s.code().unwrap_or(-1),
+        _ => -1,
     };
     log.node(&format!("{} exited with {exit_code}", launch.program));
     if claim.harness == "codex" {
@@ -818,6 +867,56 @@ mod tests {
         m.add("short");
         assert_eq!(m.apply("t=axl_secret_token short"), "t=<redacted> short");
         assert_eq!(sh_quote("/a b/it's"), "'/a b/it'\\''s'");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stalled_upload_drops_output_instead_of_queueing_it() {
+        // A server that takes the connection and never answers: the first flush hangs.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+        let claim = ClaimedRun {
+            run: uuid::Uuid::now_v7(),
+            epoch: 1,
+            token: "t".into(),
+            expires_at: time::OffsetDateTime::now_utc(),
+            task: uuid::Uuid::now_v7(),
+            short: "axl-00000000".into(),
+            project_key: "p".into(),
+            repo_url: "r".into(),
+            base_branch: None,
+            harness: "claude-code".into(),
+            purpose: "work".into(),
+            slot: 1,
+            prompt: String::new(),
+        };
+        let log = Logger::start(NodeApi::new(&url), &claim, Masks::default());
+        let line = "x".repeat(1000);
+        // Past `BATCH_BYTES`: the uploader starts its (hanging) flush.
+        for _ in 0..40 {
+            log.line("stdout", &line);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let started = Instant::now();
+        let extra = LOG_QUEUE + 500;
+        for _ in 0..extra {
+            log.line("stdout", &line);
+        }
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let dropped = log.dropped.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(dropped >= 500 * line.len(), "{dropped}");
+        assert!(dropped <= extra * line.len(), "{dropped}");
+        let note = dropped_marker(&log.dropped).unwrap();
+        assert_eq!(
+            note,
+            format!("{dropped} bytes of output dropped: the upload fell behind")
+        );
+        assert_eq!(dropped_marker(&log.dropped), None);
     }
 
     #[tokio::test]
