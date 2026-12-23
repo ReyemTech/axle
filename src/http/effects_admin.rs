@@ -10,6 +10,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::{AppState, admin::Owner};
+use crate::service::effects::EffectsService;
 use crate::store::{ExtensionAuditWrite, QueuedEffect};
 
 pub(super) fn routes() -> Router<AppState> {

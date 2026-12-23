@@ -10,6 +10,7 @@ use super::SessionCtx;
 use super::components::{Nav, Shell};
 use super::views::{UiError, UiResult, html};
 use crate::http::AppState;
+use crate::service::effects::EffectsService;
 use crate::store::{ExtensionAuditWrite, QueuedEffect};
 
 #[derive(Template)]

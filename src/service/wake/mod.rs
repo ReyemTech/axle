@@ -2433,7 +2433,7 @@ impl WakeService {
         }
         let reservation = self.reservation(session, None, now, false);
         if !self.store.reserve_session(&reservation).await? {
-            for (effect, _) in due
+            for effect in due
                 .iter()
                 .map(|(effect, _)| effect)
                 .chain(over_budget.iter().map(|(effect, _)| effect))

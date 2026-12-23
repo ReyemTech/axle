@@ -867,7 +867,7 @@ impl SqliteStore {
             tx.rollback().await?;
             return Ok(false);
         };
-        let current = ts::dec(current)?;
+        let current = ts::dec(&current)?;
         if current != settlement.generation_at {
             sqlx::query("UPDATE effects_queue SET state='pending',attempts=0,next_attempt_at=?4,lease_token=NULL,lease_until=NULL,last_error_class=NULL,updated_at=?4 WHERE scope_id=?1 AND id=?2 AND state='leased' AND lease_token=?3")
                 .bind(scope).bind(settlement.effect_id.to_string()).bind(settlement.lease_token.to_string()).bind(ts::enc(settlement.now)).execute(&mut *tx).await?;
