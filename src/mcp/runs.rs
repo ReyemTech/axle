@@ -278,6 +278,10 @@ impl AxleMcp {
                     let detail = match &e.detail {
                         Value::Null => None,
                         Value::Object(m) if m.is_empty() => None,
+                        // `preparing` holds the node's free-text phase report; every other
+                        // kind's detail is written by the server (finish events carry only
+                        // the node's typed exit code and auth flag).
+                        d if e.kind == "preparing" => Some(frame(&fragment(&d.to_string(), 300))),
                         d => Some(fragment(&d.to_string(), 300)),
                     };
                     json!({
