@@ -1,0 +1,42 @@
+{% extends "components/shell.html" %}
+{% import "components/layout.html" as layout %}
+{% import "components/ui.html" as ui %}
+{% block title %}Effects · Axle{% endblock %}
+{% block content %}
+{% call layout::page_head("Durable effects") %}
+  <p class="lede">Side effects waiting for retry and effects that reached their attempt limit. Handlers still recheck the current domain state before acting.</p>
+{% endcall %}
+<nav class="segmented engine-tabs" aria-label="Engine views">
+  {% for (id, label, href) in tabs %}<a href="{{ href }}"{% if *id == "effects" %} aria-current="page"{% endif %}>{{ label }}</a>{% endfor %}
+</nav>
+{% if rows.is_empty() %}
+  {% call ui::empty("No effects are stuck or dead.") %}{% endcall %}
+{% else %}
+<div class="table-scroll"><table>
+  <thead><tr><th>Kind</th><th>Key</th><th>State</th><th>Attempts</th><th>Next attempt</th><th>Last error class</th><th></th></tr></thead>
+  <tbody>
+  {% for row in rows %}
+    <tr id="effect-{{ row.id }}">
+      <td><code>{{ row.kind }}</code></td>
+      <td><code>{{ row.key }}</code></td>
+      <td>{{ row.state }}</td>
+      <td>{{ row.attempts }} / {{ row.max_attempts }}</td>
+      <td>{{ row.next }}</td>
+      <td>{{ row.error }}</td>
+      <td>
+      {% if row.dead %}
+        {% if let Some(token) = shell.csrf %}
+        <form method="post" action="/ui/effects/{{ row.id }}/retry">
+          {% call ui::csrf(token) %}{% endcall %}
+          <button class="secondary" type="submit">Retry</button>
+        </form>
+        {% endif %}
+      {% endif %}
+      </td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table></div>
+{% endif %}
+<p class="muted">Updated at {{ now }}.</p>
+{% endblock %}

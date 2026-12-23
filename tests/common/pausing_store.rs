@@ -464,6 +464,35 @@ impl Store for PausingStore {
             .await
     }
 
+    async fn enqueue_effect(&self, effect: &NewQueuedEffect) -> StoreResult<bool> {
+        self.before("enqueue_effect").await;
+        self.inner.enqueue_effect(effect).await
+    }
+    async fn claim_effects(&self, claim: EffectClaim) -> StoreResult<Vec<QueuedEffect>> {
+        self.before("claim_effects").await;
+        self.inner.claim_effects(claim).await
+    }
+    async fn settle_effect(&self, settlement: &EffectSettlement) -> StoreResult<bool> {
+        self.before("settle_effect").await;
+        self.inner.settle_effect(settlement).await
+    }
+    async fn hold_effect(&self, settlement: &EffectSettlement) -> StoreResult<bool> {
+        self.before("hold_effect").await;
+        self.inner.hold_effect(settlement).await
+    }
+    async fn renew_effect(&self, renewal: EffectRenewal) -> StoreResult<bool> {
+        self.before("renew_effect").await;
+        self.inner.renew_effect(renewal).await
+    }
+    async fn retry_dead_effect(&self, id: uuid::Uuid, now: OffsetDateTime) -> StoreResult<bool> {
+        self.before("retry_dead_effect").await;
+        self.inner.retry_dead_effect(id, now).await
+    }
+    async fn list_stuck_effects(&self, query: StuckEffectsQuery) -> StoreResult<Vec<QueuedEffect>> {
+        self.before("list_stuck_effects").await;
+        self.inner.list_stuck_effects(query).await
+    }
+
     async fn get_project(&self, id: ProjectId) -> StoreResult<Option<Project>> {
         self.before("get_project").await;
         self.inner.get_project(id).await

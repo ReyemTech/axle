@@ -6,6 +6,7 @@ pub mod codex;
 pub mod config;
 pub mod copilot;
 pub mod db;
+pub mod effects;
 pub mod engine;
 pub mod flow;
 pub mod forward;

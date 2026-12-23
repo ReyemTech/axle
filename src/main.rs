@@ -310,6 +310,17 @@ enum Command {
         #[arg(long, global = true)]
         no_browser: bool,
     },
+    /// Inspect and retry durable background effects as the owner.
+    Effects {
+        #[command(subcommand)]
+        command: EffectsCommand,
+        /// Print the server's answer as JSON.
+        #[arg(long, global = true)]
+        json: bool,
+        /// Print the owner-approval URL instead of opening a browser.
+        #[arg(long, global = true)]
+        no_browser: bool,
+    },
     /// Manage agent bearer tokens (needs DATABASE_URL)
     Token {
         #[command(subcommand)]
@@ -662,6 +673,14 @@ enum RegistryCommand {
 }
 
 #[derive(Subcommand)]
+enum EffectsCommand {
+    /// List stuck and dead effects in this server scope
+    List,
+    /// Requeue a dead effect by its ID; its handler rechecks current state
+    Retry { id: String },
+}
+
+#[derive(Subcommand)]
 enum GithubCommand {
     /// The GitHub App Axle reads and writes as
     App {
@@ -1005,6 +1024,11 @@ async fn main() -> ExitCode {
             json,
             no_browser,
         } => registry(command, json, no_browser).await,
+        Command::Effects {
+            command,
+            json,
+            no_browser,
+        } => effects(command, json, no_browser).await,
         Command::Project { command } => project(command),
         Command::Server { command } => server_cmd(command),
         Command::Scope { command } => scope_cmd(command).await,
@@ -1488,6 +1512,25 @@ async fn registry(command: RegistryCommand, json: bool, no_browser: bool) -> Cli
         RegistryCommand::Secret { repo } => Cmd::Secret(repo),
     };
     axle::cli::registry::run(&mut env, command, json, no_browser).await?;
+    Ok(())
+}
+
+async fn effects(command: EffectsCommand, json: bool, no_browser: bool) -> CliResult {
+    use axle::cli::effects::EffectsCommand as Cmd;
+    let mut stdout = std::io::stdout();
+    let mut stderr = std::io::stderr();
+    let mut env = axle::cli::host::HostEnv {
+        home: home_dir()?,
+        out: &mut stdout,
+        err: &mut stderr,
+        hooks: &axle::cli::host::SystemHostHooks,
+    };
+    let command = match command {
+        EffectsCommand::List => Cmd::List,
+        EffectsCommand::Retry { id } => Cmd::Retry(&id),
+    };
+    let server_url = std::env::var("AXL_SERVER_URL").ok();
+    axle::cli::effects::run(&mut env, command, json, no_browser, server_url.as_deref()).await?;
     Ok(())
 }
 

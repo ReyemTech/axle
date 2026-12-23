@@ -5,6 +5,7 @@ pub mod admin;
 pub mod backup;
 pub mod config_admin;
 pub mod delivery;
+mod effects_admin;
 pub mod embeddings_admin;
 pub mod engine;
 pub mod enroll;

@@ -66,6 +66,7 @@ mod delivery;
 mod delivery_merges;
 mod delivery_waits;
 mod done_ack;
+mod effects;
 mod engine;
 mod engine_sends;
 mod events;
@@ -468,6 +469,33 @@ impl Store for SqliteStore {
         host: &str,
     ) -> StoreResult<super::TaskSourceEffectHealth> {
         SqliteStore::task_source_effect_health(self, project, source, host).await
+    }
+    async fn enqueue_effect(&self, effect: &super::NewQueuedEffect) -> StoreResult<bool> {
+        SqliteStore::enqueue_effect(self, effect).await
+    }
+    async fn claim_effects(
+        &self,
+        claim: super::EffectClaim,
+    ) -> StoreResult<Vec<super::QueuedEffect>> {
+        SqliteStore::claim_effects(self, claim).await
+    }
+    async fn settle_effect(&self, settlement: &super::EffectSettlement) -> StoreResult<bool> {
+        SqliteStore::settle_effect(self, settlement).await
+    }
+    async fn hold_effect(&self, settlement: &super::EffectSettlement) -> StoreResult<bool> {
+        SqliteStore::hold_effect(self, settlement).await
+    }
+    async fn renew_effect(&self, renewal: super::EffectRenewal) -> StoreResult<bool> {
+        SqliteStore::renew_effect(self, renewal).await
+    }
+    async fn retry_dead_effect(&self, id: uuid::Uuid, now: OffsetDateTime) -> StoreResult<bool> {
+        SqliteStore::retry_dead_effect(self, id, now).await
+    }
+    async fn list_stuck_effects(
+        &self,
+        query: super::StuckEffectsQuery,
+    ) -> StoreResult<Vec<super::QueuedEffect>> {
+        SqliteStore::list_stuck_effects(self, query).await
     }
     async fn project_activity(&self) -> StoreResult<Vec<ProjectActivity>> {
         SqliteStore::project_activity(self).await

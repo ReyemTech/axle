@@ -581,6 +581,11 @@ decided and did (it runs whenever a GitHub credential is configured, see
 regardless of the selected project
 scope, because the engine runs and reconciles across the server.
 
+The **Effects** tab (`/ui/effects`) lists due retries, expired leases and dead effects by
+kind, stable key, attempt count and safe error class. An owner can requeue a dead effect;
+the handler checks current domain state before it acts. The matching owner command is
+[`axl effects`](cli.md#axl-effects).
+
 The **Registry** tab lists built-in rules, their descriptions, settings keys and project
 configuration; each entry is marked **built-in** and shows whether the engine acts for it.
 `GET /v1/engine/rules` returns the same description and settings metadata with each rule.

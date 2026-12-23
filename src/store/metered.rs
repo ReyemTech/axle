@@ -656,6 +656,35 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn enqueue_effect(&self, effect: &NewQueuedEffect) -> StoreResult<bool> {
+        self.timed("enqueue_effect", self.inner.enqueue_effect(effect))
+            .await
+    }
+    async fn claim_effects(&self, claim: EffectClaim) -> StoreResult<Vec<QueuedEffect>> {
+        self.timed("claim_effects", self.inner.claim_effects(claim))
+            .await
+    }
+    async fn settle_effect(&self, settlement: &EffectSettlement) -> StoreResult<bool> {
+        self.timed("settle_effect", self.inner.settle_effect(settlement))
+            .await
+    }
+    async fn hold_effect(&self, settlement: &EffectSettlement) -> StoreResult<bool> {
+        self.timed("hold_effect", self.inner.hold_effect(settlement))
+            .await
+    }
+    async fn renew_effect(&self, renewal: EffectRenewal) -> StoreResult<bool> {
+        self.timed("renew_effect", self.inner.renew_effect(renewal))
+            .await
+    }
+    async fn retry_dead_effect(&self, id: uuid::Uuid, now: OffsetDateTime) -> StoreResult<bool> {
+        self.timed("retry_dead_effect", self.inner.retry_dead_effect(id, now))
+            .await
+    }
+    async fn list_stuck_effects(&self, query: StuckEffectsQuery) -> StoreResult<Vec<QueuedEffect>> {
+        self.timed("list_stuck_effects", self.inner.list_stuck_effects(query))
+            .await
+    }
+
     async fn get_project(&self, id: ProjectId) -> StoreResult<Option<Project>> {
         self.identity_read(
             "get_project",
