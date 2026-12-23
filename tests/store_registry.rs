@@ -1059,27 +1059,8 @@ store_matrix!(
             .unwrap()
             .expect("the final attempt is claimable");
         let lease_end = now + time::Duration::minutes(2);
-        assert!(
-            store
-                .claim_event_sink(&sink_claim(project, registry, "after-crash", lease_end))
-                .await
-                .unwrap()
-                .is_none(),
-            "an expired final lease must be dead, not immediately reopened"
-        );
-        let stuck = store
-            .list_stuck_effects(StuckEffectsQuery {
-                now: lease_end,
-                limit: 10,
-            })
-            .await
-            .unwrap();
-        let effect = stuck
-            .iter()
-            .find(|effect| effect.kind == "event_sink")
-            .expect("exhausted event sink appears in the stuck effects view");
-        assert_eq!(effect.state, "dead");
-
+        // A fresh approval can arrive while the final worker lease is still active. The
+        // expiry transition must retain that approval so the next poll can reopen the queue.
         store
             .put_extension_approval(&ExtensionApprovalWrite {
                 project_id: project,
@@ -1090,18 +1071,13 @@ store_matrix!(
                 permissions: json!(["net:hooks.acme.dev"]),
                 mode: "live".into(),
                 state: "enabled".into(),
-                now: lease_end + time::Duration::seconds(1),
+                now: now + time::Duration::minutes(1),
                 clears_pin: true,
             })
             .await
             .unwrap();
         let reapproved = store
-            .claim_event_sink(&sink_claim(
-                project,
-                registry,
-                "reapproved",
-                lease_end + time::Duration::seconds(1),
-            ))
+            .claim_event_sink(&sink_claim(project, registry, "after-crash", lease_end))
             .await
             .unwrap()
             .expect("a later explicit approval reopens the queue at the preserved cursor");

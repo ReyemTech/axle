@@ -524,6 +524,8 @@ impl PostgresStore {
             .bind(now).execute(&mut *tx).await?;
         sqlx::query("UPDATE effects_queue SET state='dead',lease_token=NULL,lease_until=NULL,updated_at=$1 WHERE scope_id=axl_current_scope() AND kind='config_sync' AND state='leased' AND lease_until<=$1 AND attempts>=max_attempts")
             .bind(now).execute(&mut *tx).await?;
+        sqlx::query("UPDATE config_bindings SET sync_lease=NULL,sync_lease_until=NULL WHERE scope_id=axl_current_scope() AND sync_lease_until<=$1 AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.scope_id=config_bindings.scope_id AND q.kind='config_sync' AND q.effect_key='binding' AND q.state='dead')")
+            .bind(now).execute(&mut *tx).await?;
         let n = sqlx::query("UPDATE config_bindings SET sync_lease=$3,sync_lease_until=$1 WHERE scope_id = axl_current_scope() AND (sync_lease_until IS NULL OR sync_lease_until <= $2) AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.scope_id=config_bindings.scope_id AND q.kind='config_sync' AND q.effect_key='binding' AND q.state IN ('pending','leased') AND q.next_attempt_at<=$2 AND (q.lease_until IS NULL OR q.lease_until<=$2) AND q.attempts<q.max_attempts)")
             .bind(until).bind(now).bind(token)
             .execute(&mut *tx).await?.rows_affected();
@@ -655,8 +657,12 @@ impl PostgresStore {
             .execute(&mut *tx).await?;
         sqlx::query("INSERT INTO effects_queue(scope_id,id,kind,effect_key,payload_ref,state,attempts,max_attempts,next_attempt_at,created_at,updated_at) SELECT scope_id,$4,'event_sink',$5,'event_sink:' || $5,'pending',failures,10,COALESCE(next_attempt_at,$6),created_at,$6 FROM event_sinks WHERE scope_id=axl_current_scope() AND project_id=$1 AND registry_id=$2 AND name=$3 ON CONFLICT(scope_id,kind,effect_key) DO NOTHING")
             .bind(x.project_id).bind(x.registry_id).bind(&x.name).bind(Uuid::now_v7()).bind(&effect_key).bind(x.now).execute(&mut *tx).await?;
-        sqlx::query("UPDATE effects_queue SET state='dead',attempts=max_attempts,lease_token=NULL,lease_until=NULL,updated_at=$2 WHERE scope_id=axl_current_scope() AND kind='event_sink' AND effect_key=$1 AND state='leased' AND lease_until<=$2 AND attempts>=max_attempts")
+        // Keep the last claim time in updated_at as the approval freshness boundary. An
+        // explicit approval written while the lease was active must still reopen this row.
+        sqlx::query("UPDATE effects_queue SET state='dead',attempts=max_attempts,lease_token=NULL,lease_until=NULL,last_error_class=COALESCE(last_error_class,'lease_expired') WHERE scope_id=axl_current_scope() AND kind='event_sink' AND effect_key=$1 AND state='leased' AND lease_until<=$2 AND attempts>=max_attempts")
             .bind(&effect_key).bind(x.now).execute(&mut *tx).await?;
+        sqlx::query("UPDATE event_sinks SET lease_holder=NULL,lease_until=NULL,updated_at=$4 WHERE scope_id=axl_current_scope() AND project_id=$1 AND registry_id=$2 AND name=$3 AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.scope_id=event_sinks.scope_id AND q.kind='event_sink' AND q.effect_key=$5 AND q.state='dead')")
+            .bind(x.project_id).bind(x.registry_id).bind(&x.name).bind(x.now).bind(&effect_key).execute(&mut *tx).await?;
         // A dead sink reopens only after its approval is explicitly updated. Merely polling
         // an enabled sink must not bypass the queue's attempt cap after a worker crash.
         let reopened = sqlx::query("UPDATE effects_queue q SET state='pending',attempts=0,next_attempt_at=$2,last_error_class=NULL,updated_at=$2 WHERE q.scope_id=axl_current_scope() AND q.kind='event_sink' AND q.effect_key=$1 AND q.state='dead' AND EXISTS (SELECT 1 FROM event_sinks e JOIN extension_approvals a ON a.scope_id=e.scope_id AND a.project_id=e.project_id AND a.registry_id=e.registry_id AND a.name=e.name WHERE e.scope_id=q.scope_id AND e.project_id=$3 AND e.registry_id=$4 AND e.name=$5 AND a.state='enabled' AND a.updated_at>q.updated_at)")
