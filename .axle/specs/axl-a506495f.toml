@@ -1,0 +1,25 @@
+# .axle/specs/axl-a506495f.toml: one framing path for untrusted text, enforced by a test
+
+[[spec]]
+name = "frame-wording-in-one-module"
+run = "cargo nextest run --test misc -E 'test(/^untrusted_lint::/)' --no-tests=fail"
+expect = "fail"
+timeout = 1800
+
+[[spec]]
+name = "every-tool-frames-peer-text"
+run = "cargo nextest run --test server -E 'test(/^untrusted_frames::every_catalog_tool/)' --no-tests=fail"
+expect = "fail"
+timeout = 1800
+
+[[spec]]
+name = "wake-and-hook-frame-peer-text"
+run = "cargo nextest run --test server -E 'test(/^untrusted_frames::(wake|hook)_/)' --no-tests=fail"
+expect = "fail"
+timeout = 1800
+
+[[spec]]
+name = "untrusted-type-keeps-wording"
+run = "cargo nextest run --lib -E 'test(/^shared::untrusted::tests::/)' --no-tests=fail"
+expect = "fail"
+timeout = 1800
