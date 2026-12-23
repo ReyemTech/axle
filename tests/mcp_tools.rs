@@ -5903,6 +5903,51 @@ store_matrix!(run_context_returns_a_runs_framed_record, |store: Arc<
     .unwrap();
 
     let short = run_short(run_id);
+    // No PR heads the branch yet: it may exist only on the node.
+    let unpushed = ok(&client, "run_context", json!({"run": short, "include": []})).await;
+    assert!(
+        unpushed["next"]
+            .as_str()
+            .unwrap()
+            .starts_with("no branch was pushed; re-run or claim the task"),
+        "{unpushed}"
+    );
+    // A PR whose head is the branch shows it reached origin.
+    st.link_pr(&axle::store::LinkPrRequest {
+        task,
+        pr: axle::store::NewTaskPr {
+            repo: "reyemtech/axle".into(),
+            number: Some(9),
+            url: "https://github.com/reyemtech/axle/pull/9".into(),
+            linked_by: axle::domain::PrLinkedBy::Agent,
+            project_id: None,
+        },
+        actor: axle::domain::Actor::Human,
+        token: None,
+        now,
+    })
+    .await
+    .unwrap();
+    st.update_pr_snapshot(
+        &axle::store::PrSnapshot {
+            repo: "reyemtech/axle".into(),
+            number: 9,
+            state: axle::domain::PrState::Open,
+            title: "fix".into(),
+            head_ref: "feat/axl-1-fix".into(),
+            head_sha: "abc123".into(),
+            base_ref: "main".into(),
+            default_branch: Some("main".into()),
+            merged_at: None,
+            merge_commit_sha: None,
+            mergeable: None,
+            opened_at: None,
+        },
+        now,
+    )
+    .await
+    .unwrap()
+    .expect("the PR is linked");
     let got = ok(&client, "run_context", json!({"run": short})).await;
     let from = "[axl from fleet node macmini in github.com/reyemtech/axle]";
     assert_eq!(got["run"]["id"], json!(run_id));

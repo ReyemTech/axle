@@ -1340,7 +1340,9 @@ Returns:
 - `next`: `git fetch origin +refs/heads/<branch>:refs/remotes/origin/<branch> && git worktree add
   --track -b <branch> ../<task short id> origin/<branch>`, then
   `task_claim { id }` when the run released the task. The branch appears here only when it
-  is made of plain ref characters.
+  is made of plain ref characters and a PR of the task heads it, the one stored sign that
+  it reached origin. An ended run without one says `no branch was pushed; re-run or claim
+  the task` (with the `task_claim` call when the task is open).
 - `summary`: the harness's final message. `evidence`: the `task_complete` report (summary,
   changed files, tests, links) of the run's own session, when it completed the task.
 - `transcript`: `{ "available": false, "reason": "…" }`. Nodes upload the harness's raw

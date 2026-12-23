@@ -72,18 +72,30 @@ fn safe_ref(b: &str) -> bool {
 }
 
 /// The `Next` line: fetch the run's branch into a worktree, then claim the task if the run
-/// released it.
-fn next_line(run: &FleetRun, task: TaskId, status: TaskStatus) -> Option<String> {
-    let fetch = run.branch.as_deref().filter(|b| safe_ref(b)).map(|b| {
-        // An explicit refspec and `--track -b`: a fresh checkout has no local branch,
-        // and an existing one is refused rather than reset.
-        format!(
-            "git fetch origin +refs/heads/{b}:refs/remotes/origin/{b} && \
-                 git worktree add --track -b {b} ../{} origin/{b}",
-            short_id(task)
-        )
-    });
+/// released it. `pushed` says a PR of the task heads the run's branch; without one the
+/// branch may exist only on the node, so an ended run says nothing reached origin.
+fn next_line(run: &FleetRun, task: TaskId, status: TaskStatus, pushed: bool) -> Option<String> {
     let claim = (status == TaskStatus::Open).then(|| format!("task_claim {{ id: \"{task}\" }}"));
+    if !pushed && run.ended_at.is_some() {
+        let mut line = "no branch was pushed; re-run or claim the task".to_string();
+        if let Some(c) = &claim {
+            line = format!("{line}: {c}");
+        }
+        return Some(line);
+    }
+    let fetch = run
+        .branch
+        .as_deref()
+        .filter(|b| pushed && safe_ref(b))
+        .map(|b| {
+            // An explicit refspec and `--track -b`: a fresh checkout has no local branch,
+            // and an existing one is refused rather than reset.
+            format!(
+                "git fetch origin +refs/heads/{b}:refs/remotes/origin/{b} && \
+                 git worktree add --track -b {b} ../{} origin/{b}",
+                short_id(task)
+            )
+        });
     match (fetch, claim) {
         (Some(f), Some(c)) => Some(format!("{f}, then {c}")),
         (Some(f), None) => Some(f),
@@ -174,6 +186,15 @@ impl AxleMcp {
         };
         let frame = |text: &str| Untrusted::new(Source::peer(&author, &project), text).frame();
 
+        // The only stored proof the branch reached origin: a PR of the task heads it.
+        let pushed = match run.branch.as_deref() {
+            Some(b) => store
+                .task_prs(&[task.id])
+                .await?
+                .iter()
+                .any(|pr| pr.head_ref.as_deref() == Some(b)),
+            None => false,
+        };
         let mut v = json!({
             "run": {
                 "id": run.id,
@@ -204,7 +225,7 @@ impl AxleMcp {
             // Where the node keeps the run's directory is the node's config; the server
             // does not know it.
             "workspace": null,
-            "next": next_line(&run, task.id, task.status),
+            "next": next_line(&run, task.id, task.status, pushed),
         });
 
         if wants("summary") {
