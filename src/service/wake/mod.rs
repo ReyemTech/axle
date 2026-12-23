@@ -3437,6 +3437,14 @@ impl WakeService {
             .await?
             .into_iter()
             .next();
+        // Most queued tasks never had a held NewTask intent: skip the read of its sends.
+        let Some(held) = held
+            .into_iter()
+            .chain(skipped)
+            .max_by_key(|attempt| (attempt.at, attempt.id))
+        else {
+            return Ok(WakeTrigger::Queue);
+        };
         let sent = self
             .store
             .wake_attempts(&query(WakeOutcome::Sent), 1)
@@ -3444,12 +3452,7 @@ impl WakeService {
             .into_iter()
             .next();
         Ok(
-            if held
-                .into_iter()
-                .chain(skipped)
-                .max_by_key(|attempt| (attempt.at, attempt.id))
-                .is_some_and(|held| sent.is_none_or(|sent| (held.at, held.id) > (sent.at, sent.id)))
-            {
+            if sent.is_none_or(|sent| (held.at, held.id) > (sent.at, sent.id)) {
                 WakeTrigger::NewTask
             } else {
                 WakeTrigger::Queue

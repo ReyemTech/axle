@@ -857,6 +857,17 @@ async fn planning_stop_shows_card() {
 async fn no_progress_card_leaves_when_the_children_finish() {
     let app = app().await;
     let (a, parent) = holding(&app, "Wrap the subtasks").await;
+    // The creator is the subtask's last-ranked new-task recipient: announcing it would
+    // reserve `a`, which is not what this test is about.
+    axle::service::settings::set(
+        &*app.state.store,
+        app.clock.now(),
+        SettingScope::Project(a.agent.project_id.unwrap()),
+        "work.wake_on_new_task",
+        &json!(false),
+    )
+    .await
+    .unwrap();
     let child = app.task(&a, "the subtask", Some(parent.id)).await;
     // Stopped while its subtask sat open; then the subtask is taken on.
     let p = app.state.store.get_task(parent.id).await.unwrap().unwrap();

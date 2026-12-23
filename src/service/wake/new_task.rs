@@ -149,10 +149,12 @@ impl WakeService {
             .lock_projects(project_ids.iter().copied().map(Some))
             .await?;
         let now = self.clock.now();
-        // The creator remains a fallback candidate; rank them last below.
+        // The creator remains a fallback candidate, ranked last below. This exclusion only
+        // judges why nobody was reached (`not_routed`): passing over the creator alone is no
+        // news, since it made the task.
         let exclude = Exclusion {
             agent: None,
-            sessions: Vec::new(),
+            sessions: creator.into_iter().collect(),
             ..Exclusion::default()
         };
         let judge = Judge {

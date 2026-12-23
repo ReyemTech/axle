@@ -1398,6 +1398,7 @@ store_matrix!(
     |store: Arc<dyn Store>| async move {
         let env = Env::new(store);
         let creator = env.session_of(PA, "creator").await;
+        env.idle(&creator).await;
         env.setting(
             PA,
             "work.quiet_hours",
@@ -1405,17 +1406,20 @@ store_matrix!(
                                "human_mail_only": false}),
         )
         .await;
+        // An agent's task is pull-only (Start now is the human's); the human's Plan this
+        // sanctions its backlog task and announces it, held here by quiet hours.
         let task = env
             .create(
                 Caller::Agent(&creator),
                 PA,
                 NewTask {
                     title: "creator fallback after quiet hours".into(),
-                    start_now: true,
+                    backlog: true,
                     ..NewTask::default()
                 },
             )
             .await;
+        let task = env.tasks.plan_this(task.id).await.unwrap();
         assert!(task.sanctioned);
         assert_eq!(env.woken(&creator, WakeTrigger::NewTask).await, 0);
 
@@ -1438,10 +1442,10 @@ store_matrix!(
         let env = Env::new(store);
         let owner = env.session_of(PA, "restack-owner").await;
         let task = env.human_task(PA, "restack task").await;
-        assert!(matches!(
-            env.tasks.claim(&owner, task.id).await.unwrap(),
-            ClaimOutcome::Claimed(_)
-        ));
+        // The claimed task: the restack wake goes to its owner session.
+        let ClaimOutcome::Claimed(task) = env.tasks.claim(&owner, task.id).await.unwrap() else {
+            panic!("not claimed");
+        };
         env.idle(&owner).await;
         env.setting(
             PA,
