@@ -31,7 +31,7 @@
   {% else if r.github %}
   <p class="muted">Approve only if you started <code>axl github</code> or <code>axl registry</code> yourself, on the host shown. For one hour it can store, check and revoke the GitHub App and tokens this server reads and writes GitHub with, see which credential serves each repository, and add, refresh, disable or remove extension registries (adding one installs nothing). It never sees a stored secret, cannot export data and cannot use the agent tools.</p>
   {% else if r.effects %}
-  <p class="muted">Approve only if you started <code>axl effects</code> yourself, on the host shown. For one hour it can inspect this scope's stuck or dead background effects and retry dead effects. Their handlers still check current domain state before acting. It cannot export data or use the agent tools.</p>
+  <p class="muted">Approve only if you started <code>axl effects</code> yourself, on the host shown. For one hour it can inspect this scope's stuck or dead background effects and retry eligible dead effects. Stopped event sinks require approval again in Registry. Handlers still check current domain state before acting. It cannot export data or use the agent tools.</p>
   {% else %}
   <p class="muted">Approve only if you started <code>axl move</code> yourself, on the host shown. For one hour it can export every record on this server (including token hashes), or load an archive into it if it is empty. It cannot use the agent tools.</p>
   {% endif %}

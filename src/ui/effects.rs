@@ -31,7 +31,7 @@ struct EffectRow {
     max_attempts: i64,
     next: String,
     error: String,
-    dead: bool,
+    retryable: bool,
 }
 
 impl From<QueuedEffect> for EffectRow {
@@ -45,7 +45,8 @@ impl From<QueuedEffect> for EffectRow {
             max_attempts: effect.max_attempts,
             next: effect.next_attempt_at.to_string(),
             error: effect.last_error_class.unwrap_or_else(|| "—".into()),
-            dead: effect.state == "dead",
+            // A stopped sink resumes only when its owner approves the extension again.
+            retryable: effect.state == "dead" && effect.kind != "event_sink",
         }
     }
 }

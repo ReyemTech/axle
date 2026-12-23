@@ -2898,7 +2898,7 @@ async fn registry_event_sink_shows_events_status_and_needs_card() {
         .put_extension_approval(&approve("enabled"))
         .await
         .unwrap();
-    store
+    let sink = store
         .claim_event_sink(&EventSinkClaim {
             project_id: p.as_uuid(),
             registry_id: id,
@@ -2917,6 +2917,7 @@ async fn registry_event_sink_shows_events_status_and_needs_card() {
             registry_id: id,
             name: "acme.hook".into(),
             holder: "w".into(),
+            lease_token: sink.lease_token.unwrap(),
             cursor_seq: 0,
             failures: 2,
             next_attempt_at: Some(NOW + time::Duration::minutes(2)),

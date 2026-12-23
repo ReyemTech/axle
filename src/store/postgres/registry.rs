@@ -585,7 +585,7 @@ impl PostgresStore {
             .fetch_all(&mut *self.db.read().await?).await?.iter().map(approval_of).collect()
     }
     pub(super) async fn event_sinks(&self) -> StoreResult<Vec<EventSink>> {
-        sqlx::query("SELECT project_id,registry_id,name,cursor_seq,failures,next_attempt_at,last_error,last_delivered_at,lease_holder,lease_until,start_after,created_at,updated_at FROM event_sinks WHERE scope_id=axl_current_scope() ORDER BY project_id,registry_id,name")
+        sqlx::query("SELECT e.project_id,e.registry_id,e.name,e.cursor_seq,e.failures,e.next_attempt_at,e.last_error,e.last_delivered_at,e.lease_holder,q.lease_token,e.lease_until,e.start_after,e.created_at,e.updated_at FROM event_sinks e LEFT JOIN effects_queue q ON q.scope_id=e.scope_id AND q.kind='event_sink' AND q.effect_key=e.project_id::text || ':' || e.registry_id::text || ':' || e.name WHERE e.scope_id=axl_current_scope() ORDER BY e.project_id,e.registry_id,e.name")
             .fetch_all(&mut *self.db.read().await?).await?.iter().map(sink_of).collect()
     }
     pub(super) async fn claim_event_sink(
@@ -593,22 +593,54 @@ impl PostgresStore {
         x: &EventSinkClaim,
     ) -> StoreResult<Option<EventSink>> {
         let mut tx = self.db.write().await?;
+        let effect_key = format!("{}:{}:{}", x.project_id, x.registry_id, x.name);
         sqlx::query("INSERT INTO event_sinks(scope_id,project_id,registry_id,name,cursor_seq,start_after,created_at,updated_at) VALUES(axl_current_scope(),$1,$2,$3,COALESCE((SELECT MIN(seq) FROM outbox WHERE scope_id = axl_current_scope() AND created_at >= $4) - 1,(SELECT COALESCE(MAX(seq),0) FROM outbox WHERE scope_id = axl_current_scope())),$4,$5,$5) ON CONFLICT(scope_id,project_id,registry_id,name) DO NOTHING")
             .bind(x.project_id).bind(x.registry_id).bind(&x.name).bind(x.start_after).bind(x.now)
             .execute(&mut *tx).await?;
-        let row = sqlx::query("UPDATE event_sinks SET lease_holder=$4,lease_until=$5 WHERE scope_id=axl_current_scope() AND project_id=$1 AND registry_id=$2 AND name=$3 AND (lease_until IS NULL OR lease_until <= $6) AND (next_attempt_at IS NULL OR next_attempt_at <= $6) RETURNING project_id,registry_id,name,cursor_seq,failures,next_attempt_at,last_error,last_delivered_at,lease_holder,lease_until,start_after,created_at,updated_at")
-            .bind(x.project_id).bind(x.registry_id).bind(&x.name).bind(&x.holder).bind(x.until).bind(x.now)
-            .fetch_optional(&mut *tx).await?;
+        sqlx::query("INSERT INTO effects_queue(scope_id,id,kind,effect_key,payload_ref,state,attempts,max_attempts,next_attempt_at,created_at,updated_at) SELECT scope_id,$4,'event_sink',$5,'event_sink:' || $5,'pending',failures,10,COALESCE(next_attempt_at,$6),created_at,$6 FROM event_sinks WHERE scope_id=axl_current_scope() AND project_id=$1 AND registry_id=$2 AND name=$3 ON CONFLICT(scope_id,kind,effect_key) DO NOTHING")
+            .bind(x.project_id).bind(x.registry_id).bind(&x.name).bind(Uuid::now_v7()).bind(&effect_key).bind(x.now).execute(&mut *tx).await?;
+        sqlx::query("UPDATE effects_queue SET state='pending',attempts=0,next_attempt_at=$2,last_error_class=NULL,updated_at=$2 WHERE scope_id=axl_current_scope() AND kind='event_sink' AND effect_key=$1 AND state='dead'")
+            .bind(&effect_key).bind(x.now).execute(&mut *tx).await?;
+        let token = Uuid::now_v7();
+        let claimed = sqlx::query("UPDATE effects_queue SET state='leased',attempts=attempts+1,lease_token=$2,lease_until=$3,updated_at=$4 WHERE scope_id=axl_current_scope() AND kind='event_sink' AND effect_key=$1 AND state IN ('pending','leased') AND (lease_until IS NULL OR lease_until<=$4) AND next_attempt_at<=$4 AND attempts<max_attempts")
+            .bind(&effect_key).bind(token).bind(x.until).bind(x.now).execute(&mut *tx).await?.rows_affected();
+        if claimed == 0 {
+            tx.commit().await?;
+            return Ok(None);
+        }
+        let n = sqlx::query("UPDATE event_sinks SET lease_holder=$4,lease_until=$5 WHERE scope_id=axl_current_scope() AND project_id=$1 AND registry_id=$2 AND name=$3")
+            .bind(x.project_id).bind(x.registry_id).bind(&x.name).bind(&x.holder).bind(x.until).execute(&mut *tx).await?.rows_affected();
+        if n != 1 {
+            tx.rollback().await?;
+            return Err(StoreError::Corrupt(
+                "claimed event sink has no cursor row".into(),
+            ));
+        }
+        let row = sqlx::query("SELECT e.project_id,e.registry_id,e.name,e.cursor_seq,e.failures,e.next_attempt_at,e.last_error,e.last_delivered_at,e.lease_holder,q.lease_token,e.lease_until,e.start_after,e.created_at,e.updated_at FROM event_sinks e JOIN effects_queue q ON q.scope_id=e.scope_id AND q.kind='event_sink' AND q.effect_key=$4 WHERE e.scope_id=axl_current_scope() AND e.project_id=$1 AND e.registry_id=$2 AND e.name=$3")
+            .bind(x.project_id).bind(x.registry_id).bind(&x.name).bind(&effect_key).fetch_optional(&mut *tx).await?;
         tx.commit().await?;
         row.map(|r| sink_of(&r)).transpose()
     }
     pub(super) async fn settle_event_sink(&self, x: &EventSinkSettle) -> StoreResult<bool> {
         let mut tx = self.db.write().await?;
+        let effect_key = format!("{}:{}:{}", x.project_id, x.registry_id, x.name);
+        let q = if x.stop.is_some() {
+            sqlx::query("UPDATE effects_queue SET state='dead',attempts=max_attempts,lease_token=NULL,lease_until=NULL,last_error_class=COALESCE($3,last_error_class),updated_at=$4 WHERE scope_id=axl_current_scope() AND kind='event_sink' AND effect_key=$1 AND state='leased' AND lease_token=$2 AND lease_until>$4")
+                .bind(&effect_key).bind(x.lease_token).bind(&x.last_error).bind(x.now).execute(&mut *tx).await?.rows_affected()
+        } else {
+            sqlx::query("UPDATE effects_queue SET state='pending',attempts=$3,next_attempt_at=COALESCE($4,next_attempt_at),lease_token=NULL,lease_until=NULL,last_error_class=$5,updated_at=$6 WHERE scope_id=axl_current_scope() AND kind='event_sink' AND effect_key=$1 AND state='leased' AND lease_token=$2 AND lease_until>$6")
+                .bind(&effect_key).bind(x.lease_token).bind(x.failures).bind(x.next_attempt_at.or(Some(x.now))).bind(&x.last_error).bind(x.now).execute(&mut *tx).await?.rows_affected()
+        };
+        if q == 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
         let n = sqlx::query("UPDATE event_sinks SET cursor_seq=$5,failures=$6,next_attempt_at=$7,last_error=$8,last_delivered_at=COALESCE($9,last_delivered_at),lease_holder=NULL,lease_until=NULL,updated_at=$10 WHERE scope_id=axl_current_scope() AND project_id=$1 AND registry_id=$2 AND name=$3 AND lease_holder=$4")
             .bind(x.project_id).bind(x.registry_id).bind(&x.name).bind(&x.holder)
             .bind(x.cursor_seq).bind(x.failures).bind(x.next_attempt_at).bind(&x.last_error).bind(x.delivered_at).bind(x.now)
             .execute(&mut *tx).await?.rows_affected();
         if n == 0 {
+            tx.rollback().await?;
             return Ok(false);
         }
         if let Some((version, checksum)) = &x.stop {
@@ -697,6 +729,7 @@ fn sink_of(r: &sqlx::postgres::PgRow) -> StoreResult<EventSink> {
         last_error: r.try_get("last_error")?,
         last_delivered_at: r.try_get("last_delivered_at")?,
         lease_holder: r.try_get("lease_holder")?,
+        lease_token: r.try_get("lease_token")?,
         lease_until: r.try_get("lease_until")?,
         start_after: r.try_get("start_after")?,
         created_at: r.try_get("created_at")?,

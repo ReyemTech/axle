@@ -24,13 +24,15 @@
       <td>{{ row.next }}</td>
       <td>{{ row.error }}</td>
       <td>
-      {% if row.dead %}
+      {% if row.retryable %}
         {% if let Some(token) = shell.csrf %}
         <form method="post" action="/ui/effects/{{ row.id }}/retry">
           {% call ui::csrf(token) %}{% endcall %}
           <button class="secondary" type="submit">Retry</button>
         </form>
         {% endif %}
+      {% else if row.dead && row.kind == "event_sink" %}
+        <span class="muted">Approve again in Registry</span>
       {% endif %}
       </td>
     </tr>

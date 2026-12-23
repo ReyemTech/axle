@@ -86,7 +86,7 @@ impl PostgresStore {
         now: time::OffsetDateTime,
     ) -> StoreResult<bool> {
         let mut tx = self.db.write().await?;
-        let n = sqlx::query("UPDATE effects_queue q SET state='pending',attempts=0,next_attempt_at=$3,last_error_class=NULL,lease_token=NULL,lease_until=NULL,updated_at=$3 WHERE q.scope_id=$1 AND q.id=$2 AND q.state='dead' AND NOT (q.kind='engine_send' AND EXISTS (SELECT 1 FROM engine_sends s WHERE s.scope_id=q.scope_id AND s.send_key=q.effect_key AND s.rule='manual'))")
+        let n = sqlx::query("UPDATE effects_queue q SET state='pending',attempts=0,next_attempt_at=$3,last_error_class=NULL,lease_token=NULL,lease_until=NULL,updated_at=$3 WHERE q.scope_id=$1 AND q.id=$2 AND q.state='dead' AND q.kind<>'event_sink' AND NOT (q.kind='engine_send' AND EXISTS (SELECT 1 FROM engine_sends s WHERE s.scope_id=q.scope_id AND s.send_key=q.effect_key AND s.rule='manual'))")
             .bind(self.db.scope_id().as_uuid()).bind(id).bind(now).execute(&mut *tx).await?.rows_affected();
         tx.commit().await?;
         Ok(n == 1)

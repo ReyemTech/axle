@@ -3,8 +3,8 @@
 //! `crate::events_public`) of the project that approved it, of the types its entry lists.
 //!
 //! One cursor per sink over the scope's outbox (`event_sinks`): at least once, in order per
-//! sink. A failed event blocks the ones after it and is retried first, with backoff
-//! (`delivery::engine::execute::backoff`: 1 minute doubling to 1 hour). After
+//! sink. A failed event blocks the ones after it and is retried first with shared effects-queue
+//! backoff. After
 //! [`MAX_FAILURES`] failures in a row the approval is set to `stopped` and *Needs you* says
 //! so; "Approve again" resumes from the cursor. A new sink starts at its approval, and an
 //! event older than [`MAX_AGE`] is skipped, so a resume never floods a sink. Every call
@@ -15,15 +15,15 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::clock::Clock;
-use crate::delivery::engine::execute::backoff;
 use crate::domain::ProjectId;
 use crate::events_public::{event_id, public_event};
+use crate::service::effects::EffectsService;
 use crate::service::registry::remote::{Approved, Remote, RemoteError, approved_event_sinks};
 use crate::store::{EventSinkClaim, EventSinkSettle, ExtensionAuditWrite, Store, StoreError};
 
 /// How often a worker runs a pass per scope.
 pub const EVERY: std::time::Duration = std::time::Duration::from_secs(10);
-/// Consecutive failures of one event that switch the sink off (about five hours).
+/// Consecutive failures of one event that switch the sink off (about 45 minutes).
 pub const MAX_FAILURES: i32 = 10;
 /// Events read per sink and pass.
 pub const BATCH: u32 = 200;
@@ -149,6 +149,9 @@ impl EventSinkService {
         else {
             return Ok(0);
         };
+        let lease_token = row.lease_token.ok_or_else(|| {
+            StoreError::Corrupt("claimed event sink has no effects-queue lease token".into())
+        })?;
         let (mut cursor, mut failures) = (row.cursor_seq, row.failures);
         let (mut last_error, mut next) = (row.last_error.clone(), None);
         let mut sent = 0;
@@ -215,7 +218,7 @@ impl EventSinkService {
                 Err(e) => {
                     failures += 1;
                     last_error = Some(e.class().to_string());
-                    next = Some(now + backoff(i64::from(failures)));
+                    next = Some(now + EffectsService::backoff(i64::from(failures)));
                     break;
                 }
             }
@@ -255,6 +258,7 @@ impl EventSinkService {
                 registry_id: sink.registry_id,
                 name: sink.name.clone(),
                 holder,
+                lease_token,
                 cursor_seq: cursor,
                 failures,
                 next_attempt_at: next,
