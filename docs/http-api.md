@@ -47,6 +47,7 @@ treat `/v1` as internal: it may change between releases.
 | `GET /v1/settings` | bearer token | The effective settings, for the owner or one project (read-only) |
 | `GET /v1/autonomy` | bearer token | What autonomy does per project and why not: mode, holds, limits, budget (read-only) |
 | `POST /v1/token/revoke` | bearer token | Revoke the calling token |
+| `GET /v1/operator/me` | operator token | The operator token's label, role and scope |
 | `/ui/…` | UI sign-in | The [web UI](web-ui.md) (HTML, not an API) |
 
 ## Authentication
@@ -64,13 +65,17 @@ A session can only be used with the token that registered it. Another token gets
 `session <id> was registered with a different token`.
 
 **Token kinds.** A token is an `agent` token (`axl token create`, `axl login`), a `node`
-token (a [fleet](#fleets-v1fleet) node's, from a node code) or a `run` token (one fleet run's,
-minted by its claim and expiring at the run's deadline plus 15 minutes). An agent token may
-call everything but `/v1/fleet/*`; a node token only the node routes (`/v1/fleet/stream`,
+token (a [fleet](#fleets-v1fleet) node's, from a node code), a `run` token (one fleet run's,
+minted by its claim and expiring at the run's deadline plus 15 minutes) or an `operator`
+token (a paired phone's or another client's that acts as you, see
+[the operator API](#operator-api-v1operator)). An agent token may call everything but
+`/v1/fleet/*` and `/v1/operator/*`; a node token only the node routes (`/v1/fleet/stream`,
 `/heartbeat`, `/claim`); a run token what an agent token may, plus its own run's
-`/v1/fleet/runs/{id}/*`. Any other use is 403 `{"error":"wrong_token_kind"}`. An expired token
-is refused like a revoked one (401). The Tokens page and `axl token list` list agent tokens
-only.
+`/v1/fleet/runs/{id}/*`; an operator token only `/v1/operator/*` and `/v1/token/revoke`
+(never `/mcp`, nor an extension's routes). Any other use is 403
+`{"error":"wrong_token_kind"}`. An expired token is refused like a revoked one (401). The
+Tokens page and `axl token list` list agent tokens only as machine tokens; the Tokens page
+lists operator tokens under **Devices**.
 
 ### Scopes
 
@@ -309,6 +314,12 @@ apply (a node's name is not a machine name; re-enrolling a node of the same name
 and revokes its old token). A node code without `"purpose": "node"`, or an agent code with
 it, reads as an invalid code.
 
+A phone-pairing code (from **Pair a phone** on the Tokens page, often scanned from its QR
+code) is redeemed with `"purpose": "operator"` and `host` set to the device's name: the
+token is an operator token with the role `device`, and the host-name check does not apply.
+Pairing codes live 5 minutes and work once. A pairing code without `"purpose": "operator"`,
+or another code with it, reads as an invalid code.
+
 A `host` another machine already uses (another live token's sessions reported it in the
 last 14 days, or that machine was renamed away from it) is refused before the code is
 used: 409 `{"error":"host_taken","detail":"another machine already uses the host name …"}`.
@@ -336,11 +347,31 @@ that the owner can release it with `axl host rename <name> --reclaim`.
 | 400 `denied` | The human denied it, or it was revoked. |
 | 400 `expired` | The 10 minutes ran out. |
 
+With `"purpose": "operator"` in both `start` and `poll`, the login mints an operator token:
+`/ui/connect` says it grants access to act as you and asks for its role (`device` by
+default, `owner` or `teammate`), and the host-name check does not apply. A poll without the
+purpose never collects it (it stays `authorization_pending` until it expires).
+
 ### `GET /v1/whoami` and `POST /v1/token/revoke`
 
 `whoami` returns `{"label","version","min_client"}` for the calling token, which is how
 `axl status` checks a connection and compares versions. `token/revoke` revokes the calling token only; `axl logout --revoke`
-uses it.
+uses it. An operator token may call it too, to unpair itself.
+
+## Operator API (`/v1/operator`)
+
+The API a paired phone or another operator client uses to act as you. Only an operator
+token reaches it, sent as `Authorization: Bearer axl_…`; a browser's UI session cookie is
+ignored, so there is no CSRF check. Each route takes a least role: `teammate`, then
+`device`, then `owner`. A token below it is 403 `{"error":"insufficient_role"}`. What a
+device token can and cannot do is in [the operator API threat model](operator-api-threat-model.md).
+
+| Route | Least role | Answer |
+|---|---|---|
+| `GET /v1/operator/me` | `teammate` | `{"token_id","label","role","scope":{"id","name"}}` |
+
+More routes (tasks, plans, messages, settings and an event stream) follow; see
+`docs/superpowers/specs/2026-12-23-public-operator-api-design.md`.
 
 ### `GET /v1/settings`
 

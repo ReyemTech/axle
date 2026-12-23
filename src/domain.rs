@@ -738,23 +738,27 @@ text_enum!(EnrollmentKind {
     Device => "device",
 });
 
-/// What an enrollment's token is for: an agent machine, or a fleet node (`axl node`).
+/// What an enrollment's token is for: an agent machine, a fleet node (`axl node`), or an
+/// operator's device (a phone or a client acting for the human, `/v1/operator/*`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EnrollmentPurpose {
     #[default]
     Agent,
     Node,
+    Operator,
 }
 
 text_enum!(EnrollmentPurpose {
     Agent => "agent",
     Node => "node",
+    Operator => "operator",
 });
 
 /// What a token may do: an agent machine's (`/mcp` and the agent routes), a fleet node's
 /// (only the node routes under `/v1/fleet`), or one fleet run's (an agent for its own
-/// session, plus its own run's routes; it expires).
+/// session, plus its own run's routes; it expires), or an operator's (only `/v1/operator/*`
+/// and `/v1/token/revoke`, acting as the human with its `OperatorRole`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TokenKind {
@@ -762,12 +766,31 @@ pub enum TokenKind {
     Agent,
     Node,
     Run,
+    Operator,
 }
 
 text_enum!(TokenKind {
     Agent => "agent",
     Node => "node",
     Run => "run",
+    Operator => "operator",
+});
+
+/// What an operator token may do, least first: a `teammate` reads and acts on tasks, a
+/// `device` (every phone pairing) also writes settings and project autonomy, an `owner` also
+/// manages devices. Each `/v1/operator` route names the least role it takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorRole {
+    Teammate,
+    Device,
+    Owner,
+}
+
+text_enum!(OperatorRole {
+    Teammate => "teammate",
+    Device => "device",
+    Owner => "owner",
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

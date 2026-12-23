@@ -17,17 +17,29 @@
 </section>
 {% else if let Some(r) = request %}
 <section class="panel confirm" aria-labelledby="confirm-title">
-  <h2 class="panel-title" id="confirm-title">Connect this machine?</h2>
+  <h2 class="panel-title" id="confirm-title">{% if r.operator %}Let this device act as you?{% else %}Connect this machine?{% endif %}</h2>
   <dl class="facts">
     <div><dt>Host</dt><dd>{{ r.host }}</dd></div>
     <div><dt>Requested from</dt><dd>{% if let Some(ip) = r.ip %}{{ ip }}{% else %}unknown address{% endif %}</dd></div>
     <div><dt>Requested at</dt><dd><time datetime="{{ r.requested.iso }}" title="{{ r.requested.text }}">{{ r.requested.text }}</time></dd></div>
     <div><dt>Expires</dt><dd data-countdown="{{ r.left }}">{{ r.left_text }}</dd></div>
   </dl>
+  {% if r.operator %}
+  <p class="callout">{% call ui::state_with("blocked") %}<strong>This grants access to act as you.</strong> The device can read everything here, act on tasks, approve plans and change settings, until you revoke it under Devices on the tokens page.{% endcall %}</p>
+  {% else %}
   <p class="muted">Approve only if you started this sign-in yourself, on the host shown. Approving gives that machine a token.</p>
+  {% endif %}
   <div class="button-row">
     <form method="post" action="/ui/connect/{{ r.id }}/approve">
       {% if let Some(token) = shell.csrf %}{% call ui::csrf(token) %}{% endcall %}{% endif %}
+      {% if r.operator %}
+      <label for="approve-role">Role</label>
+      <select id="approve-role" name="role">
+        <option value="device" selected>Device: everything but managing devices</option>
+        <option value="owner">Owner: also manages devices</option>
+        <option value="teammate">Teammate: tasks only</option>
+      </select>
+      {% endif %}
       <button type="submit">Approve</button>
     </form>
     <form method="post" action="/ui/connect/{{ r.id }}/deny">

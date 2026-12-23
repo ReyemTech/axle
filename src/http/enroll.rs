@@ -147,6 +147,13 @@ async fn note_replaced(state: &AppState, old: Option<crate::domain::TokenId>, to
     }
 }
 
+/// Whether a request's `purpose` is `operator`: a phone or client acting as the human
+/// (`/v1/operator/*`). Its name is a device's, not a machine's, so the clash check and the
+/// re-login bookkeeping do not apply.
+fn is_operator(purpose: Option<&str>) -> bool {
+    purpose == Some("operator")
+}
+
 #[derive(Deserialize)]
 struct EnrollRequest {
     #[serde(default)]
@@ -155,6 +162,7 @@ struct EnrollRequest {
     host: String,
     /// `node` for `axl node enroll`: only a node code is redeemed, and the reply names the
     /// node. A node's name is not a machine name, so the clash check does not apply.
+    /// `operator` for a paired phone: only a pairing code is redeemed, for a `device` token.
     #[serde(default)]
     purpose: Option<String>,
 }
@@ -195,6 +203,24 @@ async fn enroll(
             Err(e) => ApiError::internal(e).into_response(),
         };
     }
+    if is_operator(req.purpose.as_deref()) {
+        return match state
+            .enroll
+            .exchange_for(
+                &req.code,
+                &req.host,
+                Some(&ip.to_string()),
+                crate::domain::EnrollmentPurpose::Operator,
+            )
+            .await
+        {
+            Ok(Some((token, _))) => {
+                Json(json!({ "token": token, "server_url": server_url })).into_response()
+            }
+            Ok(None) => bad_request(INVALID_CODE),
+            Err(e) => ApiError::internal(e).into_response(),
+        };
+    }
     // Nor for a name another machine already uses: the code stays valid for another try.
     let replaces = match host_refusal(&state, &headers, &req.host).await {
         Ok(t) => t,
@@ -218,6 +244,18 @@ async fn enroll(
 struct StartRequest {
     #[serde(default)]
     host: String,
+    /// `operator`: the login mints an operator token (the approval picks its role).
+    #[serde(default)]
+    purpose: Option<String>,
+}
+
+/// The enrollment purpose a device login names: `operator`, else an agent machine's.
+fn device_purpose(purpose: Option<&str>) -> crate::domain::EnrollmentPurpose {
+    if is_operator(purpose) {
+        crate::domain::EnrollmentPurpose::Operator
+    } else {
+        crate::domain::EnrollmentPurpose::Agent
+    }
 }
 
 async fn login_start(
@@ -234,12 +272,15 @@ async fn login_start(
         Ok(url) => url,
         Err(res) => return *res,
     };
-    if let Err(res) = host_refusal(&state, &headers, &req.host).await {
+    let purpose = device_purpose(req.purpose.as_deref());
+    if purpose == crate::domain::EnrollmentPurpose::Agent
+        && let Err(res) = host_refusal(&state, &headers, &req.host).await
+    {
         return *res;
     }
     match state
         .enroll
-        .start_device(&req.host, Some(&ip.to_string()))
+        .start_device_for(&req.host, Some(&ip.to_string()), purpose)
         .await
     {
         Ok(start) => Json(json!({
@@ -258,6 +299,9 @@ async fn login_start(
 struct PollRequest {
     #[serde(default)]
     device_code: String,
+    /// The `purpose` the login started with.
+    #[serde(default)]
+    purpose: Option<String>,
 }
 
 async fn login_poll(
@@ -273,11 +317,14 @@ async fn login_poll(
         Ok(url) => url,
         Err(res) => return *res,
     };
-    match state.enroll.poll(&req.device_code).await {
+    let purpose = device_purpose(req.purpose.as_deref());
+    match state.enroll.poll_for(&req.device_code, purpose).await {
         Ok(PollReply::Token { token, .. }) => {
             // A re-login presents its old token on the poll that collects the new one.
-            let old = presented_token(&state, &headers).await;
-            note_replaced(&state, old, &token).await;
+            if purpose == crate::domain::EnrollmentPurpose::Agent {
+                let old = presented_token(&state, &headers).await;
+                note_replaced(&state, old, &token).await;
+            }
             Json(json!({ "token": token, "server_url": server_url })).into_response()
         }
         Ok(PollReply::Pending) => bad_request("authorization_pending"),

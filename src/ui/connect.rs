@@ -18,7 +18,7 @@ use super::SessionCtx;
 use super::admin;
 use super::task_page::Stamp;
 use super::views::{UiError, UiResult};
-use crate::domain::{Enrollment, EnrollmentId, EnrollmentKind};
+use crate::domain::{Enrollment, EnrollmentId, EnrollmentKind, OperatorRole};
 use crate::http::AppState;
 use crate::service::enroll::EnrollError;
 
@@ -43,6 +43,29 @@ pub struct ConnectPanel {
     pub label: String,
     /// The freshly issued code; present only in the response that issued it.
     pub issued: Option<IssuedPanel>,
+    /// The Pair a phone panel beside it (the Devices section).
+    pub pair: PairPanel,
+}
+
+/// The Pair a phone panel's state: the form, and the pairing code issued in this response.
+#[derive(Default)]
+pub struct PairPanel {
+    pub error: Option<String>,
+    /// The device name as typed, so a rejected form keeps it.
+    pub label: String,
+    pub issued: Option<IssuedPair>,
+}
+
+pub struct IssuedPair {
+    pub label: String,
+    pub code: String,
+    /// `axle://pair?url=…&code=…`: what the QR holds. Never the token.
+    pub link: String,
+    /// The QR code as an inline `<svg>` (dark modules on white, for any theme).
+    pub qr_svg: String,
+    pub expires_iso: String,
+    pub left: i64,
+    pub left_text: String,
 }
 
 pub struct IssuedPanel {
@@ -79,8 +102,11 @@ fn clock_text(secs: i64) -> String {
 
 pub fn pending_row(now: OffsetDateTime, e: Enrollment) -> PendingRow {
     let left = (e.expires_at - now).whole_seconds().max(0);
+    let operator = e.purpose == crate::domain::EnrollmentPurpose::Operator;
     let (title, kind) = match e.kind {
+        EnrollmentKind::Code if operator => (e.label, "phone pairing"),
         EnrollmentKind::Code => (e.label, "one-time code"),
+        EnrollmentKind::Device if operator => (e.host, "operator login"),
         EnrollmentKind::Device => (e.host, "device login"),
     };
     PendingRow {
@@ -207,6 +233,108 @@ pub async fn connect_machine(
     Ok(res)
 }
 
+/// The link a pairing QR holds: the server to talk to and the one-time code, never a token.
+pub fn pair_link(url: &str, code: &str) -> String {
+    let query = serde_urlencoded::to_string([("url", url), ("code", code)]).unwrap_or_default();
+    format!("axle://pair?{query}")
+}
+
+/// `text` as a QR code in an inline `<svg>` element (the XML declaration dropped).
+fn qr_svg(text: &str) -> Result<String, UiError> {
+    use qrcode::render::svg;
+    let code = qrcode::QrCode::new(text.as_bytes())
+        .map_err(|e| UiError::Internal(format!("drawing the pairing QR code: {e}")))?;
+    let xml = code
+        .render::<svg::Color>()
+        .min_dimensions(224, 224)
+        .dark_color(svg::Color("#000000"))
+        .light_color(svg::Color("#ffffff"))
+        .build();
+    Ok(xml
+        .find("<svg")
+        .map_or(xml.clone(), |at| xml[at..].to_string()))
+}
+
+#[derive(Deserialize)]
+pub struct PairForm {
+    #[serde(default)]
+    label: String,
+}
+
+/// Issues a phone-pairing code (an operator code: it mints one `device` token) and shows
+/// it once, with its QR, in this response.
+pub async fn pair_phone(
+    State(state): State<AppState>,
+    Extension(session): Extension<SessionCtx>,
+    headers: HeaderMap,
+    Form(form): Form<PairForm>,
+) -> UiResult<Response> {
+    let url = match state.config.advertised_url(host_header(&headers)) {
+        Ok(url) => url,
+        Err(e) => {
+            let panel = ConnectPanel {
+                hint: Some(capitalise(&e.to_string())),
+                ..ConnectPanel::default()
+            };
+            return admin::tokens_page(&state, session, panel, StatusCode::OK).await;
+        }
+    };
+    let label = match valid_device_label(&form.label) {
+        Ok(label) => label,
+        Err(error) => {
+            let panel = ConnectPanel {
+                pair: PairPanel {
+                    error: Some(error),
+                    label: form.label,
+                    issued: None,
+                },
+                ..idle_panel(&state, &headers)
+            };
+            return admin::tokens_page(&state, session, panel, StatusCode::UNPROCESSABLE_ENTITY)
+                .await;
+        }
+    };
+    let issued = state
+        .enroll
+        .issue_code_for(&label, crate::domain::EnrollmentPurpose::Operator)
+        .await
+        .map_err(internal)?;
+    let link = pair_link(&url, &issued.code);
+    let left = (issued.expires_at - state.clock.now())
+        .whole_seconds()
+        .max(0);
+    let panel = ConnectPanel {
+        pair: PairPanel {
+            issued: Some(IssuedPair {
+                qr_svg: qr_svg(&link)?,
+                link,
+                expires_iso: issued
+                    .expires_at
+                    .to_offset(time::UtcOffset::UTC)
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap_or_default(),
+                left,
+                left_text: clock_text(left),
+                code: issued.code,
+                label,
+            }),
+            ..PairPanel::default()
+        },
+        ..idle_panel(&state, &headers)
+    };
+    let mut res = admin::tokens_page(&state, session, panel, StatusCode::OK).await?;
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(res)
+}
+
+/// A device name as typed: the machine-name rules, with a phone's example.
+fn valid_device_label(raw: &str) -> Result<String, String> {
+    valid_label(raw).map_err(|_| {
+        format!("Name the device in 1 to {LABEL_MAX} characters, for example \"my phone\".")
+    })
+}
+
 #[derive(Template)]
 #[template(path = "_pending.html")]
 struct PendingFragment {
@@ -239,6 +367,8 @@ pub async fn revoke(State(state): State<AppState>, Path(id): Path<String>) -> Ui
 /// The request a person is asked to approve.
 pub struct RequestCard {
     pub id: String,
+    /// An operator login: approving lets the device act as you, with the role chosen.
+    pub operator: bool,
     pub host: String,
     pub ip: Option<String>,
     pub requested: Stamp,
@@ -330,10 +460,12 @@ pub async fn lookup(
         return render(&state, session, StatusCode::NOT_FOUND, view).await;
     };
     let now = state.clock.now();
+    let operator = found.purpose == crate::domain::EnrollmentPurpose::Operator;
     let row = pending_row(now, found.clone());
     let view = View {
         request: Some(RequestCard {
             id: row.id,
+            operator,
             host: row.title,
             ip: row.ip,
             requested: row.created,
@@ -350,11 +482,16 @@ async fn decide(
     session: SessionCtx,
     id: String,
     approve: bool,
+    role: Option<OperatorRole>,
 ) -> UiResult<Response> {
     let id: EnrollmentId = id
         .parse()
         .map_err(|_| UiError::NotFound("No such request."))?;
-    let done = state.enroll.decide(id, approve).await.map_err(internal)?;
+    let done = state
+        .enroll
+        .decide_as(id, approve, role)
+        .await
+        .map_err(internal)?;
     let view = if done {
         View {
             outcome: Some(approve),
@@ -369,12 +506,27 @@ async fn decide(
     render(&state, session, StatusCode::OK, view).await
 }
 
+#[derive(Deserialize)]
+pub struct ApproveForm {
+    /// An operator login's role (`device` or `owner`); ignored for any other login.
+    #[serde(default)]
+    role: Option<String>,
+}
+
 pub async fn approve(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,
     Path(id): Path<String>,
+    Form(form): Form<ApproveForm>,
 ) -> UiResult<Response> {
-    decide(state, session, id, true).await
+    let role = match form.role.as_deref().filter(|r| !r.is_empty()) {
+        None => None,
+        Some(raw) => Some(
+            raw.parse::<OperatorRole>()
+                .map_err(|_| UiError::BadRequest("Unknown role."))?,
+        ),
+    };
+    decide(state, session, id, true, role).await
 }
 
 pub async fn deny(
@@ -382,7 +534,7 @@ pub async fn deny(
     Extension(session): Extension<SessionCtx>,
     Path(id): Path<String>,
 ) -> UiResult<Response> {
-    decide(state, session, id, false).await
+    decide(state, session, id, false, None).await
 }
 
 pub use crate::shared::labels::login_command;

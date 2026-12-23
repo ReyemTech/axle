@@ -21,6 +21,8 @@ use crate::store::{NewEnrollment, NewToken, PollOutcome, Store, StoreError};
 
 /// How long a one-time code can be exchanged.
 pub const CODE_TTL: Duration = Duration::minutes(15);
+/// How long a phone-pairing code (`Operator`, the QR on the tokens page) can be redeemed.
+pub const PAIR_TTL: Duration = Duration::minutes(5);
 /// How long a device login can be approved and collected.
 pub const DEVICE_TTL: Duration = Duration::minutes(10);
 /// Seconds between device polls. 7 s keeps polling under the 10/min per-IP bucket (refill
@@ -165,7 +167,8 @@ impl EnrollService {
         self.issue_code_for(label, EnrollmentPurpose::Agent).await
     }
 
-    /// `issue_code` for `purpose`: a `Node` code enrolls a fleet node (`axl node enroll`).
+    /// `issue_code` for `purpose`: a `Node` code enrolls a fleet node (`axl node enroll`),
+    /// an `Operator` code pairs a phone (a `device` token; valid for `PAIR_TTL`).
     pub async fn issue_code_for(
         &self,
         label: &str,
@@ -173,7 +176,11 @@ impl EnrollService {
     ) -> Result<IssuedCode, EnrollError> {
         let label = label.trim();
         let now = self.clock.now();
-        let expires_at = now + CODE_TTL;
+        let expires_at = now
+            + match purpose {
+                EnrollmentPurpose::Operator => PAIR_TTL,
+                EnrollmentPurpose::Agent | EnrollmentPurpose::Node => CODE_TTL,
+            };
         for _ in 0..ISSUE_ATTEMPTS {
             let raw = try_random_code(ONE_TIME_LEN)?;
             let hash = auth::hash(&raw);
@@ -257,7 +264,7 @@ impl EnrollService {
                 .fleet_node_by_token(new_token.id)
                 .await?
                 .map(|n| n.id),
-            EnrollmentPurpose::Agent => None,
+            EnrollmentPurpose::Agent | EnrollmentPurpose::Operator => None,
         };
         Ok(Some((token, node)))
     }
@@ -268,6 +275,18 @@ impl EnrollService {
         &self,
         host: &str,
         ip: Option<&str>,
+    ) -> Result<DeviceStart, EnrollError> {
+        self.start_device_for(host, ip, EnrollmentPurpose::Agent)
+            .await
+    }
+
+    /// `start_device` for `purpose`: an `Operator` login mints an operator token with the
+    /// role its approval chose. Only a poll of the same purpose collects it.
+    pub async fn start_device_for(
+        &self,
+        host: &str,
+        ip: Option<&str>,
+        purpose: EnrollmentPurpose,
     ) -> Result<DeviceStart, EnrollError> {
         let host = sanitize_label(host);
         let now = self.clock.now();
@@ -288,7 +307,7 @@ impl EnrollService {
             let new = NewEnrollment {
                 id,
                 kind: EnrollmentKind::Device,
-                purpose: EnrollmentPurpose::Agent,
+                purpose,
                 secret_hash: &secret_hash,
                 user_code_hash: Some(&user_hash),
                 label: &host,
@@ -317,6 +336,15 @@ impl EnrollService {
     /// One poll of the device flow. Polling again sooner than `POLL_INTERVAL_SECS` after a
     /// poll that answered `Pending` answers `SlowDown` (on any replica: the stamp is stored).
     pub async fn poll(&self, device_code: &str) -> Result<PollReply, EnrollError> {
+        self.poll_for(device_code, EnrollmentPurpose::Agent).await
+    }
+
+    /// `poll` of a login started for `purpose`; one of another purpose stays pending.
+    pub async fn poll_for(
+        &self,
+        device_code: &str,
+        purpose: EnrollmentPurpose,
+    ) -> Result<PollReply, EnrollError> {
         if !device_code.starts_with(DEVICE_CODE_PREFIX) {
             return Ok(PollReply::Expired);
         }
@@ -324,7 +352,7 @@ impl EnrollService {
         let new_token = NewToken {
             id: crate::domain::TokenId::new(),
             hash: &token_hash,
-            purpose: EnrollmentPurpose::Agent,
+            purpose,
         };
         let outcome = self
             .store
@@ -366,9 +394,19 @@ impl EnrollService {
 
     /// Approves or denies a pending device login; `false` if it is no longer pending.
     pub async fn decide(&self, id: EnrollmentId, approve: bool) -> Result<bool, EnrollError> {
+        self.decide_as(id, approve, None).await
+    }
+
+    /// `decide`; approving an operator login gives its token `role` (`device` when `None`).
+    pub async fn decide_as(
+        &self,
+        id: EnrollmentId,
+        approve: bool,
+        role: Option<crate::domain::OperatorRole>,
+    ) -> Result<bool, EnrollError> {
         let decided = self
             .store
-            .decide_device(id, approve, self.clock.now())
+            .decide_device(id, approve, role, self.clock.now())
             .await?;
         Ok(match decided {
             Some(e) => {

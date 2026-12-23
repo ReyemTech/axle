@@ -1852,6 +1852,8 @@ saying what its tokens are for:
 
 - **Machine tokens** (`#machine-tokens`): the bearer tokens your agents' machines sign in
   to Axle with. **Connect a machine**, **Waiting to connect** and **Active tokens**.
+- **Devices** (`#devices`): phones and other clients that act as you through the
+  [operator API](http-api.md#operator-api-v1operator). **Pair a phone** and **Paired devices**.
 - **GitHub tokens** (`#github-credentials`): the credentials Axle reads and merges with on
   GitHub, see [GitHub tokens](#github-tokens).
 
@@ -1899,6 +1901,26 @@ has no `AXL_PUBLIC_URL` the form is replaced by a hint to set it.
 When someone runs `axl login` without a code, it prints a short code and opens `/ui/connect`.
 Sign in, enter or confirm the code, check the machine name, and **Approve** or **Deny**. The
 CLI then collects its token. Requests expire after 10 minutes.
+
+An operator client's login (`"purpose": "operator"`) asks **Let this device act as you?**
+instead, with a warning that approving grants access to act as you, and a **Role** choice:
+**Device** (the default: everything but managing devices), **Owner** (also manages devices)
+or **Teammate** (tasks only).
+
+### Devices
+
+**Pair a phone**: name the device and press **Create pairing code**. The page shows, once, a
+QR code, the pairing code and the pairing link the QR holds
+(`axle://pair?url=<server>&code=<code>`; never a token). Scan it with the Axle app, or type
+the code there. The code works once and expires after 5 minutes; until then it is listed under
+**Waiting to connect** as a phone pairing, where **Revoke** cancels it. The phone gets an
+operator token with the role `device`. Without `AXL_PUBLIC_URL` the form is replaced by a
+hint to set it.
+
+**Paired devices** lists every live operator token: its label (the name you gave, then the
+device's own name), role, last use and creation time. **Revoke** cuts a device off after a
+confirmation; its next request is refused. What a device can do is in
+[the operator API threat model](operator-api-threat-model.md).
 
 ### GitHub tokens
 

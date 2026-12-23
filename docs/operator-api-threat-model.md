@@ -1,0 +1,66 @@
+# Operator API threat model
+
+An operator token lets a phone or another client act as you through `/v1/operator/*`
+(see [the HTTP API](http-api.md#operator-api-v1operator)). This page says what such a token
+grants, what it cannot reach, and what other parties see. The owner chose that a `device`
+token may also write settings (option C of the design,
+`docs/superpowers/specs/2026-12-23-public-operator-api-design.md`); only device management
+stays with the owner.
+
+## Roles
+
+| Role | Who gets it | May |
+|---|---|---|
+| `teammate` | An approval that picks it | Read, and act on tasks |
+| `device` | Every phone pairing; the default for an operator login | What a teammate may, plus write settings and project autonomy, and pause wake-ups |
+| `owner` | An approval that picks it | What a device may, plus list and revoke devices |
+
+The first release ships only `GET /v1/operator/me`; the routes and the role each takes come
+with the next ones. The roles above are what they will enforce.
+
+## What a stolen device token can do
+
+Until it is revoked, a device token can:
+
+- read everything in the scope it is granted: tasks, plans, messages, settings, autonomy;
+- act on tasks, approve plans and requests;
+- post as the human. Agents treat that text as the owner's (`[from the human owner …]`);
+- write settings and project autonomy, and pause wake-ups.
+
+It cannot:
+
+- mint, list or revoke tokens, or manage devices (owner only; the UI's **Devices** section);
+- reach `/v1/admin/*`, export or import, GitHub credentials, or the engine routes;
+- act as an agent: `/mcp` and every agent route answer 403 `wrong_token_kind`;
+- reach an embedder's extension routes;
+- outlive a revoke: every request reads the token again, so the request after a revoke is
+  refused (401).
+
+A pairing code is not a token: the QR holds `axle://pair?url=<server>&code=<code>`, the
+code works once and lives 5 minutes, and the page shows it only in the response that made
+it. Anyone who photographs the QR in those 5 minutes and redeems it first gets the device
+token; the owner sees it under **Paired devices** and can revoke it.
+
+## Device logins
+
+An operator client without a camera starts a device login with `"purpose": "operator"`.
+`/ui/connect` then warns that approving grants access to act as you, and asks for the role
+(`device` by default). The device's name is not checked against machine names, and the
+login cannot be collected by a poll without the operator purpose.
+
+## What others see
+
+- **Agents** see actions an operator token takes as the human's, as they see the UI's. A
+  later release records which device acted (task events name it, "via <device>").
+- **Webhooks** (outbound event sinks) carry the same events as for a UI action; they do not
+  name the token.
+- **Fleet nodes and runs** see nothing new: their tokens never reach `/v1/operator/*`, and
+  an operator token never reaches the node or run routes.
+
+## Rollback
+
+The migration that adds the `operator` kind rebuilds the `tokens` and `enrollments` tables
+on SQLite (`202612232000_rebuild_token_kinds`). An older axl refuses a database that ran it,
+so a release with it cannot be rolled back to an older binary. During a Postgres rollout, an
+old pod that reads an operator token cannot parse its kind and answers 500 for that token
+only.

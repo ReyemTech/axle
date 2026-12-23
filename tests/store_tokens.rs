@@ -366,3 +366,112 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(revoked_operator_token_is_refused, |store: Arc<
+    dyn Store,
+>| async move {
+    use axle::domain::{EnrollmentPurpose, OperatorRole, TokenKind};
+    use axle::service::enroll::EnrollService;
+    let clock = Arc::new(TestClock::new(datetime!(2026-12-23 9:00 UTC)));
+    let auth = AuthService::new(store.clone(), clock.clone());
+    let bus = EventBus::new(store.clone(), clock.clone());
+    let enroll = EnrollService::new(store.clone(), clock.clone(), bus);
+
+    // A paired phone: an operator code redeemed once mints one `device` token.
+    let issued = enroll
+        .issue_code_for("my phone", EnrollmentPurpose::Operator)
+        .await
+        .unwrap();
+    let (plaintext, _) = enroll
+        .exchange_for(&issued.code, "pixel", None, EnrollmentPurpose::Operator)
+        .await
+        .unwrap()
+        .expect("a token");
+    let verified = auth
+        .verify_scoped(&plaintext, clock.now())
+        .await
+        .unwrap()
+        .expect("live");
+    assert_eq!(verified.kind, TokenKind::Operator);
+    assert_eq!(verified.role, Some(OperatorRole::Device));
+    assert_eq!(verified.label, "my phone (pixel)");
+    assert_eq!(verified.scopes.len(), 1);
+    let devices = auth.operator_tokens().await.unwrap();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].info.id, verified.id);
+    assert_eq!(devices[0].role, Some(OperatorRole::Device));
+    assert!(auth.list().await.unwrap().is_empty(), "not a machine token");
+
+    // Revoked: refused on the very next verify, and gone from the device list.
+    auth.revoke(verified.id).await.unwrap();
+    assert_eq!(
+        auth.verify_scoped(&plaintext, clock.now()).await.unwrap(),
+        None
+    );
+    assert!(auth.operator_tokens().await.unwrap().is_empty());
+});
+
+store_matrix!(an_operator_login_keeps_the_approved_role, |store: Arc<
+    dyn Store,
+>| async move {
+    use axle::domain::{EnrollmentPurpose, OperatorRole, TokenKind};
+    use axle::service::enroll::{EnrollService, PollReply};
+    let clock = Arc::new(TestClock::new(datetime!(2026-12-23 9:00 UTC)));
+    let auth = AuthService::new(store.clone(), clock.clone());
+    let bus = EventBus::new(store.clone(), clock.clone());
+    let enroll = EnrollService::new(store.clone(), clock.clone(), bus);
+
+    let start = enroll
+        .start_device_for("desk", None, EnrollmentPurpose::Operator)
+        .await
+        .unwrap();
+    let found = enroll
+        .lookup_user_code(&start.user_code)
+        .await
+        .unwrap()
+        .expect("pending");
+    assert!(
+        enroll
+            .decide_as(found.id, true, Some(OperatorRole::Owner))
+            .await
+            .unwrap()
+    );
+    let PollReply::Token { token, .. } = enroll
+        .poll_for(&start.device_code, EnrollmentPurpose::Operator)
+        .await
+        .unwrap()
+    else {
+        panic!("expected a token");
+    };
+    let verified = auth
+        .verify_scoped(&token, clock.now())
+        .await
+        .unwrap()
+        .expect("live");
+    assert_eq!(verified.kind, TokenKind::Operator);
+    assert_eq!(verified.role, Some(OperatorRole::Owner));
+
+    // An agent login ignores a role: its token is an agent's, with none.
+    let start = enroll.start_device("mac", None).await.unwrap();
+    let found = enroll
+        .lookup_user_code(&start.user_code)
+        .await
+        .unwrap()
+        .expect("pending");
+    assert!(
+        enroll
+            .decide_as(found.id, true, Some(OperatorRole::Owner))
+            .await
+            .unwrap()
+    );
+    let PollReply::Token { token, .. } = enroll.poll(&start.device_code).await.unwrap() else {
+        panic!("expected a token");
+    };
+    let verified = auth
+        .verify_scoped(&token, clock.now())
+        .await
+        .unwrap()
+        .expect("live");
+    assert_eq!(verified.kind, TokenKind::Agent);
+    assert_eq!(verified.role, None);
+});

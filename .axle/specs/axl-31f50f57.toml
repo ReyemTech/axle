@@ -3,19 +3,15 @@
 [[spec]]
 name = "operator-token-confined"
 run = "cargo nextest run --test server -E 'test(/^http_operator::token_kinds_reach_their_own_routes/)'"
-expect = "fail"
 
 [[spec]]
 name = "qr-pairing-one-device-token"
 run = "cargo nextest run --test ui -E 'test(/^tokens::pair_a_phone_mints_one_device_token/)'"
-expect = "fail"
 
 [[spec]]
 name = "revoke-is-immediate"
 run = "cargo nextest run --test store -E 'test(/^store_tokens::revoked_operator_token_is_refused/)'"
-expect = "fail"
 
 [[spec]]
 name = "token-rebuild-keeps-rows"
 run = "cargo nextest run --test store -E 'test(/^migrations::token_kinds_rebuild_keeps_every_row/)'"
-expect = "fail"

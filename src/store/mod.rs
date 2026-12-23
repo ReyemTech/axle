@@ -244,12 +244,15 @@ pub trait Store: Send + Sync {
     /// `hash`, granted this handle's scope while that scope is active, with the active scopes
     /// it is granted (by name). `None` exactly when `check_token` is. Every request runs it,
     /// so like `check_token` it is never cached.
-    /// Also returns the token's kind.
+    /// Also returns the token's label, kind and role.
     async fn check_token_scopes(
         &self,
         hash: &str,
         now: OffsetDateTime,
-    ) -> StoreResult<Option<(TokenId, Vec<ScopeInfo>, crate::domain::TokenKind)>>;
+    ) -> StoreResult<Option<VerifiedToken>>;
+    /// Every unrevoked operator token granted this handle's scope (the paired devices),
+    /// oldest first.
+    async fn list_operator_tokens(&self) -> StoreResult<Vec<OperatorToken>>;
     /// Grants `token` the scope `scope`: `true` when newly granted, `false` when it already
     /// was. `NotFound` for an unknown token or scope.
     async fn grant_token_scope(
@@ -286,10 +289,13 @@ pub trait Store: Send + Sync {
         now: OffsetDateTime,
     ) -> StoreResult<Option<Enrollment>>;
     /// Approves or denies a pending, unexpired device enrollment; `None` if it is neither.
+    /// Approving an operator enrollment records `role` (`device` when `None`) for the token
+    /// its poll mints; any other purpose ignores it.
     async fn decide_device(
         &self,
         id: EnrollmentId,
         approve: bool,
+        role: Option<crate::domain::OperatorRole>,
         now: OffsetDateTime,
     ) -> StoreResult<Option<Enrollment>>;
     /// The device flow's poll: an `approved`, unexpired enrollment is consumed and `token`

@@ -2,7 +2,29 @@
 
 use time::OffsetDateTime;
 
-use crate::domain::{Enrollment, EnrollmentId, EnrollmentKind, EnrollmentPurpose, TokenId};
+use crate::domain::{
+    Enrollment, EnrollmentId, EnrollmentKind, EnrollmentPurpose, OperatorRole, ScopeInfo, TokenId,
+    TokenInfo, TokenKind,
+};
+
+/// A live token, as every authenticated request reads it (`Store::check_token_scopes`, one
+/// read): its id, label, kind and role, and the active scopes it is granted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedToken {
+    pub id: TokenId,
+    pub label: String,
+    pub scopes: Vec<ScopeInfo>,
+    pub kind: TokenKind,
+    /// An operator token's role; `None` for every other kind.
+    pub role: Option<OperatorRole>,
+}
+
+/// An unrevoked operator token, as the device list on the tokens page shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperatorToken {
+    pub info: TokenInfo,
+    pub role: Option<OperatorRole>,
+}
 
 /// A new enrollment row; `secret_hash` / `user_code_hash` are SHA-256 hex of the secrets.
 #[derive(Debug, Clone)]

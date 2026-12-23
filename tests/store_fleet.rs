@@ -314,12 +314,13 @@ store_matrix!(
         assert_eq!(first.run_token_id, Some(token));
         assert_eq!(first.deadline_at, Some(env.now() + Duration::minutes(10)));
         // The run token acts in this scope as a `run` token until its deadline and grace.
-        let (_, _, kind) = env
+        let kind = env
             .store
             .check_token_scopes(&format!("run-hash-{token}"), env.now())
             .await
             .unwrap()
-            .expect("a live run token");
+            .expect("a live run token")
+            .kind;
         assert_eq!(kind, TokenKind::Run);
         let late = env.now() + Duration::minutes(26);
         assert!(
@@ -812,12 +813,13 @@ store_matrix!(node_enrollment_mints_a_node_token_and_row, |store: Arc<
     let node = env.node("macmini", 1).await;
     assert_eq!(node.name, "macmini");
     assert_eq!(node.status, NodeStatus::Active);
-    let (_, _, kind) = env
+    let kind = env
         .store
         .check_token_scopes(&format!("node-hash-{}", node.token_id), env.now())
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .kind;
     assert_eq!(kind, TokenKind::Node);
     // The Tokens page and the machine listings never show node tokens.
     assert!(

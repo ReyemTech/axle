@@ -307,12 +307,17 @@ impl Store for MeteredStore {
         &self,
         hash: &str,
         now: OffsetDateTime,
-    ) -> StoreResult<Option<(TokenId, Vec<ScopeInfo>, crate::domain::TokenKind)>> {
+    ) -> StoreResult<Option<crate::store::VerifiedToken>> {
         self.timed(
             "check_token_scopes",
             self.inner.check_token_scopes(hash, now),
         )
         .await
+    }
+
+    async fn list_operator_tokens(&self) -> StoreResult<Vec<crate::store::OperatorToken>> {
+        self.timed("list_operator_tokens", self.inner.list_operator_tokens())
+            .await
     }
 
     async fn listed_token_scopes(
@@ -378,10 +383,14 @@ impl Store for MeteredStore {
         &self,
         id: EnrollmentId,
         approve: bool,
+        role: Option<crate::domain::OperatorRole>,
         now: OffsetDateTime,
     ) -> StoreResult<Option<Enrollment>> {
-        self.timed("decide_device", self.inner.decide_device(id, approve, now))
-            .await
+        self.timed(
+            "decide_device",
+            self.inner.decide_device(id, approve, role, now),
+        )
+        .await
     }
 
     async fn poll_device(

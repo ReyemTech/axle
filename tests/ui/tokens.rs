@@ -564,3 +564,129 @@ async fn without_a_secret_key_the_github_section_says_tokens_cannot_be_stored() 
     );
     assert!(select_texts(&page, "#github-credentials .cred-create").is_empty());
 }
+
+/// Pairs a phone on the tokens page: the response shows a QR (the pairing link, never a
+/// token) and the code once. Redeemed twice, the code mints one `device` token, then reads
+/// as invalid; the device is listed under Devices and revoked from there.
+#[tokio::test]
+async fn pair_a_phone_mints_one_device_token() {
+    use axle::domain::{OperatorRole, TokenKind};
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+
+    let page = app
+        .post_form(
+            "/ui/tokens/pair",
+            Some(&cookie),
+            &form(&csrf, &[("label", "my phone")]),
+        )
+        .await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let code = select_texts(&page, "#pair-code")
+        .pop()
+        .expect("the pairing code");
+    let link = select_texts(&page, "#pair-link").pop().expect("the link");
+    assert_eq!(
+        link,
+        format!(
+            "axle://pair?url=http%3A%2F%2F127.0.0.1%3A7420&code={}",
+            code
+        )
+    );
+    assert!(!page.attrs("#pair-result figure svg path", "d").is_empty());
+    assert!(page.text().contains("5 minutes"), "{}", page.text());
+    assert!(!page.body.contains("axl_"), "no token on the page");
+
+    let redeem = || async {
+        let res = app
+            .router
+            .clone()
+            .oneshot(
+                Request::post("/v1/enroll")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "code": code, "host": "pixel", "purpose": "operator" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+        )
+    };
+    let (status, first) = redeem().await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let token = first["token"].as_str().unwrap();
+    let verified = app
+        .state
+        .auth
+        .verify_scoped(token, app.clock.now())
+        .await
+        .unwrap()
+        .expect("a live token");
+    assert_eq!(verified.kind, TokenKind::Operator);
+    assert_eq!(verified.role, Some(OperatorRole::Device));
+    let (status, second) = redeem().await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{second}");
+    assert_eq!(second["error"], "invalid or expired code");
+
+    // The page never shows the code again; the device is listed, not as a machine.
+    let tokens = app.get("/ui/tokens", Some(&cookie)).await;
+    assert!(!tokens.body.contains(&code), "{}", tokens.body);
+    assert_eq!(
+        select_texts(&tokens, "#device-list .row-title"),
+        vec!["my phone (pixel)".to_string()]
+    );
+    assert!(select_texts(&tokens, "#machine-tokens .rows .row-title").is_empty());
+
+    // Revoked from the list, it is refused from its next request on.
+    let revoke = format!("/ui/tokens/{}/revoke", verified.id);
+    assert_eq!(
+        tokens
+            .attrs(&format!("form[action='{revoke}']"), "action")
+            .len(),
+        1
+    );
+    let done = app
+        .post_form(&revoke, Some(&cookie), &form(&csrf, &[]))
+        .await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    assert!(
+        app.state
+            .auth
+            .verify_scoped(token, app.clock.now())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let tokens = app.get("/ui/tokens", Some(&cookie)).await;
+    assert!(select_texts(&tokens, "#device-list .row-title").is_empty());
+}
+
+/// A device name is required: the form answers 422 and issues nothing.
+#[tokio::test]
+async fn pair_a_phone_needs_a_name() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let page = app
+        .post_form(
+            "/ui/tokens/pair",
+            Some(&cookie),
+            &form(&csrf, &[("label", " ")]),
+        )
+        .await;
+    assert_eq!(
+        page.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        page.body
+    );
+    assert!(select_texts(&page, "#pair-code").is_empty());
+    assert!(page.text().contains("Name the device"), "{}", page.text());
+}

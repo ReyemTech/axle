@@ -14,6 +14,7 @@ pub mod forge;
 pub mod forge_admin;
 pub mod install_script;
 pub mod knowledge;
+pub mod operator;
 mod process_metrics;
 pub mod rate_limit;
 pub mod registry_admin;
@@ -945,6 +946,7 @@ pub(crate) fn router_with(state: AppState, extensions: Router) -> Router {
             "/v1",
             v1::routes()
                 .merge(fleet::routes())
+                .merge(operator::routes())
                 .route_layer(middleware::from_fn_with_state(state.clone(), require_token))
                 .merge(enroll::routes())
                 .merge(forge::routes())
@@ -1027,7 +1029,8 @@ pub async fn require_compatible_client(req: Request, next: Next) -> Response {
 /// request); a request whose `X-Axl-Scope` names a scope the token is not granted is a 403
 /// (`scope::check_scope`); a token whose kind may not call the path is a 403
 /// `{"error":"wrong_token_kind"}` (`fleet::admit`); otherwise the request carries `AuthToken`,
-/// `AuthKind` and `RequestScope` extensions.
+/// `AuthKind` and `RequestScope` extensions, and an operator token's request also
+/// `operator::Operator`.
 pub async fn require_token(
     State(state): State<AppState>,
     mut req: Request,
@@ -1043,7 +1046,8 @@ pub async fn require_token(
     };
     // The token and its grants in one read: every request pays for this.
     match state.auth.verify_scoped(presented, state.clock.now()).await {
-        Ok(Some((token, granted, kind))) => {
+        Ok(Some(verified)) => {
+            let (token, kind) = (verified.id, verified.kind);
             if let Err(retry_after) = state.rate_limit.check(token, state.clock.now()) {
                 return rate_limited(retry_after);
             }
@@ -1055,7 +1059,14 @@ pub async fn require_token(
             if !fleet::admit(kind, &path) {
                 return ApiError::new(StatusCode::FORBIDDEN, "wrong_token_kind").into_response();
             }
-            if let Some(refused) = scope::admit_granted(granted, &mut req) {
+            if kind == crate::domain::TokenKind::Operator {
+                req.extensions_mut().insert(operator::Operator {
+                    token,
+                    role: verified.role,
+                    label: verified.label,
+                });
+            }
+            if let Some(refused) = scope::admit_granted(verified.scopes, &mut req) {
                 return refused;
             }
             req.extensions_mut().insert(AuthToken(token));

@@ -237,7 +237,7 @@ backend_matrix!(scope_keys_follow_tokens, |backend: Backend| async move {
         Some(scope)
     );
     store
-        .decide_device(enrollment, true, now)
+        .decide_device(enrollment, true, None, now)
         .await
         .unwrap()
         .expect("approved");

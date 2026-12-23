@@ -433,6 +433,16 @@ pub struct TokenRow {
     pub scopes: Vec<ScopeInfo>,
 }
 
+/// A paired device (an unrevoked operator token) on the tokens page.
+pub struct DeviceRow {
+    pub id: String,
+    pub label: String,
+    /// `device`, `owner` or `teammate`.
+    pub role: &'static str,
+    pub created: Stamp,
+    pub last_used: Option<Stamp>,
+}
+
 pub struct HostCell {
     pub name: String,
     pub seen: Stamp,
@@ -446,6 +456,8 @@ struct TokensPage {
     /// Enrollments waiting to be used or approved.
     pending: Vec<PendingRow>,
     connect: ConnectPanel,
+    /// Paired devices, newest first.
+    devices: Vec<DeviceRow>,
     /// The GitHub tokens section (`github_credentials`), server-wide.
     github: super::github_credentials::GithubCredentialsView,
 }
@@ -543,8 +555,24 @@ pub(super) async fn tokens_page_with(
     // Live tokens first, newest first within each group.
     tokens.reverse();
     tokens.sort_by_key(|t| t.revoked.is_some());
+    let mut devices: Vec<DeviceRow> = state
+        .auth
+        .operator_tokens()
+        .await
+        .map_err(|e| UiError::Internal(e.to_string()))?
+        .into_iter()
+        .map(|d| DeviceRow {
+            id: d.info.id.to_string(),
+            label: d.info.label,
+            role: d.role.map_or("none", |r| r.as_str()),
+            created: Stamp::new(now, d.info.created_at),
+            last_used: d.info.last_used_at.map(|u| Stamp::new(now, u)),
+        })
+        .collect();
+    devices.reverse();
     let github = super::github_credentials::load(state, &session.csrf, github_result, None).await?;
     let mut res = html(&TokensPage {
+        devices,
         shell: Shell::load(state, &session, Nav::Tokens).await?,
         github,
         tokens,

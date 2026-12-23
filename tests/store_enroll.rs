@@ -156,7 +156,11 @@ store_matrix!(
         assert_eq!(found.id, id);
         assert_eq!(found.requester_ip.as_deref(), Some("203.0.113.9"));
 
-        let approved = store.decide_device(id, true, at).await.unwrap().unwrap();
+        let approved = store
+            .decide_device(id, true, None, at)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(approved.status, EnrollmentStatus::Approved);
         assert_eq!(approved.approved_at, Some(at));
         // Approved rows are no longer offered for a decision.
@@ -167,7 +171,13 @@ store_matrix!(
                 .unwrap()
                 .is_none()
         );
-        assert!(store.decide_device(id, true, at).await.unwrap().is_none());
+        assert!(
+            store
+                .decide_device(id, true, None, at)
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         let tid = t.id;
         match store
@@ -201,7 +211,11 @@ store_matrix!(device_denied, |store: Arc<dyn Store>| async move {
     let id = row.id;
     store.insert_enrollment(&row).await.unwrap();
     let at = T0 + Duration::minutes(1);
-    let denied = store.decide_device(id, false, at).await.unwrap().unwrap();
+    let denied = store
+        .decide_device(id, false, None, at)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(denied.status, EnrollmentStatus::Denied);
     assert_eq!(
         store
@@ -220,7 +234,7 @@ store_matrix!(
         let id = row.id;
         store.insert_enrollment(&row).await.unwrap();
         store
-            .decide_device(id, true, T0 + Duration::minutes(5))
+            .decide_device(id, true, None, T0 + Duration::minutes(5))
             .await
             .unwrap()
             .unwrap();
@@ -268,7 +282,11 @@ store_matrix!(
         let id = row.id;
         store.insert_enrollment(&row).await.unwrap();
         let at = T0 + Duration::minutes(1);
-        store.decide_device(id, true, at).await.unwrap().unwrap();
+        store
+            .decide_device(id, true, None, at)
+            .await
+            .unwrap()
+            .unwrap();
         let mut tasks = Vec::new();
         for i in 0..16 {
             let store = store.clone();
@@ -387,7 +405,7 @@ store_matrix!(device_poll_sooner_than_interval_slows_down, |store: Arc<
     );
     // Approved inside the interval still answers SlowDown, then the token.
     store
-        .decide_device(id, true, at + Duration::seconds(8))
+        .decide_device(id, true, None, at + Duration::seconds(8))
         .await
         .unwrap()
         .unwrap();

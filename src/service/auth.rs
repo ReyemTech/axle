@@ -9,8 +9,8 @@ use sha2::{Digest, Sha256};
 use time::{Duration, OffsetDateTime};
 
 use crate::clock::Clock;
-use crate::domain::{ScopeId, ScopeInfo, TokenId, TokenInfo, TokenKind};
-use crate::store::{Store, StoreError};
+use crate::domain::{ScopeId, ScopeInfo, TokenId, TokenInfo};
+use crate::store::{OperatorToken, Store, StoreError, VerifiedToken};
 
 /// Every token's plaintext starts with this, so leaked tokens are recognisable.
 pub const TOKEN_PREFIX: &str = "axl_";
@@ -86,22 +86,27 @@ impl AuthService {
         Ok(Some(id))
     }
 
-    /// `verify`, with the active scopes the token is granted (`scopes`) and its kind, from
-    /// one read: what every authenticated request needs. Never cached, like `verify`.
+    /// `verify`, with the active scopes the token is granted (`scopes`), its label, kind and
+    /// role, from one read: what every authenticated request needs. Never cached, like
+    /// `verify`.
     pub async fn verify_scoped(
         &self,
         plaintext: &str,
         now: OffsetDateTime,
-    ) -> Result<Option<(TokenId, Vec<ScopeInfo>, TokenKind)>, AuthError> {
+    ) -> Result<Option<VerifiedToken>, AuthError> {
         if !plaintext.starts_with(TOKEN_PREFIX) {
             return Ok(None);
         }
-        let Some((id, scopes, kind)) = self.store.check_token_scopes(&hash(plaintext), now).await?
-        else {
+        let Some(verified) = self.store.check_token_scopes(&hash(plaintext), now).await? else {
             return Ok(None);
         };
-        self.stamp(id, now).await;
-        Ok(Some((id, scopes, kind)))
+        self.stamp(verified.id, now).await;
+        Ok(Some(verified))
+    }
+
+    /// The paired devices: every unrevoked operator token granted this scope, oldest first.
+    pub async fn operator_tokens(&self) -> Result<Vec<OperatorToken>, AuthError> {
+        Ok(self.store.list_operator_tokens().await?)
     }
 
     /// Records that `id` was used at `now`, when its stamp is due; a failure is logged.

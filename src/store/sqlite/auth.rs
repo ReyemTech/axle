@@ -10,8 +10,8 @@ use crate::domain::{
     Enrollment, EnrollmentId, EnrollmentStatus, ScopeId, ScopeInfo, TokenId, TokenInfo, TokenKind,
 };
 use crate::store::{
-    NewEnrollment, NewToken, PollOutcome, ScopeKeyKind, StoreError, StoreResult,
-    enrollment_token_label,
+    NewEnrollment, NewToken, OperatorToken, PollOutcome, ScopeKeyKind, StoreError, StoreResult,
+    VerifiedToken, enrollment_token_label,
 };
 
 use super::SqliteStore;
@@ -106,6 +106,20 @@ async fn consume_row(
             token.id,
             ts::dec(&now)?,
         )
+        .await?;
+    }
+    if e.purpose == crate::domain::EnrollmentPurpose::Operator {
+        // The role the approval chose; a paired phone (a code) is always a `device`.
+        sqlx::query(
+            "UPDATE tokens SET kind = 'operator',
+                    role = COALESCE((SELECT role FROM enrollments
+                                      WHERE scope_id = ?1 AND id = ?2), 'device')
+              WHERE id = ?3",
+        )
+        .bind(in_scope)
+        .bind(e.id.to_string())
+        .bind(token.id.to_string())
+        .execute(&mut *tx)
         .await?;
     }
     sqlx::query("UPDATE enrollments SET token_id = ?2 WHERE scope_id = ?1 AND id = ?3")
@@ -232,6 +246,29 @@ impl SqliteStore {
         .collect()
     }
 
+    pub(super) async fn list_operator_tokens(&self) -> StoreResult<Vec<OperatorToken>> {
+        sqlx::query(
+            "SELECT id, label, created_at, last_used_at, revoked_at, replaced_by, role
+               FROM tokens t
+              WHERE t.kind = 'operator' AND t.revoked_at IS NULL
+                AND EXISTS (SELECT 1 FROM token_grants g
+                             WHERE g.token_id = t.id AND g.scope_id = ?1)
+             ORDER BY created_at, id",
+        )
+        .bind(self.db.scope())
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(|row| {
+            let role: Option<&str> = row.try_get("role")?;
+            Ok(OperatorToken {
+                info: token_from(row)?,
+                role: role.map(parse_text).transpose()?,
+            })
+        })
+        .collect()
+    }
+
     pub(super) async fn insert_enrollment(&self, e: &NewEnrollment<'_>) -> StoreResult<()> {
         let in_scope = self.db.scope();
         let now = ts::enc(e.now);
@@ -337,6 +374,7 @@ impl SqliteStore {
         &self,
         id: EnrollmentId,
         approve: bool,
+        role: Option<crate::domain::OperatorRole>,
         now: OffsetDateTime,
     ) -> StoreResult<Option<Enrollment>> {
         let now = ts::enc(now);
@@ -347,7 +385,9 @@ impl SqliteStore {
         };
         let mut tx = self.db.write().await?;
         let row = sqlx::query(concat!(
-            "UPDATE enrollments SET status = ?2, approved_at = ?3
+            "UPDATE enrollments SET status = ?2, approved_at = ?3,
+                    role = CASE WHEN purpose = 'operator' AND ?2 = 'approved'
+                                THEN COALESCE(?6, 'device') END
              WHERE scope_id = ?1 AND id = ?4 AND kind = 'device' AND status = 'pending'
                AND expires_at > ?5
              RETURNING ",
@@ -358,6 +398,7 @@ impl SqliteStore {
         .bind(approved_at)
         .bind(id.to_string())
         .bind(&now)
+        .bind(role.map(|r| r.as_str()))
         .fetch_optional(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -524,11 +565,12 @@ impl SqliteStore {
         &self,
         hash: &str,
         now: OffsetDateTime,
-    ) -> StoreResult<Option<(TokenId, Vec<ScopeInfo>, TokenKind)>> {
+    ) -> StoreResult<Option<VerifiedToken>> {
         // `check_token`'s conditions, joined to every active grant: when the token passes,
         // this handle's scope is one of the rows, so no rows means `check_token`'s `None`.
         let rows = sqlx::query(
-            "SELECT t.id AS token_id, t.kind AS token_kind, s.id, s.name, s.state, s.created_at
+            "SELECT t.id AS token_id, t.label AS token_label, t.kind AS token_kind,
+                    t.role AS token_role, s.id, s.name, s.state, s.created_at
                FROM tokens t /* unscoped: server-level, checked where granted */
                JOIN token_grants g /* unscoped: grants */ ON g.token_id = t.id
                JOIN scopes s /* unscoped: the scopes */ ON s.id = g.scope_id
@@ -548,10 +590,14 @@ impl SqliteStore {
         let Some(first) = rows.first() else {
             return Ok(None);
         };
-        let token: TokenId = uuid_of(first.try_get("token_id")?)?;
-        let kind: TokenKind = parse_text(first.try_get("token_kind")?)?;
-        let scopes = rows.iter().map(scope_from).collect::<StoreResult<_>>()?;
-        Ok(Some((token, scopes, kind)))
+        let role: Option<&str> = first.try_get("token_role")?;
+        Ok(Some(VerifiedToken {
+            id: uuid_of(first.try_get("token_id")?)?,
+            label: first.try_get("token_label")?,
+            kind: parse_text::<TokenKind>(first.try_get("token_kind")?)?,
+            role: role.map(parse_text).transpose()?,
+            scopes: rows.iter().map(scope_from).collect::<StoreResult<_>>()?,
+        }))
     }
 
     pub(super) async fn grant_token_scope(

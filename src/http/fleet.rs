@@ -25,15 +25,21 @@ use crate::store::{FleetNode, FleetRun};
 const NODE_ROUTES: [&str; 3] = ["/v1/fleet/stream", "/v1/fleet/heartbeat", "/v1/fleet/claim"];
 
 /// Whether a token of `kind` may call `path` (the request's full path): an agent token
-/// everything but `/v1/fleet/*`; a node token only the node routes; a run token what an
-/// agent may, plus `/v1/fleet/runs/*` (each run route then checks the run is its own).
-/// Anything else is 403 `wrong_token_kind`.
+/// everything but `/v1/fleet/*` and `/v1/operator/*`; a node token only the node routes; a
+/// run token what an agent may, plus `/v1/fleet/runs/*` (each run route then checks the run
+/// is its own); an operator token only `/v1/operator/*` and `/v1/token/revoke` (never
+/// `/mcp`). Anything else is 403 `wrong_token_kind`.
 pub fn admit(kind: TokenKind, path: &str) -> bool {
-    let fleet = path == "/v1/fleet" || path.starts_with("/v1/fleet/");
+    let under = |prefix: &str| {
+        path.strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    let (fleet, operator) = (under("/v1/fleet"), under("/v1/operator"));
     match kind {
-        TokenKind::Agent => !fleet,
+        TokenKind::Agent => !fleet && !operator,
         TokenKind::Node => NODE_ROUTES.contains(&path),
-        TokenKind::Run => !fleet || path.starts_with("/v1/fleet/runs/"),
+        TokenKind::Run => !operator && (!fleet || path.starts_with("/v1/fleet/runs/")),
+        TokenKind::Operator => operator || path == "/v1/token/revoke",
     }
 }
 
@@ -291,6 +297,17 @@ mod tests {
             (Run, "/v1/fleet/runs/x/finish", true),
             (Run, "/v1/fleet/claim", false),
             (Run, "/v1/fleet/heartbeat", false),
+            (Agent, "/v1/operator/me", false),
+            (Node, "/v1/operator/me", false),
+            (Run, "/v1/operator/me", false),
+            (Operator, "/v1/operator/me", true),
+            (Operator, "/v1/operator", true),
+            (Operator, "/v1/token/revoke", true),
+            (Operator, "/v1/operatorx", false),
+            (Operator, "/mcp", false),
+            (Operator, "/v1/tasks", false),
+            (Operator, "/v1/register", false),
+            (Operator, "/v1/fleet/claim", false),
         ] {
             assert_eq!(admit(kind, path), ok, "{kind} on {path}");
         }

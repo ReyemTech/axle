@@ -266,8 +266,12 @@ impl Store for PostgresStore {
         &self,
         hash: &str,
         now: OffsetDateTime,
-    ) -> StoreResult<Option<(TokenId, Vec<ScopeInfo>, crate::domain::TokenKind)>> {
+    ) -> StoreResult<Option<crate::store::VerifiedToken>> {
         PostgresStore::check_token_scopes(self, hash, now).await
+    }
+
+    async fn list_operator_tokens(&self) -> StoreResult<Vec<crate::store::OperatorToken>> {
+        PostgresStore::list_operator_tokens(self).await
     }
 
     async fn listed_token_scopes(
@@ -315,9 +319,10 @@ impl Store for PostgresStore {
         &self,
         id: EnrollmentId,
         approve: bool,
+        role: Option<crate::domain::OperatorRole>,
         now: OffsetDateTime,
     ) -> StoreResult<Option<Enrollment>> {
-        PostgresStore::decide_device(self, id, approve, now).await
+        PostgresStore::decide_device(self, id, approve, role, now).await
     }
 
     async fn poll_device(

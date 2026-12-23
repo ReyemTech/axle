@@ -2860,3 +2860,246 @@ async fn findings_doc_rebuild_keeps_every_row() {
         "the scope is still required"
     );
 }
+
+/// The `rebuild_token_kinds` migration's version.
+const TOKEN_KINDS_REBUILD: i64 = 202612232000;
+
+/// `rebuild_token_kinds` rebuilds SQLite's `tokens` and `enrollments` to widen the kind and
+/// purpose CHECKs with `operator`: every row of both (and of the tables that reference
+/// them) keeps every column, the indexes and both enrollment scope triggers are back, the
+/// references still bind, `operator` is accepted and an unknown kind is still refused.
+#[tokio::test]
+async fn token_kinds_rebuild_keeps_every_row() {
+    let dir = migrations_below("sqlite", TOKEN_KINDS_REBUILD);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .expect("sqlite");
+    Migrator::new(dir.0.as_path())
+        .await
+        .expect("source")
+        .run(&pool)
+        .await
+        .expect("earlier migrations");
+
+    let at = "2026-12-23T00:00:00.000000Z";
+    let later = "2026-12-24T00:00:00.000000Z";
+    let id = || uuid::Uuid::now_v7().to_string();
+    let scope: String = sqlx::query_scalar("SELECT id FROM scopes WHERE name = 'default'")
+        .fetch_one(&pool)
+        .await
+        .expect("the default scope");
+    let (project, old, new, node, run, agent, session) = (id(), id(), id(), id(), id(), id(), id());
+    for (sql, binds) in [
+        (
+            "INSERT INTO projects (scope_id, id, key, display_name, created_at)
+             VALUES (?, ?, 'p', 'p', ?)",
+            vec![scope.clone(), project.clone(), at.into()],
+        ),
+        (
+            "INSERT INTO tokens (id, label, hash, created_at, last_used_at, revoked_at, kind)
+             VALUES (?, 'old', 'h1', ?, ?, ?, 'agent')",
+            vec![old.clone(), at.into(), at.into(), later.into()],
+        ),
+        (
+            "INSERT INTO tokens (id, label, hash, created_at) VALUES (?, 'new', 'h2', ?)",
+            vec![new.clone(), at.into()],
+        ),
+        (
+            "UPDATE tokens SET replaced_by = ? WHERE id = ?",
+            vec![new.clone(), old.clone()],
+        ),
+        (
+            "INSERT INTO tokens (id, label, hash, created_at, kind) VALUES (?, 'n', 'h3', ?, 'node')",
+            vec![node.clone(), at.into()],
+        ),
+        (
+            "INSERT INTO tokens (id, label, hash, created_at, kind, expires_at)
+             VALUES (?, 'r', 'h4', ?, 'run', ?)",
+            vec![run.clone(), at.into(), later.into()],
+        ),
+        (
+            "INSERT INTO token_grants (token_id, scope_id, granted_at) VALUES (?, ?, ?)",
+            vec![new.clone(), scope.clone(), at.into()],
+        ),
+        (
+            "INSERT INTO token_grants (token_id, scope_id, granted_at) VALUES (?, ?, ?)",
+            vec![node.clone(), scope.clone(), at.into()],
+        ),
+        (
+            "INSERT INTO enrollments (scope_id, id, kind, secret_hash, user_code_hash, label,
+                                      host, status, token_id, created_at, expires_at,
+                                      approved_at, requester_ip, last_polled_at, purpose)
+             VALUES (?, ?, 'device', 's1', 'u1', 'mac', 'mac', 'consumed', ?, ?, ?, ?,
+                     '10.0.0.1', ?, 'agent')",
+            vec![
+                scope.clone(),
+                id(),
+                new.clone(),
+                at.into(),
+                later.into(),
+                at.into(),
+                at.into(),
+            ],
+        ),
+        (
+            "INSERT INTO enrollments (scope_id, id, kind, secret_hash, label, host, status,
+                                      token_id, created_at, expires_at, purpose)
+             VALUES (?, ?, 'code', 's2', 'mini', 'mini', 'consumed', ?, ?, ?, 'node')",
+            vec![scope.clone(), id(), node.clone(), at.into(), later.into()],
+        ),
+        (
+            "INSERT INTO enrollments (scope_id, id, kind, secret_hash, label, host, status,
+                                      created_at, expires_at)
+             VALUES (?, ?, 'code', 's3', 'spare', '', 'pending', ?, ?)",
+            vec![scope.clone(), id(), at.into(), later.into()],
+        ),
+        (
+            "INSERT INTO agents (scope_id, id, project_id, host, harness, created_at)
+             VALUES (?, ?, ?, 'h', 'codex', ?)",
+            vec![scope.clone(), agent.clone(), project.clone(), at.into()],
+        ),
+        (
+            "INSERT INTO sessions (scope_id, id, agent_id, token_id, started_at,
+                                   last_heartbeat_at, last_tool_call_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            vec![
+                scope.clone(),
+                session.clone(),
+                agent.clone(),
+                new.clone(),
+                at.into(),
+                at.into(),
+                at.into(),
+            ],
+        ),
+        (
+            "INSERT INTO fleet_nodes (scope_id, id, name, token_id, created_at)
+             VALUES (?, ?, 'mini', ?, ?)",
+            vec![scope.clone(), id(), node.clone(), at.into()],
+        ),
+    ] {
+        let mut q = sqlx::query(sql);
+        for b in binds {
+            q = q.bind(b);
+        }
+        q.execute(&pool).await.expect(sql);
+    }
+
+    const TABLES: [&str; 5] = [
+        "tokens",
+        "enrollments",
+        "token_grants",
+        "sessions",
+        "fleet_nodes",
+    ];
+    let columns = |table: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
+                "SELECT name FROM pragma_table_info('{table}') ORDER BY cid"
+            )))
+            .fetch_all(&pool)
+            .await
+            .expect("columns")
+        }
+    };
+    let schema_sql = "SELECT type || ' ' || name || ' ' || COALESCE(sql, '') FROM sqlite_master
+                       WHERE tbl_name IN ('tokens', 'enrollments') AND type IN ('index', 'trigger')
+                       ORDER BY name";
+    let mut before = Vec::new();
+    for t in TABLES {
+        before.push((columns(t).await, rows_of(&pool, t).await));
+    }
+    let schema_before: Vec<String> = sqlx::query_scalar(schema_sql)
+        .fetch_all(&pool)
+        .await
+        .expect("schema");
+
+    add_migration(&dir, "sqlite", TOKEN_KINDS_REBUILD);
+    Migrator::new(dir.0.as_path())
+        .await
+        .expect("source")
+        .run(&pool)
+        .await
+        .expect("rebuild migration");
+
+    for (t, (cols, rows)) in TABLES.iter().zip(&before) {
+        assert_eq!(
+            &columns(t).await,
+            cols,
+            "{t}: a pure copy, columns in order"
+        );
+        assert_eq!(&rows_of(&pool, t).await, rows, "{t}: every row kept");
+    }
+    assert_eq!(before[0].1.len(), 4);
+    assert_eq!(before[1].1.len(), 3);
+    let schema_after: Vec<String> = sqlx::query_scalar(schema_sql)
+        .fetch_all(&pool)
+        .await
+        .expect("schema");
+    assert_eq!(
+        schema_after, schema_before,
+        "every index and trigger is back"
+    );
+    let fk: Vec<(String, i64, String, i64)> = sqlx::query_as("PRAGMA foreign_key_check")
+        .fetch_all(&pool)
+        .await
+        .expect("fk check");
+    assert!(fk.is_empty(), "{fk:?}");
+    let joined: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sessions s JOIN tokens t ON t.id = s.token_id
+          JOIN enrollments e ON e.token_id = t.id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("join");
+    assert_eq!(joined, 1);
+
+    sqlx::query(
+        "INSERT INTO tokens (id, label, hash, created_at, kind) VALUES (?, 'p', 'h5', ?, 'operator')",
+    )
+    .bind(id())
+    .bind(at)
+    .execute(&pool)
+    .await
+    .expect("operator is a kind");
+    assert!(
+        sqlx::query(
+            "INSERT INTO tokens (id, label, hash, created_at, kind) VALUES (?, 'x', 'h6', ?, 'robot')",
+        )
+        .bind(id())
+        .bind(at)
+        .execute(&pool)
+        .await
+        .is_err(),
+        "an unknown kind is still refused"
+    );
+    sqlx::query(
+        "INSERT INTO enrollments (scope_id, id, kind, secret_hash, label, host, status,
+                                  created_at, expires_at, purpose)
+         VALUES (?, ?, 'code', 's4', 'phone', '', 'pending', ?, ?, 'operator')",
+    )
+    .bind(&scope)
+    .bind(id())
+    .bind(at)
+    .bind(later)
+    .execute(&pool)
+    .await
+    .expect("operator is a purpose");
+    assert!(
+        sqlx::query(
+            "INSERT INTO enrollments (id, kind, secret_hash, label, host, status, created_at,
+                                      expires_at)
+             VALUES (?, 'code', 's5', 'x', '', 'pending', ?, ?)",
+        )
+        .bind(id())
+        .bind(at)
+        .bind(later)
+        .execute(&pool)
+        .await
+        .is_err(),
+        "the scope trigger still requires a scope"
+    );
+}
