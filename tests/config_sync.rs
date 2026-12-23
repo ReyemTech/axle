@@ -235,6 +235,43 @@ store_matrix!(
             .unwrap();
         let b = s.get_config_binding().await.unwrap().unwrap();
         assert_eq!((b.pending_commit, b.last_error), (None, None));
+        // Periodic syncs have no pending commit. A failure still requeues the shared
+        // effect, and a later periodic invocation rearms a successful (done) effect.
+        s.claim_config_sync("periodic-error", later, NOW)
+            .await
+            .unwrap()
+            .unwrap();
+        s.finish_config_sync("periodic-error", None, None, Some("periodic boom"), NOW)
+            .await
+            .unwrap();
+        assert!(
+            s.claim_config_sync("periodic-early", later, NOW)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let periodic_retry =
+            NOW + axle::service::effects::EffectsService::backoff(1) + time::Duration::seconds(1);
+        s.claim_config_sync(
+            "periodic-retry",
+            periodic_retry + time::Duration::minutes(2),
+            periodic_retry,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        s.finish_config_sync("periodic-retry", None, None, None, periodic_retry)
+            .await
+            .unwrap();
+        assert!(
+            s.claim_config_sync("periodic-next", later, NOW)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        s.finish_config_sync("periodic-next", None, None, None, NOW)
+            .await
+            .unwrap();
         // One sync holds the binding at a time, until it finishes or its lease ends; a sync
         // whose lease ended and was taken writes nothing.
         assert!(
