@@ -405,6 +405,7 @@ pub trait Store: Send + Sync {
         &self,
         id: uuid::Uuid,
         attempt: i64,
+        lease_token: uuid::Uuid,
         now: OffsetDateTime,
     ) -> StoreResult<bool>;
     /// Schedules a retry only for its current attempt and unexpired lease.
@@ -412,6 +413,7 @@ pub trait Store: Send + Sync {
         &self,
         id: uuid::Uuid,
         attempt: i64,
+        lease_token: uuid::Uuid,
         available_at: OffsetDateTime,
         last_error: &str,
         now: OffsetDateTime,

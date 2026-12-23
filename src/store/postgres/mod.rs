@@ -466,20 +466,30 @@ impl Store for PostgresStore {
         &self,
         id: uuid::Uuid,
         attempt: i64,
+        lease_token: uuid::Uuid,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
-        PostgresStore::complete_task_source_effect(self, id, attempt, now).await
+        PostgresStore::complete_task_source_effect(self, id, attempt, lease_token, now).await
     }
     async fn retry_task_source_effect(
         &self,
         id: uuid::Uuid,
         attempt: i64,
+        lease_token: uuid::Uuid,
         available_at: OffsetDateTime,
         last_error: &str,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
-        PostgresStore::retry_task_source_effect(self, id, attempt, available_at, last_error, now)
-            .await
+        PostgresStore::retry_task_source_effect(
+            self,
+            id,
+            attempt,
+            lease_token,
+            available_at,
+            last_error,
+            now,
+        )
+        .await
     }
     async fn task_source_effect_health(
         &self,

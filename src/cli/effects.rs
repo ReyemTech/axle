@@ -1,6 +1,4 @@
 //! `axl effects list|retry`: inspect and retry dead durable side effects as the owner.
-use std::io::Write;
-
 use serde::Deserialize;
 use serde_json::json;
 

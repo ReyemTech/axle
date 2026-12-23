@@ -554,6 +554,7 @@ store_matrix!(
                 .retry_task_source_effect(
                     effect_id,
                     1,
+                    first[0].lease_token,
                     NOW + Duration::seconds(40),
                     "timeout:token secret",
                     NOW + Duration::seconds(30)
@@ -585,13 +586,23 @@ store_matrix!(
         assert_eq!(health.retry_at, Some(NOW + Duration::seconds(40)));
         assert!(
             store
-                .complete_task_source_effect(effect_id, 2, NOW + Duration::seconds(50))
+                .complete_task_source_effect(
+                    effect_id,
+                    2,
+                    second[0].lease_token,
+                    NOW + Duration::seconds(50)
+                )
                 .await
                 .unwrap()
         );
         assert!(
             !store
-                .complete_task_source_effect(effect_id, 1, NOW + Duration::seconds(50))
+                .complete_task_source_effect(
+                    effect_id,
+                    1,
+                    first[0].lease_token,
+                    NOW + Duration::seconds(50)
+                )
                 .await
                 .unwrap()
         );
@@ -639,10 +650,8 @@ store_matrix!(
             lease: Duration::seconds(20),
             limit: 1,
         };
-        assert_eq!(
-            store.claim_task_source_effects(claim(NOW)).await.unwrap()[0].attempts,
-            1
-        );
+        let first = store.claim_task_source_effects(claim(NOW)).await.unwrap();
+        assert_eq!(first[0].attempts, 1);
         let reclaimed = store
             .claim_task_source_effects(claim(NOW + Duration::seconds(20)))
             .await
@@ -651,16 +660,120 @@ store_matrix!(
         assert_eq!(reclaimed[0].attempts, 2);
         assert!(
             !store
-                .complete_task_source_effect(id, 1, NOW + Duration::seconds(21))
+                .complete_task_source_effect(
+                    id,
+                    1,
+                    first[0].lease_token,
+                    NOW + Duration::seconds(21)
+                )
                 .await
                 .unwrap()
         );
         assert!(
             store
-                .complete_task_source_effect(id, 2, NOW + Duration::seconds(21))
+                .complete_task_source_effect(
+                    id,
+                    2,
+                    reclaimed[0].lease_token,
+                    NOW + Duration::seconds(21)
+                )
                 .await
                 .unwrap()
         );
+    }
+);
+
+store_matrix!(
+    source_effect_retry_exhaustion_dead_letters_shared_queue_row,
+    |store: Arc<dyn Store>| async move {
+        let (project_id, task_id) = linked_task(&store).await;
+        store
+            .insert_external_ref(&ExternalRef {
+                source: "github".into(),
+                host: "github.com".into(),
+                external_id: "exhausted-issue".into(),
+                task_id,
+                project_id,
+                canonical_url: "https://github.com/owner/repo/issues/9".into(),
+                metadata_json: "{}".into(),
+                created_at: NOW,
+                updated_at: NOW,
+            })
+            .await
+            .unwrap();
+        let id = uuid::Uuid::now_v7();
+        store
+            .enqueue_task_source_effect(&NewTaskSourceEffect {
+                id,
+                source: "github".into(),
+                host: "github.com".into(),
+                external_id: "exhausted-issue".into(),
+                effect_key: "comment:exhausted".into(),
+                kind: "comment".into(),
+                payload_json: "{}".into(),
+                available_at: NOW,
+                created_at: NOW,
+            })
+            .await
+            .unwrap();
+
+        let mut now = NOW;
+        for attempt in 1..=8 {
+            let claimed = store
+                .claim_task_source_effects(TaskSourceEffectClaim {
+                    now,
+                    lease: Duration::seconds(10),
+                    limit: 1,
+                })
+                .await
+                .unwrap();
+            assert_eq!(claimed.len(), 1);
+            assert_eq!(claimed[0].attempts, attempt);
+            assert!(
+                store
+                    .retry_task_source_effect(
+                        id,
+                        attempt,
+                        claimed[0].lease_token,
+                        now + Duration::seconds(1),
+                        "timeout",
+                        now,
+                    )
+                    .await
+                    .unwrap()
+            );
+            now += Duration::seconds(1);
+        }
+        assert!(
+            store
+                .claim_task_source_effects(TaskSourceEffectClaim {
+                    now: now + Duration::minutes(1),
+                    lease: Duration::seconds(10),
+                    limit: 1,
+                })
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .task_source_effect_health(project_id, "github", "github.com")
+                .await
+                .unwrap()
+                .pending,
+            0
+        );
+        let dead = store
+            .list_stuck_effects(StuckEffectsQuery {
+                now: now + Duration::minutes(1),
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(dead.len(), 1);
+        assert_eq!(dead[0].id, id);
+        assert_eq!(dead[0].state, "dead");
+        assert_eq!(dead[0].attempts, 8);
     }
 );
 
@@ -1027,7 +1140,7 @@ store_matrix!(
         assert_ne!(effects[0].effect_key, effects[1].effect_key);
         for effect in effects {
             store
-                .complete_task_source_effect(effect.id, effect.attempts, NOW)
+                .complete_task_source_effect(effect.id, effect.attempts, effect.lease_token, NOW)
                 .await
                 .unwrap();
         }
@@ -1236,7 +1349,12 @@ store_matrix!(
         assert_eq!(accepted[0].kind, "comment_accepted");
         assert!(
             store
-                .complete_task_source_effect(accepted[0].id, accepted[0].attempts, NOW)
+                .complete_task_source_effect(
+                    accepted[0].id,
+                    accepted[0].attempts,
+                    accepted[0].lease_token,
+                    NOW
+                )
                 .await
                 .unwrap()
         );

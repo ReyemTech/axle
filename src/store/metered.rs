@@ -619,11 +619,13 @@ impl Store for MeteredStore {
         &self,
         id: uuid::Uuid,
         attempt: i64,
+        lease_token: uuid::Uuid,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
         self.timed(
             "complete_task_source_effect",
-            self.inner.complete_task_source_effect(id, attempt, now),
+            self.inner
+                .complete_task_source_effect(id, attempt, lease_token, now),
         )
         .await
     }
@@ -631,14 +633,21 @@ impl Store for MeteredStore {
         &self,
         id: uuid::Uuid,
         attempt: i64,
+        lease_token: uuid::Uuid,
         available_at: OffsetDateTime,
         last_error: &str,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
         self.timed(
             "retry_task_source_effect",
-            self.inner
-                .retry_task_source_effect(id, attempt, available_at, last_error, now),
+            self.inner.retry_task_source_effect(
+                id,
+                attempt,
+                lease_token,
+                available_at,
+                last_error,
+                now,
+            ),
         )
         .await
     }

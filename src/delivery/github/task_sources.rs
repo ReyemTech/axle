@@ -324,22 +324,30 @@ impl GithubTaskSource {
             let result = self.perform_effect(&effect).await;
             match result {
                 Ok(()) => {
-                    self.store
-                        .complete_task_source_effect(effect.id, effect.attempts, self.clock.now())
-                        .await?;
-                    finished += 1;
+                    if self
+                        .store
+                        .complete_task_source_effect(
+                            effect.id,
+                            effect.attempts,
+                            effect.lease_token,
+                            self.clock.now(),
+                        )
+                        .await?
+                    {
+                        finished += 1;
+                    }
                 }
                 Err(error) => {
-                    let delay = time::Duration::seconds(
-                        (30_i64 * (1_i64 << effect.attempts.min(8))).min(3600),
-                    );
+                    let retry_now = self.clock.now();
+                    let delay = crate::service::effects::EffectsService::backoff(effect.attempts);
                     self.store
                         .retry_task_source_effect(
                             effect.id,
                             effect.attempts,
-                            self.clock.now() + delay,
+                            effect.lease_token,
+                            retry_now + delay,
                             &error,
-                            self.clock.now(),
+                            retry_now,
                         )
                         .await?;
                 }

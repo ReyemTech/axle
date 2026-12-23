@@ -87,7 +87,7 @@ pub async fn retry_dead(
         .store
         .append_extension_audit(&ExtensionAuditWrite {
             id: Uuid::now_v7(),
-            project_id: session.scope,
+            project_id: session.scope.map(|project| project.as_uuid()),
             registry_id: None,
             extension_name: None,
             action: "effect_retry".into(),

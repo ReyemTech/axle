@@ -431,24 +431,26 @@ impl Store for PausingStore {
         &self,
         id: uuid::Uuid,
         attempt: i64,
+        lease_token: uuid::Uuid,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
         self.before("complete_task_source_effect").await;
         self.inner
-            .complete_task_source_effect(id, attempt, now)
+            .complete_task_source_effect(id, attempt, lease_token, now)
             .await
     }
     async fn retry_task_source_effect(
         &self,
         id: uuid::Uuid,
         attempt: i64,
+        lease_token: uuid::Uuid,
         available_at: OffsetDateTime,
         last_error: &str,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
         self.before("retry_task_source_effect").await;
         self.inner
-            .retry_task_source_effect(id, attempt, available_at, last_error, now)
+            .retry_task_source_effect(id, attempt, lease_token, available_at, last_error, now)
             .await
     }
 
