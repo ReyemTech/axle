@@ -227,6 +227,8 @@ What an approved [event sink](extensions.md#event-sinks) receives: a signed JSON
 event, `{schema, id, type, occurred_at, project, data}`. It is a public contract, unlike the
 `/v1/events` stream, whose event names and fields follow the server's internals and may
 change in any release.
+The same payloads, for every project of the scope, stream on
+[`GET /v1/operator/events`](operator-api.md#events), resumable by `Last-Event-ID`.
 
 - `schema` is `"axle.event/1"`; `type` is one of `task.changed`, `request.created`,
   `request.decided`, `message.created`, `delivery.health_changed`, `settings.changed`, each

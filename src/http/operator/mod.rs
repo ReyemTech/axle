@@ -12,6 +12,7 @@
 //! device's token, so the human's writes record it, and every write runs under
 //! [`crate::service::autonomy::AutonomyService::changing`], as the UI's POSTs do.
 
+mod events;
 mod handlers;
 pub mod views;
 
@@ -59,6 +60,8 @@ pub struct OperatorRoute {
     /// The JSON body; `Empty` for a write that takes none.
     request: Option<SchemaFn>,
     response: SchemaFn,
+    /// The answer is `text/event-stream`, each event's data a `response`.
+    stream: bool,
     handler: fn() -> MethodRouter<AppState>,
 }
 
@@ -72,6 +75,20 @@ macro_rules! op {
             query: $query,
             request: None,
             response: schema::<$res>,
+            stream: false,
+            handler: || get($h),
+        }
+    };
+    (SSE $path:literal, $min:ident, $summary:literal, $res:ty, $h:expr) => {
+        OperatorRoute {
+            method: Method::GET,
+            path: $path,
+            min: OperatorRole::$min,
+            summary: $summary,
+            query: None,
+            request: None,
+            response: schema::<$res>,
+            stream: true,
             handler: || get($h),
         }
     };
@@ -84,6 +101,7 @@ macro_rules! op {
             query: None,
             request: Some(schema::<$req>),
             response: schema::<$res>,
+            stream: false,
             handler: || post($h),
         }
     };
@@ -112,6 +130,9 @@ pub fn table() -> Vec<OperatorRoute> {
             q(schema::<UsageQuery>), Usage, h::usage),
         op!(GET "/operator/stats", Teammate, "Task counts and unread mail", None, Stats,
             h::stats),
+        op!(SSE "/operator/events", Teammate,
+            "The scope's public events, live; resumes after `Last-Event-ID`", PublicEvent,
+            events::events),
         // device: act as you
         op!(POST "/operator/tasks", Device, "Create a task", CreateTask, TaskView,
             h::create_task),
@@ -271,8 +292,9 @@ pub fn openapi() -> Value {
             "security": [{"bearer": []}],
             "parameters": parameters,
             "responses": {
-                "200": {"description": "OK", "content": {"application/json": {
-                    "schema": (r.response)(&mut g).to_value()}}},
+                "200": {"description": "OK", "content": {
+                    (if r.stream { "text/event-stream" } else { "application/json" }): {
+                        "schema": (r.response)(&mut g).to_value()}}},
                 "401": {"description": "No live operator token"},
                 "403": {"description": "`insufficient_role` (below `x-axl-min-role`) or \
                                         `wrong_token_kind`"},

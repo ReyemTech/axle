@@ -538,3 +538,23 @@ pub struct SettingWritten {
 pub struct Done {
     pub ok: bool,
 }
+
+/// One `GET /v1/operator/events` event's data: an `axle.event/1` payload
+/// (`docs/http-api.md`). Its SSE `id:` is the outbox sequence, for `Last-Event-ID`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PublicEvent {
+    /// `axle.event/1`.
+    pub schema: String,
+    /// `evt_` and 32 hex digits, stable for the event: drop a repeat by it.
+    pub id: String,
+    /// `task.changed`, `request.created`, `request.decided`, `message.created`,
+    /// `delivery.health_changed` or `settings.changed`; ignore one you do not know.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// RFC 3339 UTC, to the second.
+    pub occurred_at: String,
+    /// The project's key.
+    pub project: String,
+    /// Ids and states only, by `type`.
+    pub data: Value,
+}

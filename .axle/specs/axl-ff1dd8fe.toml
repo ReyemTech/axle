@@ -3,4 +3,3 @@
 [[spec]]
 name = "event-stream-resumes"
 run = "cargo nextest run --test server -E 'test(/^http_operator::event_stream_resumes_after_last_event_id/)'"
-expect = "fail"

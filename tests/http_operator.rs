@@ -30,6 +30,10 @@ struct App {
 }
 
 async fn app() -> App {
+    app_with(|_| {}).await
+}
+
+async fn app_with(tune: impl FnOnce(&mut ServerConfig)) -> App {
     let opts: SqliteConnectOptions = "sqlite::memory:".parse().unwrap();
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
@@ -41,11 +45,12 @@ async fn app() -> App {
         .unwrap();
     let store = Arc::new(SqliteStore::from_pool(pool.clone()).await.unwrap());
     let clock = Arc::new(TestClock::new(datetime!(2026-12-23 12:00 UTC)));
-    let config = ServerConfig::from_lookup(|k| match k {
+    let mut config = ServerConfig::from_lookup(|k| match k {
         "DATABASE_URL" => Some("sqlite::memory:".into()),
         _ => None,
     })
     .unwrap();
+    tune(&mut config);
     let state = AppState::new(store, clock.clone(), config);
     App {
         router: router(state.clone()),
@@ -78,6 +83,15 @@ impl App {
             .await
             .unwrap();
         let status = res.status();
+        // A stream never ends on its own: its status is the answer here.
+        if res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .map(|v| v.as_bytes())
+            == Some(b"text/event-stream")
+        {
+            return (status, Value::Null);
+        }
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
         (
             status,
@@ -550,6 +564,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("get", "/v1/operator/autonomy", "teammate"),
     ("get", "/v1/operator/usage", "teammate"),
     ("get", "/v1/operator/stats", "teammate"),
+    ("get", "/v1/operator/events", "teammate"),
     ("post", "/v1/operator/tasks", "device"),
     ("post", "/v1/operator/tasks/{id}/post", "device"),
     ("post", "/v1/operator/tasks/{id}/plan/approve", "device"),
@@ -609,7 +624,12 @@ async fn openapi_lists_every_operator_route() {
                 path.clone(),
                 op["x-axl-min-role"].to_string(),
             ));
-            let answer = &op["responses"]["200"]["content"]["application/json"]["schema"];
+            let content = if path == "/v1/operator/events" {
+                "text/event-stream"
+            } else {
+                "application/json"
+            };
+            let answer = &op["responses"]["200"]["content"][content]["schema"];
             assert!(answer.is_object(), "{method} {path}: no response schema");
             let request = &op["requestBody"]["content"]["application/json"]["schema"];
             assert_eq!(method == "post", request.is_object(), "{method} {path}");
@@ -1159,4 +1179,231 @@ async fn settings_autonomy_and_projects_by_role() {
         .call("GET", "/v1/operator/usage", Some(&device), None)
         .await;
     assert_eq!(status, StatusCode::OK, "{usage}");
+}
+
+// ---------------------------------------------------------------- the event stream
+
+use axle::domain::{TaskEventKind, short_id};
+use axle::events::Event;
+use futures_util::StreamExt;
+
+type Frames = std::pin::Pin<Box<dyn futures_util::Stream<Item = String> + Send>>;
+
+/// One SSE event: its `event:` name (`None` for a plain one), `id:` and JSON data.
+#[derive(Debug)]
+struct Frame {
+    name: Option<String>,
+    id: Option<i64>,
+    data: Value,
+}
+
+impl App {
+    /// Opens `GET /v1/operator/events`, resuming after `last` when given.
+    async fn events(&self, token: &str, last: Option<&str>) -> (StatusCode, Frames) {
+        let mut req = Request::get("/v1/operator/events")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"));
+        if let Some(last) = last {
+            req = req.header("Last-Event-ID", last);
+        }
+        let res = self
+            .router
+            .clone()
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = res.status();
+        let frames = res
+            .into_body()
+            .into_data_stream()
+            .map(|chunk| String::from_utf8(chunk.unwrap().to_vec()).unwrap());
+        // One event per chunk, but split anyway: what the test reads is events.
+        let events = futures_util::stream::unfold(
+            (Box::pin(frames), String::new()),
+            |(mut frames, mut buf)| async move {
+                loop {
+                    if let Some(at) = buf.find("\n\n") {
+                        let event = buf[..at].to_string();
+                        buf.drain(..at + 2);
+                        return Some((event, (frames, buf)));
+                    }
+                    buf.push_str(&frames.next().await?);
+                }
+            },
+        );
+        (status, Box::pin(events))
+    }
+
+    /// A task change in `project`, published as a service would.
+    async fn task_changed(&self, project: ProjectId) -> TaskId {
+        let id = TaskId::new();
+        self.state
+            .bus
+            .publish(Event::TaskChanged {
+                id,
+                project_id: project,
+                status: TaskStatus::Open,
+                kind: TaskEventKind::Created,
+                audience: None,
+            })
+            .await
+            .unwrap();
+        id
+    }
+}
+
+use axle::domain::ProjectId;
+
+/// The next event within a second, skipping keep-alive comments; `None` when the stream
+/// ended or nothing came.
+async fn next_frame(frames: &mut Frames) -> Option<Frame> {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while let Some(raw) = frames.next().await {
+            let (mut name, mut id, mut data) = (None, None, None);
+            for line in raw.lines() {
+                if let Some(v) = line.strip_prefix("event: ") {
+                    name = Some(v.to_string());
+                } else if let Some(v) = line.strip_prefix("id: ") {
+                    id = Some(v.parse().unwrap());
+                } else if let Some(v) = line.strip_prefix("data: ") {
+                    data = Some(serde_json::from_str(v).unwrap());
+                }
+            }
+            if let Some(data) = data {
+                return Some(Frame { name, id, data });
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Whether the stream ended (rather than merely being quiet).
+async fn ended(frames: &mut Frames) -> bool {
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while let Some(raw) = frames.next().await {
+            assert!(
+                raw.trim_start().starts_with(':'),
+                "an event after the end: {raw}"
+            );
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// The `task.changed` event of `task`.
+fn is_task(frame: &Frame, task: TaskId) -> bool {
+    frame.name.is_none()
+        && frame.data["schema"] == "axle.event/1"
+        && frame.data["type"] == "task.changed"
+        && frame.data["project"] == INFRA
+        && frame.data["data"]["task"] == short_id(task)
+}
+
+#[tokio::test]
+async fn a_live_event_arrives_with_its_outbox_seq() {
+    let app = app().await;
+    let infra = app.agent(INFRA, "mac").await.agent.project_id.unwrap();
+    let viewer = app.operator("viewer", OperatorRole::Teammate).await;
+    let (status, mut frames) = app.events(&viewer, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let task = app.task_changed(infra).await;
+    let frame = next_frame(&mut frames).await.expect("the live event");
+    assert!(is_task(&frame, task), "{frame:?}");
+    let seq = app.state.store.outbox_high_watermark().await.unwrap();
+    assert_eq!(frame.id, Some(seq), "its id is the outbox sequence");
+    // Ids and states only: the payload names no title, body or agent.
+    assert_eq!(
+        frame.data["data"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        ["kind", "status", "task"]
+    );
+}
+
+#[tokio::test]
+async fn event_stream_resumes_after_last_event_id() {
+    let app = app().await;
+    let infra = app.agent(INFRA, "mac").await.agent.project_id.unwrap();
+    let device = app.paired("pixel").await;
+    let (_, mut frames) = app.events(&device, None).await;
+    let first = app.task_changed(infra).await;
+    let seen = next_frame(&mut frames).await.unwrap();
+    assert!(is_task(&seen, first), "{seen:?}");
+    let last = seen.id.unwrap();
+    drop(frames);
+
+    // Two task changes while it was away.
+    let (a, b) = (app.task_changed(infra).await, app.task_changed(infra).await);
+    let (status, mut frames) = app.events(&device, Some(&last.to_string())).await;
+    assert_eq!(status, StatusCode::OK);
+    let one = next_frame(&mut frames).await.unwrap();
+    let two = next_frame(&mut frames).await.unwrap();
+    assert!(is_task(&one, a), "{one:?}");
+    assert!(is_task(&two, b), "{two:?}");
+    assert!(last < one.id.unwrap() && one.id < two.id, "in order");
+    // Then live ones, with nothing repeated in between.
+    let live = app.task_changed(infra).await;
+    let three = next_frame(&mut frames).await.unwrap();
+    assert!(is_task(&three, live), "{three:?}");
+    assert!(three.id > two.id);
+}
+
+#[tokio::test]
+async fn a_pruned_event_id_gets_one_reset_then_live() {
+    let app = app().await;
+    let infra = app.agent(INFRA, "mac").await.agent.project_id.unwrap();
+    let device = app.paired("pixel").await;
+    app.task_changed(infra).await;
+    let gone = app.state.store.outbox_high_watermark().await.unwrap();
+    let pruned = app
+        .state
+        .store
+        .prune_outbox(app.clock.now() + Duration::seconds(1), 1000)
+        .await
+        .unwrap();
+    assert!(pruned > 0);
+
+    for last in [gone.to_string(), "not-a-number".into()] {
+        let (_, mut frames) = app.events(&device, Some(&last)).await;
+        let reset = next_frame(&mut frames).await.expect("a reset");
+        assert_eq!(reset.name.as_deref(), Some("reset"), "{reset:?}");
+        let task = app.task_changed(infra).await;
+        let live = next_frame(&mut frames).await.expect("then live");
+        assert!(
+            is_task(&live, task),
+            "exactly one reset, then live: {live:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_revoked_token_ends_its_stream() {
+    let app = app_with(|c| c.operator_stream_recheck = std::time::Duration::from_millis(100)).await;
+    let device = app.paired("pixel").await;
+    let (status, mut frames) = app.events(&device, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let id = app.token_id(&device).await.parse().unwrap();
+    app.state.auth.revoke(id).await.unwrap();
+    assert!(
+        ended(&mut frames).await,
+        "the stream ends at the next recheck"
+    );
+}
+
+#[tokio::test]
+async fn only_an_operator_token_opens_the_stream() {
+    let app = app().await;
+    let (_, agent) = app.state.auth.create("laptop").await.unwrap();
+    let (status, body) = app
+        .call("GET", "/v1/operator/events", Some(&agent), None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "wrong_token_kind");
+    let (status, _) = app.call("GET", "/v1/operator/events", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
