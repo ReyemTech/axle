@@ -1061,7 +1061,7 @@ fn configure_harnesses(
         // Also tightens an existing ~/.axl to 0700, and must precede apply, which would
         // otherwise create it with the default mode.
         dir.ensure()?;
-        apply_and_record(&planned, dir, manifest, env.now)?;
+        apply_and_record(&planned, dir, axl, manifest, env.now)?;
     }
     if !refresh && planned.iter().any(|p| p.harness == Harness::Codex) {
         codex_remote_control(env, dir, args, manifest)?;
@@ -1191,6 +1191,7 @@ fn dry_run_files(f: Flow, merged: &Plan, home: &Path) {
 fn apply_and_record(
     planned: &[Planned],
     dir: &AxlDir,
+    axl: &Path,
     manifest: &mut Manifest,
     now: OffsetDateTime,
 ) -> Result<(), ClientError> {
@@ -1226,9 +1227,12 @@ fn apply_and_record(
             manifest.record(e.clone());
         }
     }
-    // Also when only the stamp is stale, so `installed_by` names the axl that last ran.
-    if manifest.entries.len() != before || (!manifest.entries.is_empty() && manifest.stale_stamp())
+    // Also when only the stamp is stale, so `installed_by` and `axl` name the axl that last
+    // ran.
+    if manifest.entries.len() != before
+        || (!manifest.entries.is_empty() && manifest.stale_stamp(axl))
     {
+        manifest.axl = Some(axl.to_path_buf());
         manifest.save(dir)?;
         manifest.installed_by = Some(crate::version::VERSION.to_string());
     }

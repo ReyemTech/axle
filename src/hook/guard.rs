@@ -154,7 +154,7 @@ async fn check(
 ) -> Result<Vec<String>, String> {
     let home = home.ok_or("no HOME, so no token")?;
     let dir = AxlDir::new(home);
-    let session = find_any_session(home);
+    let session = find_any_session(home, &|k| env.get(k).map(str::to_string));
     // The session's server, scope and token; without a session, this repository's.
     let (server, server_name, scope) = match &session {
         Some(s) => (
@@ -313,8 +313,17 @@ fn staged(cwd: &Path) -> Result<Vec<String>, String> {
 }
 
 /// The session file of the nearest ancestor that has one, whatever its harness: a commit an
-/// agent runs belongs to that agent's session.
-pub(crate) fn find_any_session(home: &Path) -> Option<SessionInfo> {
+/// agent runs belongs to that agent's session. With explicit server environment
+/// (`session_mode::Pinned`, read through `env`), only a file on that server counts.
+pub(crate) fn find_any_session(
+    home: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Option<SessionInfo> {
+    let pinned = crate::session_mode::Pinned::from_env(env, home);
+    crate::session_mode::accept(pinned.as_ref(), nearest_session(home)?)
+}
+
+fn nearest_session(home: &Path) -> Option<SessionInfo> {
     // SAFETY: getppid has no preconditions and cannot fail.
     let mut pid = unsafe { libc::getppid() } as u32;
     for _ in 0..GUARD_DEPTH {

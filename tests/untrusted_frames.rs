@@ -739,6 +739,7 @@ store_matrix!(
             .to_string(),
         )
         .unwrap();
+        common::bridge_config(&home, &server.url);
 
         let s = seed(&server).await;
         // A peer's mail to the hook's agent, and a task the hook's session holds whose title,

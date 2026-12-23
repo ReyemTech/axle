@@ -439,6 +439,20 @@ pub const FAST_LEASE: axle::service::leader::LeaseTiming = axle::service::leader
 };
 
 /// `AppState::with_timing` with [`FAST_LEASE`].
+/// The config a bridge on `server_url` resolved its server from: a hook run with `AXL_TOKEN`
+/// accepts only a session file on the server it resolves itself
+/// (`axle::session_mode::Pinned`).
+pub fn bridge_config(home: &std::path::Path, server_url: &str) {
+    axle::client::save_config(
+        &axle::client::AxlDir::new(home),
+        &axle::client::ClientConfig {
+            server_url: Some(server_url.to_string()),
+            ..axle::client::ClientConfig::default()
+        },
+    )
+    .unwrap();
+}
+
 pub fn fast_lease() -> axle::http::Timing {
     axle::http::Timing {
         lease: FAST_LEASE,

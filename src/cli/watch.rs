@@ -621,8 +621,15 @@ fn find_by_id(home: &Path, session: SessionId) -> Option<(u32, SessionInfo)> {
         .next()
 }
 
-/// The session file of the nearest ancestor process that has one (as a hook finds it).
+/// The session file of the nearest ancestor process that has one (as a hook finds it): with
+/// explicit server environment (`session_mode::Pinned`), only one on that server.
 fn find_by_ancestor(home: &Path) -> Option<(u32, SessionInfo)> {
+    let (pid, info) = nearest_session(home)?;
+    let pinned = crate::session_mode::Pinned::from_env(&|k| std::env::var(k).ok(), home);
+    crate::session_mode::accept(pinned.as_ref(), info).map(|info| (pid, info))
+}
+
+fn nearest_session(home: &Path) -> Option<(u32, SessionInfo)> {
     // SAFETY: getppid has no preconditions and cannot fail.
     let mut pid = unsafe { libc::getppid() } as u32;
     for _ in 0..ANCESTOR_DEPTH {

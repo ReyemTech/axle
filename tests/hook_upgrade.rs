@@ -41,6 +41,16 @@ const OUTDATED: &str =
 /// `axl hook session-start` with `stdin`, a temp HOME and `envs` (the rest cleared): the
 /// injected context, and how long it took.
 fn session_start(home: &Path, stdin: &str, envs: &[(&str, &str)]) -> (String, Duration) {
+    let (ctx, took, _) = session_start_err(home, stdin, envs);
+    (ctx, took)
+}
+
+/// `session_start`, with the hook's stderr.
+fn session_start_err(
+    home: &Path,
+    stdin: &str,
+    envs: &[(&str, &str)],
+) -> (String, Duration, String) {
     let started = Instant::now();
     let mut child = Command::new(env!("CARGO_BIN_EXE_axl"))
         .args(["hook", "session-start"])
@@ -78,7 +88,7 @@ fn session_start(home: &Path, stdin: &str, envs: &[(&str, &str)]) -> (String, Du
         ctx.contains("## Axle") || ctx.contains("Axle rules"),
         "rules kept: {ctx}"
     );
-    (ctx, took)
+    (ctx, took, String::from_utf8_lossy(&out.stderr).into_owned())
 }
 
 /// A server that answers `/healthz` with `version` and everything else 404.
@@ -224,8 +234,9 @@ async fn offline_or_hanging_checks_fail_open_inside_the_budget() {
     }
 }
 
-/// Installs Codex with a copy of the binary at `~/old/axl`, so its config names that path.
-fn install_codex_with_old_binary(home: &Path) -> PathBuf {
+/// Installs Codex through `~/bin/axl`, a symlink to this build (as Homebrew links
+/// `/opt/homebrew/bin/axl` into its Cellar), so the configs and the manifest name the link.
+fn install_codex_via_link(home: &Path) -> PathBuf {
     std::fs::create_dir_all(home.join(".codex")).unwrap();
     let dir = AxlDir::new(home);
     save_config(
@@ -237,16 +248,15 @@ fn install_codex_with_old_binary(home: &Path) -> PathBuf {
     )
     .unwrap();
     write_token(&dir, "axl_not-a-real-token").unwrap();
-    let old = home.join("old").join("axl");
-    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
-    if std::fs::hard_link(env!("CARGO_BIN_EXE_axl"), &old).is_err() {
-        std::fs::copy(env!("CARGO_BIN_EXE_axl"), &old).unwrap();
-    }
-    let out = Command::new(&old)
+    let bin = home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let link = bin.join("axl");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_axl"), &link).unwrap();
+    let out = Command::new(&link)
         .args(["install", "--harness", "codex"])
         .env_clear()
         .env("HOME", home)
-        .env("PATH", "/usr/bin:/bin")
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -255,7 +265,32 @@ fn install_codex_with_old_binary(home: &Path) -> PathBuf {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    assert_eq!(
+        Manifest::load(&dir).unwrap().axl.as_deref(),
+        Some(link.as_path())
+    );
+    link
+}
+
+/// Rewrites the Codex config to name `~/old/axl` where it names `link`, as an older axl's
+/// install left it: a refresh then has something to change. Returns the old path.
+fn age_config(home: &Path, link: &Path) -> PathBuf {
+    let old = home.join("old").join("axl");
+    let config = home.join(".codex/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains(&*link.to_string_lossy()), "{text}");
+    std::fs::write(
+        &config,
+        text.replace(&*link.to_string_lossy(), &old.to_string_lossy()),
+    )
+    .unwrap();
     old
+}
+
+/// Points `link` at `target`, as an upgrade or another install does.
+fn relink(link: &Path, target: &Path) {
+    std::fs::remove_file(link).unwrap();
+    std::os::unix::fs::symlink(target, link).unwrap();
 }
 
 /// Sets the manifest's `installed_by` (`None`: removes it, as a pre-stamp axl wrote it).
@@ -274,10 +309,11 @@ fn stamp(home: &Path, by: Option<&str>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_upgrade_underneath_refreshes_the_hooks_and_says_so() {
     let home = TempHome::new();
-    let old = install_codex_with_old_binary(home.path());
+    let link = install_codex_via_link(home.path());
+    let old = age_config(home.path(), &link);
     let config = home.path().join(".codex/config.toml");
-    // Homebrew replaced the binary: the manifest is from an older axl, the configs name the
-    // old path, and this hook runs as the new binary.
+    // Homebrew replaced the binary behind the link: the manifest is from an older axl and
+    // records the link, and this hook runs as the new binary the link now points at.
     stamp(home.path(), Some("0.0.1"));
     let h = home.path().to_path_buf();
     let (ctx, _) = blocking(move || session_start(&h, "{}", &[])).await;
@@ -287,11 +323,14 @@ async fn an_upgrade_underneath_refreshes_the_hooks_and_says_so() {
         )),
         "{ctx}"
     );
+    // The configs name the recorded link, never the file behind it.
     let text = std::fs::read_to_string(&config).unwrap();
-    assert!(text.contains(env!("CARGO_BIN_EXE_axl")), "{text}");
+    assert!(text.contains(&*link.to_string_lossy()), "{text}");
+    assert!(!text.contains(env!("CARGO_BIN_EXE_axl")), "{text}");
     assert!(!text.contains(&*old.to_string_lossy()), "{text}");
     let m = Manifest::load(&AxlDir::new(home.path())).unwrap();
     assert_eq!(m.installed_by.as_deref(), Some(VERSION));
+    assert_eq!(m.axl.as_deref(), Some(link.as_path()));
     // Done once: the next start finds the stamp current.
     let h = home.path().to_path_buf();
     let (ctx, _) = blocking(move || session_start(&h, "{}", &[])).await;
@@ -301,7 +340,8 @@ async fn an_upgrade_underneath_refreshes_the_hooks_and_says_so() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_manifest_without_a_stamp_is_refreshed_but_a_newer_one_is_not() {
     let home = TempHome::new();
-    let old = install_codex_with_old_binary(home.path());
+    let link = install_codex_via_link(home.path());
+    let old = age_config(home.path(), &link);
     let config = home.path().join(".codex/config.toml");
     // Written by a newer axl: an older hook never rewrites it backwards.
     stamp(home.path(), Some("999.0.0"));
@@ -325,7 +365,8 @@ async fn a_manifest_without_a_stamp_is_refreshed_but_a_newer_one_is_not() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_refresh_never_waits_for_a_slow_codex() {
     let home = TempHome::new();
-    install_codex_with_old_binary(home.path());
+    let link = install_codex_via_link(home.path());
+    age_config(home.path(), &link);
     stamp(home.path(), Some("0.0.1"));
     let fake = home.path().join("fakebin");
     common::fake_bin::fake_bin(
@@ -340,7 +381,7 @@ async fn the_refresh_never_waits_for_a_slow_codex() {
     assert!(took < Duration::from_secs(4), "{took:?}");
     assert!(!fake.join("codex-ran").exists(), "the hook ran codex");
     let config = std::fs::read_to_string(home.path().join(".codex/config.toml")).unwrap();
-    assert!(config.contains(env!("CARGO_BIN_EXE_axl")), "{config}");
+    assert!(config.contains(&*link.to_string_lossy()), "{config}");
     assert!(
         !config.contains("[[hooks.SubagentStart]]"),
         "kept the installed (no delegation) choice: {config}"
@@ -410,29 +451,70 @@ async fn a_fleet_run_hook_uses_only_its_own_run_session_on_the_run_server() {
     assert!(ctx.contains(&notice), "{ctx}");
 }
 
-/// A fleet run's hook never runs the `install --refresh` self-upgrade: it may be another
-/// `axl` than the one that installed the machine's harness configs.
+const SKIPPED: &str = "is not the installed one, so they were not refreshed. Run `axl install --refresh` with the installed axl.";
+
+/// A dev build or a copy (here: this build, while the installed `axl` is another file) never
+/// rewrites the configs to itself, and says why on stderr.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_fleet_run_hook_never_refreshes_the_installed_configs() {
+async fn a_binary_that_is_not_the_installed_one_never_refreshes() {
     let home = TempHome::new();
-    let old = install_codex_with_old_binary(home.path());
+    let link = install_codex_via_link(home.path());
+    relink(
+        &link,
+        &common::fake_bin::fake_script("#!/bin/sh\necho 'axl 0.0.1'\n"),
+    );
+    stamp(home.path(), Some("0.0.1"));
     let config = home.path().join(".codex/config.toml");
+    let before = std::fs::read_to_string(&config).unwrap();
+    let h = home.path().to_path_buf();
+    let (ctx, _, err) = blocking(move || session_start_err(&h, "{}", &[])).await;
+    assert!(!ctx.contains("Axle updated its hooks"), "{ctx}");
+    assert!(err.contains(SKIPPED), "{err}");
+    assert!(err.contains("written by axl 0.0.1"), "{err}");
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), before);
+    let m = Manifest::load(&AxlDir::new(home.path())).unwrap();
+    assert_eq!(m.installed_by.as_deref(), Some("0.0.1"));
+}
+
+/// A manifest from before the `axl` record: an unknown install method off PATH is not the
+/// installed one; the `axl` on PATH is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pathless_manifest_is_not_refreshed_by_an_unknown_binary() {
+    let home = TempHome::new();
+    let link = install_codex_via_link(home.path());
+    let path = AxlDir::new(home.path()).manifest_path();
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    v.as_object_mut().unwrap().remove("axl");
+    std::fs::write(&path, v.to_string()).unwrap();
     stamp(home.path(), Some("0.0.1"));
     let h = home.path().to_path_buf();
-    let (ctx, _) = blocking(move || {
-        session_start(
-            &h,
-            "{}",
-            &[
-                ("AXL_FLEET_RUN", "0193a1b2-run"),
-                ("AXL_SERVER_URL", "http://127.0.0.1:9"),
-            ],
-        )
-    })
-    .await;
+    let (ctx, _, err) = blocking(move || session_start_err(&h, "{}", &[])).await;
     assert!(!ctx.contains("Axle updated its hooks"), "{ctx}");
-    let text = std::fs::read_to_string(&config).unwrap();
-    assert!(text.contains(&*old.to_string_lossy()), "{text}");
+    assert!(err.contains(SKIPPED), "{err}");
+    let on_path = format!("{}:/usr/bin:/bin", link.parent().unwrap().display());
+    let h = home.path().to_path_buf();
+    let (ctx, _, err) = blocking(move || session_start_err(&h, "{}", &[("PATH", &on_path)])).await;
+    assert!(!err.contains(SKIPPED), "{err}");
+    // The refresh ran (the stamp is current); the configs already named the link on PATH.
+    let m = Manifest::load(&AxlDir::new(home.path())).unwrap();
+    assert_eq!(m.installed_by.as_deref(), Some(VERSION), "{ctx}");
+    assert_eq!(m.axl.as_deref(), Some(link.as_path()));
+}
+
+/// A fleet run's hooks never touch the node's harness configs, and say nothing about it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fleet_run_never_refreshes() {
+    let home = TempHome::new();
+    install_codex_via_link(home.path());
+    stamp(home.path(), Some("0.0.1"));
+    let config = home.path().join(".codex/config.toml");
+    let before = std::fs::read_to_string(&config).unwrap();
+    let h = home.path().to_path_buf();
+    let (ctx, _, err) =
+        blocking(move || session_start_err(&h, "{}", &[("AXL_FLEET_RUN", "run-1")])).await;
+    assert!(!ctx.contains("Axle updated its hooks"), "{ctx}");
+    assert!(!err.contains("not refreshed"), "{err}");
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), before);
     let m = Manifest::load(&AxlDir::new(home.path())).unwrap();
     assert_eq!(m.installed_by.as_deref(), Some("0.0.1"));
 }

@@ -262,8 +262,9 @@ fn server() -> Result<(reqwest::Client, String, String, crate::domain::SessionId
     let home = std::env::var_os("HOME")
         .map(std::path::PathBuf::from)
         .ok_or("no HOME")?;
-    let session = crate::hook::guard::find_any_session(&home).ok_or("no Axle session found")?;
     let env = crate::bridge::project::Env::from_process();
+    let session = crate::hook::guard::find_any_session(&home, &|k| env.get(k).map(str::to_string))
+        .ok_or("no Axle session found")?;
     let token = crate::client::read_token_for(
         env.get("AXL_TOKEN"),
         &crate::client::AxlDir::new(&home),

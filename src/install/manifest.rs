@@ -1,7 +1,7 @@
 //! What install changed, so uninstall can undo exactly that. Lives at `~/.axl/install-manifest.json`.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -61,6 +61,10 @@ pub struct Manifest {
     /// written before it existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_by: Option<String>,
+    /// The `axl` the harness configs run, as install wrote it. Only that file refreshes them
+    /// after an upgrade (`hook::upgrade`). Absent in manifests written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axl: Option<PathBuf>,
     pub entries: Vec<ManifestEntry>,
     /// Git guards, one per hook file. Absent in manifests written before step 3.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -75,6 +79,7 @@ impl Default for Manifest {
         Self {
             version: 1,
             installed_by: None,
+            axl: None,
             entries: Vec::new(),
             git_guards: Vec::new(),
             statusline: None,
@@ -124,6 +129,7 @@ impl Manifest {
         let stamped = Manifest {
             version: self.version,
             installed_by: Some(VERSION.to_string()),
+            axl: self.axl.clone(),
             entries: self.entries.clone(),
             git_guards: self.git_guards.clone(),
             statusline: self.statusline.clone(),
@@ -155,9 +161,10 @@ impl Manifest {
             .collect()
     }
 
-    /// True when the file on disk was written by another axl version (or before the stamp).
-    pub fn stale_stamp(&self) -> bool {
-        self.installed_by.as_deref() != Some(VERSION)
+    /// True when the file on disk was written by another axl version (or before the stamp),
+    /// or records another `axl` than `axl`.
+    pub fn stale_stamp(&self, axl: &Path) -> bool {
+        self.installed_by.as_deref() != Some(VERSION) || self.axl.as_deref() != Some(axl)
     }
 
     /// Drops every entry recorded for `harness`; returns how many there were.
@@ -185,5 +192,31 @@ impl Manifest {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn axl_path_round_trips_and_old_manifests_load() {
+        let home = std::env::temp_dir().join(format!("axl-manifest-{}", uuid::Uuid::now_v7()));
+        let dir = AxlDir::new(&home);
+        // Written before `axl` existed: loads with none.
+        dir.ensure().unwrap();
+        std::fs::write(dir.manifest_path(), r#"{"version":1,"entries":[]}"#).unwrap();
+        assert_eq!(Manifest::load(&dir).unwrap().axl, None);
+        let axl = Path::new("/opt/homebrew/bin/axl");
+        let m = Manifest {
+            axl: Some(axl.into()),
+            ..Manifest::default()
+        };
+        m.save(&dir).unwrap();
+        let back = Manifest::load(&dir).unwrap();
+        assert_eq!(back.axl.as_deref(), Some(axl));
+        assert!(!back.stale_stamp(axl));
+        assert!(back.stale_stamp(Path::new("/tmp/other/axl")));
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

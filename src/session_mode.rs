@@ -16,8 +16,14 @@
 //! A **fleet run** (`axl node`, plan `2026-12-21-fleets-2-run-queue-and-node.md` §9.4) is an
 //! agent session even under `codex exec`: [`fleet_run`] tells it by `AXL_FLEET_RUN`, or by the
 //! `axl-fleet` profile on the Codex command line.
+//!
+//! A run with an explicit server or token in its environment (`AXL_SERVER_URL`, `AXL_TOKEN`
+//! or `AXL_FLEET_RUN`) is pinned to that server ([`Pinned`]): its hooks accept only a session
+//! file on the same server, so an ancestor agent's session on another server is never used.
 
 use std::path::Path;
+
+use crate::bridge::session_file::SessionInfo;
 
 /// The opt-out variable.
 pub const SESSION_ENV: &str = "AXL_SESSION";
@@ -39,6 +45,65 @@ pub fn off_by_env(value: Option<&str>) -> bool {
             "off" | "0" | "false" | "no"
         )
     })
+}
+
+/// What a run with explicit Axle environment accepts as its session: `AXL_SERVER_URL`, else
+/// the selected server, as the bridge resolves it; in a fleet run, only its own run's file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pinned {
+    /// `None` in a fleet run without `AXL_SERVER_URL`: then no session file is accepted.
+    pub server_url: Option<String>,
+    /// `AXL_FLEET_RUN`: the run's id.
+    pub fleet_run: Option<String>,
+}
+
+impl Pinned {
+    /// `None` unless `AXL_SERVER_URL`, `AXL_TOKEN` or `AXL_FLEET_RUN` is set (not blank).
+    pub fn from_env(env: &dyn Fn(&str) -> Option<String>, home: &Path) -> Option<Self> {
+        let set = |k: &str| {
+            env(k)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let url = set("AXL_SERVER_URL");
+        let fleet_run = set(crate::shared::fleet::RUN_ENV);
+        if url.is_none() && fleet_run.is_none() && set("AXL_TOKEN").is_none() {
+            return None;
+        }
+        let server_url = if fleet_run.is_some() {
+            url.map(|u| u.trim_end_matches('/').to_string())
+        } else {
+            let dir = crate::client::AxlDir::new(home);
+            Some(crate::client::resolve_server_url_with_warning(url.as_deref(), &dir).0)
+        };
+        Some(Self {
+            server_url,
+            fleet_run,
+        })
+    }
+
+    /// `info` when its session is on this server, else `None`. A fleet run takes only its own
+    /// run's file, and its server from `AXL_SERVER_URL` whatever the file says.
+    pub fn accept(&self, mut info: SessionInfo) -> Option<SessionInfo> {
+        let server = self.server_url.as_deref()?;
+        if let Some(run) = &self.fleet_run {
+            if info.fleet_run.as_deref() != Some(run.as_str()) {
+                return None;
+            }
+            info.server_url = server.to_string();
+            return Some(info);
+        }
+        let trim = |u: &str| u.trim().trim_end_matches('/').to_string();
+        (trim(&info.server_url) == trim(server)).then_some(info)
+    }
+}
+
+/// `info`, unless `pinned` names another server.
+pub fn accept(pinned: Option<&Pinned>, info: SessionInfo) -> Option<SessionInfo> {
+    match pinned {
+        Some(p) => p.accept(info),
+        None => Some(info),
+    }
 }
 
 /// Codex options that take a value as the next argument, before the subcommand.
@@ -265,6 +330,61 @@ mod tests {
 
     fn argv(s: &[&str]) -> Vec<String> {
         s.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn pinned_accepts_only_its_server() {
+        let home = std::env::temp_dir().join(format!("axl-pinned-{}", uuid::Uuid::now_v7()));
+        let info = |url: &str| -> SessionInfo {
+            serde_json::from_value(serde_json::json!({
+                "session_id": crate::domain::SessionId::new(),
+                "project_key": "github.com/acme/x",
+                "server_url": url,
+                "harness": "claude-code",
+            }))
+            .unwrap()
+        };
+        let none = |_: &str| None;
+        assert_eq!(Pinned::from_env(&none, &home), None);
+        assert!(accept(None, info("http://a:1")).is_some());
+        let env = |k: &str| (k == "AXL_SERVER_URL").then(|| "http://b:2/".to_string());
+        let p = Pinned::from_env(&env, &home).unwrap();
+        assert_eq!(p.server_url.as_deref(), Some("http://b:2"));
+        assert!(p.accept(info("http://b:2/")).is_some());
+        assert!(p.accept(info("http://a:1")).is_none());
+        // A token alone pins to the configured (here the default) server.
+        let default = crate::client::resolve_server_url_with_warning(
+            None,
+            &crate::client::AxlDir::new(&home),
+        )
+        .0;
+        let env = |q: &str| (q == "AXL_TOKEN").then(|| "x".to_string());
+        assert_eq!(
+            Pinned::from_env(&env, &home).unwrap().server_url,
+            Some(default)
+        );
+        // A fleet run takes only its own run's file, on `AXL_SERVER_URL`.
+        let fleet = |q: &str| match q {
+            crate::shared::fleet::RUN_ENV => Some("run-1".to_string()),
+            "AXL_SERVER_URL" => Some("http://b:2".to_string()),
+            _ => None,
+        };
+        let p = Pinned::from_env(&fleet, &home).unwrap();
+        assert!(p.accept(info("http://b:2")).is_none(), "not the run's file");
+        let mut own = info("http://elsewhere:1");
+        own.fleet_run = Some("run-1".into());
+        assert_eq!(p.accept(own).unwrap().server_url, "http://b:2");
+        let no_url = |q: &str| (q == crate::shared::fleet::RUN_ENV).then(|| "run-1".to_string());
+        let mut own = info("http://b:2");
+        own.fleet_run = Some("run-1".into());
+        assert!(
+            Pinned::from_env(&no_url, &home)
+                .unwrap()
+                .accept(own)
+                .is_none()
+        );
+        let blank = |_: &str| Some(" ".to_string());
+        assert_eq!(Pinned::from_env(&blank, &home), None);
     }
 
     #[test]

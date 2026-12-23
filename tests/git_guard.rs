@@ -436,6 +436,7 @@ async fn warns_on_another_sessions_reservation_and_is_silent_otherwise() {
         .to_string(),
     )
     .unwrap();
+    common::bridge_config(&t.home(), &server);
     let my_task = hold(&state, mine, "my own store work", &["src/store/**"]).await;
     let their_task = hold(
         &state,
@@ -514,6 +515,7 @@ async fn warns_to_work_in_parallel_when_only_paths_overlap_a_branch() {
         .to_string(),
     )
     .unwrap();
+    common::bridge_config(&t.home(), &server);
     let their_task = hold(&state, other, "store refactor", &["src/store/*.rs"]).await;
     let them = axle::service::identity::IdentityService::load(&*state.store, other)
         .await
@@ -582,6 +584,7 @@ async fn warns_when_committing_to_main_while_holding_a_task() {
         .to_string(),
     )
     .unwrap();
+    common::bridge_config(&t.home(), &server);
     let envs = [("AXL_TOKEN", token.as_str()), ("AXL_HOST", "mac")];
 
     // On main, holding nothing: silent.
@@ -678,6 +681,7 @@ fn as_session(t: &Temp, server: &str, session: SessionId) {
         .to_string(),
     )
     .unwrap();
+    common::bridge_config(&t.home(), server);
 }
 
 /// A task `owner` holds with PR #7 on branch `fix-me`, and its follow-up `fixer` holds.

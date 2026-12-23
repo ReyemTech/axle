@@ -22,17 +22,21 @@ pub fn axl_path(current_exe: &Path, path_env: Option<&OsStr>) -> PathBuf {
     cellar_to_prefix(&chosen).unwrap_or(chosen)
 }
 
-fn same_file_on_path(current_exe: &Path, path_env: Option<&OsStr>) -> Option<PathBuf> {
-    let want = std::fs::metadata(current_exe).ok()?;
-    let key = (want.dev(), want.ino());
+/// Whether `a` and `b` are the same file (dev and inode), following symlinks. `false` when
+/// either cannot be read.
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(x), Ok(y)) => (x.dev(), x.ino()) == (y.dev(), y.ino()),
+        _ => false,
+    }
+}
+
+/// The first `axl` on PATH that is the same file as `current_exe`.
+pub fn same_file_on_path(current_exe: &Path, path_env: Option<&OsStr>) -> Option<PathBuf> {
     std::env::split_paths(path_env?)
         .filter(|d| d.is_absolute())
         .map(|d| d.join("axl"))
-        .find(|cand| {
-            std::fs::metadata(cand)
-                .map(|m| (m.dev(), m.ino()) == key)
-                .unwrap_or(false)
-        })
+        .find(|cand| same_file(cand, current_exe))
 }
 
 fn cellar_to_prefix(path: &Path) -> Option<PathBuf> {

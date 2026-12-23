@@ -3,24 +3,19 @@
 [[spec]]
 name = "non-installed-binary-never-refreshes"
 run = "cargo nextest run --test client -E 'test(/^hook_upgrade::a_binary_that_is_not_the_installed_one/)'"
-expect = "fail"
 
 [[spec]]
 name = "installed-symlink-still-refreshes"
 run = "cargo nextest run --test client -E 'test(/^hook_upgrade::an_upgrade_underneath/)'"
-expect = "fail"
 
 [[spec]]
 name = "fleet-run-never-refreshes"
 run = "cargo nextest run --test client -E 'test(/^hook_upgrade::a_fleet_run_never_refreshes/)'"
-expect = "fail"
 
 [[spec]]
 name = "explicit-server-ignores-ancestor"
 run = "cargo nextest run --test client -E 'test(/^hook::explicit_server_ignores/)'"
-expect = "fail"
 
 [[spec]]
 name = "bridge-switch-unaffected"
 run = "cargo nextest run --lib -E 'test(/^bridge::reexec::/)'"
-expect = "fail"

@@ -81,6 +81,10 @@ Code session starts its own bridge, which:
   is unreachable or there is no token;
 - writes `~/.axl/sessions/<claude-pid>.json` so the hooks can find the session.
 
+The `env` above reaches the bridge only. If you export `AXL_SERVER_URL` or `AXL_TOKEN` in the
+shell that starts Claude Code, the hooks see it too, and they then use the session file only
+when it is on the server that variable resolves.
+
 Check it from Claude Code with `/mcp`, or ask the model to call `whoami`.
 
 ### Hooks

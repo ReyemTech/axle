@@ -4,7 +4,9 @@
 //!   installer replaced the binary underneath), so the hook runs `axl install --refresh` in
 //!   process: this binary is the new one. When a harness config changed, the agent is told
 //!   to ask the user to restart the session. A manifest written by a newer axl is left alone,
-//!   so a stale binary never rewrites configs backwards.
+//!   so a stale binary never rewrites configs backwards. Only the installed axl refreshes
+//!   (`installed_here`); any other axl (a dev build, a copy) leaves the configs alone and
+//!   says so on stderr. A fleet run never refreshes.
 //! - **Outdated**: this axl is older than the session's server (`X-Axl-Server-Version`) or
 //!   than the latest release (`latest_release`, cached a day). The agent is told to ask the
 //!   user, and to run only `axl upgrade --yes`, only after a yes.
@@ -13,6 +15,7 @@
 //! session file). Without a session file, only a fresh start shows them.
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use crate::bridge::session_file::{self, SessionInfo};
@@ -70,12 +73,9 @@ pub fn outdated_target(
         .map(|(_, raw)| raw.trim().trim_start_matches('v').to_string())
 }
 
-/// Whether the manifest under `home` was written by an axl older than this one (or before
-/// `installed_by` existed) and records a harness: then a refresh is due.
-pub fn refresh_due(home: &Path) -> bool {
-    let Ok(m) = crate::install::Manifest::load(&crate::client::AxlDir::new(home)) else {
-        return false;
-    };
+/// Whether the manifest was written by an axl older than this one (or before `installed_by`
+/// existed) and records a harness: then a refresh is due.
+fn due(m: &crate::install::Manifest) -> bool {
     if m.harnesses().is_empty() {
         return false;
     }
@@ -97,15 +97,70 @@ impl crate::cli::Prompt for NoPrompt {
     }
 }
 
-/// Runs `axl install --refresh` in process when it is due: whether a harness config changed.
-/// Every failure is `false`.
-pub fn refresh_after_upgrade(home: &Path, path_env: Option<std::ffi::OsString>) -> bool {
-    if !refresh_due(home) {
-        return false;
+/// What the refresh did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refresh {
+    /// A harness config changed.
+    Changed,
+    /// Not due, nothing changed, or it failed.
+    Unchanged,
+    /// Due, but this axl is not the installed one: the stderr line saying so.
+    Skipped(String),
+}
+
+/// The stderr line when this axl (`exe`) is not the installed one.
+pub fn skipped_text(by: Option<&str>, exe: &Path) -> String {
+    let by = by.map_or_else(|| "an older axl".to_string(), |b| format!("axl {b}"));
+    format!(
+        "harness configs were written by {by}; this axl {VERSION} ({}) is not the installed \
+         one, so they were not refreshed. Run `axl install --refresh` with the installed axl.",
+        exe.display()
+    )
+}
+
+/// The installed axl's path when `exe` is it: the same file (dev and inode, through symlinks,
+/// so a `brew upgrade` behind `/opt/homebrew/bin/axl` still counts) as the `axl` the manifest
+/// records, which the refresh keeps writing. A manifest from before that record: `exe`, when
+/// it is a known install method or the `axl` on PATH. `None`: not the installed axl.
+fn installed_here(
+    m: &crate::install::Manifest,
+    exe: &Path,
+    home: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Option<PathBuf> {
+    if let Some(axl) = m.axl.as_deref() {
+        // A recorded axl that is gone authorizes nothing.
+        return crate::install::paths::same_file(axl, exe).then(|| axl.to_path_buf());
+    }
+    let canonical = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
+    let known = crate::cli::upgrade::detect(&canonical, home, env)
+        != crate::cli::upgrade::InstallMethod::Unknown;
+    let on_path =
+        crate::install::paths::same_file_on_path(exe, env("PATH").as_deref().map(OsStr::new));
+    (known || on_path.is_some()).then(|| exe.to_path_buf())
+}
+
+/// Runs `axl install --refresh` in process when it is due and this axl is the installed one.
+/// `env` reads `PATH`, `CARGO_HOME`, `XDG_CONFIG_HOME` and `AXL_FLEET_RUN`. Every failure is
+/// `Unchanged`.
+pub fn refresh_after_upgrade(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Refresh {
+    // A fleet run's binary and HOME are the node's, not the user's install.
+    if crate::session_mode::fleet_run(env(crate::shared::fleet::RUN_ENV).as_deref(), None) {
+        return Refresh::Unchanged;
+    }
+    let Ok(m) = crate::install::Manifest::load(&crate::client::AxlDir::new(home)) else {
+        return Refresh::Unchanged;
+    };
+    if !due(&m) {
+        return Refresh::Unchanged;
     }
     let Ok(exe) = std::env::current_exe() else {
-        return false;
+        return Refresh::Unchanged;
     };
+    let Some(axl) = installed_here(&m, &exe, home, env) else {
+        return Refresh::Skipped(skipped_text(m.installed_by.as_deref(), &exe));
+    };
+    let path_env = env("PATH").map(std::ffi::OsString::from);
     let service_home = home.to_path_buf();
     let service = move || -> Result<Box<dyn crate::daemon::ServiceControl>, crate::daemon::NoServiceManager> {
         Err(crate::daemon::NoServiceManager {
@@ -117,7 +172,7 @@ pub fn refresh_after_upgrade(home: &Path, path_env: Option<std::ffi::OsString>) 
     let mut env = crate::cli::InstallEnv {
         home: home.to_path_buf(),
         path_env,
-        current_exe: exe,
+        current_exe: axl,
         interactive: false,
         prompt: &NoPrompt,
         out: &mut out,
@@ -127,7 +182,13 @@ pub fn refresh_after_upgrade(home: &Path, path_env: Option<std::ffi::OsString>) 
     };
     // No `codex --version` probe: it can take seconds, and the hook has fewer. Codex keeps
     // the delegation hooks its config has. Every write is atomic (temp file and rename).
-    crate::cli::install::refresh_with(&mut env, false, false).is_ok_and(|r| !r.changed().is_empty())
+    if crate::cli::install::refresh_with(&mut env, false, false)
+        .is_ok_and(|r| !r.changed().is_empty())
+    {
+        Refresh::Changed
+    } else {
+        Refresh::Unchanged
+    }
 }
 
 /// The server's advertised version, from `GET <server>/healthz`; `None` on any failure.
