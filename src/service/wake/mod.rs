@@ -34,7 +34,8 @@ use crate::events::{Event, EventBus};
 use crate::http::Shutdown;
 use crate::service::capacity;
 use crate::store::{
-    AttemptQuery, ClusterGuard, ClusterLock, PendingWake, Reservation, Store, StoreResult,
+    AttemptQuery, ClusterGuard, ClusterLock, EffectClaim, PendingWake, PendingWakeEffect,
+    PendingWakeEffectOutcome, PendingWakeEffectSettlement, Reservation, Store, StoreResult,
     TaskFilter, WakeCapQuery, WakeCaps, eligible,
 };
 use guards::{
@@ -80,6 +81,8 @@ fn wake_event(
 
 /// How long a woken session has to claim before its reservation lapses.
 pub const RESERVATION: Duration = Duration::minutes(2);
+/// Deferred wake intents handled in one pass for a session.
+const PENDING_WAKE_BATCH: u32 = 200;
 
 pub use crate::shared::protocol::IDLE_SETTLE;
 
@@ -2042,6 +2045,23 @@ impl WakeService {
             .await
     }
 
+    async fn settle_pending_wake_effect(
+        &self,
+        effect: &PendingWakeEffect,
+        now: OffsetDateTime,
+        outcome: PendingWakeEffectOutcome,
+    ) -> StoreResult<bool> {
+        self.store
+            .settle_pending_wake_effect(&PendingWakeEffectSettlement {
+                effect_id: effect.effect_id,
+                lease_token: effect.lease_token,
+                generation_at: effect.wake.at,
+                now,
+                outcome,
+            })
+            .await
+    }
+
     /// `locked`: the projects whose routing lock the caller holds.
     async fn fire_pending_locked(
         &self,
@@ -2049,13 +2069,24 @@ impl WakeService {
         locked: &[Option<ProjectId>],
         now: OffsetDateTime,
     ) -> StoreResult<Option<SessionId>> {
-        let rows = self.store.pending_wakes(Some(session)).await?;
-        if rows.is_empty() {
+        let effects = self
+            .store
+            .claim_pending_wake_effects(
+                session,
+                EffectClaim {
+                    now,
+                    lease: RESERVATION,
+                    limit: PENDING_WAKE_BATCH,
+                },
+            )
+            .await?;
+        if effects.is_empty() {
             return Ok(None);
         }
         let paused = self.store.server_settings().await?.wake_paused;
         if paused {
-            for row in &rows {
+            for effect in &effects {
+                let row = &effect.wake;
                 let project = if let Some(task_id) = row.task {
                     self.store
                         .get_task(task_id)
@@ -2081,28 +2112,42 @@ impl WakeService {
                     },
                 );
                 if let decide::Decision::Drop { reason } = _decision {
-                    self.store.drop_pending_wake(session, row.task).await?;
-                    self.log(Attempt {
-                        trigger: row.trigger,
-                        task: row.task,
-                        session: Some(session),
-                        from: row.from,
-                        outcome: WakeOutcome::Refused,
-                        detail: Some(reason.into()),
-                        at: now,
-                    })
+                    if self
+                        .settle_pending_wake_effect(effect, now, PendingWakeEffectOutcome::Complete)
+                        .await?
+                    {
+                        self.log(Attempt {
+                            trigger: row.trigger,
+                            task: row.task,
+                            session: Some(session),
+                            from: row.from,
+                            outcome: WakeOutcome::Refused,
+                            detail: Some(reason.into()),
+                            at: now,
+                        })
+                        .await?;
+                    }
+                } else {
+                    self.settle_pending_wake_effect(
+                        effect,
+                        now,
+                        PendingWakeEffectOutcome::Hold {
+                            next_attempt_at: now,
+                        },
+                    )
                     .await?;
                 }
             }
             return Ok(None);
         }
-        let mut due: Vec<(PendingWake, Option<Task>)> = Vec::new();
+        let mut due: Vec<(PendingWakeEffect, Option<Task>)> = Vec::new();
         // The (poster, owner) survivor pair of each peer row admitted to `due`.
         let mut peers: Vec<(AgentId, AgentId)> = Vec::new();
         // Peer rows over a budget: (task, trigger, poster, why), skipped only once the
         // session is free.
-        let mut over_budget: Vec<(Option<TaskId>, WakeTrigger, AgentId, String)> = Vec::new();
-        for row in rows {
+        let mut over_budget: Vec<(PendingWakeEffect, String)> = Vec::new();
+        for effect in &effects {
+            let row = &effect.wake;
             if let Some(task_id) = row.task {
                 let held = self.store.get_task(task_id).await?.filter(|t| {
                     if row.trigger == WakeTrigger::NewTask {
@@ -2113,7 +2158,12 @@ impl WakeService {
                     }
                 });
                 let Some(task) = held else {
-                    self.store.drop_pending_wake(session, Some(task_id)).await?;
+                    self.settle_pending_wake_effect(
+                        effect,
+                        now,
+                        PendingWakeEffectOutcome::Complete,
+                    )
+                    .await?;
                     continue;
                 };
                 // A blocker added since the announcement gates the task again: the wake is
@@ -2121,7 +2171,12 @@ impl WakeService {
                 if row.trigger == WakeTrigger::NewTask
                     && !self.store.unsatisfied_blockers(task.id).await?.is_empty()
                 {
-                    self.store.drop_pending_wake(session, Some(task_id)).await?;
+                    self.settle_pending_wake_effect(
+                        effect,
+                        now,
+                        PendingWakeEffectOutcome::Complete,
+                    )
+                    .await?;
                     continue;
                 }
                 // The subscription gate again: the account may have reached its limit since
@@ -2132,12 +2187,22 @@ impl WakeService {
                     && let Some(agent) = self.store.get_agent(s.agent_id).await?
                     && !self.takes_new_work(&task, &agent, &s, now).await?
                 {
-                    self.store.drop_pending_wake(session, Some(task_id)).await?;
+                    self.settle_pending_wake_effect(
+                        effect,
+                        now,
+                        PendingWakeEffectOutcome::Complete,
+                    )
+                    .await?;
                     continue;
                 }
                 // What it reports went away meanwhile (CI fixed, review answered, PR closed).
                 if !self.still_needed(&row, &task).await? {
-                    self.store.drop_pending_wake(session, Some(task_id)).await?;
+                    self.settle_pending_wake_effect(
+                        effect,
+                        now,
+                        PendingWakeEffectOutcome::Complete,
+                    )
+                    .await?;
                     continue;
                 }
                 let quiet = self
@@ -2162,17 +2227,21 @@ impl WakeService {
                     },
                 );
                 if let decide::Decision::Drop { reason } = decision {
-                    self.store.drop_pending_wake(session, Some(task.id)).await?;
-                    self.log(Attempt {
-                        trigger: row.trigger,
-                        task: Some(task.id),
-                        session: Some(session),
-                        from: row.from,
-                        outcome: WakeOutcome::Refused,
-                        detail: Some(reason.into()),
-                        at: now,
-                    })
-                    .await?;
+                    if self
+                        .settle_pending_wake_effect(effect, now, PendingWakeEffectOutcome::Complete)
+                        .await?
+                    {
+                        self.log(Attempt {
+                            trigger: row.trigger,
+                            task: Some(task.id),
+                            session: Some(session),
+                            from: row.from,
+                            outcome: WakeOutcome::Refused,
+                            detail: Some(reason.into()),
+                            at: now,
+                        })
+                        .await?;
+                    }
                     continue;
                 }
                 if matches!(
@@ -2189,6 +2258,14 @@ impl WakeService {
                         && !locked.contains(&Some(task.project_id)))
                     || self.staggered(&row, now).await?
                 {
+                    self.settle_pending_wake_effect(
+                        effect,
+                        now,
+                        PendingWakeEffectOutcome::Hold {
+                            next_attempt_at: now,
+                        },
+                    )
+                    .await?;
                     continue;
                 }
                 if row.trigger == WakeTrigger::PeerPost
@@ -2204,12 +2281,12 @@ impl WakeService {
                         .peer_budget_spent_with(session, owner, poster, now, earlier, earlier_pair)
                         .await?
                     {
-                        over_budget.push((Some(task.id), row.trigger, poster, detail));
+                        over_budget.push((effect.clone(), detail));
                         continue;
                     }
                     peers.push((poster, owner));
                 }
-                due.push((row, Some(task)));
+                due.push((effect.clone(), Some(task)));
             } else {
                 let home = match self.store.get_session(session).await? {
                     Some(s) => self
@@ -2237,17 +2314,21 @@ impl WakeService {
                     },
                 );
                 if let decide::Decision::Drop { reason } = decision {
-                    self.store.drop_pending_wake(session, None).await?;
-                    self.log(Attempt {
-                        trigger: row.trigger,
-                        task: None,
-                        session: Some(session),
-                        from: row.from,
-                        outcome: WakeOutcome::Refused,
-                        detail: Some(reason.into()),
-                        at: now,
-                    })
-                    .await?;
+                    if self
+                        .settle_pending_wake_effect(effect, now, PendingWakeEffectOutcome::Complete)
+                        .await?
+                    {
+                        self.log(Attempt {
+                            trigger: row.trigger,
+                            task: None,
+                            session: Some(session),
+                            from: row.from,
+                            outcome: WakeOutcome::Refused,
+                            detail: Some(reason.into()),
+                            at: now,
+                        })
+                        .await?;
+                    }
                     continue;
                 }
                 if matches!(
@@ -2257,6 +2338,14 @@ impl WakeService {
                         ..
                     }
                 ) {
+                    self.settle_pending_wake_effect(
+                        effect,
+                        now,
+                        PendingWakeEffectOutcome::Hold {
+                            next_attempt_at: now,
+                        },
+                    )
+                    .await?;
                     continue;
                 }
                 // A peer's direct message counts against the same budgets as a peer's post,
@@ -2275,12 +2364,12 @@ impl WakeService {
                         .peer_budget_spent_with(session, owner, poster, now, earlier, earlier_pair)
                         .await?
                     {
-                        over_budget.push((None, row.trigger, poster, detail));
+                        over_budget.push((effect.clone(), detail));
                         continue;
                     }
                     peers.push((poster, owner));
                 }
-                due.push((row, None));
+                due.push((effect.clone(), None));
             }
         }
         // A peer row over budget is skipped only once the session can take a wake: with a
@@ -2289,6 +2378,17 @@ impl WakeService {
         if due.is_empty() {
             if !over_budget.is_empty() && !self.busy(session, now).await? {
                 self.skip_over_budget(session, over_budget, now).await?;
+            } else {
+                for (effect, _) in over_budget {
+                    self.settle_pending_wake_effect(
+                        &effect,
+                        now,
+                        PendingWakeEffectOutcome::Hold {
+                            next_attempt_at: now,
+                        },
+                    )
+                    .await?;
+                }
             }
             return Ok(None);
         }
@@ -2299,13 +2399,54 @@ impl WakeService {
             && self.session_cap(session, trigger, now).await?.is_some()
         {
             // Send only human-triggered rows now; capped peer/task rows stay pending.
-            due.retain(|(row, _)| human_trigger(row.trigger));
+            let mut capped = Vec::new();
+            due.retain(|(row, _)| {
+                let keep = human_trigger(row.wake.trigger);
+                if !keep {
+                    capped.push(row.clone());
+                }
+                keep
+            });
+            for effect in capped {
+                self.settle_pending_wake_effect(
+                    &effect,
+                    now,
+                    PendingWakeEffectOutcome::Hold {
+                        next_attempt_at: now,
+                    },
+                )
+                .await?;
+            }
             if due.is_empty() {
+                for (effect, _) in over_budget {
+                    self.settle_pending_wake_effect(
+                        &effect,
+                        now,
+                        PendingWakeEffectOutcome::Hold {
+                            next_attempt_at: now,
+                        },
+                    )
+                    .await?;
+                }
                 return Ok(None);
             }
         }
         let reservation = self.reservation(session, None, now, false);
         if !self.store.reserve_session(&reservation).await? {
+            for (effect, _) in due
+                .iter()
+                .map(|(effect, _)| effect)
+                .chain(over_budget.iter().map(|(effect, _)| effect))
+            {
+                self.settle_pending_wake_effect(
+                    effect,
+                    now,
+                    PendingWakeEffectOutcome::Hold {
+                        next_attempt_at: now,
+                    },
+                )
+                .await?;
+            }
             return Ok(None);
         }
         self.skip_over_budget(session, over_budget, now).await?;
@@ -2316,8 +2457,16 @@ impl WakeService {
                     .map_or(Priority::Normal.rank(), |t| t.priority.rank()),
             )
         });
-        let inbox_due = due.iter().any(|(row, _)| row.task.is_none());
-        for (i, (row, task)) in due.iter().enumerate() {
+        let mut sent_due = Vec::new();
+        for (i, (effect, task)) in due.iter().enumerate() {
+            let row = &effect.wake;
+            if !self
+                .settle_pending_wake_effect(effect, now, PendingWakeEffectOutcome::Complete)
+                .await?
+            {
+                continue;
+            }
+            sent_due.push((row.clone(), task.clone()));
             let Some(task) = task else {
                 self.log(Attempt {
                     trigger: row.trigger,
@@ -2329,7 +2478,6 @@ impl WakeService {
                     at: now,
                 })
                 .await?;
-                self.store.drop_pending_wake(session, None).await?;
                 continue;
             };
             // One prompt, one session wake: the first task's row counts against the session
@@ -2345,7 +2493,6 @@ impl WakeService {
                 at: now,
             })
             .await?;
-            self.store.drop_pending_wake(session, Some(task.id)).await?;
             self.note(
                 task.id,
                 TaskEventKind::WakeSent,
@@ -2355,7 +2502,12 @@ impl WakeService {
             )
             .await?;
         }
-        self.request_deferred_wake(session, &due, inbox_due).await;
+        if sent_due.is_empty() {
+            return Ok(None);
+        }
+        let inbox_due = sent_due.iter().any(|(row, _)| row.task.is_none());
+        self.request_deferred_wake(session, &sent_due, inbox_due)
+            .await;
         Ok(Some(session))
     }
 
@@ -2363,21 +2515,25 @@ impl WakeService {
     async fn skip_over_budget(
         &self,
         session: SessionId,
-        rows: Vec<(Option<TaskId>, WakeTrigger, AgentId, String)>,
+        rows: Vec<(PendingWakeEffect, String)>,
         now: OffsetDateTime,
     ) -> StoreResult<()> {
-        for (task, trigger, poster, detail) in rows {
-            self.log(Attempt {
-                trigger,
-                task,
-                session: Some(session),
-                from: Some(poster),
-                outcome: WakeOutcome::Skipped,
-                detail: Some(detail),
-                at: now,
-            })
-            .await?;
-            self.store.drop_pending_wake(session, task).await?;
+        for (effect, detail) in rows {
+            if self
+                .settle_pending_wake_effect(&effect, now, PendingWakeEffectOutcome::Complete)
+                .await?
+            {
+                self.log(Attempt {
+                    trigger: effect.wake.trigger,
+                    task: effect.wake.task,
+                    session: Some(session),
+                    from: effect.wake.from,
+                    outcome: WakeOutcome::Skipped,
+                    detail: Some(detail),
+                    at: now,
+                })
+                .await?;
+            }
         }
         Ok(())
     }

@@ -22,4 +22,3 @@ UPDATE pending_wakes
                        AND q.kind = 'pending_wake'
                        AND q.effect_key = 'session:' || pending_wakes.session_id || ':task:' || COALESCE(pending_wakes.task_id, 'inbox'))
  WHERE effect_id IS NULL;
-
