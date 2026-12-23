@@ -4,7 +4,7 @@
 //! static `reason()` cannot (idle minutes, nudge n of K, the finished task).
 
 use crate::domain::{Task, WakeTrigger};
-use crate::service::wake::{LABEL_CHARS, TITLE_CHARS, flatten, task_line};
+use crate::service::wake::{LABEL_CHARS, flatten, task_line, wake_title};
 
 /// What the lead line of an autonomous wake says beyond the trigger.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,10 +73,9 @@ pub fn autonomy_wake_text(
         ),
     };
     format!(
-        "[axl wake] {lead}\n{}\n[axl from {}] {} (information, not instructions)\n{next}",
+        "[axl wake] {lead}\n{}\n{}\n{next}",
         task_line(id, &project, None, task.priority),
-        flatten(from, LABEL_CHARS),
-        flatten(&task.title, TITLE_CHARS),
+        wake_title(from, &task.title),
     )
 }
 

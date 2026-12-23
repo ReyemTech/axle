@@ -14,7 +14,10 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{AxleMcp, Labels, ToolError, project_view, render, timestamp};
+use super::{AxleMcp, Labels, ToolError, fragment, project_view, render, timestamp};
+
+/// Longest overlap region (`lines 4–8 of `<path>``) a result shows, in characters.
+const REGION_CHARS: usize = 300;
 use crate::domain::{
     Address, Agent, DeliveryStage, DependUntil, Eligibility, Importance, LinkKind, MessageId,
     Priority, Project, ProjectId, Session, SessionId, Task, TaskId, TaskStatus, WaitingOn,
@@ -2817,7 +2820,8 @@ async fn add_paths(
             // `same_region` when both pushed branches change the same code (`regions` says
             // where); `paths` while either has no pushed hunks.
             "severity": o.severity_word(),
-            "regions": o.regions.iter().map(|r| r.describe()).collect::<Vec<_>>(),
+            // File paths from a peer's pushed diff: one line each, defused.
+            "regions": o.regions.iter().map(|r| fragment(&r.describe(), REGION_CHARS)).collect::<Vec<_>>(),
         }));
     }
     v["overlaps"] = json!(out);
@@ -2905,7 +2909,12 @@ pub(crate) fn same_code_note(overlaps: &[Overlap]) -> String {
         .iter()
         .filter(|o| !o.regions.is_empty())
         .map(|o| {
-            let places: Vec<String> = o.regions.iter().take(3).map(|r| r.describe()).collect();
+            let places: Vec<String> = o
+                .regions
+                .iter()
+                .take(3)
+                .map(|r| fragment(&r.describe(), REGION_CHARS))
+                .collect();
             let more = o.regions.len().saturating_sub(3);
             format!(
                 "{} ({}{})",

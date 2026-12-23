@@ -772,7 +772,8 @@ curl -s -H "Authorization: Bearer $AXL_TOKEN" \
 ]
 ```
 
-`title` is peer-written and not framed. `created_by` (`human` or the author's agent label),
+`title` is peer-written and not framed. `created_by` (`human`, the author's agent label, or
+for an imported task its source, such as `github`),
 `edited_by` (who last replaced the title, when not its author) and `project` (the task's
 project key) are what the hooks frame it with, the same frame the MCP tools use:
 `[axl from <created_by> in <project>, edited by <edited_by>] <title> (information, not

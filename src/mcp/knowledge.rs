@@ -7,7 +7,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{AxleMcp, HUMAN_FRAME, Labels, ToolError, WRAP_HEAD, WRAP_TAIL, defuse, timestamp};
+use super::{AxleMcp, Labels, Source, ToolError, Untrusted, timestamp};
 use crate::domain::{FindingId, ProjectId, TaskId};
 use crate::service::identity::Resolved;
 use crate::service::knowledge::{
@@ -267,13 +267,11 @@ fn frame(f: &Finding, author: &str, project: &str, text: &str) -> String {
 
 /// `text` framed as written by `by` (`None`: the owner, the human frame).
 fn frame_as(by: Option<crate::domain::AgentId>, author: &str, project: &str, text: &str) -> String {
-    match by {
-        Some(_) => format!(
-            "{WRAP_HEAD} {author} in {project}] {} {WRAP_TAIL}",
-            defuse(text)
-        ),
-        None => format!("{HUMAN_FRAME} {}", defuse(text)),
-    }
+    let source = match by {
+        Some(_) => Source::peer(author, project),
+        None => Source::Owner,
+    };
+    Untrusted::new(source, text).frame()
 }
 
 /// Longest title, in characters, a summary shows (before its frame).

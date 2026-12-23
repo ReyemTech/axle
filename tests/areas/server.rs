@@ -75,5 +75,7 @@ mod supervise;
 mod task_fit;
 #[path = "../task_priority.rs"]
 mod task_priority;
+#[path = "../untrusted_frames.rs"]
+mod untrusted_frames;
 #[path = "../untrusted_inputs.rs"]
 mod untrusted_inputs;
