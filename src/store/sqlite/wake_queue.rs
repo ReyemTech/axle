@@ -759,7 +759,7 @@ impl SqliteStore {
                 "effect lease and claim limit must be positive".into(),
             ));
         }
-        let scope = self.db.scope();
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         sqlx::query(
             "UPDATE effects_queue SET state='dead',lease_token=NULL,lease_until=NULL,updated_at=?3
@@ -767,7 +767,7 @@ impl SqliteStore {
                 AND lease_until<=?2 AND attempts>=max_attempts
                 AND effect_key LIKE ?4",
         )
-        .bind(scope)
+        .bind(in_scope)
         .bind(ts::enc(claim.now))
         .bind(ts::enc(claim.now))
         .bind(format!("session:{}:%", session))
@@ -776,12 +776,12 @@ impl SqliteStore {
         let ids: Vec<String> = sqlx::query_scalar(
             "SELECT q.id FROM pending_wakes p JOIN effects_queue q
                 ON q.scope_id=p.scope_id AND q.id=p.effect_id
-              WHERE p.scope_id=?1 AND p.session_id=?2 AND q.kind='pending_wake'
+              WHERE p.scope_id=?1 AND q.scope_id=?1 AND p.session_id=?2 AND q.kind='pending_wake'
                 AND q.state IN ('pending','leased') AND q.next_attempt_at<=?3
                 AND (q.lease_until IS NULL OR q.lease_until<=?3) AND q.attempts<q.max_attempts
               ORDER BY p.at,p.task_id LIMIT ?4",
         )
-        .bind(scope)
+        .bind(in_scope)
         .bind(session.to_string())
         .bind(ts::enc(claim.now))
         .bind(i64::from(claim.limit))
@@ -799,7 +799,7 @@ impl SqliteStore {
                     AND next_attempt_at<=?5 AND attempts<max_attempts
                   RETURNING lease_until,attempts,max_attempts",
             )
-            .bind(scope)
+            .bind(in_scope)
             .bind(&id)
             .bind(token.to_string())
             .bind(ts::enc(claim.now + claim.lease))
@@ -811,13 +811,13 @@ impl SqliteStore {
                 "SELECT session_id,task_id,trigger,from_agent_id,at FROM pending_wakes
                   WHERE scope_id=?1 AND effect_id=?2",
             )
-            .bind(scope)
+            .bind(in_scope)
             .bind(&id)
             .fetch_optional(&mut *tx)
             .await?;
             let Some(row) = row else {
                 sqlx::query("UPDATE effects_queue SET state='cancelled',lease_token=NULL,lease_until=NULL,updated_at=?3 WHERE scope_id=?1 AND id=?2 AND lease_token=?4")
-                    .bind(scope).bind(&id).bind(ts::enc(claim.now)).bind(token.to_string()).execute(&mut *tx).await?;
+                    .bind(in_scope).bind(&id).bind(ts::enc(claim.now)).bind(token.to_string()).execute(&mut *tx).await?;
                 continue;
             };
             let lease_until = ts::dec(queue.try_get("lease_until")?)?;
@@ -848,15 +848,15 @@ impl SqliteStore {
     ) -> StoreResult<bool> {
         use crate::store::PendingWakeEffectOutcome;
 
-        let scope = self.db.scope();
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let current: Option<String> = sqlx::query_scalar(
             "SELECT p.at FROM effects_queue q JOIN pending_wakes p
                 ON p.scope_id=q.scope_id AND p.effect_id=q.id
-              WHERE q.scope_id=?1 AND q.id=?2 AND q.kind='pending_wake'
+              WHERE q.scope_id=?1 AND p.scope_id=?1 AND q.id=?2 AND q.kind='pending_wake'
                 AND q.state='leased' AND q.lease_token=?3 AND q.lease_until>?4",
         )
-        .bind(scope)
+        .bind(in_scope)
         .bind(settlement.effect_id.to_string())
         .bind(settlement.lease_token.to_string())
         .bind(ts::enc(settlement.now))
@@ -869,14 +869,14 @@ impl SqliteStore {
         let current = ts::dec(&current)?;
         if current != settlement.generation_at {
             sqlx::query("UPDATE effects_queue SET state='pending',attempts=0,next_attempt_at=?4,lease_token=NULL,lease_until=NULL,last_error_class=NULL,updated_at=?4 WHERE scope_id=?1 AND id=?2 AND state='leased' AND lease_token=?3")
-                .bind(scope).bind(settlement.effect_id.to_string()).bind(settlement.lease_token.to_string()).bind(ts::enc(settlement.now)).execute(&mut *tx).await?;
+                .bind(in_scope).bind(settlement.effect_id.to_string()).bind(settlement.lease_token.to_string()).bind(ts::enc(settlement.now)).execute(&mut *tx).await?;
             tx.commit().await?;
             return Ok(false);
         }
         match &settlement.outcome {
             PendingWakeEffectOutcome::Complete => {
                 let n = sqlx::query("UPDATE effects_queue SET state='done',lease_token=NULL,lease_until=NULL,updated_at=?4 WHERE scope_id=?1 AND id=?2 AND state='leased' AND lease_token=?3 AND lease_until>?4")
-                    .bind(scope).bind(settlement.effect_id.to_string()).bind(settlement.lease_token.to_string()).bind(ts::enc(settlement.now)).execute(&mut *tx).await?.rows_affected();
+                    .bind(in_scope).bind(settlement.effect_id.to_string()).bind(settlement.lease_token.to_string()).bind(ts::enc(settlement.now)).execute(&mut *tx).await?.rows_affected();
                 if n != 1 {
                     tx.rollback().await?;
                     return Ok(false);
@@ -884,7 +884,7 @@ impl SqliteStore {
                 sqlx::query(
                     "DELETE FROM pending_wakes WHERE scope_id=?1 AND effect_id=?2 AND at=?3",
                 )
-                .bind(scope)
+                .bind(in_scope)
                 .bind(settlement.effect_id.to_string())
                 .bind(ts::enc(settlement.generation_at))
                 .execute(&mut *tx)
@@ -892,14 +892,14 @@ impl SqliteStore {
             }
             PendingWakeEffectOutcome::Hold { next_attempt_at } => {
                 sqlx::query("UPDATE effects_queue SET state='pending',attempts=MAX(0,attempts-1),next_attempt_at=?4,lease_token=NULL,lease_until=NULL,updated_at=?5 WHERE scope_id=?1 AND id=?2 AND state='leased' AND lease_token=?3 AND lease_until>?5")
-                    .bind(scope).bind(settlement.effect_id.to_string()).bind(settlement.lease_token.to_string()).bind(ts::enc(*next_attempt_at)).bind(ts::enc(settlement.now)).execute(&mut *tx).await?;
+                    .bind(in_scope).bind(settlement.effect_id.to_string()).bind(settlement.lease_token.to_string()).bind(ts::enc(*next_attempt_at)).bind(ts::enc(settlement.now)).execute(&mut *tx).await?;
             }
             PendingWakeEffectOutcome::Retry {
                 next_attempt_at,
                 error_class,
             } => {
                 sqlx::query("UPDATE effects_queue SET state=CASE WHEN attempts>=max_attempts THEN 'dead' ELSE 'pending' END,next_attempt_at=?4,lease_token=NULL,lease_until=NULL,last_error_class=?5,updated_at=?6 WHERE scope_id=?1 AND id=?2 AND state='leased' AND lease_token=?3 AND lease_until>?6")
-                    .bind(scope).bind(settlement.effect_id.to_string()).bind(settlement.lease_token.to_string()).bind(ts::enc(*next_attempt_at)).bind(error_class).bind(ts::enc(settlement.now)).execute(&mut *tx).await?;
+                    .bind(in_scope).bind(settlement.effect_id.to_string()).bind(settlement.lease_token.to_string()).bind(ts::enc(*next_attempt_at)).bind(error_class).bind(ts::enc(settlement.now)).execute(&mut *tx).await?;
             }
         }
         tx.commit().await?;
