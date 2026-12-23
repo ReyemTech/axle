@@ -297,6 +297,24 @@
   document.addEventListener("htmx:afterSettle", updateReviewRequestSettings);
   updateReviewRequestSettings();
 
+  // Task source fields that only one intake mode uses. Hidden fields still submit; the
+  // server ignores the ones its mode does not read, and without script every field shows.
+  function updateSourceModeFields() {
+    document.querySelectorAll("select[data-source-mode]").forEach(function (select) {
+      if (!select.form) return;
+      select.form.querySelectorAll("[data-source-for]").forEach(function (field) {
+        field.hidden = field.getAttribute("data-source-for") !== select.value;
+      });
+    });
+  }
+  document.addEventListener("change", function (e) {
+    if (e.target instanceof HTMLSelectElement && e.target.hasAttribute("data-source-mode")) {
+      updateSourceModeFields();
+    }
+  });
+  document.addEventListener("htmx:afterSettle", updateSourceModeFields);
+  updateSourceModeFields();
+
   // A saved setting's toast (with Undo) stays 10 seconds; only the last 3 are kept.
   (function () {
     var region = document.getElementById("toasts");

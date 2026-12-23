@@ -116,16 +116,17 @@
   {% call layout::section_head("sources", "Task sources") %}{% endcall %}
   <p class="muted">Import open GitHub Issues after they match the selected intake rule. Issue text is untrusted task context; Axle keeps its plan and authorization rules.</p>
   <p class="muted">To send a source's tasks to one agent with standing instructions, attach it to a job on <a href="/ui/projects/{{ p.id }}/jobs">Standing jobs</a>.</p>
-  <p class="muted">Saving checks read access. Lifecycle comments and issue closing need Issues write permission; that permission is exercised by the retryable effects after a task changes.</p>
+  <p class="muted">Saving an enabled source checks that GitHub can read its Issues and, for writing, that the GitHub App's installation grants Issues: write, or that a write token has triage access or higher. A token's role cannot prove a fine-grained token's Issues: write; the lifecycle effects below report that.</p>
   <p class="source-health" data-source="task-effects">{{ sources.pending }} lifecycle effect{% if sources.pending != 1 %}s{% endif %} pending.{% if let Some(error) = sources.last_error %} Last sanitized failure: <code>{{ error }}</code>{% if let Some(retry) = sources.retry_at %}; next retry <time datetime="{{ retry }}">{{ retry }}</time>{% endif %}.{% endif %}</p>
+  {% if let Some(e) = sources.error %}<p class="error" id="source-error" role="alert">{{ e }}</p>{% endif %}
   <form class="stack" method="post" action="/ui/projects/{{ p.id }}/sources">
     {% call ui::csrf(token) %}{% endcall %}
-    <label>Repository <input name="repo" value="{{ sources.repo }}" placeholder="owner/repository" required></label>
-    <label>Intake mode <select name="mode"><option value="label" {% if sources.trigger == "label" %}selected{% endif %}>Issue label</option><option value="project_status" {% if sources.trigger == "project_status" %}selected{% endif %}>Projects v2 status</option><option value="any" {% if sources.trigger == "any" %}selected{% endif %}>Every new issue</option></select></label>
-    <label>Intake label <input name="label" value="{{ sources.label }}"></label>
-    <label>Projects v2 project node ID <input name="project_node_id" value="{{ sources.project_node_id }}"></label>
-    <label>Status field <input name="status_field" value="{{ sources.status_field }}"></label>
-    <label>Todo value <input name="todo_value" value="{{ sources.todo_value }}"></label>
+    <label>Repository <input name="repo" value="{{ sources.repo }}" placeholder="{{ sources.repo_placeholder }}"{% if sources.invalid == "repo" %} aria-invalid="true" aria-describedby="source-error" autofocus{% endif %}></label>
+    <label>Intake mode <select name="mode" data-source-mode><option value="label" {% if sources.trigger == "label" %}selected{% endif %}>Issue label</option><option value="project_status" {% if sources.trigger == "project_status" %}selected{% endif %}>Projects v2 status</option><option value="any" {% if sources.trigger == "any" %}selected{% endif %}>Every new issue</option></select></label>
+    <label data-source-for="label">Intake label <input name="label" value="{{ sources.label }}"{% if sources.invalid == "label" %} aria-invalid="true" aria-describedby="source-error" autofocus{% endif %}></label>
+    <label data-source-for="project_status">Projects v2 project node ID <input name="project_node_id" value="{{ sources.project_node_id }}"{% if sources.invalid == "project_node_id" %} aria-invalid="true" aria-describedby="source-error" autofocus{% endif %}></label>
+    <label data-source-for="project_status">Status field <input name="status_field" value="{{ sources.status_field }}"{% if sources.invalid == "status_field" %} aria-invalid="true" aria-describedby="source-error" autofocus{% endif %}></label>
+    <label data-source-for="project_status">Todo value <input name="todo_value" value="{{ sources.todo_value }}"{% if sources.invalid == "todo_value" %} aria-invalid="true" aria-describedby="source-error" autofocus{% endif %}></label>
     <label><input type="checkbox" name="enabled" value="on" {% if sources.enabled %}checked{% endif %}> Enable this source</label>
     <button type="submit">Save task source</button>
   </form>

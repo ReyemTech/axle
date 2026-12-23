@@ -840,3 +840,76 @@ async fn webhook_secret_env_over_stored() {
         "whsec_env"
     );
 }
+
+#[tokio::test]
+async fn app_grants_returns_the_covering_installations_permissions() {
+    let fx = Fx::new().await;
+    let host = fx.host();
+    fx.store
+        .upsert_forge_account(&ForgeAccountWrite {
+            forge: FORGE,
+            host: &host,
+            external_id: "7",
+            account_login: "acme",
+            account_kind: "organization",
+            app_id: "123",
+            selection: RepoSelection::Selected,
+            repositories: &["acme/web".to_string()],
+            permissions: &json!({"issues": "write"}),
+            events: &[],
+            status: AccountStatus::Active,
+            binding: AccountBinding::Auto,
+            now: T0,
+        })
+        .await
+        .unwrap();
+    let r = fx.resolver(
+        env(Some("ghp_read"), Some("ghp_merge")),
+        Some(test_app("123")),
+        None,
+    );
+    assert_eq!(
+        r.app_grants(&web(), TokenPurpose::Merge).await.unwrap(),
+        Some(("acme".to_string(), json!({"issues": "write"})))
+    );
+    let other = RepoRef::parse("acme/other").unwrap();
+    assert_eq!(
+        r.app_grants(&other, TokenPurpose::Merge).await.unwrap(),
+        None
+    );
+    assert!(fx.stub.requests().is_empty(), "stored grants only");
+
+    // `delivery.write_credential = pat`: a token writes, so no App grant decides.
+    let p = fx
+        .store
+        .upsert_project("github.com/acme/web", "acme/web", T0)
+        .await
+        .unwrap();
+    let mut d = ProjectDelivery::defaults(&p, T0);
+    d.stages = vec![DeliveryStage::InPr];
+    fx.store.set_project_delivery(&d, None, None).await.unwrap();
+    axle::service::settings::set(
+        &*fx.store,
+        T0,
+        SettingScope::Project(p.id),
+        "delivery.write_credential",
+        &json!("pat"),
+    )
+    .await
+    .unwrap();
+    let r = fx.resolver(
+        env(Some("ghp_read"), Some("ghp_merge")),
+        Some(test_app("123")),
+        None,
+    );
+    assert_eq!(
+        r.app_grants(&web(), TokenPurpose::Merge).await.unwrap(),
+        None
+    );
+    assert!(
+        r.app_grants(&web(), TokenPurpose::Read)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}

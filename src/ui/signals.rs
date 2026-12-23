@@ -450,6 +450,7 @@ async fn with_secret(
         project,
         Some(&fresh),
         &Default::default(),
+        None,
     )
     .await?;
     res.headers_mut().insert(

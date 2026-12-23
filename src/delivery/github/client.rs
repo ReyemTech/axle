@@ -990,21 +990,20 @@ impl GithubClient {
     }
 
     /// Checks Issues write access using the write credential without mutating the repository.
-    /// GitHub's repository access level `triage` or higher can manage Issues.
-    pub async fn probe_issue_write_access(&self, repo: &RepoRef) -> Result<(), GhError> {
+    /// GitHub's repository access level `triage` or higher can manage Issues: `Ok(true)`;
+    /// a lower role is `Ok(false)`, so it is told apart from a missing repository. This is a
+    /// token's role, not an App installation's grant: check those with
+    /// `CredentialResolver::app_grants`.
+    pub async fn probe_issue_write_access(&self, repo: &RepoRef) -> Result<bool, GhError> {
         match self
             .get_fresh_for_merge::<GithubRepositoryAccess>(repo, "")
             .await?
         {
-            Fetched::Fresh { body, .. }
-                if body.permissions.triage
-                    || body.permissions.push
-                    || body.permissions.maintain
-                    || body.permissions.admin =>
-            {
-                Ok(())
-            }
-            Fetched::Fresh { .. } | Fetched::NotModified => Err(GhError::NotFound),
+            Fetched::Fresh { body, .. } => Ok(body.permissions.triage
+                || body.permissions.push
+                || body.permissions.maintain
+                || body.permissions.admin),
+            Fetched::NotModified => Err(GhError::Decode),
         }
     }
 
