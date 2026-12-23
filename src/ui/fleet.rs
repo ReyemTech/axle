@@ -756,6 +756,7 @@ pub(super) async fn retry_run(
     let placement = crate::service::fleet::Placement {
         node: run.require_node.clone(),
         labels: run.require_labels.clone(),
+        exact: true,
     };
     let queued = fleet
         .request_run_placed(run.task_id, Some(&run.harness), placement, BY_HUMAN)
@@ -932,6 +933,7 @@ pub(super) async fn run_on_fleet(
     let placement = crate::service::fleet::Placement {
         node: Some(form.node.trim().to_string()).filter(|n| !n.is_empty()),
         labels: super::settings::split_labels(&form.labels),
+        exact: false,
     };
     let fleet = crate::http::fleet::service(&state);
     let run = fleet

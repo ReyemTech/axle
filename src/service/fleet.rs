@@ -204,6 +204,8 @@ pub async fn queue_followup(
 pub struct Placement {
     pub node: Option<String>,
     pub labels: Vec<String>,
+    /// Use the fields as they are, empty ones included (a retry keeps its run's selector).
+    pub exact: bool,
 }
 
 impl Placement {
@@ -224,7 +226,11 @@ impl Placement {
         };
         let labels = serde_json::from_value(check("fleet.labels", serde_json::json!(self.labels))?)
             .unwrap_or_default();
-        Ok(Self { node, labels })
+        Ok(Self {
+            node,
+            labels,
+            exact: self.exact,
+        })
     }
 }
 
@@ -349,8 +355,11 @@ impl FleetService {
             reason: "manual".to_string(),
             max_runtime_minutes: settings.fleet_max_runtime_minutes(),
             max_retries: settings.fleet_max_retries(),
-            require_node: placement.node.or_else(|| settings.fleet_node()),
-            require_labels: if placement.labels.is_empty() {
+            require_node: match placement.exact {
+                true => placement.node,
+                false => placement.node.or_else(|| settings.fleet_node()),
+            },
+            require_labels: if placement.labels.is_empty() && !placement.exact {
                 settings.fleet_labels()
             } else {
                 placement.labels

@@ -387,6 +387,7 @@ async fn the_fleet_page_shows_labels_the_executor_and_whose_rights_scripts_have(
     let placement = axle::service::fleet::Placement {
         node: None,
         labels: vec!["arm64".into()],
+        exact: false,
     };
     axle::http::fleet::service(&app.state)
         .request_run_placed(task.id, None, placement, "human")
