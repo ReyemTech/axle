@@ -2397,7 +2397,7 @@ store_matrix!(human_system_notes_keep_the_peer_frame, |store: Arc<
     let note = thread.iter().find(|m| m["kind"] == "system").unwrap();
     let body = note["body"].as_str().unwrap();
     assert!(
-        body.starts_with("[axl from human in ") && body.ends_with(WRAP_TAIL),
+        body.starts_with("[axl from axle in ") && body.ends_with(WRAP_TAIL),
         "{body}"
     );
     let typed = thread

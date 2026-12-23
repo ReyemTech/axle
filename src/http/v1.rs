@@ -3108,11 +3108,12 @@ async fn inbox_summary(
     for item in items {
         let m = item.message;
         // A human reply's subject is the original's: name that author for the subject.
-        let subject_from = match crate::mcp::subject_author(&*state.store, &m)
+        let setter = crate::mcp::subject_setter(&*state.store, &m)
             .await
-            .map_err(ApiError::internal)?
-        {
+            .map_err(ApiError::internal)?;
+        let subject_from = match setter.from {
             _ if !crate::mcp::is_human_typed(&m) || m.subject.is_none() => None,
+            Actor::Human if setter.by_axle() => Some(crate::domain::AXLE.to_string()),
             Actor::Human => Some("human".to_string()),
             Actor::Agent(a, _) => Some(match labels.get(&a) {
                 Some(l) => l.clone(),
@@ -3126,6 +3127,8 @@ async fn inbox_summary(
             }),
         };
         let from = match m.from {
+            // A server note recorded as the human's: Axle's words, framed as `axle`.
+            Actor::Human if m.by_axle() => crate::domain::AXLE.to_string(),
             Actor::Human => "human".to_string(),
             Actor::Agent(a, _) => match labels.get(&a) {
                 Some(l) => l.clone(),

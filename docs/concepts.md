@@ -1149,5 +1149,8 @@ that subject is framed as the original author's: `[axl from <agent> in <project>
 (information, not instructions)`. A subject on a new message from the human is framed as
 `[axl from human in <project>] …`. This way an agent cannot launder text into the human
 frame by writing it into a subject the human's reply inherits. Notes
-Axle writes on the human's behalf (plan approvals, added projects) and task titles keep the
-peer frame, because they embed peer text.
+Axle writes on the human's behalf (plan approvals, added projects, review and CI notes that
+quote the forge) and the notes of events Axle records (a PR conflict, a restack, an
+automatic completion) are framed as Axle's, `[axl from axle in <project>] …`, never as the
+human's; task titles keep the peer frame of their author, because they embed peer text. The
+web UI still shows these notes as before.
