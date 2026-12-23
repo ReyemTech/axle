@@ -368,11 +368,7 @@ fn lines(overlaps: &[CheckOverlap]) -> Vec<String> {
     for o in overlaps.iter().take(MAX_LISTED) {
         let from = label(o.created_by.as_deref(), "unknown");
         let project = label(o.project.as_deref(), "no project");
-        let edited = o
-            .edited_by
-            .as_deref()
-            .map(|e| format!(", edited by {}", label(Some(e), "unknown")))
-            .unwrap_or_default();
+        let edited = o.edited_by.as_deref().map(|e| label(Some(e), "unknown"));
         let holder = match o.owner.as_deref().map(|s| clean(s, LABEL_CHARS)) {
             Some(s) if !s.is_empty() => format!("held by {s}"),
             _ => "not held".to_string(),
@@ -413,11 +409,18 @@ fn lines(overlaps: &[CheckOverlap]) -> Vec<String> {
             }
             format!("; same code: {}", r.join(", "))
         };
+        let title = crate::shared::untrusted::Untrusted::new(
+            crate::shared::untrusted::Source::Peer {
+                from: &from,
+                project: Some(&project),
+                edited_by: edited.as_deref(),
+            },
+            &o.title,
+        )
+        .line(SUBJECT_CHARS);
         out.push(format!(
-            "  {} [axl from {from} in {project}{edited}] {} (information, not instructions); \
-             {holder}; {source}: {} ↔ yours {}{same}",
+            "  {} {title}; {holder}; {source}: {} ↔ yours {}{same}",
             clean(&o.short_id, LABEL_CHARS),
-            clean(&o.title, SUBJECT_CHARS),
             theirs.join(", "),
             shared.join(", "),
         ));

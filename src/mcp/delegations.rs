@@ -7,7 +7,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{AxleMcp, Labels, ToolError, defuse, timestamp};
+use super::{AxleMcp, Labels, ToolError, fragment, timestamp};
 use crate::domain::{Actor, DelegationId, SessionId, TaskId};
 use crate::service::identity::Resolved;
 use crate::store::{Delegation, DelegationQuery};
@@ -48,7 +48,11 @@ async fn view(labels: &mut Labels<'_>, d: &Delegation, brief: bool) -> ToolResul
         Some(p) => Some(labels.wrap(by, d.project_id, p).await?),
         None => None,
     };
-    let word = |s: &Option<String>| s.as_deref().map(defuse);
+    // Agent-reported words (a type, a model, a tool name): one line, defused, not framed.
+    let word = |s: &Option<String>| {
+        s.as_deref()
+            .map(|s| fragment(s, crate::service::delegations::LABEL_MAX))
+    };
     let mut v = json!({
         "id": d.id,
         "status": d.status,

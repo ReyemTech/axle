@@ -119,6 +119,35 @@ pub(crate) fn route_to_job(
     source_ref.standing_job_id = Some(job.id);
 }
 
+/// The external source an imported task's text came from (`github`, a remote feed's name),
+/// for its frame: `[axl from <source> in <project>]`, not `human`, since the human did not
+/// write it. `None` for a task the human or an agent wrote, and for a standing job's
+/// scheduled task (`schedules::SOURCE`), whose text the human wrote.
+pub fn import_source(
+    task: &crate::domain::Task,
+    refs: &[crate::store::ExternalRef],
+) -> Option<String> {
+    if task.created_by != crate::domain::Actor::Human {
+        return None;
+    }
+    refs.iter()
+        .filter(|r| r.task_id == task.id && r.source != crate::service::schedules::SOURCE)
+        .map(|r| crate::shared::untrusted::fragment(&r.source, 64))
+        .find(|s| !s.is_empty())
+}
+
+/// [`import_source`], read from the store.
+pub async fn import_source_of(
+    store: &dyn Store,
+    task: &crate::domain::Task,
+) -> Result<Option<String>, StoreError> {
+    if task.created_by != crate::domain::Actor::Human {
+        return Ok(None);
+    }
+    let refs = store.list_external_refs_for_task(task.id).await?;
+    Ok(import_source(task, &refs))
+}
+
 pub(crate) fn escape_source_text(text: &str) -> String {
     text.lines()
         .map(|line| {

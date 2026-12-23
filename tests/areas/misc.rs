@@ -13,6 +13,8 @@ mod bench_stats;
 mod bench_ui;
 #[path = "../mcp_catalog.rs"]
 mod mcp_catalog;
+#[path = "../untrusted_lint.rs"]
+mod untrusted_lint;
 
 /// Every `tests/<unit>.rs` and `tests/<unit>/main.rs` is a module of exactly one area binary,
 /// and every area root is a `[[test]]` in Cargo.toml: with `autotests = false` a file no

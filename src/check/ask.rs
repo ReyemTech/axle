@@ -225,6 +225,9 @@ pub fn prompt(questions: &[(&str, &str)], diff: &str) -> String {
     out
 }
 
+/// Longest reviewer `why` a note shows, in characters.
+const WHY_CHARS: usize = 300;
+
 /// Parses the reviewer's reply: each line that is a JSON object with `id`, `answer` (`yes` or
 /// `no`, any case) and optionally `why`. Other lines are ignored; the first answer per id wins.
 pub fn parse(reply: &str) -> BTreeMap<String, Answer> {
@@ -241,7 +244,8 @@ pub fn parse(reply: &str) -> BTreeMap<String, Answer> {
         let Ok(l) = serde_json::from_str::<Line>(line) else {
             continue;
         };
-        let why = l.why.trim().to_string();
+        // A reviewer model's words: one line, defused and cut, like any peer fragment.
+        let why = crate::shared::untrusted::fragment(&l.why, WHY_CHARS);
         let answer = match l.answer.trim().to_ascii_lowercase().as_str() {
             "yes" => Answer::Yes(why),
             "no" => Answer::No(why),

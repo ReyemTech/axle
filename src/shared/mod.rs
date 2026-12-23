@@ -23,4 +23,5 @@ pub mod seal;
 pub mod signal;
 pub mod stack;
 pub mod text;
+pub mod untrusted;
 pub mod usage;

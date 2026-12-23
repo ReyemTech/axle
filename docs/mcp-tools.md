@@ -1039,6 +1039,9 @@ widened to its enclosing Rust `fn` or `impl` (or by 5 lines). `severity` says wh
 
 - `same_region`: both branches change the same code. `regions` names where, as file plus lines
   ("lines 120–180 of `src/store/sqlite/tasks.rs`", or "the new file `x`" when both add it).
+  The paths come from the other task's pushed diff, so each region is one line, with
+  brackets as parentheses and frame markers defused, cut at 300 characters. `branch` needs
+  no cleaning: only a plain git branch name (letters, digits and `/._-+@#=,%`) is shown.
   `overlap_note` starts with "Your pushed branch changes the same code as axl-…".
 - `paths`: either task has no pushed hunks yet, so the path overlap above is all that is
   known (`regions` is empty), as before.

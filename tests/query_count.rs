@@ -838,8 +838,10 @@ async fn store_calls_per_route() {
     budget("engine", &engine, 48);
     budget("heartbeat", &heartbeat, 4);
     budget("inbox summary", &inbox, 3);
-    // whoami's findings summary: the session's reservations and two board reads.
-    budget("mcp whoami", &whoami, 10);
+    // whoami's findings summary: the session's reservations and two board reads. Held
+    // tasks the human created add one read of their external refs (an imported task is
+    // framed as from its source).
+    budget("mcp whoami", &whoami, 11);
     budget("mcp fetch_inbox", &fetch_inbox, 7);
     budget("mcp task_list", &task_list, 11);
     // Every authenticated call checks its token and grants in one read, and an MCP call
@@ -1192,9 +1194,11 @@ async fn wake_routing_calls() {
     // Before batching: 53 calls for the turn (6 cap counts per route) and 56 for the
     // create (a billing, an account and a wake-log row per session, a pending wake per
     // deferred one). The router's subscription gate adds a billing, an account and a limit
-    // read per route (3 routes here): 38 before it.
+    // read per route (3 routes here): 38 before it. A task the human created adds one
+    // read of its external refs per route, for the title's frame (an imported task is
+    // framed as from its source): 47 before that.
     assert!(
-        turn_calls <= 47,
+        turn_calls <= 50,
         "idle turn: {turn_calls} calls: {turn_by:?}"
     );
     assert!(
