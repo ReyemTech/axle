@@ -432,14 +432,19 @@ default, `shadow`, only records on the Engine page what Axle would do. See [auto
 
 ## Wake-ups
 
-Axle can start a turn in an idle session instead of waiting for it to poll. A session is
+Axle can start a turn in an idle session instead of waiting for it to poll. Every wake source
+uses the same admission decision, which sends, holds with a reason, or drops an expired or
+ineligible intent. Held intents are reconsidered on each wake tick; caps and routing
+heuristics can delay claimable work but do not permanently strand it. A session is
 **free** for new work when it is live, has reported `idle` for 5 seconds, holds no lease,
 can be woken (its harness reports a wake channel), is not already reserved, is eligible for
 the task and is not the agent that asked for it. A `claimed` or `planning` lease on the
 task's parent or the parent's parent does not count: a coordinator holding its parent is
 still free for that parent's own steps. Any other held lease makes it busy. This applies to
 the router (queue, release, unblock and autonomy placements); the new-task fan-out wakes
-sessions without this check.
+sessions without this check. The session that created a task remains eligible and is tried
+after other eligible sessions. Human Start now bypasses session wake caps; explicit autonomy
+off, paused wake-ups and quiet hours remain hard gates.
 
 When a sanctioned task needs a session, the router picks the free session whose harness
 account has the most subscription headroom (by its usable
@@ -763,6 +768,9 @@ without waiting out the idle minutes.
 **Never on a working agent.** A nudge goes only to an idle session: not mid-turn, not with a
 subagent still open, and not while its machine already runs `work.max_parallel_builds` busy
 (or just woken) sessions, counting the turns the same pass starts. It never steers a running turn.
+The wake dispatcher checks the session's active delegation again immediately before it sends,
+so a subagent started during the autonomy pass still holds the nudge. Inspect its recorded
+state with [`delegation_list`](mcp-tools.md#delegation_list) filtered by session.
 The same check, and the spend gate below, apply to every pick up and chain.
 
 **What holds it.** Everything that holds a wake-up holds autonomy, and more: wake-ups

@@ -21,6 +21,7 @@ formula carry man pages: `man axl` for the overview in the same sections, `man a
 | [`axl uninstall`](#axl-uninstall) | Undo `axl install` |
 | [`axl status`](#axl-status) | Show what is connected and what is not |
 | [`axl upgrade`](#axl-upgrade) | Upgrade `axl` the way it was installed |
+| [`axl wake explain`](#axl-wake-explain) | Read retained wake decisions and reasons |
 | [`axl service`](#axl-service) | Run the server in the background on this machine |
 | [`axl host`](#axl-host) | Show or rename this machine's name |
 | [`axl project`](#axl-project) | Pin this folder to a project, or show which one it uses |
@@ -385,6 +386,19 @@ to those files are left alone. Without `--harness` it also removes every
 | `--git-guard` | Only remove the git pre-commit and pre-push guards, in every repository they were installed in. |
 | `--statusline` | Only put back the Claude Code statusline `axl install --statusline` wrapped. |
 
+## `axl wake explain`
+
+```sh
+axl wake explain --task <task-id>
+axl wake explain --session <session-id>
+```
+
+Reads recent retained wake attempts for a task or session in the selected project scope.
+Each row shows when the decision happened, its trigger, outcome, task/session, and the
+stable reason when the wake was held, skipped, or refused (for example, `subagent working`).
+Results follow the server's wake log retention setting; this command does not change wake
+state. For the delegation record itself, use the MCP `delegation_list` tool with `session`.
+
 ## `axl status`
 
 ```sh
@@ -401,6 +415,9 @@ glyph and words: `✓` ok, `!` worth a look, `✗` a problem, `·` information. 
 is a `fix:` line with the one command that fixes it, and the last line sums up. Sections are
 separated by a blank line, and a long value wraps to the terminal's width (100 columns when
 piped), its continuation lines indented to the value column:
+
+Wake decisions and their hold reasons are recorded by the server and shown with the wake
+history in the web UI; `axl status` reports the local wake channel and session state.
 
 ```text
 Axle status

@@ -17,7 +17,7 @@ use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{Caller, ClaimOutcome, NewTask, TaskService};
 use axle::service::wake::{NudgeOutcome, WakeService};
 use axle::settings::SettingScope;
-use axle::store::{AttemptQuery, Store};
+use axle::store::{AttemptQuery, DelegationDispatch, Store};
 use serde_json::json;
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
@@ -117,6 +117,15 @@ impl Env {
             &*self.store,
             self.now(),
             SettingScope::Project(project_id),
+            "work.autonomy",
+            &json!("resume"),
+        )
+        .await
+        .unwrap();
+        axle::service::settings::set(
+            &*self.store,
+            self.now(),
+            SettingScope::Project(project_id),
             "work.wake_on_new_task",
             &json!(false),
         )
@@ -178,6 +187,28 @@ impl Env {
                 .unwrap();
         }
         n
+    }
+
+    async fn skipped_reason(&self, task: TaskId) -> Option<String> {
+        self.store
+            .wake_attempts(
+                &AttemptQuery {
+                    kind: WakeKind::Wake,
+                    outcome: WakeOutcome::Skipped,
+                    session: None,
+                    task: Some(task),
+                    from_agent: None,
+                    triggers: Some(vec![WakeTrigger::AutonomyResume]),
+                    since: T0 - Duration::days(1),
+                    per_prompt: false,
+                },
+                1,
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .and_then(|attempt| attempt.detail)
     }
 
     /// No pending wake and no wake-log row: nothing was left behind.
@@ -327,6 +358,47 @@ store_matrix!(
     }
 );
 
+store_matrix!(nudge_rechecks_open_delegations_before_send, |store: Arc<
+    dyn Store,
+>| async move {
+    let mut env = Env::new(store);
+    let s = env.session().await;
+    let task = env.held(&s).await;
+    env.idle_for(&s, 20).await;
+    env.store
+        .record_delegation(&DelegationDispatch {
+            session: s.session.id,
+            agent: s.agent.id,
+            project: s.agent.project_id,
+            call_id: Some("background-build"),
+            description: "build the task while the parent checks results",
+            brief: "run the build and report the result",
+            model: None,
+            subagent_type: Some("general-purpose"),
+            isolation: None,
+            task_hints: &[],
+            launch: None,
+            now: env.now(),
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        env.nudge(&task, 15).await,
+        NudgeOutcome::Held("subagent working")
+    );
+    assert_eq!(env.rows(task.id).await, 1, "the held decision is logged");
+    assert!(
+        env.store
+            .pending_wakes(Some(s.session.id))
+            .await
+            .unwrap()
+            .is_empty(),
+        "a nudge hold is retried by the autonomy pass"
+    );
+    assert!(env.wakes(s.session.id).is_empty());
+});
+
 store_matrix!(
     nudge_holds_in_quiet_hours_with_human_mail_only,
     |store: Arc<dyn Store>| async move {
@@ -347,7 +419,17 @@ store_matrix!(
             env.nudge(&task, 15).await,
             NudgeOutcome::Held("quiet hours")
         );
-        env.no_trace(&s, &task).await;
+        assert_eq!(
+            env.skipped_reason(task.id).await.as_deref(),
+            Some("quiet hours")
+        );
+        assert!(
+            env.store
+                .pending_wakes(Some(s.session.id))
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 );
 
@@ -372,6 +454,16 @@ store_matrix!(
             env.nudge(&task, 15).await,
             NudgeOutcome::Held("wake-ups paused")
         );
-        env.no_trace(&s, &task).await;
+        assert_eq!(
+            env.skipped_reason(task.id).await.as_deref(),
+            Some("wake-ups paused")
+        );
+        assert!(
+            env.store
+                .pending_wakes(Some(s.session.id))
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 );

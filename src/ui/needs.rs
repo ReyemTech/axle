@@ -3353,7 +3353,7 @@ async fn waiting_needs(
             agent: None,
             task_title: None,
             preview: Some(format!(
-                "{}. Autonomy offers them again once that clears; Wake now offers them to a \
+                "Why no wake: {}. Autonomy offers them again once that clears; Wake now offers them to a \
                  free agent at once, past the usage and build caps.",
                 w.reason
             )),

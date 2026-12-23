@@ -103,6 +103,10 @@ usually runs in UTC. The official image includes the zone database. A range incl
 start and excludes its end, and one whose end is earlier than its start runs past midnight
 (`22:00`-`07:00`). A wake that was deferred because its session was busy (see
 [wake-ups](concepts.md#wake-ups)) is held by quiet hours too and stays pending until they end.
+The shared wake decision records why an intent is sent, held, or dropped. Held work is
+reconsidered on each wake tick, including after a temporary session cap clears. Autonomy
+mode `off`, the server-wide wake pause, and quiet hours continue to block their applicable
+wake intents.
 
 <a id="recurring-tasks"></a>**Recurring tasks use the server's local time too.** `work.schedules`
 (per project) maps a schedule name (lowercase letters, digits, `-` and `_`) to

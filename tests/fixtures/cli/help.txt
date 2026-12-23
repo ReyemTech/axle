@@ -18,6 +18,7 @@ Projects & work:
   usage      Token usage maintenance (needs DATABASE_URL)
   move       Move all Axle data to another server: this machine's local server to a server URL, a server URL to this machine's local service, or server to server. The source is kept
   check      Run this repository's guardrail rules (.axle/rules.toml) on the branch's diff and its acceptance specs (.axle/specs); exits 1 when a rule blocks with no --reason or a spec fails
+  wake       Inspect the retained decision history for a task or session
 
 GitHub & delivery:
   github     Connect the server to GitHub as the owner: create a GitHub App, store a token, see which credential serves each repository

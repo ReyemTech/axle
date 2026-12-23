@@ -488,6 +488,30 @@ impl SqliteStore {
         rows.iter().map(attempt_from).collect()
     }
 
+    pub(super) async fn retained_wake_attempts(
+        &self,
+        task: Option<crate::domain::TaskId>,
+        session: Option<crate::domain::SessionId>,
+        limit: u32,
+    ) -> StoreResult<Vec<WakeAttempt>> {
+        let rows = sqlx::query(
+            "SELECT id, kind, trigger, task_id, session_id, from_agent_id, runner_id, run_id,
+                    outcome, detail, pr_url, created_at
+               FROM wake_attempts
+              WHERE scope_id = ?1 AND kind = 'wake'
+                AND (?2 IS NULL OR task_id = ?2)
+                AND (?3 IS NULL OR session_id = ?3)
+              ORDER BY created_at DESC, id DESC LIMIT ?4",
+        )
+        .bind(self.db.scope())
+        .bind(task.map(|id| id.to_string()))
+        .bind(session.map(|id| id.to_string()))
+        .bind(i64::from(limit))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter().map(attempt_from).collect()
+    }
+
     pub(super) async fn prune_wake_attempts(
         &self,
         before: OffsetDateTime,

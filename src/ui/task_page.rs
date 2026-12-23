@@ -360,6 +360,7 @@ pub struct TaskView {
     pub status: &'static str,
     pub aspect: &'static str,
     pub label: &'static str,
+    pub wake_reasons: Vec<WakeReasonView>,
     /// Whether the task has the plan gate, and where its plan is, in words.
     pub requires_plan: bool,
     pub plan_words: &'static str,
@@ -410,6 +411,13 @@ pub struct TaskView {
     pub can_move_to_backlog: bool,
     /// The doc names the task links (names only).
     pub docs: Vec<String>,
+}
+
+pub struct WakeReasonView {
+    pub at: Stamp,
+    pub trigger: String,
+    pub outcome: String,
+    pub reason: String,
 }
 
 /// The task page's Workspace line (display only). Path and branch are agent-reported text.
@@ -1250,6 +1258,20 @@ pub(super) async fn render_task_page_with(
         })
         .await?;
     let blocked = blocked_view(store, now, &task, owner.as_deref()).await?;
+    let wake_reasons = state
+        .wake
+        .explain(Some(task.id), None, 10)
+        .await?
+        .into_iter()
+        .map(|attempt| WakeReasonView {
+            at: Stamp::new(now, attempt.at),
+            trigger: attempt.trigger.as_str().into(),
+            outcome: attempt.outcome.as_str().into(),
+            reason: attempt
+                .detail
+                .unwrap_or_else(|| "no hold reason (sent)".into()),
+        })
+        .collect();
     let owner_handoff = match task.status {
         TaskStatus::Done | TaskStatus::Cancelled => None,
         _ => super::handoff::owner_handoff(state, &mut labels, &task, now).await?,
@@ -1282,6 +1304,7 @@ pub(super) async fn render_task_page_with(
         status: task.status.as_str(),
         aspect,
         label,
+        wake_reasons,
         requires_plan: task.requires_plan,
         plan_words: plan_words(task.plan_state),
         can_decide: task.status == TaskStatus::Planning && task.plan_state == PlanState::Submitted,

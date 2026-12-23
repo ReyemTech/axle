@@ -2281,6 +2281,14 @@ pub trait Store: Send + Sync {
     /// The rows `count_wake_attempts(q)` counts, newest first (`created_at`, then id), at most
     /// `limit`.
     async fn wake_attempts(&self, q: &AttemptQuery, limit: u32) -> StoreResult<Vec<WakeAttempt>>;
+    /// Retained `wake` kind attempts for the optional task and session, all outcomes newest
+    /// first (`created_at`, then id), at most `limit`.
+    async fn retained_wake_attempts(
+        &self,
+        task: Option<TaskId>,
+        session: Option<SessionId>,
+        limit: u32,
+    ) -> StoreResult<Vec<WakeAttempt>>;
     /// The `sent` wakes (kind `wake`) with one of `triggers` for tasks of `project`, newest
     /// first (`created_at`, then id), at most `limit`: the project filter applies before
     /// the limit, so other projects' traffic never hides these.

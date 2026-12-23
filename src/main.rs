@@ -328,6 +328,11 @@ enum Command {
         #[command(subcommand)]
         command: EngineCommand,
     },
+    /// Inspect the retained decision history for a task or session
+    Wake {
+        #[command(subcommand)]
+        command: WakeCommand,
+    },
     /// Validate config files; bind and sync the workspace config repo as the owner
     Config {
         #[command(subcommand)]
@@ -430,6 +435,19 @@ enum EngineCommand {
         /// Set it in this project's settings instead of the owner's defaults
         #[arg(long)]
         project: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum WakeCommand {
+    /// Explain recent wake decisions for a task or session
+    Explain {
+        #[arg(long, conflicts_with = "session")]
+        task: Option<String>,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
     },
 }
 
@@ -1003,6 +1021,7 @@ async fn main() -> ExitCode {
         | Command::Usage { .. }
         | Command::Stats { .. } => unreachable!("forwarded to axl-server"),
         Command::Engine { command } => return engine_cmd(command).await,
+        Command::Wake { command } => return wake_cmd(command).await,
         Command::Config { command } => return config_cmd(command).await,
         Command::Move {
             from,
@@ -2135,6 +2154,29 @@ async fn engine_cmd(command: EngineCommand) -> ExitCode {
     };
     let code =
         axle::cli::engine::run(args, &env, &mut std::io::stdout(), &mut std::io::stderr()).await;
+    ExitCode::from(code)
+}
+
+async fn wake_cmd(command: WakeCommand) -> ExitCode {
+    use axle::cli::wake::{WakeArgs, WakeEnv};
+    let args = match command {
+        WakeCommand::Explain {
+            task,
+            session,
+            limit,
+        } => WakeArgs::Explain {
+            task,
+            session,
+            limit,
+        },
+    };
+    let env = WakeEnv {
+        home: home_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+        server_url: std::env::var("AXL_SERVER_URL").ok(),
+        token: std::env::var("AXL_TOKEN").ok(),
+    };
+    let code =
+        axle::cli::wake::run(args, &env, &mut std::io::stdout(), &mut std::io::stderr()).await;
     ExitCode::from(code)
 }
 

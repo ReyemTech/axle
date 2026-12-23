@@ -17,6 +17,10 @@ async fn human_notes(app: &App) -> Vec<String> {
 }
 
 async fn skipped_wakes(app: &App) -> u32 {
+    skipped_wakes_of(app, None).await
+}
+
+async fn skipped_wakes_of(app: &App, triggers: Option<Vec<axle::domain::WakeTrigger>>) -> u32 {
     use axle::domain::{WakeKind, WakeOutcome};
     use axle::store::AttemptQuery;
     app.state
@@ -27,7 +31,7 @@ async fn skipped_wakes(app: &App) -> u32 {
             session: None,
             task: None,
             from_agent: None,
-            triggers: None,
+            triggers,
             since: datetime!(2026-01-01 0:00 UTC),
             per_prompt: false,
         })
@@ -219,7 +223,8 @@ async fn start_now_unticked_creates_plain_open() {
     let infra = app.agent(INFRA, "mac", "claude-code").await;
     let project = infra.agent.project_id.unwrap();
     let csrf = csrf_for(&app, &cookie).await;
-    // Paused, so a routed task would leave a skipped attempt; a plain one leaves none.
+    // Paused, so a routed task would leave a skipped Start-now attempt; a plain one leaves
+    // none (only its held new-task announcement is skipped).
     app.post_form(
         "/ui/settings/wake-pause",
         Some(&cookie),
@@ -246,7 +251,18 @@ async fn start_now_unticked_creates_plain_open() {
         .unwrap();
     let task = app.state.store.get_task(id).await.unwrap().unwrap();
     assert_eq!(task.status, TaskStatus::Open);
-    assert_eq!(skipped_wakes(&app).await, 0);
+    assert!(!task.sanctioned);
+    assert_eq!(
+        skipped_wakes_of(&app, Some(vec![axle::domain::WakeTrigger::StartNow])).await,
+        0
+    );
+    let queued = app
+        .state
+        .store
+        .list_queued(app.state.clock.now())
+        .await
+        .unwrap();
+    assert!(queued.iter().all(|q| q.id != id), "{queued:?}");
 }
 
 #[tokio::test]

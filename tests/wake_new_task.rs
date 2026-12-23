@@ -20,7 +20,7 @@ use axle::service::tasks::{
     Caller, ClaimOutcome, Completion, FollowUp, FollowUpOutcome, NewRequest, NewTask, TaskService,
 };
 use axle::service::wake::WakeService;
-use axle::store::{AttemptQuery, PendingWake, Store};
+use axle::store::{AttemptQuery, DelegationDispatch, PendingWake, Store};
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
 use tokio::sync::broadcast;
@@ -447,7 +447,7 @@ store_matrix!(two_woken_sessions_race_and_one_wins, |store: Arc<
     assert_eq!((won, lost), (1, 1), "exactly one winner");
 });
 
-store_matrix!(the_creators_own_session_is_not_woken, |store: Arc<
+store_matrix!(the_creators_own_session_is_ranked_last, |store: Arc<
     dyn Store,
 >| async move {
     let env = Env::new(store);
@@ -466,7 +466,7 @@ store_matrix!(the_creators_own_session_is_not_woken, |store: Arc<
         )
         .await;
     assert_eq!(env.woken(&creator, WakeTrigger::NewTask).await, 0);
-    assert!(env.pending(&creator).await.is_empty());
+    assert_eq!(env.pending(&creator).await.len(), 1);
     assert_eq!(env.woken(&peer, WakeTrigger::NewTask).await, 1);
     assert_eq!(
         env.count(Count {
@@ -1302,11 +1302,200 @@ store_matrix!(
         assert_eq!(
             env.count(Count {
                 outcome: Some(WakeOutcome::Skipped),
+                trigger: Some(WakeTrigger::NewTask),
                 ..Count::default()
             })
             .await,
-            0
+            1
         );
+    }
+);
+
+store_matrix!(
+    a_held_project_new_task_intent_retries_with_its_original_trigger,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        // Create a sanctioned, claimable task before a worker is present. StartNow queues
+        // it for the ordinary wake tick; explicitly submit its NewTask fan-out below.
+        let task = env
+            .create(
+                Caller::Human,
+                PA,
+                NewTask {
+                    title: "held NewTask retry".into(),
+                    start_now: true,
+                    ..NewTask::default()
+                },
+            )
+            .await;
+        let idle = env.session_of(PA, "i").await;
+        env.idle(&idle).await;
+        env.setting(
+            PA,
+            "work.quiet_hours",
+            serde_json::json!({"ranges": [{"start": "08:00", "end": "10:00"}],
+                               "human_mail_only": false}),
+        )
+        .await;
+
+        env.wake.announce_new_task(&task, None).await.unwrap();
+        assert_eq!(env.woken(&idle, WakeTrigger::NewTask).await, 0);
+        let held = env
+            .store
+            .wake_attempts(
+                &AttemptQuery {
+                    kind: WakeKind::Wake,
+                    outcome: WakeOutcome::Skipped,
+                    session: None,
+                    task: Some(task.id),
+                    from_agent: None,
+                    triggers: Some(vec![WakeTrigger::NewTask]),
+                    since: T0,
+                    per_prompt: false,
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].detail.as_deref(), Some("quiet hours"));
+        assert!(
+            env.store
+                .list_queued(env.now())
+                .await
+                .unwrap()
+                .iter()
+                .any(|queued| queued.id == task.id)
+        );
+
+        env.setting(
+            PA,
+            "work.quiet_hours",
+            serde_json::json!({"ranges": [], "human_mail_only": false}),
+        )
+        .await;
+        env.wake.tick().await.unwrap();
+
+        let attempts = env
+            .store
+            .retained_wake_attempts(Some(task.id), Some(idle.session.id), 10)
+            .await
+            .unwrap();
+        assert!(
+            attempts
+                .iter()
+                .any(|attempt| attempt.outcome == WakeOutcome::Sent
+                    && attempt.trigger == WakeTrigger::NewTask),
+            "attempts after tick: {attempts:?}"
+        );
+        assert_eq!(env.woken(&idle, WakeTrigger::NewTask).await, 1);
+        assert_eq!(env.woken(&idle, WakeTrigger::Queue).await, 0);
+    }
+);
+
+store_matrix!(
+    a_held_new_task_retry_uses_its_only_creator_as_last_fallback,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let creator = env.session_of(PA, "creator").await;
+        env.idle(&creator).await;
+        env.setting(
+            PA,
+            "work.quiet_hours",
+            serde_json::json!({"ranges": [{"start": "08:00", "end": "10:00"}],
+                               "human_mail_only": false}),
+        )
+        .await;
+        // An agent's task is pull-only (Start now is the human's); the human's Plan this
+        // sanctions its backlog task and announces it, held here by quiet hours.
+        let task = env
+            .create(
+                Caller::Agent(&creator),
+                PA,
+                NewTask {
+                    title: "creator fallback after quiet hours".into(),
+                    backlog: true,
+                    ..NewTask::default()
+                },
+            )
+            .await;
+        let task = env.tasks.plan_this(task.id).await.unwrap();
+        assert!(task.sanctioned);
+        assert_eq!(env.woken(&creator, WakeTrigger::NewTask).await, 0);
+
+        env.setting(
+            PA,
+            "work.quiet_hours",
+            serde_json::json!({"ranges": [], "human_mail_only": false}),
+        )
+        .await;
+        env.wake.tick().await.unwrap();
+
+        assert_eq!(reserved(&env, &creator).await, Some(task.id));
+        assert_eq!(env.woken(&creator, WakeTrigger::NewTask).await, 1);
+    }
+);
+
+store_matrix!(
+    a_held_restack_retries_with_its_stable_id_without_pending_wakes,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let owner = env.session_of(PA, "restack-owner").await;
+        let task = env.human_task(PA, "restack task").await;
+        // The claimed task: the restack wake goes to its owner session.
+        let ClaimOutcome::Claimed(task) = env.tasks.claim(&owner, task.id).await.unwrap() else {
+            panic!("not claimed");
+        };
+        env.idle(&owner).await;
+        env.setting(
+            PA,
+            "work.quiet_hours",
+            serde_json::json!({"ranges": [{"start": "08:00", "end": "10:00"}],
+                               "human_mail_only": false}),
+        )
+        .await;
+
+        assert!(
+            !env.wake
+                .wake_restack_owner(&task, "rewritten-head")
+                .await
+                .unwrap()
+        );
+        assert!(env.pending(&owner).await.is_empty());
+
+        env.setting(
+            PA,
+            "work.quiet_hours",
+            serde_json::json!({"ranges": [], "human_mail_only": false}),
+        )
+        .await;
+        assert!(
+            env.wake
+                .wake_restack_owner(&task, "rewritten-head")
+                .await
+                .unwrap()
+        );
+        assert!(
+            env.wake
+                .wake_restack_owner(&task, "rewritten-head")
+                .await
+                .unwrap()
+        );
+        let attempts = env
+            .store
+            .retained_wake_attempts(Some(task.id), Some(owner.session.id), 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            attempts
+                .iter()
+                .filter(|attempt| attempt.trigger == WakeTrigger::Restack
+                    && attempt.outcome == WakeOutcome::Sent
+                    && attempt.detail.as_deref() == Some("rewritten-head"))
+                .count(),
+            1
+        );
+        assert!(env.pending(&owner).await.is_empty());
     }
 );
 
@@ -2261,6 +2450,71 @@ store_matrix!(
             })
             .await;
         assert_eq!(sent, 1, "one first wake inside the window");
+    }
+);
+
+store_matrix!(
+    autonomy_task_route_rechecks_delegation_before_reserving,
+    |store: Arc<dyn Store>| async move {
+        let pausing = common::pausing_store::PausingStore::new(store);
+        let mut env = Env::new(pausing.clone());
+        let worker = env.session_of(PA, "worker").await;
+        env.idle(&worker).await;
+        env.setting(PA, "work.wake_on_new_task", serde_json::json!(false))
+            .await;
+        env.setting(PA, "work.autonomy", serde_json::json!("pickup"))
+            .await;
+        let task = env.human_task(PA, "pick up after delegation opens").await;
+
+        // Candidate selection and the first task-level policy check have completed when
+        // the router reaches wake_caps. Open the delegation before its per-session gate.
+        let mut paused = pausing.pause_at("wake_caps");
+        let wake = env.wake.clone();
+        let routed_task = task.clone();
+        let route = tokio::spawn(async move {
+            wake.route(&routed_task, WakeTrigger::AutonomyPickup, None)
+                .await
+        });
+        paused.reached().await;
+        env.store
+            .record_delegation(&DelegationDispatch {
+                session: worker.session.id,
+                agent: worker.agent.id,
+                project: worker.agent.project_id,
+                call_id: Some("background-build"),
+                description: "build the task while the parent reviews output",
+                brief: "run the build and report its result",
+                model: None,
+                subagent_type: Some("general-purpose"),
+                isolation: None,
+                task_hints: &[],
+                launch: None,
+                now: env.now(),
+            })
+            .await
+            .unwrap();
+        paused.resume();
+
+        assert_eq!(
+            route.await.unwrap().unwrap(),
+            axle::service::wake::RouteOutcome::Queued
+        );
+        assert_eq!(env.woken(&worker, WakeTrigger::AutonomyPickup).await, 0);
+        assert_eq!(reserved(&env, &worker).await, None);
+        assert_eq!(pausing.calls("reserve_session"), 0);
+        assert_eq!(pausing.calls("open_delegations"), 1);
+        assert_eq!(
+            env.count(Count {
+                outcome: Some(WakeOutcome::Held),
+                session: Some(worker.session.id),
+                task: Some(task.id),
+                trigger: Some(WakeTrigger::AutonomyPickup),
+                ..Count::default()
+            })
+            .await,
+            1
+        );
+        assert!(env.wakes(worker.session.id).is_empty());
     }
 );
 

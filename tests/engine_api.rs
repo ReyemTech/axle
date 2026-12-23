@@ -10,6 +10,7 @@ use axle::config::ServerConfig;
 use axle::delivery::engine::decide::{Action, ActionKind, Decision, RuleContext, RuleId};
 use axle::delivery::engine::model::PrSnapshot;
 use axle::delivery::engine::registry::{ActionHandler, ActionTarget, HandlerOutcome, Rule};
+use axle::domain::{WakeAttempt, WakeKind, WakeOutcome, WakeTrigger};
 use axle::embed::{AuthError, Authenticator, Grant, Principal, Role, ScopeId, ServerBuilder};
 use axle::settings::SettingScope;
 use axle::store::sqlite::SqliteStore;
@@ -304,6 +305,128 @@ async fn activity_pages_with_a_cursor_and_filters() {
         let (status, body) = get(&app, &format!("/v1/engine/activity?{bad}"), "viewer").await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
     }
+}
+
+#[tokio::test]
+async fn wake_explain_is_viewer_read_only_and_requires_a_target() {
+    let app = app(true).await;
+    let (status, body) = get(&app, "/v1/engine/wake/explain", "viewer").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let project = axle::service::identity::IdentityService::resolve(
+        &*app.store,
+        &axle::clock::TestClock::new(T0),
+        axle::service::identity::IdentityInput {
+            project_key: Some("github.com/acme/wake-explain".into()),
+            folder: None,
+            host: "mac".into(),
+            harness: "claude-code".into(),
+            session: axle::domain::SessionId::new(),
+            token: {
+                let id = axle::domain::TokenId::new();
+                app.store.insert_token(id, "t", "t-hash", T0).await.unwrap();
+                id
+            },
+        },
+    )
+    .await
+    .unwrap()
+    .project
+    .unwrap()
+    .id;
+    let task = axle::domain::Task {
+        id: axle::domain::TaskId::new(),
+        project_id: project,
+        parent_id: None,
+        title: "Wake explain fixture".into(),
+        body: String::new(),
+        status: axle::domain::TaskStatus::Open,
+        owner_session_id: None,
+        owner_agent_id: None,
+        lease_expires_at: None,
+        lease_epoch: 0,
+        lease_ttl: None,
+        eligibility: axle::domain::Eligibility::default(),
+        created_by: axle::domain::Actor::Human,
+        created_at: T0,
+        updated_at: T0,
+        done_at: None,
+        acked_at: None,
+        version: 0,
+        requires_plan: false,
+        plan_state: axle::domain::PlanState::None,
+        block: None,
+        delivery_stage: None,
+        sanctioned: true,
+        request_depth: 0,
+        origin_task_id: None,
+        request_chain: Vec::new(),
+        request_dedupe_key: None,
+        priority: axle::domain::Priority::Normal,
+        size: axle::store::TaskSize::default(),
+        requirements: axle::store::TaskRequirements::default(),
+        rank: None,
+        plan_only: false,
+        docs: Vec::new(),
+    };
+    let event = axle::domain::TaskEvent {
+        id: uuid::Uuid::now_v7(),
+        task_id: task.id,
+        at: T0,
+        actor: task.created_by,
+        kind: axle::domain::TaskEventKind::Created,
+        note: None,
+        payload: None,
+    };
+    let first = axle::domain::Message {
+        id: axle::domain::MessageId::new(),
+        project_id: Some(project),
+        from: task.created_by,
+        to: axle::domain::Address::Task(task.id),
+        subject: Some(task.title.clone()),
+        body: String::new(),
+        importance: axle::domain::Importance::Normal,
+        task_id: Some(task.id),
+        reply_to: None,
+        created_at: T0,
+        kind: axle::domain::MessageKind::Message,
+        options: Vec::new(),
+    };
+    app.store
+        .insert_task(&task, &[], None, None, &event, &first, &[])
+        .await
+        .unwrap();
+    app.store
+        .insert_wake_attempt(&WakeAttempt {
+            id: uuid::Uuid::now_v7(),
+            kind: WakeKind::Wake,
+            trigger: WakeTrigger::Queue,
+            task_id: Some(task.id),
+            session_id: None,
+            from_agent_id: None,
+            runner_id: None,
+            run_id: None,
+            outcome: WakeOutcome::Skipped,
+            detail: Some("subscription_limit".into()),
+            pr_url: None,
+            at: T0,
+        })
+        .await
+        .unwrap();
+    let (status, body) = get(
+        &app,
+        &format!("/v1/engine/wake/explain?task={}", task.id),
+        "viewer",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"][0]["reason"], "subscription_limit");
+    let (status, _) = get(
+        &app,
+        &format!("/v1/engine/wake/explain?task={}", task.id),
+        "human",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
 }
 
 #[tokio::test]

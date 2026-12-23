@@ -97,7 +97,13 @@ async fn web_process_serves_the_stored_row_until_stale() {
         .filter(|(m, n)| before.get(*m).copied().unwrap_or(0) < **n)
         .map(|(m, _)| m.clone())
         .collect();
-    assert_eq!(used, vec!["autonomy_snapshot".to_string()]);
+    // The event relay may start after AppState construction and take its own cursor. The
+    // snapshot read itself remains one stored-row lookup; the cursor does not evaluate it.
+    assert!(used.contains(&"autonomy_snapshot".to_string()));
+    assert!(
+        used.iter()
+            .all(|method| matches!(method.as_str(), "autonomy_snapshot" | "outbox_start_cursor"))
+    );
 
     // Wake-ups paused, nothing published: the row stands while it is fresh.
     pause(&worker.store, true).await;

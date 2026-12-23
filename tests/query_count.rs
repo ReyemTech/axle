@@ -825,7 +825,9 @@ async fn store_calls_per_route() {
     // Standing jobs 3/5: the "Standing job" chip reads the task's job (one read).
     // Registry links read the project's enabled extension approvals once, even when none
     // are enabled; this fixed cost keeps the page bounded as tasks and links grow.
-    budget("task page", &task, 73);
+    // The wake engine's "Wake decisions" list reads the task's last ten wake attempts (one
+    // read).
+    budget("task page", &task, 74);
     // The Timeline panel (a fragment): the session, the task, one children read per level of
     // its tree (one here, a leaf) and one page of spans. Nothing per span or per task.
     budget("timeline fragment", &timeline, 4);
@@ -1196,9 +1198,11 @@ async fn wake_routing_calls() {
     // deferred one). The router's subscription gate adds a billing, an account and a limit
     // read per route (3 routes here): 38 before it. A task the human created adds one
     // read of its external refs per route, for the title's frame (an imported task is
-    // framed as from its source): 47 before that.
+    // framed as from its source): 47 before that. The wake engine adds two attempt reads
+    // per route, so a queued task keeps a held new-task announcement's trigger on retry
+    // (spec 2026-12-22-wake-engine): 49 before it.
     assert!(
-        turn_calls <= 50,
+        turn_calls <= 55,
         "idle turn: {turn_calls} calls: {turn_by:?}"
     );
     assert!(

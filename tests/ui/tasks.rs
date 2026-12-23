@@ -1696,6 +1696,29 @@ async fn task_page_says_why_a_task_was_not_routed() {
     assert_eq!(line.len(), 1, "{line:?}");
     assert!(line[0].starts_with("Not routed: "), "{line:?}");
     assert!(line[0].contains(INFRA), "{line:?}");
+    app.state
+        .store
+        .insert_wake_attempt(&axle::domain::WakeAttempt {
+            id: uuid::Uuid::now_v7(),
+            kind: axle::domain::WakeKind::Wake,
+            trigger: axle::domain::WakeTrigger::Queue,
+            task_id: Some(task.id),
+            session_id: None,
+            from_agent_id: None,
+            runner_id: None,
+            run_id: None,
+            outcome: axle::domain::WakeOutcome::Skipped,
+            detail: Some("subscription_limit".into()),
+            pr_url: None,
+            at: app.state.clock.now(),
+        })
+        .await
+        .unwrap();
+    let page = app
+        .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
+        .await;
+    assert_eq!(select_texts(&page, ".wake-explain li").len(), 1);
+    assert!(select_texts(&page, ".wake-explain li")[0].contains("subscription_limit"));
     // Claimed: no longer waiting, so the line goes.
     app.claim(&infra, task.id).await;
     let page = app
