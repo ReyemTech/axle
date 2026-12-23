@@ -48,7 +48,7 @@ pub const SECTIONS: &[Section] = &[
     Section {
         heading: "Projects & work",
         commands: &[
-            "project", "scope", "config", "report", "usage", "move", "check",
+            "project", "scope", "config", "report", "usage", "move", "check", "wake",
         ],
         layout: Layout::Rows,
     },

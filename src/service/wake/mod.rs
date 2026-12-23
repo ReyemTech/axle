@@ -554,6 +554,11 @@ impl WakeService {
                             if intent.trigger == WakeTrigger::HandoffContinue {
                                 // The handoff ticker retries continue prompts until one is
                                 // sent or explicitly skipped, so holds leave no log row.
+                            } else if intent.trigger == WakeTrigger::Restack {
+                                // Restack retries retain their stable head ID at the producer;
+                                // a generic pending wake has nowhere to store it.
+                                self.log_held_intent(&intent, Some(session), requester, reason)
+                                    .await?;
                             } else if matches!(
                                 intent.trigger,
                                 WakeTrigger::AutonomyResume | WakeTrigger::HandoffCompose
@@ -573,6 +578,9 @@ impl WakeService {
                             }
                         } else if intent.trigger == WakeTrigger::HandoffContinue {
                             // Leave retryable continue prompts out of retained wake history.
+                        } else if intent.trigger == WakeTrigger::Restack {
+                            self.log_held_intent(&intent, Some(session), requester, reason)
+                                .await?;
                         } else if matches!(intent.trigger, WakeTrigger::HandoffCompose) {
                             self.log_held_intent(&intent, Some(session), requester, reason)
                                 .await?;
@@ -658,6 +666,11 @@ impl WakeService {
                         return Ok(SubmitOutcome::Dropped(reason));
                     }
                     decide::Decision::Hold { reason, .. } => {
+                        if intent.trigger == WakeTrigger::Restack {
+                            self.log_held_intent(&intent, None, requester, reason)
+                                .await?;
+                            return Ok(SubmitOutcome::Held(reason));
+                        }
                         for (_, session) in self.store.list_sessions(project).await? {
                             if session.agent_id == agent {
                                 self.defer_inbox(
@@ -758,6 +771,11 @@ impl WakeService {
                             if intent.trigger == WakeTrigger::HandoffContinue {
                                 // The handoff ticker retries continue prompts until one is
                                 // sent or explicitly skipped, so holds leave no log row.
+                            } else if intent.trigger == WakeTrigger::Restack {
+                                // Restack retries retain their stable head ID at the producer;
+                                // a generic pending wake has nowhere to store it.
+                                self.log_held_intent(&intent, Some(session), from, reason)
+                                    .await?;
                             } else if matches!(
                                 intent.trigger,
                                 WakeTrigger::AutonomyResume | WakeTrigger::HandoffCompose
@@ -777,6 +795,9 @@ impl WakeService {
                             }
                         } else if intent.trigger == WakeTrigger::HandoffContinue {
                             // Leave retryable continue prompts out of retained wake history.
+                        } else if intent.trigger == WakeTrigger::Restack {
+                            self.log_held_intent(&intent, Some(session), from, reason)
+                                .await?;
                         } else if matches!(intent.trigger, WakeTrigger::HandoffCompose) {
                             self.log_held_intent(&intent, Some(session), from, reason)
                                 .await?;
@@ -827,6 +848,10 @@ impl WakeService {
                         return Ok(None);
                     }
                     decide::Decision::Hold { reason, .. } => {
+                        if intent.trigger == WakeTrigger::Restack {
+                            self.log_held_intent(&intent, None, from, reason).await?;
+                            return Ok(None);
+                        }
                         for (_, session) in self.store.list_sessions(project).await? {
                             if session.agent_id == agent {
                                 self.defer_inbox(
@@ -1032,6 +1057,7 @@ impl WakeService {
         let exclude = Exclusion {
             agent: requester,
             sessions: opts.exclude_sessions.clone(),
+            ..Exclusion::default()
         };
         // Without an allow-list the router gates by subscription headroom (see below).
         let judge = not_routed::Judge {
@@ -1152,6 +1178,9 @@ impl WakeService {
                 at: now,
             })
             .await?;
+        }
+        if let Some(creator) = opts.creator_last {
+            candidates.sort_by_key(|(_, session)| session.id == creator);
         }
         let ids: Vec<SessionId> = candidates.iter().map(|(_, s)| s.id).collect();
         let caps = self.caps_of(&ids, Some(task.id), now).await?;
@@ -3340,9 +3369,20 @@ impl WakeService {
         task: &Task,
         trigger: WakeTrigger,
     ) -> StoreResult<RouteOutcome> {
-        let exclude = self.exclusion(task).await?;
+        let mut exclude = self.exclusion(task).await?;
+        let mut creator_last = None;
+        if trigger == WakeTrigger::NewTask
+            && let Some(creator) = exclude.creator_session
+            && exclude.released_session != Some(creator)
+        {
+            // A held project announcement retries with the same last-ranked creator fallback
+            // as its initial fan-out. A separate release exclusion still takes precedence.
+            exclude.sessions.retain(|session| *session != creator);
+            creator_last = Some(creator);
+        }
         let opts = RouteOpts {
             exclude_sessions: exclude.sessions,
+            creator_last,
             ..RouteOpts::default()
         };
         self.route_with(task, trigger, exclude.agent, &opts).await
@@ -4346,6 +4386,8 @@ pub struct RouteOpts {
     pub reason: Option<String>,
     /// Never these sessions (the one that created or last released the task).
     pub exclude_sessions: Vec<SessionId>,
+    /// Keep this session eligible but place it after every other candidate.
+    pub creator_last: Option<SessionId>,
 }
 
 /// What [`WakeService::nudge_owner`] did.

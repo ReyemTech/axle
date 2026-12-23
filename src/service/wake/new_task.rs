@@ -153,6 +153,7 @@ impl WakeService {
         let exclude = Exclusion {
             agent: None,
             sessions: Vec::new(),
+            ..Exclusion::default()
         };
         let judge = Judge {
             trigger,

@@ -1957,6 +1957,7 @@ fn pickup_opts(now: OffsetDateTime) -> RouteOpts {
         autonomy: Some("pickup"),
         reason: None,
         exclude_sessions: Vec::new(),
+        creator_last: None,
     }
 }
 

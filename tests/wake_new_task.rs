@@ -1394,6 +1394,108 @@ store_matrix!(
 );
 
 store_matrix!(
+    a_held_new_task_retry_uses_its_only_creator_as_last_fallback,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let creator = env.session_of(PA, "creator").await;
+        env.setting(
+            PA,
+            "work.quiet_hours",
+            serde_json::json!({"ranges": [{"start": "08:00", "end": "10:00"}],
+                               "human_mail_only": false}),
+        )
+        .await;
+        let task = env
+            .create(
+                Caller::Agent(&creator),
+                PA,
+                NewTask {
+                    title: "creator fallback after quiet hours".into(),
+                    start_now: true,
+                    ..NewTask::default()
+                },
+            )
+            .await;
+        assert!(task.sanctioned);
+        assert_eq!(env.woken(&creator, WakeTrigger::NewTask).await, 0);
+
+        env.setting(
+            PA,
+            "work.quiet_hours",
+            serde_json::json!({"ranges": [], "human_mail_only": false}),
+        )
+        .await;
+        env.wake.tick().await.unwrap();
+
+        assert_eq!(reserved(&env, &creator).await, Some(task.id));
+        assert_eq!(env.woken(&creator, WakeTrigger::NewTask).await, 1);
+    }
+);
+
+store_matrix!(
+    a_held_restack_retries_with_its_stable_id_without_pending_wakes,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let owner = env.session_of(PA, "restack-owner").await;
+        let task = env.human_task(PA, "restack task").await;
+        assert!(matches!(
+            env.tasks.claim(&owner, task.id).await.unwrap(),
+            ClaimOutcome::Claimed(_)
+        ));
+        env.idle(&owner).await;
+        env.setting(
+            PA,
+            "work.quiet_hours",
+            serde_json::json!({"ranges": [{"start": "08:00", "end": "10:00"}],
+                               "human_mail_only": false}),
+        )
+        .await;
+
+        assert!(
+            !env.wake
+                .wake_restack_owner(&task, "rewritten-head")
+                .await
+                .unwrap()
+        );
+        assert!(env.pending(&owner).await.is_empty());
+
+        env.setting(
+            PA,
+            "work.quiet_hours",
+            serde_json::json!({"ranges": [], "human_mail_only": false}),
+        )
+        .await;
+        assert!(
+            env.wake
+                .wake_restack_owner(&task, "rewritten-head")
+                .await
+                .unwrap()
+        );
+        assert!(
+            env.wake
+                .wake_restack_owner(&task, "rewritten-head")
+                .await
+                .unwrap()
+        );
+        let attempts = env
+            .store
+            .retained_wake_attempts(Some(task.id), Some(owner.session.id), 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            attempts
+                .iter()
+                .filter(|attempt| attempt.trigger == WakeTrigger::Restack
+                    && attempt.outcome == WakeOutcome::Sent
+                    && attempt.detail.as_deref() == Some("rewritten-head"))
+                .count(),
+            1
+        );
+        assert!(env.pending(&owner).await.is_empty());
+    }
+);
+
+store_matrix!(
     a_direct_message_to_a_session_wakes_that_session,
     |store: Arc<dyn Store>| async move {
         let env = Env::new(store);

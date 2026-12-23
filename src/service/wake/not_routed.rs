@@ -36,6 +36,10 @@ const MAX_SCOPE_KEYS: usize = 4;
 pub struct Exclusion {
     pub agent: Option<AgentId>,
     pub sessions: Vec<SessionId>,
+    /// Same-project creating session, kept separate so a held NewTask retry can rank it last.
+    pub creator_session: Option<SessionId>,
+    /// Session excluded because it released the task after its latest unblock.
+    pub released_session: Option<SessionId>,
 }
 
 /// Why each session in a task's projects was passed over, plus the live sessions elsewhere.
@@ -290,6 +294,7 @@ impl WakeService {
         } else {
             None
         };
+        out.creator_session = creator;
         if let Some(session) = creator
             && unblocked.is_none()
         {
@@ -299,9 +304,11 @@ impl WakeService {
         if let Some(e) = released
             && unblocked.is_none_or(|u| (e.at, e.id) > u)
             && let Actor::Agent(_, session) = e.actor
-            && !out.sessions.contains(&session)
         {
-            out.sessions.push(session);
+            out.released_session = Some(session);
+            if !out.sessions.contains(&session) {
+                out.sessions.push(session);
+            }
         }
         Ok(out)
     }
