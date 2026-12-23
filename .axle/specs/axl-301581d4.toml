@@ -3,19 +3,15 @@
 [[spec]]
 name = "source-repo-defaults-to-project"
 run = "cargo nextest run --no-tests=fail -E 'binary(ui) & test(/^projects::source_form_defaults_repo_to_the_project/)'"
-expect = "fail"
 
 [[spec]]
 name = "source-refusal-inline-keeps-values"
 run = "cargo nextest run --no-tests=fail -E 'binary(ui) & test(/^projects::source_form_refusal_renders_inline_and_keeps_values/)'"
-expect = "fail"
 
 [[spec]]
 name = "source-probe-names-real-failure"
 run = "cargo nextest run --no-tests=fail -E 'binary(ui) & test(/^projects::source_form_names_the_real_probe_failure/)'"
-expect = "fail"
 
 [[spec]]
 name = "app-grants-decide-issue-write"
 run = "cargo nextest run --no-tests=fail -E 'test(/app_grants_returns_the_covering_installations_permissions/)'"
-expect = "fail"

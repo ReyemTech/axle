@@ -329,7 +329,10 @@ async fn issue_write_probe_requires_triage_or_higher_on_the_write_credential() {
 #[tokio::test]
 async fn issue_write_probe_reports_a_missing_repo_as_an_error() {
     let stub = GithubStub::start().await;
-    stub.get("/repos/acme/web", vec![StubResponse::json(404, json!({"message":"Not Found"}))]);
+    stub.get(
+        "/repos/acme/web",
+        vec![StubResponse::json(404, json!({"message":"Not Found"}))],
+    );
     let (client, _db) = client(&stub).await;
     assert_eq!(
         client.probe_issue_write_access(&repo()).await,
@@ -345,7 +348,9 @@ async fn issue_write_probe_app_shaped_response() {
     let stub = GithubStub::start().await;
     stub.get(
         "/repos/acme/web",
-        vec![StubResponse::ok(json!({"full_name":"acme/web","private":true}))],
+        vec![StubResponse::ok(
+            json!({"full_name":"acme/web","private":true}),
+        )],
     );
     let (client, _db) = client(&stub).await;
     assert_eq!(client.probe_issue_write_access(&repo()).await, Ok(false));

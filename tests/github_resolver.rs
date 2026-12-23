@@ -873,7 +873,10 @@ async fn app_grants_returns_the_covering_installations_permissions() {
         Some(("acme".to_string(), json!({"issues": "write"})))
     );
     let other = RepoRef::parse("acme/other").unwrap();
-    assert_eq!(r.app_grants(&other, TokenPurpose::Merge).await.unwrap(), None);
+    assert_eq!(
+        r.app_grants(&other, TokenPurpose::Merge).await.unwrap(),
+        None
+    );
     assert!(fx.stub.requests().is_empty(), "stored grants only");
 
     // `delivery.write_credential = pat`: a token writes, so no App grant decides.
@@ -899,6 +902,14 @@ async fn app_grants_returns_the_covering_installations_permissions() {
         Some(test_app("123")),
         None,
     );
-    assert_eq!(r.app_grants(&web(), TokenPurpose::Merge).await.unwrap(), None);
-    assert!(r.app_grants(&web(), TokenPurpose::Read).await.unwrap().is_some());
+    assert_eq!(
+        r.app_grants(&web(), TokenPurpose::Merge).await.unwrap(),
+        None
+    );
+    assert!(
+        r.app_grants(&web(), TokenPurpose::Read)
+            .await
+            .unwrap()
+            .is_some()
+    );
 }

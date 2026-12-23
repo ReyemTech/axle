@@ -520,7 +520,7 @@ pub async fn project_page(
     Query(q): Query<super::knowledge::FindingsQuery>,
 ) -> UiResult<Response> {
     let project = project_of(&state, &id).await?;
-    render_detail(&state, &session, &project, None, &q).await
+    render_detail(&state, &session, &project, None, &q, None).await
 }
 
 /// The detail page; `fresh` is a webhook secret just created or rotated, shown here once.
@@ -530,6 +530,7 @@ pub async fn render_detail(
     p: &Project,
     fresh: Option<&FreshSecret>,
     findings: &super::knowledge::FindingsQuery,
+    refused_source: Option<&super::task_sources::SourceRefused>,
 ) -> UiResult<Response> {
     let now = state.clock.now();
     let all = state.store.list_projects().await?;
@@ -670,7 +671,7 @@ pub async fn render_detail(
         rotate,
         delete,
         token_expiry,
-        sources: super::task_sources::view(state, p.id).await?,
+        sources: super::task_sources::view(state, p, refused_source).await?,
         findings: super::knowledge::panel(
             &*state.store,
             p.id,

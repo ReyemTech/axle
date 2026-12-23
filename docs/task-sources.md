@@ -34,7 +34,7 @@ Project Sources turn matching GitHub Issues into Axle tasks. Open a project in *
 
 ## Configure intake
 
-Choose a repository and one trigger:
+Choose a repository and one trigger. The repository starts as the project's own (`github.com/acme/web` is `acme/web`); a blank field saves that one, and a typed `owner/name` (another repository, or a monorepo's) wins. A local project has no default and needs one typed. The form shows only the fields the chosen trigger uses; a refused save comes back on the project page with the entered values and the reason beside the field it is about.
 
 - **Issue label** imports open issues while the configured label is present. The default label is `axle`.
 - **Projects v2 status** imports open issues currently in the configured project and status field value, commonly `Todo`.
@@ -50,7 +50,7 @@ A source can be bound to a standing job of the project (`project_task_sources.st
 
 A disabled job routes nothing: tasks import with default eligibility and without its instructions. A job grants no permissions; it only names who handles the work. Saving the source's intake settings keeps its bound job.
 
-The GitHub credential needs Issues read access to validate and import Issues, and Issues write access to post lifecycle comments and close completed Issues. Projects v2 intake also needs access to the selected project and status field. Axle checks read access when enabling the source; that probe does not prove write access. A missing write permission appears as a retrying lifecycle effect when GitHub refuses the write.
+The GitHub credential needs Issues read access to validate and import Issues, and Issues write access to post lifecycle comments and close completed Issues. Projects v2 intake also needs access to the selected project and status field. When a source is enabled, saving checks that the read credential can list the repository's Issues, then checks write access by the kind of write credential: for a GitHub App, the installation's stored grants must include Issues: write (no GitHub call; accept a new permission on GitHub and refresh it under **GitHub** in Settings); for a token, its role on the repository must be triage or higher. A role check cannot prove that a fine-grained token holds Issues: write; a missing write permission then appears as a retrying lifecycle effect when GitHub refuses the write. Each refusal names its real cause: an unreadable or mistyped repository, a rate limit, an unusable credential, or the missing grant or role.
 
 ## Imported task behavior
 

@@ -4,6 +4,7 @@
 //! pages.
 
 use super::*;
+use crate::github_stub::{GithubStub, StubResponse};
 
 const WEB: &str = "github.com/acme/web-app";
 
@@ -1006,4 +1007,302 @@ async fn standing_jobs_page_lists_each_jobs_schedules() {
         .await;
     let schedules = select_texts(&page, &format!("#job-{} .job-schedules", idle.id)).join(" ");
     assert!(schedules.contains("No schedules"), "{schedules}");
+}
+
+/// The saved repository of `project`'s GitHub source, if one is saved.
+async fn saved_source_repo(app: &App, project: axle::domain::ProjectId) -> Option<String> {
+    let host = axle::delivery::engine::github::github_host(&app.state.config.github.api_url);
+    let config = app
+        .state
+        .store
+        .get_task_source_config(project, "github", &host)
+        .await
+        .unwrap()?;
+    let raw: serde_json::Value = serde_json::from_str(&config.config_json).unwrap();
+    raw["repo"].as_str().map(str::to_string)
+}
+
+fn source_body(csrf: &str, fields: &[(&str, &str)]) -> String {
+    let mut all = vec![
+        ("repo", ""),
+        ("mode", "label"),
+        ("label", "axle"),
+        ("project_node_id", ""),
+        ("status_field", "Status"),
+        ("todo_value", "Todo"),
+    ];
+    for (k, v) in fields {
+        match all.iter_mut().find(|(n, _)| n == k) {
+            Some(slot) => slot.1 = v,
+            None => all.push((k, v)),
+        }
+    }
+    form(csrf, &all)
+}
+
+#[tokio::test]
+async fn source_form_defaults_repo_to_the_project() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let web = app.agent(WEB, "mac", "claude-code").await;
+    let project = web.agent.project_id.unwrap();
+    let page = app.get(&detail(project), Some(&cookie)).await;
+    assert_eq!(page.attrs("input[name=repo]", "value"), ["acme/web-app"]);
+    assert_eq!(
+        page.attrs("input[name=repo]", "placeholder"),
+        ["acme/web-app"]
+    );
+    assert!(page.attrs("input[name=repo]", "required").is_empty());
+    // The mode toggle's hooks (static/app.js hides the fields another mode uses).
+    assert_eq!(page.attrs("select[data-source-mode]", "name"), ["mode"]);
+    assert_eq!(
+        page.attrs("[data-source-for]", "data-source-for"),
+        [
+            "label",
+            "project_status",
+            "project_status",
+            "project_status"
+        ]
+    );
+    let js = include_str!("../../static/app.js");
+    assert!(js.contains("[data-source-for]") && js.contains("updateSourceModeFields();"));
+
+    let url = format!("/ui/projects/{project}/sources");
+    let r = app
+        .post_form(&url, Some(&cookie), &source_body(&csrf, &[]))
+        .await;
+    assert!(r.status.is_redirection(), "{} {}", r.status, r.body);
+    assert_eq!(
+        saved_source_repo(&app, project).await.as_deref(),
+        Some("acme/web-app")
+    );
+    let r = app
+        .post_form(
+            &url,
+            Some(&cookie),
+            &source_body(&csrf, &[("repo", "acme/other")]),
+        )
+        .await;
+    assert!(r.status.is_redirection(), "{}", r.status);
+    assert_eq!(
+        saved_source_repo(&app, project).await.as_deref(),
+        Some("acme/other")
+    );
+
+    // A local project has no repository to default to.
+    let local = app
+        .agent_in("local/macmini/scratch", None, "macmini", "codex")
+        .await;
+    let local_id = local.agent.project_id.unwrap();
+    let page = app.get(&detail(local_id), Some(&cookie)).await;
+    assert_eq!(page.attrs("input[name=repo]", "value"), [""]);
+    let r = app
+        .post_form(
+            &format!("/ui/projects/{local_id}/sources"),
+            Some(&cookie),
+            &source_body(&csrf, &[]),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+    assert!(r.text().contains("Enter the repository as owner/name."));
+    assert_eq!(
+        r.attrs("input[aria-invalid=true]", "name"),
+        ["repo"],
+        "the repository field is marked"
+    );
+}
+
+#[tokio::test]
+async fn source_form_refusal_renders_inline_and_keeps_values() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let web = app.agent(WEB, "mac", "claude-code").await;
+    let project = web.agent.project_id.unwrap();
+    let r = app
+        .post_form(
+            &format!("/ui/projects/{project}/sources"),
+            Some(&cookie),
+            &source_body(
+                &csrf,
+                &[
+                    ("mode", "project_status"),
+                    ("project_node_id", "PVT_kw1"),
+                    ("status_field", " "),
+                    ("todo_value", "Ready"),
+                ],
+            ),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+    let text = r.text();
+    assert!(text.contains("Enter the status field."), "{text}");
+    assert!(
+        !text.contains("Back to the overview"),
+        "the project page, not the error page"
+    );
+    assert_eq!(r.attrs("p.error[role=alert]", "id"), ["source-error"]);
+    assert_eq!(
+        r.attrs("input[aria-invalid=true]", "name"),
+        ["status_field"]
+    );
+    assert_eq!(
+        r.attrs("input[aria-invalid=true]", "aria-describedby"),
+        ["source-error"]
+    );
+    assert_eq!(r.attrs("input[name=project_node_id]", "value"), ["PVT_kw1"]);
+    assert_eq!(r.attrs("input[name=todo_value]", "value"), ["Ready"]);
+    assert_eq!(
+        r.attrs("select[name=mode] option[selected]", "value"),
+        ["project_status"]
+    );
+    assert_eq!(
+        saved_source_repo(&app, project).await,
+        None,
+        "nothing stored"
+    );
+}
+
+/// An app whose GitHub API is `stub`, with read and write tokens (or an env App with
+/// installation 7 on `acme/web-app` granting `issues`), and the WEB project.
+async fn source_fx(stub: &GithubStub, app_issues: Option<&str>) -> (App, String, String, String) {
+    let url = stub.url.clone();
+    let with_app = app_issues.is_some();
+    let app = app_with(move |c| {
+        *c = ServerConfig::from_lookup(|k| match k {
+            "DATABASE_URL" => Some("sqlite::memory:".into()),
+            "AXL_ADMIN_SECRET" => Some(SECRET.into()),
+            "AXL_GITHUB_TOKEN" if !with_app => Some("r0k".into()),
+            "AXL_GITHUB_MERGE_TOKEN" if !with_app => Some("w0k".into()),
+            "AXL_GITHUB_APP_ID" if with_app => Some("123".into()),
+            "AXL_GITHUB_APP_PRIVATE_KEY" if with_app => Some(crate::app_key::test_pem()),
+            "AXL_GITHUB_API_URL" => Some(url.clone()),
+            _ => None,
+        })
+        .unwrap();
+    })
+    .await;
+    if let Some(issues) = app_issues {
+        let host = axle::delivery::engine::github::github_host(&stub.url);
+        app.state
+            .store
+            .upsert_forge_account(&axle::store::ForgeAccountWrite {
+                forge: "github",
+                host: &host,
+                external_id: "7",
+                account_login: "acme",
+                account_kind: "organization",
+                app_id: "123",
+                selection: axle::store::RepoSelection::Selected,
+                repositories: &["acme/web-app".to_string()],
+                permissions: &serde_json::json!({"issues": issues, "metadata": "read"}),
+                events: &[],
+                status: axle::store::AccountStatus::Active,
+                binding: axle::store::AccountBinding::Auto,
+                now: axle::clock::Clock::now(&*app.clock),
+            })
+            .await
+            .unwrap();
+        stub.on(
+            "POST",
+            "/app/installations/7/access_tokens",
+            vec![StubResponse::json(
+                201,
+                serde_json::json!({"token": "ghs_x", "expires_at": "2099-01-01T00:00:00Z"}),
+            )],
+        );
+    }
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let web = app.agent(WEB, "mac", "claude-code").await;
+    let url = format!("/ui/projects/{}/sources", web.agent.project_id.unwrap());
+    (app, cookie, csrf, url)
+}
+
+const ISSUES_PROBE: &str = "/repos/acme/web-app/issues?state=open&per_page=1&page=1";
+
+async fn enable(app: &App, cookie: &str, csrf: &str, url: &str) -> Page {
+    app.post_form(
+        url,
+        Some(cookie),
+        &source_body(csrf, &[("repo", "acme/web-app"), ("enabled", "on")]),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn source_form_names_the_real_probe_failure() {
+    // A mistyped or unreadable repository.
+    let stub = GithubStub::start().await;
+    let (app, cookie, csrf, url) = source_fx(&stub, None).await;
+    let r = enable(&app, &cookie, &csrf, &url).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+    let text = select_texts(&r, "#source-error").join(" ");
+    assert!(
+        text.contains("GitHub cannot read Issues in acme/web-app (no access, or Issues are off)."),
+        "{text}"
+    );
+    assert!(!text.contains("Issues: write"), "{text}");
+    assert_eq!(r.attrs("input[aria-invalid=true]", "name"), ["repo"]);
+
+    // A rate limit is named as one.
+    let stub = GithubStub::start().await;
+    stub.get(ISSUES_PROBE, vec![StubResponse::ok(serde_json::json!([]))]);
+    stub.get(
+        "/repos/acme/web-app",
+        vec![StubResponse::rate_limited(4_102_444_800)],
+    );
+    let (app, cookie, csrf, url) = source_fx(&stub, None).await;
+    let r = enable(&app, &cookie, &csrf, &url).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+    let text = select_texts(&r, "#source-error").join(" ");
+    assert!(text.contains("acme/web-app: GitHub rate limited"), "{text}");
+    assert!(!text.contains("Issues: write"), "{text}");
+
+    // A token whose role is below triage.
+    let stub = GithubStub::start().await;
+    stub.get(ISSUES_PROBE, vec![StubResponse::ok(serde_json::json!([]))]);
+    stub.get(
+        "/repos/acme/web-app",
+        vec![StubResponse::ok(
+            serde_json::json!({"permissions": {"pull": true}}),
+        )],
+    );
+    let (app, cookie, csrf, url) = source_fx(&stub, None).await;
+    let r = enable(&app, &cookie, &csrf, &url).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+    assert!(
+        select_texts(&r, "#source-error").join(" ").contains(
+            "AXL_GITHUB_MERGE_TOKEN has less than triage access to acme/web-app, so it cannot comment on or close issues."
+        ),
+        "{:?}",
+        select_texts(&r, "#source-error")
+    );
+
+    // An App is decided by its installation's grant, without asking for a role.
+    let stub = GithubStub::start().await;
+    stub.get(ISSUES_PROBE, vec![StubResponse::ok(serde_json::json!([]))]);
+    let (app, cookie, csrf, url) = source_fx(&stub, Some("read")).await;
+    let r = enable(&app, &cookie, &csrf, &url).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+    assert!(
+        select_texts(&r, "#source-error").join(" ").contains(
+            "The GitHub App's installation on acme does not grant Issues: write for acme/web-app. Accept it on GitHub; see GitHub in Settings."
+        ),
+        "{:?}",
+        select_texts(&r, "#source-error")
+    );
+    assert!(
+        !stub
+            .requests()
+            .iter()
+            .any(|q| q.path_and_query == "/repos/acme/web-app"),
+        "no role probe for an App"
+    );
+    let stub = GithubStub::start().await;
+    stub.get(ISSUES_PROBE, vec![StubResponse::ok(serde_json::json!([]))]);
+    let (app, cookie, csrf, url) = source_fx(&stub, Some("write")).await;
+    let r = enable(&app, &cookie, &csrf, &url).await;
+    assert!(r.status.is_redirection(), "{} {}", r.status, r.body);
 }

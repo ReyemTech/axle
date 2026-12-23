@@ -1583,7 +1583,7 @@ without sending it (both are planned, see `docs/superpowers/plans/2026-12-19-cha
 
 ## Projects
 
-On a project page, **Task sources** can configure GitHub Issue intake by label, by a Projects v2 Todo status, or for every new issue. Enabling a source validates repository/project read access. Imported tasks show a GitHub issue link and use the normal plan gate. See [GitHub Issue task sources](task-sources.md) for configuration and lifecycle details.
+On a project page, **Task sources** can configure GitHub Issue intake by label, by a Projects v2 Todo status, or for every new issue. The repository starts as the project's own, and the form shows only the fields the chosen intake mode uses. Enabling a source checks Issues read access, and Issues write access by the App installation's grant or a token's role. A refused save stays on the project page with the entered values and the reason on the field. Imported tasks show a GitHub issue link and use the normal plan gate. See [GitHub Issue task sources](task-sources.md) for configuration and lifecycle details.
 
 <img src="images/projects.webp" width="1440" alt="The Projects page: a search field, then one row per project with its key, tasks by state, delivery stages, autonomy and delivery health, and an Open link to the project's page.">
 
