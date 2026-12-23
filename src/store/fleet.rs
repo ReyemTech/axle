@@ -197,9 +197,14 @@ impl FleetRun {
 
     /// Whether `node` matches the run's selector (the claim's own rule).
     pub fn placeable_on(&self, node: &FleetNode) -> bool {
-        self.require_node.as_ref().is_none_or(|n| *n == node.name)
-            && self.require_labels.iter().all(|l| node.labels.contains(l))
+        placeable(node, self.require_node.as_deref(), &self.require_labels)
     }
+}
+
+/// Whether `node` matches a selector, the claim's own rule: it is the named node, if one is
+/// named, and carries every one of `labels`.
+pub fn placeable(node: &FleetNode, name: Option<&str>, labels: &[String]) -> bool {
+    name.is_none_or(|n| n == node.name) && labels.iter().all(|l| node.labels.contains(l))
 }
 
 /// Labels as stored in `require_labels_json`: `NULL` for none.

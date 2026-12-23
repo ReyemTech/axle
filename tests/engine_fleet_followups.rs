@@ -502,6 +502,43 @@ store_matrix!(
     }
 );
 
+store_matrix!(
+    a_selector_no_node_matches_keeps_the_subtask_path,
+    |store| async move {
+        let f = fx(store, 1).await;
+        // Observed while the run is live: the round opens and waits for it.
+        f.project_failing().await;
+        f.tasks
+            .record_push(&f.harness, "/w/x", "feat/x", HEAD, false, false, None, None)
+            .await
+            .unwrap();
+        f.end_run().await;
+        // The only node still offers the harness, but lacks the label the project needs.
+        axle::service::settings::set(
+            &*f.store,
+            f.clock.now(),
+            axle::settings::SettingScope::Project(f.task.project_id),
+            "fleet.labels",
+            &serde_json::json!(["gpu"]),
+        )
+        .await
+        .unwrap();
+        f.clock.advance(Duration::minutes(30));
+        beat(&*f.store, &f.node, 1, f.clock.now()).await;
+        f.project_failing().await;
+        assert!(
+            f.followup_runs().await.is_empty(),
+            "no run no node can claim"
+        );
+        let round = f.round().await;
+        assert!(round["run"].is_null());
+        assert!(
+            round["task"].is_string(),
+            "the follow-up subtask, as without a fleet"
+        );
+    }
+);
+
 store_matrix!(an_offline_node_gets_no_followup_run, |store| async move {
     let f = fx(store, 1).await;
     f.end_run().await;

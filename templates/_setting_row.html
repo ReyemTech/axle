@@ -58,7 +58,7 @@
             newline after the tag is the one HTML drops, so a typed leading blank line stays
             and line numbers match what the save names. static/settings.js checks each line
             as you type into the line under it; the save checks every rule again. -#}
-        <textarea id="{{ r.key }}-{{ f.name }}" class="list-editor" name="{{ r.key }}:{{ f.name }}" rows="{{ f.rows }}" wrap="off" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="{{ f.placeholder }}" data-list-editor="{{ f.label }}"{% if !f.options.is_empty() %} data-list-keys="{% for o in f.options %}{{ o.value }}{% if !loop.last %} {% endif %}{% endfor %}"{% endif %} aria-describedby="{{ r.key }}-{{ f.name }}-check"{% if r.disabled_reason.is_some() %} disabled{% endif %}>
+        <textarea id="{{ r.key }}-{{ f.name }}" class="list-editor" name="{{ r.key }}:{{ f.name }}" rows="{{ f.rows }}" wrap="off" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="{{ f.placeholder }}" data-list-editor="{{ f.label }}"{% if !f.options.is_empty() %} data-list-keys="{% for o in f.options %}{{ o.value }}{% if !loop.last %} {% endif %}{% endfor %}"{% endif %}{% if f.words %} data-list-words{% endif %} aria-describedby="{{ r.key }}-{{ f.name }}-check"{% if r.disabled_reason.is_some() %} disabled{% endif %}>
 {{ f.value }}</textarea>
         <span class="list-editor-check" id="{{ r.key }}-{{ f.name }}-check" data-list-editor-check aria-live="polite" hidden></span>
         {% else if f.control == "time" %}

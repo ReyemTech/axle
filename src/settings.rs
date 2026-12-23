@@ -2147,6 +2147,22 @@ pub fn label_policy_from_lines(mode: &str, names: &str) -> Result<Value, String>
     Ok(json!({"mode": mode, "names": out}))
 }
 
+/// `fleet.labels` from the Settings editor: one label per line. A line that is not one
+/// word is an error naming the line, counted from 1 with blank lines included; blanks and
+/// repeats are dropped.
+pub fn labels_from_lines(text: &str) -> Result<Value, String> {
+    let mut out: Vec<&str> = Vec::new();
+    for (at, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        fleet_word(line).map_err(|why| format!("Fleet labels line {}: {why}", at + 1))?;
+        out.push(line);
+    }
+    labels(&json!(out))
+}
+
 fn text(v: &Value, max: usize) -> Result<Value, String> {
     let s = v.as_str().map(str::trim).unwrap_or_default();
     if s.is_empty() {

@@ -142,7 +142,10 @@ to any node that offers its harness. The node reports its labels from `node.toml
 
 - The **Run on fleet** form has optional **Node** and **Labels** fields (labels comma or
   space separated). Left blank, the project's [`fleet.node` and
-  `fleet.labels`](configuration.md) apply; filled in, the form wins.
+  `fleet.labels`](configuration.md) apply; filled in, the form wins. In Settings,
+  `fleet.labels` is a list editor, one label per line, checked line by line.
+- An automatic follow-up goes to the fleet only when a node matches the project's
+  selector; otherwise it takes the subtask path.
 - A lost run's retry, and **Retry** on a run, keep its selector.
 - A label `executor:<name>` names the node's executor (`local` without one). The Fleet page
   shows it, and for any executor but `local` warns that the node's scripts run with the

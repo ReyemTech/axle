@@ -151,17 +151,22 @@ pub async fn holding_run(store: &dyn Store, task: &Task) -> Result<Option<FleetR
     Ok(runs.into_iter().find(|r| r.session_id == Some(session)))
 }
 
-/// Whether an active, online node offers `harness` signed in at an accepted version (the
-/// claim's own gate): an automatic follow-up run is queued only then (a draining, removed,
-/// offline, signed-out or outdated node would leave it waiting).
-pub async fn harness_offered(
+/// Whether an active, online node that `task`'s project placement (`fleet.node`,
+/// `fleet.labels`) admits offers `harness` signed in at an accepted version (the claim's own
+/// gate): an automatic follow-up run is queued only then (a draining, removed, offline,
+/// signed-out, outdated or unmatched node would leave it waiting).
+pub async fn followup_offered(
     store: &dyn Store,
+    task: &Task,
     harness: &str,
     now: time::OffsetDateTime,
 ) -> Result<bool, StoreError> {
+    let settings = effective(store, Some(task.project_id)).await?;
+    let (node, labels) = (settings.fleet_node(), settings.fleet_labels());
     Ok(store.fleet_nodes().await?.iter().any(|n| {
         n.status == crate::store::NodeStatus::Active
             && n.online(now)
+            && crate::store::placeable(n, node.as_deref(), &labels)
             && n.harnesses.iter().any(|h| {
                 h.name == harness && h.signed_in() && wire::version_accepted(&h.name, &h.version)
             })

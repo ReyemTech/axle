@@ -78,8 +78,10 @@
     var out = document.getElementById(field.getAttribute('aria-describedby') || '');
     if (!out) return;
     var bad = [];
-    // A list of `key = Name` lines names its keys (data-list-keys); any other list is globs.
+    // A list of `key = Name` lines names its keys (data-list-keys), a list of single words
+    // says so (data-list-words); any other list is globs.
     var keys = field.hasAttribute('data-list-keys') ? field.getAttribute('data-list-keys').split(' ') : null;
+    var words = field.hasAttribute('data-list-words');
     var seen = {};
     field.value.split('\n').forEach(function (line, at) {
       var entry = line.trim();
@@ -87,6 +89,12 @@
       if (keys) {
         var wrong = whyName(entry, keys, seen);
         if (wrong) bad.push('Line ' + (at + 1) + ': ' + wrong + '.');
+        return;
+      }
+      if (words) {
+        // Mirrors `fleet_word` in src/settings.rs.
+        if (/[\s,]/.test(entry)) bad.push('Line ' + (at + 1) + ': "' + entry + '" must be one word, without spaces or commas.');
+        else if (Array.from(entry).length > 100) bad.push('Line ' + (at + 1) + ': longer than 100 characters.');
         return;
       }
       var reason = why(entry);
