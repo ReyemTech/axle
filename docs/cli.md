@@ -927,6 +927,7 @@ axl effects retry <effect-id> [--json] [--no-browser]
 ```
 
 Lists effects whose retry is due, whose lease expired, or that reached their attempt limit.
+Automatic retries use capped exponential backoff; attempt limits depend on the effect kind.
 Retry requeues eligible dead effects; the kind-specific handler rechecks current domain state
 before performing its side effect. A stopped event sink must be approved again in Registry.
 One-shot manual engine API sends are excluded because replaying their idempotency key must return
