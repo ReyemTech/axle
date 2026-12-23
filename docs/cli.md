@@ -928,7 +928,9 @@ axl effects retry <effect-id> [--json] [--no-browser]
 
 Lists effects whose retry is due, whose lease expired, or that reached their attempt limit.
 Retry requeues a dead effect; the kind-specific handler rechecks current domain state before
-performing its side effect. Commands act as the owner using `AXL_ADMIN_SECRET` when set,
+performing its side effect. One-shot manual engine API sends are excluded because replaying their
+idempotency key must return the original result rather than repeat the action. Commands act as
+the owner using `AXL_ADMIN_SECRET` when set,
 otherwise a one-hour `effects` grant approved in the browser. The same list and retry action
 are available under **Engine → Effects** in the web UI.
 

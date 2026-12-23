@@ -585,6 +585,8 @@ The **Effects** tab (`/ui/effects`) lists due retries, expired leases and dead e
 kind, stable key, attempt count and safe error class. An owner can requeue a dead effect;
 the handler checks current domain state before it acts. The matching owner command is
 [`axl effects`](cli.md#axl-effects).
+One-shot manual engine API sends cannot be requeued because their idempotency key must return
+the original result instead of repeating the action.
 
 The **Registry** tab lists built-in rules, their descriptions, settings keys and project
 configuration; each entry is marked **built-in** and shows whether the engine acts for it.

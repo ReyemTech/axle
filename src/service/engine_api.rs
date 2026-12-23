@@ -541,8 +541,12 @@ impl EngineApi {
                 now: self.clock.now(),
             })
             .await?;
-        let attempt = match claim {
-            SendClaim::Claimed { attempt, .. } => attempt,
+        let (attempt, lease_token) = match claim {
+            SendClaim::Claimed {
+                attempt,
+                lease_token,
+                ..
+            } => (attempt, lease_token),
             SendClaim::Busy(send) => {
                 return Err(if same_send(&send, &action, &digest) {
                     EngineApiError::Conflict {
@@ -629,6 +633,7 @@ impl EngineApi {
             .finish_engine_send(&EngineSendFinish {
                 send_key: &send_key,
                 attempt,
+                lease_token,
                 state,
                 error_class: error_class.as_deref(),
                 reason: &text,

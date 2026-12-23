@@ -50,14 +50,13 @@ pub const MAX_SEND_ATTEMPTS: i64 = 6;
 /// refusal retry bounded even though other auto-merge readiness failures retry indefinitely.
 pub const MAX_QUEUE_PENDING_ATTEMPTS: i64 = 3;
 const QUEUE_PENDING_COUNT_MARKER: &str = "\n[axl:queue_pending_count:v1=";
-/// The wait after the first failure; it doubles per attempt up to `MAX_BACKOFF`.
-pub const FIRST_BACKOFF: time::Duration = time::Duration::minutes(1);
-pub const MAX_BACKOFF: time::Duration = time::Duration::hours(1);
+/// Shared effects-queue retry limits (kept here for decision documentation).
+pub const FIRST_BACKOFF: time::Duration = time::Duration::seconds(5);
+pub const MAX_BACKOFF: time::Duration = time::Duration::minutes(30);
 
 /// The wait before attempt `attempt + 1` after attempt `attempt` failed.
 pub fn backoff(attempt: i64) -> time::Duration {
-    let doublings = u32::try_from(attempt.saturating_sub(1).clamp(0, 16)).unwrap_or(16);
-    (FIRST_BACKOFF * 2_i32.pow(doublings)).min(MAX_BACKOFF)
+    crate::service::effects::EffectsService::backoff(attempt)
 }
 
 /// The ledger key of an action: its idempotency key, which names the forge host, repo and PR,
@@ -471,11 +470,12 @@ impl Executor {
                 now,
             })
             .await?;
-        let (attempt, resumed_from) = match claim {
+        let (attempt, lease_token, resumed_from) = match claim {
             SendClaim::Claimed {
                 attempt,
+                lease_token,
                 resumed_from,
-            } => (attempt, resumed_from),
+            } => (attempt, lease_token, resumed_from),
             SendClaim::Finished(row) => {
                 let why = if row.backfilled {
                     format!("already done by the old poller ({})", row.reason)
@@ -582,7 +582,7 @@ impl Executor {
                 SendState::Failed,
                 Some("deferred".to_string()),
                 why.clone(),
-                Some(now + FIRST_BACKOFF),
+                Some(now + backoff(attempt)),
                 ActionOutcome::Pending,
             ),
             Performed::Sent(what) => (
@@ -648,6 +648,7 @@ impl Executor {
             .finish_engine_send(&EngineSendFinish {
                 send_key: &key,
                 attempt,
+                lease_token,
                 state,
                 error_class: class.as_deref(),
                 reason: &ledger_reason,

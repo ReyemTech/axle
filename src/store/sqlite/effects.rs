@@ -82,7 +82,7 @@ impl SqliteStore {
         now: time::OffsetDateTime,
     ) -> StoreResult<bool> {
         let mut tx = self.db.write().await?;
-        let n = sqlx::query("UPDATE effects_queue SET state='pending',attempts=0,next_attempt_at=?3,last_error_class=NULL,lease_token=NULL,lease_until=NULL,updated_at=?3 WHERE scope_id=?1 AND id=?2 AND state='dead'")
+        let n = sqlx::query("UPDATE effects_queue SET state='pending',attempts=0,next_attempt_at=?3,last_error_class=NULL,lease_token=NULL,lease_until=NULL,updated_at=?3 WHERE scope_id=?1 AND id=?2 AND state='dead' AND NOT (kind='engine_send' AND EXISTS (SELECT 1 FROM engine_sends s WHERE s.scope_id=effects_queue.scope_id AND s.send_key=effects_queue.effect_key AND s.rule='manual'))")
             .bind(self.db.scope()).bind(id.to_string()).bind(ts::enc(now)).execute(&mut *tx).await?.rows_affected();
         tx.commit().await?;
         Ok(n == 1)

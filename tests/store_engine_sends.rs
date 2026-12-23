@@ -48,10 +48,17 @@ async fn finish(
     next: Option<OffsetDateTime>,
     now: OffsetDateTime,
 ) -> bool {
+    let lease_token = store
+        .engine_send(send_key)
+        .await
+        .unwrap()
+        .and_then(|row| row.lease_token)
+        .expect("active send has a queue lease token");
     store
         .finish_engine_send(&EngineSendFinish {
             send_key,
             attempt,
+            lease_token,
             state,
             error_class: (state == SendState::Failed).then_some("unreachable"),
             reason: "r",
@@ -69,13 +76,14 @@ store_matrix!(send_claims_once, |store: Arc<dyn Store>| async move {
         .claim_engine_send(&claim(&k, "t/a", T0))
         .await
         .unwrap();
-    assert_eq!(
+    assert!(matches!(
         c,
         SendClaim::Claimed {
             attempt: 1,
-            resumed_from: None
+            resumed_from: None,
+            ..
         }
-    );
+    ));
     assert!(matches!(
         store
             .claim_engine_send(&claim(&k, "t/a", T0))
@@ -125,16 +133,17 @@ store_matrix!(
         };
         assert_eq!(row.error_class.as_deref(), Some("unreachable"));
         assert_eq!(row.next_attempt_at, Some(retry));
-        assert_eq!(
+        assert!(matches!(
             store
                 .claim_engine_send(&claim(&k, "t/a", retry))
                 .await
                 .unwrap(),
             SendClaim::Claimed {
                 attempt: 2,
-                resumed_from: None
+                resumed_from: None,
+                ..
             }
-        );
+        ));
         assert!(finish(&store, "t/a", 2, SendState::Failed, Some(retry), retry).await);
         assert!(matches!(
             store
@@ -155,6 +164,68 @@ store_matrix!(
 );
 
 store_matrix!(
+    send_dead_letter_can_be_retried_from_shared_queue,
+    |store: Arc<dyn Store>| async move {
+        let k = key();
+        for attempt in 1..=3 {
+            assert!(matches!(
+                store.claim_engine_send(&claim(&k, "t/dead", T0)).await.unwrap(),
+                SendClaim::Claimed { attempt: got, .. } if got == attempt
+            ));
+            assert!(finish(&store, "t/dead", attempt, SendState::Failed, Some(T0), T0).await);
+        }
+        let stuck = store
+            .list_stuck_effects(axle::store::StuckEffectsQuery { now: T0, limit: 10 })
+            .await
+            .unwrap();
+        let effect = stuck
+            .into_iter()
+            .find(|effect| effect.kind == "engine_send" && effect.effect_key == "t/dead")
+            .expect("exhausted send is visible in the shared dead-letter queue");
+        assert_eq!(effect.state, "dead");
+        assert!(store.retry_dead_effect(effect.id, T0).await.unwrap());
+        assert!(matches!(
+            store
+                .claim_engine_send(&claim(&k, "t/dead", T0))
+                .await
+                .unwrap(),
+            SendClaim::Claimed { attempt: 1, .. }
+        ));
+    }
+);
+
+store_matrix!(
+    manual_idempotency_send_is_not_operator_retried,
+    |store: Arc<dyn Store>| async move {
+        let k = key();
+        let request = EngineSendClaim {
+            key: &k,
+            head_sha: "aaa",
+            rule: "manual",
+            action_kind: "custom_manual_action",
+            task_id: None,
+            send_key: "manual@digest",
+            lease: LEASE,
+            max_attempts: 1,
+            now: T0,
+        };
+        assert!(matches!(
+            store.claim_engine_send(&request).await.unwrap(),
+            SendClaim::Claimed { attempt: 1, .. }
+        ));
+        assert!(finish(&store, "manual@digest", 1, SendState::Failed, Some(T0), T0).await);
+        let effect = store
+            .list_stuck_effects(axle::store::StuckEffectsQuery { now: T0, limit: 10 })
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|effect| effect.kind == "engine_send" && effect.effect_key == "manual@digest")
+            .expect("failed one-shot send is dead-lettered");
+        assert!(!store.retry_dead_effect(effect.id, T0).await.unwrap());
+    }
+);
+
+store_matrix!(
     send_stale_lease_is_reclaimed_with_previous_claim,
     |store: Arc<dyn Store>| async move {
         let k = key();
@@ -165,16 +236,17 @@ store_matrix!(
         // The process died before finishing: once the lease runs out the next attempt takes
         // it over and learns when the lost attempt started.
         let later = T0 + LEASE + Duration::seconds(1);
-        assert_eq!(
+        assert!(matches!(
             store
                 .claim_engine_send(&claim(&k, "t/a", later))
                 .await
                 .unwrap(),
             SendClaim::Claimed {
                 attempt: 2,
-                resumed_from: Some(T0)
+                resumed_from: Some(T0),
+                ..
             }
-        );
+        ));
         // The lost attempt can no longer finish it.
         assert!(!finish(&store, "t/a", 1, SendState::Sent, None, later).await);
         assert!(finish(&store, "t/a", 2, SendState::Sent, None, later).await);
@@ -315,7 +387,11 @@ store_matrix!(send_deferred_attempt_is_refunded, |store: Arc<
 >| async move {
     let k = key();
     for _ in 0..5 {
-        let SendClaim::Claimed { attempt, .. } = store
+        let SendClaim::Claimed {
+            attempt,
+            lease_token,
+            ..
+        } = store
             .claim_engine_send(&claim(&k, "t/a", T0))
             .await
             .unwrap()
@@ -328,6 +404,7 @@ store_matrix!(send_deferred_attempt_is_refunded, |store: Arc<
                 .finish_engine_send(&EngineSendFinish {
                     send_key: "t/a",
                     attempt,
+                    lease_token,
                     state: SendState::Failed,
                     error_class: Some("deferred"),
                     reason: "row behind",
@@ -356,20 +433,25 @@ store_matrix!(send_refund_keeps_a_stale_attempt_out, |store: Arc<
                 .await
                 .unwrap()
             {
-                SendClaim::Claimed { attempt, .. } => attempt,
+                SendClaim::Claimed {
+                    attempt,
+                    lease_token,
+                    ..
+                } => (attempt, lease_token),
                 other => panic!("claimable: {other:?}"),
             }
         }
     };
-    let stale = claimed(T0).await;
+    let (stale, stale_token) = claimed(T0).await;
     let later = T0 + LEASE + Duration::seconds(1);
-    let taken = claimed(later).await;
+    let (taken, taken_token) = claimed(later).await;
     assert!(taken > stale);
     assert!(
         store
             .finish_engine_send(&EngineSendFinish {
                 send_key: "t/s",
                 attempt: taken,
+                lease_token: taken_token,
                 state: SendState::Failed,
                 error_class: Some("deferred"),
                 reason: "row behind",
@@ -380,8 +462,23 @@ store_matrix!(send_refund_keeps_a_stale_attempt_out, |store: Arc<
             .await
             .unwrap()
     );
-    let next = claimed(later).await;
+    let (next, _) = claimed(later).await;
     assert!(next > stale, "{next} reuses the stale attempt's {stale}");
-    assert!(!finish(&store, "t/s", stale, SendState::Sent, None, later).await);
+    assert!(
+        !store
+            .finish_engine_send(&EngineSendFinish {
+                send_key: "t/s",
+                attempt: stale,
+                lease_token: stale_token,
+                state: SendState::Sent,
+                error_class: None,
+                reason: "stale attempt",
+                next_attempt_at: None,
+                refund: false,
+                now: later,
+            })
+            .await
+            .unwrap()
+    );
     assert!(finish(&store, "t/s", next, SendState::Sent, None, later).await);
 });

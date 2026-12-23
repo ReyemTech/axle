@@ -728,6 +728,8 @@ pub struct EngineSend {
     pub task_id: Option<Uuid>,
     pub state: SendState,
     pub attempts: i64,
+    /// Mirrored from the shared effects queue while this send is leased.
+    pub lease_token: Option<Uuid>,
     pub lease_until: Option<OffsetDateTime>,
     pub next_attempt_at: Option<OffsetDateTime>,
     pub error_class: Option<String>,
@@ -764,6 +766,7 @@ pub enum SendClaim {
     /// the caller must check whether that attempt's effect is already there.
     Claimed {
         attempt: i64,
+        lease_token: Uuid,
         resumed_from: Option<OffsetDateTime>,
     },
     /// Sent or skipped already.
@@ -781,6 +784,7 @@ pub enum SendClaim {
 pub struct EngineSendFinish<'a> {
     pub send_key: &'a str,
     pub attempt: i64,
+    pub lease_token: Uuid,
     pub state: SendState,
     pub error_class: Option<&'a str>,
     pub reason: &'a str,
@@ -802,45 +806,6 @@ pub struct EngineSendSeed<'a> {
     pub send_key: &'a str,
     pub reason: &'a str,
     pub now: OffsetDateTime,
-}
-
-/// What a claim does with the row it found (`claim_step`), shared by both backends.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ClaimStep {
-    /// No row: insert one as `sending`, attempt 1.
-    Insert,
-    /// Take the row: `sending`, `attempts` + 1, a fresh lease. `resumed_from` is the claim
-    /// time of an attempt whose lease ran out.
-    Take {
-        resumed_from: Option<OffsetDateTime>,
-    },
-    /// Leave it; report this.
-    Report(Box<SendClaim>),
-}
-
-/// The rule of `Store::claim_engine_send` for the row found under the write lock.
-pub fn claim_step(row: Option<&EngineSend>, max_attempts: i64, now: OffsetDateTime) -> ClaimStep {
-    let Some(r) = row else {
-        return ClaimStep::Insert;
-    };
-    match r.state {
-        SendState::Sent | SendState::Skipped => {
-            ClaimStep::Report(Box::new(SendClaim::Finished(r.clone())))
-        }
-        SendState::Sending if r.lease_until.is_some_and(|l| l > now) => {
-            ClaimStep::Report(Box::new(SendClaim::Busy(r.clone())))
-        }
-        _ if r.attempts >= max_attempts => {
-            ClaimStep::Report(Box::new(SendClaim::GaveUp(r.clone())))
-        }
-        SendState::Sending => ClaimStep::Take {
-            resumed_from: r.claimed_at,
-        },
-        SendState::Failed if r.next_attempt_at.is_some_and(|n| n > now) => {
-            ClaimStep::Report(Box::new(SendClaim::Waiting(r.clone())))
-        }
-        SendState::Failed => ClaimStep::Take { resumed_from: None },
-    }
 }
 
 /// The `rollup_state.domain` that holds the engine's last reconcile pass

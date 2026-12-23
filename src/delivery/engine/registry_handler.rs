@@ -261,11 +261,12 @@ impl ActionHandler for RegistryHandler {
                     now,
                 })
                 .await;
-            let (attempt, resumed) = match claim {
+            let (attempt, lease_token, resumed) = match claim {
                 Ok(SendClaim::Claimed {
                     attempt,
+                    lease_token,
                     resumed_from,
-                }) => (attempt, resumed_from.is_some()),
+                }) => (attempt, lease_token, resumed_from.is_some()),
                 // Done, or given up: this entry is finished either way.
                 Ok(SendClaim::Finished(_) | SendClaim::GaveUp(_)) => continue,
                 Ok(SendClaim::Busy(_) | SendClaim::Waiting(_)) => {
@@ -293,6 +294,7 @@ impl ActionHandler for RegistryHandler {
                 .finish_engine_send(&EngineSendFinish {
                     send_key: &send_key,
                     attempt,
+                    lease_token,
                     state,
                     error_class: class,
                     reason: &reason,
