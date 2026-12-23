@@ -154,9 +154,10 @@ impl EventSinkService {
         let mut sent = 0;
         let mut failed_store = None;
         for event in self.store.relay_outbox_since(cursor, BATCH).await? {
-            // Stop well before the lease ends (a call takes at most the guard's 10 s), so
-            // another worker never delivers this sink at the same time.
-            if self.clock.now() >= now + LEASE - SAFETY {
+            // Stop well before the lease ends, so another worker never delivers this sink at
+            // the same time.
+            let deadline = now + LEASE - SAFETY;
+            if self.clock.now() >= deadline {
                 break;
             }
             let id = event_id(&self.scope, event.seq);
@@ -185,7 +186,14 @@ impl EventSinkService {
             if !self.still_approved(project, sink).await? {
                 break;
             }
-            match self.remote.post(sink, &body, &id, None).await {
+            // The whole call, connection setup and DNS included, ends inside the lease.
+            let call = self.remote.post(sink, &body, &id, None);
+            let left =
+                std::time::Duration::try_from(deadline - self.clock.now()).unwrap_or_default();
+            match tokio::time::timeout(left, call)
+                .await
+                .unwrap_or(Err(RemoteError::Timeout))
+            {
                 Ok(_) => {
                     cursor = event.seq;
                     sent += 1;

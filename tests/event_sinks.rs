@@ -610,3 +610,43 @@ async fn a_switch_off_during_a_pass_stops_it_before_the_next_call() {
     assert_eq!(h.tick().await, 1);
     assert_eq!(h.calls(), 1);
 }
+
+#[tokio::test]
+async fn a_stalled_connection_ends_inside_the_lease_as_a_failure() {
+    // The first call takes most of the lease (on the test clock); the second never connects,
+    // as a stalled DNS lookup would. The pass gives up when the lease's margin begins.
+    let (base, seen, statuses) = sink().await;
+    let clock_slot: Arc<Mutex<Option<Arc<TestClock>>>> = Arc::default();
+    let slot = clock_slot.clone();
+    let connector: axle::service::mcp_proxy::Connector =
+        Arc::new(move |source: String, _permissions| {
+            let url = source.replace("https://hooks.acme.dev", &base);
+            let clock = slot.lock().unwrap().take();
+            Box::pin(async move {
+                match clock {
+                    Some(clock) => clock.advance(Duration::seconds(89)),
+                    None => std::future::pending::<()>().await,
+                }
+                Ok((reqwest::Client::new(), url))
+            })
+        });
+    let h = Harness::build(
+        index("https://hooks.acme.dev/axle", "hooks.acme.dev"),
+        Some(connector),
+        seen,
+        statuses,
+    )
+    .await;
+    h.tick().await;
+    let first = h.emit(h.task(TaskId::new())).await;
+    h.emit(h.task(TaskId::new())).await;
+    *clock_slot.lock().unwrap() = Some(h.clock.clone());
+    let started = std::time::Instant::now();
+    assert_eq!(h.tick().await, 1);
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    let row = h.sink_row().await;
+    assert_eq!(
+        (row.cursor_seq, row.failures, row.last_error.as_deref()),
+        (first, 1, Some("timeout"))
+    );
+}
