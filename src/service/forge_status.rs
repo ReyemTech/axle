@@ -170,10 +170,11 @@ async fn lane(
             });
             // Nothing judged: a stored token's why is a problem to fix, an env token's is
             // how to check it.
+            // A stored token's check that ended early keeps its error beside what it found.
             let (error, fix) = match (&missing, &judged.source) {
-                (None, CredentialSource::StoredPat { .. }) => (why, fix),
+                (None, CredentialSource::StoredPat { .. }) => (judged.problem.or(why), fix),
                 (None, _) => (None, fix.or(why)),
-                _ => (None, fix),
+                _ => (judged.problem, fix),
             };
             let source = judged.source;
             let lane = LaneStatus {

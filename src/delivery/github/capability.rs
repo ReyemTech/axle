@@ -20,6 +20,8 @@ pub struct Judged {
     pub source: CredentialSource,
     pub kind: CredentialKind,
     pub verdicts: Vec<(Capability, Verdict)>,
+    /// Why the evidence is incomplete: a stored token's check that ended early.
+    pub problem: Option<String>,
 }
 
 impl Judged {
@@ -83,6 +85,7 @@ fn unrecorded_as(
     };
     Judged {
         source: source.clone(),
+        problem: None,
         kind,
         verdicts: all(caps_for(caps, purpose, kind), |c| Verdict::Unknown {
             what: c.words(),
@@ -112,6 +115,7 @@ impl CredentialResolver {
                         from_grants(&grants, c, &account, &path)
                     }),
                     source,
+                    problem: None,
                 },
                 None => unrecorded(&source, purpose, caps),
             },
@@ -135,6 +139,7 @@ impl CredentialResolver {
                     verdicts: all(caps_for(caps, purpose, kind), |c| {
                         from_token_check(check.as_ref(), kind, c, &path)
                     }),
+                    problem: check.as_ref().and_then(|c| c.error.clone()),
                     source,
                 }
             }

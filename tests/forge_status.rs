@@ -502,3 +502,32 @@ async fn capability_env_lane_says_how_to_check_it() {
             .contains("store the token with axl github token")
     );
 }
+
+#[tokio::test]
+async fn capability_partial_token_check_keeps_its_error() {
+    let f = fx(None, false).await;
+    f.stub.on(
+        "GET",
+        "/user",
+        vec![StubResponse::ok(json!({ "login": "mario" }))],
+    );
+    let check = json!({ "checked_at": "2026-12-09T09:00:00Z", "repos": [
+        { "repo": "acme/api", "visible": true, "missing": [], "error": "HTTP 502",
+          "checked": ["Metadata: read", "Pull requests: read"] }
+    ]});
+    f.svc
+        .store_pat(
+            TokenPurpose::Read,
+            SecretString::from("ghp_storedREAD"),
+            "owner",
+            Some(check),
+        )
+        .await
+        .unwrap();
+    f.rate_limit("Bearer ghp_storedREAD", 4000);
+    let s = f.status().await;
+    let api = repo(&s, "acme/api");
+    assert_eq!(api.read.missing, Some(vec![]));
+    assert_eq!(api.read.error.as_deref(), Some("HTTP 502"));
+    assert!(api.read.unverified.contains(&"Contents: read".to_string()));
+}
