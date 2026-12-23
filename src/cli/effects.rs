@@ -29,16 +29,16 @@ struct ListReply {
     effects: Vec<EffectRow>,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub enum EffectsCommand<'a> {
+#[derive(Debug, Clone)]
+pub enum EffectsCommand {
     List,
-    Retry(&'a str),
+    Retry(String),
 }
 
 /// Runs one owner-only effects command. `json` keeps stdout machine-readable.
 pub async fn run(
     env: &mut HostEnv<'_>,
-    command: EffectsCommand<'_>,
+    command: EffectsCommand,
     json: bool,
     no_browser: bool,
     server_url: Option<&str>,

@@ -1527,7 +1527,7 @@ async fn effects(command: EffectsCommand, json: bool, no_browser: bool) -> CliRe
     };
     let command = match command {
         EffectsCommand::List => Cmd::List,
-        EffectsCommand::Retry { id } => Cmd::Retry(&id),
+        EffectsCommand::Retry { id } => Cmd::Retry(id),
     };
     let server_url = std::env::var("AXL_SERVER_URL").ok();
     axle::cli::effects::run(&mut env, command, json, no_browser, server_url.as_deref()).await?;
