@@ -37,13 +37,13 @@ revocation per device, cookie lifetime).
 
 **Schema.** Two migrations, the same names in both backends:
 
-- `202612232000_rebuild_token_kinds`: widens `tokens.kind` and `enrollments.purpose` with
+- `202612232350_rebuild_token_kinds`: widens `tokens.kind` and `enrollments.purpose` with
   `operator`. Postgres swaps the two CHECK constraints in place; SQLite rebuilds both tables
   as pure copies (every column in order, the UNIQUE columns, `enrollments_status_expiry`,
   both enrollment scope triggers) outside sqlx's transaction with foreign keys off, then runs
   `PRAGMA foreign_key_check`. Both files carry `-- axl:rebuild`, so an older axl refuses the
   database.
-- `202612232001_operator_tokens`: nullable `tokens.role` and `enrollments.role`, plain text
+- `202612232351_operator_tokens`: nullable `tokens.role` and `enrollments.role`, plain text
   without CHECK. No rows written.
 
 **Domain.** `TokenKind::Operator`, `EnrollmentPurpose::Operator`, `OperatorRole { Teammate,

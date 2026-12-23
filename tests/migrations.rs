@@ -2862,7 +2862,7 @@ async fn findings_doc_rebuild_keeps_every_row() {
 }
 
 /// The `rebuild_token_kinds` migration's version.
-const TOKEN_KINDS_REBUILD: i64 = 202612232000;
+const TOKEN_KINDS_REBUILD: i64 = 202612232350;
 
 /// `rebuild_token_kinds` rebuilds SQLite's `tokens` and `enrollments` to widen the kind and
 /// purpose CHECKs with `operator`: every row of both (and of the tables that reference

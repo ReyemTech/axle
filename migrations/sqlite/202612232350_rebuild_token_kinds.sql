@@ -1,7 +1,7 @@
 -- no-transaction
 -- axl:rebuild widens the `tokens.kind` CHECK and the `enrollments.purpose` CHECK with `operator`; SQLite cannot change a CHECK in place, so both tables are rebuilt keeping every column, index and trigger.
 -- Operator tokens (docs/superpowers/specs/2026-12-23-public-operator-api-design.md), SQLite
--- flavour. Kept in step with migrations/postgres/202612232000_rebuild_token_kinds.sql.
+-- flavour. Kept in step with migrations/postgres/202612232350_rebuild_token_kinds.sql.
 --
 -- The create-copy-drop-rename procedure of 202612200510_rebuild_tasks_backlog. Foreign keys
 -- must be off while an old table is dropped, and `PRAGMA foreign_keys` is a no-op inside a

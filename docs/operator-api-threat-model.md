@@ -60,7 +60,7 @@ login cannot be collected by a poll without the operator purpose.
 ## Rollback
 
 The migration that adds the `operator` kind rebuilds the `tokens` and `enrollments` tables
-on SQLite (`202612232000_rebuild_token_kinds`). An older axl refuses a database that ran it,
+on SQLite (`202612232350_rebuild_token_kinds`). An older axl refuses a database that ran it,
 so a release with it cannot be rolled back to an older binary. During a Postgres rollout, an
 old pod that reads an operator token cannot parse its kind and answers 500 for that token
 only.

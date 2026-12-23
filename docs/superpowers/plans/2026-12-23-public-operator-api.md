@@ -7,8 +7,8 @@ Design: `docs/superpowers/specs/2026-12-23-public-operator-api-design.md`. Paren
 
 1. Commit `.axle/specs/axl-31f50f57.toml` with the four acceptance specs, each
    `expect = "fail"`.
-2. Migrations `202612232000_rebuild_token_kinds` (rebuild marker; SQLite table rebuilds,
-   Postgres CHECK swaps) and `202612232001_operator_tokens` (nullable `role` columns).
+2. Migrations `202612232350_rebuild_token_kinds` (rebuild marker; SQLite table rebuilds,
+   Postgres CHECK swaps) and `202612232351_operator_tokens` (nullable `role` columns).
    Test: `migrations::token_kinds_rebuild_keeps_every_row`.
 3. Domain: `TokenKind::Operator`, `EnrollmentPurpose::Operator`, `OperatorRole`.
 4. Store: `check_token_scopes` returns `VerifiedToken`; `decide_device` takes the role;
