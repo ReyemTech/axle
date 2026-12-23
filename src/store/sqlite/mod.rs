@@ -1702,6 +1702,10 @@ impl Store for SqliteStore {
         SqliteStore::task_events_page(self, id, kind, before, limit).await
     }
 
+    async fn human_event_devices(&self, id: TaskId) -> StoreResult<Vec<(uuid::Uuid, String)>> {
+        SqliteStore::human_event_devices(self, id).await
+    }
+
     async fn task_events_activity_page(
         &self,
         project: Option<ProjectId>,

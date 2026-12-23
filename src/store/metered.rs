@@ -1756,6 +1756,11 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn human_event_devices(&self, id: TaskId) -> StoreResult<Vec<(uuid::Uuid, String)>> {
+        self.timed("human_event_devices", self.inner.human_event_devices(id))
+            .await
+    }
+
     async fn task_events_activity_page(
         &self,
         project: Option<ProjectId>,

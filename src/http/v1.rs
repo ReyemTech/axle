@@ -779,7 +779,7 @@ pub struct SettingsQuery {
 
 /// The effective settings for `?project=<key>` (or the owner's defaults): each key's value,
 /// source and whether this release enforces it. Read-only; only the UI writes settings.
-async fn settings_get(
+pub(crate) async fn settings_get(
     State(state): State<AppState>,
     Query(q): Query<SettingsQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -863,7 +863,7 @@ async fn config_validate(
 /// What autonomy does and why not, per project (`?project=<key>` for one): the mode, its
 /// state, holds in words, account limit readings, the API budget, the tasks it is nudging
 /// and those it stopped offering. Read-only.
-async fn autonomy_get(
+pub(crate) async fn autonomy_get(
     State(state): State<AppState>,
     Query(q): Query<SettingsQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {

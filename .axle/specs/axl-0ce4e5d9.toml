@@ -3,16 +3,13 @@
 [[spec]]
 name = "plan-approval-as-human-via-device"
 run = "cargo nextest run --test server -E 'test(/^http_operator::plan_approval_is_the_human_via_the_device/)'"
-expect = "fail"
 
 # Option C lets a device write settings; the name stays, the meaning is
 # "a device token cannot list or revoke devices".
 [[spec]]
 name = "device-cannot-write-settings"
 run = "cargo nextest run --test server -E 'test(/^http_operator::device_token_cannot_write_settings/)'"
-expect = "fail"
 
 [[spec]]
 name = "openapi-matches-router"
 run = "cargo nextest run --test server -E 'test(/^http_operator::openapi_lists_every_operator_route/)'"
-expect = "fail"

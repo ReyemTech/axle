@@ -1630,6 +1630,9 @@ pub trait Store: Send + Sync {
         before: Option<uuid::Uuid>,
         limit: u32,
     ) -> StoreResult<Vec<TaskEvent>>;
+    /// The human's events on task `id` made through an operator device (`HUMAN_VIA`): each
+    /// event's id with the device token's label, for "you, via <device>" on the timeline.
+    async fn human_event_devices(&self, id: TaskId) -> StoreResult<Vec<(uuid::Uuid, String)>>;
     /// Cross-project task event feed, newest first. When `project` is set, includes tasks
     /// led by or involving that project. `before` is the last event id from the prior page.
     async fn task_events_activity_page(

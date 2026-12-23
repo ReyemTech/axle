@@ -1309,6 +1309,11 @@ impl Store for PausingStore {
         self.inner.task_events_page(id, kind, before, limit).await
     }
 
+    async fn human_event_devices(&self, id: TaskId) -> StoreResult<Vec<(uuid::Uuid, String)>> {
+        self.before("human_event_devices").await;
+        self.inner.human_event_devices(id).await
+    }
+
     async fn task_events_activity_page(
         &self,
         project: Option<ProjectId>,

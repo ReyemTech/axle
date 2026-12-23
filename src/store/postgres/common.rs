@@ -219,6 +219,7 @@ pub(super) async fn insert_event(
     event: &TaskEvent,
     token: Option<TokenId>,
 ) -> StoreResult<()> {
+    let token = crate::store::token_for(event.actor, token);
     // Serialize all task events with atomic reminder progress checks. Task status writes
     // already hold this row; PR and other event-only writes need the shared lock here.
     sqlx::query("SELECT 1 FROM tasks WHERE id = $1 FOR SHARE")
@@ -1518,6 +1519,7 @@ pub(super) async fn insert_message(
     m: &Message,
     token: Option<TokenId>,
 ) -> StoreResult<Message> {
+    let token = crate::store::token_for(m.from, token);
     let live = live_message(&mut *conn, m).await?;
     let m = &live;
     let (from_agent, from_session) = m.from.ids();
@@ -1846,6 +1848,7 @@ pub(super) async fn insert_task_row(
     task: &Task,
     token: Option<TokenId>,
 ) -> StoreResult<()> {
+    let token = crate::store::token_for(task.created_by, token);
     let (by_agent, by_session) = task.created_by.ids();
     sqlx::query(
         "INSERT INTO tasks

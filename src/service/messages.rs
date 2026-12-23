@@ -570,6 +570,97 @@ impl MessageService {
             .await?)
     }
 
+    /// The wake-up kill switch (the UI's toggle, `POST /v1/operator/wake-pause`): pauses or
+    /// resumes every wake-up, notes it in the human's inbox, and on resuming places the work
+    /// that queued up meanwhile (a failed placement is logged; the ticker retries). Returns
+    /// whether it changed.
+    pub async fn set_wake_paused(&self, pause: bool) -> Result<bool, MessageError> {
+        let mut settings = self.store.server_settings().await?;
+        if settings.wake_paused == pause {
+            return Ok(false);
+        }
+        settings.wake_paused = pause;
+        self.store
+            .put_server_settings(&settings, self.clock.now())
+            .await?;
+        let note = if pause {
+            "Wake-ups paused"
+        } else {
+            "Wake-ups resumed"
+        };
+        self.human_note(None, note.into()).await?;
+        if !pause
+            && let Some(wake) = &self.wake
+            && let Err(e) = wake.place_queued().await
+        {
+            eprintln!("axl: failed to place queued work after resuming wake-ups: {e}");
+        }
+        Ok(true)
+    }
+
+    /// Writes a thread-less system note to the human's inbox (and tells the live UI).
+    pub async fn human_note(
+        &self,
+        project: Option<ProjectId>,
+        body: String,
+    ) -> Result<(), MessageError> {
+        let message = Message {
+            id: MessageId::new(),
+            project_id: project,
+            from: Actor::Human,
+            to: Address::Human,
+            subject: None,
+            body,
+            importance: Importance::Normal,
+            task_id: None,
+            reply_to: None,
+            created_at: self.clock.now(),
+            kind: crate::domain::MessageKind::System,
+            options: Vec::new(),
+        };
+        let message = self.store.insert_message(&message, None).await?;
+        if let Some(bus) = &self.events {
+            bus.emit(Event::MessageCreated {
+                id: message.id,
+                to: message.to,
+                project_id: message.project_id,
+            })
+            .await;
+        }
+        Ok(())
+    }
+
+    /// The human answers the requester of work request `task` in its thread. The request
+    /// stays pending; the requester's agent is woken to read the answer (a requested task
+    /// has no owner, so the post itself wakes nobody). The reply is saved even when the wake
+    /// fails: that is logged, never a failed reply. `NotFound("task")`: no such task.
+    pub async fn reply_to_request(
+        &self,
+        task: TaskId,
+        body: String,
+    ) -> Result<Message, MessageError> {
+        let found = self
+            .store
+            .get_task(task)
+            .await?
+            .ok_or(MessageError::NotFound("task"))?;
+        let sent = self
+            .send_as_human(NewMessage {
+                to: Address::Task(task),
+                subject: None,
+                body,
+                importance: Importance::Normal,
+                reply_to: None,
+            })
+            .await?;
+        if let (Some(requester), Some(wake)) = (found.created_by.ids().0, &self.wake)
+            && let Err(e) = wake.wake_agent(requester, WakeTrigger::HumanReply).await
+        {
+            eprintln!("axl: failed to wake the requester of request {task}: {e}");
+        }
+        Ok(sent)
+    }
+
     /// The human's unacked messages, oldest first; marks the returned ones delivered.
     pub async fn human_inbox(&self, filter: InboxFilter) -> Result<Vec<InboxItem>, MessageError> {
         Ok(self

@@ -14,22 +14,21 @@ use super::task_page::{LinkForm, TaskQuery, render_task_page, render_task_page_w
 use super::views::{UiError, UiResult};
 use crate::domain::Adoption;
 use crate::domain::{
-    Actor, Address, DeliveryStage, Importance, LinkKind, Message, MessageId, MessageKind, Priority,
-    ProjectId, ScopeId, Task, TaskId, TokenId, WakeTrigger, clean_display_name,
+    Actor, Address, DeliveryStage, Importance, LinkKind, MessageId, Priority, ProjectId, ScopeId,
+    Task, TaskId, TokenId, clean_display_name,
 };
-use crate::events::Event;
 use crate::http::AppState;
 use crate::service::auth::AuthError;
 use crate::service::delivery::DeliveryError;
 use crate::service::messages::{MessageError, NewMessage};
-use crate::service::tasks::{Caller, DoneScope, NewTask, TaskError};
+use crate::service::tasks::{Caller, DoneScope, TaskError};
 use crate::store::StoreError;
 
 fn see_other(to: &str) -> Response {
     Redirect::to(to).into_response()
 }
 
-pub(super) fn message_error(e: MessageError) -> UiError {
+pub(crate) fn message_error(e: MessageError) -> UiError {
     match e {
         MessageError::BodyTooLarge { limit } => {
             UiError::Invalid(format!("The message is over {limit} bytes."))
@@ -43,7 +42,7 @@ pub(super) fn message_error(e: MessageError) -> UiError {
     }
 }
 
-fn task_error(e: TaskError) -> UiError {
+pub(crate) fn task_error(e: TaskError) -> UiError {
     match e {
         TaskError::NotFound => UiError::NotFound("No such task."),
         TaskError::Message(e) => message_error(e),
@@ -99,6 +98,7 @@ fn task_error(e: TaskError) -> UiError {
         | TaskError::InvalidField { .. }
         | TaskError::Paths(_)
         | TaskError::UrgentHumanOnly
+        | TaskError::OptionRequired
         | TaskError::Guard(_)) => UiError::Invalid(capitalise(&e.to_string())),
     }
 }
@@ -205,59 +205,26 @@ pub async fn create_task(
     RawForm(raw): RawForm,
 ) -> UiResult<Response> {
     let form = CreateTaskForm::parse(&raw)?;
-    let title = form.title.trim();
-    if title.is_empty() {
-        return Err(UiError::Invalid("A task needs a title.".into()));
-    }
-    let project: ProjectId = opt_id(&form.project, "project")?
-        .ok_or_else(|| UiError::Invalid("Pick a project.".into()))?;
-    if state.store.get_project(project).await?.is_none() {
-        return Err(UiError::Invalid("That project does not exist.".into()));
-    }
-    let parent = opt_id::<TaskId>(&form.parent, "parent task")?;
-    let priority = parse_priority(&form.priority)?;
-    let estimate = crate::service::sizing::NewEstimate {
-        size: if form.size.trim().is_empty() {
-            None
-        } else {
-            Some(
-                crate::service::sizing::parse_size(&form.size)
-                    .map_err(|e| UiError::Invalid(e.to_string()))?,
-            )
-        },
-        rationale: Some(form.estimate_rationale),
-        requirements: form.requirements,
-    };
-    let mut extra_projects = Vec::new();
+    let mut also = Vec::new();
     for raw in &form.also {
-        let Some(id) = opt_id::<ProjectId>(raw, "project")? else {
-            continue;
-        };
-        if state.store.get_project(id).await?.is_none() {
-            return Err(UiError::Invalid("That project does not exist.".into()));
-        }
-        if id != project && !extra_projects.contains(&id) {
-            extra_projects.push(id);
-        }
+        also.extend(opt_id::<ProjectId>(raw, "project")?);
     }
     let task = state
         .tasks
-        .create(
-            Caller::Human,
-            NewTask {
-                project_id: project,
-                parent_id: parent,
-                title: title.to_string(),
-                body: form.body,
-                extra_projects,
-                requires_plan: Some(form.plan_first),
-                start_now: form.start_now && !form.backlog,
-                backlog: form.backlog,
-                priority,
-                estimate,
-                ..NewTask::default()
-            },
-        )
+        .create_as_human(crate::service::tasks::HumanTask {
+            project: opt_id(&form.project, "project")?,
+            also,
+            title: form.title,
+            body: form.body,
+            parent: opt_id::<TaskId>(&form.parent, "parent task")?,
+            plan_first: form.plan_first,
+            start_now: form.start_now,
+            backlog: form.backlog,
+            priority: parse_priority(&form.priority)?,
+            size: Some(form.size),
+            estimate_rationale: Some(form.estimate_rationale),
+            requirements: form.requirements,
+        })
         .await
         .map_err(task_error)?;
     Ok(see_other(&format!("/ui/tasks/{}", task.id)))
@@ -357,33 +324,10 @@ pub async fn approve_plan(
 ) -> UiResult<Response> {
     let id = task_id(&id)?;
     let plan = plan_id(&form.plan)?;
-    let option = form.option.trim();
-    let note = form.note.trim();
-    // An approval from the quick-reply form, or one carrying a note on a plan that offers
-    // options, names its option; without one it is refused rather than approved
-    // unconditionally with the note dropped. A plan without options approves with the note.
-    if option.is_empty() && (!form.choose.is_empty() || !note.is_empty()) {
-        let offers_options = state
-            .store
-            .get_message(plan)
-            .await?
-            .is_some_and(|m| !m.options.is_empty());
-        if !form.choose.is_empty() || offers_options {
-            return Err(UiError::Invalid(
-                "Nothing was approved: pick one of the options, or ask for changes.".into(),
-            ));
-        }
-    }
-    let choice = match (option.is_empty(), note) {
-        (true, "") => None,
-        (true, note) => Some(note.to_string()),
-        (false, "") => Some(option.to_string()),
-        (false, note) => Some(format!("{option}\n\n{note}")),
-    };
     decided(
         state
             .tasks
-            .approve_plan_with(id, plan, choice.as_deref())
+            .approve_plan_choosing(id, plan, &form.option, &form.note, !form.choose.is_empty())
             .await,
         &form.back,
         id,
@@ -480,32 +424,14 @@ pub async fn reply_request(
     let id = task_id(&id)?;
     form.version()?;
     required_body(&form.body)?;
-    let task = state
-        .store
-        .get_task(id)
-        .await?
-        .ok_or(UiError::NotFound("No such task."))?;
     state
         .messages
-        .send_as_human(NewMessage {
-            to: Address::Task(id),
-            subject: None,
-            body: form.body,
-            importance: Importance::Normal,
-            reply_to: None,
-        })
+        .reply_to_request(id, form.body)
         .await
-        .map_err(message_error)?;
-    if let Some(requester) = task.created_by.ids().0 {
-        // The reply is saved; a failed wake is logged, never shown as a failed reply.
-        if let Err(e) = state
-            .wake
-            .wake_agent(requester, WakeTrigger::HumanReply)
-            .await
-        {
-            eprintln!("axl: failed to wake the requester of request {id}: {e}");
-        }
-    }
+        .map_err(|e| match e {
+            MessageError::NotFound("task") => UiError::NotFound("No such task."),
+            e => message_error(e),
+        })?;
     Ok(see_other(&back_to(&form.back, id)))
 }
 
@@ -1139,7 +1065,7 @@ fn reply_body(option: &str, typed: String) -> String {
     }
 }
 
-fn address(kind: &str, id: &str) -> UiResult<Address> {
+pub(crate) fn address(kind: &str, id: &str) -> UiResult<Address> {
     let bad = || UiError::Invalid("Pick who the message is for.".into());
     let id: uuid::Uuid = id.trim().parse().map_err(|_| bad())?;
     Ok(match kind.trim() {
@@ -1493,34 +1419,6 @@ pub async fn set_project_delivery(
     }
 }
 
-/// Writes a thread-less system note to the human's inbox (and tells the live UI).
-async fn human_note(state: &AppState, project: Option<ProjectId>, body: String) -> UiResult<()> {
-    let message = Message {
-        id: MessageId::new(),
-        project_id: project,
-        from: Actor::Human,
-        to: Address::Human,
-        subject: None,
-        body,
-        importance: Importance::Normal,
-        task_id: None,
-        reply_to: None,
-        created_at: state.clock.now(),
-        kind: MessageKind::System,
-        options: Vec::new(),
-    };
-    let message = state.store.insert_message(&message, None).await?;
-    state
-        .bus
-        .emit(Event::MessageCreated {
-            id: message.id,
-            to: message.to,
-            project_id: message.project_id,
-        })
-        .await;
-    Ok(())
-}
-
 #[derive(Deserialize)]
 pub struct WakePauseForm {
     /// `on` pauses wake-ups; anything else resumes them.
@@ -1534,27 +1432,11 @@ pub async fn set_wake_paused(
     headers: axum::http::HeaderMap,
     Form(form): Form<WakePauseForm>,
 ) -> UiResult<Response> {
-    let pause = form.pause == "on";
-    let mut settings = state.store.server_settings().await?;
-    if settings.wake_paused != pause {
-        settings.wake_paused = pause;
-        state
-            .store
-            .put_server_settings(&settings, state.clock.now())
-            .await?;
-        let note = if pause {
-            "Wake-ups paused"
-        } else {
-            "Wake-ups resumed"
-        };
-        human_note(&state, None, note.into()).await?;
-        if !pause {
-            // The settings are saved; a failed placement is logged, the ticker retries.
-            if let Err(e) = state.wake.place_queued().await {
-                eprintln!("axl: failed to place queued work after resuming wake-ups: {e}");
-            }
-        }
-    }
+    state
+        .messages
+        .set_wake_paused(form.pause == "on")
+        .await
+        .map_err(message_error)?;
     // Back to the page the toggle was used on (its bar now shows the new state).
     let host = headers
         .get(axum::http::header::HOST)
@@ -1883,8 +1765,22 @@ pub async fn needs_hide(
 
 /// Hides the card; answers with the no-JS redirect and the card's kind.
 async fn hide_one(state: &AppState, form: &HideForm) -> UiResult<(Response, super::needs::Need)> {
+    let need = hide_card(state, &form.key, &form.fingerprint, &form.hide_for).await?;
+    Ok((back_to_needs(&form.back), need))
+}
+
+/// Snoozes (`hide_for`: a `needs::SNOOZES` preset) or dismisses (`dismiss`) the Needs you
+/// card `key` while it is still the situation `fingerprint` the human saw (409 otherwise),
+/// recording it in the history of the task it is about. The card's kind. Shared by the UI
+/// and `POST /v1/operator/needs/hide`.
+pub(crate) async fn hide_card(
+    state: &AppState,
+    key: &str,
+    fingerprint: &str,
+    hide_for: &str,
+) -> UiResult<super::needs::Need> {
     use super::needs::{Need, card_by_key, local_minute, snooze_until};
-    let until = match form.hide_for.as_str() {
+    let until = match hide_for {
         "dismiss" => None,
         preset => Some(
             snooze_until(&*state.clock, preset)
@@ -1892,10 +1788,10 @@ async fn hide_one(state: &AppState, form: &HideForm) -> UiResult<(Response, supe
         ),
     };
     // Only this card is built (its own builder, its own tasks), not every card.
-    let card = card_by_key(state, &form.key)
+    let card = card_by_key(state, key)
         .await?
         .ok_or_else(|| UiError::Conflict("That card no longer needs you.".into()))?;
-    if card.fingerprint != form.fingerprint {
+    if card.fingerprint != fingerprint {
         return Err(UiError::Conflict(
             "That card changed since the page showed it; look at it again.".into(),
         ));
@@ -1944,7 +1840,7 @@ async fn hide_one(state: &AppState, form: &HideForm) -> UiResult<(Response, supe
         .await?;
     // A hide publishes no event: the shared counts are stale and the open tabs get new ones.
     state.ui.pulse.invalidate();
-    Ok((back_to_needs(&form.back), card.need))
+    Ok(card.need)
 }
 
 #[derive(Deserialize)]
@@ -1983,14 +1879,22 @@ pub async fn needs_unhide(
 }
 
 async fn unhide_one(state: &AppState, form: &UnhideForm) -> UiResult<Response> {
+    unhide_card(state, &form.key).await?;
+    Ok(back_to_needs(&form.back))
+}
+
+/// Shows the snoozed or dismissed card `key` again now, recording it in the history of the
+/// task it is about. Nothing to undo is not an error. Shared by the UI and
+/// `POST /v1/operator/needs/unhide`.
+pub(crate) async fn unhide_card(state: &AppState, key: &str) -> UiResult<()> {
     let Some(hide) = state
         .store
         .needs_you_hides()
         .await?
         .into_iter()
-        .find(|h| h.card_key == form.key)
+        .find(|h| h.card_key == key)
     else {
-        return Ok(back_to_needs(&form.back));
+        return Ok(());
     };
     let card = super::needs::card_by_key(state, &hide.card_key).await?;
     let event = card.as_ref().and_then(|c| {
@@ -2018,7 +1922,7 @@ async fn unhide_one(state: &AppState, form: &UnhideForm) -> UiResult<Response> {
         .clear_needs_you_hide(&hide.card_key, event.as_ref())
         .await?;
     state.ui.pulse.invalidate();
-    Ok(back_to_needs(&form.back))
+    Ok(())
 }
 
 // ---------------------------------------------------------------- session handoff

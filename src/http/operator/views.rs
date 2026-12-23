@@ -1,0 +1,540 @@
+//! The operator API's request and response bodies. Each derives `JsonSchema`, which is what
+//! `GET /v1/openapi.json` describes (`super::openapi`). Ids are UUID strings and times are
+//! RFC 3339 strings; enums are their snake_case words, as the rest of `/v1` writes them.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
+use crate::domain::{Message, Project, Task, TaskEvent};
+
+pub(super) fn ts(t: OffsetDateTime) -> String {
+    t.format(&Rfc3339).unwrap_or_default()
+}
+
+/// A snake_case enum's word, as serde writes it.
+pub(super) fn word<T: Serialize>(v: &T) -> String {
+    match serde_json::to_value(v) {
+        Ok(Value::String(s)) => s,
+        _ => String::new(),
+    }
+}
+
+// ---------------------------------------------------------------- requests
+
+/// A request without a body.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct Empty {}
+
+/// `POST /v1/operator/tasks`: the UI's new-task form.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CreateTask {
+    /// The lead project: its id or key.
+    pub project: String,
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    /// Other participating projects (ids or keys), top-level tasks only.
+    #[serde(default)]
+    pub also: Vec<String>,
+    #[serde(default)]
+    pub parent: Option<String>,
+    /// The agent writes a plan for you to approve before any work.
+    #[serde(default)]
+    pub plan_first: bool,
+    /// Offer it to a free agent now.
+    #[serde(default)]
+    pub start_now: bool,
+    /// Park it in the backlog until you press Start (`start_now` is ignored with it).
+    #[serde(default)]
+    pub backlog: bool,
+    /// `low`, `normal`, `high` or `urgent`; absent: normal.
+    #[serde(default)]
+    pub priority: Option<String>,
+    /// `XS` to `XL`.
+    #[serde(default)]
+    pub size: Option<String>,
+    #[serde(default)]
+    pub estimate_rationale: Option<String>,
+    #[serde(default)]
+    pub requirements: Vec<String>,
+}
+
+/// `POST /v1/operator/tasks/{id}/post`: a post into the task's thread as you.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct Post {
+    pub body: String,
+    #[serde(default)]
+    pub subject: Option<String>,
+    /// `normal`, `high` or `urgent`; absent: normal.
+    #[serde(default)]
+    pub importance: Option<String>,
+}
+
+/// `POST /v1/operator/tasks/{id}/plan/approve`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PlanApprove {
+    /// The plan message you read (`TaskDetail::plan.id`). A newer plan since is a 409
+    /// `plan_changed` and nothing changes.
+    pub plan: String,
+    /// One of the plan's options. Required when the plan offers options and you add a note.
+    #[serde(default)]
+    pub option: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// `POST /v1/operator/tasks/{id}/plan/changes`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PlanChanges {
+    /// The plan message you read; a newer plan since is a 409 `plan_changed`.
+    pub plan: String,
+    /// What to change (required).
+    pub note: String,
+}
+
+/// `POST /v1/operator/tasks/{id}/request/approve` and `/request/decline`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RequestDecision {
+    /// The task version you read (`TaskView::version`). A changed request is a 409
+    /// `request_changed` and nothing changes.
+    pub version: i64,
+    /// A note to the requester (decline only).
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// `POST /v1/operator/tasks/{id}/request/reply`: an answer in the request's thread; the
+/// requester's agent is woken to read it.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RequestReply {
+    /// The task version you read.
+    pub version: i64,
+    pub body: String,
+}
+
+/// `POST /v1/operator/tasks/{id}/priority`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SetPriority {
+    /// `low`, `normal`, `high` or `urgent`.
+    pub priority: String,
+}
+
+/// `POST /v1/operator/messages`: a message as you.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SendMessage {
+    /// `project:<id>`, `agent:<id>` or `task:<id>`.
+    pub to: String,
+    pub body: String,
+    #[serde(default)]
+    pub subject: Option<String>,
+    #[serde(default)]
+    pub importance: Option<String>,
+    /// The message this answers; a reply to your mail archives your copy of it.
+    #[serde(default)]
+    pub reply_to: Option<String>,
+}
+
+/// `POST /v1/operator/needs/hide`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct NeedsHide {
+    /// The card's `key`.
+    pub key: String,
+    /// The card's `fingerprint` as you saw it; a changed card is a 409 and nothing changes.
+    pub fingerprint: String,
+    /// `1h`, `4h`, `tomorrow`, `1w` (snooze) or `dismiss`.
+    #[serde(rename = "for")]
+    pub hide_for: String,
+}
+
+/// `POST /v1/operator/needs/unhide`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct NeedsUnhide {
+    pub key: String,
+}
+
+/// `POST /v1/operator/wake-pause`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct WakePause {
+    pub paused: bool,
+}
+
+/// `POST /v1/operator/settings/set`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SettingSet {
+    /// A project key; absent: your defaults.
+    #[serde(default)]
+    pub project: Option<String>,
+    pub key: String,
+    pub value: Value,
+}
+
+/// `POST /v1/operator/settings/reset`: the key inherits again.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SettingReset {
+    #[serde(default)]
+    pub project: Option<String>,
+    pub key: String,
+}
+
+/// `POST /v1/operator/projects/{id}/rename`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct Rename {
+    pub display_name: String,
+}
+
+/// `POST /v1/operator/projects/{id}/hidden`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct Hidden {
+    pub hidden: bool,
+}
+
+/// `GET /v1/operator/tasks`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct TasksQuery {
+    /// A project id or key; absent: every project.
+    #[serde(default)]
+    pub project: Option<String>,
+    /// One status (`open`, `planning`, `claimed`, …).
+    #[serde(default)]
+    pub status: Option<String>,
+    /// One priority.
+    #[serde(default)]
+    pub priority: Option<String>,
+    /// A substring of the title (case ignored).
+    #[serde(default)]
+    pub title: Option<String>,
+    /// The `next` of the previous page.
+    #[serde(default)]
+    pub after: Option<String>,
+    /// At most this many (default 100, at most 500).
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// `GET /v1/operator/inbox`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct InboxQuery {
+    /// A project id or key.
+    #[serde(default)]
+    pub project: Option<String>,
+    /// At most this many (default 100, at most 500).
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// `GET /v1/operator/settings` and `/autonomy`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct ProjectQuery {
+    /// A project key; absent: your defaults (settings) or every project (autonomy).
+    #[serde(default)]
+    pub project: Option<String>,
+}
+
+/// `GET /v1/operator/usage`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct UsageQuery {
+    /// The last this many days (default 7, at most 90).
+    #[serde(default)]
+    pub days: Option<u32>,
+}
+
+// ---------------------------------------------------------------- responses
+
+/// `GET /v1/operator/me`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Me {
+    pub token_id: String,
+    pub label: String,
+    /// `teammate`, `device` or `owner`.
+    pub role: Option<String>,
+    pub scope: ScopeRef,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ScopeRef {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ProjectView {
+    pub id: String,
+    pub key: String,
+    pub display_name: String,
+    pub hidden: bool,
+}
+
+impl From<&Project> for ProjectView {
+    fn from(p: &Project) -> Self {
+        Self {
+            id: p.id.to_string(),
+            key: p.key.clone(),
+            display_name: p.display_name.clone(),
+            hidden: p.hidden_at.is_some(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Projects {
+    pub projects: Vec<ProjectView>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct TaskView {
+    pub id: String,
+    pub project_id: String,
+    pub parent_id: Option<String>,
+    pub title: String,
+    pub body: String,
+    pub status: String,
+    pub plan_state: String,
+    pub requires_plan: bool,
+    pub priority: String,
+    /// What a request decision names (`RequestDecision::version`).
+    pub version: i64,
+    pub owner_agent_id: Option<String>,
+    pub delivery_stage: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub done_at: Option<String>,
+    pub acked_at: Option<String>,
+}
+
+impl From<&Task> for TaskView {
+    fn from(t: &Task) -> Self {
+        Self {
+            id: t.id.to_string(),
+            project_id: t.project_id.to_string(),
+            parent_id: t.parent_id.map(|p| p.to_string()),
+            title: t.title.clone(),
+            body: t.body.clone(),
+            status: t.status.as_str().into(),
+            plan_state: word(&t.plan_state),
+            requires_plan: t.requires_plan,
+            priority: word(&t.priority),
+            version: t.version,
+            owner_agent_id: t.owner_agent_id.map(|a| a.to_string()),
+            delivery_stage: t.delivery_stage.map(|s| word(&s)),
+            created_at: ts(t.created_at),
+            updated_at: ts(t.updated_at),
+            done_at: t.done_at.map(ts),
+            acked_at: t.acked_at.map(ts),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Tasks {
+    pub tasks: Vec<TaskView>,
+    /// The `after` of the next page; absent on the last.
+    pub next: Option<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct EventView {
+    pub id: String,
+    pub kind: String,
+    pub at: String,
+    /// The agent that did it; absent: you (or Axle on your behalf).
+    pub agent_id: Option<String>,
+    /// The paired device you did it through, by its label.
+    pub via: Option<String>,
+    pub note: Option<String>,
+}
+
+impl EventView {
+    pub fn new(e: &TaskEvent, via: Option<String>) -> Self {
+        Self {
+            id: e.id.to_string(),
+            kind: e.kind.as_str().into(),
+            at: ts(e.at),
+            agent_id: e.actor.ids().0.map(|a| a.to_string()),
+            via,
+            note: e.note.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MessageView {
+    pub id: String,
+    /// The sending agent; absent: you (or Axle on your behalf).
+    pub from_agent_id: Option<String>,
+    /// `human`, `project:<id>`, `agent:<id>`, `session:<id>` or `task:<id>`.
+    pub to: String,
+    pub subject: Option<String>,
+    pub body: String,
+    pub importance: String,
+    pub task_id: Option<String>,
+    pub reply_to: Option<String>,
+    pub created_at: String,
+    /// `message`, `plan`, `system`, …
+    pub kind: String,
+    /// Quick replies the sender offers you.
+    pub options: Vec<String>,
+}
+
+impl From<&Message> for MessageView {
+    fn from(m: &Message) -> Self {
+        let (kind, id) = m.to.columns();
+        Self {
+            id: m.id.to_string(),
+            from_agent_id: m.from.ids().0.map(|a| a.to_string()),
+            to: id.map_or_else(|| kind.to_string(), |id| format!("{kind}:{id}")),
+            subject: m.subject.clone(),
+            body: m.body.clone(),
+            importance: word(&m.importance),
+            task_id: m.task_id.map(|t| t.to_string()),
+            reply_to: m.reply_to.map(|r| r.to_string()),
+            created_at: ts(m.created_at),
+            kind: word(&m.kind),
+            options: m.options.clone(),
+        }
+    }
+}
+
+/// `GET /v1/operator/tasks/{id}`: the task, its latest plan, its history (newest first, at
+/// most 100 events) and its thread (oldest first).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct TaskDetail {
+    pub task: TaskView,
+    pub plan: Option<MessageView>,
+    pub events: Vec<EventView>,
+    pub thread: Vec<MessageView>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Inbox {
+    pub messages: Vec<MessageView>,
+}
+
+/// A Needs you card: something waiting on you.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct NeedView {
+    /// What `needs/hide` and `needs/unhide` name.
+    pub key: String,
+    /// The situation it shows; `needs/hide` applies only while it is unchanged.
+    pub fingerprint: String,
+    /// `plan`, `request`, `blocked`, `reply`, `ci-failing`, …
+    pub need: String,
+    pub label: String,
+    /// A decision of yours, rather than an agent-side problem.
+    pub decision: bool,
+    pub title: String,
+    pub task_id: Option<String>,
+    /// For plan cards: the plan to name in `plan/approve`.
+    pub plan_id: Option<String>,
+    /// For reply cards: the message.
+    pub message_id: Option<String>,
+    /// For work requests: the version to name in a decision.
+    pub request_version: Option<i64>,
+    pub project_key: Option<String>,
+    pub preview: Option<String>,
+    pub since: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Needs {
+    pub needs: Vec<NeedView>,
+}
+
+/// `GET /v1/operator/settings`: the effective settings, as `GET /v1/settings`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Settings {
+    pub project: Option<SettingsProject>,
+    /// Every key's effective value and where it comes from.
+    pub settings: Value,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SettingsProject {
+    pub key: String,
+    pub display_name: String,
+}
+
+/// `GET /v1/operator/autonomy`: each project's autonomy, as `GET /v1/autonomy`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Autonomy {
+    pub projects: Vec<Value>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct UsageView {
+    /// A project id; absent for the total and for usage without a project.
+    pub key: Option<String>,
+    pub requests: i64,
+    pub sessions: i64,
+    pub input: f64,
+    pub output: f64,
+    pub cache_write: f64,
+    pub cache_read: f64,
+    pub cost_micros: f64,
+    pub unpriced: i64,
+}
+
+impl From<&crate::store::UsageRow> for UsageView {
+    fn from(r: &crate::store::UsageRow) -> Self {
+        Self {
+            key: r.key.clone(),
+            requests: r.requests,
+            sessions: r.sessions,
+            input: r.input,
+            output: r.output,
+            cache_write: r.cache_write,
+            cache_read: r.cache_read,
+            cost_micros: r.cost_micros,
+            unpriced: r.unpriced,
+        }
+    }
+}
+
+/// `GET /v1/operator/usage`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Usage {
+    pub from: String,
+    pub total: Option<UsageView>,
+    pub by_project: Vec<UsageView>,
+}
+
+/// `GET /v1/operator/stats`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Stats {
+    /// Tasks by status.
+    pub tasks: std::collections::BTreeMap<String, u64>,
+    /// Your unread mail.
+    pub unread: u32,
+}
+
+/// A paired device: a live operator token.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Device {
+    pub id: String,
+    pub label: String,
+    pub role: Option<String>,
+    pub created_at: String,
+    pub last_used_at: Option<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Devices {
+    pub devices: Vec<Device>,
+}
+
+/// A setting written or reset.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SettingWritten {
+    pub key: String,
+    pub changed: bool,
+    /// The scope's own value before (absent: it set none), for an undo.
+    pub previous: Option<Value>,
+}
+
+/// A write that answers with nothing more.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Done {
+    pub ok: bool,
+}

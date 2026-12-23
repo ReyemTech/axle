@@ -726,6 +726,10 @@ pub enum TaskError {
     /// An agent tried to set `urgent` or to change an `urgent` task's priority.
     #[error("only the human can set or change an urgent priority; use high, or ask the human")]
     UrgentHumanOnly,
+    /// An approval that carries a note (or comes from a quick reply) on a plan that offers
+    /// options, without naming one of them.
+    #[error("nothing was approved: pick one of the options, or ask for changes")]
+    OptionRequired,
     /// `guardrails.enforce = block` and the pushed head has no passing or overridden
     /// `axl check` result.
     #[error(
@@ -760,6 +764,27 @@ pub enum TaskError {
     Paths(#[from] PathError),
     #[error(transparent)]
     Store(#[from] StoreError),
+}
+
+/// A task the human creates, as [`TaskService::create_as_human`] checks it.
+#[derive(Debug, Clone, Default)]
+pub struct HumanTask {
+    /// The lead project; `None` is refused ("pick one").
+    pub project: Option<ProjectId>,
+    /// Other participating projects (top-level tasks only).
+    pub also: Vec<ProjectId>,
+    pub title: String,
+    pub body: String,
+    pub parent: Option<TaskId>,
+    pub plan_first: bool,
+    pub start_now: bool,
+    pub backlog: bool,
+    /// `None`: normal.
+    pub priority: Option<Priority>,
+    /// `XS` to `XL`; blank or `None`: no estimate.
+    pub size: Option<String>,
+    pub estimate_rationale: Option<String>,
+    pub requirements: Vec<String>,
 }
 
 pub struct TaskService {
@@ -1087,6 +1112,63 @@ impl TaskService {
     /// and no subtasks goes beside it instead, under a new parent (see `create_placed`).
     pub async fn create(&self, by: Caller<'_>, new: NewTask) -> Result<Task, TaskError> {
         Ok(self.insert(by, new, None, None, None).await?.task())
+    }
+
+    /// Creates the task the human asked for (the UI's new-task form and
+    /// `POST /v1/operator/tasks`), after the checks both share: a title, a lead project
+    /// that exists, participating projects that exist (the lead and repeats dropped), a
+    /// known size. **Add to backlog** parks it, so Start now is ignored with it.
+    pub async fn create_as_human(&self, t: HumanTask) -> Result<Task, TaskError> {
+        let title = t.title.trim();
+        if title.is_empty() {
+            return Err(TaskError::InvalidField {
+                field: "title",
+                reason: "a task needs one",
+            });
+        }
+        let project = t.project.ok_or(TaskError::InvalidField {
+            field: "project",
+            reason: "pick one",
+        })?;
+        let mut extra_projects = Vec::new();
+        for id in std::iter::once(project).chain(t.also) {
+            if self.store.get_project(id).await?.is_none() {
+                return Err(TaskError::UnknownProject);
+            }
+            if id != project && !extra_projects.contains(&id) {
+                extra_projects.push(id);
+            }
+        }
+        let size = match t.size.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(s) => Some(crate::service::sizing::parse_size(s).map_err(|_| {
+                TaskError::InvalidField {
+                    field: "size",
+                    reason: "expected one of XS, S, M, L, XL",
+                }
+            })?),
+        };
+        self.create(
+            Caller::Human,
+            NewTask {
+                project_id: project,
+                parent_id: t.parent,
+                title: title.to_string(),
+                body: t.body,
+                extra_projects,
+                requires_plan: Some(t.plan_first),
+                start_now: t.start_now && !t.backlog,
+                backlog: t.backlog,
+                priority: t.priority,
+                estimate: crate::service::sizing::NewEstimate {
+                    size,
+                    rationale: t.estimate_rationale,
+                    requirements: t.requirements,
+                },
+                ..NewTask::default()
+            },
+        )
+        .await
     }
 
     /// Imports a source task through the normal validation, authorization boundary and plan gate.
@@ -2309,6 +2391,39 @@ impl TaskService {
             self.wake_owner(&task, WakeTrigger::HumanDecision).await;
         }
         Ok(task)
+    }
+
+    /// The human's approval of plan `plan` as a form or the operator API sends it: the
+    /// `option` they picked (blank: none) and a `note`. An approval from a quick reply
+    /// (`quick_reply`), or one carrying a note on a plan that offers options, names its
+    /// option; without one it is refused (`OptionRequired`) rather than approved
+    /// unconditionally with the note dropped. A plan without options approves with the note.
+    pub async fn approve_plan_choosing(
+        &self,
+        id: TaskId,
+        plan: MessageId,
+        option: &str,
+        note: &str,
+        quick_reply: bool,
+    ) -> Result<Task, TaskError> {
+        let (option, note) = (option.trim(), note.trim());
+        if option.is_empty() && (quick_reply || !note.is_empty()) {
+            let offers_options = self
+                .store
+                .get_message(plan)
+                .await?
+                .is_some_and(|m| !m.options.is_empty());
+            if quick_reply || offers_options {
+                return Err(TaskError::OptionRequired);
+            }
+        }
+        let choice = match (option.is_empty(), note) {
+            (true, "") => None,
+            (true, note) => Some(note.to_string()),
+            (false, "") => Some(option.to_string()),
+            (false, note) => Some(format!("{option}\n\n{note}")),
+        };
+        self.approve_plan_with(id, plan, choice.as_deref()).await
     }
 
     /// The human asks for changes (a note is required): the plan state becomes

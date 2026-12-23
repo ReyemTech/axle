@@ -87,13 +87,28 @@ token kind, `/v1/operator/me`).
 
 ## PR 2: the operator routes
 
-About 30 routes under `/v1/operator`, each with its least role:
+36 routes under `/v1/operator` (`axl-0ce4e5d9`; listed in `docs/operator-api.md`), each with
+its least role, as the owner approved:
 
-- `teammate`: read the board, tasks, plans, messages, needs-you; act on tasks (claim for a
-  human, block, cancel), reply in threads.
-- `device`: everything a teammate may, plus approve plans and requests, post as the human,
-  write settings and project autonomy, pause and resume wake-ups (option C).
-- `owner`: list and revoke devices.
+- `teammate`: reads only: who it is, projects, tasks across projects with filters, a task
+  with its plan, history and thread, Needs you, the inbox, settings, autonomy, usage, stats.
+- `device`: everything a teammate may, plus act as the human: create, post, approve plans
+  and ask for changes, approve, decline and answer requests, start, plan this, backlog,
+  priority, cancel, ack; send and archive mail, hide and unhide Needs you cards, pause
+  wake-ups, and (option C) write and reset settings and turn project autonomy off or wake it.
+- `owner`: list and revoke devices, rename and hide projects.
+
+One route table (`http::operator::table`) mounts the router and writes the OpenAPI document,
+so the two cannot drift. Shared rules moved out of the UI handlers into services: the plan
+choice (`TaskService::approve_plan_choosing`), create validation
+(`TaskService::create_as_human`), request reply and wake (`MessageService::reply_to_request`),
+the wake pause (`MessageService::set_wake_paused`) and the settings write
+(`settings::write`). The Needs you builder stays in `ui::needs` (it renders as it builds);
+the API reads it through `ui::needs::shown` and hides through `ui::actions::hide_card`.
+`HUMAN_VIA` is read at the three insert points (`task_events`, `messages`, `tasks`) of both
+backends, only for an `Actor::Human` write without a token of its own. The `token_id`
+readers were checked: the archive export (it carries the referenced operator token), and
+nothing that takes a non-NULL `token_id` to mean an agent.
 
 Also: request and response DTOs; the UI handlers' logic moves into services so the UI and
 the operator API call the same code; a `HUMAN_VIA` task-local fills `token_id` on the

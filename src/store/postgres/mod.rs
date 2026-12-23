@@ -1723,6 +1723,10 @@ impl Store for PostgresStore {
         PostgresStore::task_events_page(self, id, kind, before, limit).await
     }
 
+    async fn human_event_devices(&self, id: TaskId) -> StoreResult<Vec<(Uuid, String)>> {
+        PostgresStore::human_event_devices(self, id).await
+    }
+
     async fn task_events_activity_page(
         &self,
         project: Option<ProjectId>,
