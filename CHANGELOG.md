@@ -7,6 +7,40 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.3.4](https://github.com/ReyemTech/axle/compare/v0.3.3...v0.3.4) - 2026-12-23
+
+### Added
+
+- centralize wake admission and explanations
+- *(registry)* outbound event webhooks
+
+### Fixed
+
+- keep wake engine tests and not_routed notes consistent
+- combine held wake branches
+- preserve held wake retry intent
+- recheck wake gates for autonomy candidates
+- *(security)* frame Axle's own notes as Axle's, not the owner's
+- count a refused read as missing for the matching write capability
+- keep a partial token check's error on the status lane
+- keep a refused or unfinished token probe unconfirmed
+- judge GitHub permissions with one capability check per credential kind
+- *(security)* name the editor of an imported task's text
+- *(security)* one framing path for untrusted text
+- *(registry)* enforce the event sink's approval cutoff in delivery
+- *(registry)* ignore superseded stopped approvals in Needs you
+- *(registry)* bound each event-sink call by the sink's lease
+- default the task source repository and show form errors inline
+- check issue write access by credential kind and report the real failure
+
+### Other
+
+- Merge pull request #721 from ReyemTech/fix/axl-0cab429a-capability
+- route wake admission through shared decisions
+- add pure wake admission policy
+- why Axle, seven use cases and when not to use it
+- *(site)* Starlight docs site generated from docs/
+
 ## [0.3.3](https://github.com/ReyemTech/axle/compare/v0.3.2...v0.3.3) - 2026-12-22
 
 ### Added
