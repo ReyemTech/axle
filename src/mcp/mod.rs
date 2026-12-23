@@ -738,8 +738,10 @@ impl<'a> Labels<'a> {
         editor: Option<Actor>,
     ) -> Result<(String, Option<String>, String), ToolError> {
         let from = self.author(t).await?;
+        // An imported task's text is its source's: any rewrite of it is someone else's.
+        let imported = matches!(self.sources.get(&t.id), Some(Some(_)));
         let edited = match editor {
-            Some(e) if !same_author(e, t.created_by) => Some(self.actor(e).await?),
+            Some(e) if imported || !same_author(e, t.created_by) => Some(self.actor(e).await?),
             _ => None,
         };
         Ok((from, edited, self.project(t.project_id).await?))
