@@ -49,7 +49,7 @@ Every error is `{"error": "<text>"}`.
 | 422 | A value the action cannot use (an empty title, an unknown priority, a setting value the key refuses). |
 
 Stale guards are not optional: a plan decision names the plan you read (`plan`), a request
-decision the task version you read (`version`), a snooze the card's `fingerprint`.
+decision or reply the task version you read (`version`), a snooze the card's `fingerprint`.
 
 ## Routes
 

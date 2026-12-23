@@ -35,6 +35,9 @@ pub(crate) fn message_error(e: MessageError) -> UiError {
         }
         e @ MessageError::TooLong { .. } => UiError::Invalid(capitalise(&e.to_string())),
         MessageError::NotFound(what) => UiError::Invalid(format!("That {what} does not exist.")),
+        MessageError::RequestChanged => {
+            UiError::Conflict("Nothing was done: this request changed — review it again.".into())
+        }
         e @ (MessageError::MismatchedReply
         | MessageError::BadOptions(_)
         | MessageError::OptionsNeedHuman) => UiError::Invalid(capitalise(&e.to_string())),
@@ -422,11 +425,11 @@ pub async fn reply_request(
     Form(form): Form<RequestForm>,
 ) -> UiResult<Response> {
     let id = task_id(&id)?;
-    form.version()?;
+    let version = form.version()?;
     required_body(&form.body)?;
     state
         .messages
-        .reply_to_request(id, form.body)
+        .reply_to_request(id, version, form.body)
         .await
         .map_err(|e| match e {
             MessageError::NotFound("task") => UiError::NotFound("No such task."),

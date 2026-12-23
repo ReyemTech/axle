@@ -64,6 +64,10 @@ pub enum MessageError {
     /// Quick replies are buttons in the human's UI; no other recipient can press them.
     #[error("options are only for messages to the human (to: {{\"human\": true}})")]
     OptionsNeedHuman,
+    /// A reply to a work request that is no longer the version the human read, or no
+    /// longer pending.
+    #[error("this request changed: review it again")]
+    RequestChanged,
     #[error(transparent)]
     Store(#[from] StoreError),
 }
@@ -633,10 +637,12 @@ impl MessageService {
     /// The human answers the requester of work request `task` in its thread. The request
     /// stays pending; the requester's agent is woken to read the answer (a requested task
     /// has no owner, so the post itself wakes nobody). The reply is saved even when the wake
-    /// fails: that is logged, never a failed reply. `NotFound("task")`: no such task.
+    /// fails: that is logged, never a failed reply. `NotFound("task")`: no such task;
+    /// `RequestChanged`: it is no longer the pending request at `version` the human read.
     pub async fn reply_to_request(
         &self,
         task: TaskId,
+        version: i64,
         body: String,
     ) -> Result<Message, MessageError> {
         let found = self
@@ -644,6 +650,11 @@ impl MessageService {
             .get_task(task)
             .await?
             .ok_or(MessageError::NotFound("task"))?;
+        // shortcut: checked before the post, not in its transaction; a decision landing
+        // between the two leaves one reply on a just-decided request, which harms nothing.
+        if found.status != crate::domain::TaskStatus::Requested || found.version != version {
+            return Err(MessageError::RequestChanged);
+        }
         let sent = self
             .send_as_human(NewMessage {
                 to: Address::Task(task),

@@ -482,10 +482,11 @@ pub(super) async fn reply_request(
     required(&b.body)?;
     let sent = state
         .messages
-        .reply_to_request(id, b.body)
+        .reply_to_request(id, b.version, b.body)
         .await
         .map_err(|e| match e {
             MessageError::NotFound("task") => not_found("task"),
+            MessageError::RequestChanged => conflict("request_changed"),
             e => message_err(e),
         })?;
     Ok(Json(MessageView::from(&sent)))

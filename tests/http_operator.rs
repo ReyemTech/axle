@@ -857,6 +857,22 @@ async fn work_requests_are_decided_only_as_read() {
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "no version: {body}");
+    let thread = app.state.store.task_thread(first.id).await.unwrap().len();
+    let (status, body) = app
+        .call(
+            "POST",
+            &at(first.id, "reply"),
+            Some(&device),
+            Some(json!({"version": first.version + 1, "body": "stale"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "request_changed");
+    assert_eq!(
+        app.state.store.task_thread(first.id).await.unwrap().len(),
+        thread,
+        "nothing was posted"
+    );
 
     // A stale version changes nothing.
     let (status, body) = app
