@@ -832,6 +832,7 @@ store_matrix!(
         assert_eq!(row.cursor_seq, before + 1);
         assert_eq!(row.lease_holder.as_deref(), Some("a"));
         let mut done = sink_settle(project, registry, "a", row.lease_token.unwrap());
+        done.name = "acme.other".into();
         done.cursor_seq = 44;
         done.delivered_at = Some(SINK_T0);
         assert!(store.settle_event_sink(&done).await.unwrap());

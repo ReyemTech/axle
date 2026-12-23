@@ -674,6 +674,12 @@ pub const TABLES: &[TableSpec] = &[
         ),
     },
     TableSpec {
+        name: "effects_queue",
+        decision: Decision::Skipped(
+            "local retry leases are operational state; domain adapters recreate queued effects",
+        ),
+    },
+    TableSpec {
         name: "review_receipts",
         decision: Decision::Skipped(
             "local review receipts are bound to this server's tokens; a moved PR without one \

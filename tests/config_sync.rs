@@ -431,6 +431,10 @@ store_matrix!(repo_local_preset_waits_for_owner_approval, |store: Arc<
     assert_eq!(approved["low"], json!(["docs/**"]));
     assert_eq!(approved["high"], json!(["deploy/**"]));
     push(&repo, &sha('b'), "version = 1\n", None);
+    store
+        .queue_config_sync("acme/workspace", "main", &sha('b'), NOW)
+        .await
+        .unwrap();
     repo.lock().unwrap().files.insert(
         (sha('b'), ".axle/presets".into()),
         "a regular file, not a directory".into(),
@@ -445,6 +449,10 @@ store_matrix!(repo_local_preset_waits_for_owner_approval, |store: Arc<
         .unwrap();
     assert_eq!(live.commit_sha, sha('f'));
     push(&repo, &sha('d'), "version = 1\n", None);
+    store
+        .queue_config_sync("acme/workspace", "main", &sha('d'), NOW)
+        .await
+        .unwrap();
     repo.lock().unwrap().files.insert(
         (sha('d'), ".axle/presets/acme.toml".into()),
         "not = [toml".into(),
@@ -460,6 +468,10 @@ store_matrix!(repo_local_preset_waits_for_owner_approval, |store: Arc<
         .unwrap();
     assert_eq!(live.commit_sha, sha('f'));
     push(&repo, &sha('e'), "version = 1\n", None);
+    store
+        .queue_config_sync("acme/workspace", "main", &sha('e'), NOW)
+        .await
+        .unwrap();
     repo.lock().unwrap().files.insert(
         (sha('e'), ".axle/presets/acme.toml".into()),
         "name = \"acme\"\ndescription = \"Bad glob\"\ndefault = \"low\"\nhigh = [\"src/[\"]\nlow = []\n".into(),

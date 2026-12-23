@@ -311,7 +311,7 @@ store_matrix!(claim_never_hands_a_job_to_its_author, |store: Arc<
     let anyone = store.enqueue_review_job(&open).await.unwrap();
     assert_eq!(anyone.exclude_agent, None);
     let got = store
-        .claim_review_job(own, T0, LEASE)
+        .claim_review_job(own, T0 + Duration::seconds(1), LEASE)
         .await
         .unwrap()
         .unwrap();
@@ -339,7 +339,11 @@ store_matrix!(
         assert_eq!(first.lease_until, Some(T0 + LEASE));
         assert_eq!(first.lease_holder, Some(a.token));
         let token_a = first.lease_token.unwrap();
-        let second = store.claim_review_job(b, T0, LEASE).await.unwrap().unwrap();
+        let second = store
+            .claim_review_job(b, T0 + Duration::seconds(1), LEASE)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(second.id, newer.id);
         // Both held: nothing left.
         assert!(

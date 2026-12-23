@@ -12,7 +12,7 @@
 {% if rows.is_empty() %}
   {% call ui::empty("No effects are stuck or dead.") %}{% endcall %}
 {% else %}
-<div class="table-scroll"><table>
+{% call layout::table("Durable effects", "effects-table") %}
   <thead><tr><th>Kind</th><th>Key</th><th>State</th><th>Attempts</th><th>Next attempt</th><th>Last error class</th><th></th></tr></thead>
   <tbody>
   {% for row in rows %}
@@ -38,7 +38,7 @@
     </tr>
   {% endfor %}
   </tbody>
-</table></div>
+{% endcall %}
 {% endif %}
 <p class="muted">Updated at {{ now }}.</p>
 {% endblock %}
