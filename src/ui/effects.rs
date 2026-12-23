@@ -36,6 +36,7 @@ struct EffectRow {
 
 impl From<QueuedEffect> for EffectRow {
     fn from(effect: QueuedEffect) -> Self {
+        let retryable = effect.state == "dead" && effect.kind != "event_sink";
         Self {
             id: effect.id.to_string(),
             kind: effect.kind,
@@ -46,7 +47,7 @@ impl From<QueuedEffect> for EffectRow {
             next: effect.next_attempt_at.to_string(),
             error: effect.last_error_class.unwrap_or_else(|| "—".into()),
             // A stopped sink resumes only when its owner approves the extension again.
-            retryable: effect.state == "dead" && effect.kind != "event_sink",
+            retryable,
         }
     }
 }
