@@ -5,6 +5,7 @@
 //! the wake log and a wake event the session's bridge acts on. The claim stays the truth: a
 //! reservation only stops Axle waking two sessions for one task.
 
+pub mod decide;
 pub mod guards;
 mod new_task;
 mod not_routed;
