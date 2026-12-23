@@ -1867,7 +1867,7 @@ impl AxleMcp {
         let mut events = vec![];
         for e in &detail.events {
             let note = match &e.note {
-                Some(n) => Some(labels.wrap(e.actor, project, n).await?),
+                Some(n) => Some(labels.event_note(e, project, n).await?),
                 None => None,
             };
             events.push(json!({

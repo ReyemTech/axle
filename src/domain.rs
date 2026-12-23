@@ -1996,6 +1996,49 @@ pub struct TaskEvent {
     pub payload: Option<serde_json::Value>,
 }
 
+/// The name Axle's own notes are framed under: the server records them as the human's
+/// (`Actor::Human`), but the owner did not write them.
+pub const AXLE: &str = "axle";
+
+impl TaskEvent {
+    /// Axle composed this event's note although the human is its actor: a kind only the
+    /// server records, or an automatic completion (payload `auto`). The human's own notes
+    /// (a release, a block, a done note typed in the UI) stay the human's.
+    pub fn note_by_axle(&self) -> bool {
+        use TaskEventKind as K;
+        self.actor == Actor::Human
+            && (matches!(
+                self.kind,
+                K::Queued
+                    | K::NotRouted
+                    | K::Routed
+                    | K::WakeSent
+                    | K::WakeDeferred
+                    | K::WakeFailed
+                    | K::CiChanged
+                    | K::StageReached
+                    | K::Delivered
+                    | K::MergedFromUi
+                    | K::QueuedFromUi
+                    | K::MergeFailedFromUi
+                    | K::AutoMerged
+                    | K::AutoQueued
+                    | K::PrPaths
+                    | K::Reopened
+                    | K::PrConflict
+                    | K::PrOverlap
+                    | K::Restack
+                    | K::EnvironmentDeployed
+                    | K::AutonomyNudged
+                    | K::StallEscalated
+            ) || (self.kind == K::Done
+                && self
+                    .payload
+                    .as_ref()
+                    .is_some_and(|p| p.get("auto").is_some())))
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Importance {
@@ -2151,6 +2194,14 @@ pub struct Message {
     pub kind: MessageKind,
     /// Quick replies an agent offers the human (2-4 short answers); empty for most mail.
     pub options: Vec<String>,
+}
+
+impl Message {
+    /// A note the server wrote and recorded as the human's (`System` from `Human`, e.g. a
+    /// review or CI note quoting the forge): Axle's words, not the owner's.
+    pub fn by_axle(&self) -> bool {
+        self.from == Actor::Human && self.kind == MessageKind::System
+    }
 }
 
 /// A message as one recipient sees it.

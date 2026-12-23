@@ -570,11 +570,35 @@ impl<'a> Labels<'a> {
         text: &str,
     ) -> Result<String, ToolError> {
         let from = self.actor(from).await?;
+        self.wrap_as(&from, project, text).await
+    }
+
+    /// `text` framed as information from the label `from` in `project`.
+    async fn wrap_as(
+        &mut self,
+        from: &str,
+        project: Option<ProjectId>,
+        text: &str,
+    ) -> Result<String, ToolError> {
         let project = match project {
             Some(p) => self.project(p).await?,
             None => "no project".to_string(),
         };
-        Ok(Untrusted::new(Source::peer(&from, &project), text).frame())
+        Ok(Untrusted::new(Source::peer(from, &project), text).frame())
+    }
+
+    /// An event's note framed by who wrote it: Axle for a note the server composed under
+    /// the human's actor (`TaskEvent::note_by_axle`), else the event's actor.
+    pub async fn event_note(
+        &mut self,
+        e: &crate::domain::TaskEvent,
+        project: Option<ProjectId>,
+        note: &str,
+    ) -> Result<String, ToolError> {
+        if e.note_by_axle() {
+            return self.wrap_as(crate::domain::AXLE, project, note).await;
+        }
+        self.wrap(e.actor, project, note).await
     }
 
     /// Who last recorded `task`'s workspace (its latest `workspace` event). Every workspace
@@ -610,20 +634,29 @@ impl<'a> Labels<'a> {
     /// Message text (the `body` or an option) framed by its sender: text the human
     /// typed in the UI is `[from the human owner, via the Axle UI] <text>` with no tail; any
     /// other text is peer data (`wrap`). Server-written notes (`System`, `Plan`) keep the peer
-    /// frame even from the human, because they embed task titles.
+    /// frame even from the human, because they embed task titles; the human's `System`
+    /// notes are Axle's words (`Message::by_axle`), framed as `axle`.
     async fn message_text(&mut self, m: &Message, text: &str) -> Result<String, ToolError> {
         if is_human_typed(m) {
             return Ok(Untrusted::new(Source::Owner, text).frame());
+        }
+        if m.by_axle() {
+            return self.wrap_as(crate::domain::AXLE, m.project_id, text).await;
         }
         self.wrap(m.from, m.project_id, text).await
     }
 
     /// A message's subject, always peer data: the human frame covers only what the human
     /// typed (the body and options). A human reply's subject is derived server-side from the
-    /// original's, so it is framed as that original's author's text (`subject_author`).
+    /// original's, so it is framed as that original's author's text (`subject_setter`).
     async fn subject(&mut self, m: &Message, subject: &str) -> Result<String, ToolError> {
-        let author = subject_author(self.store, m).await?;
-        self.wrap(author, m.project_id, subject).await
+        let setter = subject_setter(self.store, m).await?;
+        if setter.by_axle() {
+            return self
+                .wrap_as(crate::domain::AXLE, m.project_id, subject)
+                .await;
+        }
+        self.wrap(setter.from, m.project_id, subject).await
     }
 
     /// A task's `text` (its title or body) framed as its author's words, naming `editor`
@@ -879,7 +912,8 @@ pub fn is_human_typed(m: &Message) -> bool {
 /// replied-to message (`send_as_human` derives it), so that message's author wrote it;
 /// otherwise the sender did. A chain of human replies is followed back to the message that
 /// set the subject (bounded; an over-long chain is attributed to its last agent-free link).
-pub async fn subject_author(store: &dyn Store, m: &Message) -> crate::store::StoreResult<Actor> {
+/// Returns that message, whose `from` (or `by_axle`) names the subject's author.
+pub async fn subject_setter(store: &dyn Store, m: &Message) -> crate::store::StoreResult<Message> {
     let mut current = m.clone();
     for _ in 0..32 {
         if !is_human_typed(&current) {
@@ -893,7 +927,7 @@ pub async fn subject_author(store: &dyn Store, m: &Message) -> crate::store::Sto
         };
         current = original;
     }
-    Ok(current.from)
+    Ok(current)
 }
 
 /// Whether two actors are the same author (agents compare by agent, not session).
