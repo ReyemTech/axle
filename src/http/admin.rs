@@ -18,9 +18,9 @@
 //! - `/v1/admin/config*`: the workspace config repo for `axl config bind|status|sync`
 //!   (`super::config_admin`), behind the same `github` grant.
 //!
-//! A grant carries its purpose: a `move` grant opens every owner route, a `host-rename`
-//! grant only the rename, a `backup` grant only the backup and a `github` grant only the
-//! GitHub credential routes (none of them can export or import).
+//! A grant carries its purpose: a `move` grant opens every owner route, and each narrower
+//! grant (`host-rename`, `backup`, `github`, `effects`) opens only its named routes (none can
+//! export or import).
 //!
 //! Owner auth is never an agent token. A request is the owner's when it carries a live
 //! owner grant (`Authorization: Bearer axlo_…`) or the server's admin secret
