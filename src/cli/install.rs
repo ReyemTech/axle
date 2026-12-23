@@ -995,7 +995,13 @@ fn configure_harnesses(
                 rows.push(HarnessRow {
                     harness: h,
                     outcome: Outcome::NeedsManual(redact(&e.to_string())),
-                    next_step: Some("make the change shown above, then re-run".into()),
+                    // `manifest.axl` moves anyway, so re-running the same `--harness`
+                    // would not retry a repointed harness; a refresh replans them all.
+                    next_step: Some(if also {
+                        "make the change shown above, then run `axl install --refresh`".into()
+                    } else {
+                        "make the change shown above, then re-run".into()
+                    }),
                 });
             }
         }
