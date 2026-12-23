@@ -339,14 +339,14 @@ async fn backoff_doubles_and_nothing_is_sent_before_it_is_due() {
     h.tick().await;
     h.emit(h.task(TaskId::new())).await;
     h.fail_next(2);
-    h.tick().await; // fails: next in 1 minute
-    h.clock.advance(Duration::seconds(59));
+    h.tick().await; // fails: next in 5 seconds
+    h.clock.advance(Duration::seconds(4));
     h.tick().await;
     assert_eq!(h.calls(), 1);
     h.clock.advance(Duration::seconds(1));
-    h.tick().await; // fails again: next in 2 minutes
+    h.tick().await; // fails again: next in 10 seconds
     assert_eq!(h.calls(), 2);
-    h.clock.advance(Duration::seconds(119));
+    h.clock.advance(Duration::seconds(9));
     h.tick().await;
     assert_eq!(h.calls(), 2);
     h.clock.advance(Duration::seconds(1));
