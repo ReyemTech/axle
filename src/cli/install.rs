@@ -1083,10 +1083,10 @@ fn configure_harnesses(
         dir.ensure()?;
         apply_and_record(&planned, dir, axl, manifest, env.now)?;
     }
+    // A Codex only repointed never asks about remote control.
     if !refresh
-        && planned
-            .iter()
-            .any(|p| p.harness == Harness::Codex && !extra.contains(&p.harness))
+        && planned.iter().any(|p| p.harness == Harness::Codex)
+        && (args.codex_launcher || !extra.contains(&Harness::Codex))
     {
         codex_remote_control(env, dir, args, manifest)?;
     }
