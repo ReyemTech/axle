@@ -614,6 +614,8 @@ impl SqliteStore {
         let qtoken = uuid::Uuid::new_v4().to_string();
         sqlx::query("UPDATE effects_queue SET state='pending',attempts=0,next_attempt_at=?2,updated_at=?2 WHERE scope_id=?1 AND kind='config_sync' AND effect_key='binding' AND state='done' AND EXISTS (SELECT 1 FROM config_bindings b WHERE b.scope_id=?1 AND (b.sync_lease_until IS NULL OR b.sync_lease_until<=?2))")
             .bind(self.db.scope()).bind(ts::enc(now)).execute(&mut *tx).await?;
+        sqlx::query("UPDATE effects_queue SET state='dead',lease_token=NULL,lease_until=NULL,updated_at=?2 WHERE scope_id=?1 AND kind='config_sync' AND state='leased' AND lease_until<=?2 AND attempts>=max_attempts")
+            .bind(self.db.scope()).bind(ts::enc(now)).execute(&mut *tx).await?;
         let row = sqlx::query("UPDATE config_bindings SET sync_lease=?4,sync_lease_until=?2 WHERE scope_id = ?1 AND (sync_lease_until IS NULL OR sync_lease_until <= ?3) AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.scope_id=config_bindings.scope_id AND q.kind='config_sync' AND q.effect_key='binding' AND q.state IN ('pending','leased') AND q.next_attempt_at<=?3 AND (q.lease_until IS NULL OR q.lease_until<=?3) AND q.attempts<q.max_attempts)")
             .bind(self.db.scope()).bind(ts::enc(until)).bind(ts::enc(now)).bind(token)
             .execute(&mut *tx).await?;
@@ -722,10 +724,17 @@ impl SqliteStore {
             .execute(&mut *tx).await?;
         sqlx::query("INSERT OR IGNORE INTO effects_queue(scope_id,id,kind,effect_key,payload_ref,state,attempts,max_attempts,next_attempt_at,created_at,updated_at) SELECT scope_id,?5,'event_sink',?6,'event_sink:' || ?6,'pending',failures,10,COALESCE(next_attempt_at,?7),created_at,?7 FROM event_sinks WHERE scope_id=?1 AND project_id=?2 AND registry_id=?3 AND name=?4")
             .bind(self.db.scope()).bind(x.project_id.to_string()).bind(x.registry_id.to_string()).bind(&x.name).bind(uuid::Uuid::now_v7().to_string()).bind(&effect_key).bind(&now).execute(&mut *tx).await?;
-        // Reapproval is the only path that calls this for a stopped sink; it reopens the
-        // shared dead letter at the same event cursor.
-        sqlx::query("UPDATE effects_queue SET state='pending',attempts=0,next_attempt_at=?3,last_error_class=NULL,updated_at=?3 WHERE scope_id=?1 AND kind='event_sink' AND effect_key=?2 AND state='dead'")
+        sqlx::query("UPDATE effects_queue SET state='dead',attempts=max_attempts,lease_token=NULL,lease_until=NULL,updated_at=?3 WHERE scope_id=?1 AND kind='event_sink' AND effect_key=?2 AND state='leased' AND lease_until<=?3 AND attempts>=max_attempts")
             .bind(self.db.scope()).bind(&effect_key).bind(&now).execute(&mut *tx).await?;
+        // Reapproval is the only path that calls this for a stopped sink; it reopens the
+        // shared dead letter at the same event cursor. Polling an enabled sink cannot bypass
+        // the attempt cap after a worker crash because its approval predates the dead row.
+        let reopened = sqlx::query("UPDATE effects_queue SET state='pending',attempts=0,next_attempt_at=?3,last_error_class=NULL,updated_at=?3 WHERE scope_id=?1 AND kind='event_sink' AND effect_key=?2 AND state='dead' AND EXISTS (SELECT 1 FROM event_sinks e JOIN extension_approvals a ON a.scope_id=e.scope_id AND a.project_id=e.project_id AND a.registry_id=e.registry_id AND a.name=e.name WHERE e.scope_id=?1 AND e.project_id=?4 AND e.registry_id=?5 AND e.name=?6 AND a.state='enabled' AND a.updated_at>effects_queue.updated_at)")
+            .bind(self.db.scope()).bind(&effect_key).bind(&now).bind(x.project_id.to_string()).bind(x.registry_id.to_string()).bind(&x.name).execute(&mut *tx).await?.rows_affected();
+        if reopened > 0 {
+            sqlx::query("UPDATE event_sinks SET failures=0,next_attempt_at=NULL,last_error=NULL,updated_at=?4 WHERE scope_id=?1 AND project_id=?2 AND registry_id=?3 AND name=?5")
+                .bind(self.db.scope()).bind(x.project_id.to_string()).bind(x.registry_id.to_string()).bind(&now).bind(&x.name).execute(&mut *tx).await?;
+        }
         let token = uuid::Uuid::now_v7();
         let claimed = sqlx::query("UPDATE effects_queue SET state='leased',attempts=attempts+1,lease_token=?3,lease_until=?4,updated_at=?5 WHERE scope_id=?1 AND kind='event_sink' AND effect_key=?2 AND state IN ('pending','leased') AND (lease_until IS NULL OR lease_until<=?5) AND next_attempt_at<=?5 AND attempts<max_attempts")
             .bind(self.db.scope()).bind(&effect_key).bind(token.to_string()).bind(ts::enc(x.until)).bind(&now).execute(&mut *tx).await?.rows_affected();

@@ -10,7 +10,7 @@ use axle::delivery::github::credentials::StaticToken;
 use axle::service::config_sync::ConfigSyncService;
 use axle::service::settings;
 use axle::settings::Source;
-use axle::store::{ConfigBindingWrite, Store};
+use axle::store::{ConfigBindingWrite, Store, StuckEffectsQuery};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -326,6 +326,55 @@ store_matrix!(
         assert_eq!(b.synced_commit, Some(sha('b')));
         let b = s.put_config_binding(&write(7, "dev")).await.unwrap();
         assert_eq!((b.synced_commit, b.synced_at), (None, None));
+    }
+);
+
+store_matrix!(
+    config_sync_exhausted_expired_lease_becomes_dead,
+    |store: Arc<dyn Store>| async move {
+        let binding = ConfigBindingWrite {
+            repo_id: 7,
+            repo: "acme/ws".into(),
+            branch: "main".into(),
+            trust_merges: false,
+            now: NOW,
+        };
+        store.put_config_binding(&binding).await.unwrap();
+        let lease = time::Duration::minutes(2);
+        for attempt in 0..10 {
+            let now = NOW + lease * attempt;
+            assert!(
+                store
+                    .claim_config_sync("crashed", now + lease, now)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "claim {attempt} should be available"
+            );
+        }
+
+        let expired = NOW + lease * 10;
+        assert!(
+            store
+                .claim_config_sync("after-crash", expired + lease, expired)
+                .await
+                .unwrap()
+                .is_none(),
+            "the exhausted lease must not be claimed again"
+        );
+        let stuck = store
+            .list_stuck_effects(StuckEffectsQuery {
+                now: expired,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        let effect = stuck
+            .iter()
+            .find(|effect| effect.kind == "config_sync")
+            .expect("exhausted config sync appears in the stuck effects view");
+        assert_eq!(effect.state, "dead");
+        assert_eq!(effect.attempts, effect.max_attempts);
     }
 );
 

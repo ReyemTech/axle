@@ -1033,3 +1033,78 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(
+    event_sink_exhausted_expired_lease_needs_reapproval,
+    |store: Arc<dyn Store>| async move {
+        let (project, registry) = sink_setup(&store).await;
+        let mut now = SINK_T0;
+        for failures in 1..=9 {
+            let row = store
+                .claim_event_sink(&sink_claim(project, registry, "worker", now))
+                .await
+                .unwrap()
+                .expect("attempt before the cap is claimable");
+            let mut settle = sink_settle(project, registry, "worker", row.lease_token.unwrap());
+            settle.failures = failures;
+            settle.last_error = Some("timeout".into());
+            settle.next_attempt_at = Some(now + time::Duration::seconds(1));
+            assert!(store.settle_event_sink(&settle).await.unwrap());
+            now += time::Duration::seconds(2);
+        }
+
+        store
+            .claim_event_sink(&sink_claim(project, registry, "crashed", now))
+            .await
+            .unwrap()
+            .expect("the final attempt is claimable");
+        let lease_end = now + time::Duration::minutes(2);
+        assert!(
+            store
+                .claim_event_sink(&sink_claim(project, registry, "after-crash", lease_end))
+                .await
+                .unwrap()
+                .is_none(),
+            "an expired final lease must be dead, not immediately reopened"
+        );
+        let stuck = store
+            .list_stuck_effects(StuckEffectsQuery {
+                now: lease_end,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        let effect = stuck
+            .iter()
+            .find(|effect| effect.kind == "event_sink")
+            .expect("exhausted event sink appears in the stuck effects view");
+        assert_eq!(effect.state, "dead");
+
+        store
+            .put_extension_approval(&ExtensionApprovalWrite {
+                project_id: project,
+                registry_id: registry,
+                name: "acme.hook".into(),
+                version: "1".into(),
+                checksum: "sha256:a".into(),
+                permissions: json!(["net:hooks.acme.dev"]),
+                mode: "live".into(),
+                state: "enabled".into(),
+                now: lease_end + time::Duration::seconds(1),
+                clears_pin: true,
+            })
+            .await
+            .unwrap();
+        let reapproved = store
+            .claim_event_sink(&sink_claim(
+                project,
+                registry,
+                "reapproved",
+                lease_end + time::Duration::seconds(1),
+            ))
+            .await
+            .unwrap()
+            .expect("a later explicit approval reopens the queue at the preserved cursor");
+        assert_eq!(reapproved.failures, 0);
+    }
+);
