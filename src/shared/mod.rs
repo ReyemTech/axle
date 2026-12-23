@@ -10,6 +10,7 @@ pub mod context;
 pub mod fleet;
 pub mod forge;
 pub mod github_app_sync;
+pub mod github_capability;
 pub mod github_permissions;
 pub mod handoff_text;
 pub mod hunks;

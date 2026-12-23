@@ -17,6 +17,7 @@ use axle::delivery::links::RepoRef;
 use axle::delivery::seal::{self, SecretKey};
 use axle::domain::{DeliveryStage, ProjectDelivery};
 use axle::settings::SettingScope;
+use axle::shared::github_capability::{Capability, CredentialKind, Verdict, needed};
 use axle::store::{
     AccountBinding, AccountStatus, CredentialPurpose, ForgeAccountWrite, ForgeCredentialInfo,
     ForgeCredentialKind, ForgeCredentialStatus, NewForgeCredential, RepoSelection, Store,
@@ -912,4 +913,168 @@ async fn app_grants_returns_the_covering_installations_permissions() {
             .unwrap()
             .is_some()
     );
+}
+
+fn verdicts(j: &axle::delivery::github::capability::Judged) -> Vec<(Capability, Verdict)> {
+    j.verdicts.clone()
+}
+
+#[tokio::test]
+async fn capability_app_answers_from_stored_grants_with_no_github_call() {
+    let fx = Fx::new().await;
+    let host = fx.host();
+    fx.store
+        .upsert_forge_account(&ForgeAccountWrite {
+            forge: FORGE,
+            host: &host,
+            external_id: "7",
+            account_login: "acme",
+            account_kind: "organization",
+            app_id: "123",
+            selection: RepoSelection::Selected,
+            repositories: &["acme/web".to_string()],
+            permissions: &json!({"metadata": "read", "contents": "write", "pull_requests": "write", "issues": "read"}),
+            events: &[],
+            status: AccountStatus::Active,
+            binding: AccountBinding::Auto,
+            now: T0,
+        })
+        .await
+        .unwrap();
+    let r = fx.resolver(env(None, None), Some(test_app("123")), None);
+    let j = r
+        .capabilities(&web(), TokenPurpose::Merge, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(j.kind, CredentialKind::App);
+    let v = verdicts(&j);
+    assert_eq!(
+        v.iter().map(|(c, _)| *c).collect::<Vec<_>>(),
+        needed(true, CredentialKind::App)
+    );
+    assert_eq!(j.verdict(Capability::ContentsWrite), Verdict::Allowed);
+    let Verdict::Missing { what, cause, fix } = j.verdict(Capability::IssuesWrite) else {
+        panic!("{v:?}");
+    };
+    assert_eq!(what, "Issues: write");
+    assert!(cause.contains("installation on acme"), "{cause}");
+    assert!(fix.contains("installation on acme"), "{fix}");
+    assert!(
+        v.iter().all(|(_, v)| !matches!(v, Verdict::Unknown { .. })),
+        "an App is never unknown"
+    );
+    assert!(
+        fx.stub.requests().is_empty(),
+        "stored grants only: no GitHub call"
+    );
+}
+
+#[tokio::test]
+async fn capability_stored_token_answers_from_its_check() {
+    let fx = Fx::new().await;
+    let key = key(1);
+    let host = fx.host();
+    let token = "github_pat_mergeABCD";
+    let aad = seal::credential_aad(
+        FORGE,
+        &host,
+        ForgeCredentialKind::Pat,
+        CredentialPurpose::Merge,
+    );
+    let sealed = seal::seal_credential(&key, &aad, token);
+    let permissions = json!({ "kind": "fine_grained", "repos": [{
+        "repo": "acme/web", "visible": true,
+        "missing": ["Contents: write"], "error": null,
+        "unverified": ["Pull requests: write"],
+        "checked": ["Metadata: read", "Contents: read", "Contents: write",
+                    "Pull requests: read", "Pull requests: write", "Issues: read", "Issues: write"]
+    }]});
+    fx.store
+        .put_forge_credential(&NewForgeCredential {
+            forge: FORGE,
+            host: &host,
+            kind: ForgeCredentialKind::Pat,
+            purpose: CredentialPurpose::Merge,
+            sealed: &sealed.sealed,
+            key_id: &sealed.key_id,
+            last4: Some("ABCD"),
+            account_login: Some("mario"),
+            permissions: Some(&permissions),
+            expires_at: None,
+            created_by: "owner",
+            now: T0,
+        })
+        .await
+        .unwrap();
+    let r = fx.resolver(env(None, None), None, Some(key));
+    let j = r
+        .capabilities(&web(), TokenPurpose::Merge, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(j.kind, CredentialKind::FineGrained);
+    assert_eq!(j.verdict(Capability::IssuesWrite), Verdict::Allowed);
+    assert!(matches!(
+        j.verdict(Capability::ContentsWrite),
+        Verdict::Missing { fix, .. } if fix.contains("fine-grained token")
+    ));
+    assert!(matches!(
+        j.verdict(Capability::PullsWrite),
+        Verdict::Unknown { why, .. } if why.contains("404")
+    ));
+    // Never checked on another repository.
+    let other = RepoRef::parse("acme/other").unwrap();
+    let j = r
+        .capabilities(
+            &other,
+            TokenPurpose::Merge,
+            Some(&[Capability::IssuesWrite]),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        j.verdict(Capability::IssuesWrite),
+        Verdict::Unknown { why, .. } if why.contains("axl github token")
+    ));
+    assert!(fx.stub.requests().is_empty());
+}
+
+#[tokio::test]
+async fn capability_env_token_is_unknown() {
+    let fx = Fx::new().await;
+    let r = fx.resolver(env(Some("ghp_read"), Some("github_pat_merge")), None, None);
+    let j = r
+        .capabilities(&web(), TokenPurpose::Merge, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(j.kind, CredentialKind::FineGrained, "by the token's prefix");
+    assert!(j.verdicts.iter().all(|(_, v)| matches!(
+        v,
+        Verdict::Unknown { why, .. } if why.contains("AXL_GITHUB_MERGE_TOKEN is not checked")
+    )));
+    let none = fx.resolver(env(Some("ghp_read"), None), None, None);
+    assert_eq!(
+        none.capabilities(&web(), TokenPurpose::Merge, None)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(fx.stub.requests().is_empty());
+}
+
+#[tokio::test]
+async fn capability_suspended_installation_is_the_error_not_a_permission() {
+    let fx = Fx::new().await;
+    fx.account("7", "123", &["acme/web"], AccountStatus::Suspended)
+        .await;
+    let r = fx.resolver(env(Some("ghp_read"), None), Some(test_app("123")), None);
+    let err = r
+        .capabilities(&web(), TokenPurpose::Read, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.class(), "installation_suspended");
+    assert!(fx.stub.requests().is_empty());
 }

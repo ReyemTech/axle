@@ -1675,3 +1675,30 @@ async fn organization_permissions_are_asked_only_of_organizations() {
         }
     }
 }
+
+#[tokio::test]
+async fn status_names_where_to_fix() {
+    let s = server_with(true, true).await;
+    s.stub.get(
+        "/rate_limit",
+        vec![StubResponse::ok(json!({ "resources": { "core": {
+            "limit": 5000, "remaining": 4999, "reset": 1_796_810_400_i64 } } }))],
+    );
+    let home = TempHome::new();
+    let hooks = Hooks::owner();
+    let mut out = Vec::new();
+    let st = axle::cli::github::status(&mut env(&home, &s, &mut out, &hooks), plain(false))
+        .await
+        .unwrap();
+    let text = String::from_utf8(out).unwrap();
+    let want = "acme/web (read) fix: AXL_GITHUB_TOKEN is not checked; store the token with axl github token to check it";
+    assert!(text.contains(want), "{want:?} missing from:\n{text}");
+    assert!(axle::cli::github::render_status(&st, false, true).contains(want));
+    // A lane from an older server has no `fix`, and still parses.
+    let old: axle::shared::forge::LaneStatus = serde_json::from_value(json!({
+        "source": "env:AXL_GITHUB_TOKEN", "credential": "AXL_GITHUB_TOKEN",
+        "missing": null, "error": null
+    }))
+    .unwrap();
+    assert_eq!(old.fix, None);
+}

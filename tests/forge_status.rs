@@ -13,6 +13,7 @@ use axle::delivery::seal::SecretKey;
 use axle::domain::ProjectDelivery;
 use axle::service::forge_credentials::ForgeCredentialService;
 use axle::service::forge_status::{GithubStatus, status};
+use axle::shared::github_capability::{CredentialKind, Verdict, from_grants, needed};
 use axle::store::{
     AccountBinding, AccountStatus, ForgeAccountWrite, PrKey, RepoSelection, SnapshotWrite, Store,
     WebhookOutcome, WebhookRecord,
@@ -128,6 +129,23 @@ impl Fx {
         );
     }
 
+    async fn stored_merge(&self, check: serde_json::Value) {
+        self.stub.on(
+            "GET",
+            "/user",
+            vec![StubResponse::ok(json!({ "login": "mario" }))],
+        );
+        self.svc
+            .store_pat(
+                TokenPurpose::Merge,
+                SecretString::from("ghp_storedMERGE"),
+                "owner",
+                Some(check),
+            )
+            .await
+            .unwrap();
+    }
+
     async fn stored_read(&self, missing_on_api: &[&str]) {
         self.stub.on(
             "GET",
@@ -233,11 +251,14 @@ async fn status_app_missing_from_installation_grants() {
 #[tokio::test]
 async fn status_pat_missing_from_check() {
     let f = fx(None, false).await;
-    f.stored_read(&["Checks: read"]).await;
+    f.stored_read(&["Deployments: read"]).await;
     f.rate_limit("Bearer ghp_storedREAD", 4000);
     let s = f.status().await;
     let api = repo(&s, "acme/api");
-    assert_eq!(api.read.missing, Some(vec!["Checks: read".to_string()]));
+    assert_eq!(
+        api.read.missing,
+        Some(vec!["Deployments: read".to_string()])
+    );
     let web = repo(&s, "acme/web");
     assert_eq!(web.read.missing, None, "never checked on acme/web");
     assert!(
@@ -247,6 +268,31 @@ async fn status_pat_missing_from_check() {
             .unwrap()
             .contains("axl github token")
     );
+}
+
+#[tokio::test]
+async fn status_write_lane_keeps_a_refused_read() {
+    let f = fx(None, false).await;
+    f.stored_merge(json!({ "checked_at": "2026-12-09T09:00:00Z", "repos": [{
+        "repo": "acme/api", "visible": true, "error": null,
+        "missing": ["Issues: read", "Deployments: read"],
+        "unverified": ["Issues: write"],
+        "checked": ["Metadata: read", "Contents: read", "Contents: write",
+            "Pull requests: read", "Pull requests: write", "Issues: read", "Issues: write"]
+    }]}))
+    .await;
+    f.rate_limit("Bearer ghp_storedMERGE", 4000);
+    let s = f.status().await;
+    let api = repo(&s, "acme/api");
+    assert_eq!(
+        api.write.missing,
+        Some(vec![
+            "Issues: write".to_string(),
+            "Issues: read".to_string(),
+            "Deployments: read".to_string()
+        ])
+    );
+    assert!(!api.write.unverified.contains(&"Issues: write".to_string()));
 }
 
 #[tokio::test]
@@ -424,4 +470,106 @@ async fn status_last_observed_from_snapshots() {
         Some(datetime!(2026-12-09 9:30 UTC))
     );
     assert_eq!(repo(&s, "acme/api").last_observed_at, None);
+}
+
+// The lanes are the one capability check's verdicts (`GithubCredentials::capabilities`).
+
+#[tokio::test]
+async fn capability_app_lane_is_its_grants_with_the_fix() {
+    let f = fx(None, true).await;
+    let grants = json!({ "contents": "read", "metadata": "read", "pull_requests": "write" });
+    f.installation("7", &["acme/web"], grants.clone()).await;
+    f.mint(7, "ghs_7");
+    f.rate_limit("Bearer ghs_7", 4999);
+    let s = f.status().await;
+    let web = repo(&s, "acme/web");
+    let expected: Vec<String> = needed(true, CredentialKind::App)
+        .into_iter()
+        .filter_map(|c| match from_grants(&grants, c, "acme", "acme/web") {
+            Verdict::Missing { what, .. } => Some(what),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(web.write.missing, Some(expected));
+    assert!(web.write.unverified.is_empty(), "an App is never unknown");
+    let fix = web.write.fix.as_deref().unwrap();
+    assert!(
+        fix.contains("installation on acme") && fix.contains("Settings"),
+        "{fix}"
+    );
+}
+
+#[tokio::test]
+async fn capability_stored_token_lane_is_its_check() {
+    let f = fx(None, false).await;
+    f.stored_read(&["Pull requests: read"]).await;
+    f.rate_limit("Bearer ghp_storedREAD", 4000);
+    let s = f.status().await;
+    let api = repo(&s, "acme/api");
+    assert_eq!(
+        api.read.missing,
+        Some(vec!["Pull requests: read".to_string()])
+    );
+    // A check from before Axle recorded what it probed did not test Issues or Projects.
+    assert_eq!(
+        api.read.unverified,
+        vec![
+            "Issues: read".to_string(),
+            "Organization projects: read".to_string()
+        ]
+    );
+    assert!(
+        api.read
+            .fix
+            .as_deref()
+            .unwrap()
+            .contains("Pull requests: read")
+    );
+    assert_eq!(api.read.error, None);
+}
+
+#[tokio::test]
+async fn capability_env_lane_says_how_to_check_it() {
+    let f = fx(Some("ghp_envread"), false).await;
+    f.rate_limit("Bearer ghp_envread", 100);
+    let s = f.status().await;
+    let web = repo(&s, "acme/web");
+    assert_eq!(web.read.missing, None);
+    assert_eq!(web.read.error, None);
+    assert!(
+        web.read
+            .fix
+            .as_deref()
+            .unwrap()
+            .contains("store the token with axl github token")
+    );
+}
+
+#[tokio::test]
+async fn capability_partial_token_check_keeps_its_error() {
+    let f = fx(None, false).await;
+    f.stub.on(
+        "GET",
+        "/user",
+        vec![StubResponse::ok(json!({ "login": "mario" }))],
+    );
+    let check = json!({ "checked_at": "2026-12-09T09:00:00Z", "repos": [
+        { "repo": "acme/api", "visible": true, "missing": [], "error": "HTTP 502",
+          "checked": ["Metadata: read", "Pull requests: read"] }
+    ]});
+    f.svc
+        .store_pat(
+            TokenPurpose::Read,
+            SecretString::from("ghp_storedREAD"),
+            "owner",
+            Some(check),
+        )
+        .await
+        .unwrap();
+    f.rate_limit("Bearer ghp_storedREAD", 4000);
+    let s = f.status().await;
+    let api = repo(&s, "acme/api");
+    assert_eq!(api.read.missing, Some(vec![]));
+    assert_eq!(api.read.error.as_deref(), Some("HTTP 502"));
+    assert!(api.read.unverified.contains(&"Contents: read".to_string()));
 }

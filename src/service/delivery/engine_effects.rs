@@ -1038,12 +1038,18 @@ impl DeliveryService {
         let number = pr.number.unwrap_or_default();
         if let StackError::Forbidden { credential } = &e {
             let subject = format!("Axle may not register stacked PR #{number} as a GitHub stack");
+            use crate::shared::github_capability::{Capability, CredentialKind, fix};
             let body = format!(
                 "GitHub refused the stack change for PR #{number}: {} may not change stacks \
-                 in this repository. Give the GitHub App the **{STACK_PERMISSION}** \
-                 permission (or use a merge token with Pull requests read and write), or turn \
+                 in this repository ({STACK_PERMISSION}). {} Or turn \
                  `delivery.register_stacks` off.\n\nPR: {}",
                 defuse(credential),
+                fix(
+                    CredentialKind::from_words(credential),
+                    Capability::PullsWrite,
+                    "this repository",
+                    None
+                ),
                 pr.url
             );
             self.stack_note(task, subject, body, true).await?;

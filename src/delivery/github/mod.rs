@@ -7,6 +7,7 @@
 pub mod api;
 pub mod app;
 pub use crate::shared::github_app_sync as app_sync;
+pub mod capability;
 pub mod client;
 pub mod credentials;
 pub mod findings;

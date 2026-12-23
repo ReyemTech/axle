@@ -137,6 +137,11 @@ impl ForgeCredentialService {
             login: user.login,
             expires_at: user.expires_at,
             repos: checks,
+            kind: Some(
+                crate::shared::github_capability::CredentialKind::from_token(token.expose_secret())
+                    .as_str()
+                    .to_string(),
+            ),
         })
     }
 

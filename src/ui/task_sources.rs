@@ -11,10 +11,11 @@ use super::projects::project_of;
 use super::views::{UiError, UiResult};
 use crate::delivery::engine::github::github_host;
 use crate::delivery::github::client::{GhError, GithubClient};
-use crate::delivery::github::credentials::{GithubCredentials, TokenPurpose};
+use crate::delivery::github::credentials::TokenPurpose;
 use crate::delivery::links::RepoRef;
 use crate::domain::Project;
 use crate::http::AppState;
+use crate::shared::github_capability::{Capability, Verdict};
 use crate::store::TaskSourceConfig;
 
 #[derive(Deserialize)]
@@ -161,6 +162,8 @@ async fn check(
         ),
         _ => return Err(UiError::Invalid("Choose a supported intake mode.".into())),
     };
+    let mut saved = saved;
+    let mut write_note = None;
     if form.enabled.as_deref() == Some("on") {
         let Some(client) = state.merger.as_ref() else {
             return Ok(Err((
@@ -168,8 +171,9 @@ async fn check(
                 "Connect a GitHub write credential before enabling issue intake.".into(),
             )));
         };
-        if let Err(refused) = probe(state, client, &repo).await {
-            return Ok(Err(("repo", refused)));
+        match probe(client, &repo).await {
+            Err(refused) => return Ok(Err(("repo", refused))),
+            Ok(note) => write_note = note,
         }
         if saved.0 == "project_status" {
             let config: serde_json::Value = serde_json::from_str(&saved.2).unwrap_or_default();
@@ -189,13 +193,20 @@ async fn check(
             }
         }
     }
+    // Kept with the config, so the form says it until the next save.
+    if let Some(note) = write_note {
+        let mut config: serde_json::Value = serde_json::from_str(&saved.2).unwrap_or_default();
+        config["write_note"] = note.into();
+        saved.2 = config.to_string();
+    }
     Ok(Ok(saved))
 }
 
-/// Issues read with the read credential, then Issues write with the write credential: by
-/// the installation's stored grant for an App, by the token's role otherwise. Each failure
-/// is reported in its own words.
-async fn probe(state: &AppState, client: &GithubClient, repo: &RepoRef) -> Result<(), String> {
+/// Issues read with the read credential, then Issues write with the write credential
+/// through the one capability check (`GithubClient::capability_probed`). A missing
+/// permission refuses the save in its own words; an unknown one saves, and its why is the
+/// note the form shows (`Ok(Some(note))`).
+async fn probe(client: &GithubClient, repo: &RepoRef) -> Result<Option<String>, String> {
     match client.probe_issue_access(repo).await {
         Ok(()) => {}
         Err(GhError::NotFound) => {
@@ -205,35 +216,15 @@ async fn probe(state: &AppState, client: &GithubClient, repo: &RepoRef) -> Resul
         }
         Err(e) => return Err(format!("{repo}: {e}.")),
     }
-    let grants = match &state.credentials {
-        Some(c) => c.app_grants(repo, TokenPurpose::Merge).await,
-        None => Ok(None),
-    };
-    match grants {
-        Err(e) => Err(format!("{repo}: {e}.")),
-        Ok(Some((account, granted))) => {
-            if granted["issues"].as_str() == Some("write") {
-                Ok(())
-            } else {
-                Err(format!(
-                    "The GitHub App's installation on {account} does not grant Issues: write for {repo}. Accept it on GitHub; see GitHub in Settings."
-                ))
-            }
-        }
-        Ok(None) => match client.probe_issue_write_access(repo).await {
-            Ok(true) => Ok(()),
-            Ok(false) => {
-                let who = match &state.credentials {
-                    Some(c) => c.source_for(repo, TokenPurpose::Merge).await.ok().flatten(),
-                    None => None,
-                }
-                .map_or_else(|| "The write token".to_string(), |s| s.short());
-                Err(format!(
-                    "{who} has less than triage access to {repo}, so it cannot comment on or close issues."
-                ))
-            }
-            Err(e) => Err(format!("{repo}: {e}.")),
-        },
+    match client
+        .capability_probed(repo, TokenPurpose::Merge, Capability::IssuesWrite)
+        .await
+    {
+        Verdict::Allowed => Ok(None),
+        v @ Verdict::Missing { .. } => Err(v.text().unwrap_or_default()),
+        Verdict::Unknown { why, .. } => Ok(Some(format!(
+            "Saved, but Issues: write is not confirmed: {why} Axle reports a refusal on the first comment or close."
+        ))),
     }
 }
 
@@ -252,6 +243,8 @@ pub struct SourceView {
     pub retry_at: Option<String>,
     /// A refused save's reason, shown on the form.
     pub error: Option<String>,
+    /// Why the last save could not confirm Issues: write (it saved anyway).
+    pub write_note: Option<String>,
     /// The form field the refusal is about (`repo`, `label`, …); empty when none.
     pub invalid: &'static str,
 }
@@ -290,6 +283,7 @@ pub async fn view(
         last_error: health.last_error,
         retry_at,
         error: None,
+        write_note: None,
         invalid: "",
     };
     if let Some(config) = config {
@@ -306,6 +300,10 @@ pub async fn view(
         v.status_field = raw["status_field"].as_str().unwrap_or("Status").into();
         v.todo_value = raw["todo_value"].as_str().unwrap_or("Todo").into();
         v.enabled = config.enabled;
+        v.write_note = raw["write_note"]
+            .as_str()
+            .filter(|n| !n.is_empty())
+            .map(str::to_string);
         v.trigger = match config.trigger.as_str() {
             t @ ("project_status" | "any") => t,
             _ => "label",
@@ -322,6 +320,7 @@ pub async fn view(
         v.enabled = f.enabled.as_deref() == Some("on");
         v.trigger = f.mode.clone();
         v.error = Some(r.error.clone());
+        v.write_note = None;
         v.invalid = r.field;
     }
     Ok(v)

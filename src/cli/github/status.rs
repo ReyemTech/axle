@@ -213,10 +213,18 @@ pub fn render_status(s: &GithubStatus, color: bool, table: bool) -> String {
         .flat_map(|r| {
             [("read", &r.read), ("write", &r.write)]
                 .into_iter()
-                .filter_map(move |(what, l)| {
-                    l.error
-                        .as_ref()
-                        .map(|e| format!("{} ({what}): {e}", r.repo))
+                .flat_map(move |(what, l)| {
+                    // The error, then where to fix what the lane lacks.
+                    [
+                        l.error
+                            .as_ref()
+                            .map(|e| format!("{} ({what}): {e}", r.repo)),
+                        l.fix
+                            .as_ref()
+                            .map(|f| format!("{} ({what}) fix: {f}", r.repo)),
+                    ]
+                    .into_iter()
+                    .flatten()
                 })
         })
         .collect();

@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::shared::github_capability::rank;
 use crate::shared::github_permissions::{APP_EVENTS, APP_PERMISSIONS, describe};
 
 /// The webhook content type Axle's webhook route reads.
@@ -128,16 +129,6 @@ impl AppDiff {
     /// Whether the owner has to act on GitHub (permissions or events).
     pub fn needs_owner(&self) -> bool {
         !self.permissions.is_empty() || !self.events.is_empty()
-    }
-}
-
-/// `none` 0, `read` 1, `write` 2, `admin` 3.
-fn rank(level: &str) -> u8 {
-    match level.trim() {
-        "read" => 1,
-        "write" => 2,
-        "admin" => 3,
-        _ => 0,
     }
 }
 

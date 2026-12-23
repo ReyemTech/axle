@@ -3,6 +3,8 @@
 //! This module owns the classification rules. Keeping them pure makes shadow planning and
 //! live reconciliation use exactly the same names.
 
+use crate::delivery::github::capability::source_kind;
+use crate::shared::github_capability::{Capability, CredentialKind, refused};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -482,9 +484,14 @@ impl ActionHandler for PullRequestLabelHandler {
         {
             labels.push(name.to_string());
         }
-        match self.client.reconcile_pr_labels(&repo, target.key.number, &labels).await {
+        match self
+            .client
+            .reconcile_pr_labels(&repo, target.key.number, &labels)
+            .await
+        {
             Ok(changed) => {
-                let dequeued = planned.get("dequeued").and_then(serde_json::Value::as_bool) == Some(true);
+                let dequeued =
+                    planned.get("dequeued").and_then(serde_json::Value::as_bool) == Some(true);
                 let detail = serde_json::json!({
                     "labels": labels,
                     "action_key": action.idempotency_key,
@@ -512,17 +519,28 @@ impl ActionHandler for PullRequestLabelHandler {
                 if changed {
                     HandlerOutcome::Done
                 } else {
-                    HandlerOutcome::Skipped { reason: "Axle labels already match the desired set".into() }
+                    HandlerOutcome::Skipped {
+                        reason: "Axle labels already match the desired set".into(),
+                    }
                 }
             }
             Err(GhError::NoToken) => HandlerOutcome::Failed {
                 class: "no_write_credential".into(),
                 message: "no write credential covers this repository".into(),
             },
-            Err(GhError::Unexpected(403)) => HandlerOutcome::Failed {
-                class: "missing_issues_write".into(),
-                message: "GitHub refused label management; the App needs Issues: write on this repository".into(),
-            },
+            Err(GhError::Unexpected(403)) => {
+                // Name the credential GitHub refused, not "the App" whatever it is.
+                let source = self.client.write_source(&repo).await.ok().flatten();
+                let kind = source.as_ref().map_or(CredentialKind::Token, source_kind);
+                let who = source.map(|s| s.short()).unwrap_or_default();
+                HandlerOutcome::Failed {
+                    class: "missing_issues_write".into(),
+                    message: format!(
+                        "GitHub refused label management. {}",
+                        refused(kind, &who, Capability::IssuesWrite, &repo.to_string())
+                    ),
+                }
+            }
             Err(error) => HandlerOutcome::Failed {
                 class: crate::delivery::engine::perform::gh_class(&error),
                 message: error.to_string(),

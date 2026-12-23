@@ -12,18 +12,14 @@ use time::OffsetDateTime;
 
 use crate::config::ServerConfig;
 use crate::delivery::github::credentials::{CredentialSource, GithubCredentials, TokenPurpose};
-use crate::delivery::github::permissions::{
-    MERGE_PERMISSIONS, READ_PERMISSIONS, missing_from_grants,
-};
 use crate::delivery::github::resolver::{Binding, CredentialResolver, FORGE};
-use crate::delivery::github::verify::{RepoCheck, TokenVerifier, web_url};
+use crate::delivery::github::verify::{TokenVerifier, web_url};
 use crate::delivery::links::RepoRef;
 use crate::domain::ProjectDelivery;
 use crate::service::forge_credentials::{ForgeCredentialError, ForgeCredentialService};
 use crate::service::forge_webhooks::{WEBHOOK_HEALTHY_WINDOW, WebhookSummary, summarize};
-use crate::store::{
-    ForgeAccount, ForgeCredentialInfo, Store, StoreError, WebhookHealthRow, webhook_day,
-};
+use crate::shared::github_capability::{Verdict, lane as capability_lane};
+use crate::store::{ForgeCredentialInfo, Store, StoreError, WebhookHealthRow, webhook_day};
 
 /// How long one credential's rate-limit read may take before status reports it unknown.
 /// Status reads no repository: sources come from the store, so this is its only wait.
@@ -156,73 +152,45 @@ pub async fn info(
     out
 }
 
-/// The missing permissions of one lane, from what Axle knows about its credential.
-fn lane_missing(
-    source: &CredentialSource,
-    repo: &str,
-    accounts: &[ForgeAccount],
-    stored: &[ForgeCredentialInfo],
-    wanted: &[(&str, &str)],
-) -> (Option<Vec<String>>, Option<String>, Vec<String>) {
-    match source {
-        CredentialSource::App {
-            installation_id, ..
-        } => {
-            let id = installation_id.to_string();
-            match accounts.iter().find(|a| a.external_id == id) {
-                Some(a) => (
-                    Some(missing_from_grants(&a.permissions, wanted)),
-                    None,
-                    Vec::new(),
-                ),
-                None => (None, None, Vec::new()),
-            }
-        }
-        CredentialSource::StoredPat { id, .. } => {
-            let check = stored
-                .iter()
-                .find(|c| c.id == *id)
-                .and_then(|c| c.permissions.as_ref())
-                .and_then(|p| p.get("repos"))
-                .and_then(|r| serde_json::from_value::<Vec<RepoCheck>>(r.clone()).ok())
-                .and_then(|checks| checks.into_iter().find(|c| c.repo == repo));
-            match check {
-                Some(c) if c.visible => (Some(c.missing), c.error, c.unverified),
-                Some(c) => (None, c.error, Vec::new()),
-                None => (
-                    None,
-                    Some(format!(
-                        "not checked on {repo}; run axl github token again to check it"
-                    )),
-                    Vec::new(),
-                ),
-            }
-        }
-        CredentialSource::Env { .. } | CredentialSource::Static => (None, None, Vec::new()),
-    }
-}
-
+/// One lane: the credential that serves it and what it may do, from the one capability
+/// check (`GithubCredentials::capabilities`, no GitHub call). A stored token never checked
+/// on the repository, or not visible to its check, names that as the lane's error.
 async fn lane(
     resolver: &CredentialResolver,
     repo: &RepoRef,
     purpose: TokenPurpose,
-    accounts: &[ForgeAccount],
-    stored: &[ForgeCredentialInfo],
 ) -> (LaneStatus, Option<String>) {
-    let wanted = match purpose {
-        TokenPurpose::Read => READ_PERMISSIONS,
-        TokenPurpose::Merge => MERGE_PERMISSIONS,
-    };
-    match resolver.source_for(repo, purpose).await {
-        Ok(Some(source)) => {
-            let (missing, error, unverified) =
-                lane_missing(&source, &repo.to_string(), accounts, stored, wanted);
+    match resolver.capabilities(repo, purpose, None).await {
+        Ok(Some(judged)) => {
+            let verdicts: Vec<Verdict> = judged.verdicts.into_iter().map(|(_, v)| v).collect();
+            let (mut missing, unverified, fix) = capability_lane(&verdicts);
+            // Keep every refusal the check recorded, even one no asked capability names.
+            for r in &judged.refused {
+                let m = missing.get_or_insert_with(Vec::new);
+                if !m.contains(r) {
+                    m.push(r.clone());
+                }
+            }
+            let why = verdicts.iter().find_map(|v| match v {
+                Verdict::Unknown { why, .. } => Some(why.clone()),
+                _ => None,
+            });
+            // Nothing judged: a stored token's why is a problem to fix, an env token's is
+            // how to check it.
+            // A stored token's check that ended early keeps its error beside what it found.
+            let (error, fix) = match (&missing, &judged.source) {
+                (None, CredentialSource::StoredPat { .. }) => (judged.problem.or(why), fix),
+                (None, _) => (None, fix.or(why)),
+                _ => (judged.problem, fix),
+            };
+            let source = judged.source;
             let lane = LaneStatus {
                 source: Some(source.label()),
                 credential: Some(source.describe()),
                 missing,
                 error,
                 unverified,
+                fix,
             };
             (lane, Some(source.key()))
         }
@@ -341,8 +309,8 @@ pub async fn status(
         let Some(repo) = RepoRef::parse(&path) else {
             continue;
         };
-        let (read, read_key) = lane(resolver, &repo, TokenPurpose::Read, &accounts, &stored).await;
-        let (write, _) = lane(resolver, &repo, TokenPurpose::Merge, &accounts, &stored).await;
+        let (read, read_key) = lane(resolver, &repo, TokenPurpose::Read).await;
+        let (write, _) = lane(resolver, &repo, TokenPurpose::Merge).await;
         if let Some(key) = &read_key
             && !first_repo.iter().any(|(k, _)| k == key)
         {

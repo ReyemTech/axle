@@ -26,6 +26,10 @@ pub struct RepoCheck {
     /// likely means the permission is missing). Never counted as granted.
     #[serde(default)]
     pub unverified: Vec<String>,
+    /// What the check probed, in words; empty in a check made before Axle recorded it
+    /// (`github_capability::from_token_check` then assumes that check's probes).
+    #[serde(default)]
+    pub checked: Vec<String>,
 }
 
 /// A credential's REST rate limit (`GET /rate_limit`, `resources.core`).
@@ -130,6 +134,10 @@ pub struct LaneStatus {
     /// write probes).
     #[serde(default)]
     pub unverified: Vec<String>,
+    /// Where to fix what it lacks, or how to check a credential Axle cannot judge; absent
+    /// from older servers.
+    #[serde(default)]
+    pub fix: Option<String>,
 }
 
 /// One project repository.
@@ -166,6 +174,10 @@ pub struct TokenCheck {
     #[serde(with = "time::serde::rfc3339::option", default)]
     pub expires_at: Option<time::OffsetDateTime>,
     pub repos: Vec<RepoCheck>,
+    /// `fine_grained`, `classic` or `token` (`github_capability::CredentialKind`), by the
+    /// token's prefix; absent from older servers.
+    #[serde(default)]
+    pub kind: Option<String>,
 }
 
 impl TokenCheck {
@@ -176,6 +188,7 @@ impl TokenCheck {
                 .format(&time::format_description::well_known::Rfc3339)
                 .unwrap_or_default(),
             "repos": self.repos,
+            "kind": self.kind,
         })
     }
 }

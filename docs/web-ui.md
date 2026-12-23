@@ -758,8 +758,9 @@ It has two tabs:
   notices alone; a repository, PR, outcome, credential or source filter hides them, since a
   notice has none of those. Notices are per scope.
 
-For PR labels, Health shows a permission notice when GitHub refuses a write; grant the App
-**Issues: write**, approve the installation update, then push a new commit to retry. Activity
+For PR labels, Health shows a permission notice when GitHub refuses a write, naming the write
+credential and where to fix it: for the App, grant **Issues: write** and approve the installation
+update; for a token, give it Issues: write. Then push a new commit to retry. Activity
 shows completed label changes and failed writes, while no-op checks are hidden.
 
 The old Shadow tab is gone: an embedder's recorded-only rules show on Activity as
@@ -1591,7 +1592,7 @@ without sending it (both are planned, see `docs/superpowers/plans/2026-12-19-cha
 
 ## Projects
 
-On a project page, **Task sources** can configure GitHub Issue intake by label, by a Projects v2 Todo status, or for every new issue. The repository starts as the project's own, and the form shows only the fields the chosen intake mode uses. Enabling a source checks Issues read access, and Issues write access by the App installation's grant or a token's role. A refused save stays on the project page with the entered values and the reason on the field. Imported tasks show a GitHub issue link and use the normal plan gate. See [GitHub Issue task sources](task-sources.md) for configuration and lifecycle details.
+On a project page, **Task sources** can configure GitHub Issue intake by label, by a Projects v2 Todo status, or for every new issue. The repository starts as the project's own, and the form shows only the fields the chosen intake mode uses. Enabling a source checks Issues read access, then Issues write access through Axle's one GitHub capability check ([what each credential can prove](delivery.md#what-each-credential-can-prove)): an App by its installation's grant, a stored token by its check, and a token Axle has not checked by its user's role. A missing permission refuses the save; the reason on the field names the cause and where to fix it. When GitHub does not confirm the permission (a token whose role is enough: the role is its user's, not the token's own), the source saves and the form shows a note saying so until the next save. A refused save stays on the project page with the entered values and the reason on the field. Imported tasks show a GitHub issue link and use the normal plan gate. See [GitHub Issue task sources](task-sources.md) for configuration and lifecycle details.
 
 <img src="images/projects.webp" width="1440" alt="The Projects page: a search field, then one row per project with its key, tasks by state, delivery stages, autonomy and delivery health, and an Open link to the project's page.">
 

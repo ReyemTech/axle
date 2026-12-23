@@ -23,6 +23,9 @@ use super::stacks::{self, RemoteStack, Unstacked};
 use crate::clock::Clock;
 use crate::delivery::links::RepoRef;
 pub use crate::domain::MergeMethod;
+use crate::shared::github_capability::{
+    Capability, CredentialKind, RolePermissions, Verdict, from_role,
+};
 use crate::store::Store;
 
 #[path = "rebuild.rs"]
@@ -86,19 +89,7 @@ pub struct GithubIssueLabel {
 #[derive(Debug, serde::Deserialize)]
 struct GithubRepositoryAccess {
     #[serde(default)]
-    permissions: GithubRepositoryPermissions,
-}
-
-#[derive(Debug, Default, serde::Deserialize)]
-struct GithubRepositoryPermissions {
-    #[serde(default)]
-    admin: bool,
-    #[serde(default)]
-    maintain: bool,
-    #[serde(default)]
-    push: bool,
-    #[serde(default)]
-    triage: bool,
+    permissions: RolePermissions,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -989,21 +980,59 @@ impl GithubClient {
         }
     }
 
-    /// Checks Issues write access using the write credential without mutating the repository.
-    /// GitHub's repository access level `triage` or higher can manage Issues: `Ok(true)`;
-    /// a lower role is `Ok(false)`, so it is told apart from a missing repository. This is a
-    /// token's role, not an App installation's grant: check those with
-    /// `CredentialResolver::app_grants`.
-    pub async fn probe_issue_write_access(&self, repo: &RepoRef) -> Result<bool, GhError> {
-        match self
-            .get_fresh_for_merge::<GithubRepositoryAccess>(repo, "")
-            .await?
-        {
-            Fetched::Fresh { body, .. } => Ok(body.permissions.triage
-                || body.permissions.push
-                || body.permissions.maintain
-                || body.permissions.admin),
-            Fetched::NotModified => Err(GhError::Decode),
+    /// What the `purpose` credential may do on `repo` (`GithubCredentials::capabilities`),
+    /// and, only when that is `Unknown` for a token, one `GET /repos/{repo}`: a role below
+    /// the capability's proves it missing (a sufficient role proves nothing). For checks a
+    /// person starts (the task-source save), never for the engine.
+    pub async fn capability_probed(
+        &self,
+        repo: &RepoRef,
+        purpose: TokenPurpose,
+        cap: Capability,
+    ) -> Verdict {
+        let what = cap.words();
+        let judged = match self.creds.capabilities(repo, purpose, Some(&[cap])).await {
+            Ok(Some(judged)) => judged,
+            Ok(None) => {
+                return Verdict::Missing {
+                    what,
+                    cause: format!("No {} credential covers {repo}.", purpose.as_str()),
+                    fix: String::new(),
+                };
+            }
+            Err(e) => {
+                return Verdict::Missing {
+                    what,
+                    cause: format!("{repo}: {e}."),
+                    fix: String::new(),
+                };
+            }
+        };
+        let verdict = judged.verdict(cap);
+        if !matches!(verdict, Verdict::Unknown { .. }) || judged.kind == CredentialKind::App {
+            return verdict;
+        }
+        let fetched = match purpose {
+            TokenPurpose::Read => self.get_fresh::<GithubRepositoryAccess>(repo, "").await,
+            TokenPurpose::Merge => {
+                self.get_fresh_for_merge::<GithubRepositoryAccess>(repo, "")
+                    .await
+            }
+        };
+        match fetched {
+            Ok(Fetched::Fresh { body, .. }) => from_role(
+                &body.permissions,
+                judged.kind,
+                &judged.source.short(),
+                cap,
+                &repo.to_string(),
+            ),
+            Ok(Fetched::NotModified) => verdict,
+            Err(e) => Verdict::Missing {
+                what,
+                cause: format!("{repo}: {e}."),
+                fix: String::new(),
+            },
         }
     }
 
@@ -2138,6 +2167,14 @@ impl GithubClient {
         repo: &RepoRef,
     ) -> Result<Option<CredentialSource>, CredentialError> {
         self.creds.source_for(repo, TokenPurpose::Read).await
+    }
+
+    /// Which credential writes `repo`, without minting or opening one (a refusal names it).
+    pub async fn write_source(
+        &self,
+        repo: &RepoRef,
+    ) -> Result<Option<CredentialSource>, CredentialError> {
+        self.creds.source_for(repo, TokenPurpose::Merge).await
     }
 
     /// A 403 refusal names the credential when it is not the env merge token (whose words
