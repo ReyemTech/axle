@@ -105,11 +105,6 @@ async fn stub(repo: Shared) -> String {
     url
 }
 
-async fn service(store: Arc<dyn Store>, repo: Shared) -> ConfigSyncService {
-    let clock = Arc::new(axle::clock::TestClock::new(NOW));
-    service_with_clock(store, repo, clock).await
-}
-
 async fn service_with_clock(
     store: Arc<dyn Store>,
     repo: Shared,
