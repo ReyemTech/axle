@@ -19,7 +19,6 @@ use rmcp::{RoleClient, ServiceExt};
 use serde_json::{Map, Value, json};
 use time::macros::datetime;
 
-const SCOPE: &str = "0190f5a0-0000-7000-8000-0000000000a1";
 const PROJECT: &str = "github.com/acme/web";
 const T0: time::OffsetDateTime = datetime!(2026-12-14 9:00 UTC);
 
@@ -118,21 +117,24 @@ struct Running {
     token: String,
     clock: Arc<TestClock>,
     store: Arc<dyn Store>,
+    scope: ScopeId,
 }
 
 async fn serve(tools: Vec<ToolSet>) -> Running {
     let clock = Arc::new(TestClock::new(T0));
-    let scope: ScopeId = SCOPE.parse().unwrap();
-    let mut builder = builder()
+    // The store's own scope: `require_token` refuses a token admitted to any other.
+    let storage = axle::store::open_storage(&config().backend).await.unwrap();
+    let mut builder = ServerBuilder::for_only_scope(config(), storage.as_ref())
         .await
-        .with_clock(clock.clone())
-        .with_scope_id(scope);
+        .unwrap()
+        .with_clock(clock.clone());
     for set in tools {
         builder = builder.with_mcp_tools(set);
     }
     let server = builder.build().unwrap();
     let ctx = server.context();
     let store = ctx.scopes()[0].store().clone();
+    let scope = ctx.scopes()[0].id().unwrap();
     let auth = axle::service::auth::AuthService::new(store.clone(), ctx.clock().clone());
     let (_, token) = auth.create("test").await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -143,6 +145,7 @@ async fn serve(tools: Vec<ToolSet>) -> Running {
         token,
         clock,
         store,
+        scope,
     }
 }
 
@@ -256,7 +259,7 @@ async fn a_tool_gets_the_resolved_caller_and_records_activity() {
     assert_eq!(got["harness"], "claude-code");
     assert_eq!(got["project_key"], PROJECT);
     assert_eq!(got["session"], session);
-    assert_eq!(got["scope"], SCOPE);
+    assert_eq!(got["scope"], server.scope.to_string());
     assert_eq!(got["args"], json!({"report": 7}));
     let s: axle::domain::SessionId = session.parse::<uuid::Uuid>().unwrap().into();
     let row = server.store.get_session(s).await.unwrap().unwrap();
