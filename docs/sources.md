@@ -28,3 +28,6 @@ Axle polls each source hourly and serves the commit the owner approved until a n
 approved: `pin` sources never move, `review` sources ask with a diff on **Needs you**, and
 `auto` sources from trusted owners apply markdown-only updates with a revert. See
 [Agent context source updates](configuration.md#agent-context-source-updates).
+When the new commit does not contain the approved one (a force-push, or a repository deleted
+and re-created under the same name, possibly by someone else), the update is never applied
+automatically: its card says the history was rewritten, and the approved commit keeps serving.

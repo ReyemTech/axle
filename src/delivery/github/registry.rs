@@ -226,6 +226,40 @@ pub async fn list_directory(
 }
 
 /// Resolve a branch or tag once to the immutable commit used by subsequent bounded reads.
+#[derive(Deserialize)]
+struct CompareStatus {
+    status: String,
+}
+
+/// Whether `head` contains `base` (`GET /compare/{base}...{head}`). `false` also when GitHub
+/// knows no `base`: the history was rewritten or the repository re-created.
+pub async fn contains(
+    transport: &Transport,
+    repo: &RepoRef,
+    base: &str,
+    head: &str,
+) -> Result<bool, ObserveError> {
+    if !valid_commit(base) || !valid_commit(head) {
+        return Err(query_error("invalid commit"));
+    }
+    let url = format!(
+        "/repos/{}/{}/compare/{base}...{head}?per_page=1",
+        segment(&repo.owner),
+        segment(&repo.name)
+    );
+    // The first page lists every changed file (GitHub caps it at 300) beside the status.
+    match transport
+        .rest_get_public_bounded::<CompareStatus>(repo, &url, 16 * 1024 * 1024)
+        .await
+    {
+        Ok((c, _)) => Ok(crate::delivery::engine::github::releases::compare_contains(
+            &c.status,
+        )),
+        Err(ObserveError::NotFound) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 pub async fn resolve_ref(
     transport: &Transport,
     repo: &RepoRef,

@@ -78,10 +78,15 @@ fn commit_files(stub: &GithubStub, repo: &str, commit: &str, files: &[(&str, &st
     }
 }
 
+/// `main` names `commit`, a descendant of the subscribed commit `A`.
 fn head(stub: &GithubStub, repo: &str, commit: &str) {
     stub.get(
         &format!("/repos/{repo}/commits?per_page=1&sha=main"),
         vec![StubResponse::ok(json!([{ "sha": commit }]))],
+    );
+    stub.get(
+        &format!("/repos/{repo}/compare/{A}...{commit}?per_page=1"),
+        vec![StubResponse::ok(json!({ "status": "ahead" }))],
     );
 }
 
@@ -234,6 +239,72 @@ store_matrix!(auto_applies_for_trusted_owners_and_reverts, |store: Arc<
         json!(["the owner is not trusted"])
     );
 });
+
+store_matrix!(
+    a_rewritten_history_is_never_applied_automatically,
+    |store: Arc<dyn Store>| async move {
+        let stub = GithubStub::start().await;
+        let t = transport(&stub);
+        let trusted = ["acme".to_string()];
+        // Force-pushed: the new head diverged from the served commit.
+        let pushed = "acme/pushed";
+        commit_files(&stub, pushed, A, &[(SKILL, "1", &skill("old"))]);
+        commit_files(&stub, pushed, B, &[(SKILL, "2", &skill("new"))]);
+        head(&stub, pushed, B);
+        stub.get(
+            &format!("/repos/{pushed}/compare/{A}...{B}?per_page=1"),
+            vec![StubResponse::ok(json!({ "status": "diverged" }))],
+        );
+        // Deleted and re-created: GitHub knows neither the served commit nor its tree.
+        let recreated = "acme/recreated";
+        commit_files(&stub, recreated, B, &[(SKILL, "2", &skill("new"))]);
+        stub.get(
+            &format!("/repos/{recreated}/commits?per_page=1&sha=main"),
+            vec![StubResponse::ok(json!([{ "sha": B }]))],
+        );
+
+        for repo in [pushed, recreated] {
+            let s = subscribe(&*store, repo, "auto").await;
+            assert_eq!(
+                poll_source(&*store, &t, &s, &trusted, now()).await.unwrap(),
+                PollOutcome::Review,
+                "{repo}"
+            );
+            assert_eq!(source(&*store, repo).await.revision, A, "{repo}");
+            let card = store
+                .open_pending_changes()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|c| c.subject == repo)
+                .unwrap()
+                .to_value
+                .unwrap();
+            assert_eq!(
+                (card["kind"].as_str(), card["rewritten"].as_bool()),
+                (Some("update"), Some(true)),
+                "{repo}"
+            );
+            assert!(
+                card["reasons"].as_array().unwrap().contains(&json!(
+                    "the history was rewritten or the repository re-created"
+                )),
+                "{repo}: {}",
+                card["reasons"]
+            );
+        }
+        let card = store
+            .open_pending_changes()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|c| c.subject == recreated)
+            .unwrap()
+            .to_value
+            .unwrap();
+        assert_eq!(card["files"][0]["status"], "added");
+    }
+);
 
 store_matrix!(a_gone_repository_is_pinned_until_approved, |store: Arc<
     dyn Store,
