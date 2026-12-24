@@ -220,7 +220,7 @@ dependencies = [
 
 [[package]]
 name = "axl"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "axle-mcp",
  "clap",
@@ -232,7 +232,7 @@ dependencies = [
 
 [[package]]
 name = "axle-mcp"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "anstream",
  "anstyle",
