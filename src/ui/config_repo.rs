@@ -47,7 +47,6 @@ pub struct EditForm {
 #[derive(serde::Deserialize)]
 pub struct ConfirmForm {
     key: String,
-    value: String,
     base_sha: String,
     content: String,
 }
