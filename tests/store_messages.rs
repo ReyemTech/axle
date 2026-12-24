@@ -2275,3 +2275,77 @@ store_matrix!(
         );
     }
 );
+
+// Every rule that makes a project or task message due to an agent, and every one that keeps
+// it out, in one inbox: exact ids, so a message the candidate set yields twice fails.
+store_matrix!(materialize_matches_every_due_rule, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let infra = |r: &Resolved| project_of(r);
+    let other = env.session(INFRA, "linux").await;
+    // Before the agent exists: at or before its cursor.
+    let old = env
+        .send(&other, Address::Project(infra(&other)), "old")
+        .await;
+
+    // An agent that creates a task, acks a post in it, then folds into `x`.
+    let folded = env.session(INFRA, "mac").await;
+    let new_task = |title: &str| NewTask {
+        project_id: infra(&other),
+        title: title.into(),
+        body: "b".into(),
+        ..NewTask::default()
+    };
+    let created = env
+        .tasks
+        .create(Caller::Agent(&folded), new_task("created"))
+        .await
+        .unwrap();
+    let acked = env.send(&other, Address::Task(created.id), "acked").await;
+    assert!(env.inbox_ids(&folded).await.contains(&acked));
+    env.msgs
+        .ack(Caller::Agent(&folded), &[acked])
+        .await
+        .unwrap();
+    env.store
+        .rename_host(folded.session.token_id, "macbook", env.clock.now())
+        .await
+        .unwrap();
+    let x = env.session(INFRA, "macbook").await;
+    assert_ne!(x.agent.id, folded.agent.id, "the rename folded the agent");
+
+    let owned = env
+        .tasks
+        .create(Caller::Agent(&other), new_task("owned"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        env.tasks.claim(&x, owned.id).await.unwrap(),
+        ClaimOutcome::Claimed(_)
+    ));
+    let mut due = vec![
+        // The owned task's first post, by its creator.
+        env.msgs.thread(owned.id).await.unwrap()[0].id,
+        env.send(&other, Address::Project(infra(&other)), "new")
+            .await,
+        env.send(&other, Address::Task(created.id), "on created")
+            .await,
+        env.send(&other, Address::Task(owned.id), "on owned").await,
+    ];
+    let own = [
+        // The folded agent's own first post: the fold acks it for `x`.
+        env.msgs.thread(created.id).await.unwrap()[0].id,
+        env.send(&x, Address::Project(infra(&x)), "own broadcast")
+            .await,
+        env.send(&x, Address::Task(owned.id), "own post").await,
+    ];
+
+    // Counted before any row exists (the pending rule), then after the inbox read wrote them.
+    assert_eq!(env.msgs.unread_count(&x).await.unwrap(), due.len() as u32);
+    let mut got = env.inbox_ids(&x).await;
+    got.sort_by_key(|id| id.to_string());
+    due.sort_by_key(|id| id.to_string());
+    assert_eq!(got, due, "old {old}, acked {acked}, own {own:?}");
+    assert_eq!(env.msgs.unread_count(&x).await.unwrap(), due.len() as u32);
+});

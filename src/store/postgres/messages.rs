@@ -675,7 +675,7 @@ impl PostgresStore {
                      JOIN messages m ON m.id = r.message_id
                      WHERE r.acked_at IS NULL AND ",
             inbox_rows!(),
-            " AND ($3::text IS NULL OR m.importance = $3)) + (SELECT COUNT(*) FROM messages m WHERE ",
+            " AND ($3::text IS NULL OR m.importance = $3)) + (SELECT COUNT(*) FROM ",
             pending_messages!(),
             " AND ($3::text IS NULL OR m.importance = $3))"
         ))

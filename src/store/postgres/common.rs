@@ -1494,18 +1494,24 @@ pub(super) async fn task_locked(conn: &mut PgConnection, id: TaskId) -> StoreRes
 /// its row: a fold moves task ownership and creation to the survivor, and a post the folded
 /// agent already acked must not come back unread. A delivery that was separately due to the
 /// survivor is not hidden: the merge gives it its own row before the fold.
+///
+/// Expands to `<derived table> m WHERE …`: use it after `FROM`, and extend it with `AND`.
+/// The candidates are driven from the agent's few cursors and tasks (a scan of `messages`
+/// with the two rules OR-ed took 110+ ms in production to find nothing). The branches never
+/// yield the same message: `to_kind` differs, a cursor is one per (agent, project) and a
+/// message names one task.
 macro_rules! pending_messages {
     () => {
-        "m.from_agent_id IS DISTINCT FROM $1::uuid
-         AND ((m.to_kind = 'project'
-               AND EXISTS (SELECT 1 FROM agent_cursors c
-                           WHERE c.agent_id = $1::uuid AND c.project_id = m.to_id
-                             AND m.seq > c.acked_seq))
-              OR (m.to_kind = 'task'
-                  AND EXISTS (SELECT 1 FROM tasks t
-                              WHERE t.id = m.task_id
-                                AND (t.owner_agent_id = $1::uuid
-                                     OR t.created_by_agent_id IS NOT DISTINCT FROM $1::uuid))))
+        "(SELECT m.* FROM agent_cursors c
+            JOIN messages m ON m.to_kind = 'project' AND m.to_id = c.project_id
+                           AND m.seq > c.acked_seq
+           WHERE c.agent_id = $1::uuid
+          UNION ALL
+          SELECT m.* FROM tasks t
+            JOIN messages m ON m.task_id = t.id AND m.to_kind = 'task'
+           WHERE t.owner_agent_id = $1::uuid
+              OR t.created_by_agent_id IS NOT DISTINCT FROM $1::uuid) m
+         WHERE m.from_agent_id IS DISTINCT FROM $1::uuid
          AND NOT EXISTS (SELECT 1 FROM message_recipients r
                          WHERE r.message_id = m.id AND r.recipient_session_id IS NULL
                            AND (r.recipient_agent_id IS NOT DISTINCT FROM $1::uuid
@@ -1590,7 +1596,7 @@ pub(super) async fn materialize_for(
 ) -> StoreResult<()> {
     sqlx::query(concat!(
         "INSERT INTO message_recipients (message_id, recipient_agent_id)
-         SELECT m.id, $1::uuid FROM messages m WHERE ",
+         SELECT m.id, $1::uuid FROM ",
         pending_messages!(),
         " ON CONFLICT ON CONSTRAINT message_recipients_unique DO NOTHING"
     ))
