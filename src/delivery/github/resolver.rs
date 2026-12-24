@@ -498,14 +498,13 @@ impl CredentialResolver {
         }) {
             return Ok(None);
         }
-        let name = repo.to_string();
         let token = self
             .client
             .mint_scoped(
                 &choice.app,
                 choice.installation_id,
                 &choice.account,
-                &name,
+                &repo.name,
                 &required,
                 self.clock.now(),
             )

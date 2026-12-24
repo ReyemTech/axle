@@ -25,7 +25,7 @@
 {% call layout::settings_section("config-pr", "Open a settings change as a PR", 2) %}
   <p>Choose a setting that config files may set, then enter its TOML value. Axle previews the change to <code>axle.toml</code> on <code>{{ b.repo }}</code> at <code>{{ b.branch }}</code> before opening a pull request.</p>
   <form method="post" action="/ui/settings/config-repo/preview" class="settings-form">
-    <input type="hidden" name="csrf" value="{{ csrf }}">
+    {% call ui::csrf(csrf) %}{% endcall %}
     <label>Setting key <input name="key" required placeholder="work.autonomy"></label>
     <label>TOML value <input name="value" required placeholder="\"off\""></label>
     <button type="submit">Preview PR</button>

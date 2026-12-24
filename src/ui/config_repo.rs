@@ -224,17 +224,17 @@ pub async fn confirm(
     );
     let created = resolver
         .app_client()
-        .open_config_pull_request(
-            &token.token,
-            &binding.repo,
-            "axle.toml",
-            &binding.branch,
-            &branch,
-            current.as_ref().map(|p| p.sha.as_str()),
-            &form.content,
-            &title,
-            &body,
-        )
+        .open_config_pull_request(crate::delivery::github::app::ConfigPullRequest {
+            token: &token.token,
+            repo: &binding.repo,
+            path: "axle.toml",
+            base: &binding.branch,
+            branch: &branch,
+            old_sha: current.as_ref().map(|p| p.sha.as_str()),
+            content: &form.content,
+            title: &title,
+            body: &body,
+        })
         .await
         .map_err(|e| {
             crate::ui::views::UiError::Invalid(format!("Could not open config PR: {e}"))
@@ -271,7 +271,7 @@ fn update_config(
     if !doc.contains_key("settings") {
         doc["settings"] = toml_edit::Item::Table(toml_edit::Table::new());
     }
-    let mut table = doc["settings"].as_table_mut().ok_or_else(|| {
+    let mut table = doc["settings"].as_table_like_mut().ok_or_else(|| {
         crate::ui::views::UiError::Invalid("settings in axle.toml must be a table.".into())
     })?;
     let parts: Vec<_> = key.split('.').collect();
@@ -281,7 +281,7 @@ fn update_config(
         }
         table = table
             .get_mut(part)
-            .and_then(toml_edit::Item::as_table_mut)
+            .and_then(toml_edit::Item::as_table_like_mut)
             .ok_or_else(|| {
                 crate::ui::views::UiError::Invalid(
                     "A setting path conflicts with an existing scalar.".into(),
@@ -307,11 +307,26 @@ mod tests {
     #[test]
     fn settings_edit_preserves_other_config_and_validates() {
         let original = "version = 1\n# keep this comment\n\n[settings.work]\nautonomy = \"off\"\n";
-        let updated = update_config(original, "work.autonomy", "\"on\"").unwrap();
+        let updated = update_config(original, "work.autonomy", "\"chain\"").unwrap();
         assert!(updated.contains("# keep this comment"));
         let parsed =
             crate::settings::parse_config(crate::settings::ConfigFile::Workspace, &updated)
                 .unwrap();
-        assert_eq!(parsed.settings["work.autonomy"], serde_json::json!("on"));
+        assert_eq!(parsed.settings["work.autonomy"], serde_json::json!("chain"));
+    }
+
+    #[test]
+    fn settings_edit_updates_nested_inline_tables() {
+        let original =
+            "version = 1\n[settings]\nwork = { autonomy = \"off\", idle_minutes = 30 }\n";
+        let updated = update_config(original, "work.autonomy", "\"resume\"").unwrap();
+        let parsed =
+            crate::settings::parse_config(crate::settings::ConfigFile::Workspace, &updated)
+                .unwrap();
+        assert_eq!(
+            parsed.settings["work.autonomy"],
+            serde_json::json!("resume")
+        );
+        assert_eq!(parsed.settings["work.idle_minutes"], serde_json::json!(30));
     }
 }

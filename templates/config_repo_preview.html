@@ -13,7 +13,7 @@
   </dl>
   <pre class="config-pr-diff">{{ diff }}</pre>
   <form method="post" action="/ui/settings/config-repo/confirm">
-    <input type="hidden" name="csrf" value="{{ csrf }}">
+    {% call ui::csrf(csrf) %}{% endcall %}
     <input type="hidden" name="key" value="{{ key }}">
     <input type="hidden" name="value" value="{{ value }}">
     <input type="hidden" name="base_sha" value="{{ base_sha }}">

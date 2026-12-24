@@ -249,6 +249,20 @@ pub struct ConfigFileContents {
     pub text: String,
 }
 
+/// Inputs for the config-only PR operation. The requested path and repository are checked
+/// before the token is used for any write.
+pub struct ConfigPullRequest<'a> {
+    pub token: &'a SecretToken,
+    pub repo: &'a str,
+    pub path: &'a str,
+    pub base: &'a str,
+    pub branch: &'a str,
+    pub old_sha: Option<&'a str>,
+    pub content: &'a str,
+    pub title: &'a str,
+    pub body: &'a str,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreatedPullRequest {
     pub number: u64,
@@ -849,16 +863,19 @@ impl AppClient {
     /// paths and updates only that blob; token scope is additionally restricted at mint.
     pub async fn open_config_pull_request(
         &self,
-        token: &SecretToken,
-        repo: &str,
-        path: &str,
-        base: &str,
-        branch: &str,
-        old_sha: Option<&str>,
-        content: &str,
-        title: &str,
-        body: &str,
+        request: ConfigPullRequest<'_>,
     ) -> Result<CreatedPullRequest, CredentialError> {
+        let ConfigPullRequest {
+            token,
+            repo,
+            path,
+            base,
+            branch,
+            old_sha,
+            content,
+            title,
+            body,
+        } = request;
         if !config_path(path)
             || !valid_repo(repo)
             || !valid_ref(base)
