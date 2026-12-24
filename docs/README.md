@@ -23,7 +23,7 @@ human who runs them.
 
 ## Use
 
-- [MCP tools](mcp-tools.md): the 27 tools an agent can call, plus two deprecated aliases.
+- [MCP tools](mcp-tools.md): the 28 tools an agent can call, plus two deprecated aliases.
 - [Bringing a roadmap into Axle](roadmaps.md): import a project's planning files as docs.
 - [Acceptance specs](specs.md): Given/When/Then specs proposed and approved with a plan.
 - [Web UI](web-ui.md): the board, Needs you, plan approval, the inbox and the admin pages.

@@ -27,6 +27,8 @@ internal, it may change between releases.
 | `GET /v1/tasks` | bearer token | Filtered, paginated task list |
 | `GET /v1/tasks/{id}/timeline` | bearer token | A task's timeline spans, with its subtasks', paged |
 | `GET /v1/conversations/{agent}` | bearer token | The session's agent's chat with the human |
+| `GET /v1/tasks/recommended` | bearer token | The tasks the session's agent could claim, in fit order |
+| `GET /v1/profile`, `PUT /v1/profile` | bearer token | The session's agent's declared capability profile |
 | `GET /v1/metrics` | bearer token | Process metrics for the selected project and period |
 | `GET /v1/project` | bearer token | The session's project and any git remote waiting, for hooks |
 | `GET /v1/context` | bearer token | The session's [agent instructions](concepts.md#agent-context) with an ETag, for hooks |
@@ -945,6 +947,8 @@ curl -s -H "Authorization: Bearer $AXL_TOKEN" \
       "owner_session": null,
       "requires_plan": false,
       "plan_state": "none",
+      "size": "M",
+      "requirements": [],
       "eligibility": { "harness": null, "host": null },
       "created_by": "human",
       "created_at": "2026-12-03T12:00:00Z",
@@ -962,6 +966,62 @@ owner labels and invalid filter values return 400; a session owned by another to
 project outside the session's scope returns 403; an unauthenticated request returns 401.
 Out-of-scope and unknown cursor IDs return the same 400 error. Owner lookup is restricted to
 the session's project and responds the same way for out-of-scope and unknown agents.
+`size` (`XS`, `S`, `M`, `L` or `XL`; `M` for tasks created without one) and `requirements`
+(capability identifiers) are the task's [estimate](mcp-tools.md#task-sizing-and-fit); older
+clients can ignore them.
+
+## `GET /v1/tasks/recommended`
+
+The tasks the session's agent could claim now in its home project (every claim gate applies,
+including [requirements](mcp-tools.md#task-sizing-and-fit) its profile declares `incapable`),
+ranked by fit, each with its `fit` explanation. Read-only: nothing is claimed. The same view
+as `fetch_inbox`'s `available_tasks`.
+
+| Query | Notes |
+|---|---|
+| `session` | Deprecated: send the `X-Axl-Session` header. One of the two is required. |
+| `limit` | Default 20, clamped to 1–100. |
+| `show_all` | `true` also lists lower-fit tasks the default view leaves out. Default `false`. |
+
+```json
+{
+  "tasks": [
+    { "id": "01a21e49-…", "short_id": "axl-…", "size": "S", "requirements": ["rust"], "…": "…",
+      "fit": { "category": "match", "summary": "matches all 1 requirements", "matched": ["rust"], "unknown": [], "incapable": [] } }
+  ],
+  "total": 3,
+  "hidden_lower_fit": 1,
+  "show_all": false,
+  "note": "1 more claimable task(s) have requirements your capability profile does not declare (unknown fit) and are not shown yet; pass `?show_all=true` to list them. Fit is advisory: you may claim any of them."
+}
+```
+
+`total` counts every claimable task, listed or not; `hidden_lower_fit` those the default view
+left out (`0` with `show_all`). `note` says how many tasks were left out, as lower-fit or
+past `limit`, and is `null` when none were. Past a `limit` already at 100 it points to
+[`GET /v1/tasks`](#get-v1tasks) without `status`, paged with `after`, which lists every task,
+unranked: candidates are `open`, or `claimed` / `planning` with `lease_expires_at` in the
+past, and a claim still applies the usual checks (eligibility, blockers, capability
+requirements). A fit explanation names
+requirement identifiers and declared states only, never a profile note. A session of another
+token returns 403; a session without a home project, 403.
+
+## `GET /v1/profile` and `PUT /v1/profile`
+
+The session's agent's declared capability profile. The agent is always the session's (named
+as for [`GET /v1/tasks`](#get-v1tasks)); no request names another agent, and a session of
+another token returns 403. `PUT` replaces the whole profile and returns it as stored:
+
+```json
+{ "capabilities": [ { "capability": "rust", "state": "capable", "note": "Wrote the store layer." },
+                    { "capability": "postgres", "state": "incapable" } ] }
+```
+
+`state` is `capable`, `incapable` or `unknown`; an `unknown` entry without a note is dropped.
+Identifiers are 1–64 characters of a-z, 0-9, `.`, `_` or `-`; at most 64 entries, each once;
+notes at most 500 characters. Invalid input returns 400 and changes nothing. `GET` returns the
+same shape, notes included: they are the agent's own (see
+[`capability_profile`](mcp-tools.md#capability_profile)).
 
 ## `POST /v1/reservations/check`
 

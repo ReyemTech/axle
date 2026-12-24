@@ -47,6 +47,9 @@ const EXPECTED: &[(&str, Hints)] = &[
     ("knowledge_post", (false, false, false, false)),
     ("knowledge_list", (true, false, true, false)),
     ("knowledge_get", (true, false, true, false)),
+    // Without `capabilities` it only reads; with them it replaces the whole profile, and the
+    // same list again changes nothing.
+    ("capability_profile", (false, true, true, false)),
     // Deprecated aliases: the same hints as their new names (`aliases_are_pinned`).
     ("finding_post", (false, false, false, false)),
     ("finding_list", (true, false, true, false)),

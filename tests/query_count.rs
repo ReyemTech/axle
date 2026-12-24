@@ -846,7 +846,8 @@ async fn store_calls_per_route() {
     // tasks the human created add one read of their external refs (an imported task is
     // framed as from its source).
     budget("mcp whoami", &whoami, 11);
-    budget("mcp fetch_inbox", &fetch_inbox, 7);
+    // `available_tasks` is ranked by fit: one read of the caller's capability profile.
+    budget("mcp fetch_inbox", &fetch_inbox, 8);
     budget("mcp task_list", &task_list, 11);
     // Every authenticated call checks its token and grants in one read, and an MCP call
     // resolves its caller with two more (its machine alias and its session); projects and
