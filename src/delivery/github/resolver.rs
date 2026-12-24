@@ -474,6 +474,44 @@ impl CredentialResolver {
             .map(|c| (c.account, c.permissions)))
     }
 
+    /// Mints a short lived App token for the config PR flow. The token is restricted by
+    /// GitHub to this one repository and the three permissions used by that flow; PAT and
+    /// environment-token fallbacks are intentionally not considered.
+    pub async fn mint_config_pr_token(
+        &self,
+        repo: &RepoRef,
+    ) -> Result<Option<InstallationToken>, CredentialError> {
+        let Some(choice) = self.app_tier(repo, TokenPurpose::Read).await? else {
+            return Ok(None);
+        };
+        let required = [
+            ("contents", "write"),
+            ("pull_requests", "write"),
+            ("metadata", "read"),
+        ];
+        if !required.iter().all(|(name, level)| {
+            choice
+                .permissions
+                .get(*name)
+                .and_then(serde_json::Value::as_str)
+                == Some(*level)
+        }) {
+            return Ok(None);
+        }
+        let token = self
+            .client
+            .mint_scoped(
+                &choice.app,
+                choice.installation_id,
+                &choice.account,
+                &repo.name,
+                &required,
+                self.clock.now(),
+            )
+            .await?;
+        Ok(Some(token))
+    }
+
     /// The App tier for `repo`: `None` when it is skipped (no covering installation, no App,
     /// or `pat` for writes).
     async fn app_tier(

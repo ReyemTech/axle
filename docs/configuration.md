@@ -462,6 +462,18 @@ server's registered settings and project-specific references. The default path i
 repo settings can be checked before the project is registered; schedules that name standing
 jobs require the project to exist on the server.
 
+#### Open a pull request from Settings
+
+Settings › **Config repo** can prepare a change to a setting that config files allow. Axle
+reads `axle.toml` from the bound branch, preserves the rest of the file, validates the
+proposed config and shows the repository, path, base branch and diff. The separate **Open
+PR as Axle App** action creates a branch and pull request; it does not save the setting in
+Axle's local settings table. Axle mints a short-lived GitHub App token for the bound
+repository with metadata read, contents write and pull requests write. The API writes only
+`axle.toml` (or `.axle/config.toml` for the project config path); GitHub's contents
+permission itself remains repository-wide. If the config branch changes after preview,
+Axle asks for a fresh preview. The PR is authored by the Axle GitHub App.
+
 ### Fleets
 
 Fleet runs read these settings (Settings page, **Work and wake-ups** section):

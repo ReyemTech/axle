@@ -1,0 +1,24 @@
+{% extends "components/shell.html" %}
+{% import "components/layout.html" as layout %}
+{% block title %}Preview config PR{% endblock %}
+{% block content %}
+{% call layout::page_head("Review settings change") %}
+  <p class="muted">Confirm the target and complete diff before Axle opens the pull request.</p>
+{% endcall %}
+{% call layout::settings_section("config-pr-preview", "Proposed pull request", 1) %}
+  <dl class="config-repo">
+    <dt>Repository</dt><dd>{{ repo }}</dd>
+    <dt>Path</dt><dd>{{ path }}</dd>
+    <dt>Base</dt><dd>{{ branch }}</dd>
+  </dl>
+  <pre class="config-pr-diff">{{ diff }}</pre>
+  <form method="post" action="/ui/settings/config-repo/confirm">
+    {% call ui::csrf(csrf) %}{% endcall %}
+    <input type="hidden" name="key" value="{{ key }}">
+    <input type="hidden" name="base_sha" value="{{ base_sha }}">
+    <textarea hidden name="content">{{ content }}</textarea>
+    <button type="submit">Open PR as Axle App</button>
+    <a href="/ui/settings/config-repo">Cancel</a>
+  </form>
+{% endcall %}
+{% endblock %}

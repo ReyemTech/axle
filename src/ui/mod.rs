@@ -1092,6 +1092,14 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/settings/context", get(agent_context::page))
         .route("/ui/settings/config-repo", get(config_repo::page))
         .route(
+            "/ui/settings/config-repo/preview",
+            post(config_repo::preview),
+        )
+        .route(
+            "/ui/settings/config-repo/confirm",
+            post(config_repo::confirm),
+        )
+        .route(
             "/ui/capabilities",
             get(capabilities::page).post(capabilities::save),
         )
