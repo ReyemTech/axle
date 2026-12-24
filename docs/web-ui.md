@@ -409,7 +409,8 @@ Click **Key** for the legend.
 board's project filter) lists open tasks grouped by priority, urgent first, numbered with the
 reason each comes where it does ("unblocks 2 tasks", "high priority", "ranked by hand", "oldest
 open"). It shows the general [pick order](concepts.md#autonomy), not a guaranteed autonomy
-offer sequence: tasks a session marks incapable are skipped, and within a priority the
+offer sequence: a task is skipped for a session whose agent declares one of its required
+capabilities incapable, and within a priority the
 remaining offers are ordered by capability fit with an age bonus. Chain chooses the best-fitting task separately for each
 recipient. Session availability and wake gates can also change what is offered. Like the board's
 columns it updates live as tasks change, except while you are dragging a row.
@@ -433,6 +434,13 @@ also ticked by default: the task is routed to a free session at once. Untick it 
 plain open task that waits to be claimed. **Add to backlog — agents will not start it until
 you press Start** parks the task in the [backlog](#backlog) instead; Start now is then
 ignored.
+
+The form also takes the task's planning estimate: **Planning size** (XS to XL; left at
+"M (default)" the task is sized M), a **Size rubric** to open beside it, an optional **Size
+rationale**, and **Required capabilities**, comma separated identifiers such as `rust,
+postgres`. Size is advisory and never changes who can claim the task; a requirement only
+keeps out an agent whose declared profile says `incapable` (see [task sizing and
+fit](mcp-tools.md#task-sizing-and-fit)). All four are optional.
 
 <img src="images/new-task-form.webp" width="1440" alt="The New task form: lead project select, Also involves checkboxes for other projects, title, details, priority and ticked Plan first and Start now checkboxes.">
 
@@ -1175,8 +1183,9 @@ policy does not permit extension panels or iframes.
 
 Under the title, the header names the status, the project, the
 [standing job](#standing-jobs) it came through ("Standing job: Issue intake", a link to the
-job), the priority ("priority: high"; normal is shown too), the holder and who created the
-task.
+job), the size ("size: M"), the required capabilities ("requires: rust, postgres", when it
+has any), the priority ("priority: high"; normal is shown too), the holder and who created
+the task.
 
 Task pages are addressed by task ID and show that task and its project context regardless of
 the top-bar scope. The scope still applies when navigating to a scoped list or summary page.
@@ -1379,6 +1388,11 @@ repository from GitHub.", "Already running on macmini.", "Already queued for the
 Code or Codex: connect one on the Fleet page." Below it the task's runs, newest first, each
 with its status, outcome, node, harness and age, and **Cancel run…** on a live one.
 
+- **Planning estimate** (beside Priority): the **Size** select with the **Size rubric**, a
+  **Rationale**, required when the size changes, and **Required capabilities** (comma
+  separated; saving replaces the list). A size change appends *estimate revised* to the
+  history with the previous and new size; the latest rationale shows under **Estimate
+  rationale**. A requirements change appends *requirements changed*.
 - **Priority** (until the task is done or cancelled): pick urgent, high, normal or low and
   save. You may set or clear urgent; agents cannot. The change shows in the history as
   *priority changed* "priority changed from normal to urgent". **Add a subtask** has the
@@ -1992,6 +2006,17 @@ to the same addresses as before (`/ui/settings/github/tokens`,
 
 ## Settings
 
+The **Agent profiles** link opens `/ui/capabilities`, the agents to choose from. An agent's
+**Declared capabilities** page edits its profile, one `capability=capable`,
+`capability=incapable` or `capability=unknown` per line; an unlisted capability is unknown.
+Profiles are declared by you or the agent itself (with `capability_profile`): Axle never
+detects hardware, models or skills. Notes an agent wrote are kept when you save but not
+shown. **View claimable tasks and fit** opens `/ui/offers?agent=…`, what that agent could
+claim now in [fit order](mcp-tools.md#task-sizing-and-fit), each with its size and fit. Tasks
+whose requirements the profile does not declare are left out for their first four days;
+the page says how many and **Show all N lower-fit tasks** lists them. Fit is advisory: the
+claim still checks every rule.
+
 The **Config repo** link opens `/ui/settings/config-repo`: the bound workspace config repo,
 its branch and trust setting, the `axle.toml` commit in force, the last synced commit, a push
 waiting to be read, the last sync's result (with its error) and how many changes wait for
@@ -2190,7 +2215,7 @@ there, so the **More…** of `review.request_as` and old bookmarks still lead to
 | `work.claim_over_limit` | warn, refuse; default warn | What `task_claim` with `next: true` does for a caller whose account is at the limit above: warn (claim it and say so) or refuse (claim nothing). Claiming by id only ever warns. |
 | `work.autonomy_daily_budget` | 1 to 10000 US dollars, default 20 | API-billed usage of the project today (from midnight, server time) above which autonomy stops waking its API-key sessions. |
 | `work.autonomy_daily_budget_all` | 0 to 100000 US dollars, default 0 (none) | The same across all projects. Your defaults only. |
-| `work.max_parallel_builds` | 1 to 16, default 3 | Builds an agent should run at once on one machine (advisory). |
+| `work.max_parallel_builds` | 1 to 16, default 3 | Builds an agent should run at once on one machine (advisory). A task's size or capability fit never changes it. |
 | `tasks.duplicate_min_score` | 0 to 1, default 0.5 | Lowest score at which a new task's `possible_duplicates` lists a look-alike task. |
 | `done.auto_ack_days` | 0 to 90, default 7 (0 is off) | Days before finished work leaves the Done column on its own, by each task's own project. Replaces `AXL_DONE_AUTO_ACK_DAYS`. |
 | `needs_you.min_importance` | high, normal, urgent | The least important mail that makes a Needs you card, by the sending project (your default for mail with no project). A question with quick replies shows whatever its importance. Axle's own notes to a task's agent (PR conflict, CI failing, back to claimed, review findings) never make a card: they stay in the thread and wake the agent. |

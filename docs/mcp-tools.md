@@ -1640,6 +1640,27 @@ first four days and says how many it left out; `show_all: true` lists them. A fi
 (`category`, a one-line `summary`, and the requirement identifiers by declared state) never
 includes a profile note. Fit is advisory: it never grants or refuses a claim.
 
+The fit score behind that order: `match` 100, `partial` the share of requirements declared
+`capable` (one of two is 50), `unknown` 0, and `no_requirements` a neutral 50. Each full day
+since the task was created adds 10, up to 40 (four days), capped at 100. Equal scores keep
+the [manual rank](concepts.md#autonomy), then the oldest, then the task id, so the same tasks,
+profile and time always give the same order. After its four days an `unknown`-fit task
+joins the default view again; `show_all` never brings back a task whose requirement you
+declare `incapable` (the claim would refuse it).
+
+**Compatibility.** Every sizing field is optional. A `task_create` without `size` makes an
+`M` task with no requirements, as a client written before sizing expects (its
+`estimate_history` is empty; `source: "default"` marks an `M` given by omission alongside a
+rationale or requirements). Tasks created before sizing existed read as `M` with no requirements and
+claim as before. Responses only add fields (`size`, `requirements`, `fit`,
+`estimate_history`); nothing was removed or renamed. An unknown size or capability state is
+refused, never read as `M` or `unknown`.
+
+**Concurrency is unchanged.** Size and fit change neither who may claim beyond the
+`incapable` gate nor how much runs at once: `work.max_parallel_builds` still caps
+builds per machine, and autonomy's session, wake, usage and quiet-hour gates still apply to
+every task, whatever its size or fit.
+
 ### `capability_profile`
 
 Your declared capability profile: what you are `capable` or `incapable` of, with optional
