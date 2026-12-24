@@ -1,12 +1,12 @@
 //! Delivery's GitHub source: ETags, the in-flight set, PR snapshots, CI, reviews and health.
 
-use sqlx::{PgConnection, Row};
+use sqlx::Row;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::domain::{
-    CiState, GithubHealth, HealthState, Message, ProjectDelivery, ProjectId, ReviewFinding,
-    ReviewMarks, Task, TaskEvent, TaskId, TaskPr, merge_commits,
+    CiState, GithubHealth, HealthState, Message, ProjectId, ReviewFinding, ReviewMarks, Task,
+    TaskEvent, TaskId, TaskPr, merge_commits,
 };
 use crate::store::{
     CiWrite, CiWritten, FINDING_TEXT_MAX, InFlight, PR_TITLE_MAX, PendingPrMerge, PrSnapshot,
@@ -15,29 +15,11 @@ use crate::store::{
 
 use super::PostgresStore;
 use super::common::{
-    begin, delivery_from, insert_event, insert_message, own_stage, parse_text, pr_from, prs_of,
-    task_from, task_lock, task_locked,
+    begin, delivery_from, insert_event, insert_message, parse_text, pr_from, prs_of, task_from,
+    task_lock, task_locked,
 };
 use super::process_metrics::{observe_ci, observe_reviews};
 use crate::store::{LinkedRepoRow, followed_pairs, own_stages_max, stages_from_json};
-
-/// The project's stored delivery settings.
-async fn delivery_of(
-    conn: &mut PgConnection,
-    project: ProjectId,
-) -> StoreResult<Option<ProjectDelivery>> {
-    sqlx::query(concat!(
-        "SELECT ",
-        delivery_cols!(),
-        " FROM project_delivery WHERE project_id = $1"
-    ))
-    .bind(project.as_uuid())
-    .fetch_optional(&mut *conn)
-    .await?
-    .as_ref()
-    .map(delivery_from)
-    .transpose()
-}
 
 impl PostgresStore {
     pub(super) async fn get_etag(&self, key: &str) -> StoreResult<Option<String>> {
@@ -164,6 +146,11 @@ impl PostgresStore {
         let mut conn = self.db.read().await?;
         let rows = sqlx::query(
             "SELECT t.id AS id, p.url AS url,
+                    t.done_at AS done_cutoff,
+                    (SELECT s.stage FROM task_stages s WHERE s.task_id = t.id
+                      ORDER BY CASE s.stage WHEN 'in_pr' THEN 1 WHEN 'merged' THEN 2
+                        WHEN 'released' THEN 3 WHEN 'deployed' THEN 4 ELSE 0 END DESC
+                      LIMIT 1) AS own_stage,
                     (SELECT MAX(s.reached_at) FROM task_stages s WHERE s.task_id = t.id)
                         AS waiting_since,
                     (SELECT s.detail->>'sha' FROM task_stages s
@@ -177,31 +164,45 @@ impl PostgresStore {
         )
         .fetch_all(&mut *conn)
         .await?;
+        drop(conn);
+        let ids: Vec<TaskId> = rows
+            .iter()
+            .map(|row| row.try_get::<Uuid, _>("id").map(Into::into))
+            .collect::<Result<_, _>>()?;
+        let tasks = self.get_tasks(&ids).await?;
+        let prs = self.task_prs(&ids).await?;
+        let project_ids: Vec<Uuid> = tasks.iter().map(|task| task.project_id.as_uuid()).collect();
+        let mut conn = self.db.read().await?;
+        let deliveries = sqlx::query(concat!(
+            "SELECT ",
+            delivery_cols!(),
+            " FROM project_delivery WHERE project_id = ANY($1)"
+        ))
+        .bind(&project_ids)
+        .fetch_all(&mut *conn)
+        .await?
+        .iter()
+        .map(delivery_from)
+        .collect::<StoreResult<Vec<_>>>()?;
         let mut out = Vec::new();
         for row in &rows {
             let id: TaskId = row.try_get::<Uuid, _>("id")?.into();
             let url: &str = row.try_get("url")?;
             let waiting: Option<OffsetDateTime> = row.try_get("waiting_since")?;
             let merged_sha: Option<String> = row.try_get("merged_sha")?;
-            let task = sqlx::query(concat!(
-                "SELECT ",
-                task_cols!(),
-                " FROM tasks WHERE id = $1"
-            ))
-            .bind(id.as_uuid())
-            .fetch_optional(&mut *conn)
-            .await?
-            .as_ref()
-            .map(task_from)
-            .transpose()?;
-            let pr = prs_of(&mut conn, id)
-                .await?
-                .into_iter()
-                .find(|p| p.url == url);
-            let (Some(task), Some(pr)) = (task, pr) else {
+            let (Some(mut task), Some(pr)) = (
+                tasks.iter().find(|task| task.id == id).cloned(),
+                prs.iter()
+                    .find(|pr| pr.task_id == id && pr.url == url)
+                    .cloned(),
+            ) else {
                 continue;
             };
-            let Some(delivery) = delivery_of(&mut conn, task.project_id).await? else {
+            let Some(delivery) = deliveries
+                .iter()
+                .find(|d| d.project_id == task.project_id)
+                .cloned()
+            else {
                 continue;
             };
             let Some(last) = delivery.last_stage() else {
@@ -209,13 +210,13 @@ impl PostgresStore {
             };
             // The task's own stage: a done parent's `delivery_stage` can be inherited from a
             // child in another project, past its own last stage with no PR of its own merged.
-            let own = own_stage(&mut conn, task.id).await?;
+            let own_stage: Option<&str> = row.try_get("own_stage")?;
+            let own = own_stage.map(parse_text).transpose()?;
             if !late_link(&task, &pr) || own.is_some_and(|s| s >= last) {
                 continue;
             }
             // Delivery follows the late link from its own stage (`acting_stage`), so the row
             // carries that one as the task's stage.
-            let mut task = task;
             task.delivery_stage = own;
             out.push(InFlight {
                 waiting_since: waiting.unwrap_or(task.updated_at),
@@ -298,6 +299,32 @@ impl PostgresStore {
         let mut conn = self.db.read().await?;
         let rows = sqlx::query(
             "SELECT t.id AS id, p.url AS url,
+                    CASE WHEN t.status = 'delivering' THEN
+                      (SELECT CASE WHEN done.kind = 'delivered' OR NOT COALESCE(done.payload ? 'delivering', false)
+                         THEN done.created_at END FROM task_events done WHERE done.task_id = t.id
+                         AND done.kind IN ('done', 'delivered') ORDER BY done.created_at DESC, done.id DESC LIMIT 1)
+                      ELSE t.done_at END AS done_cutoff,
+                    (SELECT s.stage FROM task_stages s WHERE s.task_id = t.id
+                      ORDER BY CASE s.stage WHEN 'in_pr' THEN 1 WHEN 'merged' THEN 2
+                        WHEN 'released' THEN 3 WHEN 'deployed' THEN 4 ELSE 0 END DESC LIMIT 1) AS own_stage,
+                    EXISTS (SELECT 1 FROM engine_sends e WHERE e.scope_id = t.scope_id AND e.task_id = t.id
+                      AND e.rule IN ('stage_merged', 'release_stage', 'deploy_stage') AND e.state IN ('sending', 'failed')) AS unfinished_stage_send,
+                    EXISTS (SELECT 1 FROM engine_marks am WHERE am.scope_id = t.scope_id
+                      AND lower(am.repo_path) = lower(p.repo) AND am.number = p.number
+                      AND am.rule = 'auto_merge_request' AND p.state = 'merged' AND p.merged_at IS NOT NULL
+                      AND lower(am.head_sha) = lower(COALESCE(p.head_sha, ''))
+                      AND am.detail->>'audited' IS DISTINCT FROM 'true') AS pending_auto_merge_audit,
+                    EXISTS (SELECT 1 FROM engine_marks m
+                      JOIN engine_marks o ON o.scope_id = axl_current_scope() AND o.forge = m.forge
+                        AND o.host = m.host AND lower(o.repo_path) = lower(m.repo_path) AND o.rule = m.rule
+                        AND o.head_sha = 'stack_order'
+                      JOIN tasks ot ON ot.scope_id = axl_current_scope() AND ot.id = (o.detail->>'task')::uuid
+                      WHERE m.scope_id = t.scope_id AND lower(m.repo_path) = lower(p.repo) AND m.number = p.number
+                        AND m.head_sha IN ('stack_order', 'stack_order_member') AND m.rule LIKE 'stack_order:%'
+                        AND ((m.head_sha = 'stack_order' AND o.number = m.number)
+                          OR (m.head_sha = 'stack_order_member' AND o.number::text = m.detail->>'parent'))
+                        AND o.detail->>'closed' IS DISTINCT FROM 'true'
+                        AND (ot.status NOT IN ('done', 'cancelled') OR o.detail->>'closing' = 'true')) AS pending_stack_order,
                     (SELECT MAX(s.reached_at) FROM task_stages s WHERE s.task_id = t.id)
                         AS waiting_since,
                     (SELECT s.detail->>'sha' FROM task_stages s
@@ -357,87 +384,53 @@ impl PostgresStore {
         .bind(settled)
         .fetch_all(&mut *conn)
         .await?;
+        drop(conn);
+        let ids: Vec<TaskId> = rows
+            .iter()
+            .map(|row| row.try_get::<Uuid, _>("id").map(Into::into))
+            .collect::<Result<_, _>>()?;
+        let tasks = self.get_tasks(&ids).await?;
+        let prs = self.task_prs(&ids).await?;
+        let project_ids: Vec<Uuid> = tasks.iter().map(|task| task.project_id.as_uuid()).collect();
+        let mut conn = self.db.read().await?;
+        let deliveries = sqlx::query(concat!(
+            "SELECT ",
+            delivery_cols!(),
+            " FROM project_delivery WHERE project_id = ANY($1)"
+        ))
+        .bind(&project_ids)
+        .fetch_all(&mut *conn)
+        .await?
+        .iter()
+        .map(delivery_from)
+        .collect::<StoreResult<Vec<_>>>()?;
         let mut out = Vec::new();
         for row in &rows {
             let id: TaskId = row.try_get::<Uuid, _>("id")?.into();
             let url: &str = row.try_get("url")?;
             let waiting: Option<OffsetDateTime> = row.try_get("waiting_since")?;
             let merged_sha: Option<String> = row.try_get("merged_sha")?;
-            let task = sqlx::query(concat!(
-                "SELECT ",
-                task_cols!(),
-                " FROM tasks WHERE id = $1"
-            ))
-            .bind(id.as_uuid())
-            .fetch_optional(&mut *conn)
-            .await?
-            .as_ref()
-            .map(task_from)
-            .transpose()?;
-            let pr = prs_of(&mut conn, id)
-                .await?
-                .into_iter()
-                .find(|p| p.url == url);
-            let (Some(mut task), Some(pr)) = (task, pr) else {
+            let (Some(mut task), Some(pr)) = (
+                tasks.iter().find(|task| task.id == id).cloned(),
+                prs.iter()
+                    .find(|pr| pr.task_id == id && pr.url == url)
+                    .cloned(),
+            ) else {
                 continue;
             };
-            let Some(delivery) = delivery_of(&mut conn, task.project_id).await? else {
+            let Some(delivery) = deliveries
+                .iter()
+                .find(|d| d.project_id == task.project_id)
+                .cloned()
+            else {
                 continue;
             };
             let Some(last) = delivery.last_stage() else {
                 continue;
             };
-            let unfinished_stage_send: bool = sqlx::query_scalar(
-                "SELECT EXISTS (
-                    SELECT 1 FROM engine_sends e
-                     WHERE e.scope_id = axl_current_scope() AND e.task_id = $1
-                       AND e.rule IN ('stage_merged', 'release_stage', 'deploy_stage')
-                       AND e.state IN ('sending', 'failed'))",
-            )
-            .bind(id.as_uuid())
-            .fetch_one(&mut *conn)
-            .await?;
-            let pending_stack_order: bool = sqlx::query_scalar(
-                "SELECT EXISTS (
-                    SELECT 1 FROM engine_marks m
-                    JOIN engine_marks o ON o.scope_id = axl_current_scope()
-                      AND o.forge = m.forge AND o.host = m.host
-                      AND lower(o.repo_path) = lower(m.repo_path) AND o.rule = m.rule
-                      AND o.head_sha = 'stack_order'
-                    JOIN tasks ot ON ot.scope_id = axl_current_scope()
-                      AND ot.id = (o.detail->>'task')::uuid
-                     WHERE m.scope_id = axl_current_scope() AND lower(m.repo_path) = lower($1)
-                       AND m.number = $2
-                       AND m.head_sha IN ('stack_order', 'stack_order_member')
-                       AND m.rule LIKE 'stack_order:%'
-                       AND ((m.head_sha = 'stack_order' AND o.number = m.number)
-                         OR (m.head_sha = 'stack_order_member'
-                             AND o.number::text = m.detail->>'parent'))
-                       AND o.detail->>'closed' IS DISTINCT FROM 'true'
-                       AND (ot.status NOT IN ('done', 'cancelled')
-                         OR o.detail->>'closing' = 'true'))",
-            )
-            .bind(&pr.repo)
-            .bind(pr.number)
-            .fetch_one(&mut *conn)
-            .await?;
-            let pending_auto_merge_audit = if pr.merged_at.is_some() {
-                sqlx::query_scalar(
-                    "SELECT EXISTS (
-                        SELECT 1 FROM engine_marks am
-                         WHERE am.scope_id = axl_current_scope() AND lower(am.repo_path) = lower($1)
-                           AND am.number = $2 AND am.rule = 'auto_merge_request'
-                           AND lower(am.head_sha) = lower($3)
-                           AND am.detail->>'audited' IS DISTINCT FROM 'true')",
-                )
-                .bind(&pr.repo)
-                .bind(pr.number)
-                .bind(pr.head_sha.as_deref().unwrap_or_default())
-                .fetch_one(&mut *conn)
-                .await?
-            } else {
-                false
-            };
+            let unfinished_stage_send: bool = row.try_get("unfinished_stage_send")?;
+            let pending_stack_order: bool = row.try_get("pending_stack_order")?;
+            let pending_auto_merge_audit: bool = row.try_get("pending_auto_merge_audit")?;
             if pr.state == crate::domain::PrState::Closed
                 && pr.merged_at.is_none()
                 && !pending_stack_order
@@ -458,20 +451,10 @@ impl PostgresStore {
             if !keep {
                 continue;
             }
-            let cutoff = if task.status == crate::domain::TaskStatus::Delivering {
-                sqlx::query_scalar::<_, Option<OffsetDateTime>>(
-                    "SELECT CASE WHEN kind = 'delivered' OR NOT COALESCE(payload ? 'delivering', false) THEN created_at END
-                      FROM task_events WHERE task_id = $1 AND kind IN ('done', 'delivered')
-                      ORDER BY created_at DESC, id DESC LIMIT 1",
-                )
-                .bind(task.id.as_uuid())
-                .fetch_one(&mut *conn)
-                .await?
-            } else {
-                task.done_at
-            };
+            let cutoff: Option<OffsetDateTime> = row.try_get("done_cutoff")?;
             if cutoff.is_some_and(|done| pr.number.is_some() && pr.linked_at > done) {
-                task.delivery_stage = own_stage(&mut conn, task.id).await?;
+                let own_stage: Option<&str> = row.try_get("own_stage")?;
+                task.delivery_stage = own_stage.map(parse_text).transpose()?;
             }
             out.push(InFlight {
                 waiting_since: waiting.unwrap_or(task.updated_at),

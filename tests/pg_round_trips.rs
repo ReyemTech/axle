@@ -12,7 +12,11 @@ use crate::common;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use axle::domain::ProjectId;
+use axle::clock::{Clock, TestClock};
+use axle::domain::{DeliveryStage, ProjectId, SessionId};
+use axle::service::delivery::DeliveryService;
+use axle::service::identity::{IdentityInput, IdentityService};
+use axle::service::tasks::{Caller, NewTask, TaskService};
 use axle::store::Store;
 use axle::store::postgres::PostgresStore;
 use sqlx::PgPool;
@@ -120,5 +124,95 @@ async fn pg_round_trips() {
 
     bare.close().await;
     store_pool.close().await;
+    schema.drop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delivery_in_flight_flights_do_not_grow_with_rows() {
+    let schema = common::pg_bare_schema().await;
+    let options = schema.options();
+    let upstream = format!("{}:{}", options.get_host(), options.get_port());
+    let (port, flights) = counting_proxy(upstream).await;
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .min_connections(1)
+        .connect_with(options.host("127.0.0.1").port(port))
+        .await
+        .unwrap();
+    let store: Arc<dyn Store> = Arc::new(PostgresStore::from_pool(pool.clone()).await.unwrap());
+    let clock = Arc::new(TestClock::new(
+        time::OffsetDateTime::from_unix_timestamp(1_798_000_000).unwrap(),
+    ));
+    let tasks = TaskService::new(
+        store.clone(),
+        clock.clone(),
+        time::Duration::minutes(15),
+        time::Duration::hours(2),
+        time::Duration::seconds(90),
+    );
+    let delivery = DeliveryService::new(store.clone(), clock.clone());
+    let project = store
+        .upsert_project("github.com/acme/round-trips", "round trips", clock.now())
+        .await
+        .unwrap();
+    let owner = IdentityService::resolve(
+        &*store,
+        &*clock,
+        IdentityInput {
+            project_key: Some(project.key.clone()),
+            host: "local".into(),
+            harness: "codex".into(),
+            session: SessionId::new(),
+            token: common::token(&*store).await,
+            folder: None,
+        },
+    )
+    .await
+    .unwrap();
+    let project = owner.project.clone().unwrap();
+    delivery
+        .set_stages(&project, vec![DeliveryStage::InPr, DeliveryStage::Merged])
+        .await
+        .unwrap();
+
+    let mut task_ids = Vec::new();
+    for number in 1..=20 {
+        let task = tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: project.id,
+                    title: format!("delivery {number}"),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        tasks.claim(&owner, task.id).await.unwrap();
+        delivery
+            .link_pr(
+                Caller::Human,
+                task.id,
+                &format!("https://github.com/acme/round-trips/pull/{number}"),
+            )
+            .await
+            .unwrap();
+        task_ids.push(task.id);
+    }
+    let twenty = flights_of(&pool, &flights, || async {
+        assert_eq!(store.delivery_in_flight().await.unwrap().len(), 20);
+    })
+    .await;
+    for task in task_ids.iter().take(18) {
+        tasks.cancel(Caller::Human, *task).await.unwrap();
+    }
+    let two = flights_of(&pool, &flights, || async {
+        assert_eq!(store.delivery_in_flight().await.unwrap().len(), 2);
+    })
+    .await;
+    println!("pg_round_trips: delivery_in_flight 2 rows {two} flights, 20 rows {twenty} flights");
+    assert_eq!(two, twenty, "delivery flights grew with row count");
+
+    pool.close().await;
     schema.drop().await;
 }
