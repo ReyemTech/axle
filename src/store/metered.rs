@@ -3068,6 +3068,26 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn fleet_run_log_tail(
+        &self,
+        run: crate::domain::FleetRunId,
+        limit: u32,
+    ) -> StoreResult<Vec<crate::store::RunLogLine>> {
+        self.timed(
+            "fleet_run_log_tail",
+            self.inner.fleet_run_log_tail(run, limit),
+        )
+        .await
+    }
+
+    async fn fleet_run_by_short(
+        &self,
+        short: &str,
+    ) -> StoreResult<Option<crate::domain::FleetRunId>> {
+        self.timed("fleet_run_by_short", self.inner.fleet_run_by_short(short))
+            .await
+    }
+
     async fn fleet_put_github_token(
         &self,
         token: &crate::store::RunGithubToken,

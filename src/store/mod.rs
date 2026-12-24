@@ -1941,6 +1941,13 @@ pub trait Store: Send + Sync {
         after_seq: i64,
         limit: u32,
     ) -> StoreResult<Vec<RunLogLine>>;
+    /// The last at most `limit` log lines of `run` that are not `stdout` (the harness's own
+    /// stream): its stderr and the node's steps, in order.
+    async fn fleet_run_log_tail(&self, run: FleetRunId, limit: u32)
+    -> StoreResult<Vec<RunLogLine>>;
+    /// The run whose id ends in the 8 hex digits of `short` (`run-xxxxxxxx`, any case);
+    /// `None` when none or several do.
+    async fn fleet_run_by_short(&self, short: &str) -> StoreResult<Option<FleetRunId>>;
     /// Stores a sealed per-run GitHub token while its run is live at `epoch`; `false` (and
     /// nothing stored) once the run ended or moved on, so the caller revokes the token.
     async fn fleet_put_github_token(

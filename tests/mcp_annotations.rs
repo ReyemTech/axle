@@ -29,6 +29,7 @@ const EXPECTED: &[(&str, Hints)] = &[
     ("task_get", (true, false, true, false)),
     ("delegation_list", (true, false, true, false)),
     ("delegation_get", (true, false, true, false)),
+    ("run_context", (true, false, true, false)),
     // Posts a GitHub reply and can resolve a review thread.
     ("pr_thread_reply", (false, true, false, false)),
     ("session_handoff", (false, false, false, false)),
@@ -65,6 +66,7 @@ const READ_ONLY: &[&str] = &[
     "knowledge_get",
     "knowledge_list",
     "project_list",
+    "run_context",
     "search_messages",
     "settings_get",
     "task_get",

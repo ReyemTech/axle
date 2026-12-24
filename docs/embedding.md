@@ -262,7 +262,7 @@ are served under a proxy path that rewrites it; a host with its own front end br
 
 ## MCP tools (`with_mcp_tools`)
 
-`with_mcp_tools(ToolSet)` serves your tools on `/mcp` beside the 26 core tools and the two deprecated aliases. `tools/list`
+`with_mcp_tools(ToolSet)` serves your tools on `/mcp` beside the 27 core tools and the two deprecated aliases. `tools/list`
 shows the core tools first, in their usual order, then yours in registration order.
 
 ```rust

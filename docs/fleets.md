@@ -145,6 +145,9 @@ attempt linked to the previous run. Runs can end successfully, fail, time out, b
 or be lost when a node stops reporting. Retry limits and runtime limits are set per project
 in [Configuration](configuration.md#fleets).
 
+Agents read the same record with the [`run_context`](mcp-tools.md#run_context) MCP tool, by
+run id, `run-` short id or task, to continue a run's work in their own session.
+
 ## Removing a node
 
 `axl uninstall` on a node drains it, waits for its runs to finish (`--force` stops waiting),

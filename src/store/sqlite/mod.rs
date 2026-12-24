@@ -2064,6 +2064,21 @@ impl Store for SqliteStore {
         SqliteStore::fleet_run_logs(self, run, after_seq, limit).await
     }
 
+    async fn fleet_run_log_tail(
+        &self,
+        run: crate::domain::FleetRunId,
+        limit: u32,
+    ) -> StoreResult<Vec<crate::store::RunLogLine>> {
+        SqliteStore::fleet_run_log_tail(self, run, limit).await
+    }
+
+    async fn fleet_run_by_short(
+        &self,
+        short: &str,
+    ) -> StoreResult<Option<crate::domain::FleetRunId>> {
+        SqliteStore::fleet_run_by_short(self, short).await
+    }
+
     async fn fleet_put_github_token(
         &self,
         token: &crate::store::RunGithubToken,

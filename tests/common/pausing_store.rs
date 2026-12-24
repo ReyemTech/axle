@@ -2472,6 +2472,23 @@ impl Store for PausingStore {
         self.inner.fleet_run_logs(run, after_seq, limit).await
     }
 
+    async fn fleet_run_log_tail(
+        &self,
+        run: axle::domain::FleetRunId,
+        limit: u32,
+    ) -> StoreResult<Vec<axle::store::RunLogLine>> {
+        self.before("fleet_run_log_tail").await;
+        self.inner.fleet_run_log_tail(run, limit).await
+    }
+
+    async fn fleet_run_by_short(
+        &self,
+        short: &str,
+    ) -> StoreResult<Option<axle::domain::FleetRunId>> {
+        self.before("fleet_run_by_short").await;
+        self.inner.fleet_run_by_short(short).await
+    }
+
     async fn fleet_put_github_token(
         &self,
         token: &axle::store::RunGithubToken,
