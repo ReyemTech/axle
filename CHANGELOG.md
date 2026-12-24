@@ -7,6 +7,85 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.3.5](https://github.com/ReyemTech/axle/compare/v0.3.4...v0.3.5) - 2026-12-24
+
+### Added
+
+- fleet run placement by node and labels
+- *(api)* operator event stream with resume
+- *(api)* operator routes and OpenAPI spec
+- *(auth)* operator tokens, phone pairing and device list
+- run_context MCP tool
+- backfill pending wakes into effects queue
+- schedule config sync through effects queue
+- axl node daemon
+- mirror task source effects into shared queue
+- add durable effects queue operations
+
+### Fixed
+
+- *(auth)* refuse a request for a scope the server does not serve
+- *(fleet)* lines editor for labels; placement-aware follow-up routing
+- a retried fleet run keeps an empty selector
+- *(install)* keep the recorded axl when a refresh cannot plan a harness
+- *(install)* keep the recorded axl when a repoint cannot plan a harness
+- *(install)* repoint env-located harnesses in their recorded dirs
+- *(api)* refresh project keys in the operator stream after adoption
+- *(api)* keep the event stream's ids from going down
+- *(api)* give the reset event the newest id
+- *(api)* recheck the token before each replayed event
+- *(install)* send every failed plan of a repoint to install --refresh
+- *(install)* repoint an asked harness's recorded dirs and retry after a failure
+- *(api)* check a request reply's version in its insert
+- *(api)* refuse a stale request reply
+- *(install)* send a failed repoint to install --refresh
+- *(install)* keep the remote-control step for --codex-launcher
+- *(install)* a partial install repoints every recorded harness
+- *(migrations)* re-stamp the operator token migrations after the effects queue
+- *(archive)* carry the operator token role
+- renew task leases from active worktrees
+- *(mcp)* offer the run's branch only once a PR shows it was pushed
+- *(mcp)* frame node-authored run event details
+- *(hook)* keep the recorded axl path through the automatic refresh
+- satisfy wake queue scope lint
+- make scoped queue joins explicit
+- refresh harness configs only from the installed axl
+- route a started backlog task to the session that parked it
+- satisfy effect queue tests
+- address effects queue review findings
+- address remaining effects queue CI failures
+- address effects queue test failures
+- lock the node, bound run output, observe harness exit
+- satisfy clippy for effects queue
+- resolve pending wake compile errors
+- own effects retry command id
+- use pending wake fields in wake gate
+- audit effect retries transactionally
+- associate deferred wakes with queued effects
+- preserve sink reapproval through lease expiry
+- dead-letter expired effects at attempt limit
+- handle periodic config sync retries
+- compute effect retry action before row mapping
+- render effects grant approval purpose
+
+### Other
+
+- Merge pull request #733 from ReyemTech/feat/axl-cb2afce2-fleet-placement
+- Merge pull request #739 from ReyemTech/fix/axl-efb5be04-scope-not-served
+- Merge pull request #734 from ReyemTech/feat/axl-0ce4e5d9-operator-routes
+- Merge pull request #729 from ReyemTech/feat/axl-31f50f57-operator-tokens
+- count the two fleet placement keys
+- rustfmt
+- Merge pull request #725 from ReyemTech/feat/axl-5fa96474-effects-queue
+- schedule pending wakes in shared effects queue
+- schedule pending wakes in shared effects queue
+- schedule event sinks in shared effects queue
+- schedule engine sends in shared effects queue
+- schedule review jobs in shared effects queue
+- schedule task source effects in shared queue
+- describe effects owner grant
+- list effects command in grouped help
+
 ## [0.3.4](https://github.com/ReyemTech/axle/compare/v0.3.3...v0.3.4) - 2026-12-23
 
 ### Added
