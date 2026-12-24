@@ -1526,6 +1526,13 @@ store_matrix!(
             "id": parent_id, "status": "blocked", "reason": "wait", "waiting_on": {"task": child_id}
         })).await;
         assert!(err && text.contains("descendant"), "{text}");
+        ok(&client, "task_update", json!({
+            "id": parent_id, "status": "blocked", "reason": "needs a decision", "waiting_on": {"human": true}
+        })).await;
+        let (err, text) = call(&client, "task_update", json!({
+            "id": parent_id, "status": "blocked", "reason": "still waiting", "waiting_on": {"task": child_id}
+        })).await;
+        assert!(err && text.contains("descendant"), "{text}");
         let open = ok(
             &client,
             "task_create",

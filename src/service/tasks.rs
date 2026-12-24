@@ -2732,21 +2732,19 @@ impl TaskService {
                 return Err(TaskError::BlockHasOpenPr);
             }
         }
-        if !updating {
-            if let Some(target) = wait_target {
-                let waited = self
-                    .store
-                    .get_task(target)
-                    .await?
-                    .ok_or(TaskError::WaitTargetNotFound)?;
-                let mut cursor = waited.parent_id;
-                for _ in 0..MAX_CHAIN {
-                    let Some(parent) = cursor else { break };
-                    if parent == id {
-                        return Err(TaskError::WaitOnDescendant);
-                    }
-                    cursor = self.store.get_task(parent).await?.and_then(|t| t.parent_id);
+        if let Some(target) = wait_target {
+            let waited = self
+                .store
+                .get_task(target)
+                .await?
+                .ok_or(TaskError::WaitTargetNotFound)?;
+            let mut cursor = waited.parent_id;
+            for _ in 0..MAX_CHAIN {
+                let Some(parent) = cursor else { break };
+                if parent == id {
+                    return Err(TaskError::WaitOnDescendant);
                 }
+                cursor = self.store.get_task(parent).await?.and_then(|t| t.parent_id);
             }
         }
         let mut detail = serde_json::Map::new();
