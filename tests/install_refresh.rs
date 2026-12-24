@@ -506,3 +506,41 @@ fn a_harness_install_from_another_axl_repoints_its_recorded_dirs() {
     let m = Manifest::load(&dir).unwrap();
     assert_eq!(m.axl.as_deref(), Some(new.as_path()));
 }
+
+/// Hermes installed under a custom `$HERMES_HOME`, then another axl installs only Claude
+/// Code without that variable: Hermes is repointed in the recorded directory, and
+/// `~/.hermes` is left as it was.
+#[test]
+fn a_partial_install_from_another_axl_repoints_hermes_in_its_recorded_dir() {
+    let home = TempHome::new();
+    let dir = AxlDir::new(home.path());
+    save_config(
+        &dir,
+        &ClientConfig {
+            server_url: Some("http://127.0.0.1:9".into()),
+            ..ClientConfig::default()
+        },
+    )
+    .unwrap();
+    write_token(&dir, "axl_not-a-real-token").unwrap();
+    let custom = home.path().join("custom-hermes");
+    let default = home.path().join(".hermes");
+    std::fs::create_dir_all(&custom).unwrap();
+    std::fs::create_dir_all(&default).unwrap();
+    std::fs::create_dir_all(home.path().join(".claude")).unwrap();
+    let old = home.path().join("old").join("axl");
+    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_axl"), &old).unwrap();
+    axl_at(
+        &old,
+        &home,
+        &["install", "--harness", "hermes"],
+        &[("HERMES_HOME", custom.clone())],
+    );
+    let new = PathBuf::from(env!("CARGO_BIN_EXE_axl"));
+    axl_at(&new, &home, &["install", "--harness", "claude-code"], &[]);
+    let text = std::fs::read_to_string(custom.join("config.yaml")).unwrap();
+    assert!(text.contains(&*new.to_string_lossy()), "{text}");
+    assert!(!text.contains(&*old.to_string_lossy()), "{text}");
+    assert!(snapshot(&default).is_empty(), "{:?}", snapshot(&default));
+}

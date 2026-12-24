@@ -269,12 +269,39 @@ fn created_keys(manifest: &Manifest) -> (bool, bool) {
         .unwrap_or_default()
 }
 
+/// Every Hermes directory an earlier install wrote to (the folders of its recorded
+/// `config.yaml`), whatever `$HERMES_HOME` says now.
+pub fn recorded_dirs(manifest: &Manifest) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for e in manifest
+        .entries
+        .iter()
+        .filter(|e| e.harness == Harness::Hermes && e.key == KEY)
+    {
+        if let Some(dir) = e.file.parent()
+            && !dirs.iter().any(|d| d == dir)
+        {
+            dirs.push(dir.to_path_buf());
+        }
+    }
+    dirs
+}
+
 pub fn plan_install(
     home: &Path,
     axl: &Path,
     manifest: &Manifest,
 ) -> Result<(Plan, Vec<ManifestEntry>, Vec<String>), EditError> {
-    let file = config_path(home);
+    plan_install_in(&home_dir(home), axl, manifest)
+}
+
+/// `plan_install` for the Hermes directory `dir` (a recorded `$HERMES_HOME`).
+pub fn plan_install_in(
+    dir: &Path,
+    axl: &Path,
+    manifest: &Manifest,
+) -> Result<(Plan, Vec<ManifestEntry>, Vec<String>), EditError> {
+    let file = dir.join("config.yaml");
     let before = read(&file)?;
     let (after, created_hooks, created_event) = upsert(
         &file,

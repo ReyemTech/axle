@@ -853,14 +853,15 @@ fn plan_for(
 }
 
 /// The config directories earlier installs of `h` wrote to, for the harnesses whose
-/// directory the environment decides (`$COPILOT_HOME`, `$DSH_HOME`, `$OPENCLAW_*`), so possibly several;
-/// empty for the rest, whose paths depend only on the home directory.
+/// directory the environment decides (`$COPILOT_HOME`, `$DSH_HOME`, `$OPENCLAW_*`,
+/// `$HERMES_HOME`), so possibly several; empty for the rest, whose paths depend only on the home directory.
 fn recorded_dirs(h: Harness, manifest: &Manifest) -> Vec<PathBuf> {
     match h {
         Harness::Copilot => copilot::recorded_dirs(manifest),
         Harness::Deepseek => deepseek::recorded_dirs(manifest),
         Harness::Openclaw => openclaw::recorded_dirs(manifest),
         Harness::Openhands => openhands::recorded_dirs(manifest),
+        Harness::Hermes => hermes::recorded_dirs(manifest),
         _ => Vec::new(),
     }
 }
@@ -920,6 +921,7 @@ fn plan_in(
         Harness::Deepseek => deepseek::plan_install_in(dir, axl, manifest),
         Harness::Openclaw => openclaw::plan_install_in(dir, axl, manifest),
         Harness::Openhands => openhands::plan_install_in(dir, axl, manifest),
+        Harness::Hermes => hermes::plan_install_in(dir, axl, manifest),
         other => unreachable!("{other:?} has no recorded directory"),
     }
 }
@@ -957,8 +959,8 @@ fn configure_harnesses(
             continue;
         }
         // A refresh goes to the directory the manifest recorded for a harness whose
-        // directory comes from the environment (`$COPILOT_HOME`, `$DSH_HOME`, `$OPENCLAW_*`), never to
-        // wherever the current environment points.
+        // directory comes from the environment (`$COPILOT_HOME`, `$DSH_HOME`, `$OPENCLAW_*`,
+        // `$HERMES_HOME`), never to wherever the current environment points.
         let recorded = if refresh || repath {
             recorded_dirs(h, manifest)
         } else {
