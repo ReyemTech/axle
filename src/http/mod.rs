@@ -870,6 +870,15 @@ impl AppState {
         self
     }
 
+    /// Takes the fleet's tier limits from `policy` (autonomy's queue and node claims).
+    pub fn with_fleet_policy(
+        self,
+        policy: Arc<dyn crate::service::lifecycle::FleetPolicy>,
+    ) -> Self {
+        self.lifecycle.set_fleet_policy(policy);
+        self
+    }
+
     /// Takes the instance admin's pages away from this state's UI sessions (see
     /// [`AppState::instance_admin`]): for an embedder whose UI users are tenants.
     pub fn without_instance_admin(mut self) -> Self {

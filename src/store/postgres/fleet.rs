@@ -18,7 +18,12 @@ use crate::store::{
 use crate::store::{LOG_TAIL_MAX, labels_json, tail_of};
 
 use super::PostgresStore;
-use super::common::{begin, drop_scope_key, opt_id, parse_text, write_token_scope};
+use super::common::{begin, drop_scope_key, opt_id, parse_text, scope_lock, write_token_scope};
+
+/// Serialises the scope's limit counts (`NewRun::max_live`, `ClaimOffer::max_running`), so two
+/// replicas never both count one below the limit. Taken first, before any row lock, and only
+/// when a limit is set ("axln").
+const FLEET_LIMIT_LOCK: i32 = 0x6178_6c6e;
 
 macro_rules! run_cols {
     () => {
@@ -47,6 +52,16 @@ macro_rules! held {
     () => {
         "('claimed', 'preparing', 'running')"
     };
+}
+
+/// The scope's live runs (`queued`, `claimed`, `preparing`, `running`).
+async fn live_runs_in(tx: &mut PgConnection) -> StoreResult<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT COUNT(*) FROM fleet_runs
+          WHERE status IN ('queued', 'claimed', 'preparing', 'running')",
+    )
+    .fetch_one(&mut *tx)
+    .await?)
 }
 
 fn run_from(r: &PgRow) -> StoreResult<FleetRun> {
@@ -334,6 +349,9 @@ impl PostgresStore {
         run: &NewRun,
     ) -> StoreResult<Result<FleetRun, QueueRefusal>> {
         let mut tx = begin(&self.db).await?;
+        if run.max_live.is_some() {
+            scope_lock(&mut tx, FLEET_LIMIT_LOCK).await?;
+        }
         // The task's row lock orders a queue against a claim of the same task.
         let status: Option<String> =
             sqlx::query_scalar("SELECT status FROM tasks WHERE id = $1 FOR UPDATE")
@@ -359,6 +377,12 @@ impl PostgresStore {
                                         AND e.session_id = t.owner_session_id
                                         AND e.status NOT IN
                                             ('queued', 'claimed', 'preparing', 'running'))))
+                AND ($12::bigint IS NULL
+                     OR (SELECT COUNT(*) FROM fleet_runs l
+                          WHERE l.status IN ('queued', 'claimed', 'preparing', 'running')) < $12)
+                AND (NOT $13
+                     OR NOT EXISTS (SELECT 1 FROM sessions s
+                                     WHERE s.wake_task_id = t.id AND s.wake_until > $8))
              ON CONFLICT DO NOTHING",
         )
         .bind(run.id.as_uuid())
@@ -372,6 +396,8 @@ impl PostgresStore {
         .bind(run.task.as_uuid())
         .bind(&run.require_node)
         .bind(labels_json(&run.require_labels))
+        .bind(run.max_live.map(i64::from))
+        .bind(run.unreserved_only)
         .execute(&mut *tx)
         .await?
         .rows_affected()
@@ -379,7 +405,12 @@ impl PostgresStore {
         if !inserted {
             let refusal = match reserving_run_in(&mut tx, run.task).await? {
                 Some((live, _)) => QueueRefusal::AlreadyLive(live),
-                None => QueueRefusal::NotEligible(parse_text(&status)?),
+                None => match run.max_live {
+                    Some(max) if live_runs_in(&mut tx).await? >= i64::from(max) => {
+                        QueueRefusal::Limit(max)
+                    }
+                    _ => QueueRefusal::NotEligible(parse_text(&status)?),
+                },
             };
             tx.commit().await?;
             return Ok(Err(refusal));
@@ -406,6 +437,9 @@ impl PostgresStore {
     ) -> StoreResult<Option<FleetRun>> {
         let now = offer.now;
         let mut tx = begin(&self.db).await?;
+        if offer.max_running.is_some() {
+            scope_lock(&mut tx, FLEET_LIMIT_LOCK).await?;
+        }
         // The node's row lock serialises its claims, so two never take the same slot.
         let Some(n) = sqlx::query(
             "SELECT name, capacity, labels_json FROM fleet_nodes
@@ -430,6 +464,17 @@ impl PostgresStore {
         let Some(slot) = (1..=capacity).find(|s| !used.contains(s)) else {
             return Ok(None);
         };
+        if let Some(max) = offer.max_running {
+            let running: i64 = sqlx::query_scalar(concat!(
+                "SELECT COUNT(*) FROM fleet_runs WHERE status IN ",
+                held!()
+            ))
+            .fetch_one(&mut *tx)
+            .await?;
+            if running >= i64::from(max) {
+                return Ok(None);
+            }
+        }
         let picked = sqlx::query(concat!(
             "SELECT r.id, r.max_runtime_minutes FROM fleet_runs r JOIN tasks t ON t.id = r.task_id
               WHERE r.status = 'queued' AND r.harness = ANY($1)

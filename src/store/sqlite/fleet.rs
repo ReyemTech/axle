@@ -48,6 +48,17 @@ macro_rules! held {
     };
 }
 
+/// The scope's live runs (`queued`, `claimed`, `preparing`, `running`).
+async fn live_runs_in(tx: &mut SqliteConnection, scope: &str) -> StoreResult<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT COUNT(*) FROM fleet_runs
+          WHERE scope_id = ?1 AND status IN ('queued', 'claimed', 'preparing', 'running')",
+    )
+    .bind(scope)
+    .fetch_one(&mut *tx)
+    .await?)
+}
+
 fn opt_ts(row: &SqliteRow, col: &str) -> StoreResult<Option<OffsetDateTime>> {
     let v: Option<&str> = row.try_get(col)?;
     v.map(ts::dec).transpose()
@@ -382,6 +393,14 @@ impl SqliteStore {
                                         AND e.session_id = t.owner_session_id
                                         AND e.status NOT IN
                                             ('queued', 'claimed', 'preparing', 'running'))))
+                AND (?13 IS NULL
+                     OR (SELECT COUNT(*) FROM fleet_runs l
+                          WHERE l.scope_id = ?1
+                            AND l.status IN ('queued', 'claimed', 'preparing', 'running')) < ?13)
+                AND (?14 = 0
+                     OR NOT EXISTS (SELECT 1 FROM sessions s
+                                     WHERE s.scope_id = ?1 AND s.wake_task_id = t.id
+                                       AND s.wake_until > ?9))
              ON CONFLICT DO NOTHING",
         )
         .bind(in_scope)
@@ -396,6 +415,8 @@ impl SqliteStore {
         .bind(run.task.to_string())
         .bind(&run.require_node)
         .bind(labels_json(&run.require_labels))
+        .bind(run.max_live.map(i64::from))
+        .bind(run.unreserved_only)
         .execute(&mut *tx)
         .await?
         .rows_affected()
@@ -411,7 +432,12 @@ impl SqliteStore {
                 None => QueueRefusal::NoTask,
                 Some(status) => match reserving_run_in(&mut tx, in_scope, run.task).await? {
                     Some((live, _)) => QueueRefusal::AlreadyLive(live),
-                    None => QueueRefusal::NotEligible(parse_text(&status)?),
+                    None => match run.max_live {
+                        Some(max) if live_runs_in(&mut tx, in_scope).await? >= i64::from(max) => {
+                            QueueRefusal::Limit(max)
+                        }
+                        _ => QueueRefusal::NotEligible(parse_text(&status)?),
+                    },
                 },
             };
             tx.commit().await?;
@@ -466,6 +492,18 @@ impl SqliteStore {
         let Some(slot) = (1..=capacity).find(|s| !used.contains(s)) else {
             return Ok(None);
         };
+        if let Some(max) = offer.max_running {
+            let running: i64 = sqlx::query_scalar(concat!(
+                "SELECT COUNT(*) FROM fleet_runs WHERE scope_id = ?1 AND status IN ",
+                held!()
+            ))
+            .bind(in_scope)
+            .fetch_one(&mut *tx)
+            .await?;
+            if running >= i64::from(max) {
+                return Ok(None);
+            }
+        }
         let harnesses = serde_json::to_string(&offer.harnesses).unwrap_or_default();
         let picked: Option<String> = sqlx::query_scalar(concat!(
             "SELECT r.id FROM fleet_runs r JOIN tasks t ON t.scope_id = ?1 AND t.id = r.task_id

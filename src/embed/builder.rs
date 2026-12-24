@@ -21,7 +21,7 @@ use crate::delivery::github::credentials::GithubCredentials;
 use crate::domain::ScopeId;
 use crate::http::AppState;
 use crate::http::forge::ForgeScopes;
-use crate::service::lifecycle::LifecyclePolicy;
+use crate::service::lifecycle::{FleetPolicy, LifecyclePolicy};
 use crate::store::{Storage, Store, StoreResult};
 use crate::usage::prices::PriceTable;
 
@@ -94,6 +94,7 @@ pub struct ServerBuilder {
     routes: Vec<RouteSpec>,
     authenticators: Option<Vec<Arc<dyn Authenticator>>>,
     policy: Option<Arc<dyn LifecyclePolicy>>,
+    fleet_policy: Option<Arc<dyn FleetPolicy>>,
     tools: Vec<ExtTool>,
     rules: Vec<Arc<dyn Rule>>,
     handlers: Vec<Arc<dyn ActionHandler>>,
@@ -131,6 +132,7 @@ impl ServerBuilder {
             routes: Vec::new(),
             authenticators: None,
             policy: None,
+            fleet_policy: None,
             tools: Vec::new(),
             rules: Vec::new(),
             handlers: Vec::new(),
@@ -211,6 +213,13 @@ impl ServerBuilder {
         self
     }
 
+    /// Takes the fleet's tier limits from `policy` (`BuiltinFleetPolicy`, no limits, by
+    /// default).
+    pub fn with_fleet_policy(mut self, policy: Arc<dyn FleetPolicy>) -> Self {
+        self.fleet_policy = Some(policy);
+        self
+    }
+
     /// Serves `tools` on `/mcp` after the core tools (and after tools registered before).
     /// A name a core tool or another extension tool has fails `build()`
     /// (`BuildError::ToolConflict`).
@@ -278,6 +287,9 @@ impl ServerBuilder {
         }
         if let Some(policy) = self.policy {
             state = state.with_lifecycle_policy(policy);
+        }
+        if let Some(policy) = self.fleet_policy {
+            state = state.with_fleet_policy(policy);
         }
         state = state.with_mcp_tools(checked.tools);
         if let Some(rules) = checked.rules {

@@ -200,6 +200,8 @@ async fn queue(store: &dyn Store, clock: &TestClock, task: &Task) -> FleetRun {
             require_node: None,
             require_labels: Vec::new(),
             now: clock.now(),
+            max_live: None,
+            unreserved_only: false,
         })
         .await
         .unwrap()
@@ -220,6 +222,7 @@ async fn claim(
                 token_id: token,
                 token_hash: format!("run-hash-{token}"),
                 now: clock.now(),
+                max_running: None,
             },
         )
         .await
@@ -611,6 +614,8 @@ async fn queue_run(store: &dyn Store, clock: &TestClock, task: &Task) -> FleetRu
             require_node: None,
             require_labels: Vec::new(),
             now: clock.now(),
+            max_live: None,
+            unreserved_only: false,
         })
         .await
         .unwrap()

@@ -6,14 +6,12 @@
 [[spec]]
 name = "autonomy_fleet::queues_one_run_when_no_session_is_idle"
 run = "cargo nextest run -E 'test(/^autonomy_fleet::queues_one_run_when_no_session_is_idle/)'"
-expect = "fail"
 
 # Given an idle session and an online node, when autonomy ticks, then the session is woken
 # for the task and no fleet run is queued.
 [[spec]]
 name = "autonomy_fleet::an_idle_session_takes_the_task_and_no_run_is_queued"
 run = "cargo nextest run -E 'test(/^autonomy_fleet::an_idle_session_takes_the_task_and_no_run_is_queued/)'"
-expect = "fail"
 
 # Given a FleetPolicy limit of N concurrent runs in the scope, when autonomy queues N+1
 # runs, then the (N+1)th is refused by the guarded insert (both backends), and a claim past
@@ -21,11 +19,9 @@ expect = "fail"
 [[spec]]
 name = "store_fleet::autonomy_queue_stops_at_the_policy_limit"
 run = "cargo nextest run -E 'test(/^store_fleet::autonomy_queue_stops_at_the_policy_limit/) | test(/^store_fleet::claim_stops_at_the_running_limit/)'"
-expect = "fail"
 
 # Given autonomy off, auto dispatch off, quiet hours or a used-up API budget, when autonomy
 # ticks, then nothing is queued.
 [[spec]]
 name = "autonomy_fleet::nothing_is_queued_when_autonomy_holds"
 run = "cargo nextest run -E 'test(/^autonomy_fleet::nothing_is_queued_when_autonomy_holds/)'"
-expect = "fail"

@@ -179,6 +179,13 @@ pub struct NewRun {
     /// Placement (`FleetRun::require_labels`); empty means any.
     pub require_labels: Vec<String>,
     pub now: OffsetDateTime,
+    /// Autonomy's queue (`FleetLimits::max_concurrent_runs`): refused with
+    /// `QueueRefusal::Limit` while the scope already has this many live runs. `None` for the
+    /// human's **Run on fleet**, which stays queued until a claim admits it.
+    pub max_live: Option<u32>,
+    /// Autonomy's queue: refused while a session is reserved for the task (a wake about to
+    /// claim it), so a session and a run never both take it.
+    pub unreserved_only: bool,
 }
 
 impl FleetRun {
@@ -220,6 +227,8 @@ pub enum QueueRefusal {
     AlreadyLive(FleetRunId),
     /// The task is not open, its claim has not lapsed, and no ended run of it holds it.
     NotEligible(crate::domain::TaskStatus),
+    /// `NewRun::max_live` live runs in the scope already.
+    Limit(u32),
 }
 
 /// What a node offers a claim: the harnesses it may run now (signed in, at an accepted
@@ -230,6 +239,9 @@ pub struct ClaimOffer {
     pub token_id: TokenId,
     pub token_hash: String,
     pub now: OffsetDateTime,
+    /// `FleetLimits::max_concurrent_runs`: no claim while the scope holds this many
+    /// claimed, preparing or running runs.
+    pub max_running: Option<u32>,
 }
 
 /// A node's heartbeat (`Store::fleet_heartbeat`).

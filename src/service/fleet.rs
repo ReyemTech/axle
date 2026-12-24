@@ -59,6 +59,8 @@ pub struct FleetService {
     tasks: Arc<TaskService>,
     credentials: Option<Arc<CredentialResolver>>,
     secret_key: Option<SecretKey>,
+    /// The fleet policy's limits (`FleetPolicy`); no limits by default.
+    lifecycle: Arc<crate::service::lifecycle::Lifecycle>,
 }
 
 /// The outcome of a run that ended, from its task as read after it ended (plan §5.3).
@@ -199,6 +201,8 @@ pub async fn queue_followup(
             require_node: settings.fleet_node(),
             require_labels: settings.fleet_labels(),
             now,
+            max_live: None,
+            unreserved_only: false,
         })
         .await
 }
@@ -267,7 +271,14 @@ impl FleetService {
             tasks,
             credentials,
             secret_key,
+            lifecycle: Arc::default(),
         }
+    }
+
+    /// Reads the fleet's tier limits through `lifecycle`'s fleet policy.
+    pub fn with_lifecycle(mut self, lifecycle: Arc<crate::service::lifecycle::Lifecycle>) -> Self {
+        self.lifecycle = lifecycle;
+        self
     }
 
     async fn hint(
@@ -370,6 +381,8 @@ impl FleetService {
                 placement.labels
             },
             now: self.clock.now(),
+            max_live: None,
+            unreserved_only: false,
         };
         match self.store.fleet_queue_run(&run).await? {
             Ok(queued) => {
@@ -380,6 +393,9 @@ impl FleetService {
             Err(QueueRefusal::AlreadyLive(live)) => Err(FleetError::Refused(format!(
                 "The task already has a live fleet run ({}).",
                 run_short(live)
+            ))),
+            Err(QueueRefusal::Limit(max)) => Err(FleetError::Refused(format!(
+                "The fleet's limit of {max} live runs is reached."
             ))),
             Err(QueueRefusal::NotEligible(status)) => Err(FleetError::Refused(format!(
                 "A {status} task held by an agent cannot run on the fleet; release it first."
@@ -480,6 +496,7 @@ impl FleetService {
             token_id: TokenId::new(),
             token_hash: hash,
             now: self.clock.now(),
+            max_running: self.lifecycle.fleet_limits(None).max_concurrent_runs,
         };
         let Some(run) = self.store.fleet_claim(node.id, &offer).await? else {
             return Ok(None);

@@ -91,7 +91,7 @@ parity tests are untouched.
   **Run on fleet** passes `None` and stays queued until a claim admits it (design: "a refused
   admission is a run that stays queued").
 
-On Postgres both take a per-scope advisory lock (`FLEET_LIMIT_LOCK`, "axlq") first, before
+On Postgres both take a per-scope advisory lock (`FLEET_LIMIT_LOCK`, "axln") first, before
 any row lock, only when a limit is set, so two replicas cannot both count N−1. SQLite's single
 writer serialises them already.
 

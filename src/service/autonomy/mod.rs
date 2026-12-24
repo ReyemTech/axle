@@ -14,6 +14,7 @@
 //! New-task wakes (`WakeService::announce_new_task`) apply the same subscription gate through
 //! `takes_new_work`: a session held at its limit is not offered new work.
 
+pub mod fleet;
 pub mod limits;
 pub mod pick;
 pub mod rules;
@@ -536,6 +537,8 @@ impl AutonomyService {
         if offer.is_empty() {
             return Ok(0);
         }
+        // Offered tasks no idle session took, in pick order: automatic dispatch's.
+        let mut left: Vec<(usize, Task)> = Vec::new();
         // Each route starts a turn: the machines' load is tracked through the pass, and a
         // session on a machine at `work.max_parallel_builds` drops out of the allow-list.
         let mut load = self.busy_by_host(now).await?;
@@ -643,12 +646,16 @@ impl AutonomyService {
         let mut ranked = Vec::new();
         for (index, pick) in offer.drain(..).enumerate() {
             let best = allow.iter().filter_map(|s| fit_for(&pick.task, *s)).max();
-            if let Some(score) = best {
-                ranked.push((pick, score, index));
+            match best {
+                Some(score) => ranked.push((pick, score, index)),
+                None => left.push((index, pick.task)),
             }
         }
         ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
-        offer = ranked.into_iter().map(|(pick, _, _)| pick).collect();
+        let mut offer: Vec<(usize, pick::Pick)> = ranked
+            .into_iter()
+            .map(|(pick, _, index)| (index, pick))
+            .collect();
         let mut started = |session: SessionId, allow: &mut Vec<SessionId>| {
             if let Some(host) = host_of.get(&session) {
                 let n = load.entry(host.clone()).or_insert(0);
@@ -670,14 +677,14 @@ impl AutonomyService {
                 let Some((at, _)) = offer
                     .iter()
                     .enumerate()
-                    .filter_map(|(at, p)| fit_for(&p.task, session).map(|score| (at, score)))
+                    .filter_map(|(at, (_, p))| fit_for(&p.task, session).map(|score| (at, score)))
                     .max_by(|(at_a, score_a), (at_b, score_b)| {
                         score_a.cmp(score_b).then_with(|| at_b.cmp(at_a))
                     })
                 else {
                     continue;
                 };
-                let pick = offer[at].clone();
+                let pick = offer[at].1.clone();
                 let reason = pick.reason();
                 let (key, from) = wake.labels(&pick.task).await?;
                 let opts = RouteOpts {
@@ -712,13 +719,17 @@ impl AutonomyService {
         // A refusal can be about one task (its gap, a session that gave it back), so a task
         // nobody took never stops the later ones: the pass goes on while an idle session is
         // left.
-        for pick in offer {
+        let mut offer = offer.into_iter();
+        while let Some((index, pick)) = offer.next() {
             if allow.is_empty() {
+                left.push((index, pick.task));
+                left.extend(offer.by_ref().map(|(i, p)| (i, p.task)));
                 break;
             }
             let task = &pick.task;
             let urgent = task.priority == Priority::Urgent;
             if !eligible_for(task, &allow) {
+                left.push((index, pick.task));
                 continue;
             }
             let reason = pick.reason();
@@ -762,10 +773,14 @@ impl AutonomyService {
                     started(session, &mut allow);
                 }
                 RouteOutcome::Queued => {}
-                // Wake-ups paused or quiet hours: the later tasks wait too.
-                _ => break,
+                // Wake-ups paused or quiet hours: the later tasks wait too, and no run is
+                // queued for any of them.
+                _ => return Ok(routed),
             }
         }
+        left.sort_by_key(|(index, _)| *index);
+        let left = left.into_iter().map(|(_, task)| task).collect();
+        routed += self.fleet_dispatch(project, eff, status, left, now).await?;
         Ok(routed)
     }
 

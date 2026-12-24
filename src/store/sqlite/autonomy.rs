@@ -124,6 +124,9 @@ impl SqliteStore {
                  AND NOT EXISTS (SELECT 1 FROM sessions s
                                   WHERE s.scope_id = ?1 AND s.wake_task_id = tasks.id
                                     AND s.wake_until > ?3)
+                 AND NOT EXISTS (SELECT 1 FROM fleet_runs fr
+                                  WHERE fr.scope_id = ?1 AND fr.task_id = tasks.id
+                                    AND fr.status IN ('queued', 'claimed', 'preparing', 'running'))
                  AND ",
             blockers_clear!(),
             "
@@ -310,6 +313,9 @@ impl SqliteStore {
                  AND NOT EXISTS (SELECT 1 FROM sessions s
                                   WHERE s.scope_id = ?1 AND s.wake_task_id = tasks.id
                                     AND s.wake_until > ?3)
+                 AND NOT EXISTS (SELECT 1 FROM fleet_runs fr
+                                  WHERE fr.scope_id = ?1 AND fr.task_id = tasks.id
+                                    AND fr.status IN ('queued', 'claimed', 'preparing', 'running'))
                  AND ",
             blockers_clear!(),
             ")

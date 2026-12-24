@@ -336,7 +336,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 78] = [
+pub static KEYS: [KeySpec; 79] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -1312,6 +1312,19 @@ pub static KEYS: [KeySpec; 78] = [
         gated: false,
         from_file: true,
         default: || json!([]),
+    },
+    KeySpec {
+        key: "fleet.auto_dispatch",
+        label: "Fleet automatic dispatch",
+        help: "When autonomy picks up or chains a task and no idle session can take it, Axle \
+               queues a fleet run on the project's fleet harness instead, under autonomy's own \
+               gates. Off: only Run on fleet queues runs.",
+        kind: Kind::Bool,
+        per_project: true,
+        enforced: true,
+        gated: false,
+        from_file: true,
+        default: || json!(false),
     },
     KeySpec {
         key: "fleet.max_runtime_minutes",
@@ -2886,6 +2899,11 @@ impl Effective {
     /// `fleet.labels`.
     pub fn fleet_labels(&self) -> Vec<String> {
         serde_json::from_value(self.value("fleet.labels")).unwrap_or_default()
+    }
+
+    /// `fleet.auto_dispatch`.
+    pub fn fleet_auto_dispatch(&self) -> bool {
+        self.value("fleet.auto_dispatch").as_bool().unwrap_or(false)
     }
 
     /// `fleet.max_runtime_minutes`.

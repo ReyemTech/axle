@@ -398,3 +398,34 @@ also keeps these guard rails whatever a policy answers:
   refused once any session of the holder's agent made a tool call after the quiet time the
   policy saw;
 - a policy cannot add a status or a transition, or write task state.
+
+## Fleet policy
+
+`with_fleet_policy(Arc<dyn FleetPolicy>)` sets the fleet's tier limits. It is a sibling of the
+lifecycle policy, asked with the same `PolicyCtx`; `BuiltinFleetPolicy` (the default) returns
+no limits, so a self-hosted server is unlimited.
+
+| Method | Decides | Built-in |
+|---|---|---|
+| `fleet_limits(ctx)` | `FleetLimits { max_concurrent_runs }` for the scope (and, for autonomy's queue, the project) | no limits |
+
+The policy returns numbers; the store enforces them inside its guarded statements, counted in
+the same transaction (on Postgres under a per-scope lock), so they hold under races:
+
+- a node's claim takes a run only while the scope holds fewer than `max_concurrent_runs`
+  claimed, preparing or running runs; otherwise the run stays `queued`;
+- autonomy's automatic dispatch queues a run only while the scope has fewer than
+  `max_concurrent_runs` live runs (queued included). A human's **Run on fleet** is not
+  refused at queue time; it waits for a claim the limit admits.
+
+```rust
+use axle::embed::policy::{FleetLimits, FleetPolicy, PolicyCtx};
+
+struct Team;
+
+impl FleetPolicy for Team {
+    fn fleet_limits(&self, _: &PolicyCtx) -> FleetLimits {
+        FleetLimits::new(Some(3))
+    }
+}
+```
