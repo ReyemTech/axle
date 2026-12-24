@@ -251,6 +251,20 @@ store_matrix!(
             .await
             .unwrap();
         store_snapshot(&f, &clean_at("aaaaaaaa1")).await;
+        // The owner's session is idle and wakeable, so the note's wake is sent.
+        f.store
+            .report_turn(
+                f.owner.session.id,
+                Some(TurnState::Idle),
+                Some(WakeChannel::CodexAppServer),
+                f.clock.now() - Duration::seconds(6),
+            )
+            .await
+            .unwrap();
+        f.store
+            .touch_heartbeat(f.owner.session.id, f.clock.now())
+            .await
+            .unwrap();
 
         let first = live_pass(&f).run().await;
         assert_eq!(f.task().await.status, TaskStatus::Blocked, "{first:?}");

@@ -284,6 +284,7 @@ mod tests {
             ids,
             [
                 "ci_note",
+                "blocked_clean_note",
                 "findings_note",
                 "review_round",
                 "stack_retarget",

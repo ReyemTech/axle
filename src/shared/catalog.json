@@ -1949,7 +1949,7 @@
               "type": "null"
             }
           ],
-          "description": "`blocked` (needs `reason`; only when work cannot progress) or `review` (work done, awaiting the coordinator / human).\nNever block to hold a claim; a running subagent or open PR keeps it.\n`blocked` on a task you already hold blocked updates its reason, `waiting_on` and/or\n`unblock`."
+          "description": "`blocked` (needs `reason`; only when work cannot progress) or `review` (work done,\nawaiting the coordinator / human). Never block to hold a claim; a running subagent or\nopen PR keeps it.\n`blocked` on a task you already hold blocked updates its reason, `waiting_on` and/or\n`unblock`."
         },
         "title": {
           "description": "New title (creator or owner only).",
@@ -1991,7 +1991,7 @@
               "type": "null"
             }
           ],
-          "description": "With `status: blocked`: what it waits on, `{\"human\": true}`, `{\"task\": \"<id>\"}` or\n`{\"external\": \"<text>\"}`."
+          "description": "With `status: blocked`: what it waits on, `{\"human\": true}`, `{\"task\": \"<id>\"}` or\n`{\"external\": \"<text>\"}`. A wait on an open, unstarted task returns a hint to add a\n`blocked-by` link and call `task_release`."
         },
         "workspace": {
           "anyOf": [

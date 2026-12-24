@@ -3168,11 +3168,12 @@ store_matrix!(task_update_refused_status_links_no_pr, |store: Arc<
     let after = ok(&client, "task_get", json!({"id": task["id"]})).await;
     assert_eq!(after, before, "a refused block linked the PR");
 
-    // The same PR with a valid status change applies both.
+    // The same PR with a valid status change applies both (an open PR blocks only on a human).
     let both = ok(
         &client,
         "task_update",
-        json!({"id": task["id"], "status": "blocked", "reason": "waiting on CI", "pr": pr}),
+        json!({"id": task["id"], "status": "blocked", "reason": "needs a decision",
+               "waiting_on": {"human": true}, "pr": pr}),
     )
     .await;
     assert_eq!(both["status"], "blocked");

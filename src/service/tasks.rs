@@ -2607,7 +2607,7 @@ impl TaskService {
     /// kept) and records a `block_updated` event with the previous values.
     ///
     /// Waiting on a task is refused when that task is done, cancelled, unknown, this task or
-    /// one of its ancestors, or (through the tasks it waits on) waits on this task. When the
+    /// one of its ancestors or descendants, or (through the tasks it waits on) waits on this task. When the
     /// awaited task becomes `done` or `cancelled`, this one is unblocked automatically.
     pub async fn block_with(
         &self,

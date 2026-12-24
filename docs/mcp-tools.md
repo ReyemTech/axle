@@ -1283,7 +1283,7 @@ Axle records the subagents a session dispatches through its harness (Claude Code
 tool, Codex's `spawn_agent`) from its hooks, without the agent reporting them; see
 [architecture: delegations](architecture.md#delegations). These two tools only read that
 record. A delegation's `status` is `active`, `quiet` (no activity for 5 minutes), `done`, or
-`lost` (still open when its session compacted or restarted, with no activity since). One
+`lost` (still open when its session was resumed, with no activity since). One
 whose last tool was the subagent's `SubagentHandback` is `done`. A Codex delegation's
 `output_path` is the child's transcript, recorded when it stopped; its `isolation` is
 `fork:<fork_turns>`.

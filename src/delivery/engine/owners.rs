@@ -9,8 +9,9 @@
 use crate::settings::Effective;
 
 /// The built-in rules.
-pub const BUILTIN_RULES: [&str; 15] = [
+pub const BUILTIN_RULES: [&str; 16] = [
     "ci_note",
+    "blocked_clean_note",
     "findings_note",
     "review_round",
     "stack_retarget",
@@ -33,6 +34,11 @@ pub fn metadata(rule: &str) -> (&'static str, &'static [&'static str], &'static 
     match rule {
         "ci_note" => (
             "Reports failed or pending CI checks on task pull requests.",
+            &[],
+            "",
+        ),
+        "blocked_clean_note" => (
+            "Asks the owner of a blocked task to review the wait once its pull request is clean.",
             &[],
             "",
         ),

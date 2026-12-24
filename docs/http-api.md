@@ -612,7 +612,7 @@ curl -s -X POST http://127.0.0.1:7420/v1/activity \
 | Field | Value | Meaning |
 |---|---|---|
 | `event` | `session_start`, `user_prompt_submit`, `pre_tool_use`, `post_tool_use`, `subagent_start`, `subagent_stop`, `stop`, `pre_compact` | The hook event. Any other word is a heartbeat only. |
-| `source` | string | SessionStart's source. `compact` or `resume` marks the session's open delegations `lost`. `pre_compact` (the event) cancels the session's [handoff](concepts.md#session-handoff) unless its reset has started. |
+| `source` | string | SessionStart's source. `resume` marks the session's open delegations `lost`; `compact` keeps them. `pre_compact` (the event) cancels the session's [handoff](concepts.md#session-handoff) unless its reset has started. |
 | `tool_name`, `tool_use_id` | string | The tool, and the harness's id for this call (it pairs a dispatch's PreToolUse with its PostToolUse). |
 | `agent_id`, `agent_type` | string | Set when the event fired inside a subagent: bumps that subagent's delegation. `subagent_stop`, and `post_tool_use` with `tool_name: "SubagentHandback"`, close it; a later report only records the activity. `subagent_start` for a closed one opens it again (a resumed agent). |
 | `dispatch` | `{description, prompt, subagent_type, model, isolation}` | The `Agent`/`Task` tool's input. The prompt is kept up to 64 KB. |
@@ -1202,8 +1202,8 @@ delivery stage) are `null` when there is none. `delegations` lists the task's
 [delegations](architecture.md#delegations), open ones first (`lost`, `quiet`, `active`, then
 `done`, newest first within each), at most 5; `delegations_total` counts them all. Their
 `description` and `output_path` are agent-written and not framed (`by` names the dispatcher).
-The optional `source` is SessionStart's: `compact` or `resume` first marks the session's open
-delegations `lost`, as the activity report does. An unknown session is 404, another token's session 403.
+The optional `source` is SessionStart's: `resume` first marks the session's open delegations
+`lost`, as the activity report does (`compact` keeps them). An unknown session is 404, another token's session 403.
 
 Session handoff adds optional request fields: `harness_session_id` (the harness's own session
 id, hashed: the first 16 hex digits of its SHA-256), `harness_pid`, and `locator`

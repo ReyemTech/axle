@@ -2588,12 +2588,12 @@ async fn activity_keeps_leases_and_records_delegations() {
     assert_eq!(d.last_tool.as_deref(), Some("Edit"));
     assert_eq!(d.status, DelegationStatus::Active);
 
-    // A compaction loses it; the subagent's next event brings it back; SubagentStop ends it.
+    // A resumed session loses it; the subagent's next event brings it back; SubagentStop ends it.
     let (status, _) = app
         .post(
             &token,
             "/v1/activity",
-            json!({"session_id": session, "event": "session_start", "source": "compact"}),
+            json!({"session_id": session, "event": "session_start", "source": "resume"}),
         )
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
@@ -2670,7 +2670,7 @@ async fn activity_keeps_leases_and_records_delegations() {
 }
 
 /// `POST /v1/resume` lists each held task's delegations (open ones first, at most five),
-/// after marking the session's open ones lost when it says it was compacted.
+/// after marking the session's open ones lost when it says it was resumed.
 #[tokio::test]
 async fn resume_lists_delegations_lost_first() {
     let app = app().await;
@@ -2724,7 +2724,7 @@ async fn resume_lists_delegations_lost_first() {
         .post(
             &token,
             "/v1/resume",
-            json!({"session_id": session, "source": "compact"}),
+            json!({"session_id": session, "source": "resume"}),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
