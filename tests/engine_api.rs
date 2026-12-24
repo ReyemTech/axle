@@ -338,6 +338,7 @@ async fn wake_explain_is_viewer_read_only_and_requires_a_target() {
         project_id: project,
         parent_id: None,
         title: "Wake explain fixture".into(),
+        expected_prs: None,
         body: String::new(),
         status: axle::domain::TaskStatus::Open,
         owner_session_id: None,

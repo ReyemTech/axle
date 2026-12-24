@@ -315,6 +315,7 @@ fn context<'a>(delivery: &'a DeliveryContext, extensions: &'a Extensions) -> Rul
             completed_at: None,
             live_children: 0,
             specs_pending: None,
+            expected_prs: None,
         }),
         review_max_rounds: 0,
         review_timeout: time::Duration::minutes(30),

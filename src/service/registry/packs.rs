@@ -386,6 +386,7 @@ impl RegistryService {
             estimate: Default::default(),
             backlog: false,
             docs: vec![],
+            expected_prs: None,
         };
         let reference = ExternalRefDraft {
             source: "registry".into(),

@@ -361,6 +361,7 @@ pub struct TaskView {
     pub aspect: &'static str,
     pub label: &'static str,
     pub wake_reasons: Vec<WakeReasonView>,
+    pub expected_prs: Option<i64>,
     /// Whether the task has the plan gate, and where its plan is, in words.
     pub requires_plan: bool,
     pub plan_words: &'static str,
@@ -1305,6 +1306,7 @@ pub(super) async fn render_task_page_with(
         aspect,
         label,
         wake_reasons,
+        expected_prs: task.expected_prs,
         requires_plan: task.requires_plan,
         plan_words: plan_words(task.plan_state),
         can_decide: task.status == TaskStatus::Planning && task.plan_state == PlanState::Submitted,

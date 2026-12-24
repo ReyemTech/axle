@@ -194,6 +194,29 @@ impl Caller<'_> {
     }
 }
 
+fn check_declaration_open(task: &Task, has_merged_pr: bool) -> Result<(), TaskError> {
+    if task.status == TaskStatus::Delivering
+        || task.delivery_stage >= Some(crate::domain::DeliveryStage::Merged)
+        || has_merged_pr
+    {
+        return Err(TaskError::InvalidField {
+            field: "expected_prs",
+            reason: "the task has already completed, reached Merged, or has a merged PR",
+        });
+    }
+    Ok(())
+}
+
+pub fn check_expected_prs(total: Option<i64>) -> Result<(), TaskError> {
+    if total.is_some_and(|n| n < 1) {
+        return Err(TaskError::InvalidField {
+            field: "expected_prs",
+            reason: "expected a positive integer",
+        });
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct NewTask {
     pub project_id: ProjectId,
@@ -208,6 +231,7 @@ pub struct NewTask {
     /// The plan gate: claiming moves it to `planning`, and the human approves a plan before
     /// the work starts. `None` takes the project's `work.require_plan_default`.
     pub requires_plan: Option<bool>,
+    pub expected_prs: Option<i64>,
     /// The human's **Start now**: the task is sanctioned and routed at once. Only the UI's
     /// New task form sets it; an agent's create ignores it.
     pub start_now: bool,
@@ -1448,6 +1472,7 @@ impl TaskService {
         if matches!(by, Caller::Agent(_)) && new.priority == Some(Priority::Urgent) {
             return Err(TaskError::UrgentHumanOnly);
         }
+        check_expected_prs(new.expected_prs)?;
         new.project_id = self.live_project(new.project_id).await?;
         for p in &mut new.extra_projects {
             *p = self.live_project(*p).await?;
@@ -1848,6 +1873,7 @@ impl TaskService {
             done_at: None,
             acked_at: None,
             version: 0,
+            expected_prs: new.expected_prs,
             requires_plan: new.requires_plan.unwrap_or(false),
             plan_state: PlanState::None,
             block: None,
@@ -3527,11 +3553,12 @@ impl TaskService {
         body: Option<String>,
         docs: Option<Vec<String>>,
     ) -> Result<Task, TaskError> {
-        self.edit_with_options(caller, id, title, body, docs, false)
+        self.edit_with_options(caller, id, title, body, docs, false, None)
             .await
     }
 
     /// `edit_with_docs`, optionally clearing the task's host and harness eligibility pins.
+    #[allow(clippy::too_many_arguments)]
     pub async fn edit_with_options(
         &self,
         caller: &Resolved,
@@ -3540,7 +3567,9 @@ impl TaskService {
         body: Option<String>,
         docs: Option<Vec<String>>,
         clear_eligibility: bool,
+        expected_prs: Option<Option<i64>>,
     ) -> Result<Task, TaskError> {
+        check_expected_prs(expected_prs.flatten())?;
         if let Some(body) = &body {
             check_body(body)?;
         }
@@ -3554,6 +3583,7 @@ impl TaskService {
             body: body.as_deref(),
             docs: docs.as_deref(),
             clear_eligibility,
+            expected_prs,
             agent: caller.agent.id,
             session: caller.session.id,
             token: Some(caller.session.token_id),
@@ -3567,6 +3597,15 @@ impl TaskService {
         if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
             return Err(TaskError::Closed(task.status));
         }
+        if expected_prs.is_some() {
+            let has_merged_pr = self
+                .store
+                .task_prs(&[id])
+                .await?
+                .iter()
+                .any(|pr| pr.state == crate::domain::PrState::Merged);
+            check_declaration_open(&task, has_merged_pr)?;
+        }
         Err(
             if self.store.session_held_task(id, caller.session.id).await? {
                 TaskError::LeaseLost
@@ -3579,7 +3618,12 @@ impl TaskService {
     /// Whether `edit` would be refused for who may edit (the store's guard: not closed, and
     /// the caller created the task or its session holds it), without writing: a request
     /// that edits after other writes checks this first.
-    pub async fn check_edit(&self, caller: &Resolved, id: TaskId) -> Result<(), TaskError> {
+    pub async fn check_edit(
+        &self,
+        caller: &Resolved,
+        id: TaskId,
+        changes_count: bool,
+    ) -> Result<(), TaskError> {
         let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
         if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
             return Err(TaskError::Closed(task.status));
@@ -3594,6 +3638,15 @@ impl TaskService {
                     | TaskStatus::Review
             );
         if creator || holder {
+            if changes_count {
+                let has_merged_pr = self
+                    .store
+                    .task_prs(&[id])
+                    .await?
+                    .iter()
+                    .any(|pr| pr.state == crate::domain::PrState::Merged);
+                check_declaration_open(&task, has_merged_pr)?;
+            }
             return Ok(());
         }
         Err(

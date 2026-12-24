@@ -349,6 +349,50 @@ async fn insert_moved_stage(
     Ok(())
 }
 
+/// Called after locking the task. Follow the same bounded base-to-head links
+/// as the landing check. UNION deduplicates converging paths at each depth.
+pub(super) async fn stack_ready(
+    conn: &mut SqliteConnection,
+    in_scope: &str,
+    task: TaskId,
+    total: i64,
+) -> StoreResult<bool> {
+    let rows = sqlx::query(concat!(
+        "WITH RECURSIVE lineage(repo, number, base_ref, depth) AS (
+             SELECT repo, number, base_ref, 0 FROM task_prs
+              WHERE scope_id = ?1 AND task_id = ?2 AND number IS NOT NULL
+             UNION
+             SELECT p.repo, p.number, p.base_ref, l.depth + 1
+               FROM task_prs p JOIN lineage l ON p.repo = l.repo AND p.head_ref = l.base_ref
+              WHERE p.scope_id = ?1 AND p.number IS NOT NULL AND l.depth < ?3)
+         SELECT ",
+        pr_cols!(),
+        ", (SELECT s.snapshot FROM pr_snapshots s
+              WHERE s.scope_id = ?1 AND s.forge = 'github' AND s.host = 'github.com'
+                AND s.repo_path = p.repo AND s.number = p.number) AS evidence
+            FROM task_prs p WHERE p.scope_id = ?1 AND (p.repo, p.number) IN
+                (SELECT repo, number FROM lineage)"
+    ))
+    .bind(in_scope)
+    .bind(task.to_string())
+    .bind(crate::delivery::landing::MAX_DEPTH as i64)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut known = Vec::new();
+    let mut snapshots = Vec::new();
+    for row in rows {
+        known.push(pr_from(&row)?);
+        if let Some(json) = row.try_get::<Option<&str>, _>("evidence")?
+            && let Ok(snapshot) = serde_json::from_str(json)
+        {
+            snapshots.push(snapshot);
+        }
+    }
+    Ok(crate::store::delivery::expected_prs_landed(
+        task, total, &known, &snapshots,
+    ))
+}
+
 /// `advance_stage` inside its write transaction; the caller commits only `Some`.
 async fn advance_locked(
     conn: &mut SqliteConnection,
@@ -358,6 +402,12 @@ async fn advance_locked(
     let Some(task) = task_locked(conn, in_scope, m.task).await? else {
         return Ok(None);
     };
+    if m.to >= DeliveryStage::Merged
+        && let Some(total) = task.expected_prs
+        && !stack_ready(conn, in_scope, task.id, total).await?
+    {
+        return Ok(None);
+    }
     // Forward only, against the task's own stage (see `ParentState`). A done task moves
     // only through a late link (`late_link`), and stays done.
     let closed = match task.status {
@@ -944,6 +994,20 @@ impl SqliteStore {
             tx.rollback().await?;
             return Ok(None);
         };
+        if let Some(total) = task.expected_prs {
+            // Explicit task_complete closes the declaration in the same transaction.
+            // System completion (including the released sweep) must earn it.
+            if matches!(t.event.actor, Actor::Agent(..)) && !req.released_only {
+                sqlx::query("UPDATE tasks SET expected_prs = NULL WHERE scope_id = ?1 AND id = ?2")
+                    .bind(in_scope)
+                    .bind(task.id.to_string())
+                    .execute(&mut *tx)
+                    .await?;
+            } else if !stack_ready(&mut tx, in_scope, task.id, total).await? {
+                tx.rollback().await?;
+                return Ok(None);
+            }
+        }
         if let Some(expected) = &req.push_head {
             let head: Option<String> =
                 sqlx::query_scalar("SELECT pushed_head FROM tasks WHERE scope_id = ?1 AND id = ?2")

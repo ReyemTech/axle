@@ -436,6 +436,26 @@ pub fn landed_on_default(s: &PrSnapshot, parents: &[PrSnapshot]) -> Result<(), S
     landing_commit(s, parents).map(|_| ())
 }
 
+/// A task's declared total counts distinct landed links, including this PR's
+/// current observation even if its stored snapshot has not caught up yet.
+pub(super) fn waiting_for_prs(s: &PrSnapshot, ctx: &RuleContext) -> Option<String> {
+    let total = ctx.task.as_ref()?.expected_prs?;
+    let mut landed = std::collections::HashSet::new();
+    let mut observe = |p: &PrSnapshot, parents: &[PrSnapshot]| {
+        if p.change.state == CrState::Merged && landing_commit(p, parents).is_ok() {
+            landed.insert((p.repo.path.to_ascii_lowercase(), p.change.number));
+        }
+    };
+    observe(s, ctx.parents);
+    for member in ctx.stack.iter().filter(|m| !m.is(s)) {
+        if let Some(p) = &member.snapshot {
+            observe(p, &member.parents);
+        }
+    }
+    let count = landed.len() as i64;
+    (count < total).then(|| format!("{count} of {total} expected PRs landed on the default branch"))
+}
+
 /// The first merged member of the stack other than `s` whose work did not reach the
 /// default branch (it follows another task's still-open PR, or a chain a closed PR cut
 /// off), with why: a task-level action waits for every merged member, as the legacy
@@ -658,6 +678,11 @@ pub fn rule(
     let n = s.change.number;
     let head = s.change.head_sha.as_str();
     let task_key = task.task_id;
+    if matches!(task.status, TaskStatus::Claimed | TaskStatus::Blocked)
+        && let Some(why) = waiting_for_prs(s, ctx)
+    {
+        return skip(why);
+    }
     match s.change.state {
         CrState::Closed => skip("PR was closed without merging".into()),
         CrState::Merged => {

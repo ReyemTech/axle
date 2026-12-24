@@ -207,6 +207,7 @@ pub const TABLES: &[TableSpec] = &[
         "pushed_at" => Ts, "pushed_moved_at" => Ts, "size" => Text,
         "requirements_json" => Json,
         "rank" => Text, "standing_job_id" => Uuid, "plan_only" => Bool, "docs" => Json,
+        "expected_prs" => Int,
     ]),
     export!("task_projects", key: ["task_id", "project_id"], order: "task_id, project_id",
         deferred: [], identity: None, columns: [

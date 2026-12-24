@@ -856,6 +856,9 @@ impl<'a> Labels<'a> {
         if let Some(b) = &t.block {
             v["blocked"] = self.block(t, b).await?;
         }
+        if let Some(total) = t.expected_prs {
+            v["expected_prs"] = json!(total);
+        }
         if t.plan_only {
             v["plan_only"] = json!(true);
         }

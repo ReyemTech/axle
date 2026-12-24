@@ -12,6 +12,61 @@ use crate::domain::{
 
 use super::{StoreError, StoreResult, TransitionRequest, Transitioned, UnblockRule, Unblocked};
 
+/// Check the current linked stack under the task lock, including parents on other
+/// tasks in the same repository. A parent proves landing but only the task's own
+/// numbered PRs contribute to its total. The observer may also have verified that
+/// a squash merge or an unlinked parent brought the work to the default branch.
+pub(super) fn expected_prs_landed(
+    task: TaskId,
+    total: i64,
+    known: &[TaskPr],
+    snapshots: &[crate::delivery::engine::model::PrSnapshot],
+) -> bool {
+    use crate::delivery::engine::decide::auto_complete::{landing_commit, parent_chain};
+    use crate::delivery::engine::model::CrState;
+    use crate::delivery::landing::{Landing, landing};
+    use crate::domain::PrState;
+    let mut landed = std::collections::HashSet::new();
+    // This is only a minimum. The merge, clean-stack and release rules each
+    // decide independently whether another open or unlanded PR holds them back.
+    for pr in known
+        .iter()
+        .filter(|p| p.task_id == task && p.state == PrState::Merged)
+    {
+        let Some(number) = pr.number else { continue };
+        let same_repo = |s: &&crate::delivery::engine::model::PrSnapshot| {
+            s.repo.path.eq_ignore_ascii_case(&pr.repo)
+        };
+        if let Some(s) = snapshots
+            .iter()
+            .filter(same_repo)
+            .find(|s| s.change.number == number)
+        {
+            // Do not let an older projection (or older snapshot) certify a different head.
+            if s.change.state != CrState::Merged
+                || pr.head_sha.as_deref() != Some(s.change.head_sha.as_str())
+                || pr.merge_commit_sha != s.change.merge_commit_sha
+            {
+                continue;
+            }
+            let candidates: Vec<_> = snapshots.iter().filter(same_repo).cloned().collect();
+            let parents = parent_chain(s, &candidates, &|n| {
+                known
+                    .iter()
+                    .find(|p| p.repo == pr.repo && p.number == Some(n))
+                    .and_then(|p| p.stacked_on.map(|(_, parent)| parent))
+            });
+            if landing_commit(s, &parents).is_err() {
+                continue;
+            }
+        } else if !matches!(landing(pr, known), Landing::Default { .. }) {
+            continue;
+        }
+        landed.insert((pr.repo.to_ascii_lowercase(), number));
+    }
+    landed.len() as i64 >= total
+}
+
 /// A PR to link to a task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewTaskPr {

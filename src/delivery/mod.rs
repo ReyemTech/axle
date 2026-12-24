@@ -6,6 +6,7 @@ pub mod followups;
 pub mod github;
 pub use crate::shared::hunks;
 pub mod install_state;
+pub mod landing;
 pub use crate::shared::links;
 pub mod patch;
 pub mod regions;

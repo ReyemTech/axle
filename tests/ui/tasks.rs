@@ -2340,3 +2340,28 @@ async fn the_task_page_links_the_standing_job_it_came_through() {
         )]
     );
 }
+
+#[tokio::test]
+async fn task_page_shows_expected_prs() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let agent = app.agent(INFRA, "mac", "claude-code").await;
+    let task = app.task(&agent, "stack", None).await;
+    app.state
+        .tasks
+        .edit_with_options(&agent, task.id, None, None, None, false, Some(Some(3)))
+        .await
+        .unwrap();
+    let page = app
+        .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
+        .await;
+    assert_eq!(
+        select_texts(&page, ".task-meta .expected-prs"),
+        ["3 PRs expected"]
+    );
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&board, "[data-chip=expected-prs]"),
+        ["Expected PRs 3"]
+    );
+}

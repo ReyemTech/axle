@@ -865,6 +865,8 @@ pub struct TaskLink {
     /// store's `LIVE_STATUSES`, as the parent rule counts open children): auto-complete
     /// leaves a parent with live children alone.
     pub live_children: usize,
+    /// Minimum number of linked PRs that must land before delivery.
+    pub expected_prs: Option<i64>,
     /// Why the task's approved acceptance specs hold it back at the PR's head ("spec `x`
     /// is fail at <head>"), read only for a `claimed` task: auto-complete's clean-stack
     /// branch waits on it. `None`: no approved specs, or each is `pass` or `xfail`.
@@ -1250,6 +1252,7 @@ pub(crate) mod tests {
                 stage: None,
                 completed_at: None,
                 live_children: 0,
+                expected_prs: None,
                 specs_pending: None,
             }),
             review_max_rounds: 3,
@@ -1520,6 +1523,7 @@ pub(crate) mod tests {
                     stage: None,
                     completed_at: None,
                     live_children: 0,
+                    expected_prs: None,
                     specs_pending: None,
                 }),
                 ..ctx(TaskStatus::Claimed)

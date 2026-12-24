@@ -6199,3 +6199,35 @@ store_matrix!(run_context_returns_a_runs_framed_record, |store: Arc<
     assert!(is_error && text.contains("no fleet runs"), "{text}");
     client.cancel().await.unwrap();
 });
+
+store_matrix!(expected_prs_create_update_and_clear, |store| async move {
+    let server = start(store).await;
+    let agent = server.agent("mac", "claude-code").await;
+    let task = ok(
+        &agent,
+        "task_create",
+        json!({"title": "stack", "body": "", "expected_prs": 3}),
+    )
+    .await;
+    assert_eq!(task["expected_prs"], 3);
+    let id = &task["id"];
+    let edited = ok(&agent, "task_update", json!({"id": id, "title": "new"})).await;
+    assert_eq!(edited["expected_prs"], 3);
+    assert!(
+        call(&agent, "task_update", json!({"id": id, "expected_prs": 0}))
+            .await
+            .0
+    );
+    let edited = ok(&agent, "task_update", json!({"id": id, "expected_prs": 4})).await;
+    assert_eq!(edited["expected_prs"], 4);
+    let detail = ok(&agent, "task_get", json!({"id": id})).await;
+    assert_eq!(detail["task"]["expected_prs"], 4);
+    let cleared = ok(
+        &agent,
+        "task_update",
+        json!({"id": id, "expected_prs": null}),
+    )
+    .await;
+    assert!(cleared["expected_prs"].is_null());
+    agent.cancel().await.unwrap();
+});

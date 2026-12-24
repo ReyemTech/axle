@@ -1045,6 +1045,20 @@ either way. A conflicting PR is never [auto-completed](#auto-complete).
 
 ### Auto-complete
 
+For work that will span several PRs, set `expected_prs` on `task_create` or
+`task_update` **before the first PR lands**. For example, a plan PR followed by
+three implementation PRs needs `expected_prs: 4`. The board, task page and task summaries
+show the declared total. Without a declaration Axle uses the reported stack as usual.
+
+In PR still starts when you report a PR. Automatic completion (including the
+released sweep), Merged and all later stages wait for at least that many distinct
+linked PRs to land on their repository's default branch. A stacked PR can land
+through its parent. Repeated observations and PRs closed without merging add nothing.
+The usual delivery rules still apply once the total is met, and dependents wait
+for their configured stage. If the plan changes, update the count or clear it with
+`expected_prs: null` before Merged or completion. An explicit `task_complete`
+from the owner closes the declaration and starts normal delivery.
+
 With the project setting [`delivery.auto_complete`](web-ui.md#settings) on (the default),
 the engine finishes work its agent left `claimed`:
 

@@ -27,6 +27,7 @@
       {% if !task.requirements.is_empty() %}<span class="task-requirements">requires: {{ task.requirements|join(", ") }}</span>{% endif %}
       {% call(tid) ui::tipped("Task priority: agents pick higher priority work first") %}<span class="priority" data-priority="{{ task.priority }}" tabindex="0" aria-describedby="{{ tid }}">priority: {{ task.priority }}</span>{% endcall %}
       {% if !task.also.is_empty() %}<span class="also"><span class="muted">also</span> {% for p in task.also %}{% call ui::pill(p) %}{% endcall %}{% endfor %}</span>{% endif %}
+      {% if let Some(total) = task.expected_prs %}<span class="expected-prs">{{ total }} PR{% if *total != 1 %}s{% endif %} expected</span>{% endif %}
       {% if task.requires_plan %}<span class="plan-flag">plan first: {{ task.plan_words }}</span>{% endif %}
       {% if task.plan_only %}{% call ui::chip_quiet("plan-only", "Plan only", "Sent from the backlog for a plan only: the approved plan returns it to the backlog") %}{% endcall %}{% endif %}
       {% if !task.docs.is_empty() %}<span class="task-docs">docs: {% for d in task.docs %}<code>{{ d }}</code>{% if !loop.last %}, {% endif %}{% endfor %}</span>{% endif %}

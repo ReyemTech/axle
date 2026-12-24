@@ -380,6 +380,7 @@ fn task_in(a: &Resolved, status: TaskStatus) -> Task {
         done_at: None,
         acked_at: None,
         version: 1,
+        expected_prs: None,
         requires_plan: false,
         plan_state: PlanState::None,
         sanctioned: false,

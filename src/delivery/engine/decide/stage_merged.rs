@@ -68,6 +68,9 @@ pub fn rule(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
     let Some(task) = ctx.task.as_ref() else {
         return skip("no in-flight task is linked to this PR".into());
     };
+    if let Some(why) = super::auto_complete::waiting_for_prs(s, ctx) {
+        return skip(why);
+    }
     let n = s.change.number;
     // The commit on the default branch the stack's work landed with (a follower's own merge
     // commit went into its parent's branch), which Released and Deployed follow.
@@ -135,6 +138,35 @@ mod tests {
         s.change.target_branch = target.into();
         s.change.merge_commit_sha = Some(format!("m{number:0>8}"));
         s
+    }
+
+    #[test]
+    fn expected_prs_counts_stacked_landings_and_distinguishes_repositories() {
+        let first = merged(7, "first", "main");
+        let child = merged(8, "child", "first");
+        let member = |p: PrSnapshot, parents| StackMember {
+            repo: p.repo.path.clone(),
+            number: p.change.number,
+            snapshot: Some(p),
+            marks: vec![],
+            parents,
+        };
+        let mut other = first.clone();
+        other.repo.path = "acme/api".into();
+        let stack = [
+            member(child.clone(), vec![first.clone()]),
+            member(child, vec![first.clone()]),
+            member(other, vec![]),
+        ];
+        let mut c = ctx(TaskStatus::Blocked);
+        c.task.as_mut().unwrap().expected_prs = Some(3);
+        c.stack = &stack[..2];
+        assert_eq!(
+            rule(&first, &c).reason(),
+            "2 of 3 expected PRs landed on the default branch"
+        );
+        c.stack = &stack;
+        assert!(matches!(rule(&first, &c), Decision::Act(_)));
     }
 
     #[test]

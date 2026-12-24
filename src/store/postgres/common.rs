@@ -93,6 +93,7 @@ pub(super) fn task_from(row: &PgRow) -> StoreResult<Task> {
         done_at: row.try_get("done_at")?,
         acked_at: row.try_get("acked_at")?,
         version: row.try_get("version")?,
+        expected_prs: row.try_get("expected_prs")?,
         requires_plan: row.try_get("requires_plan")?,
         plan_state: parse_text(row.try_get("plan_state")?)?,
         block: block_from(row)?,
@@ -286,7 +287,7 @@ macro_rules! task_cols {
          requires_plan, plan_state, done_at, acked_at, block_reason, blocked_at, waiting_kind,
          waiting_task_id, waiting_text, unblock_text, sanctioned, request_depth,
          origin_task_id, request_chain, request_dedupe_key, delivery_stage, priority,
-         waiting_until, rank, size, requirements_json, plan_only, docs"
+         waiting_until, rank, size, requirements_json, plan_only, docs, expected_prs"
     };
 }
 
@@ -1040,7 +1041,7 @@ pub(super) async fn parent_step(
     token: Option<TokenId>,
 ) -> StoreResult<ParentStep> {
     let Some(row) = sqlx::query(
-        "SELECT status, delivery_stage, project_id, auto_parent FROM tasks WHERE id = $1
+        "SELECT status, delivery_stage, project_id, auto_parent, expected_prs FROM tasks WHERE id = $1
             FOR UPDATE",
     )
     .bind(parent.as_uuid())
@@ -1103,6 +1104,13 @@ async fn close_parent(
             pr_of(conn, parent).await?.is_some(),
             &child_states(conn, parent).await?,
         );
+        if !matches!(finish, AutoFinish::Cancelled)
+            && let Some(total) = row.try_get::<Option<i64>, _>("expected_prs")?
+            && !super::delivery::stack_ready(conn, parent, total).await?
+        {
+            insert_event(conn, &children_complete_event(parent, source), token).await?;
+            return Ok(ParentStep::ChildrenComplete(None));
+        }
         if let Some(p) = auto_finish_row(conn, parent, finish, source).await? {
             insert_event(conn, &children_complete_event(parent, source), token).await?;
             return Ok(ParentStep::Finished(
@@ -1148,7 +1156,7 @@ pub(super) async fn sweep_parent(
     unblock: Option<UnblockRule>,
 ) -> StoreResult<Option<Transitioned>> {
     let Some(row) = sqlx::query(
-        "SELECT status, delivery_stage, project_id, auto_parent FROM tasks
+        "SELECT status, delivery_stage, project_id, auto_parent, expected_prs FROM tasks
           WHERE id = $1 AND status = 'blocked'
             FOR UPDATE",
     )
@@ -1864,10 +1872,10 @@ pub(super) async fn insert_task_row(
               token_id, created_at, updated_at, version, requires_plan, plan_state,
               sanctioned, request_depth, origin_task_id, request_chain,
               request_dedupe_key, delivery_stage, priority, rank, size, requirements_json,
-              plan_only, docs)
+              plan_only, docs, expected_prs)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
                  $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31,
-                 $32, $33)",
+                 $32, $33, $34)",
     )
     .bind(task.id.as_uuid())
     .bind(task.project_id.as_uuid())
@@ -1916,6 +1924,7 @@ pub(super) async fn insert_task_row(
     ))
     .bind(task.plan_only)
     .bind(sqlx::types::Json(&task.docs))
+    .bind(task.expected_prs)
     .execute(&mut *tx)
     .await?;
     Ok(())

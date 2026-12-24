@@ -792,3 +792,130 @@ store_matrix!(
         assert_eq!(fx.get(parent.id).await.status, TaskStatus::Done);
     }
 );
+
+store_matrix!(
+    expected_prs_rejects_nonpositive_totals,
+    |store| async move {
+        let f = Fx::new(store).await;
+        for count in [-1, 0] {
+            let task = NewTask {
+                project_id: f.owner.project.as_ref().unwrap().id,
+                title: "three PRs".into(),
+                expected_prs: Some(count),
+                ..NewTask::default()
+            };
+            assert!(f.svc.create(Caller::Agent(&f.owner), task).await.is_err());
+        }
+
+        let task = f.claimed(None, false).await;
+        f.pr_at(task.id, 12, PrState::Merged, DeliveryStage::InPr)
+            .await;
+        let retroactive = f
+            .svc
+            .edit_with_options(&f.owner, task.id, None, None, None, false, Some(Some(3)))
+            .await;
+        assert!(
+            retroactive.is_err(),
+            "cannot declare a PR count after a PR merged"
+        );
+    }
+);
+
+store_matrix!(
+    expected_prs_sweep_counts_distinct_landings,
+    |store| async move {
+        let f = Fx::new(store).await;
+        f.set_stages(vec![DeliveryStage::InPr]).await;
+        let task = f.claimed(None, false).await;
+        f.svc
+            .edit_with_options(&f.owner, task.id, None, None, None, false, Some(Some(3)))
+            .await
+            .unwrap();
+        for (number, state) in [
+            (12, PrState::Merged),
+            (12, PrState::Merged),
+            (13, PrState::Closed),
+            (14, PrState::Merged),
+        ] {
+            f.pr_at(task.id, number, state, DeliveryStage::InPr).await;
+            assert_eq!(f.delivery().complete_released().await.unwrap(), 0);
+            assert_eq!(f.get(task.id).await.status, TaskStatus::Claimed);
+        }
+        f.pr_at(task.id, 15, PrState::Merged, DeliveryStage::InPr)
+            .await;
+        assert_eq!(f.delivery().complete_released().await.unwrap(), 1);
+        assert_eq!(f.get(task.id).await.status, TaskStatus::Done);
+        assert_eq!(f.delivery().complete_released().await.unwrap(), 0);
+    }
+);
+
+store_matrix!(
+    expected_prs_rechecks_stale_writes_and_owner_can_complete,
+    |store| async move {
+        let f = Fx::new(store).await;
+        let t = f.claimed_with_pr().await;
+        let stale = f.auto_complete(&t, T1);
+        let edited = f
+            .svc
+            .edit_with_options(&f.owner, t.id, None, None, None, false, Some(Some(3)))
+            .await
+            .unwrap();
+        assert!(f.store.complete_task(&stale).await.unwrap().is_none());
+        assert!(
+            f.store
+                .complete_task(&f.auto_complete(&edited, T1))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let events = f.store.task_events(t.id).await.unwrap();
+        let edit = events
+            .iter()
+            .find(|e| e.kind == TaskEventKind::Edited)
+            .unwrap();
+        assert_eq!(edit.payload.as_ref().unwrap()["expected_prs"], 3);
+        f.svc
+            .complete(
+                &f.owner,
+                t.id,
+                axle::service::tasks::Completion {
+                    summary: "Owner finished early".into(),
+                    changed_files: vec![],
+                    tests: vec![],
+                    links: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        let task = f.get(t.id).await;
+        assert_eq!(task.status, TaskStatus::Delivering);
+        assert_eq!(task.expected_prs, None);
+    }
+);
+
+store_matrix!(
+    expected_prs_minimum_allows_clean_completion_with_an_extra_open_pr,
+    |store| async move {
+        let f = Fx::new(store).await;
+        let task = f.claimed(None, false).await;
+        f.svc
+            .edit_with_options(&f.owner, task.id, None, None, None, false, Some(Some(1)))
+            .await
+            .unwrap();
+        f.pr_at(task.id, 12, PrState::Merged, DeliveryStage::InPr)
+            .await;
+        f.pr_at(task.id, 13, PrState::Open, DeliveryStage::InPr)
+            .await;
+        // The release sweep still refuses an open stack. An approved clean-PR
+        // completion can start delivery once the declared minimum has landed.
+        assert_eq!(f.delivery().complete_released().await.unwrap(), 0);
+        let current = f.get(task.id).await;
+        let done = f
+            .store
+            .complete_task(&f.auto_complete(&current, T1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.transitioned.task.status, TaskStatus::Delivering);
+    }
+);

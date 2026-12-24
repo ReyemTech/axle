@@ -325,6 +325,11 @@ impl DeliveryService {
             {
                 return Ok(Some(done));
             }
+            // A changed declaration or stack requires a fresh rule decision. Retrying
+            // the same PR cannot supply the missing landing evidence.
+            if current.expected_prs.is_some() {
+                return Ok(None);
+            }
             current = self
                 .store
                 .get_task(task.id)

@@ -69,6 +69,7 @@ store_matrix!(delivering_round_trips, |store: Arc<dyn Store>| async move {
         done_at: None,
         acked_at: None,
         version: 0,
+        expected_prs: None,
         requires_plan: false,
         plan_state: PlanState::None,
         block: None,
@@ -493,6 +494,7 @@ async fn delivering_task(
         done_at: None,
         acked_at: None,
         version: 0,
+        expected_prs: None,
         requires_plan: false,
         plan_state: PlanState::None,
         block: None,
@@ -3623,6 +3625,24 @@ store_matrix!(auto_parent_waits_for_delivering_child, |store: Arc<
     assert_eq!(parent.status, TaskStatus::Done);
     assert_eq!(parent.done_at, Some(T2));
     assert!(fx.kinds(p).await.contains(&TaskEventKind::ChildrenComplete));
+});
+
+store_matrix!(expected_prs_keeps_auto_parent_open, |store| async move {
+    let fx = Fx::new(store).await;
+    fx.stages(&[DeliveryStage::InPr, DeliveryStage::Merged])
+        .await;
+    let x = fx.claimed("build the api", None).await;
+    fx.link(x.id, 42).await;
+    let (child, parent) = fx.split(&x).await;
+    fx.svc
+        .edit_with_options(&fx.owner, parent, None, None, None, false, Some(Some(2)))
+        .await
+        .unwrap();
+    fx.link(parent, 43).await;
+    fx.complete(x.id, T1).await;
+    fx.deliver(x.id, T1).await;
+    fx.complete(child.id, T2).await;
+    assert_eq!(fx.get(parent).await.status, TaskStatus::Claimed);
 });
 
 store_matrix!(auto_parent_with_own_pr_goes_delivering, |store: Arc<

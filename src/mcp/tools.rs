@@ -223,6 +223,9 @@ pub struct TaskCreateParams {
     /// (off unless the human turned it on), except that a step you create under a sanctioned
     /// task you hold, past its plan gate, needs no plan of its own.
     pub requires_plan: Option<bool>,
+    /// Total PRs that must land before automatic completion. Include plan PRs.
+    #[schemars(range(min = 1))]
+    pub expected_prs: Option<i64>,
     #[schemars(description = PRIORITY_DESCRIPTION)]
     pub priority: Option<PriorityParam>,
     /// Task ids this task is blocked by: it cannot be claimed (and is not offered or
@@ -405,6 +408,13 @@ pub struct WaitingOnParam {
     pub until: Option<DependUntilParam>,
 }
 
+// Missing leaves the declaration alone. An explicit JSON null clears it.
+fn expected_prs_edit<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Option<i64>>, D::Error> {
+    Option::<i64>::deserialize(d).map(Some)
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct TaskUpdateParams {
     /// Task id.
@@ -423,6 +433,11 @@ pub struct TaskUpdateParams {
     pub waiting_on: Option<WaitingOnParam>,
     /// With `status: blocked`: what would unblock it (at most 500 characters).
     pub unblock: Option<String>,
+    /// Total PRs that must land. Set before the first merge. Null clears it before
+    /// completion or Merged. Creator or owner only.
+    #[serde(default, deserialize_with = "expected_prs_edit")]
+    #[schemars(with = "Option<i64>", range(min = 1))]
+    pub expected_prs: Option<Option<i64>>,
     /// New title (creator or owner only).
     pub title: Option<String>,
     /// New body (creator or owner only).
@@ -1573,7 +1588,7 @@ impl AxleMcp {
             };
             let mut tasks = Vec::with_capacity(available.tasks.len());
             for t in &available.tasks {
-                tasks.push(json!({
+                let mut summary = json!({
                     "id": t.id,
                     "short_id": short_id(t.id),
                     "title": labels.task_title(t).await?,
@@ -1581,7 +1596,11 @@ impl AxleMcp {
                     "requires_plan": t.requires_plan,
                     "parent": t.parent_id,
                     "priority": t.priority,
-                }));
+                });
+                if let Some(total) = t.expected_prs {
+                    summary["expected_prs"] = json!(total);
+                }
+                tasks.push(summary);
             }
             reply["available_tasks"] = json!(tasks);
             reply["available_total"] = json!(available.total);
@@ -1748,6 +1767,7 @@ impl AxleMcp {
             },
             lease_ttl: None,
             requires_plan: p.requires_plan,
+            expected_prs: p.expected_prs,
             // `task_create` never wakes anyone by itself.
             start_now: false,
             priority: p.priority.map(Into::into),
@@ -2199,6 +2219,7 @@ impl AxleMcp {
             None => None,
         };
         if p.status.is_none()
+            && p.expected_prs.is_none()
             && p.title.is_none()
             && p.body.is_none()
             && add_projects.is_empty()
@@ -2216,9 +2237,10 @@ impl AxleMcp {
             return Err(ToolError::invalid(
                 "nothing to update: pass `status`, `title`, `body`, `add_projects`, `related`, \
                  `unrelate`, `parent`, `pr`, `unlink_pr`, `workspace`, `paths`, `priority`, \
-                 `docs` and/or `clear_eligibility`",
+                 `expected_prs`, `docs` and/or `clear_eligibility`",
             ));
         }
+        crate::service::tasks::check_expected_prs(p.expected_prs.flatten())?;
         // Only the holder declares paths: refused before any other write.
         if paths.is_some() {
             self.state.tasks.check_declare(me, id).await?;
@@ -2338,11 +2360,15 @@ impl AxleMcp {
         // An edit runs after the writes below, so who may edit is checked before them.
         if (p.title.is_some()
             || p.body.is_some()
+            || p.expected_prs.is_some()
             || p.docs.is_some()
             || p.clear_eligibility == Some(true))
             && (p.pr.is_some() || p.status.is_some())
         {
-            self.state.tasks.check_edit(me, id).await?;
+            self.state
+                .tasks
+                .check_edit(me, id, p.expected_prs.is_some())
+                .await?;
         }
         // The PR link's checks (repo, who may link, closed task) write nothing; what only the
         // store can refuse (taken by another task, already merged) is decided under its lock.
@@ -2425,6 +2451,7 @@ impl AxleMcp {
         }
         if p.title.is_some()
             || p.body.is_some()
+            || p.expected_prs.is_some()
             || p.docs.is_some()
             || p.clear_eligibility == Some(true)
         {
@@ -2438,6 +2465,7 @@ impl AxleMcp {
                         p.body,
                         p.docs,
                         p.clear_eligibility == Some(true),
+                        p.expected_prs,
                     )
                     .await?,
             );

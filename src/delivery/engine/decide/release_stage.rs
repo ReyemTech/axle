@@ -32,6 +32,9 @@ fn merged_commit(
         CrState::Closed => return Err("PR was closed without merging".into()),
         CrState::Merged => {}
     }
+    if let Some(why) = super::auto_complete::waiting_for_prs(s, ctx) {
+        return Err(why);
+    }
     // The commit the observer compared (where the work landed on the default branch), else
     // the PR's own merge commit.
     let Some(sha) = s
@@ -48,7 +51,21 @@ fn merged_commit(
         .and_then(|t| t.stage)
         .is_none_or(|st| st < DeliveryStage::Merged)
     {
-        return Err("the task has not reached Merged".into());
+        // Without a Merged stage the declaration and stack checks are the
+        // landing gate. Each member must have shipped, including earlier PRs
+        // from the same repository (there is no recorded stack commit yet).
+        if ctx.delivery.has(DeliveryStage::Merged)
+            || ctx.task.as_ref().and_then(|t| t.expected_prs).is_none()
+        {
+            return Err("the task has not reached Merged".into());
+        }
+        super::auto_complete::landed_on_default(s, ctx.parents)?;
+        if let Some(why) = super::auto_complete::sibling_not_landed(s, ctx.stack) {
+            return Err(why);
+        }
+        if let Some(number) = super::stage_merged::open_sibling(s, ctx.stack) {
+            return Err(format!("PR #{number} of the task's stack is still open"));
+        }
     }
     Ok(sha)
 }
@@ -66,7 +83,7 @@ fn other_repo_waiting(
     shipped: impl Fn(&PrSnapshot) -> bool,
 ) -> Option<String> {
     let same_repo = |m: &super::StackMember| m.repo.eq_ignore_ascii_case(&s.repo.path);
-    if ctx.stack.iter().all(same_repo) {
+    if ctx.stack.iter().all(same_repo) && reached(ctx, DeliveryStage::Merged) {
         return None;
     }
     ctx.stack

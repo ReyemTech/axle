@@ -907,6 +907,8 @@ pub struct Task {
     pub acked_at: Option<OffsetDateTime>,
     /// Incremented by every state change.
     pub version: i64,
+    /// Minimum number of distinct linked PRs that must land before automatic delivery.
+    pub expected_prs: Option<i64>,
     /// Claiming moves it to `planning`; work starts once the human approves the plan.
     pub requires_plan: bool,
     pub plan_state: PlanState,
@@ -2374,6 +2376,7 @@ mod tests {
             done_at,
             acked_at,
             version: 1,
+            expected_prs: None,
             requires_plan: false,
             plan_state: PlanState::None,
             block: None,

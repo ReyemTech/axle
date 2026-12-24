@@ -36,6 +36,7 @@ type PreviousTaskEdit = (
     sqlx::types::Json<Vec<String>>,
     Option<String>,
     Option<String>,
+    Option<i64>,
 );
 
 pub(super) async fn enqueue_source_lifecycle_in(
@@ -1865,22 +1866,30 @@ impl PostgresStore {
     pub(super) async fn edit_task(&self, req: &EditRequest<'_>) -> StoreResult<Option<Task>> {
         let mut tx = begin(&self.db).await?;
         let previous: Option<PreviousTaskEdit> =
-            sqlx::query_as("SELECT title, body, docs, eligible_host, eligible_harness FROM tasks WHERE id = $1 FOR UPDATE")
+            sqlx::query_as("SELECT title, body, docs, eligible_host, eligible_harness, expected_prs FROM tasks WHERE id = $1 FOR UPDATE")
                 .bind(req.task.as_uuid())
                 .fetch_optional(&mut *tx)
                 .await?;
-        let Some((title, body, sqlx::types::Json(docs), host, harness)) = previous else {
+        let Some((title, body, sqlx::types::Json(docs), host, harness, expected_prs)) = previous
+        else {
             return Ok(None);
         };
         let updated = sqlx::query(concat!(
             "UPDATE tasks
                 SET title = COALESCE($1::text, title), body = COALESCE($2::text, body),
                     docs = COALESCE($7::jsonb, docs),
+                    expected_prs = CASE WHEN $9 THEN $10 ELSE expected_prs END,
                     eligible_host = CASE WHEN $8 THEN NULL ELSE eligible_host END,
                     eligible_harness = CASE WHEN $8 THEN NULL ELSE eligible_harness END,
                     version = version + 1, updated_at = $3
               WHERE id = $4
                 AND status NOT IN ('done', 'cancelled')
+                AND (NOT $9 OR (status <> 'delivering'
+                     AND (delivery_stage IS NULL OR delivery_stage = 'in_pr')
+                     AND NOT EXISTS (SELECT 1 FROM task_stages s WHERE s.task_id = tasks.id
+                     AND s.stage <> 'in_pr')
+                     AND NOT EXISTS (SELECT 1 FROM task_prs p WHERE p.task_id = tasks.id
+                     AND p.state = 'merged')))
                 AND (created_by_agent_id = $5
                      OR (owner_session_id = $6
                          AND status IN ('planning', 'claimed', 'blocked', 'review')))
@@ -1895,6 +1904,8 @@ impl PostgresStore {
         .bind(req.session.as_uuid())
         .bind(req.docs.map(sqlx::types::Json))
         .bind(req.clear_eligibility)
+        .bind(req.expected_prs.is_some())
+        .bind(req.expected_prs.flatten())
         .fetch_optional(&mut *tx)
         .await?
         .as_ref()
@@ -1908,6 +1919,7 @@ impl PostgresStore {
                 body,
                 docs,
                 Eligibility { host, harness },
+                expected_prs,
             ));
             insert_event(&mut tx, &event, req.token).await?;
         }
