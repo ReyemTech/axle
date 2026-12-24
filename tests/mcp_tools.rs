@@ -5782,6 +5782,8 @@ store_matrix!(run_context_returns_a_runs_framed_record, |store: Arc<
         reason: "manual".into(),
         max_runtime_minutes: 10,
         max_retries: 0,
+        require_node: None,
+        require_labels: Vec::new(),
         now,
     })
     .await

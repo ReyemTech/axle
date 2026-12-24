@@ -1,0 +1,13 @@
+# .axle/specs/axl-cb2afce2.toml: fleet run placement by node and labels
+
+[[spec]]
+name = "selector-matches-node"
+run = "cargo nextest run --features pg-tests --test store_work -E 'test(/^store_fleet::a_run_goes_only_to_a_node_its_selector_matches/)'"
+
+[[spec]]
+name = "fleet-page-shows-executor"
+run = "cargo nextest run --test ui -E 'test(/^fleet::the_fleet_page_shows_labels_the_executor_and_whose_rights_scripts_have/)'"
+
+[[spec]]
+name = "selector-form-or-project"
+run = "cargo nextest run --test ui -E 'test(/^fleet::run_on_fleet_takes_the_selector_from_the_form_or_the_project/)'"

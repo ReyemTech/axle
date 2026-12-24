@@ -245,7 +245,7 @@ meanwhile.
 #### Follow-ups on a fleet run's task
 
 When the task is held by the session of a [fleet run](configuration.md#fleets) and an active
-node (online, heartbeating) offers that run's harness signed in, a review, CI or merge-queue follow-up goes to the
+node (online, heartbeating) that the project's `fleet.node` and `fleet.labels` admit offers that run's harness signed in, a review, CI or merge-queue follow-up goes to the
 fleet instead of a subtask, with no button to press and no owner grace (the run's session is
 gone, or about to be):
 

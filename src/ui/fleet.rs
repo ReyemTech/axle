@@ -112,8 +112,13 @@ pub fn board_text(run: &FleetRun) -> String {
 pub fn unclaimed_reason(run: &FleetRun, nodes: &[FleetNode], now: OffsetDateTime) -> String {
     let live: Vec<&FleetNode> = nodes
         .iter()
-        .filter(|n| n.status != NodeStatus::Removed)
+        .filter(|n| n.status != NodeStatus::Removed && run.placeable_on(n))
         .collect();
+    if let Some(selector) = run.selector()
+        && live.is_empty()
+    {
+        return format!("No node matches its selector ({selector})");
+    }
     let harness = harness_name(&run.harness);
     if !live.iter().any(|n| n.online(now)) {
         return "No node is online".to_string();
@@ -174,6 +179,9 @@ pub struct NodeRow {
     /// `macos aarch64`.
     pub platform: String,
     pub draining: bool,
+    pub labels: Vec<String>,
+    /// From the label `executor:<name>`; `local` without one.
+    pub executor: String,
 }
 
 fn node_row(now: OffsetDateTime, n: &FleetNode, busy: usize) -> NodeRow {
@@ -219,6 +227,14 @@ fn node_row(now: OffsetDateTime, n: &FleetNode, busy: usize) -> NodeRow {
             .collect::<Vec<_>>()
             .join(" "),
         draining: n.status == NodeStatus::Draining,
+        labels: n.labels.clone(),
+        executor: n
+            .labels
+            .iter()
+            .find_map(|l| l.strip_prefix("executor:"))
+            .filter(|e| !e.is_empty())
+            .unwrap_or("local")
+            .to_string(),
     }
 }
 
@@ -238,6 +254,10 @@ pub struct RunRow {
     pub queued: Stamp,
     pub ended: Option<Stamp>,
     pub live: bool,
+    /// Where the run may go, in words (`FleetRun::selector`).
+    pub selector: Option<String>,
+    /// Why a queued run waits (the Fleet page only).
+    pub waiting: Option<String>,
 }
 
 fn run_row(now: OffsetDateTime, r: &FleetRun, task_title: String) -> RunRow {
@@ -257,6 +277,8 @@ fn run_row(now: OffsetDateTime, r: &FleetRun, task_title: String) -> RunRow {
         queued: Stamp::new(now, r.queued_at),
         ended: r.ended_at.map(|t| Stamp::new(now, t)),
         live: r.status.is_live(),
+        selector: r.selector(),
+        waiting: None,
     }
 }
 
@@ -373,7 +395,15 @@ async fn render_fleet(
             .filter(|n| n.status != NodeStatus::Removed)
             .map(|n| node_row(now, n, busy(n.id)))
             .collect(),
-        live: run_rows(&mut labels, now, &live).await?,
+        live: {
+            let mut rows = run_rows(&mut labels, now, &live).await?;
+            for (row, run) in rows.iter_mut().zip(&live) {
+                if run.status == RunStatus::Queued {
+                    row.waiting = Some(unclaimed_reason(run, &nodes, now));
+                }
+            }
+            rows
+        },
         recent: run_rows(&mut labels, now, &recent).await?,
         connect,
         node_cli: NODE_CLI_AVAILABLE,
@@ -704,7 +734,8 @@ pub(super) async fn cancel_run(
     Ok(see_other(&back_or(&form.back, &format!("/ui/runs/{id}"))))
 }
 
-/// `POST /ui/runs/{id}/retry`: queues the run's task on the fleet again, on the same harness.
+/// `POST /ui/runs/{id}/retry`: queues the run's task on the fleet again, on the same harness
+/// and selector.
 pub(super) async fn retry_run(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -722,8 +753,13 @@ pub(super) async fn retry_run(
         ));
     }
     let fleet = crate::http::fleet::service(&state);
+    let placement = crate::service::fleet::Placement {
+        node: run.require_node.clone(),
+        labels: run.require_labels.clone(),
+        exact: true,
+    };
     let queued = fleet
-        .request_run(run.task_id, Some(&run.harness), BY_HUMAN)
+        .request_run_placed(run.task_id, Some(&run.harness), placement, BY_HUMAN)
         .await
         .map_err(fleet_error)?;
     Ok(see_other(&back_or(
@@ -751,6 +787,9 @@ pub struct TaskFleetPanel {
     pub verb: &'static str,
     /// Why the button is off, in words.
     pub refusal: Option<String>,
+    /// The project's `fleet.node` and `fleet.labels`, the fields' placeholders.
+    pub node_default: String,
+    pub labels_default: String,
 }
 
 /// The Fleet panel for `task`; `None` when no node is enrolled and the task never ran.
@@ -783,9 +822,9 @@ pub(super) async fn task_panel(
         .get_project(task.project_id)
         .await?
         .is_some_and(|p| crate::shared::links::is_github_key(&p.key));
-    let default = crate::service::settings::effective(&*state.store, Some(task.project_id))
-        .await?
-        .fleet_default_harness();
+    let settings =
+        crate::service::settings::effective(&*state.store, Some(task.project_id)).await?;
+    let default = settings.fleet_default_harness();
     let offered = |h: &str| {
         nodes
             .iter()
@@ -863,6 +902,11 @@ pub(super) async fn task_panel(
             "Run on fleet"
         },
         refusal,
+        node_default: settings.fleet_node().unwrap_or_else(|| "any node".into()),
+        labels_default: match settings.fleet_labels() {
+            l if l.is_empty() => "any labels".into(),
+            l => l.join(", "),
+        },
     }))
 }
 
@@ -870,6 +914,12 @@ pub(super) async fn task_panel(
 pub struct RunForm {
     #[serde(default)]
     harness: String,
+    /// Blank: the project's `fleet.node`.
+    #[serde(default)]
+    node: String,
+    /// Comma or space separated; blank: the project's `fleet.labels`.
+    #[serde(default)]
+    labels: String,
 }
 
 /// `POST /ui/tasks/{id}/fleet`: **Run on fleet**; opens the queued run's page.
@@ -880,9 +930,14 @@ pub(super) async fn run_on_fleet(
 ) -> UiResult<Response> {
     let id: TaskId = id.parse().map_err(|_| UiError::NotFound("No such task."))?;
     let harness = Some(form.harness.trim()).filter(|h| !h.is_empty());
+    let placement = crate::service::fleet::Placement {
+        node: Some(form.node.trim().to_string()).filter(|n| !n.is_empty()),
+        labels: super::settings::split_labels(&form.labels),
+        exact: false,
+    };
     let fleet = crate::http::fleet::service(&state);
     let run = fleet
-        .request_run(id, harness, BY_HUMAN)
+        .request_run_placed(id, harness, placement, BY_HUMAN)
         .await
         .map_err(fleet_error)?;
     Ok(see_other(&format!("/ui/runs/{}", run.id)))
@@ -963,6 +1018,8 @@ mod tests {
             log_tail: None,
             run_token_id: None,
             log_bytes: 0,
+            require_node: None,
+            require_labels: Vec::new(),
         };
         // Online but signed out, and signed in but offline: no node can take it.
         let split = [node("a", true, "needs_login"), node("b", false, "ok")];
@@ -974,6 +1031,14 @@ mod tests {
         assert_eq!(
             unclaimed_reason(&run, &ready, now),
             "Every node that offers it is busy"
+        );
+        let picky = FleetRun {
+            require_labels: vec!["executor:docker".into()],
+            ..run
+        };
+        assert_eq!(
+            unclaimed_reason(&picky, &ready, now),
+            "No node matches its selector (labels executor:docker)"
         );
     }
 

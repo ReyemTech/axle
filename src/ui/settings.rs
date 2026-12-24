@@ -97,8 +97,11 @@ pub struct Field {
     /// editor: one entry per line, monospace, never wrapped, checked as you type), or
     /// `picker-multi` (the searchable picker with chips over `options`; the form posts the
     /// field once per chosen value). A `lines` field with `options` holds `key = Name`
-    /// lines whose keys are those options' values (checked as you type); without, globs.
+    /// lines whose keys are those options' values (checked as you type); with `words`,
+    /// one word per line (fleet labels); otherwise globs.
     pub control: &'static str,
+    /// A `lines` field of single words, checked as such as you type.
+    pub words: bool,
     pub options: Vec<Choice>,
     pub value: String,
     pub min: i64,
@@ -1299,6 +1302,14 @@ pub(super) fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
             }
         }
         Kind::Text { .. } | Kind::Login => v.as_str().unwrap_or_default().to_string(),
+        Kind::NodeName => match v.as_str().unwrap_or_default() {
+            "" => "Any node".into(),
+            n => n.to_string(),
+        },
+        Kind::Labels => match labels_text(v) {
+            t if t.is_empty() => "None".into(),
+            t => t,
+        },
         Kind::Instructions => match v.as_str().map(str::trim).unwrap_or_default() {
             "" => "None".into(),
             t => format!(
@@ -1621,6 +1632,18 @@ fn fields(e: &EffectiveSetting, all: &[Project], custom: &Value) -> Vec<Field> {
             },
             rows: 0,
             ..Field::default()
+        }],
+        Kind::NodeName => vec![Field {
+            name: "value".into(),
+            label: "Value",
+            control: "text",
+            value: v.as_str().unwrap_or_default().to_string(),
+            placeholder: "macmini",
+            ..Field::default()
+        }],
+        Kind::Labels => vec![Field {
+            words: true,
+            ..lines_field("value", "Labels, one per line", "arm64", v)
         }],
         Kind::Instructions => vec![Field {
             name: "value".into(),
@@ -2260,6 +2283,7 @@ fn row(
                 | Kind::LabelPolicy
                 | Kind::PlanningModels
                 | Kind::Schedules
+                | Kind::Labels
         ),
         json: if matches!(
             e.spec.kind,
@@ -2268,6 +2292,7 @@ fn row(
                 | Kind::LabelPolicy
                 | Kind::PlanningModels
                 | Kind::Schedules
+                | Kind::Labels
         ) {
             serde_json::to_string_pretty(&e.value).unwrap_or_default()
         } else {
@@ -2351,6 +2376,8 @@ fn first_field(kind: Kind) -> &'static str {
         | Kind::Choice(_)
         | Kind::Text { .. }
         | Kind::Login
+        | Kind::NodeName
+        | Kind::Labels
         | Kind::Instructions => "value",
         // The empty group is always there, so `s0:name` is always posted.
         Kind::Schedules => "s0:name",
@@ -2383,7 +2410,9 @@ fn form_value(key: &str, kind: Kind, form: &HashMap<String, String>) -> UiResult
             Ok(n) if n.is_finite() => json!(n),
             _ => return Err(UiError::Invalid("Not saved: enter a number.".into())),
         },
-        Kind::Choice(_) | Kind::Login => json!(get("value")),
+        Kind::Choice(_) | Kind::Login | Kind::NodeName => json!(get("value")),
+        Kind::Labels => crate::settings::labels_from_lines(untrimmed(form, key, "value"))
+            .map_err(|why| UiError::Invalid(format!("Not saved: {why}.")))?,
         // A textarea posts its line breaks as CRLF; store them as LF.
         Kind::Text { .. } | Kind::Instructions => json!(get("value").replace("\r\n", "\n")),
         Kind::DefaultView => json!({
@@ -3004,6 +3033,21 @@ pub async fn save_section(
         write(&state, scope, key, Write::Set(value)).await?;
     }
     Ok(Redirect::to(&back(scope, &format!("section-{section}"))).into_response())
+}
+
+/// A `Kind::Labels` value as the comma list its summary shows.
+fn labels_text(v: &Value) -> String {
+    let list: Vec<String> = serde_json::from_value(v.clone()).unwrap_or_default();
+    list.join(", ")
+}
+
+/// Labels typed into Run on fleet as one line, split on commas and spaces.
+pub(crate) fn split_labels(text: &str) -> Vec<String> {
+    text.split([',', ' ', '\n', '\t'])
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 #[cfg(test)]

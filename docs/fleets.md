@@ -133,6 +133,29 @@ repository. A task held by an ended fleet run can offer **Run follow-up** to que
 run on that task. Fleet activity appears in the task's history and raises notices in
 **Needs you**.
 
+## Placement: which node takes a run
+
+A run may carry a selector: a node name, a list of labels, or both. Only a node whose name
+matches and whose labels include every listed label claims it; a run without a selector goes
+to any node that offers its harness. The node reports its labels from `node.toml`
+(`labels = [...]`) on every heartbeat.
+
+- The **Run on fleet** form has optional **Node** and **Labels** fields (labels comma or
+  space separated). Left blank, the project's [`fleet.node` and
+  `fleet.labels`](configuration.md) apply; filled in, the form wins. In Settings,
+  `fleet.labels` is a list editor, one label per line, checked line by line.
+- An automatic follow-up goes to the fleet only when a node matches the project's
+  selector; otherwise it takes the subtask path.
+- A lost run's retry, and **Retry** on a run, keep its selector.
+- A label `executor:<name>` names the node's executor (`local` without one). The Fleet page
+  shows it, and for any executor but `local` warns that the node's scripts run with the
+  rights of the user who runs `axl node`.
+- A queued run that no node matches waits with the reason "No node matches its selector
+  (labels gpu)" on the Fleet page and, after `fleet.unclaimed_alert_minutes`, in Needs you.
+
+During a rolling upgrade a replica still on an older release ignores selectors, so a node
+it serves may claim any run.
+
 ## Run detail page
 
 A run page (`/ui/runs/{id}`) shows the run state and outcome, task, node, harness, attempt,

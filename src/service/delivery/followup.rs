@@ -718,7 +718,7 @@ impl DeliveryService {
     }
 
     /// Automatic follow-ups (fleets phase 2, owner decision Q3): when a fleet run's session
-    /// holds `task` and an active node offers that run's harness, its review, CI and
+    /// holds `task` and an active node its placement admits offers that run's harness, its review, CI and
     /// merge-queue rounds (`wanted` to open, `pending` without a subtask) go to the fleet
     /// instead of a subtask, and are taken out of both lists. While the holding run is live
     /// the rounds wait open (pending triggers); once it ended, each is handed to one
@@ -761,8 +761,13 @@ impl DeliveryService {
         let Some(holder) = crate::service::fleet::holding_run(&*self.store, task).await? else {
             return Ok(());
         };
-        if !crate::service::fleet::harness_offered(&*self.store, &holder.harness, self.clock.now())
-            .await?
+        if !crate::service::fleet::followup_offered(
+            &*self.store,
+            task,
+            &holder.harness,
+            self.clock.now(),
+        )
+        .await?
         {
             return Ok(());
         }

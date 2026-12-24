@@ -10,6 +10,11 @@ use axle::store::{ClaimOffer, FleetRun, HarnessOffer, HeartbeatReport, RunFinish
 /// A node enrolled with a node code that heartbeats now, offering Claude Code (`login`:
 /// `ok` or `needs_login`).
 async fn node(app: &App, name: &str, login: &str) -> FleetNodeId {
+    labelled_node(app, name, login, &[]).await
+}
+
+/// `node`, reporting `labels`.
+async fn labelled_node(app: &App, name: &str, login: &str, labels: &[&str]) -> FleetNodeId {
     let issued = app
         .state
         .enroll
@@ -35,7 +40,7 @@ async fn node(app: &App, name: &str, login: &str) -> FleetNodeId {
                     login: login.into(),
                 }],
                 capacity: 2,
-                labels: Vec::new(),
+                labels: labels.iter().map(|l| l.to_string()).collect(),
                 active: Vec::new(),
                 version: "0.9.0".into(),
                 os: "macos".into(),
@@ -370,4 +375,119 @@ async fn a_run_queued_before_any_node_says_it_waits() {
     let text = app.get("/ui/needs", Some(&cookie)).await.text();
     assert!(text.contains("Fleet run waiting"), "{text}");
     assert!(text.contains("No node is online"), "{text}");
+}
+
+#[tokio::test]
+async fn the_fleet_page_shows_labels_the_executor_and_whose_rights_scripts_have() {
+    let app = app().await;
+    let cookie = app.login().await;
+    labelled_node(&app, "buildbox", "ok", &["arm64", "executor:box"]).await;
+    node(&app, "macmini", "ok").await;
+    let task = github_task(&app, "Build on the box").await;
+    let placement = axle::service::fleet::Placement {
+        node: None,
+        labels: vec!["arm64".into()],
+        exact: false,
+    };
+    axle::http::fleet::service(&app.state)
+        .request_run_placed(task.id, None, placement, "human")
+        .await
+        .unwrap();
+    let page = app.get("/ui/fleet", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let chips = select_texts(&page, "[data-chip=node-label]");
+    assert_eq!(chips, ["arm64", "executor:box"]);
+    let mut executors = select_texts(&page, ".node-executor");
+    executors.sort();
+    assert_eq!(executors, ["Executor box", "Executor local"]);
+    // Only the non-local node carries the sentence.
+    assert_eq!(
+        select_texts(&page, ".node-rights"),
+        ["Its scripts run with the rights of the user who runs axl node."]
+    );
+    assert_eq!(select_texts(&page, ".run-selector"), ["Needs labels arm64"]);
+}
+
+#[tokio::test]
+async fn run_on_fleet_takes_the_selector_from_the_form_or_the_project() {
+    use axle::settings::SettingScope;
+    let app = app().await;
+    let cookie = app.login().await;
+    node(&app, "macmini", "ok").await;
+    let task = github_task(&app, "Needs a GPU").await;
+    axle::service::settings::set(
+        &*app.state.store,
+        app.clock.now(),
+        SettingScope::Project(task.project_id),
+        "fleet.labels",
+        &serde_json::json!(["gpu"]),
+    )
+    .await
+    .unwrap();
+    let page = app
+        .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
+        .await;
+    assert_eq!(page.attrs("#fleet-labels", "placeholder"), ["gpu"]);
+    let csrf = csrf_of(&page);
+    let queue_form = |task: TaskId, fields: &'static [(&'static str, &'static str)]| {
+        let (app, cookie, csrf) = (&app, &cookie, &csrf);
+        async move {
+            let res = app
+                .post_form(
+                    &format!("/ui/tasks/{task}/fleet"),
+                    Some(cookie),
+                    &form(csrf, fields),
+                )
+                .await;
+            assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+            let id = res
+                .location
+                .unwrap()
+                .trim_start_matches("/ui/runs/")
+                .parse()
+                .unwrap();
+            app.state.store.fleet_run(id).await.unwrap().unwrap()
+        }
+    };
+    // No form values: the project's labels.
+    let from_project = queue_form(task.id, &[("harness", "claude-code")]).await;
+    assert_eq!(from_project.require_labels, ["gpu"]);
+    assert_eq!(from_project.require_node, None);
+    // Form values win.
+    let other = github_task(&app, "Runs on the mini").await;
+    let from_form = queue_form(
+        other.id,
+        &[
+            ("harness", "claude-code"),
+            ("node", "macmini"),
+            ("labels", "arm64, executor:docker"),
+        ],
+    )
+    .await;
+    assert_eq!(from_form.require_labels, ["arm64", "executor:docker"]);
+    assert_eq!(from_form.require_node.as_deref(), Some("macmini"));
+    // A bad selector is refused, not queued.
+    let third = github_task(&app, "Bad selector").await;
+    let bad = app
+        .post_form(
+            &format!("/ui/tasks/{}/fleet", third.id),
+            Some(&cookie),
+            &form(&csrf, &[("harness", "claude-code"), ("node", "mac;mini x")]),
+        )
+        .await;
+    assert_ne!(bad.status, StatusCode::SEE_OTHER, "{}", bad.body);
+
+    // No node carries gpu: the waiting reason names the selector.
+    let page = app.get("/ui/fleet", Some(&cookie)).await;
+    let waiting = select_texts(&page, ".run-waiting");
+    assert!(
+        waiting.contains(&"Waiting because: No node matches its selector (labels gpu)".to_string()),
+        "{waiting:?}"
+    );
+    app.clock.advance(time::Duration::minutes(15));
+    let needs = app.get("/ui/needs", Some(&cookie)).await.text();
+    assert!(
+        needs.contains("No node matches its selector (labels gpu)"),
+        "{needs}"
+    );
 }

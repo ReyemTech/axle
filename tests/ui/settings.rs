@@ -55,7 +55,7 @@ async fn every_key_sits_in_one_of_ten_sections() {
         titles,
         [
             "Interface 5",
-            "Work and wake-ups 20",
+            "Work and wake-ups 22",
             "Autonomy 8",
             "Review 11",
             "Delivery 18",
@@ -1926,6 +1926,50 @@ async fn planning_model_edits_as_harness_lines() {
     assert_eq!(
         select_texts(&page, &format!("{r} .setting-reported li")),
         ["codex on studio: gpt-6.3-astra (default), gpt-6.2-sol"]
+    );
+}
+
+/// Fleet labels are a list editor of one word per line: a save trims, drops blanks and
+/// repeats, and a line with a space is refused by its line.
+#[tokio::test]
+async fn fleet_labels_edit_as_lines() {
+    const KEY: &str = "fleet.labels";
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let r = row(KEY);
+    let page = app.get("/ui/settings?scope=user", Some(&cookie)).await;
+    let labels = format!("{r} textarea.list-editor[name='{KEY}:value']");
+    assert_eq!(page.attrs(&labels, "data-list-words"), [""]);
+    assert!(page.attrs(&labels, "data-list-keys").is_empty());
+    let field = format!("{KEY}:value");
+    let save = |text: &'static str| {
+        form(
+            &csrf,
+            &[("scope", "user"), ("key", KEY), (field.as_str(), text)],
+        )
+    };
+    let (status, _, html) = hx_post(
+        &app,
+        &cookie,
+        "/ui/settings/set",
+        save(" arm64\r\n\r\nexecutor:docker\narm64\n"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert_eq!(
+        stored(&app, SettingScope::User, KEY).await,
+        Some(json!(["arm64", "executor:docker"]))
+    );
+    let page = app.get("/ui/settings?scope=user", Some(&cookie)).await;
+    assert_eq!(raw_text(&page, &labels)[0].trim(), "arm64\nexecutor:docker");
+    let (_, headers, _) =
+        hx_post(&app, &cookie, "/ui/settings/set", save("gpu\n\ntwo words")).await;
+    let trigger = headers["hx-trigger"].to_str().unwrap();
+    assert!(trigger.contains("Fleet labels line 3:"), "{trigger}");
+    assert_eq!(
+        stored(&app, SettingScope::User, KEY).await,
+        Some(json!(["arm64", "executor:docker"]))
     );
 }
 

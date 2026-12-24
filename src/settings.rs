@@ -147,6 +147,10 @@ pub enum Kind {
     /// Agent instructions (`service::context`): free text like `Text`, capped at
     /// `context::MAX_LAYER` UTF-8 bytes, since that is what the hook budget counts.
     Instructions,
+    /// A fleet node's name, or blank for any node: one word, at most 100 characters.
+    NodeName,
+    /// A list of fleet node labels (`["arm64", "executor:docker"]`), each one word.
+    Labels,
 }
 
 /// One registered key.
@@ -215,6 +219,8 @@ impl KeySpec {
             Kind::LabelPolicy => label_policy(v),
             Kind::PlanningModels => planning_models(v),
             Kind::Instructions => instructions(v),
+            Kind::NodeName => node_name(v),
+            Kind::Labels => labels(v),
         }
     }
 }
@@ -330,7 +336,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 76] = [
+pub static KEYS: [KeySpec; 78] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -1284,6 +1290,30 @@ pub static KEYS: [KeySpec; 76] = [
         default: || json!("claude-code"),
     },
     KeySpec {
+        key: "fleet.node",
+        label: "Fleet node",
+        help: "The node Run on fleet places this project's runs on. Blank: any node. A name \
+               typed into Run on fleet wins.",
+        kind: Kind::NodeName,
+        per_project: true,
+        enforced: true,
+        gated: false,
+        from_file: true,
+        default: || json!(""),
+    },
+    KeySpec {
+        key: "fleet.labels",
+        label: "Fleet labels",
+        help: "Labels a node must carry to run this project's runs, such as arm64 or \
+               executor:docker. Empty: any node. Labels typed into Run on fleet win.",
+        kind: Kind::Labels,
+        per_project: true,
+        enforced: true,
+        gated: false,
+        from_file: true,
+        default: || json!([]),
+    },
+    KeySpec {
         key: "fleet.max_runtime_minutes",
         label: "Fleet run time limit",
         help: "Minutes a fleet run may take before Axle stops it as timed out.",
@@ -2117,6 +2147,22 @@ pub fn label_policy_from_lines(mode: &str, names: &str) -> Result<Value, String>
     Ok(json!({"mode": mode, "names": out}))
 }
 
+/// `fleet.labels` from the Settings editor: one label per line. A line that is not one
+/// word is an error naming the line, counted from 1 with blank lines included; blanks and
+/// repeats are dropped.
+pub fn labels_from_lines(text: &str) -> Result<Value, String> {
+    let mut out: Vec<&str> = Vec::new();
+    for (at, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        fleet_word(line).map_err(|why| format!("Fleet labels line {}: {why}", at + 1))?;
+        out.push(line);
+    }
+    labels(&json!(out))
+}
+
 fn text(v: &Value, max: usize) -> Result<Value, String> {
     let s = v.as_str().map(str::trim).unwrap_or_default();
     if s.is_empty() {
@@ -2159,6 +2205,52 @@ fn login(v: &Value) -> Result<Value, String> {
     } else {
         Err("must be a GitHub login: letters, digits and -, optionally ending in [bot]".into())
     }
+}
+
+/// One fleet word (a node name or a label): at most 100 characters, no spaces or commas.
+fn fleet_word(s: &str) -> Result<(), String> {
+    if s.chars().count() > 100 {
+        return Err("must be at most 100 characters".into());
+    }
+    if s.chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == ',')
+    {
+        return Err(format!("{s:?} must be one word, without spaces or commas"));
+    }
+    Ok(())
+}
+
+fn node_name(v: &Value) -> Result<Value, String> {
+    let s = v
+        .as_str()
+        .ok_or_else(|| "must be a node name".to_string())?
+        .trim();
+    fleet_word(s)?;
+    Ok(json!(s))
+}
+
+fn labels(v: &Value) -> Result<Value, String> {
+    let list = v
+        .as_array()
+        .ok_or_else(|| "must be a list of labels".to_string())?;
+    let mut out: Vec<String> = Vec::new();
+    for item in list {
+        let s = item
+            .as_str()
+            .ok_or_else(|| "each label must be text".to_string())?
+            .trim();
+        if s.is_empty() {
+            return Err("a label must not be empty".into());
+        }
+        fleet_word(s)?;
+        if !out.iter().any(|o| o == s) {
+            out.push(s.to_string());
+        }
+    }
+    if out.len() > 32 {
+        return Err("must hold at most 32 labels".into());
+    }
+    Ok(json!(out))
 }
 
 /// `HH:MM` (24-hour) as minutes after midnight.
@@ -2781,6 +2873,19 @@ impl Effective {
             .as_str()
             .unwrap_or("claude-code")
             .to_string()
+    }
+
+    /// `fleet.node`; `None` when blank.
+    pub fn fleet_node(&self) -> Option<String> {
+        self.value("fleet.node")
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
+    /// `fleet.labels`.
+    pub fn fleet_labels(&self) -> Vec<String> {
+        serde_json::from_value(self.value("fleet.labels")).unwrap_or_default()
     }
 
     /// `fleet.max_runtime_minutes`.
@@ -4916,7 +5021,7 @@ mod tests {
         let gated = KEYS.iter().filter(|s| s.gated).count();
         let never = KEYS.iter().filter(|s| !s.from_file).count();
         let plain = KEYS.iter().filter(|s| s.from_file && !s.gated).count();
-        assert_eq!((gated, never, plain), (33, 8, 35));
+        assert_eq!((gated, never, plain), (33, 8, 37));
         assert!(KEYS.iter().all(|s| s.from_file || !s.gated));
         for key in [
             "delivery.auto_merge_paused",

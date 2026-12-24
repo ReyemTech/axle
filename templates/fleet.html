@@ -30,6 +30,12 @@
       {% for h in n.harnesses %}<span class="node-harness">{{ h.name }} <span class="mono muted">{{ h.version }}</span> {% if h.signed_in %}{% call ui::chip("fleet-ok", "Signed in") %}{% endcall %}{% else %}{% call ui::chip("fleet-warn", "Needs sign-in", "Sign in to this harness on the node; until then it runs nothing with it") %}{% endcall %}{% endif %}</span>{% endfor %}
       {% if n.harnesses.is_empty() %}<span class="muted">No harness reported yet</span>{% endif %}
     </div>
+    <div class="fleet-node-meta node-placement">
+      <span class="node-executor">Executor <span class="mono">{{ n.executor }}</span></span>
+      {% for l in n.labels %}{% call ui::chip_quiet("node-label", l, "Node label: a run's selector may require it") %}{% endcall %}{% endfor %}
+      {% if n.labels.is_empty() %}<span class="muted">No labels</span>{% endif %}
+    </div>
+    {% if n.executor != "local" %}<p class="hint node-rights">Its scripts run with the rights of the user who runs <code>axl node</code>.</p>{% endif %}
     <div class="fleet-node-meta muted">
       <span>{{ n.profile }}</span>
       <span>Last heartbeat {% if let Some(s) = n.last_seen %}<time datetime="{{ s.iso }}" title="{{ s.text }}">{{ s.ago }}</time>{% else %}never{% endif %}</span>
