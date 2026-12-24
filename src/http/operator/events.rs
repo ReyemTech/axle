@@ -1,6 +1,6 @@
 //! `GET /v1/operator/events` (`docs/operator-api.md`, "Events"): the scope's public events
 //! (`axle.event/1`, ids and states only) as server-sent events, each with `id:` = its outbox
-//! sequence.
+//! sequence (for a row that committed late on Postgres, the highest one sent before it).
 //!
 //! Every event is read from the outbox, never taken from the broadcast: the bus only wakes
 //! the stream, which then reads the rows after its cursor. So a replay and the live part are
@@ -227,9 +227,11 @@ impl Tail {
                 };
                 let id = event_id(&self.scope.id, row.seq);
                 if let Some(body) = public_json(&event, project, &key, &id, row.created_at) {
+                    // The highest `seq` read, never lower: a late row's own would move a
+                    // client's `Last-Event-ID` back and replay what it had.
                     self.pending.push_back(
                         SseEvent::default()
-                            .id(row.seq.to_string())
+                            .id(self.cursor.to_string())
                             .data(body.to_string()),
                     );
                 }

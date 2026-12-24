@@ -115,9 +115,10 @@ project's: the same `axle.event/1` payloads an [event sink](extensions.md#event-
 [the HTTP API](http-api.md#public-events-axleevent1)). Ids and states only: never a title,
 body, prompt, agent or session. Events are hints: on one, re-read what it names.
 
-- Each event is a plain SSE `message` whose `id:` is its outbox sequence (a number). Events
-  come in that order, except that on PostgreSQL a write that committed late can follow a
-  higher id; drop a repeat by the payload's `id` (`evt_…`).
+- Each event is a plain SSE `message` whose `id:` is its outbox sequence (a number), and
+  ids never go down. On PostgreSQL a write that committed late, after a higher one was
+  sent, comes with the highest id sent before it; the payload's own `id` (`evt_…`) is
+  unique per event.
 - **Resume.** Reconnect with `Last-Event-ID: <the last id you read>` (a browser's
   `EventSource` does this itself). The stream first sends every event after it, in order,
   then the live ones, with none repeated or skipped between the two.
