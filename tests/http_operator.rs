@@ -1396,6 +1396,28 @@ async fn a_revoked_token_ends_its_stream() {
 }
 
 #[tokio::test]
+async fn a_revoke_ends_a_replay_still_being_read() {
+    let app = app_with(|c| c.operator_stream_recheck = std::time::Duration::from_millis(100)).await;
+    let infra = app.agent(INFRA, "mac").await.agent.project_id.unwrap();
+    let device = app.paired("pixel").await;
+    app.task_changed(infra).await;
+    let from = app.state.store.outbox_high_watermark().await.unwrap();
+    for _ in 0..5 {
+        app.task_changed(infra).await;
+    }
+    let (_, mut frames) = app.events(&device, Some(&from.to_string())).await;
+    assert!(next_frame(&mut frames).await.is_some(), "the replay starts");
+    let id = app.token_id(&device).await.parse().unwrap();
+    app.state.auth.revoke(id).await.unwrap();
+    // A slow reader: the recheck falls due before the rest of the replay is sent.
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert!(
+        ended(&mut frames).await,
+        "no replayed event outlives the revoke"
+    );
+}
+
+#[tokio::test]
 async fn only_an_operator_token_opens_the_stream() {
     let app = app().await;
     let (_, agent) = app.state.auth.create("laptop").await.unwrap();

@@ -57,23 +57,24 @@ pub(super) async fn events(
     state.bus.wait_relay_ready().await;
     // Before the start position is read: a row committed after it wakes this stream.
     let rx = state.bus.subscribe();
-    let store = &state.store;
+    // From now: the newest row, and the rows already visible within [`LOOKBACK`] of it, so
+    // a lower `seq` that commits late is still sent (as the relay starts).
     let newest = || async {
-        store
-            .outbox_high_watermark()
+        let start = state
+            .store
+            .outbox_start_cursor(LOOKBACK)
             .await
-            .map_err(ApiError::internal)
+            .map_err(ApiError::internal)?;
+        let high = start.high_watermark;
+        Ok::<_, ApiError>((high - LOOKBACK, high, start.recent.into_iter().collect()))
     };
-    let (floor, reset) = match last {
+    let ((floor, cursor, seen), reset) = match last {
         None => (newest().await?, false),
         Some(raw) => match raw.parse::<i64>() {
-            Ok(n) if n > 0 && kept(&state, n).await? => (n, false),
+            Ok(n) if n > 0 && kept(&state, n).await? => ((n, n, HashSet::new()), false),
             _ => (newest().await?, true),
         },
     };
-    let mut recheck = tokio::time::interval(state.config.operator_stream_recheck);
-    recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    recheck.reset();
     let mut pending = VecDeque::new();
     if reset {
         pending.push_back(SseEvent::default().event(RESET).data("{}"));
@@ -83,10 +84,11 @@ pub(super) async fn events(
         scope,
         presented,
         rx,
-        recheck,
+        every: state.config.operator_stream_recheck,
+        checked: tokio::time::Instant::now(),
         floor,
-        cursor: floor,
-        seen: HashSet::new(),
+        cursor,
+        seen,
         keys: HashMap::new(),
         pending,
         // The replay: everything after the start position, before waiting.
@@ -115,8 +117,11 @@ struct Tail {
     scope: GrantedScope,
     presented: String,
     rx: tokio::sync::broadcast::Receiver<Event>,
-    recheck: tokio::time::Interval,
-    /// Nothing at or before it is sent: the start position.
+    /// How often the token is verified again, and when it last was.
+    every: std::time::Duration,
+    checked: tokio::time::Instant,
+    /// Nothing at or before it is sent: `Last-Event-ID`, or [`LOOKBACK`] before the
+    /// newest row (the rows in between that were already visible are in `seen`).
     floor: i64,
     /// The highest `seq` read.
     cursor: i64,
@@ -134,14 +139,29 @@ impl Tail {
     /// error: the client reconnects with its last id).
     async fn next(&mut self) -> Option<SseEvent> {
         loop {
+            // Due before any event, so a replay or a slow reader never outlasts a revoke.
+            let due = self.checked + self.every;
+            if tokio::time::Instant::now() >= due {
+                if !self.still_live().await {
+                    return None;
+                }
+                self.checked = tokio::time::Instant::now();
+                // Also a safety net for a wake-up that never came.
+                self.read = true;
+                continue;
+            }
             if let Some(event) = self.pending.pop_front() {
                 return Some(event);
             }
             if self.read {
                 self.read = false;
-                if let Err(e) = self.read_outbox().await {
-                    eprintln!("axl: operator event stream: {e}");
-                    return None;
+                match self.read_outbox().await {
+                    // A full page: read on once it is sent.
+                    Ok(more) => self.read = more,
+                    Err(e) => {
+                        eprintln!("axl: operator event stream: {e}");
+                        return None;
+                    }
                 }
                 continue;
             }
@@ -150,13 +170,7 @@ impl Tail {
                     Ok(_) | Err(RecvError::Lagged(_)) => self.read = true,
                     Err(RecvError::Closed) => return None,
                 },
-                _ = self.recheck.tick() => {
-                    if !self.still_live().await {
-                        return None;
-                    }
-                    // Also a safety net for a wake-up that never came.
-                    self.read = true;
-                }
+                () = tokio::time::sleep_until(due) => {}
                 () = self.state.shutdown.wait() => return None,
             }
         }
@@ -179,9 +193,10 @@ impl Tail {
         }
     }
 
-    /// Queues every public row after the cursor (and late rows within [`LOOKBACK`] of it).
-    async fn read_outbox(&mut self) -> crate::store::StoreResult<()> {
-        loop {
+    /// Queues one page of public rows after the cursor (and late rows within [`LOOKBACK`]
+    /// of it); `true` when more may follow. One page at a time keeps the queue bounded.
+    async fn read_outbox(&mut self) -> crate::store::StoreResult<bool> {
+        {
             let after = self.floor.max(self.cursor - LOOKBACK);
             let rows = self.state.store.relay_outbox_since(after, PAGE).await?;
             let full = rows.len() >= PAGE as usize;
@@ -213,9 +228,7 @@ impl Tail {
             let low = self.cursor - LOOKBACK;
             self.seen.retain(|seq| *seq >= low);
             // A full page of rows already seen is the lookback, not a backlog.
-            if !(full && fresh) {
-                return Ok(());
-            }
+            Ok(full && fresh)
         }
     }
 
