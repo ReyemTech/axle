@@ -26,7 +26,8 @@ struct App {
     state: AppState,
     clock: Arc<TestClock>,
     router: Router,
-    pool: sqlx::SqlitePool,
+    /// The in-memory SQLite app's pool; `None` on Postgres.
+    pool: Option<sqlx::SqlitePool>,
 }
 
 async fn app() -> App {
@@ -44,9 +45,19 @@ async fn app_with(tune: impl FnOnce(&mut ServerConfig)) -> App {
         .await
         .unwrap();
     let store = Arc::new(SqliteStore::from_pool(pool.clone()).await.unwrap());
+    serve(store, Some(pool), "sqlite::memory:", tune)
+}
+
+/// An app (one replica) on `store`.
+fn serve(
+    store: Arc<dyn axle::store::Store>,
+    pool: Option<sqlx::SqlitePool>,
+    url: &str,
+    tune: impl FnOnce(&mut ServerConfig),
+) -> App {
     let clock = Arc::new(TestClock::new(datetime!(2026-12-23 12:00 UTC)));
     let mut config = ServerConfig::from_lookup(|k| match k {
-        "DATABASE_URL" => Some("sqlite::memory:".into()),
+        "DATABASE_URL" => Some(url.into()),
         _ => None,
     })
     .unwrap();
@@ -356,7 +367,7 @@ impl App {
     async fn scalar(&self, sql: &'static str, id: &str) -> Option<String> {
         sqlx::query_scalar(sql)
             .bind(id)
-            .fetch_one(&self.pool)
+            .fetch_one(self.pool.as_ref().expect("a SQLite app"))
             .await
             .unwrap()
     }
@@ -1303,28 +1314,66 @@ fn is_task(frame: &Frame, task: TaskId) -> bool {
         && frame.data["data"]["task"] == short_id(task)
 }
 
-#[tokio::test]
-async fn a_live_event_arrives_with_its_outbox_seq() {
-    let app = app().await;
-    let infra = app.agent(INFRA, "mac").await.agent.project_id.unwrap();
-    let viewer = app.operator("viewer", OperatorRole::Teammate).await;
-    let (status, mut frames) = app.events(&viewer, None).await;
-    assert_eq!(status, StatusCode::OK);
-    let task = app.task_changed(infra).await;
-    let frame = next_frame(&mut frames).await.expect("the live event");
-    assert!(is_task(&frame, task), "{frame:?}");
-    let seq = app.state.store.outbox_high_watermark().await.unwrap();
-    assert_eq!(frame.id, Some(seq), "its id is the outbox sequence");
-    // Ids and states only: the payload names no title, body or agent.
-    assert_eq!(
-        frame.data["data"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .collect::<Vec<_>>(),
-        ["kind", "status", "task"]
-    );
+/// `stream_matrix!(name, tune, |app: App| async move { … })`: `name::sqlite` on the in-memory
+/// app and, with `pg-tests`, `name::postgres` on a fresh Postgres schema.
+macro_rules! stream_matrix {
+    ($name:ident, $tune:expr, $body:expr) => {
+        mod $name {
+            use super::*;
+
+            #[tokio::test]
+            async fn sqlite() {
+                ($body)(app_with($tune).await).await;
+            }
+
+            #[cfg(feature = "pg-tests")]
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn postgres() {
+                let (store, schema) = crate::common::pg_store().await;
+                let app = serve(store, None, PG_URL, $tune);
+                let outcome = crate::common::catch_body(($body)(app)).await;
+                schema.drop().await;
+                crate::common::resume(outcome);
+            }
+        }
+    };
 }
+
+#[cfg(feature = "pg-tests")]
+const PG_URL: &str = "postgres://localhost/axle-test";
+
+/// No change to the default config.
+fn untuned(_: &mut ServerConfig) {}
+
+/// A token recheck every 100 ms.
+fn fast_recheck(c: &mut ServerConfig) {
+    c.operator_stream_recheck = std::time::Duration::from_millis(100);
+}
+
+stream_matrix!(
+    a_live_event_arrives_with_its_outbox_seq,
+    untuned,
+    |app: App| async move {
+        let infra = app.agent(INFRA, "mac").await.agent.project_id.unwrap();
+        let viewer = app.operator("viewer", OperatorRole::Teammate).await;
+        let (status, mut frames) = app.events(&viewer, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let task = app.task_changed(infra).await;
+        let frame = next_frame(&mut frames).await.expect("the live event");
+        assert!(is_task(&frame, task), "{frame:?}");
+        let seq = app.state.store.outbox_high_watermark().await.unwrap();
+        assert_eq!(frame.id, Some(seq), "its id is the outbox sequence");
+        // Ids and states only: the payload names no title, body or agent.
+        assert_eq!(
+            frame.data["data"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            ["kind", "status", "task"]
+        );
+    }
+);
 
 #[tokio::test]
 async fn an_adopted_project_streams_under_its_new_key() {
@@ -1369,82 +1418,88 @@ async fn an_adopted_project_streams_under_its_new_key() {
     assert!(is_task(&frame, task), "the new key: {frame:?}");
 }
 
-#[tokio::test]
-async fn event_stream_resumes_after_last_event_id() {
-    let app = app().await;
-    let infra = app.agent(INFRA, "mac").await.agent.project_id.unwrap();
-    let device = app.paired("pixel").await;
-    let (_, mut frames) = app.events(&device, None).await;
-    let first = app.task_changed(infra).await;
-    let seen = next_frame(&mut frames).await.unwrap();
-    assert!(is_task(&seen, first), "{seen:?}");
-    let last = seen.id.unwrap();
-    drop(frames);
+stream_matrix!(
+    event_stream_resumes_after_last_event_id,
+    untuned,
+    |app: App| async move {
+        let infra = app.agent(INFRA, "mac").await.agent.project_id.unwrap();
+        let device = app.paired("pixel").await;
+        let (_, mut frames) = app.events(&device, None).await;
+        let first = app.task_changed(infra).await;
+        let seen = next_frame(&mut frames).await.unwrap();
+        assert!(is_task(&seen, first), "{seen:?}");
+        let last = seen.id.unwrap();
+        drop(frames);
 
-    // Two task changes while it was away.
-    let (a, b) = (app.task_changed(infra).await, app.task_changed(infra).await);
-    let (status, mut frames) = app.events(&device, Some(&last.to_string())).await;
-    assert_eq!(status, StatusCode::OK);
-    let one = next_frame(&mut frames).await.unwrap();
-    let two = next_frame(&mut frames).await.unwrap();
-    assert!(is_task(&one, a), "{one:?}");
-    assert!(is_task(&two, b), "{two:?}");
-    assert!(last < one.id.unwrap() && one.id < two.id, "in order");
-    // Then live ones, with nothing repeated in between.
-    let live = app.task_changed(infra).await;
-    let three = next_frame(&mut frames).await.unwrap();
-    assert!(is_task(&three, live), "{three:?}");
-    assert!(three.id > two.id);
-}
+        // Two task changes while it was away.
+        let (a, b) = (app.task_changed(infra).await, app.task_changed(infra).await);
+        let (status, mut frames) = app.events(&device, Some(&last.to_string())).await;
+        assert_eq!(status, StatusCode::OK);
+        let one = next_frame(&mut frames).await.unwrap();
+        let two = next_frame(&mut frames).await.unwrap();
+        assert!(is_task(&one, a), "{one:?}");
+        assert!(is_task(&two, b), "{two:?}");
+        assert!(last < one.id.unwrap() && one.id < two.id, "in order");
+        // Then live ones, with nothing repeated in between.
+        let live = app.task_changed(infra).await;
+        let three = next_frame(&mut frames).await.unwrap();
+        assert!(is_task(&three, live), "{three:?}");
+        assert!(three.id > two.id);
+    }
+);
 
-#[tokio::test]
-async fn a_pruned_event_id_gets_one_reset_then_live() {
-    let app = app().await;
-    let infra = app.agent(INFRA, "mac").await.agent.project_id.unwrap();
-    let device = app.paired("pixel").await;
-    app.task_changed(infra).await;
-    let gone = app.state.store.outbox_high_watermark().await.unwrap();
-    let pruned = app
-        .state
-        .store
-        .prune_outbox(app.clock.now() + Duration::seconds(1), 1000)
-        .await
-        .unwrap();
-    assert!(pruned > 0);
+stream_matrix!(
+    a_pruned_event_id_gets_one_reset_then_live,
+    untuned,
+    |app: App| async move {
+        let infra = app.agent(INFRA, "mac").await.agent.project_id.unwrap();
+        let device = app.paired("pixel").await;
+        app.task_changed(infra).await;
+        let gone = app.state.store.outbox_high_watermark().await.unwrap();
+        let pruned = app
+            .state
+            .store
+            .prune_outbox(app.clock.now() + Duration::seconds(1), 1000)
+            .await
+            .unwrap();
+        assert!(pruned > 0);
 
-    for last in [gone.to_string(), "not-a-number".into()] {
-        let (_, mut frames) = app.events(&device, Some(&last)).await;
-        let reset = next_frame(&mut frames).await.expect("a reset");
-        assert_eq!(reset.name.as_deref(), Some("reset"), "{reset:?}");
-        let newest = app.state.store.outbox_high_watermark().await.unwrap();
-        // A reconnect resumes from it; none while the outbox is empty.
-        assert_eq!(reset.id, (newest > 0).then_some(newest));
-        let task = app.task_changed(infra).await;
-        let live = next_frame(&mut frames).await.expect("then live");
+        for last in [gone.to_string(), "not-a-number".into()] {
+            let (_, mut frames) = app.events(&device, Some(&last)).await;
+            let reset = next_frame(&mut frames).await.expect("a reset");
+            assert_eq!(reset.name.as_deref(), Some("reset"), "{reset:?}");
+            let newest = app.state.store.outbox_high_watermark().await.unwrap();
+            // A reconnect resumes from it; none while the outbox is empty.
+            assert_eq!(reset.id, (newest > 0).then_some(newest));
+            let task = app.task_changed(infra).await;
+            let live = next_frame(&mut frames).await.expect("then live");
+            assert!(
+                is_task(&live, task),
+                "exactly one reset, then live: {live:?}"
+            );
+        }
+    }
+);
+
+stream_matrix!(
+    a_revoked_token_ends_its_stream,
+    fast_recheck,
+    |app: App| async move {
+        let device = app.paired("pixel").await;
+        let (status, mut frames) = app.events(&device, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let id = app.token_id(&device).await.parse().unwrap();
+        app.state.auth.revoke(id).await.unwrap();
         assert!(
-            is_task(&live, task),
-            "exactly one reset, then live: {live:?}"
+            ended(&mut frames).await,
+            "the stream ends at the next recheck"
         );
     }
-}
-
-#[tokio::test]
-async fn a_revoked_token_ends_its_stream() {
-    let app = app_with(|c| c.operator_stream_recheck = std::time::Duration::from_millis(100)).await;
-    let device = app.paired("pixel").await;
-    let (status, mut frames) = app.events(&device, None).await;
-    assert_eq!(status, StatusCode::OK);
-    let id = app.token_id(&device).await.parse().unwrap();
-    app.state.auth.revoke(id).await.unwrap();
-    assert!(
-        ended(&mut frames).await,
-        "the stream ends at the next recheck"
-    );
-}
+);
 
 #[tokio::test]
 async fn a_revoke_ends_a_replay_still_being_read() {
-    let app = app_with(|c| c.operator_stream_recheck = std::time::Duration::from_millis(100)).await;
+    let app = app_with(fast_recheck).await;
     let infra = app.agent(INFRA, "mac").await.agent.project_id.unwrap();
     let device = app.paired("pixel").await;
     app.task_changed(infra).await;
@@ -1475,4 +1530,164 @@ async fn only_an_operator_token_opens_the_stream() {
     assert_eq!(body["error"], "wrong_token_kind");
     let (status, _) = app.call("GET", "/v1/operator/events", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// A second replica: its own store (pools, `LISTEN` connection) on the same schema.
+#[cfg(feature = "pg-tests")]
+async fn replica(schema: &crate::common::pg::TestSchema) -> App {
+    let admin = schema.admin_pool().await;
+    let runtime = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(8)
+        .connect_with(schema.options_as(crate::common::APP_ROLE))
+        .await
+        .unwrap();
+    let store = axle::store::postgres::PostgresStore::from_pools(&admin, runtime)
+        .await
+        .unwrap();
+    admin.close().await;
+    serve(Arc::new(store), None, PG_URL, untuned)
+}
+
+/// Runs `body` on a fresh Postgres schema and drops it afterwards, panic or not.
+#[cfg(feature = "pg-tests")]
+async fn on_pg<F, Fut>(body: F)
+where
+    F: FnOnce(App, Arc<crate::common::pg::TestSchema>) -> Fut,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let (store, schema) = crate::common::pg_store().await;
+    let schema = Arc::new(schema);
+    let app = serve(store, None, PG_URL, untuned);
+    let outcome = crate::common::catch_body(body(app, schema.clone())).await;
+    let Ok(schema) = Arc::try_unwrap(schema) else {
+        panic!("the body kept the schema");
+    };
+    schema.drop().await;
+    crate::common::resume(outcome);
+}
+
+/// A row written through one replica reaches a stream open on another, woken by the
+/// `LISTEN/NOTIFY` relay.
+#[cfg(feature = "pg-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_on_one_replica_gets_another_replicas_rows() {
+    on_pg(|a, schema| async move {
+        let b = replica(&schema).await;
+        let infra = a.agent(INFRA, "mac").await.agent.project_id.unwrap();
+        let device = a.paired("pixel").await;
+        let (status, mut frames) = b.events(&device, None).await;
+        assert_eq!(status, StatusCode::OK);
+        // Drive the stream past its initial outbox read, so only the relay can bring A's row.
+        assert!(
+            next_frame(&mut frames).await.is_none(),
+            "nothing written yet"
+        );
+        let task = a.task_changed(infra).await;
+        let frame = next_frame(&mut frames)
+            .await
+            .expect("the other replica's row");
+        assert!(is_task(&frame, task), "{frame:?}");
+        let seq = a.state.store.outbox_high_watermark().await.unwrap();
+        assert_eq!(frame.id, Some(seq));
+    })
+    .await;
+}
+
+/// Inserts, in `tx`, a copy of outbox row `seq` (a valid event) and returns the copy's seq.
+#[cfg(feature = "pg-tests")]
+async fn copy_row(tx: &mut sqlx::PgConnection, seq: i64) -> i64 {
+    sqlx::query_scalar(
+        "INSERT INTO outbox (kind, project_id, payload, created_at, published_at)
+         SELECT kind, project_id, payload, created_at, published_at FROM outbox WHERE seq = $1
+         RETURNING seq",
+    )
+    .bind(seq)
+    .fetch_one(tx)
+    .await
+    .unwrap()
+}
+
+/// The documented limit (`docs/operator-api.md`, "Events"): on Postgres a row that commits
+/// with a seq below a disconnected client's `Last-Event-ID` is not replayed on resume. The
+/// id is one number and the server keeps nothing per client, so replaying below it would
+/// resend rows the client already had. The writer here skips the outbox's per-scope commit
+/// lock; axl's own writes take it (next test), so they never commit out of order.
+#[cfg(feature = "pg-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_commit_below_last_event_id_is_not_replayed() {
+    on_pg(|app, schema| async move {
+        let infra = app.agent(INFRA, "mac").await.agent.project_id.unwrap();
+        let device = app.paired("pixel").await;
+        let template = app.task_changed(infra).await;
+        let from = app.state.store.outbox_high_watermark().await.unwrap();
+        let raw = schema.pool().await;
+        let mut tx = raw.begin().await.unwrap();
+        let late = copy_row(&mut tx, from).await;
+
+        let (_, mut frames) = app.events(&device, None).await;
+        let after = app.task_changed(infra).await;
+        let seen = next_frame(&mut frames).await.unwrap();
+        assert!(is_task(&seen, after), "{seen:?}");
+        let last = seen.id.unwrap();
+        assert!(late < last, "the late row's seq is below the client's id");
+        drop(frames);
+        tx.commit().await.unwrap();
+
+        let (_, mut frames) = app.events(&device, Some(&last.to_string())).await;
+        let live = app.task_changed(infra).await;
+        let next = next_frame(&mut frames).await.unwrap();
+        assert!(!is_task(&next, template), "the late row is not replayed");
+        assert!(is_task(&next, live), "{next:?}");
+        raw.close().await;
+    })
+    .await;
+}
+
+/// Why the limit above needs a writer outside the store: an outbox write waits for the
+/// scope's commit lock, so it gets a higher seq and commits after the row holding it.
+#[cfg(feature = "pg-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn outbox_writes_commit_in_seq_order() {
+    on_pg(|app, schema| async move {
+        let infra = app.agent(INFRA, "mac").await.agent.project_id.unwrap();
+        app.task_changed(infra).await;
+        let from = app.state.store.outbox_high_watermark().await.unwrap();
+        let raw = schema.pool().await;
+        let mut tx = raw.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended(axl_current_scope()::text, 0))")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let held = copy_row(&mut tx, from).await;
+
+        let state = app.state.clone();
+        let mut write = tokio::spawn(async move {
+            state
+                .bus
+                .publish(Event::TaskChanged {
+                    id: TaskId::new(),
+                    project_id: infra,
+                    status: TaskStatus::Open,
+                    kind: TaskEventKind::Created,
+                    audience: None,
+                })
+                .await
+                .unwrap();
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut write)
+                .await
+                .is_err(),
+            "the write waits for the lock"
+        );
+        tx.commit().await.unwrap();
+        write.await.unwrap();
+        let after = app.state.store.outbox_high_watermark().await.unwrap();
+        assert!(
+            after > held,
+            "it commits after the held row, with a higher seq"
+        );
+        raw.close().await;
+    })
+    .await;
 }

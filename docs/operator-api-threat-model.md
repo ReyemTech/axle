@@ -15,8 +15,8 @@ stays with the owner.
 | `device` | Every phone pairing; the default for an operator login | What a teammate may, plus write settings and project autonomy, and pause wake-ups |
 | `owner` | An approval that picks it | What a device may, plus list and revoke devices |
 
-The first release ships only `GET /v1/operator/me`; the routes and the role each takes come
-with the next ones. The roles above are what they will enforce.
+The routes and the role each takes are listed in [operator-api.md](operator-api.md); the
+roles above are what they enforce.
 
 ## What a stolen device token can do
 
