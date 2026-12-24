@@ -12,13 +12,13 @@ use axle::delivery::engine::model::PrSnapshot;
 use axle::delivery::engine::perform::{PerformTarget, Performed, Performer, ServicePerformer};
 use axle::delivery::engine::registry::ActionHandlers;
 use axle::domain::{
-    DeliveryStage, MessageKind, SessionId, Task, TaskId, TaskStatus, TurnState, WakeChannel,
-    WakeKind, WakeOutcome, WakeTrigger,
+    DeliveryStage, MessageKind, SessionId, Task, TaskId, TaskStatus, TurnState, WaitingOn,
+    WakeChannel, WakeKind, WakeOutcome, WakeTrigger,
 };
 use axle::service::delivery::DeliveryService;
 use axle::service::delivery::engine_effects::{Effect, Feedback, MainFixed, QueueRemovalNote};
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
-use axle::service::tasks::{Caller, Completion, NewTask, TaskService};
+use axle::service::tasks::{BlockInput, Caller, Completion, NewTask, TaskService};
 use axle::service::wake::WakeService;
 use axle::store::{AttemptQuery, PrKey, Store};
 use time::Duration;
@@ -239,7 +239,15 @@ store_matrix!(
     |store: Arc<dyn Store>| async move {
         let f = fx_with(store, false, true, true).await;
         f.tasks
-            .block(&f.owner, f.task, "waiting for the owner")
+            .block_with(
+                &f.owner,
+                f.task,
+                BlockInput {
+                    reason: Some("waiting for the owner".into()),
+                    waiting_on: Some(WaitingOn::Human),
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap();
         store_snapshot(&f, &clean_at("aaaaaaaa1")).await;

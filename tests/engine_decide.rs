@@ -21,11 +21,12 @@ use axle::delivery::engine::review::Codex;
 use axle::delivery::engine::rules::RulePass;
 use axle::domain::{
     Actor, Address, DeliveryStage, Importance, Message, MessageId, MessageKind, SessionId, TaskId,
+    WaitingOn,
 };
 use axle::metrics::Metrics;
 use axle::service::delivery::DeliveryService;
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
-use axle::service::tasks::{Caller, Completion, NewTask, TaskService};
+use axle::service::tasks::{BlockInput, Caller, Completion, NewTask, TaskService};
 use axle::store::metered::{MeteredStore, StoreTally};
 use axle::store::{
     ActionMode, ActionOutcome, DecisionKind, EngineActionFilter, EngineActionWrite, PrKey,
@@ -1016,7 +1017,15 @@ store_matrix!(blocked_task_with_clean_pr_wakes_owner_once, |store: Arc<
     let clock = Arc::new(TestClock::new(T0));
     let (task, owner, tasks, _) = linked_with(&store, &clock).await;
     tasks
-        .block(&owner, task, "waiting for owner decision")
+        .block_with(
+            &owner,
+            task,
+            BlockInput {
+                reason: Some("waiting for owner decision".into()),
+                waiting_on: Some(WaitingOn::Human),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     store_snapshot(&store, &clean_snapshot()).await;
@@ -1034,9 +1043,10 @@ store_matrix!(blocked_task_with_clean_pr_wakes_owner_once, |store: Arc<
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].decision, DecisionKind::Action);
     assert_eq!(rows[0].action_kind.as_deref(), Some("note_blocked_clean"));
+    let expected_key = format!("blocked_clean_note:github.com/acme/web#9@aaaaaaaa1:task:{task}");
     assert_eq!(
         rows[0].idempotency_key.as_deref(),
-        Some("blocked_clean_note:github.com/acme/web#9@aaaaaaaa1")
+        Some(expected_key.as_str())
     );
 });
 
