@@ -194,13 +194,14 @@ impl Caller<'_> {
     }
 }
 
-fn check_declaration_open(task: &Task) -> Result<(), TaskError> {
+fn check_declaration_open(task: &Task, has_merged_pr: bool) -> Result<(), TaskError> {
     if task.status == TaskStatus::Delivering
         || task.delivery_stage >= Some(crate::domain::DeliveryStage::Merged)
+        || has_merged_pr
     {
         return Err(TaskError::InvalidField {
             field: "expected_prs",
-            reason: "the task has already completed or reached Merged",
+            reason: "the task has already completed, reached Merged, or has a merged PR",
         });
     }
     Ok(())
@@ -3553,7 +3554,13 @@ impl TaskService {
             return Err(TaskError::Closed(task.status));
         }
         if expected_prs.is_some() {
-            check_declaration_open(&task)?;
+            let has_merged_pr = self
+                .store
+                .task_prs(&[id])
+                .await?
+                .iter()
+                .any(|pr| pr.state == crate::domain::PrState::Merged);
+            check_declaration_open(&task, has_merged_pr)?;
         }
         Err(
             if self.store.session_held_task(id, caller.session.id).await? {
@@ -3588,7 +3595,13 @@ impl TaskService {
             );
         if creator || holder {
             if changes_count {
-                check_declaration_open(&task)?;
+                let has_merged_pr = self
+                    .store
+                    .task_prs(&[id])
+                    .await?
+                    .iter()
+                    .any(|pr| pr.state == crate::domain::PrState::Merged);
+                check_declaration_open(&task, has_merged_pr)?;
             }
             return Ok(());
         }

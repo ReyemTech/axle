@@ -806,6 +806,18 @@ store_matrix!(
             };
             assert!(f.svc.create(Caller::Agent(&f.owner), task).await.is_err());
         }
+
+        let task = f.claimed(None, false).await;
+        f.pr_at(task.id, 12, PrState::Merged, DeliveryStage::InPr)
+            .await;
+        let retroactive = f
+            .svc
+            .edit_with_options(&f.owner, task.id, None, None, None, false, Some(Some(3)))
+            .await;
+        assert!(
+            retroactive.is_err(),
+            "cannot declare a PR count after a PR merged"
+        );
     }
 );
 

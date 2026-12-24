@@ -1887,7 +1887,9 @@ impl PostgresStore {
                 AND (NOT $9 OR (status <> 'delivering'
                      AND (delivery_stage IS NULL OR delivery_stage = 'in_pr')
                      AND NOT EXISTS (SELECT 1 FROM task_stages s WHERE s.task_id = tasks.id
-                     AND s.stage <> 'in_pr')))
+                     AND s.stage <> 'in_pr')
+                     AND NOT EXISTS (SELECT 1 FROM task_prs p WHERE p.task_id = tasks.id
+                     AND p.state = 'merged')))
                 AND (created_by_agent_id = $5
                      OR (owner_session_id = $6
                          AND status IN ('planning', 'claimed', 'blocked', 'review')))
