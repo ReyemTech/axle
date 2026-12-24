@@ -241,11 +241,46 @@ pub struct BuiltinPolicy;
 
 impl LifecyclePolicy for BuiltinPolicy {}
 
+/// The fleet's tier limits (fleets design, "Tier limits (SaaS seams)"): a sibling of
+/// [`LifecyclePolicy`] taking the same [`PolicyCtx`]. The policy returns numbers; the store
+/// enforces them inside the guarded queue and claim statements, so they hold under races.
+pub trait FleetPolicy: Send + Sync {
+    /// Limits applied to autonomy's run admission and to claims in this scope.
+    fn fleet_limits(&self, ctx: &PolicyCtx) -> FleetLimits {
+        let _ = ctx;
+        FleetLimits::default()
+    }
+}
+
+/// What [`FleetPolicy::fleet_limits`] returns. `None` is unlimited.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FleetLimits {
+    /// Live runs of every placement at once: a claim waits while the scope holds this many
+    /// claimed, preparing or running runs, and autonomy queues no run past this many live.
+    pub max_concurrent_runs: Option<u32>,
+}
+
+impl FleetLimits {
+    pub fn new(max_concurrent_runs: Option<u32>) -> Self {
+        Self {
+            max_concurrent_runs,
+        }
+    }
+}
+
+/// Self-hosted: no limits.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BuiltinFleetPolicy;
+
+impl FleetPolicy for BuiltinFleetPolicy {}
+
 /// The policy a state's services share, and the scope its decisions are made in. Cheap to
 /// read; replaced by `AppState::with_lifecycle_policy` and told the scope by
 /// `AppState::with_scope_id`.
 pub struct Lifecycle {
     policy: RwLock<Arc<dyn LifecyclePolicy>>,
+    fleet: RwLock<Arc<dyn FleetPolicy>>,
     scope: RwLock<Option<ScopeId>>,
 }
 
@@ -269,12 +304,23 @@ impl Lifecycle {
     pub fn new(policy: Arc<dyn LifecyclePolicy>) -> Self {
         Self {
             policy: RwLock::new(policy),
+            fleet: RwLock::new(Arc::new(BuiltinFleetPolicy)),
             scope: RwLock::new(None),
         }
     }
 
     pub fn set_policy(&self, policy: Arc<dyn LifecyclePolicy>) {
         *self.policy.write().unwrap_or_else(|e| e.into_inner()) = policy;
+    }
+
+    pub fn set_fleet_policy(&self, policy: Arc<dyn FleetPolicy>) {
+        *self.fleet.write().unwrap_or_else(|e| e.into_inner()) = policy;
+    }
+
+    /// The fleet policy's limits for `project` (or the whole scope).
+    pub fn fleet_limits(&self, project: Option<ProjectId>) -> FleetLimits {
+        let policy = self.fleet.read().unwrap_or_else(|e| e.into_inner()).clone();
+        policy.fleet_limits(&self.ctx(project))
     }
 
     /// Records the scope the services' store serves. The first scope set stays: a state
@@ -367,6 +413,21 @@ mod tests {
             clamp_lease(Duration::minutes(30), configured),
             Duration::minutes(30)
         );
+    }
+
+    #[test]
+    fn the_builtin_fleet_policy_has_no_limits_and_a_set_one_is_asked() {
+        struct Two;
+        impl FleetPolicy for Two {
+            fn fleet_limits(&self, _: &PolicyCtx) -> FleetLimits {
+                FleetLimits::new(Some(2))
+            }
+        }
+        let l = Lifecycle::builtin();
+        assert_eq!(l.fleet_limits(None), FleetLimits::default());
+        assert_eq!(l.fleet_limits(None).max_concurrent_runs, None);
+        l.set_fleet_policy(Arc::new(Two));
+        assert_eq!(l.fleet_limits(None).max_concurrent_runs, Some(2));
     }
 
     #[test]

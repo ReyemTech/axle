@@ -249,6 +249,8 @@ async fn needs_you_shows_a_failed_run_with_retry_and_a_node_to_sign_in() {
                 token_id: TokenId::new(),
                 token_hash: "x".repeat(64),
                 now: app.clock.now(),
+                max_running: None,
+                held_autonomy: Vec::new(),
             },
         )
         .await

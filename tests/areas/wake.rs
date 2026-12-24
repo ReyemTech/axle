@@ -7,6 +7,8 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+#[path = "../autonomy_fleet.rs"]
+mod autonomy_fleet;
 #[path = "../autonomy_pickup.rs"]
 mod autonomy_pickup;
 #[path = "../autonomy_resume.rs"]

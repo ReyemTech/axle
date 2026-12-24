@@ -197,6 +197,8 @@ impl Env {
             require_node: None,
             require_labels: Vec::new(),
             now: self.now(),
+            max_live: None,
+            unreserved_only: false,
         }
     }
 
@@ -216,6 +218,8 @@ impl Env {
                     token_id: token,
                     token_hash: format!("run-hash-{token}"),
                     now: self.now(),
+                    max_running: None,
+                    held_autonomy: Vec::new(),
                 },
             )
             .await
@@ -1150,3 +1154,219 @@ store_matrix!(
         assert_eq!(mine.require_node.as_deref(), Some("macmini"));
     }
 );
+
+// Fleets 5/7: autonomy's queue stops at the `FleetPolicy` limit in the guarded insert; the
+// human's Run on fleet (no `max_live`) still queues and waits.
+store_matrix!(
+    autonomy_queue_stops_at_the_policy_limit,
+    |store| async move {
+        let env = Env::new(store);
+        let a = env.agent("mbp").await;
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            tasks.push(env.task(&a, None).await);
+        }
+        let auto = |task: &Task| NewRun {
+            max_live: Some(2),
+            unreserved_only: true,
+            reason: "autonomy".into(),
+            ..env.new_run(task, "claude-code", 0)
+        };
+        for t in &tasks[..2] {
+            env.store
+                .fleet_queue_run(&auto(t))
+                .await
+                .unwrap()
+                .expect("under the limit");
+        }
+        assert_eq!(
+            env.store.fleet_queue_run(&auto(&tasks[2])).await.unwrap(),
+            Err(QueueRefusal::Limit(2)),
+            "the third live run in the scope is refused"
+        );
+        let manual = env.queue(&tasks[2], "claude-code", 0).await;
+        assert_eq!(
+            manual.status,
+            RunStatus::Queued,
+            "a manual run is not limited at queue"
+        );
+        assert_eq!(
+            env.store.fleet_queue_run(&auto(&tasks[3])).await.unwrap(),
+            Err(QueueRefusal::Limit(2))
+        );
+    }
+);
+
+// The claim admits a run only while the scope holds fewer than `max_running` runs.
+store_matrix!(claim_stops_at_the_running_limit, |store| async move {
+    let env = Env::new(store);
+    let a = env.agent("mbp").await;
+    let node = env.node("macmini", 4).await;
+    for _ in 0..2 {
+        let t = env.task(&a, None).await;
+        env.queue(&t, "claude-code", 0).await;
+    }
+    let claim = |max: Option<u32>| {
+        let token = TokenId::new();
+        let store = env.store.clone();
+        let node = node.id;
+        let now = env.now();
+        async move {
+            store
+                .fleet_claim(
+                    node,
+                    &ClaimOffer {
+                        harnesses: vec!["claude-code".into()],
+                        token_id: token,
+                        token_hash: format!("run-hash-{token}"),
+                        now,
+                        max_running: max,
+                        held_autonomy: Vec::new(),
+                    },
+                )
+                .await
+                .unwrap()
+        }
+    };
+    assert!(claim(Some(1)).await.is_some(), "the first run is admitted");
+    assert!(
+        claim(Some(1)).await.is_none(),
+        "the second waits queued at a limit of one running"
+    );
+    assert!(claim(None).await.is_some(), "no limit admits it");
+});
+
+// Autonomy never queues a run for a task a session is reserved for (a wake about to claim it).
+store_matrix!(autonomy_queue_skips_a_reserved_task, |store| async move {
+    let env = Env::new(store);
+    let a = env.agent("mbp").await;
+    let t = env.task(&a, None).await;
+    let now = env.now();
+    env.store
+        .report_turn(
+            a.session.id,
+            Some(axle::domain::TurnState::Idle),
+            Some(axle::domain::WakeChannel::ClaudeSocket),
+            now - Duration::minutes(30),
+        )
+        .await
+        .unwrap();
+    env.store.touch_heartbeat(a.session.id, now).await.unwrap();
+    assert!(
+        env.store
+            .reserve_session(&axle::store::Reservation {
+                session: a.session.id,
+                task: Some(t.id),
+                now,
+                until: now + Duration::minutes(10),
+                live_since: now - Duration::hours(1),
+                idle_before: now + Duration::seconds(1),
+                new_job: true,
+                allow_unsanctioned: true,
+            })
+            .await
+            .unwrap(),
+        "the session is reserved for the task"
+    );
+    let auto = NewRun {
+        unreserved_only: true,
+        ..env.new_run(&t, "claude-code", 0)
+    };
+    assert_eq!(
+        env.store.fleet_queue_run(&auto).await.unwrap(),
+        Err(QueueRefusal::NotEligible(TaskStatus::Open))
+    );
+    env.queue(&t, "claude-code", 0).await;
+});
+
+// A live run refuses a session's reservation for its task (the fan-out and the wake queue
+// skip it), so a session and a run never both take it.
+store_matrix!(
+    a_live_run_refuses_a_session_reservation,
+    |store| async move {
+        let env = Env::new(store);
+        let a = env.agent("mbp").await;
+        let t = env.task(&a, None).await;
+        let now = env.now();
+        env.store
+            .report_turn(
+                a.session.id,
+                Some(axle::domain::TurnState::Idle),
+                Some(axle::domain::WakeChannel::ClaudeSocket),
+                now - Duration::minutes(30),
+            )
+            .await
+            .unwrap();
+        env.store.touch_heartbeat(a.session.id, now).await.unwrap();
+        env.queue(&t, "claude-code", 0).await;
+        assert!(
+            !env.store
+                .reserve_session(&axle::store::Reservation {
+                    session: a.session.id,
+                    task: Some(t.id),
+                    now,
+                    until: now + Duration::minutes(10),
+                    live_since: now - Duration::hours(1),
+                    idle_before: now + Duration::seconds(1),
+                    new_job: true,
+                    allow_unsanctioned: true,
+                })
+                .await
+                .unwrap(),
+            "no reservation for a task a run holds"
+        );
+    }
+);
+
+// A node whose account is at autonomy's limit for a harness takes no autonomous run on it; a
+// human's run still goes.
+store_matrix!(a_held_harness_skips_autonomous_runs, |store| async move {
+    let env = Env::new(store);
+    let a = env.agent("mbp").await;
+    let node = env.node("macmini", 4).await;
+    let auto_task = env.task(&a, None).await;
+    let auto = env
+        .store
+        .fleet_queue_run(&NewRun {
+            reason: "autonomy".into(),
+            ..env.new_run(&auto_task, "claude-code", 0)
+        })
+        .await
+        .unwrap()
+        .expect("queued");
+    let claim = |held: Vec<String>| {
+        let token = TokenId::new();
+        let store = env.store.clone();
+        let node = node.id;
+        let now = env.now();
+        async move {
+            store
+                .fleet_claim(
+                    node,
+                    &ClaimOffer {
+                        harnesses: vec!["claude-code".into()],
+                        token_id: token,
+                        token_hash: format!("run-hash-{token}"),
+                        now,
+                        max_running: None,
+                        held_autonomy: held,
+                    },
+                )
+                .await
+                .unwrap()
+        }
+    };
+    assert!(claim(vec!["claude-code".into()]).await.is_none());
+    let manual_task = env.task(&a, None).await;
+    let manual = env.queue(&manual_task, "claude-code", 0).await;
+    assert_eq!(
+        claim(vec!["claude-code".into()]).await.map(|r| r.id),
+        Some(manual.id),
+        "the human's run goes"
+    );
+    assert_eq!(
+        claim(Vec::new()).await.map(|r| r.id),
+        Some(auto.id),
+        "not held: the autonomous run goes"
+    );
+});

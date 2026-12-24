@@ -27,13 +27,15 @@ mod subscriber;
 pub(crate) mod supervisor;
 pub(crate) mod tools;
 
-/// The task lifecycle policy (`ServerBuilder::with_lifecycle_policy`).
+/// The task lifecycle policy (`ServerBuilder::with_lifecycle_policy`) and the fleet policy
+/// (`ServerBuilder::with_fleet_policy`).
 pub mod policy {
     pub use crate::service::autonomy::rules::{ResumeAction, ResumeInput};
     pub use crate::service::handoff::rules::{ContextInput, Mode as ResetMode};
     pub use crate::service::lifecycle::{
-        BuiltinPolicy, HandoffInput, LifecyclePolicy, MAX_LEASE, MIN_LEASE, PlanGateInput,
-        PolicyCtx, ReleaseBy, StallDecision, StallInput, TaskDoneInput,
+        BuiltinFleetPolicy, BuiltinPolicy, FleetLimits, FleetPolicy, HandoffInput, LifecyclePolicy,
+        MAX_LEASE, MIN_LEASE, PlanGateInput, PolicyCtx, ReleaseBy, StallDecision, StallInput,
+        TaskDoneInput,
     };
 }
 
@@ -41,7 +43,7 @@ pub use auth::{AuthError, Authenticator, CSRF_HEADER, Caller, Credential, Grant,
 pub use builder::{BuildError, ServerBuilder};
 pub use context::{FixedScopes, ScopeContext, ScopeDirectory, ServerContext};
 pub use job::{Job, JobContext, JobError, JobSpec, Per, Placement, Schedule};
-pub use policy::{BuiltinPolicy, LifecyclePolicy};
+pub use policy::{BuiltinFleetPolicy, BuiltinPolicy, FleetPolicy, LifecyclePolicy};
 pub use routes::{ExtRoutes, RESERVED_PREFIXES, RouteAuth, RouteSpec, RouteState};
 pub use server::{Running, Server, StartError};
 pub use subscriber::{EventSubscriber, Source, SubscriberError, SubscriberSpec};

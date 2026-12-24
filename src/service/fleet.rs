@@ -16,6 +16,7 @@ use crate::domain::{
 };
 use crate::events::{Event, EventBus};
 use crate::service::auth::{self, AuthError};
+use crate::service::capacity;
 use crate::service::settings::effective;
 use crate::service::tasks::TaskService;
 use crate::shared::fleet as wire;
@@ -59,6 +60,8 @@ pub struct FleetService {
     tasks: Arc<TaskService>,
     credentials: Option<Arc<CredentialResolver>>,
     secret_key: Option<SecretKey>,
+    /// The fleet policy's limits (`FleetPolicy`); no limits by default.
+    lifecycle: Arc<crate::service::lifecycle::Lifecycle>,
 }
 
 /// The outcome of a run that ended, from its task as read after it ended (plan §5.3).
@@ -121,6 +124,30 @@ pub fn run_prompt(
         ));
     }
     p
+}
+
+/// `node`'s account readings: those reported under its own name and under its runs' slot
+/// hosts, `<node>.f<slot>` (`node::exec::run_env` sets `AXL_HOST` so).
+pub async fn node_limits(
+    store: &dyn Store,
+    node: &str,
+) -> Result<Vec<crate::store::AccountLimit>, StoreError> {
+    let mut rows = store.account_limits(Some(node)).await?;
+    rows.extend(
+        store
+            .account_limits(None)
+            .await?
+            .into_iter()
+            .filter(|l| is_slot_host(&l.key.host, node)),
+    );
+    Ok(rows)
+}
+
+/// Whether `host` is `<node>.f<digits>`.
+fn is_slot_host(host: &str, node: &str) -> bool {
+    host.strip_prefix(node)
+        .and_then(|r| r.strip_prefix(".f"))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// The fleet run whose session holds `task` (plan §13, PR 1b): the task is `claimed`,
@@ -200,6 +227,8 @@ pub async fn queue_followup(
             require_node: settings.fleet_node(),
             require_labels: settings.fleet_labels(),
             now,
+            max_live: None,
+            unreserved_only: false,
         })
         .await
 }
@@ -268,7 +297,14 @@ impl FleetService {
             tasks,
             credentials,
             secret_key,
+            lifecycle: Arc::default(),
         }
+    }
+
+    /// Reads the fleet's tier limits through `lifecycle`'s fleet policy.
+    pub fn with_lifecycle(mut self, lifecycle: Arc<crate::service::lifecycle::Lifecycle>) -> Self {
+        self.lifecycle = lifecycle;
+        self
     }
 
     async fn hint(
@@ -371,6 +407,8 @@ impl FleetService {
                 placement.labels
             },
             now: self.clock.now(),
+            max_live: None,
+            unreserved_only: false,
         };
         match self.store.fleet_queue_run(&run).await? {
             Ok(queued) => {
@@ -381,6 +419,9 @@ impl FleetService {
             Err(QueueRefusal::AlreadyLive(live)) => Err(FleetError::Refused(format!(
                 "The task already has a live fleet run ({}).",
                 run_short(live)
+            ))),
+            Err(QueueRefusal::Limit(max)) => Err(FleetError::Refused(format!(
+                "The fleet's limit of {max} live runs is reached."
             ))),
             Err(QueueRefusal::NotEligible(status)) => Err(FleetError::Refused(format!(
                 "A {status} task held by an agent cannot run on the fleet; release it first."
@@ -475,12 +516,34 @@ impl FleetService {
         if offered.is_empty() || req.free == 0 {
             return Ok(None);
         }
+        // Autonomy's subscription gate, on the claiming node's own account readings (owner
+        // level `work.autonomy_limit_percent`): a held harness takes no autonomous run.
+        let now = self.clock.now();
+        let limit_percent = effective(&*self.store, None)
+            .await?
+            .autonomy()
+            .limit_percent;
+        let readings = node_limits(&*self.store, &node.name).await?;
+        let held_autonomy = offered
+            .iter()
+            .filter(|h| {
+                let rows: Vec<_> = readings
+                    .iter()
+                    .filter(|l| &l.key.harness == *h)
+                    .cloned()
+                    .collect();
+                capacity::over_limit(capacity::headroom_of(&rows, now), limit_percent)
+            })
+            .cloned()
+            .collect();
         let (plaintext, hash) = auth::mint()?;
         let offer = ClaimOffer {
             harnesses: offered,
             token_id: TokenId::new(),
             token_hash: hash,
-            now: self.clock.now(),
+            now,
+            max_running: self.lifecycle.fleet_limits(None).max_concurrent_runs,
+            held_autonomy,
         };
         let Some(run) = self.store.fleet_claim(node.id, &offer).await? else {
             return Ok(None);
@@ -828,5 +891,22 @@ mod tests {
         assert_eq!(repo.to_string(), "acme/platform");
         assert_eq!(url, "https://github.com/acme/platform.git");
         assert!(repo_of("local/mac/folder").is_none());
+    }
+
+    #[test]
+    fn slot_hosts_are_anchored() {
+        assert!(is_slot_host("mac.f1", "mac"));
+        assert!(is_slot_host("mac.f12", "mac"));
+        for host in [
+            "mac",
+            "mac.f",
+            "mac.fx",
+            "mac.f1x",
+            "macmini.f1",
+            "xmac.f1",
+            "mac.g1",
+        ] {
+            assert!(!is_slot_host(host, "mac"), "{host}");
+        }
     }
 }

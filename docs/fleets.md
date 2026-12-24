@@ -156,6 +156,39 @@ to any node that offers its harness. The node reports its labels from `node.toml
 During a rolling upgrade a replica still on an older release ignores selectors, so a node
 it serves may claim any run.
 
+## Automatic dispatch
+
+With `fleet.auto_dispatch` on for a project (off by default) and the project's
+`work.autonomy` set to `pickup` or `chain`, autonomy queues fleet runs itself. When its pick
+up pass offers a sitting task and no idle session of the project can take it, it queues a
+run on the project's `fleet.default_harness` instead (requested by `axle`, reason
+`autonomy`). Nothing else changes: the run is held by exactly autonomy's gates.
+
+A task's eligibility holds too: a task pinned to a harness runs on that harness, and only
+when a node offers it; a task pinned to a host runs only on the node of that name (the run
+carries it as its node selector). Otherwise the task is not queued.
+
+- Autonomy off or `resume`, wake-ups paused and quiet hours queue nothing.
+- An API budget hold on the project (`work.autonomy_daily_budget`, the owner-wide budget,
+  unpriced API usage) queues nothing.
+- A node must be active, online, match the project's `fleet.node` and `fleet.labels` (the run
+  carries that selector) and offer the harness signed in. Its account readings (host =
+  the node's name, or `<node>.f<slot>` as its runs report them) go through the same subscription gate as sessions: a reading at or above
+  `work.autonomy_limit_percent` holds it; no reading does not. A node is checked again when
+  it claims: a node held for a harness takes no autonomous run on it (the owner-level
+  `work.autonomy_limit_percent` applies there), while your own **Run on fleet** runs still go.
+- Autonomy queues no more runs than the kept nodes have capacity for, counting the scope's
+  live runs, and at most `work.autonomy_max_nudges` runs of one task a day.
+- The task's sit time and offer backoff are pick up's own.
+
+A task never goes to a session and a run at once. A task routed to an idle session is not
+queued; a task with a live run is not offered to sessions (and no other session may claim
+it); a task a session is reserved for (a wake about to claim it) is not queued; and a task has
+at most one live run.
+
+A deployment that embeds Axle can cap concurrent runs per scope through a fleet policy
+([Fleet policy](embedding.md#fleet-policy)); a self-hosted server has no limit.
+
 ## Run detail page
 
 A run page (`/ui/runs/{id}`) shows the run state and outcome, task, node, harness, attempt,

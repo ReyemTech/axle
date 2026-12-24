@@ -206,6 +206,12 @@ impl PostgresStore {
         let mut tx = begin(&self.db).await?;
         if let (Some(task), true) = (r.task, r.new_job) {
             task_lock(&mut tx).await?;
+            // The row lock first, in its own statement, so the check below reads a fleet run
+            // a concurrent queue (which locks this row too) committed while it waited.
+            sqlx::query("SELECT 1 FROM tasks WHERE id = $1 FOR UPDATE")
+                .bind(task.as_uuid())
+                .execute(&mut *tx)
+                .await?;
             let routable = sqlx::query_scalar::<_, i32>(concat!(
                 "SELECT 1 FROM tasks t
                   WHERE t.id = $1
@@ -215,6 +221,10 @@ impl PostgresStore {
                     AND NOT EXISTS (SELECT 1 FROM sessions o
                                      WHERE o.wake_task_id = t.id AND o.wake_until > $2
                                        AND o.id <> $3)
+                    AND NOT EXISTS (SELECT 1 FROM fleet_runs fr
+                                     WHERE fr.task_id = t.id
+                                       AND fr.status IN ('queued', 'claimed', 'preparing',
+                                                         'running'))
                     AND ",
                 blockers_clear!("t"),
                 "

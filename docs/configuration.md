@@ -407,7 +407,7 @@ delivery.auto_merge_tiers = { high = ["migrations/**"], low = [], default = "low
   the workspace repo's binding trusts merges (then its gated keys apply at once as well; a
   repo file's never do).
 
-**Gated** (33): `delivery.auto_merge`, `delivery.auto_merge_tiers`,
+**Gated** (34): `delivery.auto_merge`, `delivery.auto_merge_tiers`,
 `delivery.auto_merge_presets`, `delivery.auto_merge_release_prs`, `delivery.auto_merge_guard`,
 `delivery.auto_merge_guard_rate`, `delivery.auto_merge_guard_min_merges`,
 `delivery.approval_max_growth`, `delivery.allow_ui_merge`, `delivery.auto_complete`,
@@ -415,7 +415,7 @@ delivery.auto_merge_tiers = { high = ["migrations/**"], low = [], default = "low
 `review.*` keys, `guardrails.enforce`, `work.autonomy`, `work.autonomy_idle_minutes`,
 `work.autonomy_max_nudges`, `work.autonomy_limit_percent`, `work.autonomy_daily_budget`,
 `work.autonomy_daily_budget_all`, `work.require_plan_default`,
-`work.auto_start_peer_requests` and `agent.instructions`.
+`work.auto_start_peer_requests`, `fleet.auto_dispatch` and `agent.instructions`.
 
 **Never from a file** (8; a file naming one is refused): `delivery.auto_merge_paused`, the
 four `knowledge.embeddings_*` keys, `harness.codex.opening_prompt`, `ui.theme` and
@@ -468,6 +468,7 @@ Fleet runs read these settings (Settings page, **Work and wake-ups** section):
 | `fleet.default_harness` | `claude-code` or `codex`, per project | The harness **Run on fleet** starts when none is picked. |
 | `fleet.node` | A node name, blank for any (the default), per project | The node **Run on fleet** places the project's runs on. A node typed into the form wins. See [placement](fleets.md#placement-which-node-takes-a-run). |
 | `fleet.labels` | A list of labels, default `[]`, per project | Labels a node must carry to run the project's runs, such as `["arm64", "executor:docker"]`. Labels typed into the form win. |
+| `fleet.auto_dispatch` | `true` or `false`, default `false`, per project | When autonomy (`pickup` or `chain`) offers a sitting task and no idle session can take it, queue a fleet run on `fleet.default_harness` instead. Autonomy's own gates still apply; see [Automatic dispatch](fleets.md#automatic-dispatch). |
 | `fleet.max_runtime_minutes` | 10 to 1440, default 120, per project | A run past it is stopped as `timed_out` (not retried). Its run token expires 15 minutes later. |
 | `fleet.max_retries` | 0 to 5, default 1, per project | How often a `lost` run (its node stopped heartbeating for 2 minutes) is queued again. |
 | `fleet.unclaimed_alert_minutes` | 1 to 1440, default 10, per project | How long a queued run waits for a node before Needs you says why. |

@@ -1,0 +1,490 @@
+//! Automatic dispatch (fleets 5/7): autonomy's pick up queues a fleet run for a sitting task
+//! no idle session can take, under autonomy's own gates, and never alongside a session.
+
+use crate::common;
+
+use std::sync::Arc;
+
+use axle::clock::{Clock, TestClock};
+use axle::config::ServerConfig;
+use axle::domain::{
+    Billing, Eligibility, EnrollmentId, EnrollmentKind, EnrollmentPurpose, SessionId, Task, TaskId,
+    TokenId, TurnState, WakeChannel,
+};
+use axle::events::EventBus;
+use axle::service::autonomy::AutonomyService;
+use axle::service::identity::{IdentityInput, IdentityService, Resolved};
+use axle::service::tasks::{Caller, NewTask, TaskService};
+use axle::service::wake::WakeService;
+use axle::settings::SettingScope;
+use axle::store::{
+    AccountKey, FleetNode, FleetRun, HarnessOffer, HeartbeatReport, LimitReport, LimitSource,
+    LimitWindow, NewEnrollment, NewToken, NewUsage, Priced, Pricer, RunFilter, Store, UsageBatch,
+    UsageCounts,
+};
+use serde_json::{Value, json};
+use time::macros::datetime;
+use time::{Duration, OffsetDateTime};
+
+const T0: OffsetDateTime = datetime!(2026-12-01 9:00 UTC);
+const PA: &str = "github.com/acme/a";
+
+struct NoPrice;
+
+impl Pricer for NoPrice {
+    fn price(&self, _: &str, _: Option<&str>, _: &UsageCounts) -> Option<Priced> {
+        None
+    }
+}
+
+struct Env {
+    store: Arc<dyn Store>,
+    clock: Arc<TestClock>,
+    tasks: Arc<TaskService>,
+    autonomy: Arc<AutonomyService>,
+}
+
+impl Env {
+    fn new(store: Arc<dyn Store>) -> Self {
+        let clock = Arc::new(TestClock::new(T0 - Duration::hours(1)));
+        let bus = EventBus::new(store.clone(), clock.clone());
+        let cfg = ServerConfig::from_lookup(|k| match k {
+            "DATABASE_URL" => Some("sqlite::memory:".into()),
+            "AXL_ADMIN_SECRET" => Some("test-secret-0123456789".into()),
+            _ => None,
+        })
+        .unwrap();
+        let wake =
+            Arc::new(WakeService::new(store.clone(), clock.clone(), &cfg).with_events(bus.clone()));
+        let tasks = Arc::new(
+            TaskService::from_config(store.clone(), clock.clone(), &cfg)
+                .with_events(bus)
+                .with_wake(wake.clone()),
+        );
+        let autonomy = Arc::new(
+            AutonomyService::new(store.clone(), clock.clone(), &cfg)
+                .with_wake(wake)
+                .with_tasks(tasks.clone()),
+        );
+        Self {
+            store,
+            clock,
+            tasks,
+            autonomy,
+        }
+    }
+
+    fn now(&self) -> OffsetDateTime {
+        self.clock.now()
+    }
+
+    async fn session(&self, host: &str) -> Resolved {
+        IdentityService::resolve(
+            &*self.store,
+            &*self.clock,
+            IdentityInput {
+                project_key: Some(PA.into()),
+                host: host.into(),
+                harness: "claude-code".into(),
+                session: SessionId::new(),
+                token: common::token(&*self.store).await,
+                folder: None,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn usage(&self, s: &Resolved, billing: Billing) {
+        let records = [NewUsage {
+            key: format!("u-{}-{billing:?}", s.session.id),
+            model: "m".into(),
+            counts: UsageCounts {
+                input: 1,
+                ..UsageCounts::default()
+            },
+            speed: None,
+            billing,
+            occurred_at: self.now(),
+        }];
+        self.store
+            .insert_usage(
+                &UsageBatch {
+                    session: s.session.id,
+                    agent: &s.agent,
+                    token: s.session.token_id,
+                    parser: "test/1",
+                    harness_session_id: None,
+                    records: &records,
+                    now: self.now(),
+                },
+                &NoPrice,
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn set(&self, s: &Resolved, key: &str, value: Value) {
+        axle::service::settings::set(
+            &*self.store,
+            self.now(),
+            SettingScope::Project(s.agent.project_id.unwrap()),
+            key,
+            &value,
+        )
+        .await
+        .unwrap();
+    }
+
+    /// `s` is live and idle since `minutes` ago.
+    async fn idle(&self, s: &Resolved, minutes: i64) {
+        self.usage(s, Billing::Subscription).await;
+        self.store
+            .report_turn(
+                s.session.id,
+                Some(TurnState::Idle),
+                Some(WakeChannel::ClaudeSocket),
+                self.now() - Duration::minutes(minutes),
+            )
+            .await
+            .unwrap();
+        self.store
+            .touch_heartbeat(s.session.id, self.now())
+            .await
+            .unwrap();
+        // A fresh reading under the limit, so the subscription gate keeps the session.
+        let now = self.now();
+        self.store
+            .record_account_limits(&LimitReport {
+                key: AccountKey {
+                    host: s.agent.host.clone(),
+                    harness: s.agent.harness.clone(),
+                    account_ref: format!("acct-{}", s.agent.host),
+                },
+                source: LimitSource::ClaudeStatusline,
+                plan: None,
+                session: s.session.id,
+                observed_at: now,
+                received_at: now,
+                windows: [300, 10080]
+                    .into_iter()
+                    .map(|minutes| LimitWindow {
+                        minutes,
+                        used_percent: 10.0,
+                        resets_at: Some(now + Duration::hours(4)),
+                    })
+                    .collect(),
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn open(&self, by: &Resolved, title: &str) -> Task {
+        self.open_pinned(by, title, Eligibility::default()).await
+    }
+
+    async fn open_pinned(&self, by: &Resolved, title: &str, eligibility: Eligibility) -> Task {
+        self.tasks
+            .create(
+                Caller::Agent(by),
+                NewTask {
+                    project_id: by.agent.project_id.unwrap(),
+                    title: title.into(),
+                    requires_plan: Some(false),
+                    eligibility,
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap()
+    }
+
+    /// A reading of `used` percent for `harness` reported under `host`.
+    async fn reading(&self, by: &Resolved, host: &str, harness: &str, used: f64) {
+        let now = self.now();
+        self.store
+            .record_account_limits(&LimitReport {
+                key: AccountKey {
+                    host: host.into(),
+                    harness: harness.into(),
+                    account_ref: format!("acct-{host}"),
+                },
+                source: LimitSource::ClaudeStatusline,
+                plan: None,
+                session: by.session.id,
+                observed_at: now,
+                received_at: now,
+                windows: vec![LimitWindow {
+                    minutes: 300,
+                    used_percent: used,
+                    resets_at: Some(now + Duration::hours(4)),
+                }],
+            })
+            .await
+            .unwrap();
+    }
+
+    /// Enrolls a node by a node code and reports it online with both harnesses signed in.
+    async fn node(&self, name: &str) -> FleetNode {
+        let secret = format!("secret-{name}-{}", uuid::Uuid::now_v7());
+        let now = self.now();
+        self.store
+            .insert_enrollment(&NewEnrollment {
+                id: EnrollmentId::new(),
+                kind: EnrollmentKind::Code,
+                purpose: EnrollmentPurpose::Node,
+                secret_hash: &secret,
+                user_code_hash: None,
+                label: "node",
+                host: "",
+                requester_ip: None,
+                now,
+                expires_at: now + Duration::minutes(15),
+            })
+            .await
+            .unwrap();
+        let token = TokenId::new();
+        let hash = format!("node-hash-{token}");
+        self.store
+            .consume_code(
+                &secret,
+                name,
+                now,
+                &NewToken {
+                    id: token,
+                    hash: &hash,
+                    purpose: EnrollmentPurpose::Node,
+                },
+            )
+            .await
+            .unwrap()
+            .expect("the node code redeems");
+        let node = self
+            .store
+            .fleet_node_by_token(token)
+            .await
+            .unwrap()
+            .expect("the node row");
+        self.beat(&node).await;
+        node
+    }
+
+    async fn beat(&self, node: &FleetNode) {
+        self.beat_with(node, &["claude-code", "codex"]).await;
+    }
+
+    async fn beat_with(&self, node: &FleetNode, harnesses: &[&str]) {
+        self.store
+            .fleet_heartbeat(
+                node.id,
+                &HeartbeatReport {
+                    harnesses: harnesses
+                        .iter()
+                        .map(|h| HarnessOffer {
+                            name: (*h).into(),
+                            version: "9.9.9".into(),
+                            login: "ok".into(),
+                        })
+                        .collect(),
+                    capacity: 2,
+                    labels: Vec::new(),
+                    active: Vec::new(),
+                    version: "0.3.0".into(),
+                    os: "macos".into(),
+                    arch: "aarch64".into(),
+                    permission_profile: "sandboxed".into(),
+                    drain: None,
+                    now: self.now(),
+                },
+            )
+            .await
+            .unwrap()
+            .expect("a live node");
+    }
+
+    async fn runs(&self, task: TaskId) -> Vec<FleetRun> {
+        self.store
+            .fleet_runs(&RunFilter {
+                task: Some(task),
+                live_only: false,
+                unsettled: false,
+                ended_only: false,
+                limit: 50,
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn reserved_task(&self, s: &Resolved) -> Option<TaskId> {
+        let session = self.store.get_session(s.session.id).await.unwrap().unwrap();
+        session
+            .wake_until
+            .filter(|u| *u > self.now())
+            .and(session.wake_task_id)
+    }
+}
+
+store_matrix!(queues_one_run_when_no_session_is_idle, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let author = env.session("author").await;
+    let t = env.open(&author, "loose").await;
+    env.clock.advance(Duration::hours(1));
+    let node = env.node("macmini").await;
+    env.set(&author, "work.autonomy", json!("pickup")).await;
+    env.set(&author, "fleet.auto_dispatch", json!(true)).await;
+    assert_eq!(env.autonomy.tick().await.unwrap().routed, 1);
+    let runs = env.runs(t.id).await;
+    assert_eq!(runs.len(), 1, "one run queued");
+    assert_eq!(runs[0].reason, "autonomy");
+    assert_eq!(runs[0].requested_by, "axle");
+    assert_eq!(runs[0].harness, "claude-code");
+
+    // The next ticks queue no second run, and a session that turns idle is not offered
+    // the task the run reserves.
+    env.clock.advance(Duration::hours(2));
+    env.beat(&node).await;
+    let worker = env.session("worker").await;
+    env.idle(&worker, 30).await;
+    env.autonomy.tick().await.unwrap();
+    assert_eq!(env.runs(t.id).await.len(), 1, "no second run");
+    assert_eq!(env.reserved_task(&worker).await, None);
+});
+
+store_matrix!(
+    an_idle_session_takes_the_task_and_no_run_is_queued,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let author = env.session("author").await;
+        let t = env.open(&author, "loose").await;
+        env.clock.advance(Duration::hours(1));
+        env.node("macmini").await;
+        let worker = env.session("worker").await;
+        env.idle(&worker, 20).await;
+        env.set(&author, "work.autonomy", json!("pickup")).await;
+        env.set(&author, "fleet.auto_dispatch", json!(true)).await;
+        assert_eq!(env.autonomy.tick().await.unwrap().routed, 1);
+        assert_eq!(env.reserved_task(&worker).await, Some(t.id));
+        assert!(env.runs(t.id).await.is_empty(), "no run for a routed task");
+        env.autonomy.tick().await.unwrap();
+        assert!(env.runs(t.id).await.is_empty(), "nor on the next tick");
+    }
+);
+
+store_matrix!(nothing_is_queued_when_autonomy_holds, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let author = env.session("author").await;
+    let t = env.open(&author, "loose").await;
+    env.clock.advance(Duration::hours(1));
+    let node = env.node("macmini").await;
+    env.set(&author, "fleet.auto_dispatch", json!(true)).await;
+
+    // Autonomy off, then resume only (no pick up).
+    env.autonomy.tick().await.unwrap();
+    env.set(&author, "work.autonomy", json!("resume")).await;
+    env.autonomy.tick().await.unwrap();
+    assert!(
+        env.runs(t.id).await.is_empty(),
+        "autonomy off or resume only"
+    );
+
+    // Pick up, but automatic dispatch off.
+    env.set(&author, "work.autonomy", json!("pickup")).await;
+    env.set(&author, "fleet.auto_dispatch", json!(false)).await;
+    env.autonomy.tick().await.unwrap();
+    assert!(env.runs(t.id).await.is_empty(), "fleet.auto_dispatch off");
+
+    // Quiet hours (T0 is 09:00).
+    env.set(&author, "fleet.auto_dispatch", json!(true)).await;
+    env.set(
+        &author,
+        "work.quiet_hours",
+        json!({"ranges": [{"start": "08:00", "end": "10:00"}], "human_mail_only": true}),
+    )
+    .await;
+    env.autonomy.tick().await.unwrap();
+    assert!(env.runs(t.id).await.is_empty(), "quiet hours");
+
+    // After quiet hours, an API budget hold (unpriced API usage today).
+    env.clock.advance(Duration::minutes(90));
+    env.beat(&node).await;
+    env.usage(&author, Billing::Api).await;
+    env.autonomy.tick().await.unwrap();
+    assert!(env.runs(t.id).await.is_empty(), "an API hold");
+});
+
+store_matrix!(
+    a_node_slot_reading_over_the_limit_stops_dispatch,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let author = env.session("author").await;
+        let t = env.open(&author, "loose").await;
+        env.clock.advance(Duration::hours(1));
+        env.node("macmini").await;
+        // A run on slot 1 reports under `macmini.f1` (`node::exec::run_env`).
+        env.reading(&author, "macmini.f1", "claude-code", 100.0)
+            .await;
+        env.set(&author, "work.autonomy", json!("pickup")).await;
+        env.set(&author, "fleet.auto_dispatch", json!(true)).await;
+        env.autonomy.tick().await.unwrap();
+        assert!(
+            env.runs(t.id).await.is_empty(),
+            "the node's account is spent"
+        );
+    }
+);
+
+store_matrix!(
+    a_harness_pinned_task_runs_only_on_that_harness,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let author = env.session("author").await;
+        let codex = Eligibility {
+            harness: Some("codex".into()),
+            host: None,
+        };
+        let t = env.open_pinned(&author, "codex only", codex).await;
+        env.clock.advance(Duration::hours(1));
+        let node = env.node("macmini").await;
+        env.beat_with(&node, &["claude-code"]).await;
+        env.set(&author, "work.autonomy", json!("pickup")).await;
+        env.set(&author, "fleet.auto_dispatch", json!(true)).await;
+        env.autonomy.tick().await.unwrap();
+        assert!(env.runs(t.id).await.is_empty(), "no node offers Codex");
+
+        env.clock.advance(Duration::hours(2));
+        env.beat(&node).await;
+        env.autonomy.tick().await.unwrap();
+        let runs = env.runs(t.id).await;
+        assert_eq!(runs.len(), 1, "queued once a node offers Codex");
+        assert_eq!(runs[0].harness, "codex");
+    }
+);
+
+store_matrix!(a_host_pinned_task_runs_only_on_that_node, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let author = env.session("author").await;
+    let pinned = Eligibility {
+        harness: None,
+        host: Some("studio".into()),
+    };
+    let t = env.open_pinned(&author, "studio only", pinned).await;
+    env.clock.advance(Duration::hours(1));
+    env.node("macmini").await;
+    env.set(&author, "work.autonomy", json!("pickup")).await;
+    env.set(&author, "fleet.auto_dispatch", json!(true)).await;
+    env.autonomy.tick().await.unwrap();
+    assert!(env.runs(t.id).await.is_empty(), "no node named studio");
+
+    env.clock.advance(Duration::hours(2));
+    env.node("studio").await;
+    env.autonomy.tick().await.unwrap();
+    let runs = env.runs(t.id).await;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].require_node.as_deref(), Some("studio"));
+});

@@ -5930,6 +5930,8 @@ store_matrix!(run_context_returns_a_runs_framed_record, |store: Arc<
         require_node: None,
         require_labels: Vec::new(),
         now,
+        max_live: None,
+        unreserved_only: false,
     })
     .await
     .unwrap()
@@ -5995,6 +5997,8 @@ store_matrix!(run_context_returns_a_runs_framed_record, |store: Arc<
                 token_id: run_token,
                 token_hash: "run-token-hash".into(),
                 now,
+                max_running: None,
+                held_autonomy: Vec::new(),
             },
         )
         .await

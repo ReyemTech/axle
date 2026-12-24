@@ -53,6 +53,7 @@ pub fn service(state: &AppState) -> FleetService {
         state.credentials.clone(),
         state.config.secret_key.clone(),
     )
+    .with_lifecycle(state.lifecycle.clone())
 }
 
 pub fn routes() -> Router<AppState> {
