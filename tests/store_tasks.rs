@@ -665,6 +665,66 @@ store_matrix!(
 );
 
 store_matrix!(
+    live_workspace_heartbeat_renews_until_six_hour_cap,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac", "claude-code").await;
+        let task = env.task(&a, Eligibility::default()).await;
+        claimed(env.svc.claim(&a, task.id).await.unwrap());
+
+        for i in 1..=35 {
+            env.set_time(Duration::minutes(10 * i));
+            assert_eq!(
+                env.svc
+                    .renew_by_workspace_heartbeat(a.session.id)
+                    .await
+                    .unwrap(),
+                1
+            );
+            if i == 18 {
+                assert_eq!(
+                    env.store
+                        .get_task(task.id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .lease_expires_at,
+                    Some(T0 + Duration::hours(3) + Duration::minutes(15))
+                );
+            }
+        }
+        let until = T0 + Duration::hours(6) + Duration::minutes(5);
+        assert_eq!(
+            env.store
+                .get_task(task.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .lease_expires_at,
+            Some(until)
+        );
+
+        env.set_time(Duration::hours(6));
+        assert_eq!(
+            env.svc
+                .renew_by_workspace_heartbeat(a.session.id)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            env.store
+                .get_task(task.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .lease_expires_at,
+            Some(until)
+        );
+    }
+);
+
+store_matrix!(
     shortest_live_lease_reads_the_leases_renewal_would_extend,
     |store: Arc<dyn Store>| async move {
         let env = Env::new(store);

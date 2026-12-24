@@ -1321,6 +1321,9 @@ pub struct HeartbeatRequest {
     /// reads (and the agent and project lookups behind them). Absent means `true`.
     #[serde(default)]
     pub summary: Option<bool>,
+    /// The bridge found recent activity in this session's local git worktree.
+    #[serde(default)]
+    pub workspace_live: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1358,7 +1361,7 @@ async fn heartbeat(
     let id = session.id;
     // Presence is written at most every 30 s per session (45 s in Postgres mode).
     state
-        .record_heartbeat(id)
+        .record_heartbeat(id, req.workspace_live == Some(true))
         .await
         .map_err(ApiError::internal)?;
     let channel = with_receiver(&state, id, req.wake_channel).await;
@@ -1976,6 +1979,12 @@ pub struct LeaseItem {
     pub edited_by: Option<String>,
     /// The task's project key.
     pub project: String,
+    /// Host that recorded the task workspace, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_host: Option<String>,
+    /// Recorded worktree or workspace path, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
 }
 
 /// The tasks this session holds, with titles, for the hooks. A plain read: unlike the
@@ -1994,6 +2003,11 @@ async fn leases(
             .title_frame(&t)
             .await
             .map_err(|_| ApiError::internal("cannot label a held task"))?;
+        let workspace = state
+            .store
+            .task_workspace(t.id)
+            .await
+            .map_err(ApiError::internal)?;
         out.push(LeaseItem {
             id: t.id,
             title: t.title,
@@ -2002,6 +2016,8 @@ async fn leases(
             created_by,
             edited_by,
             project,
+            workspace_host: workspace.as_ref().map(|w| w.host.clone()),
+            workspace_path: workspace.map(|w| w.path),
         });
     }
     Ok(Json(out))
@@ -3200,7 +3216,7 @@ fn preview(body: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{PREVIEW_CHARS, preview};
+    use super::{HeartbeatRequest, PREVIEW_CHARS, preview};
 
     #[test]
     fn preview_flattens_and_cuts() {
@@ -3213,6 +3229,22 @@ mod tests {
             preview(&"x".repeat(PREVIEW_CHARS)).chars().count(),
             PREVIEW_CHARS
         );
+    }
+
+    #[test]
+    fn heartbeat_workspace_live_is_optional_for_older_bridges() {
+        let old: HeartbeatRequest = serde_json::from_value(serde_json::json!({
+            "session_id": crate::domain::SessionId::new()
+        }))
+        .unwrap();
+        assert_eq!(old.workspace_live, None);
+
+        let live: HeartbeatRequest = serde_json::from_value(serde_json::json!({
+            "session_id": crate::domain::SessionId::new(),
+            "workspace_live": true
+        }))
+        .unwrap();
+        assert_eq!(live.workspace_live, Some(true));
     }
 }
 
