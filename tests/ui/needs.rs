@@ -1960,6 +1960,84 @@ async fn source_install_pending_change_appears_and_can_be_approved_from_needs_yo
 }
 
 #[tokio::test]
+async fn source_update_cards_review_and_revert_from_needs_you() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let (a, b) = ("a".repeat(40), "b".repeat(40));
+    let source = app
+        .state
+        .store
+        .put_source(&axle::store::AgentSourceWrite {
+            id: uuid::Uuid::now_v7(),
+            repo: "acme/skills".into(),
+            path: String::new(),
+            reference: "main".into(),
+            revision: b.clone(),
+            policy: "auto".into(),
+            mode: "serve".into(),
+            applies_to: serde_json::json!("all"),
+            audience: serde_json::json!([]),
+            live_commit: None,
+            seen_commit: Some(b.clone()),
+            now: app.clock.now(),
+        })
+        .await
+        .unwrap();
+    let id = uuid::Uuid::now_v7();
+    app.state
+        .store
+        .create_pending_change(&PendingChangeWrite {
+            id,
+            kind: "source_update".into(),
+            subject: "acme/skills".into(),
+            from_value: None,
+            to_value: Some(serde_json::json!({
+                "kind": "auto", "source_id": source.id, "repo": "acme/skills",
+                "from": a, "to": b,
+                "files": [{"path": "skills/a/SKILL.md", "status": "modified", "diff": "-old\n+new"}],
+                "reasons": []
+            })),
+            snapshot_id: None,
+            created_at: app.clock.now(),
+        })
+        .await
+        .unwrap();
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(
+            &page,
+            ".need-card[data-need=source-auto-updated] .card-title"
+        ),
+        ["acme/skills changed without review: aaaaaaa to bbbbbbb"]
+    );
+    assert!(page.body.contains("modified skills/a/SKILL.md"));
+    assert!(page.body.contains("Revert"));
+    let csrf = csrf_for(&app, &cookie).await;
+    let response = app
+        .post_form(
+            &format!("/ui/sources/updates/{id}/reject"),
+            Some(&cookie),
+            &form(&csrf, &[("back", "/ui/needs")]),
+        )
+        .await;
+    assert_eq!(response.location.as_deref(), Some("/ui/needs"));
+    let sources = app.state.store.list_sources().await.unwrap();
+    assert_eq!(
+        sources[0].revision,
+        "a".repeat(40),
+        "reverted to the reviewed commit"
+    );
+    assert!(
+        app.state
+            .store
+            .open_pending_changes()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn source_install_cards_can_be_dismissed_and_restored() {
     let app = app().await;
     let cookie = app.login().await;

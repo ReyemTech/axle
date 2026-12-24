@@ -1062,6 +1062,14 @@ CI escalation applies using the configured delay.
   axle.toml @ abc1234 was refused"), with each reason and what stays in force ("The last good
   version, @ 1a2b3c4, is still in use until a fixed file is merged") and **Open in
   Settings**. It goes away when a fixed file is read.
+- **Review source update**: an [agent context source](sources.md) has a new commit that
+  changes its files ("acme/skills update: 1a2b3c4 to 5d6e7f8"), with the changed files and,
+  for an `auto` source, why it needs review. **Approve** serves the new commit, **Reject**
+  keeps the current one. The same card asks to follow a source again after its repository
+  moved or was deleted. See [Agent context source updates](configuration.md#agent-context-source-updates).
+- **Changed without review**: an `auto` source took an update from a trusted owner
+  ("acme/skills changed without review: 1a2b3c4 to 5d6e7f8"), with **Keep update** and
+  **Revert** (serves the previous commit again).
 - **Event sink stopped**: an approved [event sink](extensions.md#event-sinks) failed to take
   the same event 10 times in a row and was switched off. One card per sink, titled with its
   name, with the last error and **Open the Registry tab**; **Approve again** there resumes it

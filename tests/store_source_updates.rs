@@ -1,0 +1,327 @@
+//! Source polls: review cards, automatic updates for trusted owners, and moved repositories,
+//! against a stubbed GitHub, with identical results in both stores.
+use crate::common;
+
+use std::sync::Arc;
+
+use axle::clock::TestClock;
+use axle::delivery::engine::github::transport::Transport;
+use axle::delivery::github::credentials::{
+    CredentialError, GithubCredentials, Resolved, SecretToken, TokenPurpose,
+};
+use axle::delivery::links::RepoRef;
+use axle::service::sources::updates::{KIND, PollOutcome, decide, poll_source};
+use axle::store::{AgentSource, AgentSourceWrite, SourceMove, SourcePollWrite, Store};
+use common::github_stub::{GithubStub, StubResponse};
+use serde_json::json;
+use time::macros::datetime;
+
+const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const C: &str = "cccccccccccccccccccccccccccccccccccccccc";
+const SKILL: &str = "skills/a/SKILL.md";
+
+/// Anonymous reads only.
+struct NoCredentials;
+
+#[async_trait::async_trait]
+impl GithubCredentials for NoCredentials {
+    async fn token_for(
+        &self,
+        _repo: &RepoRef,
+        _purpose: TokenPurpose,
+    ) -> Result<Option<SecretToken>, CredentialError> {
+        Ok(None)
+    }
+
+    async fn resolve(
+        &self,
+        _repo: &RepoRef,
+        _purpose: TokenPurpose,
+    ) -> Result<Option<Resolved>, CredentialError> {
+        Ok(None)
+    }
+}
+
+fn now() -> time::OffsetDateTime {
+    datetime!(2026-12-24 12:00 UTC)
+}
+
+fn transport(stub: &GithubStub) -> Transport {
+    Transport::new(
+        stub.url.clone(),
+        Arc::new(NoCredentials),
+        Arc::new(TestClock::new(now())),
+        4,
+        Some(60),
+    )
+}
+
+/// `repo` at `commit` holds one file, `path`, with `body` (its blob SHA is `blob`).
+fn commit_files(stub: &GithubStub, repo: &str, commit: &str, files: &[(&str, &str, &str)]) {
+    let tree: Vec<_> = files
+        .iter()
+        .map(|(path, blob, body)| json!({"path": path, "type": "blob", "sha": blob, "size": body.len()}))
+        .collect();
+    stub.get(
+        &format!("/repos/{repo}/git/trees/{commit}?recursive=1"),
+        vec![StubResponse::ok(json!({"truncated": false, "tree": tree}))],
+    );
+    for (path, blob, body) in files {
+        let content = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, body);
+        stub.get(
+            &format!("/repos/{repo}/contents/{path}?ref={commit}"),
+            vec![StubResponse::ok(json!({
+                "sha": blob, "encoding": "base64", "content": content, "size": body.len()
+            }))],
+        );
+    }
+}
+
+fn head(stub: &GithubStub, repo: &str, commit: &str) {
+    stub.get(
+        &format!("/repos/{repo}/commits?per_page=1&sha=main"),
+        vec![StubResponse::ok(json!([{ "sha": commit }]))],
+    );
+}
+
+fn skill(body: &str) -> String {
+    format!("---\nname: a\ndescription: A\n---\n{body}\n")
+}
+
+async fn subscribe(store: &dyn Store, repo: &str, policy: &str) -> AgentSource {
+    store
+        .put_source(&AgentSourceWrite {
+            id: uuid::Uuid::now_v7(),
+            repo: repo.into(),
+            path: String::new(),
+            reference: "main".into(),
+            revision: A.into(),
+            policy: policy.into(),
+            mode: "serve".into(),
+            applies_to: json!("all"),
+            audience: json!([]),
+            live_commit: None,
+            seen_commit: Some(A.into()),
+            now: now(),
+        })
+        .await
+        .unwrap()
+}
+
+async fn source(store: &dyn Store, repo: &str) -> AgentSource {
+    store
+        .list_sources()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.repo == repo)
+        .unwrap()
+}
+
+store_matrix!(
+    review_opens_one_card_per_source_and_approval_pins,
+    |store: Arc<dyn Store>| async move {
+        let stub = GithubStub::start().await;
+        let t = transport(&stub);
+        let repo = "acme/skills";
+        let (old, new, newer) = (skill("old"), skill("new"), skill("newer"));
+        commit_files(&stub, repo, A, &[(SKILL, "1", &old)]);
+        commit_files(&stub, repo, B, &[(SKILL, "2", &new)]);
+        commit_files(&stub, repo, C, &[(SKILL, "3", &newer)]);
+        let s = subscribe(&*store, repo, "review").await;
+
+        head(&stub, repo, A);
+        assert_eq!(
+            poll_source(&*store, &t, &s, &[], now()).await.unwrap(),
+            PollOutcome::Unchanged
+        );
+
+        head(&stub, repo, B);
+        assert_eq!(
+            poll_source(&*store, &t, &s, &[], now()).await.unwrap(),
+            PollOutcome::Review
+        );
+        let s = source(&*store, repo).await;
+        assert_eq!(
+            (s.revision.as_str(), s.seen_commit.as_deref()),
+            (A, Some(B))
+        );
+        let open = store.open_pending_changes().await.unwrap();
+        assert_eq!(open.len(), 1);
+        let card = open[0].to_value.clone().unwrap();
+        assert_eq!(
+            (card["kind"].as_str(), card["to"].as_str()),
+            (Some("update"), Some(B))
+        );
+        let diff = card["files"][0]["diff"].as_str().unwrap();
+        assert!(diff.contains("-old") && diff.contains("+new"), "{diff}");
+        assert_eq!(
+            poll_source(&*store, &t, &s, &[], now()).await.unwrap(),
+            PollOutcome::Unchanged,
+            "the seen commit is not carded twice"
+        );
+
+        // A newer commit replaces the open card; the approved commit stays.
+        head(&stub, repo, C);
+        assert_eq!(
+            poll_source(&*store, &t, &s, &[], now()).await.unwrap(),
+            PollOutcome::Review
+        );
+        let open = store.open_pending_changes().await.unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].to_value.as_ref().unwrap()["to"], C);
+        assert_eq!(source(&*store, repo).await.revision, A);
+        assert!(
+            decide(&*store, open[0].id, true, "owner", now())
+                .await
+                .unwrap()
+        );
+        assert_eq!(source(&*store, repo).await.revision, C);
+        assert!(store.open_pending_changes().await.unwrap().is_empty());
+    }
+);
+
+store_matrix!(auto_applies_for_trusted_owners_and_reverts, |store: Arc<
+    dyn Store,
+>| async move {
+    let stub = GithubStub::start().await;
+    let t = transport(&stub);
+    let (old, new) = (skill("old"), skill("new"));
+    for repo in ["acme/skills", "other/skills"] {
+        commit_files(&stub, repo, A, &[(SKILL, "1", &old)]);
+        commit_files(&stub, repo, B, &[(SKILL, "2", &new)]);
+        head(&stub, repo, B);
+    }
+    let trusted = ["ACME".to_string()];
+
+    let s = subscribe(&*store, "acme/skills", "auto").await;
+    assert_eq!(
+        poll_source(&*store, &t, &s, &trusted, now()).await.unwrap(),
+        PollOutcome::AutoApplied
+    );
+    assert_eq!(source(&*store, "acme/skills").await.revision, B);
+    let card = store.open_pending_changes().await.unwrap().remove(0);
+    assert_eq!(card.to_value.as_ref().unwrap()["kind"], "auto");
+    assert!(
+        decide(&*store, card.id, false, "owner", now())
+            .await
+            .unwrap()
+    );
+    let reverted = source(&*store, "acme/skills").await;
+    assert_eq!(
+        (reverted.revision.as_str(), reverted.seen_commit.as_deref()),
+        (A, Some(B))
+    );
+    assert_eq!(
+        poll_source(&*store, &t, &reverted, &trusted, now())
+            .await
+            .unwrap(),
+        PollOutcome::Unchanged,
+        "a reverted commit is not applied again"
+    );
+
+    // Untrusted: the same update falls back to review.
+    let s = subscribe(&*store, "other/skills", "auto").await;
+    assert_eq!(
+        poll_source(&*store, &t, &s, &trusted, now()).await.unwrap(),
+        PollOutcome::Review
+    );
+    assert_eq!(source(&*store, "other/skills").await.revision, A);
+    let card = store.open_pending_changes().await.unwrap().remove(0);
+    assert_eq!(
+        card.to_value.as_ref().unwrap()["reasons"],
+        json!(["the owner is not trusted"])
+    );
+});
+
+store_matrix!(a_gone_repository_is_pinned_until_approved, |store: Arc<
+    dyn Store,
+>| async move {
+    let stub = GithubStub::start().await; // Nothing scripted: every read is a 404.
+    let t = transport(&stub);
+    let s = subscribe(&*store, "acme/gone", "review").await;
+    assert_eq!(
+        poll_source(&*store, &t, &s, &[], now()).await.unwrap(),
+        PollOutcome::Gone
+    );
+    let pinned = source(&*store, "acme/gone").await;
+    assert_eq!(
+        (pinned.policy.as_str(), pinned.revision.as_str()),
+        ("pin", A)
+    );
+    assert_eq!(
+        poll_source(&*store, &t, &pinned, &[], now()).await.unwrap(),
+        PollOutcome::Pinned
+    );
+    let card = store.open_pending_changes().await.unwrap().remove(0);
+    assert_eq!(
+        (
+            card.kind.as_str(),
+            card.to_value.as_ref().unwrap()["kind"].as_str()
+        ),
+        (KIND, Some("gone"))
+    );
+    assert!(
+        decide(&*store, card.id, true, "owner", now())
+            .await
+            .unwrap()
+    );
+    assert_eq!(source(&*store, "acme/gone").await.policy, "review");
+});
+
+store_matrix!(
+    a_stale_move_writes_nothing,
+    |store: Arc<dyn Store>| async move {
+        let s = subscribe(&*store, "acme/stale", "review").await;
+        let stale = SourceMove {
+            source_id: s.id,
+            expect: B.into(),
+            revision: C.into(),
+            policy: None,
+        };
+        let change = axle::store::PendingChangeWrite {
+            id: uuid::Uuid::now_v7(),
+            kind: KIND.into(),
+            subject: s.repo.clone(),
+            from_value: None,
+            to_value: Some(json!({"kind": "update", "source_id": s.id, "from": B, "to": C})),
+            snapshot_id: None,
+            created_at: now(),
+        };
+        let poll = SourcePollWrite {
+            source_id: s.id,
+            seen_commit: Some(C.into()),
+            apply: Some(stale.clone()),
+            change: Some(change.clone()),
+            now: now(),
+        };
+        assert!(!store.record_source_poll(&poll).await.unwrap());
+        assert!(store.open_pending_changes().await.unwrap().is_empty());
+        assert_eq!(
+            source(&*store, "acme/stale").await.seen_commit.as_deref(),
+            Some(A)
+        );
+
+        // Approving a card written for another served commit is refused and stays open.
+        let poll = SourcePollWrite {
+            apply: None,
+            ..poll
+        };
+        assert!(store.record_source_poll(&poll).await.unwrap());
+        assert!(
+            !store
+                .decide_source_change(change.id, "approved", "owner", now(), Some(&stale))
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.open_pending_changes().await.unwrap().len(), 1);
+        assert_eq!(source(&*store, "acme/stale").await.revision, A);
+        assert!(matches!(
+            store
+                .decide_source_change(uuid::Uuid::now_v7(), "approved", "owner", now(), None)
+                .await,
+            Err(axle::store::StoreError::NotFound(_))
+        ));
+    }
+);

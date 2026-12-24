@@ -18,6 +18,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 pub mod layout;
+pub mod updates;
 
 pub const MAX_SKILL_BYTES: usize = 65_536;
 pub const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
@@ -46,7 +47,14 @@ pub async fn subscribe_builtins(
     now: OffsetDateTime,
 ) -> Result<Vec<AgentSource>, Box<dyn std::error::Error + Send + Sync>> {
     let mut subscribed = Vec::with_capacity(BUILT_IN_SOURCES.len());
+    let existing = store.list_sources().await?;
     for builtin in BUILT_IN_SOURCES {
+        // Once subscribed, the poll (`updates`) moves its commit under its policy; a restart
+        // must not pin the branch head without review.
+        if let Some(source) = existing.iter().find(|s| s.repo == builtin.repo) {
+            subscribed.push(source.clone());
+            continue;
+        }
         let repo = crate::delivery::links::RepoRef::parse(builtin.repo)
             .ok_or_else(|| StoreError::Invalid("invalid built-in source repo".into()))?;
         let revision =

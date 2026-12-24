@@ -410,7 +410,7 @@ delivery.auto_merge_tiers = { high = ["migrations/**"], low = [], default = "low
   the workspace repo's binding trusts merges (then its gated keys apply at once as well; a
   repo file's never do).
 
-**Gated** (34): `delivery.auto_merge`, `delivery.auto_merge_tiers`,
+**Gated** (35): `delivery.auto_merge`, `delivery.auto_merge_tiers`,
 `delivery.auto_merge_presets`, `delivery.auto_merge_release_prs`, `delivery.auto_merge_guard`,
 `delivery.auto_merge_guard_rate`, `delivery.auto_merge_guard_min_merges`,
 `delivery.approval_max_growth`, `delivery.allow_ui_merge`, `delivery.auto_complete`,
@@ -418,7 +418,8 @@ delivery.auto_merge_tiers = { high = ["migrations/**"], low = [], default = "low
 `review.*` keys, `guardrails.enforce`, `work.autonomy`, `work.autonomy_idle_minutes`,
 `work.autonomy_max_nudges`, `work.autonomy_limit_percent`, `work.autonomy_daily_budget`,
 `work.autonomy_daily_budget_all`, `work.require_plan_default`,
-`work.auto_start_peer_requests`, `fleet.auto_dispatch` and `agent.instructions`.
+`work.auto_start_peer_requests`, `fleet.auto_dispatch`, `agent.instructions` and
+`sources.trusted_owners`.
 
 **Never from a file** (8; a file naming one is refused): `delivery.auto_merge_paused`, the
 four `knowledge.embeddings_*` keys, `harness.codex.opening_prompt`, `ui.theme` and
@@ -504,6 +505,30 @@ and `gh` credentials.
 on a project for that project; a project's text is added after yours, it does not replace
 it. Each layer holds at most 4,000 bytes (UTF-8); blank, the default, adds nothing. It works
 on SQLite and needs no repository.
+
+### Agent context source updates
+
+`axl serve` polls each [agent context source](sources.md) hourly with one conditional
+`commits` read of its ref (an unmoved ref is a free 304). Its policy decides what a new commit
+does; the commit a source serves changes only as below.
+
+| Key | Values | What it does |
+|---|---|---|
+| `sources.trusted_owners` | A list of GitHub owners, default `[]`, your defaults only, gated | Sources owned by one of these (and the official marketplace, `ReyemTech/axle-plugins`) may use the `auto` policy. |
+
+- `pin`: not polled; nothing changes.
+- `review`: when files under the source's path changed, **Needs you** shows one
+  **Review source update** card per source, with the changed files (the change keeps each
+  file's diff). A newer commit replaces the open card. **Approve** serves the new commit;
+  **Reject** keeps the old one, and that commit does not ask again.
+- `auto`: the update serves at once and **Needs you** shows **Changed without review**, with
+  **Keep update** and **Revert**. It falls back to `review` when the owner is not trusted, the
+  source is in `install` mode, the update adds a skill, changes anything but markdown (a
+  script, a manifest, `marketplace.json`), touches an `always` skill, or has files that could
+  not be read. The card lists the reason.
+- A repository that answers 404, 410 or a redirect (deleted, renamed or transferred) keeps
+  its snapshot: the source is set to `pin`, and a card asks to follow it again (**Approve**
+  restores its policy; **Reject** leaves it pinned).
 
 ### Knowledge embeddings
 

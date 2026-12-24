@@ -111,6 +111,10 @@ pub enum Need {
     HandoffLoaded,
     /// A plugin contains executable parts whose first install needs owner approval.
     SourceInstall,
+    /// A source's new commit waits for review, or its repository moved (`source_update`).
+    SourceUpdate,
+    /// A source with the auto policy took an update without review; keep or revert it.
+    SourceAutoUpdated,
     /// The GitHub App lacks a permission, event or webhook setting Axle asks for, or an
     /// installation has not accepted one (`service::github_app_sync`).
     GithubApp,
@@ -148,6 +152,8 @@ impl Need {
             | Need::HandoffReady
             | Need::HandoffLoaded
             | Need::SourceInstall
+            | Need::SourceUpdate
+            | Need::SourceAutoUpdated
             | Need::GithubApp
             | Need::WaitingOnAgents
             | Need::ReviewCap
@@ -196,6 +202,8 @@ impl Need {
             Need::HandoffReady => "handoff-ready",
             Need::HandoffLoaded => "handoff-loaded",
             Need::SourceInstall => "source-install",
+            Need::SourceUpdate => "source-update",
+            Need::SourceAutoUpdated => "source-auto-updated",
             Need::GithubApp => "github-app",
             Need::WaitingOnAgents => "waiting-on-agents",
             Need::RunFailed => "run-failed",
@@ -231,6 +239,8 @@ impl Need {
             Need::HandoffReady => "Handoff ready",
             Need::HandoffLoaded => "Handoff loaded",
             Need::SourceInstall => "Approve plugin install",
+            Need::SourceUpdate => "Review source update",
+            Need::SourceAutoUpdated => "Changed without review",
             Need::GithubApp => "GitHub App settings",
             Need::WaitingOnAgents => "Waiting on agents",
             Need::RunFailed => "Fleet run failed",
@@ -268,6 +278,11 @@ impl Need {
             Need::HandoffReady => ("handoff ready", "handoffs ready"),
             Need::HandoffLoaded => ("handoff loaded", "handoffs loaded"),
             Need::SourceInstall => ("plugin install approval", "plugin install approvals"),
+            Need::SourceUpdate => ("source update", "source updates"),
+            Need::SourceAutoUpdated => (
+                "source changed without review",
+                "sources changed without review",
+            ),
             Need::GithubApp => ("GitHub App settings", "GitHub App settings"),
             Need::WaitingOnAgents => ("waiting on agents", "waiting on agents"),
             Need::RunFailed => ("fleet run failed", "fleet runs failed"),
@@ -828,7 +843,7 @@ pub(super) async fn needs_you(
 /// that has meanwhile been archived hides nothing and is pruned on the next full read.
 pub(super) async fn card_by_key(state: &AppState, key: &str) -> StoreResult<Option<NeedCard>> {
     let (kind, subject) = key.split_once(':').unwrap_or((key, ""));
-    if kind == "source_install" {
+    if kind == "source_install" || kind == crate::service::sources::updates::KIND {
         return Ok(source_install_needs(
             state.store.open_pending_changes().await?,
             state.clock.now(),
@@ -966,19 +981,34 @@ fn source_install_needs(
     let mut cards = Vec::new();
     for change in pending
         .into_iter()
-        .filter(|c| c.kind == "source_install")
+        .filter(|c| c.kind == "source_install" || c.kind == crate::service::sources::updates::KIND)
         .filter(|c| only.is_none_or(|id| c.id.to_string() == id))
     {
+        let (need, title, preview) = if change.kind == "source_install" {
+            (
+                Need::SourceInstall,
+                peer_line(&change.subject, TITLE_CUT),
+                change.to_value.as_ref().map(source_approval_preview),
+            )
+        } else {
+            let v = change.to_value.clone().unwrap_or_default();
+            let (need, title) = source_update_title(&change.subject, &v);
+            (
+                need,
+                peer_line(&title, TITLE_CUT),
+                Some(source_update_preview(&v)),
+            )
+        };
         cards.push(NeedCard {
-            need: Need::SourceInstall,
-            class: Need::SourceInstall.class(),
+            need,
+            class: need.class(),
             aspect: "plan-submitted",
-            title: peer_line(&change.subject, TITLE_CUT),
+            title,
             href: "/ui/".into(),
             project: None,
             agent: None,
             task_title: None,
-            preview: change.to_value.as_ref().map(source_approval_preview),
+            preview,
             plan_html: None,
             plan_only: false,
             plan_model: None,
@@ -1005,7 +1035,7 @@ fn source_install_needs(
             autonomy_project: None,
             also_unblocks: Vec::new(),
             subject: None,
-            key: format!("source_install:{}", change.id),
+            key: format!("{}:{}", change.kind, change.id),
             fingerprint: fingerprint(&[&change.id.to_string()]),
             about: None,
         });
@@ -1430,6 +1460,61 @@ async fn cards_from(
         run.sort_by_key(|c| std::cmp::Reverse(c.priority.unwrap_or_default().rank()));
     }
     Ok(cards)
+}
+
+/// A `source_update` card's need and title: a review, an automatic update, or a moved repo.
+fn source_update_title(repo: &str, v: &serde_json::Value) -> (Need, String) {
+    let short = |key: &str| {
+        let sha = v[key].as_str().unwrap_or_default();
+        sha.get(..7).unwrap_or(sha).to_owned()
+    };
+    match v["kind"].as_str() {
+        Some("auto") => (
+            Need::SourceAutoUpdated,
+            format!(
+                "{repo} changed without review: {} to {}",
+                short("from"),
+                short("to")
+            ),
+        ),
+        Some("gone") => (
+            Need::SourceUpdate,
+            format!(
+                "{repo} moved, was deleted or was transferred: pinned at {}",
+                short("from")
+            ),
+        ),
+        _ => (
+            Need::SourceUpdate,
+            format!("{repo} update: {} to {}", short("from"), short("to")),
+        ),
+    }
+}
+
+/// A `source_update` card's preview: why it needs review and which files changed.
+fn source_update_preview(v: &serde_json::Value) -> String {
+    let mut parts = Vec::new();
+    if v["kind"] == "gone" {
+        parts.push(
+            "The repository no longer answers at this name. The pinned snapshot keeps serving; \
+             approve to follow it again, reject to keep it pinned."
+                .to_owned(),
+        );
+    }
+    if let Some(reasons) = v["reasons"].as_array().filter(|r| !r.is_empty()) {
+        let reasons: Vec<&str> = reasons.iter().filter_map(|r| r.as_str()).collect();
+        parts.push(format!("Needs review: {}", reasons.join("; ")));
+    }
+    // The per-file diffs stay on the change for the Agent context page; the card names files.
+    for file in v["files"].as_array().into_iter().flatten() {
+        let path = file["path"].as_str().unwrap_or_default();
+        let status = file["status"].as_str().unwrap_or_default();
+        parts.push(format!("{status} {path}"));
+    }
+    if let Some(more) = v["more_files"].as_u64().filter(|n| *n > 0) {
+        parts.push(format!("and {more} more files"));
+    }
+    peer_line(&parts.join(" · "), PREVIEW)
 }
 
 fn source_approval_preview(value: &serde_json::Value) -> String {

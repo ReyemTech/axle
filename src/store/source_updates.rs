@@ -1,0 +1,28 @@
+//! Source update polls and their decisions (`service::sources::updates`).
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use super::PendingChangeWrite;
+
+/// Moves a source's served commit (and, when set, its policy), only while it still serves
+/// `expect`: a decision or poll that raced another one writes nothing.
+#[derive(Debug, Clone)]
+pub struct SourceMove {
+    pub source_id: Uuid,
+    pub expect: String,
+    pub revision: String,
+    pub policy: Option<String>,
+}
+
+/// One poll of a source, written in one transaction by `Store::record_source_poll`.
+#[derive(Debug, Clone)]
+pub struct SourcePollWrite {
+    pub source_id: Uuid,
+    /// The newest commit the poll saw on the source's ref; `None` keeps the stored one.
+    pub seen_commit: Option<String>,
+    pub apply: Option<SourceMove>,
+    /// Opened after every open change of the same kind and subject is marked superseded, so a
+    /// source has one open card of each kind.
+    pub change: Option<PendingChangeWrite>,
+    pub now: OffsetDateTime,
+}

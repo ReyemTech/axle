@@ -4765,6 +4765,25 @@ impl Store for MeteredStore {
         )
         .await
     }
+    async fn record_source_poll(&self, poll: &SourcePollWrite) -> StoreResult<bool> {
+        self.timed("record_source_poll", self.inner.record_source_poll(poll))
+            .await
+    }
+    async fn decide_source_change(
+        &self,
+        id: uuid::Uuid,
+        state: &str,
+        actor: &str,
+        now: OffsetDateTime,
+        apply: Option<&SourceMove>,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "decide_source_change",
+            self.inner
+                .decide_source_change(id, state, actor, now, apply),
+        )
+        .await
+    }
     async fn put_source(&self, x: &AgentSourceWrite) -> StoreResult<AgentSource> {
         self.timed("put_source", self.inner.put_source(x)).await
     }

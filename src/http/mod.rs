@@ -704,6 +704,22 @@ impl AppState {
                                     .saturating_mul(2)
                                     .min(Duration::from_secs(15 * 60));
                             }
+                            // Then poll every source hourly on the same transport, so its
+                            // ETags make an unmoved ref a free 304.
+                            loop {
+                                tokio::select! {
+                                    _ = bootstrap_term.wait() => return,
+                                    _ = tokio::time::sleep(crate::service::sources::updates::POLL_INTERVAL) => {}
+                                }
+                                tokio::select! {
+                                    _ = bootstrap_term.wait() => return,
+                                    _ = crate::service::sources::updates::poll_sources(
+                                        &*bootstrap_state.store,
+                                        forge.transport(),
+                                        bootstrap_state.clock.now(),
+                                    ) => {}
+                                }
+                            }
                         });
                         // Each loop is boxed: inline, the join holds all their futures at
                         // once and polling it overflowed a debug build's 2 MiB test stack.
