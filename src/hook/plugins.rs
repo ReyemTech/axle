@@ -98,6 +98,9 @@ mod tests {
         assert_eq!(got[2].marketplace_repo.as_deref(), Some("Acme/market"));
         assert_eq!(got[2].git_commit_sha.as_deref(), Some("abc"));
         assert_eq!(got[1].marketplace_repo, None);
+        // `Path::starts_with` compares whole components: a sibling folder is not inside.
+        let sibling = read(home.as_path(), Some(Path::new("/work/application"))).unwrap();
+        assert!(!sibling.iter().any(|p| p.plugin == "near@market"));
         assert!(read(home.as_path(), None).is_some());
         assert!(read(&home.join("missing"), None).is_none());
         let _ = std::fs::remove_dir_all(&home);
