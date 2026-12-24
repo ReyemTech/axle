@@ -68,6 +68,7 @@ RFC 3339.
 | `GET /v1/operator/autonomy` | `teammate` | query `project` (a key) | As [`GET /v1/autonomy`](http-api.md#get-v1autonomy) |
 | `GET /v1/operator/usage` | `teammate` | query `days` (default 7) | `Usage`: the total and by project |
 | `GET /v1/operator/stats` | `teammate` | | `Stats`: tasks by status, unread mail |
+| `GET /v1/operator/events` | `teammate` | header `Last-Event-ID` | `text/event-stream` of `PublicEvent`; see [Events](#events) |
 | `POST /v1/operator/tasks` | `device` | `CreateTask` | `TaskView` |
 | `POST /v1/operator/tasks/{id}/post` | `device` | `Post` | `MessageView` |
 | `POST /v1/operator/tasks/{id}/plan/approve` | `device` | `PlanApprove` (`plan`, `option`, `note`) | `TaskView` |
@@ -106,5 +107,33 @@ curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"plan": "0193…"}' https://axle.example/v1/operator/tasks/0193…/plan/approve
 ```
 
-A live event stream (`GET /v1/operator/events`) is planned; until then, poll
-`/v1/operator/needs` and `/v1/operator/stats`.
+## Events
+
+`GET /v1/operator/events` is a server-sent event stream of the scope's public events, every
+project's: the same `axle.event/1` payloads an [event sink](extensions.md#event-sinks) gets
+(`{schema, id, type, occurred_at, project, data}`, see
+[the HTTP API](http-api.md#public-events-axleevent1)). Ids and states only: never a title,
+body, prompt, agent or session. Events are hints: on one, re-read what it names.
+
+- Each event is a plain SSE `message` whose `id:` is its outbox sequence (a number), and
+  ids never go down. On PostgreSQL a write that committed late, after a higher one was
+  sent, comes with the highest id sent before it; the payload's own `id` (`evt_…`) is
+  unique per event.
+- **Resume.** Reconnect with `Last-Event-ID: <the last id you read>` (a browser's
+  `EventSource` does this itself). The stream first sends every event after it, in order,
+  then the live ones, with none repeated or skipped between the two.
+- **Reset.** When the outbox no longer holds that id (it keeps
+  `AXL_OUTBOX_RETENTION_DAYS`, 30 days by default) or it is not one this stream sent, the
+  stream sends one `event: reset` (data `{}`, `id:` the newest event), then live events
+  from there. Re-read everything you show; the ids after it are new to you.
+- **Limit.** On PostgreSQL, an event that commits after a higher id you already read, while
+  you were disconnected, is not replayed (the resume sends nothing twice). Events are
+  hints, so the next re-read of what you show picks its change up.
+- **Liveness.** Every 30 seconds the stream checks its token again and ends when it was
+  revoked or lost the scope's grant; the reconnect is then a 401. A server shutting down
+  ends it too. Comments (`:`) keep the connection open.
+
+```sh
+curl -sN -H "Authorization: Bearer $TOKEN" -H 'Last-Event-ID: 4182' \
+  https://axle.example/v1/operator/events
+```

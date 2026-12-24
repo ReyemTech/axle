@@ -410,6 +410,9 @@ pub struct ServerConfig {
     pub engine_reconcile: std::time::Duration,
     /// AXL_ENGINE_LOG_RETENTION_DAYS (default 30; 0 keeps forever).
     pub engine_log_retention_days: u32,
+    /// How often `GET /v1/operator/events` re-checks its token (30 s; no variable, tests
+    /// shorten it), so a revoked token's stream ends.
+    pub operator_stream_recheck: std::time::Duration,
     /// The key that seals delivery webhook secrets (`AXL_SECRET_KEY`); webhooks are off
     /// without it.
     pub secret_key: Option<crate::delivery::seal::SecretKey>,
@@ -698,6 +701,7 @@ impl ServerConfig {
                 },
             },
             engine_log_retention_days: non_negative(&get, "AXL_ENGINE_LOG_RETENTION_DAYS", 30)?,
+            operator_stream_recheck: std::time::Duration::from_secs(30),
             secret_key: match get("AXL_SECRET_KEY") {
                 Some(raw) if !raw.trim().is_empty() => {
                     Some(crate::delivery::seal::SecretKey::from_base64(&raw)?)

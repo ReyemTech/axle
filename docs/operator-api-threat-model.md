@@ -23,6 +23,11 @@ with the next ones. The roles above are what they will enforce.
 Until it is revoked, a device token can:
 
 - read everything in the scope it is granted: tasks, plans, messages, settings, autonomy;
+- follow the scope's event stream (`GET /v1/operator/events`), even as a `teammate`. It
+  reveals when each task, request, message, setting and project's delivery health changed,
+  with ids, states, project keys and setting keys, as an event sink sees them; never a
+  title, body, prompt, agent or session. Its `id` is the outbox sequence, which also shows
+  roughly how many events the server's scopes wrote in between;
 - act on tasks, approve plans and requests;
 - post as the human. Agents treat that text as the owner's (`[from the human owner …]`);
 - write settings and project autonomy, and pause wake-ups.
@@ -34,7 +39,8 @@ It cannot:
 - act as an agent: `/mcp` and every agent route answer 403 `wrong_token_kind`;
 - reach an embedder's extension routes;
 - outlive a revoke: every request reads the token again, so the request after a revoke is
-  refused (401).
+  refused (401). An open event stream checks its token every 30 seconds and ends at the
+  first check after a revoke, so it can carry at most about 30 seconds of events past it.
 
 A pairing code is not a token: the QR holds `axle://pair?url=<server>&code=<code>`, the
 code works once and lives 5 minutes, and the page shows it only in the response that made

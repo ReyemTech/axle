@@ -128,7 +128,27 @@ pub fn public_event(
     occurred_at: OffsetDateTime,
 ) -> Option<Value> {
     let event = Event::from_outbox(kind, payload).ok()?;
-    let (ty, data) = map(&event, project)?;
+    public_json(&event, project, project_key, id, occurred_at)
+}
+
+/// The project an event is about, for a reader of every project's events (the operator
+/// stream): the one [`map`] is then asked about.
+pub fn project_of(event: &Event) -> Option<ProjectId> {
+    match event {
+        Event::DeliveryHealthChanged { scope, .. } => scope.parse().ok(),
+        _ => event.project_id(),
+    }
+}
+
+/// [`public_event`] for an event already read back.
+pub fn public_json(
+    event: &Event,
+    project: ProjectId,
+    project_key: &str,
+    id: &str,
+    occurred_at: OffsetDateTime,
+) -> Option<Value> {
+    let (ty, data) = map(event, project)?;
     let at = occurred_at
         .replace_nanosecond(0)
         .ok()?

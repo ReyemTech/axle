@@ -1,0 +1,5 @@
+# .axle/specs/axl-ff1dd8fe.toml: Operator API 3/3, the operator event stream with resume
+
+[[spec]]
+name = "event-stream-resumes"
+run = "cargo nextest run --test server -E 'test(/^http_operator::event_stream_resumes_after_last_event_id/)'"
