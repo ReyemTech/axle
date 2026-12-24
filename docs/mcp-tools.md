@@ -283,8 +283,11 @@ one that applies to all) and `locked`. The project's own sources come first: on 
 they win, and the cap of 50 skills keeps them first. A source the workspace repo's
 `axle.toml` locks (`lock = ["source:<owner>/<repo>"]`) comes before both, and a project
 cannot turn it off. `dropped` names what is not served and why (turned off for this project,
-shadowed by another source, over the cap, or not read yet: a source's first read waits at
-most 2 seconds and finishes in the background). `errors` names disables a lock overrides.
+shadowed by another source, over the cap, not read yet, or a marketplace entry without a
+pinned `sha` in a `pin` or `review` source). `whoami` and the SessionStart text never wait on
+GitHub: a source commit not read yet is read in the background and served from the next
+call; a read where a file failed is read again after a minute. `errors` names disables a
+lock overrides.
 Sources in `install` mode, personal sources and the built-in official marketplace are not
 served here. A project turns a source or a skill off on its
 [Agent context page](web-ui.md#settings); the next call sees it.

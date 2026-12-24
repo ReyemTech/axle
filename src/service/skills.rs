@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -21,9 +21,8 @@ use crate::store::{AgentSource, SourceDisable, Store, StoreError};
 pub const MAX_SKILLS: usize = 50;
 /// The most characters of a description the skill list shows.
 pub const DESCRIPTION_CHARS: usize = 160;
-/// How long a session read waits for a source it has not read yet; a slower read goes on and
-/// fills the cache for the next one.
-const FETCH_WAIT: Duration = Duration::from_secs(2);
+/// How long a read with a transient failure is served before it is read again.
+const PARTIAL_TTL: Duration = Duration::from_secs(60);
 /// Source commits kept in memory per process.
 const CACHE_ENTRIES: usize = 64;
 
@@ -31,11 +30,32 @@ const CACHE_ENTRIES: usize = 64;
 pub const KIND_SOURCE: &str = "source";
 pub const KIND_SKILL: &str = "skill";
 
-/// The skills read from each source commit, in memory. A commit never changes, so an entry
-/// never goes stale; a new commit is a new key.
+/// What one source commit serves: its skills, and the external entries it refused because
+/// they name no pinned commit.
+#[derive(Debug, Clone, Default)]
+pub struct SourceRead {
+    pub skills: Vec<Skill>,
+    pub unpinned: Vec<String>,
+}
+
+impl From<Vec<Skill>> for SourceRead {
+    fn from(skills: Vec<Skill>) -> Self {
+        Self {
+            skills,
+            unpinned: vec![],
+        }
+    }
+}
+
+/// A cached read and, for a partial one, when it expires.
+type Entry = (Arc<SourceRead>, Option<Instant>);
+
+/// The skills read from each source commit, in memory. A complete read of a commit never
+/// goes stale (a new commit is a new key); a read where a file or an external repository
+/// failed is kept only for [`PARTIAL_TTL`], then read again.
 #[derive(Default)]
 pub struct SkillCache {
-    map: Mutex<HashMap<String, Arc<Vec<Skill>>>>,
+    map: Mutex<HashMap<String, Entry>>,
     inflight: Mutex<HashSet<String>>,
 }
 
@@ -49,31 +69,37 @@ pub fn commit_of(source: &AgentSource) -> &str {
 }
 
 impl SkillCache {
-    /// Stores the skills of `repo` (under `path`) at `commit`.
-    pub fn insert(&self, repo: &str, path: &str, commit: &str, skills: Vec<Skill>) {
+    /// Stores the complete read of `repo` (under `path`) at `commit`.
+    pub fn insert(&self, repo: &str, path: &str, commit: &str, read: impl Into<SourceRead>) {
+        self.put(key(repo, path, commit), read.into(), None);
+    }
+
+    fn put(&self, k: String, read: SourceRead, expires: Option<Instant>) {
         let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
         // shortcut: drops every entry when full; an LRU only if sources outgrow 64 commits.
         if map.len() >= CACHE_ENTRIES {
             map.clear();
         }
-        map.insert(key(repo, path, commit), Arc::new(skills));
+        map.insert(k, (Arc::new(read), expires));
     }
 
-    fn get(&self, k: &str) -> Option<Arc<Vec<Skill>>> {
-        self.map
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(k)
-            .cloned()
+    fn get(&self, k: &str) -> Option<Arc<SourceRead>> {
+        let map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        let (read, expires) = map.get(k)?;
+        if expires.is_some_and(|at| Instant::now() >= at) {
+            return None;
+        }
+        Some(read.clone())
     }
 
-    /// The skills of `source` at its commit: cached, else read from GitHub, waiting at most
-    /// [`FETCH_WAIT`]. `None` while the read is still running or after it failed.
-    pub async fn load(
+    /// The read of `source` at its commit, from the cache only: this never waits on GitHub,
+    /// so `/v1/context` stays well inside the hook's timeout. On a miss (or an expired
+    /// partial read) it starts one background read, which fills the cache for a later call.
+    pub fn load(
         self: &Arc<Self>,
         source: &AgentSource,
         forge: impl FnOnce() -> Arc<GithubForge>,
-    ) -> Option<Arc<Vec<Skill>>> {
+    ) -> Option<Arc<SourceRead>> {
         let k = key(&source.repo, &source.path, commit_of(source));
         if let Some(hit) = self.get(&k) {
             return Some(hit);
@@ -90,25 +116,34 @@ impl SkillCache {
         let forge = forge();
         let mut source = source.clone();
         source.revision = commit_of(&source).to_owned();
-        let task = tokio::spawn(async move {
+        tokio::spawn(async move {
             let read =
-                crate::service::sources::fetch_source_layout(forge.transport(), &source).await;
+                crate::service::sources::fetch_served_layout(forge.transport(), &source).await;
             if let Ok(layout) = read {
-                cache.insert(
-                    &source.repo,
-                    &source.path,
-                    &source.revision,
-                    layout.contents.skills,
+                let expires = layout.incomplete.then(|| Instant::now() + PARTIAL_TTL);
+                let unpinned = layout
+                    .contents
+                    .dropped
+                    .iter()
+                    .filter(|d| d.reason == crate::service::sources::UNPINNED_EXTERNAL)
+                    .map(|d| d.path.clone())
+                    .collect();
+                cache.put(
+                    k.clone(),
+                    SourceRead {
+                        skills: layout.contents.skills,
+                        unpinned,
+                    },
+                    expires,
                 );
             }
             cache
                 .inflight
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .remove(&key(&source.repo, &source.path, &source.revision));
+                .remove(&k);
         });
-        let _ = tokio::time::timeout(FETCH_WAIT, task).await;
-        self.get(&k)
+        None
     }
 }
 
@@ -207,7 +242,7 @@ pub fn locked_error(kind: &str, target: &str, repo: &str) -> String {
 /// `None` when not read yet), the project's `disables` and the workspace's `locks`.
 pub fn resolve(
     project: Option<&Project>,
-    sources: &[(AgentSource, Option<Arc<Vec<Skill>>>)],
+    sources: &[(AgentSource, Option<Arc<SourceRead>>)],
     disables: &[SourceDisable],
     locks: &[String],
 ) -> SessionSkills {
@@ -234,15 +269,22 @@ pub fn resolve(
                 continue;
             }
         }
-        let Some(skills) = skills else {
+        let Some(read) = skills else {
             out.dropped.push(Dropped {
                 name: source.repo.clone(),
                 source: source.repo.clone(),
-                reason: "not read yet: its commit is being fetched".into(),
+                reason: "not read yet: its commit is being read in the background".into(),
             });
             continue;
         };
-        for skill in skills.iter() {
+        for repo in &read.unpinned {
+            out.dropped.push(Dropped {
+                name: repo.clone(),
+                source: source.repo.clone(),
+                reason: crate::service::sources::UNPINNED_EXTERNAL.into(),
+            });
+        }
+        for skill in read.skills.iter() {
             candidates.push((lock, layer, source, skill));
         }
     }
@@ -303,8 +345,8 @@ pub async fn workspace_locks(store: &dyn Store) -> Result<Vec<String>, StoreErro
 }
 
 /// What a session in `project` is served now: reads the sources, the project's disables and
-/// the workspace's locks, and each source's skills through `cache` (`forge` builds the
-/// GitHub reader on a miss).
+/// the workspace's locks, and each source's skills from `cache` (`forge` builds the GitHub
+/// reader for a miss's background read). It never waits on GitHub.
 pub async fn for_project(
     store: &dyn Store,
     cache: &Arc<SkillCache>,
@@ -326,7 +368,7 @@ pub async fn for_project(
             && servable(&source)
             && (!disabled(&disables, KIND_SOURCE, &source.repo) || locked(&locks, &source.repo));
         let skills = if wanted {
-            cache.load(&source, &forge).await
+            cache.load(&source, &forge)
         } else {
             None
         };
@@ -429,6 +471,10 @@ mod tests {
         }
     }
 
+    fn read(skills: Vec<Skill>) -> Arc<SourceRead> {
+        Arc::new(skills.into())
+    }
+
     fn project() -> Project {
         Project {
             id: crate::domain::ProjectId::new(),
@@ -465,15 +511,15 @@ mod tests {
         let sources = [
             (
                 source("acme/all", json!("all")),
-                Some(Arc::new(vec![skill("review"), skill("deploy")])),
+                Some(read(vec![skill("review"), skill("deploy")])),
             ),
             (
                 source("acme/web-only", json!([p.key])),
-                Some(Arc::new(vec![skill("review")])),
+                Some(read(vec![skill("review")])),
             ),
             (
                 source("acme/other", json!(["github.com/acme/other"])),
-                Some(Arc::new(vec![skill("other")])),
+                Some(read(vec![skill("other")])),
             ),
         ];
         let s = resolve(Some(&p), &sources, &[], &[]);
@@ -495,11 +541,11 @@ mod tests {
         let sources = [
             (
                 source("acme/a", json!("all")),
-                Some(Arc::new(vec![skill("one"), skill("two")])),
+                Some(read(vec![skill("one"), skill("two")])),
             ),
             (
                 source("acme/b", json!("all")),
-                Some(Arc::new(vec![skill("three")])),
+                Some(read(vec![skill("three")])),
             ),
         ];
         let disables = [off(&p, KIND_SOURCE, "acme/b"), off(&p, KIND_SKILL, "two")];
@@ -521,11 +567,11 @@ mod tests {
         let sources = [
             (
                 source("acme/locked", json!("all")),
-                Some(Arc::new(vec![skill("review")])),
+                Some(read(vec![skill("review")])),
             ),
             (
                 source("acme/mine", json!([p.id.to_string()])),
-                Some(Arc::new([vec![skill("review")], many].concat())),
+                Some(read([vec![skill("review")], many].concat())),
             ),
         ];
         let locks = ["source:acme/locked".to_string()];
@@ -544,7 +590,7 @@ mod tests {
         personal.audience = json!(["someone"]);
         let builtin = source("reyemtech/axle-plugins", json!("all"));
         let unread = source("acme/unread", json!("all"));
-        let has = Some(Arc::new(vec![skill("x")]));
+        let has = Some(read(vec![skill("x")]));
         let s = resolve(
             None,
             &[
@@ -567,7 +613,7 @@ mod tests {
         let skills: Vec<Skill> = (0..40).map(|i| skill(&format!("s{i}"))).collect();
         let s = resolve(
             Some(&p),
-            &[(source("acme/a", json!("all")), Some(Arc::new(skills)))],
+            &[(source("acme/a", json!("all")), Some(read(skills)))],
             &[],
             &[],
         );
@@ -578,5 +624,72 @@ mod tests {
         assert!(cut.contains("more: the axle `whoami` tool"));
         assert_eq!(section(&s, 10), None);
         assert_eq!(section(&SessionSkills::default(), 1000), None);
+    }
+
+    #[test]
+    fn unpinned_external_entries_are_listed_as_dropped() {
+        let read = Arc::new(SourceRead {
+            skills: vec![skill("x")],
+            unpinned: vec!["team/extra".into()],
+        });
+        let s = resolve(
+            None,
+            &[(source("acme/m", json!("all")), Some(read))],
+            &[],
+            &[],
+        );
+        assert_eq!(names(&s), [("x", "acme/m")]);
+        assert_eq!(s.dropped[0].name, "team/extra");
+        assert_eq!(
+            s.dropped[0].reason,
+            crate::service::sources::UNPINNED_EXTERNAL
+        );
+    }
+
+    #[test]
+    fn a_partial_read_expires_and_a_complete_one_does_not() {
+        let cache = SkillCache::default();
+        cache.put("k".into(), vec![skill("x")].into(), Some(Instant::now()));
+        assert!(
+            cache.get("k").is_none(),
+            "an expired partial read is read again"
+        );
+        cache.put(
+            "k".into(),
+            vec![skill("x")].into(),
+            Some(Instant::now() + PARTIAL_TTL),
+        );
+        assert!(cache.get("k").is_some());
+        cache.insert("r", "", "c", vec![skill("x")]);
+        assert!(cache.get(&key("r", "", "c")).is_some());
+    }
+
+    /// A GitHub that accepts connections and never answers: a miss must still return at once.
+    #[tokio::test]
+    async fn a_cold_source_never_blocks_the_caller() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        let cache = Arc::new(SkillCache::default());
+        let forge = || {
+            Arc::new(GithubForge::new(
+                api.clone(),
+                Arc::new(crate::delivery::github::credentials::StaticToken(None)),
+                Arc::new(crate::clock::SystemClock),
+                crate::delivery::engine::github::GithubForgeOptions {
+                    concurrency: 2,
+                    budget_percent: None,
+                },
+            ))
+        };
+        let src = source("acme/slow", json!("all"));
+        let started = std::time::Instant::now();
+        assert!(cache.load(&src, forge).is_none());
+        // A second call while the first read runs starts no other read and returns at once.
+        assert!(cache.load(&src, forge).is_none());
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert_eq!(cache.inflight.lock().unwrap().len(), 1);
+        let s = resolve(None, &[(src, None)], &[], &[]);
+        assert!(s.dropped[0].reason.starts_with("not read yet"));
+        drop(listener);
     }
 }

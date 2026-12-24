@@ -2046,7 +2046,8 @@ single skill to that project's sessions at once (the next `whoami` or SessionSta
 **Turn on here** undoes it. A source the workspace repo's `axle.toml` locks
 (`lock = ["source:<owner>/<repo>"]`) cannot be turned off: its button is disabled, and a
 disable stored before the lock shows as an error and is ignored. **Not served** lists skills
-dropped by a disable, a name clash, the 50-skill cap or a first read still running. On the
+dropped by a disable, a name clash, the 50-skill cap, a first read still running in the
+background, or an unpinned marketplace entry in a `pin` or `review` source. On the
 workspace defaults the lists show what applies to every project, without the switches.
 
 Agent context repositories are pinned to a resolved commit and bounded before Axle reads their

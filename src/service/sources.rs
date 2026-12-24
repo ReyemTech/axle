@@ -27,6 +27,8 @@ pub const MAX_SKILL_FILE_BYTES: usize = 1024 * 1024;
 pub const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SOURCE_FILE_BYTES: usize = MAX_SKILL_BYTES + 32_768;
 const MAX_SOURCE_FILE_CONCURRENCY: usize = 8;
+/// Why a file a source lists was not read: a transient failure, unlike a cap.
+const READ_FAILED: &str = "file could not be read as bounded text";
 pub const OFFICIAL_MARKETPLACE_REPO: &str = "ReyemTech/axle-plugins";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuiltInSource {
@@ -223,6 +225,7 @@ pub async fn fetch_layout(
         String::new(),
         commit.to_owned(),
         0,
+        false,
         &mut seen,
     )
     .await
@@ -231,6 +234,28 @@ pub async fn fetch_layout(
 pub async fn fetch_source_layout(
     transport: &crate::delivery::engine::github::transport::Transport,
     source: &AgentSource,
+) -> Result<layout::LayoutContents, crate::delivery::engine::ObserveError> {
+    fetch_source_layout_with(transport, source, false).await
+}
+
+/// What a source serves to sessions: like [`fetch_source_layout`], but a `pin` or `review`
+/// source refuses a marketplace entry with no pinned `sha` (listed in `dropped` with
+/// [`UNPINNED_EXTERNAL`]) instead of resolving its ref, so its served text cannot move.
+pub async fn fetch_served_layout(
+    transport: &crate::delivery::engine::github::transport::Transport,
+    source: &AgentSource,
+) -> Result<layout::LayoutContents, crate::delivery::engine::ObserveError> {
+    fetch_source_layout_with(transport, source, source.policy != "auto").await
+}
+
+/// Why a served `pin` or `review` source left out an external entry.
+pub const UNPINNED_EXTERNAL: &str =
+    "external entry has no pinned sha; a pin or review source serves pinned entries only";
+
+async fn fetch_source_layout_with(
+    transport: &crate::delivery::engine::github::transport::Transport,
+    source: &AgentSource,
+    pinned_only: bool,
 ) -> Result<layout::LayoutContents, crate::delivery::engine::ObserveError> {
     let repo = crate::delivery::links::RepoRef::parse(&source.repo)
         .ok_or(crate::delivery::engine::ObserveError::Decode)?;
@@ -241,6 +266,7 @@ pub async fn fetch_source_layout(
         source.path.clone(),
         source.revision.clone(),
         0,
+        pinned_only,
         &mut seen,
     )
     .await
@@ -252,6 +278,7 @@ fn fetch_layout_inner<'a>(
     root_path: String,
     commit: String,
     depth: usize,
+    pinned_only: bool,
     seen: &'a mut std::collections::BTreeSet<String>,
 ) -> std::pin::Pin<
     Box<
@@ -330,7 +357,7 @@ fn fetch_layout_inner<'a>(
                             None,
                             Some(DroppedPart {
                                 path,
-                                reason: "file could not be read as bounded text".into(),
+                                reason: READ_FAILED.into(),
                             }),
                         )
                     }
@@ -348,6 +375,7 @@ fn fetch_layout_inner<'a>(
         }
         skipped.sort_by(|a, b| a.path.cmp(&b.path));
         let mut result = layout::inspect_layout(files);
+        result.incomplete = skipped.iter().any(|d| d.reason == READ_FAILED);
         result.contents.dropped.extend(skipped);
         mark_scan_truncated(&mut result.contents, &root_path, scan_truncated);
         if depth < MAX_EXTERNAL_DEPTH {
@@ -382,6 +410,13 @@ fn fetch_layout_inner<'a>(
                         });
                         continue;
                     }
+                    None if pinned_only => {
+                        result.contents.dropped.push(DroppedPart {
+                            path: entry.repo,
+                            reason: UNPINNED_EXTERNAL.into(),
+                        });
+                        continue;
+                    }
                     None => match entry.reference.as_deref() {
                         Some(reference) => match crate::delivery::github::registry::resolve_ref(
                             transport,
@@ -392,6 +427,7 @@ fn fetch_layout_inner<'a>(
                         {
                             Ok(sha) => sha,
                             Err(_) => {
+                                result.incomplete = true;
                                 result.contents.dropped.push(DroppedPart {
                                     path: entry.repo,
                                     reason: "external ref could not be resolved".into(),
@@ -432,21 +468,26 @@ fn fetch_layout_inner<'a>(
                     entry.path.unwrap_or_default(),
                     external_commit,
                     depth + 1,
+                    pinned_only,
                     seen,
                 )
                 .await
                 {
                     Ok(mut nested) => {
+                        result.incomplete |= nested.incomplete;
                         result.contents.skills.append(&mut nested.contents.skills);
                         result.contents.dropped.append(&mut nested.contents.dropped);
                         result.contents.requires_install_approval |=
                             nested.contents.requires_install_approval;
                         result.external.append(&mut nested.external);
                     }
-                    Err(_) => result.contents.dropped.push(DroppedPart {
-                        path: entry.repo,
-                        reason: "external repository contents could not be fetched".into(),
-                    }),
+                    Err(_) => {
+                        result.incomplete = true;
+                        result.contents.dropped.push(DroppedPart {
+                            path: entry.repo,
+                            reason: "external repository contents could not be fetched".into(),
+                        });
+                    }
                 }
             }
         }

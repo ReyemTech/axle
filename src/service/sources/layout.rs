@@ -15,6 +15,9 @@ pub struct ExternalGitEntry {
 pub struct LayoutContents {
     pub contents: SourceContents,
     pub external: Vec<ExternalGitEntry>,
+    /// A file or external repository could not be read this time (a transient failure, not
+    /// a cap): the read is not a complete snapshot of the commit.
+    pub incomplete: bool,
 }
 
 /// Detect a standalone Agent Skill, Claude marketplace/plugin, or Codex plugin tree.
@@ -25,6 +28,7 @@ pub fn inspect_layout(files: impl IntoIterator<Item = (String, Vec<u8>)>) -> Lay
     let mut result = LayoutContents {
         contents: inspect_files(files.iter().map(|(p, b)| (p.clone(), b.clone()))),
         external: Vec::new(),
+        incomplete: false,
     };
     for (path, bytes) in &files {
         if (path.contains("/commands/") || path.starts_with("commands/"))
