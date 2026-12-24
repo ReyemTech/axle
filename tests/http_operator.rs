@@ -1577,6 +1577,11 @@ async fn a_stream_on_one_replica_gets_another_replicas_rows() {
         let device = a.paired("pixel").await;
         let (status, mut frames) = b.events(&device, None).await;
         assert_eq!(status, StatusCode::OK);
+        // Drive the stream past its initial outbox read, so only the relay can bring A's row.
+        assert!(
+            next_frame(&mut frames).await.is_none(),
+            "nothing written yet"
+        );
         let task = a.task_changed(infra).await;
         let frame = next_frame(&mut frames)
             .await
