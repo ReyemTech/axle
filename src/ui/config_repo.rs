@@ -315,7 +315,7 @@ mod tests {
     #[test]
     fn settings_edit_updates_nested_inline_tables() {
         let original =
-            "version = 1\n[settings]\nwork = { autonomy = \"off\", idle_minutes = 30 }\n";
+            "version = 1\n[settings]\nwork = { autonomy = \"off\", autonomy_idle_minutes = 30 }\n";
         let updated = update_config(original, "work.autonomy", "\"resume\"").unwrap();
         let parsed =
             crate::settings::parse_config(crate::settings::ConfigFile::Workspace, &updated)
@@ -324,6 +324,9 @@ mod tests {
             parsed.settings["work.autonomy"],
             serde_json::json!("resume")
         );
-        assert_eq!(parsed.settings["work.idle_minutes"], serde_json::json!(30));
+        assert_eq!(
+            parsed.settings["work.autonomy_idle_minutes"],
+            serde_json::json!(30)
+        );
     }
 }
