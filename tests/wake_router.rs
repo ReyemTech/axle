@@ -2036,7 +2036,7 @@ async fn autonomy_silent_completed_turn_posts_one_session_reminder() {
         reminders[0]
             .message
             .body
-            .contains("Post a milestone or block with `waiting_on`")
+            .contains("Post a milestone. Block only when a task cannot progress")
     );
     env.wake
         .on_turn(s.session.id, TurnState::Idle)
