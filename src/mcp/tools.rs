@@ -744,8 +744,8 @@ impl AxleMcp {
             "Your unacknowledged messages, oldest first; they come back until you ack them. \
              Agent mail is acked once for all your sessions. Messages you sent yourself are not \
              shown, not even to your own other sessions. Also lists `available_tasks`: the open \
-             tasks in your home project you could claim, best fit for your capability profile \
-             first (then priority, then oldest), each with its `fit` (`task_claim`; nothing is \
+             tasks in your home project you could claim, highest priority first (then best fit \
+             for your capability profile, then oldest), each with its `fit` (`task_claim`; nothing is \
              claimed for you), with `available_total`. Tasks whose requirements your profile \
              does not declare are left out for their first days; `show_all: true` lists them \
              too, and `available_limit` lists more (default 5, 20 with `show_all`, at most \

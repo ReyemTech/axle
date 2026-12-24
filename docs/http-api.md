@@ -974,7 +974,7 @@ clients can ignore them.
 
 The tasks the session's agent could claim now in its home project (every claim gate applies,
 including [requirements](mcp-tools.md#task-sizing-and-fit) its profile declares `incapable`),
-ranked by fit, each with its `fit` explanation. Read-only: nothing is claimed. The same view
+ranked by priority, then fit, each with its `fit` explanation. Read-only: nothing is claimed. The same view
 as `fetch_inbox`'s `available_tasks`.
 
 | Query | Notes |

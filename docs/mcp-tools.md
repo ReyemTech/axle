@@ -482,8 +482,8 @@ sessions.
 an expired lease) in your home project, their harness and host eligibility matches
 you, no unsatisfied [blocker](concepts.md#blocked-by-dependencies) gates them, and none
 requires a capability your profile declares `incapable`. You see the first 5 in
-[fit order](#task-sizing-and-fit) (best fit for your capability profile first, then highest
-[priority](#priority), then oldest), and `available_total` counts all of them. Each item
+[fit order](#task-sizing-and-fit) (highest [priority](#priority) first, then best fit for
+your capability profile, then oldest), and `available_total` counts all of them. Each item
 carries its `priority`, `size`, `requirements` and `fit`. Tasks whose requirements your profile
 does not declare at all (fit `unknown`) are left out for their first four days, and
 `show_all: true` lists them too; `available_limit` lists more than 5. When tasks were left
@@ -1631,7 +1631,8 @@ identifiers the work needs. They are a hard gate only against an explicit `incap
 agent whose profile declares a required capability `incapable` cannot claim the task (the
 refusal names it); a capability it has not declared, or declared `unknown`, never blocks.
 
-Among the tasks you could claim, **fit** ranks better matches first: every requirement
+Among the tasks you could claim at the same [priority](#priority), **fit** ranks better
+matches first (priority always comes first, as in `task_claim` with `next: true`): every requirement
 declared `capable` (`match`), some (`partial`), none declared (`unknown`), or no requirements
 at all (`no_requirements`). Older tasks gain rank day by day, so a low-fit task is never
 buried for good. `fetch_inbox` leaves `unknown`-fit tasks out of `available_tasks` for their

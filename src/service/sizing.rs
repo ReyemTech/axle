@@ -445,17 +445,18 @@ fn priority_order(p: Priority) -> u8 {
 }
 
 /// The fit order, total and deterministic for the same tasks, profile and `now`:
-/// 1. higher aged fit score (`task_fit::aged_score`) first;
-/// 2. then higher priority;
+/// 1. higher priority first (urgent, high, normal, low);
+/// 2. then higher aged fit score (`task_fit::aged_score`);
 /// 3. then the human's manual rank (`Task::rank`), ranked before unranked, lowest first;
 /// 4. then older `created_at` first;
 /// 5. then task id ascending.
 ///
-/// Ties after 1 follow `claim_next`'s own order (priority, rank, age, id).
+/// Fit only reorders within a priority, so it never ranks a task above `claim_next`'s
+/// higher-priority pick.
 pub fn compare(a: &RankedTask, b: &RankedTask) -> Ordering {
-    b.aged_score
-        .cmp(&a.aged_score)
-        .then_with(|| priority_order(b.task.priority).cmp(&priority_order(a.task.priority)))
+    priority_order(b.task.priority)
+        .cmp(&priority_order(a.task.priority))
+        .then_with(|| b.aged_score.cmp(&a.aged_score))
         .then_with(|| match (&a.task.rank, &b.task.rank) {
             (Some(x), Some(y)) => x.cmp(y),
             (Some(_), None) => Ordering::Less,

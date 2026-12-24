@@ -93,8 +93,8 @@ pub fn aged_score(fit: Fit, created_at: OffsetDateTime, now: OffsetDateTime) -> 
     fit.score.saturating_add(steps * 10).min(100)
 }
 
-/// Eligibility is evaluated before calling this comparator. Higher aged fit ranks first;
-/// ties use newer priority value first, then older creation time, then stable ID ascending.
+/// Eligibility is evaluated before calling this comparator. Higher priority ranks first;
+/// ties use higher aged fit, then older creation time, then stable ID ascending.
 #[derive(Debug, Clone, Copy)]
 pub struct RankedFit {
     pub fit: Fit,
@@ -104,9 +104,11 @@ pub struct RankedFit {
 }
 
 pub fn compare_ranked(a: &RankedFit, b: &RankedFit, now: OffsetDateTime) -> std::cmp::Ordering {
-    aged_score(b.fit, b.created_at, now)
-        .cmp(&aged_score(a.fit, a.created_at, now))
-        .then_with(|| b.priority.cmp(&a.priority))
+    b.priority
+        .cmp(&a.priority)
+        .then_with(|| {
+            aged_score(b.fit, b.created_at, now).cmp(&aged_score(a.fit, a.created_at, now))
+        })
         .then_with(|| a.created_at.cmp(&b.created_at))
         .then_with(|| a.stable_id.cmp(&b.stable_id))
 }
