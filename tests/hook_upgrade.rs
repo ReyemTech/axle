@@ -656,7 +656,8 @@ fn a_partial_install_over_a_pathless_manifest_repoints_every_recorded_harness() 
 }
 
 /// A recorded harness the repoint cannot plan (here: a Codex config that no longer parses)
-/// keeps `manifest.axl` on the old path, so the same command retries it once it is fixed.
+/// keeps `manifest.axl` on the old path, through a repoint and a refresh, so the same command
+/// retries it once it is fixed.
 #[test]
 fn a_repoint_that_cannot_plan_a_recorded_harness_keeps_the_old_axl() {
     let home = TempHome::new();
@@ -679,6 +680,20 @@ fn a_repoint_that_cannot_plan_a_recorded_harness_keeps_the_old_axl() {
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("re-run this command"), "{stdout}");
+    let m = Manifest::load(&AxlDir::new(home.path())).unwrap();
+    assert_eq!(m.axl.as_deref(), Some(a.as_path()));
+    // `install --refresh` keeps it too.
+    Command::new(&b)
+        .args(["install", "--refresh"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", b.parent().unwrap().display()),
+        )
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
     let m = Manifest::load(&AxlDir::new(home.path())).unwrap();
     assert_eq!(m.axl.as_deref(), Some(a.as_path()));
     std::fs::write(&config, good).unwrap();

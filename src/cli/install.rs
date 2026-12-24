@@ -947,7 +947,8 @@ fn configure_harnesses(
     let mut rows = Vec::new();
     let mut planned: Vec<Planned> = Vec::new();
     let mut manual: Vec<String> = Vec::new();
-    // A recorded harness a repoint could not plan: `manifest.axl` stays, so a re-run retries it.
+    // A recorded harness a repoint or refresh could not plan: `manifest.axl` stays, so a re-run
+    // retries it.
     let mut repoint_failed = false;
     // `manifest.axl` is machine-wide, so an install from another axl also repoints every
     // recorded harness it was not asked for; otherwise those keep naming the old binary.
@@ -1001,6 +1002,8 @@ fn configure_harnesses(
                 (a, b) => a.or(b),
             }
         };
+        // A harness whose directory is gone counts as uninstalled, so `manifest.axl` moves on
+        // without it; holding it back would pin every other harness to the old axl for good.
         let Some(plan) = plan else {
             if !also {
                 rows.push(HarnessRow {
@@ -1023,7 +1026,7 @@ fn configure_harnesses(
             }),
             Err(e) => {
                 manual.push(format!("{}: {e}", display_name(h)));
-                repoint_failed |= repath && recorded_harnesses.contains(&h);
+                repoint_failed |= (repath || refresh) && recorded_harnesses.contains(&h);
                 rows.push(HarnessRow {
                     harness: h,
                     outcome: Outcome::NeedsManual(redact(&e.to_string())),
