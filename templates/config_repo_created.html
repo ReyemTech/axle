@@ -1,0 +1,12 @@
+{% extends "components/shell.html" %}
+{% import "components/layout.html" as layout %}
+{% block title %}Config PR opened{% endblock %}
+{% block content %}
+{% call layout::page_head("Pull request opened") %}
+  <p>Axle opened pull request #{{ number }} as the GitHub App.</p>
+{% endcall %}
+{% call layout::settings_section("config-pr-created", "Review the pull request", 1) %}
+  <p><a href="{{ url }}" rel="noopener">Open pull request #{{ number }}</a></p>
+  <a href="/ui/settings/config-repo">Back to Config repo</a>
+{% endcall %}
+{% endblock %}

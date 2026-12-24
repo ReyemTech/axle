@@ -243,6 +243,64 @@ pub struct InstallationToken {
     pub expires_at: OffsetDateTime,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigFileContents {
+    pub sha: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedPullRequest {
+    pub number: u64,
+    pub html_url: String,
+}
+
+#[derive(Deserialize)]
+struct WireContents {
+    sha: String,
+    size: usize,
+    #[serde(rename = "type")]
+    kind: String,
+    encoding: String,
+    content: String,
+}
+
+#[derive(Deserialize)]
+struct WireRef {
+    object: WireRefObject,
+}
+
+#[derive(Deserialize)]
+struct WireRefObject {
+    sha: String,
+}
+
+#[derive(Deserialize)]
+struct WirePullRequest {
+    number: u64,
+    html_url: String,
+}
+
+fn config_path(path: &str) -> bool {
+    matches!(path, "axle.toml" | ".axle/config.toml")
+}
+
+fn valid_repo(repo: &str) -> bool {
+    let mut parts = repo.split('/');
+    matches!((parts.next(), parts.next(), parts.next()), (Some(owner), Some(name), None) if !owner.is_empty() && !name.is_empty() && owner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)))
+}
+
+fn valid_ref(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 255
+        && !value.starts_with('-')
+        && !value.contains("..")
+        && !value.contains("@{")
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._/".contains(&b))
+}
+
 /// An installation of the App, as GitHub lists it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Installation {
@@ -743,6 +801,135 @@ impl AppClient {
             .await
     }
 
+    /// Reads one of Axle's supported config files at `ref_name`. The path is checked here,
+    /// before it is interpolated into a GitHub request.
+    pub async fn read_config_file(
+        &self,
+        token: &SecretToken,
+        repo: &str,
+        path: &str,
+        ref_name: &str,
+    ) -> Result<Option<ConfigFileContents>, CredentialError> {
+        if !config_path(path) || !valid_repo(repo) || !valid_ref(ref_name) {
+            return Err(CredentialError::Mint("invalid config target".into()));
+        }
+        let repo_path = format!("/repos/{repo}/contents/{path}?ref={ref_name}");
+        let (status, body, _) = self
+            .send_full("GET", &repo_path, Auth::Token(token))
+            .await?;
+        match status {
+            200..=299 => {
+                let wire: WireContents = decode(&body)?;
+                if wire.kind != "file" || wire.encoding != "base64" || wire.size > 262_144 {
+                    return Err(CredentialError::Mint(
+                        "unsupported config file response".into(),
+                    ));
+                }
+                let bytes = STANDARD
+                    .decode(
+                        wire.content
+                            .bytes()
+                            .filter(|byte| !byte.is_ascii_whitespace())
+                            .collect::<Vec<_>>(),
+                    )
+                    .map_err(|_| CredentialError::Mint("invalid config file encoding".into()))?;
+                let text = String::from_utf8(bytes)
+                    .map_err(|_| CredentialError::Mint("config file is not UTF-8".into()))?;
+                Ok(Some(ConfigFileContents {
+                    sha: wire.sha,
+                    text,
+                }))
+            }
+            404 => Ok(None),
+            s => Err(CredentialError::Mint(format!("config read: HTTP {s}"))),
+        }
+    }
+
+    /// Opens a config-only pull request. The commit API accepts exactly the two supported
+    /// paths and updates only that blob; token scope is additionally restricted at mint.
+    pub async fn open_config_pull_request(
+        &self,
+        token: &SecretToken,
+        repo: &str,
+        path: &str,
+        base: &str,
+        branch: &str,
+        old_sha: Option<&str>,
+        content: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<CreatedPullRequest, CredentialError> {
+        if !config_path(path)
+            || !valid_repo(repo)
+            || !valid_ref(base)
+            || !valid_ref(branch)
+            || branch == base
+            || content.len() > 262_144
+        {
+            return Err(CredentialError::Mint("invalid config PR target".into()));
+        }
+        let ref_path = format!("/repos/{repo}/git/ref/heads/{base}");
+        let (status, body_bytes, _) = self.send_full("GET", &ref_path, Auth::Token(token)).await?;
+        if !(200..=299).contains(&status) {
+            return Err(CredentialError::Mint(format!("config base: HTTP {status}")));
+        }
+        let base_ref: WireRef = decode(&body_bytes)?;
+        let create_ref = serde_json::json!({ "ref": format!("refs/heads/{branch}"), "sha": base_ref.object.sha });
+        let (status, _, _) = self
+            .send_body(
+                "POST",
+                &format!("/repos/{repo}/git/refs"),
+                Auth::Token(token),
+                Some(&create_ref),
+            )
+            .await?;
+        if !(200..=299).contains(&status) {
+            return Err(CredentialError::Mint(format!(
+                "config branch: HTTP {status}"
+            )));
+        }
+        let mut file = serde_json::json!({
+            "message": title,
+            "content": STANDARD.encode(content.as_bytes()),
+            "branch": branch,
+        });
+        if let Some(sha) = old_sha {
+            file["sha"] = serde_json::Value::String(sha.to_string());
+        }
+        let (status, _, _) = self
+            .send_body(
+                "PUT",
+                &format!("/repos/{repo}/contents/{path}"),
+                Auth::Token(token),
+                Some(&file),
+            )
+            .await?;
+        if !(200..=299).contains(&status) {
+            return Err(CredentialError::Mint(format!(
+                "config commit: HTTP {status}"
+            )));
+        }
+        let pr = serde_json::json!({ "title": title, "body": body, "head": branch, "base": base });
+        let (status, bytes, _) = self
+            .send_body(
+                "POST",
+                &format!("/repos/{repo}/pulls"),
+                Auth::Token(token),
+                Some(&pr),
+            )
+            .await?;
+        if !(200..=299).contains(&status) {
+            return Err(CredentialError::Mint(format!(
+                "config pull request: HTTP {status}"
+            )));
+        }
+        let wire: WirePullRequest = decode(&bytes)?;
+        Ok(CreatedPullRequest {
+            number: wire.number,
+            html_url: wire.html_url,
+        })
+    }
+
     /// `DELETE /installation/token` with `token` as auth: revokes it at GitHub. 204 and 401
     /// (already gone or expired) both mean it no longer works.
     pub async fn revoke_installation_token(
@@ -875,6 +1062,7 @@ impl AppClient {
         value.set_sensitive(true);
         let mut req = match method {
             "POST" => self.http.post(&url),
+            "PUT" => self.http.put(&url),
             "PATCH" => self.http.patch(&url),
             "DELETE" => self.http.delete(&url),
             _ => self.http.get(&url),
@@ -1029,6 +1217,20 @@ mod tests {
     use time::macros::datetime;
 
     const T0: OffsetDateTime = datetime!(2026-12-09 9:00 UTC);
+
+    #[test]
+    fn config_pr_paths_and_refs_are_bounded() {
+        assert!(config_path("axle.toml"));
+        assert!(config_path(".axle/config.toml"));
+        for path in ["README.md", "../axle.toml", ".axle/other.toml", ""] {
+            assert!(!config_path(path), "unexpected config path {path}");
+        }
+        assert!(valid_repo("owner/repo"));
+        assert!(!valid_repo("owner/repo/extra"));
+        assert!(valid_ref("main"));
+        assert!(!valid_ref("../main"));
+        assert!(!valid_ref("main?x=1"));
+    }
 
     fn app() -> AppSecrets {
         AppSecrets::new("123".into(), &test_pem(), Some("whsec_x".into())).unwrap()
