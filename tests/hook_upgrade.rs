@@ -654,3 +654,39 @@ fn a_partial_install_over_a_pathless_manifest_repoints_every_recorded_harness() 
     let m = Manifest::load(&AxlDir::new(home.path())).unwrap();
     assert_eq!(m.axl.as_deref(), Some(a.as_path()));
 }
+
+/// A recorded harness the repoint cannot plan (here: a Codex config that no longer parses)
+/// keeps `manifest.axl` on the old path, so the same command retries it once it is fixed.
+#[test]
+fn a_repoint_that_cannot_plan_a_recorded_harness_keeps_the_old_axl() {
+    let home = TempHome::new();
+    let a = install_codex_via_link(home.path());
+    let config = home.path().join(".codex/config.toml");
+    let good = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("{good}\n[[[ not toml\n")).unwrap();
+    let b = copy_of_build(home.path(), "other");
+    std::fs::create_dir_all(home.path().join(".claude")).unwrap();
+    let out = Command::new(&b)
+        .args(["install", "--harness", "claude-code"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", b.parent().unwrap().display()),
+        )
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("re-run this command"), "{stdout}");
+    let m = Manifest::load(&AxlDir::new(home.path())).unwrap();
+    assert_eq!(m.axl.as_deref(), Some(a.as_path()));
+    std::fs::write(&config, good).unwrap();
+    let out = install_claude_as(&b, home.path());
+    assert!(
+        out.contains("Codex: also updated, its config named another axl"),
+        "{out}"
+    );
+    let m = Manifest::load(&AxlDir::new(home.path())).unwrap();
+    assert_eq!(m.axl.as_deref(), Some(b.as_path()));
+}

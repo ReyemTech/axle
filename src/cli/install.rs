@@ -947,6 +947,8 @@ fn configure_harnesses(
     let mut rows = Vec::new();
     let mut planned: Vec<Planned> = Vec::new();
     let mut manual: Vec<String> = Vec::new();
+    // A recorded harness a repoint could not plan: `manifest.axl` stays, so a re-run retries it.
+    let mut repoint_failed = false;
     // `manifest.axl` is machine-wide, so an install from another axl also repoints every
     // recorded harness it was not asked for; otherwise those keep naming the old binary.
     let repath = !refresh && manifest.axl.as_deref() != Some(axl);
@@ -1021,13 +1023,14 @@ fn configure_harnesses(
             }),
             Err(e) => {
                 manual.push(format!("{}: {e}", display_name(h)));
+                repoint_failed |= repath && recorded_harnesses.contains(&h);
                 rows.push(HarnessRow {
                     harness: h,
                     outcome: Outcome::NeedsManual(redact(&e.to_string())),
-                    // `manifest.axl` moves anyway, so re-running the same `--harness`
-                    // would not revisit the recorded dirs; a refresh replans them all.
                     next_step: Some(if repath {
-                        "make the change shown above, then run `axl install --refresh`".into()
+                        "make the change shown above, then re-run this command, or \
+                         `axl install --refresh`"
+                            .into()
                     } else {
                         "make the change shown above, then re-run".into()
                     }),
@@ -1116,7 +1119,7 @@ fn configure_harnesses(
         // Also tightens an existing ~/.axl to 0700, and must precede apply, which would
         // otherwise create it with the default mode.
         dir.ensure()?;
-        apply_and_record(&planned, dir, axl, manifest, env.now)?;
+        apply_and_record(&planned, dir, axl, manifest, env.now, repoint_failed)?;
     }
     // A Codex only repointed never asks about remote control.
     if !refresh
@@ -1263,6 +1266,7 @@ fn apply_and_record(
     axl: &Path,
     manifest: &mut Manifest,
     now: OffsetDateTime,
+    keep_axl: bool,
 ) -> Result<(), ClientError> {
     let mut done: HashSet<PathBuf> = HashSet::new();
     let mut failure: Option<(Harness, io::Error)> = None;
@@ -1298,11 +1302,12 @@ fn apply_and_record(
     }
     // Also when only the stamp is stale, so `installed_by` and `axl` name the axl that last
     // ran. After a failure `axl` stays, so the re-run still sees another axl and repoints
-    // the harnesses this one did not reach.
+    // the harnesses this one did not reach; so too after a repoint that could not plan one
+    // (`keep_axl`).
     if manifest.entries.len() != before
         || (!manifest.entries.is_empty() && manifest.stale_stamp(axl))
     {
-        if failure.is_none() {
+        if failure.is_none() && !keep_axl {
             manifest.axl = Some(axl.to_path_buf());
         }
         manifest.save(dir)?;
