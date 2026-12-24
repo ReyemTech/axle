@@ -2,21 +2,37 @@ use super::PostgresStore;
 use crate::store::*;
 use sqlx::Row;
 
+/// The advisory-lock class of one machine's plugin install report (two-key form, apart from
+/// every other class). Its holder takes no other advisory lock.
+const PLUGIN_INSTALLS_LOCK_CLASS: i32 = 0x706c_6769; // "plgi"
+
 impl PostgresStore {
     pub(super) async fn replace_plugin_installs(
         &self,
         report: &PluginInstallReport,
     ) -> StoreResult<()> {
         let mut tx = self.db.write().await?;
+        // Two reports from one machine must not interleave their deletes and inserts.
         sqlx::query(
-            "DELETE FROM plugin_installs WHERE scope_id = axl_current_scope() AND host = $1
-               AND harness = $2 AND (project_id IS NULL OR project_id = $3)",
+            "SELECT pg_advisory_xact_lock($1, hashtext(current_setting('axl.scope_id') || '/' || $2 || '/' || $3))",
         )
+        .bind(PLUGIN_INSTALLS_LOCK_CLASS)
         .bind(&report.host)
         .bind(&report.harness)
-        .bind(report.project_id)
         .execute(&mut *tx)
         .await?;
+        for repo in &report.repos {
+            sqlx::query(
+                "DELETE FROM plugin_installs WHERE scope_id = axl_current_scope() AND host = $1
+                   AND harness = $2 AND (project_id IS NULL OR project_id = $3) AND repo = $4",
+            )
+            .bind(&report.host)
+            .bind(&report.harness)
+            .bind(report.project_id)
+            .bind(repo)
+            .execute(&mut *tx)
+            .await?;
+        }
         for r in &report.rows {
             sqlx::query(
                 "INSERT INTO plugin_installs(scope_id,id,host,harness,project_id,repo,plugin,installed,

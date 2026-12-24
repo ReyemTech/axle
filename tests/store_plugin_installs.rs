@@ -132,3 +132,68 @@ store_matrix!(
         assert_eq!(store.list_plugin_installs().await.unwrap().len(), 3);
     }
 );
+
+store_matrix!(
+    another_projects_report_keeps_global_rows_of_sources_it_does_not_cover,
+    |store: Arc<dyn Store>| async move {
+        let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let web = store
+            .upsert_project("github.com/acme/web", "web", now)
+            .await
+            .unwrap();
+        let api = store
+            .upsert_project("github.com/acme/api", "api", now)
+            .await
+            .unwrap();
+        store
+            .put_source(&source(
+                "acme/web-only",
+                "install",
+                json!([web.id.to_string()]),
+            ))
+            .await
+            .unwrap();
+        store
+            .put_source(&source(
+                "acme/api-only",
+                "install",
+                json!([api.id.to_string()]),
+            ))
+            .await
+            .unwrap();
+
+        // Web records a user-scope (global) install of its own source.
+        let report = [installed("tool@web-only", "acme/web-only", "user")];
+        record(&*store, "mac", "claude-code", Some(&web), &report, now)
+            .await
+            .unwrap();
+        // Api reports from the same machine: it covers only acme/api-only.
+        record(&*store, "mac", "claude-code", Some(&api), &report, now)
+            .await
+            .unwrap();
+        let view: Vec<_> = store
+            .list_plugin_installs()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.repo, r.plugin, r.installed, r.project_id))
+            .collect();
+        assert_eq!(
+            view,
+            [
+                (
+                    "acme/api-only".to_string(),
+                    String::new(),
+                    false,
+                    Some(api.id.as_uuid())
+                ),
+                (
+                    "acme/web-only".to_string(),
+                    "tool@web-only".to_string(),
+                    true,
+                    None
+                ),
+            ]
+        );
+    }
+);

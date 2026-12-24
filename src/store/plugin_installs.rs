@@ -22,12 +22,15 @@ pub struct PluginInstall {
 }
 
 /// One machine's report for one project: it replaces the machine's rows for that project
-/// and its global (`project_id` NULL) rows.
+/// and its global (`project_id` NULL) rows, of the sources in `repos` only (a report from
+/// another project leaves the rows of sources it does not cover alone).
 #[derive(Debug, Clone)]
 pub struct PluginInstallReport {
     pub host: String,
     pub harness: String,
     pub project_id: Option<Uuid>,
+    /// The expected sources this report covers; every row's `repo` is one of them.
+    pub repos: Vec<String>,
     /// Each row's `host`, `harness` and `reported_at` are the report's.
     pub rows: Vec<PluginInstall>,
     pub now: OffsetDateTime,

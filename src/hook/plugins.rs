@@ -20,7 +20,9 @@ pub fn read(home: &Path, folder: Option<&Path>) -> Option<Vec<InstalledPlugin>> 
         serde_json::from_slice(&std::fs::read(dir.join(name)).ok()?).ok()
     };
     let installed = load("installed_plugins.json")?;
-    let markets = load("known_marketplaces.json").unwrap_or(Value::Null);
+    // Without the marketplaces nothing can be matched to a source: send no report at all,
+    // rather than one that says every expected plugin is missing.
+    let markets = load("known_marketplaces.json").filter(Value::is_object)?;
     let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
     let mut out = Vec::new();
     for (plugin, entries) in installed.get("plugins")?.as_object()? {
@@ -103,6 +105,10 @@ mod tests {
         assert!(!sibling.iter().any(|p| p.plugin == "near@market"));
         assert!(read(home.as_path(), None).is_some());
         assert!(read(&home.join("missing"), None).is_none());
+        std::fs::write(dir.join("known_marketplaces.json"), "not json").unwrap();
+        assert!(read(home.as_path(), None).is_none());
+        std::fs::remove_file(dir.join("known_marketplaces.json")).unwrap();
+        assert!(read(home.as_path(), None).is_none());
         let _ = std::fs::remove_dir_all(&home);
     }
 }

@@ -12,16 +12,19 @@ impl SqliteStore {
         let now = ts::enc(report.now);
         let project = report.project_id.map(|p| p.to_string());
         let mut tx = self.db.write().await?;
-        sqlx::query(
-            "DELETE FROM plugin_installs WHERE scope_id = ?1 AND host = ?2 AND harness = ?3
-               AND (project_id IS NULL OR project_id = ?4)",
-        )
-        .bind(in_scope)
-        .bind(&report.host)
-        .bind(&report.harness)
-        .bind(&project)
-        .execute(&mut *tx)
-        .await?;
+        for repo in &report.repos {
+            sqlx::query(
+                "DELETE FROM plugin_installs WHERE scope_id = ?1 AND host = ?2 AND harness = ?3
+                   AND (project_id IS NULL OR project_id = ?4) AND repo = ?5",
+            )
+            .bind(in_scope)
+            .bind(&report.host)
+            .bind(&report.harness)
+            .bind(&project)
+            .bind(repo)
+            .execute(&mut *tx)
+            .await?;
+        }
         for r in &report.rows {
             sqlx::query(
                 "INSERT INTO plugin_installs(scope_id,id,host,harness,project_id,repo,plugin,installed,

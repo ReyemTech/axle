@@ -1144,8 +1144,10 @@ The server keeps only plugins from an expected [source](sources.md): one in `aut
 Each becomes a `plugin_installs` row for the session's host and harness, with no project for
 a `user`-scope install (every project on the machine) and the session's project otherwise.
 An expected source with nothing installed gets one row with `installed = false`. A report
-replaces the machine's rows for its project and its global rows. At most 500 plugins are
-read; an entry with a field over 200 characters is skipped.
+replaces the machine's rows for its project and its global rows, of the sources expected for
+its project only: another project's report leaves the rest alone. Reports from one machine
+are serialized. A missing or unreadable `known_marketplaces.json` sends no report. At most
+500 plugins are read; an entry with a field over 200 characters is skipped.
 
 ## `POST /v1/checks`
 

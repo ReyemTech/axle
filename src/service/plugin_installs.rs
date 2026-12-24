@@ -13,7 +13,8 @@ pub use crate::shared::plugin_installs::{InstalledPlugin, MAX_REPORTED};
 /// Longer fields mark an entry as bogus, and it is skipped.
 const MAX_FIELD: usize = 200;
 
-/// Record one report: the machine's rows for `project` and its global rows are replaced.
+/// Record one report: the machine's rows for `project` and its global rows are replaced,
+/// for the sources expected for `project` only.
 pub async fn record(
     store: &dyn Store,
     host: &str,
@@ -36,6 +37,7 @@ pub async fn record(
         })
         .collect();
     let mut rows = Vec::new();
+    let mut repos = Vec::new();
     for source in store.list_sources().await? {
         let everywhere = source.applies_to == serde_json::json!("all");
         let applies = everywhere
@@ -50,6 +52,7 @@ pub async fn record(
         if source.mode == "serve" || !applies {
             continue;
         }
+        repos.push(source.repo.clone());
         let row = |plugin: &str, installed: bool, project_id, p: Option<&InstalledPlugin>| {
             PluginInstall {
                 host: host.into(),
@@ -88,6 +91,7 @@ pub async fn record(
             host: host.into(),
             harness: harness.into(),
             project_id,
+            repos,
             rows,
             now,
         })
