@@ -220,9 +220,12 @@ struct StoreLabels {
     method: &'static str,
 }
 
-/// The buckets of `axl_store_query_seconds`, in seconds: 0.5 ms to 2.5 s. Eight, because
-/// every one of the ~190 store methods gets its own histogram.
-pub const STORE_QUERY_BUCKETS: [f64; 8] = [0.0005, 0.001, 0.0025, 0.01, 0.05, 0.25, 1.0, 2.5];
+/// The buckets of `axl_store_query_seconds`, in seconds: 0.5 ms to 2.5 s. Ten, because
+/// every one of the ~190 store methods gets its own histogram; 25 ms and 100 ms split the
+/// 10 to 250 ms range where most slow production queries land.
+pub const STORE_QUERY_BUCKETS: [f64; 10] = [
+    0.0005, 0.001, 0.0025, 0.01, 0.025, 0.05, 0.1, 0.25, 1.0, 2.5,
+];
 
 fn store_query_histogram() -> Histogram {
     Histogram::new(STORE_QUERY_BUCKETS)
