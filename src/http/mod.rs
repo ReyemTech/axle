@@ -1029,7 +1029,8 @@ pub async fn require_compatible_client(req: Request, next: Next) -> Response {
 /// `{"error":"unauthorized"}`; a token over its rate limit is a 429
 /// `{"error":"rate_limited"}` with `Retry-After` (opening an SSE stream counts as one
 /// request); a request whose `X-Axl-Scope` names a scope the token is not granted is a 403
-/// (`scope::check_scope`); a token whose kind may not call the path is a 403
+/// (`scope::check_scope`), and one admitted to a scope other than the state's own
+/// (`AppState::scope_id`, when set) a 403 `{"error":"scope_not_served"}`; a token whose kind may not call the path is a 403
 /// `{"error":"wrong_token_kind"}` (`fleet::admit`); otherwise the request carries `AuthToken`,
 /// `AuthKind` and `RequestScope` extensions.
 pub async fn require_token(
@@ -1061,6 +1062,15 @@ pub async fn require_token(
             }
             if let Some(refused) = scope::admit_granted(granted, &mut req) {
                 return refused;
+            }
+            // This state's store reads and writes one scope: a grant for another is no use here.
+            if let Some(served) = state.scope_id
+                && req
+                    .extensions()
+                    .get::<scope::RequestScope>()
+                    .is_some_and(|s| s.0.id != served.to_string())
+            {
+                return scope::not_served();
             }
             req.extensions_mut().insert(AuthToken(token));
             req.extensions_mut().insert(AuthKind(kind));

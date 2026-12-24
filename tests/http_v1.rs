@@ -3779,6 +3779,90 @@ async fn one_token_many_granted_scopes() {
     assert_eq!(body["scopes"][1]["id"], second.to_string());
 }
 
+/// A state bound to one scope (an embedder's, `with_scope_id`) refuses a token admitted to
+/// another scope it is granted, on `/v1` and `/mcp`: the state's store would act in its own
+/// scope, not the one asked for.
+#[tokio::test]
+async fn a_scope_the_state_does_not_serve_is_refused() {
+    let app = app().await;
+    let served: uuid::Uuid =
+        sqlx::query_scalar::<_, String>("SELECT id FROM scopes WHERE name = 'default'")
+            .fetch_one(&app.pool)
+            .await
+            .unwrap()
+            .parse()
+            .unwrap();
+    let bound = router(app.state.clone().with_scope_id(served.into()));
+    let call = |req: Request<Body>| bound.clone().oneshot(req);
+    let (_, single) = app.state.auth.create("one scope").await.unwrap();
+    let (id, token) = app.state.auth.create("two scopes").await.unwrap();
+    let second = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO scopes (id, name, state, created_at)
+         VALUES (?1, 'second', 'active', '2026-11-27T09:00:00.000000Z')",
+    )
+    .bind(second.to_string())
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO token_grants (token_id, scope_id, granted_at)
+         VALUES (?1, ?2, '2026-11-27T09:00:00.000000Z')",
+    )
+    .bind(id.to_string())
+    .bind(second.to_string())
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let whoami = |token: &str, scope: Option<&str>| {
+        let mut req =
+            Request::get("/v1/whoami").header(header::AUTHORIZATION, format!("Bearer {token}"));
+        if let Some(s) = scope {
+            req = req.header("X-Axl-Scope", s);
+        }
+        req.body(Body::empty()).unwrap()
+    };
+    let mcp = |scope: &str| {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "t", "version": "0" }
+            }
+        });
+        Request::post("/mcp")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header(header::HOST, "127.0.0.1:7420")
+            .header("X-Axl-Scope", scope)
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    for (what, req) in [
+        ("v1 by name", whoami(&token, Some("second"))),
+        ("v1 by id", whoami(&token, Some(&second.to_string()))),
+        ("mcp", mcp("second")),
+    ] {
+        let res = call(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{what}");
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "scope_not_served", "{what}: {body}");
+    }
+    for (what, req) in [
+        ("v1 in the served scope", whoami(&token, Some("default"))),
+        ("v1, one grant, no header", whoami(&single, None)),
+        ("mcp in the served scope", mcp("default")),
+    ] {
+        let res = call(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{what}");
+    }
+}
+
 // ---------------------------------------------------------------- session throttle
 
 impl App {

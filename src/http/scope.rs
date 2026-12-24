@@ -146,3 +146,16 @@ fn admit_scopes(granted: &[GrantedScope], req: &mut Request) -> Option<Response>
         Err(refused) => Some(refused.into_response()),
     }
 }
+
+/// 403 `{"error":"scope_not_served"}`: the request was admitted to a scope this server
+/// does not serve.
+pub(crate) fn not_served() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({
+            "error": "scope_not_served",
+            "detail": "this server does not serve that scope",
+        })),
+    )
+        .into_response()
+}

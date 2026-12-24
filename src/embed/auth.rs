@@ -505,11 +505,7 @@ pub(crate) async fn agent_caller(
         return unauthorized();
     };
     if !server.directory().active().contains(&scope) || server.scope(scope).is_none() {
-        return error(
-            StatusCode::FORBIDDEN,
-            "scope_not_served",
-            "this server does not serve that scope",
-        );
+        return crate::http::scope::not_served();
     }
     req.extensions_mut().insert(Caller::Agent { token, scope });
     next.run(req).await
