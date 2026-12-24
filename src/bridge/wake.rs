@@ -441,7 +441,11 @@ fn spawn_reconcile(
                     held,
                     newest,
                 }) => {
-                    let id = if let Some(waiting) = lanes.pending.outstanding_notice() {
+                    let answer = (count, held, newest.clone());
+                    let keys = vec![r.id.clone(), notice_key(&r.id, &answer)];
+                    let id = if let Some(waiting) =
+                        lanes.pending.adopt_notice(keys.clone(), answer.clone())
+                    {
                         // An earlier reconcile's notice still waits for the harness (a
                         // reconnect replaced that reconcile): it announces this mail too.
                         waiting
@@ -463,7 +467,6 @@ fn spawn_reconcile(
                             // (the same newest message, and as much of it waking and held);
                             // newer mail, or held mail released since, gets a notice of its
                             // own.
-                            let answer = (count, held, newest.clone());
                             let fresh = notice_key(&r.id, &answer);
                             if lanes.pending.announced().as_ref() == Some(&answer)
                                 || lanes.pending.notice_delivered(&fresh)
@@ -479,8 +482,8 @@ fn spawn_reconcile(
                             }
                             id = fresh;
                         }
+                        lanes.pending.set_notice(&id, keys, answer);
                         lanes.send(reconcile_wake(session, &id, count));
-                        lanes.pending.set_notice(&id);
                         id
                     };
                     // Settled only once the notice reached the harness; held, failed or
@@ -494,11 +497,8 @@ fn spawn_reconcile(
                         }
                         tokio::time::sleep(bridge.inner.config.heartbeat).await;
                     };
+                    // Its delivery recorded the notice as sent and announced (`mark_sent`).
                     if sent {
-                        let answer = (count, held, newest.clone());
-                        lanes.pending.notice_sent(&r.id);
-                        lanes.pending.notice_sent(&notice_key(&r.id, &answer));
-                        lanes.pending.set_announced(answer);
                         // Held mail is asked about again until it wakes or is read.
                         if held == 0 {
                             busy.reconcile_settled(session, generation);
@@ -873,12 +873,22 @@ struct PendingState {
     sent: CancelledIds,
     /// The last reconcile notice queued: while it waits, a later reconcile adopts it
     /// instead of queuing another, so a session has at most one outstanding.
-    notice: Option<String>,
+    notice: Option<QueuedNotice>,
     /// The answer the last delivered reconcile notice announced.
     announced: Option<Announced>,
     /// Reconcile ids (and [`notice_key`]s) whose notice reached the harness: a later
     /// reconcile under the same id dedupes against these, never against notices only tried.
     notices_sent: CancelledIds,
+}
+
+/// A queued reconcile notice and what its delivery records: the reconcile ids (and
+/// [`notice_key`]s) of every reconcile that queued or adopted it, and the answer the
+/// latest one announces. Recorded by the delivery itself, so a reconcile replaced while
+/// the notice was in flight cannot leave it unrecorded and have it sent again.
+struct QueuedNotice {
+    id: String,
+    keys: Vec<String>,
+    answer: Announced,
 }
 
 #[derive(Default)]
@@ -999,11 +1009,14 @@ impl Pending {
 
     /// Records that wake `id` reached the harness; before [`Pending::finish`].
     fn mark_sent(&self, id: &str) {
-        self.state
-            .lock()
-            .expect("pending lock")
-            .sent
-            .insert(id.to_string());
+        let mut state = self.state.lock().expect("pending lock");
+        state.sent.insert(id.to_string());
+        if let Some(notice) = state.notice.take_if(|n| n.id == id) {
+            for key in notice.keys {
+                state.notices_sent.insert(key);
+            }
+            state.announced = Some(notice.answer);
+        }
     }
 
     /// The answer the last delivered reconcile notice announced.
@@ -1021,29 +1034,27 @@ impl Pending {
             .contains(key)
     }
 
-    /// Records that a notice for reconcile id (or [`notice_key`]) `key` reached the harness.
-    fn notice_sent(&self, key: &str) {
-        self.state
-            .lock()
-            .expect("pending lock")
-            .notices_sent
-            .insert(key.to_string());
+    /// The reconcile notice still queued or being delivered, if any: it announces `answer`
+    /// too, and its delivery records `keys` as sent.
+    fn adopt_notice(&self, keys: Vec<String>, answer: Announced) -> Option<String> {
+        let mut state = self.state.lock().expect("pending lock");
+        let state = &mut *state;
+        let notice = state
+            .notice
+            .as_mut()
+            .filter(|n| state.ids.contains(&n.id))?;
+        notice.keys.extend(keys);
+        notice.answer = answer;
+        Some(notice.id.clone())
     }
 
-    /// Records the answer a delivered reconcile notice announced.
-    fn set_announced(&self, answer: Announced) {
-        self.state.lock().expect("pending lock").announced = Some(answer);
-    }
-
-    /// The reconcile notice still queued or being delivered, if any.
-    fn outstanding_notice(&self) -> Option<String> {
-        let state = self.state.lock().expect("pending lock");
-        state.notice.clone().filter(|id| state.ids.contains(id))
-    }
-
-    /// Records `id` as the reconcile notice just queued.
-    fn set_notice(&self, id: &str) {
-        self.state.lock().expect("pending lock").notice = Some(id.to_string());
+    /// Records `id` as the reconcile notice about to be queued.
+    fn set_notice(&self, id: &str, keys: Vec<String>, answer: Announced) {
+        self.state.lock().expect("pending lock").notice = Some(QueuedNotice {
+            id: id.to_string(),
+            keys,
+            answer,
+        });
     }
 
     /// `None` while wake `id` is queued or being delivered; then whether it reached the
