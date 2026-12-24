@@ -3103,3 +3103,143 @@ async fn token_kinds_rebuild_keeps_every_row() {
         "the scope trigger still requires a scope"
     );
 }
+
+/// The `task_sizing` migration's version: its tests build a database just before it.
+const TASK_SIZING: i64 = 202612171130;
+
+/// Tasks written before `task_sizing` read as size `M` with no requirements once it runs
+/// (spec acceptance 2), through the store as well as in SQL, and stay claimable.
+#[tokio::test]
+async fn task_sizing_defaults_existing_tasks_to_m() {
+    let dir = migrations_below("sqlite", TASK_SIZING);
+    let file = common::sqlite_file();
+    let url = format!("sqlite://{}", file.path().display());
+    let options = <sqlx::sqlite::SqliteConnectOptions as std::str::FromStr>::from_str(&url)
+        .expect("url")
+        .create_if_missing(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .expect("sqlite");
+    Migrator::new(dir.0.as_path())
+        .await
+        .expect("source")
+        .run(&pool)
+        .await
+        .expect("earlier migrations");
+    let at = "2026-12-17T00:00:00.000000Z";
+    let scope: String = sqlx::query_scalar("SELECT id FROM scopes WHERE name = 'default'")
+        .fetch_one(&pool)
+        .await
+        .expect("the default scope");
+    let (project, task) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+    sqlx::query(
+        "INSERT INTO projects (scope_id, id, key, display_name, created_at)
+         VALUES (?, ?, 'p', 'p', ?)",
+    )
+    .bind(&scope)
+    .bind(project.to_string())
+    .bind(at)
+    .execute(&pool)
+    .await
+    .expect("project");
+    sqlx::query(
+        "INSERT INTO tasks (scope_id, id, project_id, title, status, created_at, updated_at)
+         VALUES (?, ?, ?, 'legacy', 'open', ?, ?)",
+    )
+    .bind(&scope)
+    .bind(task.to_string())
+    .bind(project.to_string())
+    .bind(at)
+    .bind(at)
+    .execute(&pool)
+    .await
+    .expect("task");
+    pool.close().await;
+
+    // Opening the store runs `task_sizing` and every later migration.
+    let store = axle::store::sqlite::SqliteStore::connect(&url)
+        .await
+        .expect("store");
+    let read = axle::store::Store::get_task(&store, task.into())
+        .await
+        .expect("read")
+        .expect("the legacy task");
+    assert_eq!(read.size, axle::store::TaskSize::M);
+    assert!(read.requirements.is_empty());
+    assert_eq!(read.status, axle::domain::TaskStatus::Open);
+}
+
+/// `task_sizing_defaults_existing_tasks_to_m` on Postgres: the same defaults in SQL.
+#[cfg(feature = "pg-tests")]
+#[tokio::test]
+async fn task_sizing_defaults_existing_tasks_to_m_postgres() {
+    let schema = common::pg_bare_schema().await;
+    let pool = schema.pool().await;
+    let dir = migrations_below("postgres", TASK_SIZING);
+    let path = dir.0.clone();
+    let outcome = common::catch_body({
+        let pool = pool.clone();
+        async move {
+            Migrator::new(path.as_path())
+                .await
+                .expect("source")
+                .run(&pool)
+                .await
+                .expect("earlier migrations");
+            let scope: uuid::Uuid =
+                sqlx::query_scalar("SELECT id FROM scopes WHERE name = 'default'")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("default scope");
+            let (project, task) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("SELECT set_config('axl.scope_id', $1, true)")
+                .bind(scope.to_string())
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO projects (id, key, display_name, created_at)
+                 VALUES ($1, 'p', 'p', '2026-12-17T00:00:00Z')",
+            )
+            .bind(project)
+            .execute(&mut *tx)
+            .await
+            .expect("project");
+            sqlx::query(
+                "INSERT INTO tasks (id, project_id, title, status, created_at, updated_at)
+                 VALUES ($1, $2, 'legacy', 'open', '2026-12-17T00:00:00Z',
+                         '2026-12-17T00:00:00Z')",
+            )
+            .bind(task)
+            .bind(project)
+            .execute(&mut *tx)
+            .await
+            .expect("task");
+            tx.commit().await.unwrap();
+
+            let full = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations/postgres");
+            Migrator::new(full.as_path())
+                .await
+                .expect("source")
+                .run(&pool)
+                .await
+                .expect("task_sizing migration");
+            let (size, requirements): (String, serde_json::Value) =
+                sqlx::query_as("SELECT size, requirements_json FROM tasks WHERE id = $1")
+                    .bind(task)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("row");
+            assert_eq!(size, "M");
+            assert_eq!(requirements, serde_json::json!([]));
+        }
+    })
+    .await;
+    pool.close().await;
+    drop(dir);
+    schema.drop().await;
+    common::resume(outcome);
+}
