@@ -10,6 +10,12 @@ After a run, `axl check` posts the result to the Axle server for the session tha
 (see [Recording](#recording)); the project's `guardrails.enforce` decides whether
 `task_complete` needs a passing result.
 
+Task blocking is a separate state from a guardrail rule blocking `task_complete`. Block only
+when the task cannot progress because of an owner decision, another task, or an outside
+dependency. Never block to hold a claim; a running subagent or an open PR keeps the claim, so
+end the turn. A wait on an open, unstarted task returns a hint to add a `blocked-by` link and
+call `task_release`.
+
 ## The rules file
 
 ```toml

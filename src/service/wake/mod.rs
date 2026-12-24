@@ -3340,7 +3340,7 @@ impl WakeService {
                 .collect::<Vec<_>>()
                 .join("\n");
             format!(
-                "This turn ended without recorded progress on these claimed tasks:\n{titles}\nPost a milestone or block with `waiting_on` so the task thread has a clear next step."
+                "This turn ended without recorded progress on these claimed tasks:\n{titles}\nPost a milestone. Block only when a task cannot progress because of an owner decision, another task, or an outside dependency. Never block to hold a claim; a running subagent or open PR keeps it."
             )
         };
         let mut message = Message {
@@ -4598,9 +4598,10 @@ fn reason(trigger: WakeTrigger) -> &'static str {
             "work was routed to you"
         }
         WakeTrigger::PeerPost => "a peer posted in your task",
-        WakeTrigger::ChildClosed => "a child task closed",
+        WakeTrigger::ChildClosed => "a child task closed or is blocked",
         WakeTrigger::ReviewActivity => "review feedback arrived on your task's PR",
         WakeTrigger::CiFailing => "CI is failing on your task's PR",
+        WakeTrigger::BlockedClean => "your blocked task has a clean PR; review the wait",
         WakeTrigger::PrConflict => {
             "your task's PR conflicts with its base branch; rebase onto it (never merge the \
              base in)"
@@ -4658,6 +4659,7 @@ pub fn steer_ok(trigger: WakeTrigger, owns_task: bool) -> bool {
         | WakeTrigger::DirectMessage => true,
         WakeTrigger::ReviewActivity
         | WakeTrigger::CiFailing
+        | WakeTrigger::BlockedClean
         | WakeTrigger::PrConflict
         | WakeTrigger::Restack
         | WakeTrigger::Dequeued => owns_task,

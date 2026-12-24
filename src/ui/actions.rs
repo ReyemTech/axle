@@ -69,6 +69,8 @@ pub(crate) fn task_error(e: TaskError) -> UiError {
         | TaskError::Unchecked(_)
         | TaskError::PushChanged
         | TaskError::SpecsPending(_)
+        | TaskError::BlockHasLiveDelegation
+        | TaskError::BlockHasOpenPr
         | TaskError::TaskChanged) => UiError::Conflict(capitalise(&e.to_string())),
         e @ (TaskError::SelfLink
         | TaskError::BlockCycle(_)
@@ -76,7 +78,8 @@ pub(crate) fn task_error(e: TaskError) -> UiError {
         | TaskError::DuplicateTwice
         | TaskError::OwnParent
         | TaskError::UnknownParent
-        | TaskError::ParentIsDescendant) => UiError::Invalid(capitalise(&e.to_string())),
+        | TaskError::ParentIsDescendant
+        | TaskError::WaitOnDescendant) => UiError::Invalid(capitalise(&e.to_string())),
         e @ (TaskError::AlreadyAChild
         | TaskError::ParentClosed(_)
         | TaskError::ParentInBacklog

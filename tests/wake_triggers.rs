@@ -16,7 +16,7 @@ use axle::events::EventBus;
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::messages::{InboxFilter, MessageService, NewMessage};
 use axle::service::tasks::{Caller, ClaimOutcome, Completion, NewRequest, NewTask, TaskService};
-use axle::service::wake::WakeService;
+use axle::service::wake::{WakeService, wake_text};
 use axle::store::{AttemptQuery, Store};
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
@@ -1065,6 +1065,25 @@ async fn child_closed_by_the_parents_own_session_does_not_wake_it() {
     env.tasks.cancel(Caller::Human, human.id).await.unwrap();
     assert_eq!(env.woken(&coordinator, WakeTrigger::ChildClosed).await, 2);
     assert_eq!(env.count(skipped).await, 2);
+}
+
+#[tokio::test]
+async fn child_blocked_wake_text() {
+    let env = Env::new().await;
+    let coordinator = env.session_of(PA, "c").await;
+    let parent = env.human_task(PA, "epic", false).await;
+    env.claim(&coordinator, parent.id).await;
+    let child = env
+        .child(&coordinator, &parent, "waiting on an outside dependency")
+        .await;
+    env.claim(&coordinator, child.id).await;
+    env.tasks
+        .block(&coordinator, child.id, "waiting on an outside dependency")
+        .await
+        .unwrap();
+
+    let text = wake_text(WakeTrigger::ChildClosed, Some((&parent, "owner", "task")));
+    assert!(text.contains("closed or is blocked"), "{text}");
 }
 
 #[tokio::test]

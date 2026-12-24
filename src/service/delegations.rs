@@ -110,7 +110,7 @@ pub struct DelegationService;
 
 impl DelegationService {
     /// Records what one hook event says about the session's delegations (the heartbeat
-    /// itself is the caller's): a compaction or resume marks open ones `lost`, an Agent tool
+    /// itself is the caller's): a resumed session marks open ones `lost`, an Agent tool
     /// call records its dispatch and launch, and a subagent's own event bumps its delegation
     /// (SubagentStop and the PostToolUse of `SubagentHandback` close it, SubagentStart opens
     /// a closed one again, and so does a Codex child's own tool call, since Codex sends no
@@ -205,10 +205,10 @@ impl DelegationService {
     }
 }
 
-/// Whether a SessionStart `source` means the session's subagents may have died with its
-/// context (a compaction or a resumed session): their open delegations become `lost`.
+/// Whether a SessionStart `source` starts a distinct resumed session: its open delegations
+/// become `lost`. A compaction keeps running subagents and their delegations active.
 pub fn resumed(source: Option<&str>) -> bool {
-    matches!(source, Some("compact" | "resume"))
+    matches!(source, Some("resume"))
 }
 
 /// At most this many delegations are listed per task in a resume block.

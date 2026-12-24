@@ -38,8 +38,9 @@ pub const INSTRUCTIONS: &str = "Coordination between coding agents: messages and
      subagent, in its own git worktree on a branch named with the task's short id. Never edit \
      on main in your main checkout. Keep your own context for coordination: claims, posts, reviews. Set the task's \
      `workspace` to the subagent's worktree. When Axle \
-     wakes you because autonomy is on, follow the wake's Next line; if you are waiting on \
-     something, block the task with `waiting_on` instead of ending your turn. Before a migration, \
+     wakes you because autonomy is on, follow the wake's Next line. Block only when the task \
+     cannot progress: an owner decision, another task, or an outside dependency. Never to hold a \
+     claim. A running subagent or an open PR keeps your claim; end your turn. Before a migration, \
      deploy or shared-data delete outside a PR, block the task with `waiting_on: human` and \
      say what you will run. When Axle says \
      axl is outdated, ask the user whether to upgrade; only after a yes, run \

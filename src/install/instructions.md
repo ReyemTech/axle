@@ -17,7 +17,7 @@ This machine coordinates with other agents through the `axle` MCP tools.
 - Pass a question's few clear answers, or a plan's paths (on task_propose_plan), as `options`.
 - When blocking, say what it waits on and what unblocks it.
 - Before a migration, deploy or shared-data delete outside a PR, block the task with `waiting_on: human` and say what you will run.
-- On an autonomy wake, follow Next; if waiting, block with `waiting_on`.
+- On an autonomy wake, follow Next. Block only when the task cannot progress: an owner decision, another task, or an outside dependency. Never to hold a claim. A running subagent or an open PR keeps your claim; end your turn.
 - When you open a PR for an Axle task, report it at once with `task_update { id, pr: "<url>" }`; put the task's short id (`axl-xxxxxxxx`) in the branch name. After `task_complete`, Axle follows the PR to merge, release and deploy; you are done. Never merge, queue or auto-merge it.
 - After fixing a PR review comment, `pr_thread_reply` with the fixing commit and one line, then resolve it; if wrong or stale, reply why and resolve it. On `reply_as: agent`, reply and resolve as your own GitHub login.
 - Before each push, call `whoami`. If `review_local.allowed`, review the diff locally against its base with `review_local.reviewer` (`AXL_SESSION=off codex review --base <base>` or a Claude review subagent), for at most `review.local_rounds` rounds; fix blocking findings, stopping when clean. If that CLI is missing or fails, use your own vendor's. Say in the PR body which reviewer ran, or the `reason` review is disallowed. Local rounds do not count toward `review.max_rounds`.

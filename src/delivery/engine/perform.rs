@@ -332,6 +332,7 @@ impl ServicePerformer {
         let head_bound = matches!(
             action.kind,
             ActionKind::NoteCiFailing { .. }
+                | ActionKind::NoteBlockedClean
                 | ActionKind::NoteFindings { .. }
                 | ActionKind::NoteConflict { .. }
                 | ActionKind::RequestReview { .. }
@@ -361,6 +362,7 @@ impl ServicePerformer {
                 .await?;
                 effect
             }
+            ActionKind::NoteBlockedClean => d.engine_blocked_clean_note(task, pr, since).await?,
             ActionKind::NoteFindings { .. } => {
                 // The engine's marks prove which review requests it posted, which tells a
                 // re-raised thread (`PrSnapshot::re_raised`); read only when one may be.

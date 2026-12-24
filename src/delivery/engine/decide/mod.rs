@@ -14,6 +14,7 @@ use crate::store::EngineMark;
 
 pub mod auto_complete;
 pub mod auto_merge;
+pub mod blocked_clean_note;
 pub mod ci_note;
 pub mod conflict_note;
 pub mod dequeue_note;
@@ -30,6 +31,7 @@ pub mod stage_merged;
 
 pub use auto_complete::AutoComplete;
 pub use auto_merge::AutoMerge;
+pub use blocked_clean_note::BlockedCleanNote;
 pub use ci_note::CiNote;
 pub use conflict_note::ConflictNote;
 pub use dequeue_note::DequeueNote;
@@ -59,6 +61,7 @@ pub struct RuleId(pub &'static str);
 
 impl RuleId {
     pub const CI_NOTE: Self = Self("ci_note");
+    pub const BLOCKED_CLEAN_NOTE: Self = Self("blocked_clean_note");
     pub const FINDINGS_NOTE: Self = Self("findings_note");
     pub const REVIEW_ROUND: Self = Self("review_round");
     pub const STACK_RETARGET: Self = Self("stack_retarget");
@@ -109,6 +112,8 @@ impl ReopenFindings {
 pub enum ActionKind {
     /// A note in the task's thread and a wake: CI is failing on the head.
     NoteCiFailing { failing: Vec<String> },
+    /// A blocked task has a clean PR; prompt its owner to review the block.
+    NoteBlockedClean,
     /// A note in the task's thread and a wake: review feedback is open.
     NoteFindings {
         items: usize,
@@ -363,6 +368,7 @@ struct NoteDequeuedDetail {
 /// The built-in action-kind words; a custom kind may not reuse one.
 pub const BUILTIN_KINDS: &[&str] = &[
     "note_ci_failing",
+    "note_blocked_clean",
     "note_findings",
     "request_review",
     "note_review_wanted",
@@ -410,6 +416,7 @@ impl ActionKind {
         match self {
             Self::Custom { kind, .. } => kind,
             Self::NoteCiFailing { .. } => "note_ci_failing",
+            Self::NoteBlockedClean => "note_blocked_clean",
             Self::NoteFindings { .. } => "note_findings",
             Self::RequestReview { .. } => "request_review",
             Self::NoteReviewWanted { .. } => "note_review_wanted",
@@ -492,6 +499,7 @@ impl ActionKind {
         matches!(
             self,
             Self::NoteCiFailing { .. }
+                | Self::NoteBlockedClean
                 | Self::NoteFindings { .. }
                 | Self::RequestReview { .. }
                 | Self::NoteReviewWanted { .. }
@@ -525,6 +533,7 @@ impl ActionKind {
     pub fn detail(&self) -> serde_json::Value {
         match self {
             Self::NoteCiFailing { failing } => json!({ "failing": failing }),
+            Self::NoteBlockedClean => json!({}),
             Self::NoteFindings {
                 items,
                 changes_requested,

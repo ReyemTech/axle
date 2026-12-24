@@ -596,6 +596,14 @@ pub enum TaskError {
     WaitOnSelf,
     #[error("the task to wait on does not exist")]
     WaitTargetNotFound,
+    #[error(
+        "a subagent is working on this task; Axle keeps your claim, so end your turn instead of blocking"
+    )]
+    BlockHasLiveDelegation,
+    #[error("Axle follows this open PR while CI and review run; end your turn instead of blocking")]
+    BlockHasOpenPr,
+    #[error("cannot wait on your own descendant task")]
+    WaitOnDescendant,
     #[error("cannot wait on a {0} task: it will never unblock this one")]
     WaitOnClosed(TaskStatus),
     /// The awaited task already meets the wait's `until` (its own delivery stage is at or
@@ -2703,6 +2711,43 @@ impl TaskService {
         }
         if updating && reason.is_none() && waiting_on.is_none() && unblock.is_none() {
             return Err(TaskError::NothingToUpdate);
+        }
+        // A new block must not strand work already in flight. Human waits remain an
+        // explicit escape hatch; task waits are actionable and checked separately below.
+        if !updating && !matches!(&waiting_on, Some(WaitingOn::Human | WaitingOn::Task(_))) {
+            let now = self.clock.now();
+            let delegated = self
+                .store
+                .open_delegations(now)
+                .await?
+                .iter()
+                .any(|d| d.task_id == Some(id));
+            let prs = self.store.task_prs(&[id]).await?;
+            let open_pr = crate::store::current_pr(&prs)
+                .is_some_and(|pr| pr.state == crate::domain::PrState::Open);
+            if delegated {
+                return Err(TaskError::BlockHasLiveDelegation);
+            }
+            if open_pr {
+                return Err(TaskError::BlockHasOpenPr);
+            }
+        }
+        if !updating {
+            if let Some(target) = wait_target {
+                let waited = self
+                    .store
+                    .get_task(target)
+                    .await?
+                    .ok_or(TaskError::WaitTargetNotFound)?;
+                let mut cursor = waited.parent_id;
+                for _ in 0..MAX_CHAIN {
+                    let Some(parent) = cursor else { break };
+                    if parent == id {
+                        return Err(TaskError::WaitOnDescendant);
+                    }
+                    cursor = self.store.get_task(parent).await?.and_then(|t| t.parent_id);
+                }
+            }
         }
         let mut detail = serde_json::Map::new();
         if let Some(w) = &waiting_on {

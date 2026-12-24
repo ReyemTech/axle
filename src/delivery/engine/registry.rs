@@ -12,9 +12,9 @@ use uuid::Uuid;
 
 use super::decide::DequeueNote;
 use super::decide::{
-    Action, AutoComplete, AutoMerge, CiNote, ConflictNote, Decision, DeliveryContext, DeployStage,
-    FindingsNote, RegistryRule, ReleaseStage, ReviewRound, RuleContext, StackOrder, StackRegister,
-    StackRetarget, StageMerged, builtin_kind,
+    Action, AutoComplete, AutoMerge, BlockedCleanNote, CiNote, ConflictNote, Decision,
+    DeliveryContext, DeployStage, FindingsNote, RegistryRule, ReleaseStage, ReviewRound,
+    RuleContext, StackOrder, StackRegister, StackRetarget, StageMerged, builtin_kind,
 };
 use super::labels::PullRequestLabels;
 use super::model::{FieldSet, PrSnapshot};
@@ -77,8 +77,9 @@ impl RuleRegistry {
     /// The built-in rules, in the order `decide` runs them.
     pub fn builtin() -> Self {
         let mut r = Self::new();
-        let rules: [Arc<dyn Rule>; 15] = [
+        let rules: [Arc<dyn Rule>; 16] = [
             Arc::new(CiNote),
+            Arc::new(BlockedCleanNote),
             Arc::new(FindingsNote),
             Arc::new(ReviewRound),
             Arc::new(StackRetarget),

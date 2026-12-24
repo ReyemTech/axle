@@ -235,6 +235,41 @@ store_matrix!(
 );
 
 store_matrix!(
+    engine_effect_blocked_clean_note_wakes_owner_once,
+    |store: Arc<dyn Store>| async move {
+        let f = fx_with(store, false, true, true).await;
+        f.tasks
+            .block(&f.owner, f.task, "waiting for the owner")
+            .await
+            .unwrap();
+        store_snapshot(&f, &clean_at("aaaaaaaa1")).await;
+
+        let first = live_pass(&f).run().await;
+        assert_eq!(f.task().await.status, TaskStatus::Blocked, "{first:?}");
+        assert_eq!(f.notes("Blocked task has clean PR #9").await, 1);
+        f.clock.advance(Duration::minutes(1));
+        let second = live_pass(&f).run().await;
+        assert_eq!(f.task().await.status, TaskStatus::Blocked, "{second:?}");
+        assert_eq!(f.notes("Blocked task has clean PR #9").await, 1);
+        let wakes = f
+            .store
+            .count_wake_attempts(&AttemptQuery {
+                kind: WakeKind::Wake,
+                outcome: WakeOutcome::Sent,
+                session: Some(f.owner.session.id),
+                task: Some(f.task),
+                from_agent: None,
+                triggers: Some(vec![WakeTrigger::BlockedClean]),
+                since: T0,
+                per_prompt: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(wakes, 1, "the task owner receives one blocked-clean wake");
+    }
+);
+
+store_matrix!(
     engine_effect_findings_note,
     |store: Arc<dyn Store>| async move {
         let f = fx(store).await;

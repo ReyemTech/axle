@@ -92,7 +92,11 @@ fn steer_ok_for_human_mail() {
 
 #[test]
 fn steer_ok_for_review_on_owned_task() {
-    for t in [WakeTrigger::ReviewActivity, WakeTrigger::CiFailing] {
+    for t in [
+        WakeTrigger::ReviewActivity,
+        WakeTrigger::CiFailing,
+        WakeTrigger::BlockedClean,
+    ] {
         assert!(steer_ok(t, true), "{t:?}");
         assert!(!steer_ok(t, false), "{t:?} on a task it does not own");
     }
