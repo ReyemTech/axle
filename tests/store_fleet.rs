@@ -1276,3 +1276,42 @@ store_matrix!(autonomy_queue_skips_a_reserved_task, |store| async move {
     );
     env.queue(&t, "claude-code", 0).await;
 });
+
+// A live run refuses a session's reservation for its task (the fan-out and the wake queue
+// skip it), so a session and a run never both take it.
+store_matrix!(
+    a_live_run_refuses_a_session_reservation,
+    |store| async move {
+        let env = Env::new(store);
+        let a = env.agent("mbp").await;
+        let t = env.task(&a, None).await;
+        let now = env.now();
+        env.store
+            .report_turn(
+                a.session.id,
+                Some(axle::domain::TurnState::Idle),
+                Some(axle::domain::WakeChannel::ClaudeSocket),
+                now - Duration::minutes(30),
+            )
+            .await
+            .unwrap();
+        env.store.touch_heartbeat(a.session.id, now).await.unwrap();
+        env.queue(&t, "claude-code", 0).await;
+        assert!(
+            !env.store
+                .reserve_session(&axle::store::Reservation {
+                    session: a.session.id,
+                    task: Some(t.id),
+                    now,
+                    until: now + Duration::minutes(10),
+                    live_since: now - Duration::hours(1),
+                    idle_before: now + Duration::seconds(1),
+                    new_job: true,
+                    allow_unsanctioned: true,
+                })
+                .await
+                .unwrap(),
+            "no reservation for a task a run holds"
+        );
+    }
+);

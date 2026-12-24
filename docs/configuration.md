@@ -407,7 +407,7 @@ delivery.auto_merge_tiers = { high = ["migrations/**"], low = [], default = "low
   the workspace repo's binding trusts merges (then its gated keys apply at once as well; a
   repo file's never do).
 
-**Gated** (33): `delivery.auto_merge`, `delivery.auto_merge_tiers`,
+**Gated** (34): `delivery.auto_merge`, `delivery.auto_merge_tiers`,
 `delivery.auto_merge_presets`, `delivery.auto_merge_release_prs`, `delivery.auto_merge_guard`,
 `delivery.auto_merge_guard_rate`, `delivery.auto_merge_guard_min_merges`,
 `delivery.approval_max_growth`, `delivery.allow_ui_merge`, `delivery.auto_complete`,
@@ -415,7 +415,7 @@ delivery.auto_merge_tiers = { high = ["migrations/**"], low = [], default = "low
 `review.*` keys, `guardrails.enforce`, `work.autonomy`, `work.autonomy_idle_minutes`,
 `work.autonomy_max_nudges`, `work.autonomy_limit_percent`, `work.autonomy_daily_budget`,
 `work.autonomy_daily_budget_all`, `work.require_plan_default`,
-`work.auto_start_peer_requests` and `agent.instructions`.
+`work.auto_start_peer_requests`, `fleet.auto_dispatch` and `agent.instructions`.
 
 **Never from a file** (8; a file naming one is refused): `delivery.auto_merge_paused`, the
 four `knowledge.embeddings_*` keys, `harness.codex.opening_prompt`, `ui.theme` and

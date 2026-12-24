@@ -215,6 +215,10 @@ impl PostgresStore {
                     AND NOT EXISTS (SELECT 1 FROM sessions o
                                      WHERE o.wake_task_id = t.id AND o.wake_until > $2
                                        AND o.id <> $3)
+                    AND NOT EXISTS (SELECT 1 FROM fleet_runs fr
+                                     WHERE fr.task_id = t.id
+                                       AND fr.status IN ('queued', 'claimed', 'preparing',
+                                                         'running'))
                     AND ",
                 blockers_clear!("t"),
                 "

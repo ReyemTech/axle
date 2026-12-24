@@ -72,31 +72,21 @@ impl AutonomyService {
         }
         let nodes = capacity::gate(nodes, status.limit_percent, WakeTrigger::AutonomyPickup);
         // Never reserve more tasks than the kept nodes can start: a run past their capacity
-        // would keep its task from a session that comes online later.
-        let live = self
-            .store
-            .fleet_runs(&RunFilter {
-                task: None,
-                live_only: true,
-                unsettled: false,
-                ended_only: false,
-                limit: 1000,
-            })
-            .await?
-            .len();
-        let total: usize = nodes.iter().map(|c| c.item as usize).sum();
-        let mut free = total.saturating_sub(live);
-        if free == 0 {
+        // would keep its task from a session that comes online later. The store counts the
+        // scope's live runs against it in the guarded insert, with the policy's limit.
+        let capacity: u32 = nodes.iter().map(|c| c.item).sum();
+        if capacity == 0 {
             return Ok(0);
         }
-        let limit = self.lifecycle.fleet_limits(Some(project.id));
+        let max_live = self
+            .lifecycle
+            .fleet_limits(Some(project.id))
+            .max_concurrent_runs
+            .map_or(capacity, |n| n.min(capacity));
         let a = eff.autonomy();
         let today = self.today_starts();
         let mut queued = 0;
         for task in left {
-            if free == 0 {
-                break;
-            }
             // Autonomy's per-task cap: at most `work.autonomy_max_nudges` runs a day.
             let tries = self
                 .store
@@ -133,13 +123,12 @@ impl AutonomyService {
                 require_node: node.clone(),
                 require_labels: labels.clone(),
                 now,
-                max_live: limit.max_concurrent_runs,
+                max_live: Some(max_live),
                 unreserved_only: true,
             };
             match self.store.fleet_queue_run(&run).await? {
                 Ok(r) => {
                     queued += 1;
-                    free -= 1;
                     if let Some(bus) = &self.events {
                         bus.emit(crate::events::Event::FleetHint {
                             fleet_hint: "run_queued".into(),

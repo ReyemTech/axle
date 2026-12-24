@@ -49,12 +49,12 @@ macro_rules! held {
 }
 
 /// The scope's live runs (`queued`, `claimed`, `preparing`, `running`).
-async fn live_runs_in(tx: &mut SqliteConnection, scope: &str) -> StoreResult<i64> {
+async fn live_runs_in(tx: &mut SqliteConnection, in_scope: &str) -> StoreResult<i64> {
     Ok(sqlx::query_scalar(
         "SELECT COUNT(*) FROM fleet_runs
           WHERE scope_id = ?1 AND status IN ('queued', 'claimed', 'preparing', 'running')",
     )
-    .bind(scope)
+    .bind(in_scope)
     .fetch_one(&mut *tx)
     .await?)
 }

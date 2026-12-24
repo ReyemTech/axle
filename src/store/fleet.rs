@@ -179,9 +179,9 @@ pub struct NewRun {
     /// Placement (`FleetRun::require_labels`); empty means any.
     pub require_labels: Vec<String>,
     pub now: OffsetDateTime,
-    /// Autonomy's queue (`FleetLimits::max_concurrent_runs`): refused with
-    /// `QueueRefusal::Limit` while the scope already has this many live runs. `None` for the
-    /// human's **Run on fleet**, which stays queued until a claim admits it.
+    /// Autonomy's queue (the nodes' capacity, capped by `FleetLimits::max_concurrent_runs`):
+    /// refused with `QueueRefusal::Limit` while the scope already has this many live runs.
+    /// `None` for the human's **Run on fleet**, which stays queued until a claim admits it.
     pub max_live: Option<u32>,
     /// Autonomy's queue: refused while a session is reserved for the task (a wake about to
     /// claim it), so a session and a run never both take it.

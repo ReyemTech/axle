@@ -57,6 +57,9 @@ wake (`RouteOutcome::Queued`) or was refused by a pass-wide gate stops the fleet
   session's claim.
 - **Run, then run:** the partial unique index allows one live run per task, and the guarded
   insert returns `AlreadyLive`.
+- **Run, then session reservation:** `reserve_session` (both backends) refuses a new job for a
+  task with a live run, under the same task lock the queue takes, so the new-task fan-out and
+  the wake queue never reserve a session for it.
 - **Session reservation, then run:** the autonomous insert carries `unreserved_only`, adding
   `NOT EXISTS (session with wake_task_id = task AND wake_until > now)` to its `WHERE`, so a
   task the new-task fan-out or the wake queue just reserved a session for is not queued.
@@ -85,8 +88,9 @@ parity tests are untouched.
 - **Claim** (`ClaimOffer::max_running`): the claim picks a run only while the scope's held
   runs (`claimed`, `preparing`, `running`) are fewer than N. A refused claim leaves the run
   `queued`.
-- **Autonomous queue** (`NewRun::max_live`): the insert's `WHERE` adds "the scope's live runs
-  are fewer than N", so autonomy reserves at most N tasks; the (N+1)th returns
+- **Autonomous queue** (`NewRun::max_live`, the kept nodes' total capacity capped by N): the
+  insert's `WHERE` adds "the scope's live runs are fewer than `max_live`", so autonomy
+  reserves at most N tasks and never more than the nodes can start; the (N+1)th returns
   `QueueRefusal::Limit(N)` and the pass stops queueing for that project. A human's
   **Run on fleet** passes `None` and stays queued until a claim admits it (design: "a refused
   admission is a run that stays queued").

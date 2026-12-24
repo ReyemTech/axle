@@ -304,6 +304,10 @@ impl SqliteStore {
                                             WHERE o.scope_id = ?1 AND o.wake_task_id = t.id
                                               AND o.wake_until > ?15
                                               AND o.id <> sessions.id)
+                           AND NOT EXISTS (SELECT 1 FROM fleet_runs fr
+                                            WHERE fr.scope_id = ?1 AND fr.task_id = t.id
+                                              AND fr.status IN ('queued', 'claimed',
+                                                                'preparing', 'running'))
                            AND ",
             blockers_clear!("t"),
             "))"
