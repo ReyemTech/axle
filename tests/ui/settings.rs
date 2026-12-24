@@ -343,7 +343,8 @@ async fn agent_context_lists_served_skills_and_turns_them_off_per_project() {
     let path = format!("/ui/settings/context?scope={id}");
     let page = app.get(&path, Some(&cookie)).await;
     assert!(page.body.contains("<code>review</code>"));
-    assert!(page.body.contains("review &lt;b&gt;text&lt;/b&gt;"));
+    // The source's description is escaped, never markup.
+    assert!(page.body.contains("<td>review &#60;b&#62;text&#60;/b&#62;</td>"));
     assert!(page.body.contains("Turn off here"));
 
     let switch = |kind: &str, target: &str, state: &str| {

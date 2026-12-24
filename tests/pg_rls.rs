@@ -694,7 +694,7 @@ async fn archive_import_never_lowers_sequences() {
 
 /// The foreign keys to a scoped table: every one is composite (see
 /// `catalogue_fks_are_composite`). A literal, so a new one is a conscious change.
-const COMPOSITE_FKS: usize = 112;
+const COMPOSITE_FKS: usize = 113;
 
 /// The foreign keys that stay single-column: their parent is server-level.
 const SINGLE_COLUMN_FKS: [&str; 15] = [

@@ -342,8 +342,8 @@ executable plugin parts are never served).
 }
 ```
 
-Errors: `no skill named "x" is served to this session` (it is not listed, or the project
-turned it off), and `skill review has no file "x"`.
+Errors: `no skill by that name is served to this session` (it is not listed, or the project
+turned it off), and `skill review has no such file`.
 
 ### `settings_get`
 

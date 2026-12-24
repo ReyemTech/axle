@@ -6326,14 +6326,14 @@ store_matrix!(
             json!({"name": "review", "file": "../x"}),
         )
         .await;
-        assert!(is_error && text.contains("has no file"), "{text}");
+        assert!(is_error && text.contains("has no such file"), "{text}");
 
         // Another project's sessions are not served this project's source.
         let other = server
             .agent_in("github.com/acme/other", "mac", "codex")
             .await;
         let (is_error, text) = call(&other, "skill_get", json!({"name": "review"})).await;
-        assert!(is_error && text.contains("no skill named"), "{text}");
+        assert!(is_error && text.contains("no skill by that name"), "{text}");
 
         // A disable stops serving at once.
         server

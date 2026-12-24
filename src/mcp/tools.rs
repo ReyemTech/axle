@@ -1485,10 +1485,10 @@ impl AxleMcp {
     async fn skill_get_impl(&self, me: &Resolved, p: SkillGetParams) -> ToolResult {
         let served = self.state.session_skills(me.project.as_ref()).await?;
         let Some(x) = served.skills.iter().find(|x| x.name == p.name.trim()) else {
-            return Err(ToolError::invalid(format!(
-                "no skill named {:?} is served to this session: whoami's `skills` lists them",
-                crate::shared::untrusted::fragment(&p.name, 64)
-            )));
+            // The name is not echoed: the error stays free of text from outside Axle.
+            return Err(ToolError::invalid(
+                "no skill by that name is served to this session: whoami's `skills` lists them",
+            ));
         };
         let (file, text) = match p.file.as_deref().map(str::trim) {
             None | Some("") | Some("SKILL.md") => ("SKILL.md".to_string(), &x.skill.body),
@@ -1496,9 +1496,8 @@ impl AxleMcp {
                 Some(text) => (f.to_string(), text),
                 None => {
                     return Err(ToolError::invalid(format!(
-                        "skill {} has no file {:?}: its `files` lists them",
-                        x.name,
-                        crate::shared::untrusted::fragment(f, 120)
+                        "skill {} has no such file: its `files` lists them",
+                        x.name
                     )));
                 }
             },
