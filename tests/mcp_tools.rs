@@ -1629,6 +1629,19 @@ store_matrix!(
         )
         .await;
         assert!(err && text.contains("open PR"), "{text}");
+        let another = claimed_task(&client).await;
+        let (err, text) = call(
+            &client,
+            "task_update",
+            json!({
+                "id": another["id"],
+                "status": "blocked",
+                "reason": "waiting",
+                "pr": "https://github.com/acme/web-app/pull/82"
+            }),
+        )
+        .await;
+        assert!(err && text.contains("open PR"), "{text}");
         client.cancel().await.unwrap();
     }
 );
