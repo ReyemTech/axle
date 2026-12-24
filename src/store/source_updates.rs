@@ -21,6 +21,9 @@ pub struct SourcePollWrite {
     /// The commit the source served when the poll read it: nothing is written unless it still
     /// serves it, so a decision or another poll meanwhile wins.
     pub expect_rev: String,
+    /// The policy the source had when the poll read it: a pin (or any policy change) since
+    /// then also makes the poll write nothing.
+    pub expect_policy: String,
     /// The newest commit the poll saw on the source's ref; `None` keeps the stored one.
     pub seen_commit: Option<String>,
     pub apply: Option<SourceMove>,

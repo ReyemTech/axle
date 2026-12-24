@@ -832,6 +832,7 @@ pub async fn set_policy(
         .record_source_poll(&crate::store::SourcePollWrite {
             source_id: s.id,
             expect_rev: s.revision.clone(),
+            expect_policy: s.policy.clone(),
             seen_commit: None,
             apply: Some(crate::store::SourceMove {
                 source_id: s.id,

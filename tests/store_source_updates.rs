@@ -363,6 +363,7 @@ store_matrix!(
         let poll = SourcePollWrite {
             source_id: s.id,
             expect_rev: A.into(),
+            expect_policy: "review".into(),
             seen_commit: Some(C.into()),
             apply: Some(stale.clone()),
             change: Some(change.clone()),
@@ -406,6 +407,7 @@ store_matrix!(
         let poll = SourcePollWrite {
             source_id: s.id,
             expect_rev: B.into(),
+            expect_policy: "review".into(),
             seen_commit: Some(C.into()),
             apply: None,
             change: Some(axle::store::PendingChangeWrite {
@@ -427,3 +429,47 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(a_poll_read_before_a_pin_writes_nothing, |store: Arc<
+    dyn Store,
+>| async move {
+    // An automatic poll read the source at A under `auto`; the owner pins it before the
+    // poll writes its move to B.
+    let read = subscribe(&*store, "acme/pinned", "auto").await;
+    let pinned = axle::service::sources::set_policy(
+        &*store,
+        "acme/pinned",
+        axle::service::sources::Policy::Pin,
+        now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (pinned.policy.as_str(), pinned.revision.as_str()),
+        ("pin", A)
+    );
+    let poll = SourcePollWrite {
+        source_id: read.id,
+        expect_rev: read.revision.clone(),
+        expect_policy: read.policy.clone(),
+        seen_commit: Some(B.into()),
+        apply: Some(SourceMove {
+            source_id: read.id,
+            expect: read.revision.clone(),
+            revision: B.into(),
+            policy: None,
+        }),
+        change: None,
+        now: now(),
+    };
+    assert!(!store.record_source_poll(&poll).await.unwrap());
+    let after = source(&*store, "acme/pinned").await;
+    assert_eq!(
+        (
+            after.policy.as_str(),
+            after.revision.as_str(),
+            after.seen_commit.as_deref()
+        ),
+        ("pin", A, Some(A))
+    );
+});
