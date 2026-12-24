@@ -60,7 +60,7 @@ use crate::domain::{
 use crate::http::AppState;
 use crate::service::settings;
 use crate::settings::Effective;
-use crate::store::{StoreResult, TaskFilter};
+use crate::store::{PendingChange, StoreResult, TaskFilter};
 
 /// Most messages of each importance the strip looks at.
 const MESSAGE_LIMIT: u32 = 100;
@@ -829,12 +829,13 @@ pub(super) async fn needs_you(
 pub(super) async fn card_by_key(state: &AppState, key: &str) -> StoreResult<Option<NeedCard>> {
     let (kind, subject) = key.split_once(':').unwrap_or((key, ""));
     if kind == "source_install" {
-        return Ok(
-            source_install_needs(state, state.clock.now(), Some(subject))
-                .await?
-                .into_iter()
-                .find(|c| c.key == key),
-        );
+        return Ok(source_install_needs(
+            state.store.open_pending_changes().await?,
+            state.clock.now(),
+            Some(subject),
+        )
+        .into_iter()
+        .find(|c| c.key == key));
     }
     let ids = |s: &str| -> Vec<TaskId> { s.split(':').filter_map(|p| p.parse().ok()).collect() };
     let (from, tasks): (&[Source], Vec<TaskId>) = match kind {
@@ -955,17 +956,15 @@ async fn reply_card(state: &AppState, id: &str) -> StoreResult<Option<NeedCard>>
     }))
 }
 
-/// Open source-install approvals, optionally narrowed to one pending-change id for a hide.
-async fn source_install_needs(
-    state: &AppState,
+/// Open source-install approvals among the open `pending` changes, optionally narrowed to
+/// one pending-change id for a hide.
+fn source_install_needs(
+    pending: Vec<PendingChange>,
     now: OffsetDateTime,
     only: Option<&str>,
-) -> StoreResult<Vec<NeedCard>> {
+) -> Vec<NeedCard> {
     let mut cards = Vec::new();
-    for change in state
-        .store
-        .open_pending_changes()
-        .await?
+    for change in pending
         .into_iter()
         .filter(|c| c.kind == "source_install")
         .filter(|c| only.is_none_or(|id| c.id.to_string() == id))
@@ -1011,7 +1010,7 @@ async fn source_install_needs(
             about: None,
         });
     }
-    Ok(cards)
+    cards
 }
 
 /// The cards of the builders in `from`, in `needs_you`'s order.
@@ -1329,12 +1328,18 @@ async fn cards_from(
     if want(Source::Fleet) {
         cards.extend(fleet_needs(state, labels, &all, now).await?);
     }
+    // Config change cards and source-install cards share one read of the open changes.
+    let pending = if want(Source::Config) || want(Source::Installs) {
+        state.store.open_pending_changes().await?
+    } else {
+        Vec::new()
+    };
     if want(Source::Config) {
-        cards.extend(config_needs(state, labels, now).await?);
+        cards.extend(config_needs(state, labels, &pending, now).await?);
         cards.extend(sink_needs(state, labels, now).await?);
     }
     if want(Source::Installs) {
-        cards.extend(source_install_needs(state, now, None).await?);
+        cards.extend(source_install_needs(pending, now, None));
     }
 
     if want(Source::Replies) {
@@ -2471,10 +2476,10 @@ async fn github_app_needs(state: &AppState, now: OffsetDateTime) -> Vec<NeedCard
 async fn config_needs(
     state: &AppState,
     labels: &Labels<'_>,
+    pending: &[PendingChange],
     now: OffsetDateTime,
 ) -> StoreResult<Vec<NeedCard>> {
     use super::settings::{file_error, pending_row};
-    let pending = state.store.open_pending_changes().await?;
     let refused = state.store.refused_config_snapshots().await?;
     if pending.is_empty() && refused.is_empty() {
         return Ok(Vec::new());
@@ -2538,7 +2543,7 @@ async fn config_needs(
         priority: None,
     };
     let mut cards = Vec::new();
-    for c in &pending {
+    for c in pending {
         let Some((project, key, row)) = pending_row(c, &live) else {
             continue;
         };
