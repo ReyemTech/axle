@@ -2029,9 +2029,9 @@ impl SqliteStore {
                 AND (NOT ?10 OR (status <> 'delivering'
                      AND (delivery_stage IS NULL OR delivery_stage = 'in_pr')
                      AND NOT EXISTS (SELECT 1 FROM task_stages s WHERE s.task_id = tasks.id
-                     AND s.scope_id = tasks.scope_id AND s.stage <> 'in_pr')
+                     AND s.scope_id = ?1 AND s.stage <> 'in_pr')
                      AND NOT EXISTS (SELECT 1 FROM task_prs p WHERE p.task_id = tasks.id
-                     AND p.scope_id = tasks.scope_id AND p.state = 'merged')))
+                     AND p.scope_id = ?1 AND p.state = 'merged')))
                 AND (created_by_agent_id = ?6
                      OR (owner_session_id = ?7
                          AND status IN ('planning', 'claimed', 'blocked', 'review')))
