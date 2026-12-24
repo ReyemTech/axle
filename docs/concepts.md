@@ -736,15 +736,20 @@ event in the task's history (and the wake's lead line) says why a task came firs
    the same priority-then-rank order;
 5. oldest first ("oldest open").
 
-**Capability fit.** For autonomous pick up and chain, a task is excluded for a session when
-that session's profile marks one of the task's required capabilities as incapable. A missing
-profile or unknown capability stays eligible. Fit never overrides the pick order's first three
-rules (own work, unblockers, priority): within the same rule and priority, a stronger
-capability match ranks first; each full day open adds 10 points, up to 40, so age can lift an
-older task ahead of a better fit. Ties keep the pick order above. Chain applies this comparison separately
-for each recipient session, so it gets the best-fitting task available to that session. These
-profile checks affect routing only: they do not prevent a task from being claimed manually.
-Session, wake, usage, quiet-hour and concurrency gates still apply.
+**Capability fit.** A task may list required capabilities, and each agent may declare a
+profile of what it is `capable` or `incapable` of ([task sizing and
+fit](mcp-tools.md#task-sizing-and-fit)). Pick up and chain skip a session whose agent declares
+one of the task's requirements `incapable`; an undeclared or `unknown` capability stays
+eligible. The same rule is part of every claim, so a manual `task_claim` of that task is
+refused too. Fit never overrides the pick order's first three rules (own work, unblockers,
+priority): within the same rule and priority, a stronger capability match ranks first; each
+full day open adds 10 points, up to 40, so age can lift an older task ahead of a better fit.
+Ties keep the pick order above. Chain applies this comparison separately for each recipient
+session, so it gets the best-fitting task available to that session. A task's size (`XS` to
+`XL`, `M` by default) is a planning label only: it changes neither the order nor who may
+claim. Session, wake, usage, quiet-hour and concurrency gates (`work.max_parallel_builds`)
+apply to every task whatever its size or fit. Profiles are declared by the agent or the
+human, never probed: Axle collects no hardware or model data.
 
 **Tasks waiting on agents.** When open tasks wait to be offered and something keeps every
 agent of the project from them (the usage cap until its reset, no live session, the build

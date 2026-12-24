@@ -968,7 +968,8 @@ Out-of-scope and unknown cursor IDs return the same 400 error. Owner lookup is r
 the session's project and responds the same way for out-of-scope and unknown agents.
 `size` (`XS`, `S`, `M`, `L` or `XL`; `M` for tasks created without one) and `requirements`
 (capability identifiers) are the task's [estimate](mcp-tools.md#task-sizing-and-fit); older
-clients can ignore them.
+clients can ignore them. Tasks created before sizing existed read as `M` with `[]`; no
+existing field changed.
 
 ## `GET /v1/tasks/recommended`
 

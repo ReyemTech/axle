@@ -18,12 +18,13 @@ use axle::domain::{
 use axle::events::EventBus;
 use axle::service::autonomy::{AutonomyService, TickReport};
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
+use axle::service::sizing::NewEstimate;
 use axle::service::tasks::{Caller, ClaimOutcome, Completion, NewTask, TaskService};
 use axle::service::wake::WakeService;
 use axle::settings::SettingScope;
 use axle::store::{
-    AccountKey, AttemptQuery, LimitReport, LimitSource, LimitWindow, NewUsage, Priced, Pricer,
-    Store, UsageBatch, UsageCounts,
+    AccountKey, AttemptQuery, CapabilityProfile, LimitReport, LimitSource, LimitWindow, NewUsage,
+    Priced, Pricer, Store, TaskSize, UsageBatch, UsageCounts,
 };
 use serde_json::{Value, json};
 use time::macros::datetime;
@@ -717,6 +718,49 @@ store_matrix!(pickup_respects_the_machine_limit, |store: Arc<
     env.set(&a, "work.max_parallel_builds", json!(1)).await;
     assert_eq!(env.tick().await.routed, 1);
 });
+
+store_matrix!(
+    sized_well_fitting_tasks_keep_the_machine_limit,
+    |store: Arc<dyn Store>| async move {
+        // As `pickup_respects_the_machine_limit`, with tasks sized `XS` that require a capability
+        // both sessions' agent declares `capable`: neither size nor fit lifts
+        // `work.max_parallel_builds` (spec acceptance 7).
+        let env = Env::new(store);
+        let author = env.session("author").await;
+        for title in ["one", "two"] {
+            env.create(
+                &author,
+                NewTask {
+                    title: title.into(),
+                    estimate: NewEstimate {
+                        size: Some(TaskSize::Xs),
+                        requirements: vec!["rust".into()],
+                        ..NewEstimate::default()
+                    },
+                    ..NewTask::default()
+                },
+            )
+            .await;
+        }
+        env.to(T0);
+        let a = env.session("mbp").await;
+        let b = env.session("mbp").await;
+        for s in [&a, &b] {
+            env.store
+                .set_agent_capabilities(
+                    s.agent.id,
+                    &CapabilityProfile::from_stored(r#"{"rust":{"state":"capable"}}"#),
+                )
+                .await
+                .unwrap();
+        }
+        env.idle(&a, 20).await;
+        env.idle(&b, 20).await;
+        env.set(&a, "work.autonomy", json!("pickup")).await;
+        env.set(&a, "work.max_parallel_builds", json!(1)).await;
+        assert_eq!(env.tick().await.routed, 1);
+    }
+);
 
 // ---------------------------------------------------------------- review round 1 (#106)
 
