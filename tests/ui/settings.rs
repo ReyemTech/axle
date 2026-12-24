@@ -3520,6 +3520,12 @@ async fn agent_context_shows_source_diffs_and_decides_them() {
             })
             .await
             .unwrap();
+        // The add counted nothing behind A; the poll below sees B, so that count is stale.
+        app.state
+            .store
+            .set_source_facts(source.id, None, Some((0, SRC_A)))
+            .await
+            .unwrap();
         let card = uuid::Uuid::now_v7();
         assert!(
             app.state
@@ -3527,6 +3533,7 @@ async fn agent_context_shows_source_diffs_and_decides_them() {
                 .record_source_poll(&axle::store::SourcePollWrite {
                     source_id: source.id,
                     expect_rev: SRC_A.into(),
+                    expect_policy: "review".into(),
                     seen_commit: Some(SRC_B.into()),
                     apply: None,
                     change: Some(axle::store::PendingChangeWrite {
@@ -3560,6 +3567,11 @@ async fn agent_context_shows_source_diffs_and_decides_them() {
             .contains("-Review &#60;b&#62;carefully&#60;/b&#62;.")
     );
     assert!(page.body.contains("Behind: newer commit bbbbbbb seen"));
+    assert!(
+        !page.body.contains("Policy review: Up to date"),
+        "{}",
+        page.body
+    );
     let back = "/ui/settings/context?scope=user#context-sources";
     assert!(page.body.contains(&format!("value=\"{back}\"")));
 

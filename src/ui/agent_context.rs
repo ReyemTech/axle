@@ -101,17 +101,18 @@ fn short(sha: &str) -> String {
 }
 
 /// The ref's commits past the served one, as far as the last add, refresh or poll read them.
+/// A poll that saw another head since the count was taken makes the count stale.
 fn updates_line(s: &crate::store::AgentSource) -> String {
     let served = skills::commit_of(s);
+    if let Some(seen) = s.seen_commit.as_deref().filter(|seen| *seen != served) {
+        return format!("Behind: newer commit {} seen", short(seen));
+    }
     match (s.behind_by, s.behind_of.as_deref()) {
         (Some(0), Some(of)) if of == served => "Up to date".into(),
         (Some(1), Some(of)) if of == served => "1 commit behind".into(),
         (Some(n), Some(of)) if of == served => format!("{n} commits behind"),
-        _ => match s.seen_commit.as_deref() {
-            Some(seen) if seen != served => format!("Behind: newer commit {} seen", short(seen)),
-            Some(_) => "Up to date at the last poll".into(),
-            None => "Not checked yet: Refresh reads it".into(),
-        },
+        _ if s.seen_commit.is_some() => "Up to date at the last poll".into(),
+        _ => "Not checked yet: Refresh reads it".into(),
     }
 }
 
