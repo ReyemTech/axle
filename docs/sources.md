@@ -22,7 +22,12 @@ change. It appears in Needs you with approve and reject actions. The decision re
 change state; it does not execute the plugin.
 
 The owner adds, lists, refreshes, removes and validates sources with
-[`axl sources`](cli.md#axl-sources), over the owner-only `/v1/admin/sources` routes.
+[`axl sources`](cli.md#axl-sources), over the owner-only `/v1/admin/sources` routes, or on the
+[Agent context page](web-ui.md) (`/ui/settings/context`), which also pins a source and shows
+its open update diffs with Approve and Reject. An add or a refresh also records the licence
+GitHub reports (`license`, an SPDX id) and how many commits the source's ref is ahead of the
+commit it serves (`behind_by`, measured from `behind_of`); both are best effort and never fail
+the add or refresh.
 
 Axle polls each source hourly and serves the commit the owner approved until a new one is
 approved: `pin` sources never move, `review` sources ask with a diff on **Needs you**, and

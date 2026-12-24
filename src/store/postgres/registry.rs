@@ -46,7 +46,7 @@ impl PostgresStore {
     pub(super) async fn put_source(&self, x: &AgentSourceWrite) -> StoreResult<AgentSource> {
         let mut tx = self.db.write().await?;
         use sqlx::Row;
-        let row = sqlx::query("INSERT INTO sources(scope_id,id,repo,path,ref,rev,policy,mode,applies_to,audience,live_commit,seen_commit,created_at,updated_at) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$12) ON CONFLICT(scope_id,repo) DO UPDATE SET path=excluded.path,ref=excluded.ref,rev=excluded.rev,policy=excluded.policy,mode=excluded.mode,applies_to=CASE WHEN sources.applies_to='\"all\"'::jsonb OR excluded.applies_to='\"all\"'::jsonb THEN '\"all\"'::jsonb ELSE COALESCE((SELECT jsonb_agg(v ORDER BY ord) FROM (SELECT value AS v,MIN(ord) AS ord FROM (SELECT value,ordinality AS ord FROM jsonb_array_elements(sources.applies_to) WITH ORDINALITY UNION ALL SELECT value,1000000+ordinality AS ord FROM jsonb_array_elements(excluded.applies_to) WITH ORDINALITY) entries GROUP BY value) merged),'[]'::jsonb) END,audience=excluded.audience,seen_commit=excluded.seen_commit,updated_at=excluded.updated_at RETURNING id,created_at,applies_to")
+        let row = sqlx::query("INSERT INTO sources(scope_id,id,repo,path,ref,rev,policy,mode,applies_to,audience,live_commit,seen_commit,created_at,updated_at) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$12) ON CONFLICT(scope_id,repo) DO UPDATE SET path=excluded.path,ref=excluded.ref,rev=excluded.rev,policy=excluded.policy,mode=excluded.mode,applies_to=CASE WHEN sources.applies_to='\"all\"'::jsonb OR excluded.applies_to='\"all\"'::jsonb THEN '\"all\"'::jsonb ELSE COALESCE((SELECT jsonb_agg(v ORDER BY ord) FROM (SELECT value AS v,MIN(ord) AS ord FROM (SELECT value,ordinality AS ord FROM jsonb_array_elements(sources.applies_to) WITH ORDINALITY UNION ALL SELECT value,1000000+ordinality AS ord FROM jsonb_array_elements(excluded.applies_to) WITH ORDINALITY) entries GROUP BY value) merged),'[]'::jsonb) END,audience=excluded.audience,seen_commit=excluded.seen_commit,updated_at=excluded.updated_at RETURNING id,created_at,applies_to,license,behind_by,behind_of")
             .bind(x.id).bind(&x.repo).bind(&x.path).bind(&x.reference).bind(&x.revision).bind(&x.policy).bind(&x.mode)
             .bind(&x.applies_to).bind(&x.audience).bind(&x.live_commit).bind(&x.seen_commit).bind(x.now).fetch_one(&mut *tx).await?;
         tx.commit().await?;
@@ -62,6 +62,9 @@ impl PostgresStore {
             audience: x.audience.clone(),
             live_commit: x.live_commit.clone(),
             seen_commit: x.seen_commit.clone(),
+            license: row.try_get("license")?,
+            behind_by: row.try_get("behind_by")?,
+            behind_of: row.try_get("behind_of")?,
             created_at: row.try_get("created_at")?,
             updated_at: x.now,
         })
@@ -69,7 +72,7 @@ impl PostgresStore {
     pub(super) async fn list_sources(&self) -> StoreResult<Vec<AgentSource>> {
         use sqlx::Row;
         let mut conn = self.db.read().await?;
-        let rows = sqlx::query("SELECT id,repo,path,ref,rev,policy,mode,applies_to,audience,live_commit,seen_commit,created_at,updated_at FROM sources WHERE scope_id=axl_current_scope() ORDER BY repo").fetch_all(&mut *conn).await?;
+        let rows = sqlx::query("SELECT id,repo,path,ref,rev,policy,mode,applies_to,audience,live_commit,seen_commit,license,behind_by,behind_of,created_at,updated_at FROM sources WHERE scope_id=axl_current_scope() ORDER BY repo").fetch_all(&mut *conn).await?;
         rows.into_iter()
             .map(|r| {
                 Ok(AgentSource {
@@ -84,11 +87,27 @@ impl PostgresStore {
                     audience: r.try_get("audience")?,
                     live_commit: r.try_get("live_commit")?,
                     seen_commit: r.try_get("seen_commit")?,
+                    license: r.try_get("license")?,
+                    behind_by: r.try_get("behind_by")?,
+                    behind_of: r.try_get("behind_of")?,
                     created_at: r.try_get("created_at")?,
                     updated_at: r.try_get("updated_at")?,
                 })
             })
             .collect()
+    }
+    pub(super) async fn set_source_facts(
+        &self,
+        id: Uuid,
+        license: Option<&str>,
+        behind: Option<(i64, &str)>,
+    ) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
+        sqlx::query("UPDATE sources SET license=$2,behind_by=$3,behind_of=$4 WHERE scope_id=axl_current_scope() AND id=$1")
+            .bind(id).bind(license).bind(behind.map(|b| b.0)).bind(behind.map(|b| b.1))
+            .execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
     }
     pub(super) async fn remove_source(&self, id: Uuid) -> StoreResult<()> {
         let mut tx = self.db.write().await?;

@@ -3182,6 +3182,14 @@ pub trait Store: Send + Sync {
     async fn put_source(&self, source: &AgentSourceWrite) -> StoreResult<AgentSource>;
     async fn list_sources(&self) -> StoreResult<Vec<AgentSource>>;
     async fn remove_source(&self, id: uuid::Uuid) -> StoreResult<()>;
+    /// Records what GitHub reported at an add or refresh: the licence, and how many commits
+    /// the ref is ahead of a served commit (`(count, commit)`).
+    async fn set_source_facts(
+        &self,
+        id: uuid::Uuid,
+        license: Option<&str>,
+        behind: Option<(i64, &str)>,
+    ) -> StoreResult<()>;
     /// Turns `target` (a source's repo or a skill's name, by `kind`) off for `project`
     /// (`disabled`), or back on; either is idempotent.
     async fn set_source_disable(

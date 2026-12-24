@@ -3952,6 +3952,15 @@ impl Store for PausingStore {
         self.before("list_sources").await;
         self.inner.list_sources().await
     }
+    async fn set_source_facts(
+        &self,
+        id: uuid::Uuid,
+        license: Option<&str>,
+        behind: Option<(i64, &str)>,
+    ) -> StoreResult<()> {
+        self.before("set_source_facts").await;
+        self.inner.set_source_facts(id, license, behind).await
+    }
     async fn remove_source(&self, id: uuid::Uuid) -> StoreResult<()> {
         self.before("remove_source").await;
         self.inner.remove_source(id).await

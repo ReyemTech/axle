@@ -3392,6 +3392,14 @@ impl Store for SqliteStore {
     async fn list_sources(&self) -> StoreResult<Vec<AgentSource>> {
         SqliteStore::list_sources(self).await
     }
+    async fn set_source_facts(
+        &self,
+        id: uuid::Uuid,
+        license: Option<&str>,
+        behind: Option<(i64, &str)>,
+    ) -> StoreResult<()> {
+        SqliteStore::set_source_facts(self, id, license, behind).await
+    }
     async fn remove_source(&self, id: uuid::Uuid) -> StoreResult<()> {
         SqliteStore::remove_source(self, id).await
     }

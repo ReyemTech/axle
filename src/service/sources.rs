@@ -585,6 +585,8 @@ pub struct Checked {
     pub contents: layout::LayoutContents,
     /// On a `review` refresh: the ref's newer head, which waits for the owner's review.
     pub newer_commit: Option<String>,
+    /// The licence GitHub reports (an SPDX id); `None` when it reports none or the read failed.
+    pub license: Option<String>,
 }
 
 /// Splits `owner/repo[@ref][:path]` into the repo, the ref (empty: the default branch) and
@@ -614,12 +616,15 @@ pub async fn check(
     let (repo, reference, path) = parse_spec(spec)?;
     let repo_ref = crate::delivery::links::RepoRef::parse(&repo)
         .ok_or_else(|| StoreError::Invalid("source repo is invalid".into()))?;
+    let info = crate::delivery::github::registry::repo_info(transport, &repo_ref).await;
+    let license = info
+        .as_ref()
+        .ok()
+        .and_then(|i| i.license.as_ref()?.spdx_id.clone());
     let reference = if reference.is_empty() {
-        crate::delivery::github::registry::repo_info(transport, &repo_ref)
-            .await
-            .map_err(|e| forge_error(&repo, e))?
-            .default_branch
+        info.map_err(|e| forge_error(&repo, e))?.default_branch
     } else {
+        // The licence is best effort: an explicit ref needs no repository read.
         reference
     };
     let commit = crate::delivery::github::registry::resolve_ref(transport, &repo_ref, &reference)
@@ -644,6 +649,7 @@ pub async fn check(
         commit,
         contents,
         newer_commit: None,
+        license,
     })
 }
 
@@ -713,6 +719,8 @@ pub async fn add(
         store, &checked, &repo, policy, mode, applies_to, audience, now,
     )
     .await?;
+    let head = checked.commit.clone();
+    let source = record_facts(store, transport, source, &checked, Some(&head)).await?;
     Ok((source, checked))
 }
 
@@ -740,14 +748,24 @@ pub async fn refresh(
     let mut checked = check(transport, &spec).await?;
     // The commit was the ref read; keep the ref the source follows.
     checked.reference = s.reference.clone();
-    if policy == Policy::Review
-        && let Some(repo_ref) = crate::delivery::links::RepoRef::parse(&s.repo)
-    {
-        let head =
-            crate::delivery::github::registry::resolve_ref(transport, &repo_ref, &s.reference)
-                .await
-                .map_err(|e| forge_error(&s.repo, e))?;
-        checked.newer_commit = (head != s.revision).then_some(head);
+    // The ref's head, to count the commits behind: an `auto` source was just read there.
+    let head = match crate::delivery::links::RepoRef::parse(&s.repo) {
+        _ if policy == Policy::Auto => Some(checked.commit.clone()),
+        Some(repo_ref) => {
+            let head =
+                crate::delivery::github::registry::resolve_ref(transport, &repo_ref, &s.reference)
+                    .await;
+            if policy == Policy::Review {
+                Some(head.map_err(|e| forge_error(&s.repo, e))?)
+            } else {
+                // A pinned source refreshes even when its ref no longer resolves.
+                head.ok()
+            }
+        }
+        None => None,
+    };
+    if policy == Policy::Review {
+        checked.newer_commit = head.clone().filter(|h| *h != s.revision);
     }
     let source = save_checked(
         store,
@@ -760,7 +778,78 @@ pub async fn refresh(
         now,
     )
     .await?;
+    let source = record_facts(store, transport, source, &checked, head.as_deref()).await?;
     Ok((source, checked))
+}
+
+/// Stores the licence `checked` read and how many commits `head` is ahead of the commit the
+/// source serves; a failed count is left unknown, never a reason to fail the add or refresh.
+async fn record_facts(
+    store: &dyn Store,
+    transport: &crate::delivery::engine::github::transport::Transport,
+    mut source: AgentSource,
+    checked: &Checked,
+    head: Option<&str>,
+) -> StoreResult<AgentSource> {
+    let served = crate::service::skills::commit_of(&source).to_owned();
+    let behind = match (head, crate::delivery::links::RepoRef::parse(&source.repo)) {
+        (Some(h), _) if h == served => Some(0),
+        (Some(h), Some(r)) => {
+            crate::delivery::github::registry::commits_ahead(transport, &r, &served, h)
+                .await
+                .ok()
+        }
+        _ => None,
+    };
+    store
+        .set_source_facts(
+            source.id,
+            checked.license.as_deref(),
+            behind.map(|n| (n, served.as_str())),
+        )
+        .await?;
+    source.license = checked.license.clone();
+    source.behind_by = behind;
+    source.behind_of = behind.map(|_| served);
+    Ok(source)
+}
+
+/// Pins a source at the commit it serves (`pin`: never polled again), or lets it follow its
+/// ref again with review (`review`). A decision or poll meanwhile wins: an error, nothing done.
+pub async fn set_policy(
+    store: &dyn Store,
+    repo: &str,
+    policy: Policy,
+    now: OffsetDateTime,
+) -> StoreResult<AgentSource> {
+    let s = find_source(store.list_sources().await?, repo).ok_or(StoreError::NotFound("source"))?;
+    let word = match policy {
+        Policy::Pin => "pin",
+        Policy::Review => "review",
+        Policy::Auto => "auto",
+    };
+    let written = store
+        .record_source_poll(&crate::store::SourcePollWrite {
+            source_id: s.id,
+            expect_rev: s.revision.clone(),
+            seen_commit: None,
+            apply: Some(crate::store::SourceMove {
+                source_id: s.id,
+                expect: s.revision.clone(),
+                revision: s.revision.clone(),
+                policy: Some(word.into()),
+            }),
+            change: None,
+            now,
+        })
+        .await?;
+    if !written {
+        return Err(StoreError::Invalid(format!(
+            "{} changed meanwhile; reload and try again",
+            s.repo
+        )));
+    }
+    find_source(store.list_sources().await?, repo).ok_or(StoreError::NotFound("source"))
 }
 
 /// `axl sources remove`: unsubscribe a repo.

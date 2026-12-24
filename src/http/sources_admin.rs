@@ -94,6 +94,9 @@ fn source_json(s: &AgentSource, keys: &HashMap<String, String>) -> Value {
         "applies_to": applies_to,
         "live_commit": s.live_commit,
         "seen_commit": s.seen_commit,
+        "license": s.license,
+        "behind_by": s.behind_by,
+        "behind_of": s.behind_of,
     })
 }
 

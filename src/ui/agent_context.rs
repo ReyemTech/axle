@@ -3,7 +3,7 @@
 use askama::Template;
 use axum::Extension;
 use axum::Form;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use serde::Deserialize;
 
@@ -13,7 +13,9 @@ use super::views::{UiResult, html};
 use crate::domain::ProjectId;
 use crate::http::AppState;
 use crate::service::skills::{self, Dropped, KIND_SKILL, KIND_SOURCE};
+use crate::service::sources::{self, Mode, Policy};
 use crate::service::{context, settings};
+use crate::store::StoreError;
 
 #[derive(Deserialize, Default)]
 pub struct ContextQuery {
@@ -42,6 +44,11 @@ struct Page {
     project_id: Option<String>,
     sources: Vec<SourceRow>,
     skills: Vec<SkillRow>,
+    updates: Vec<UpdateCard>,
+    /// "Add for all projects": the server has one owner (no member accounts), so all of the
+    /// owner's projects are the whole workspace.
+    single_owner: bool,
+    back: String,
     disabled_skills: Vec<String>,
     dropped: Vec<Dropped>,
     skill_errors: Vec<String>,
@@ -50,7 +57,16 @@ struct Page {
 struct SourceRow {
     repo: String,
     commit: String,
-    applies: &'static str,
+    applies: String,
+    mode: String,
+    why: &'static str,
+    policy: String,
+    updates: String,
+    license: String,
+    dropped: Vec<String>,
+    state: &'static str,
+    /// The per-project switch: shown on a project's page for a served source that applies.
+    switch: bool,
     disabled: bool,
     locked: bool,
 }
@@ -59,7 +75,87 @@ struct SkillRow {
     name: String,
     description: String,
     source: String,
+    commit: String,
+    digest: String,
     locked: bool,
+}
+
+/// An open `source_update` change, with its per-file diffs.
+struct UpdateCard {
+    id: String,
+    title: String,
+    explain: String,
+    reasons: Vec<String>,
+    files: Vec<FileDiff>,
+    more: u64,
+}
+
+struct FileDiff {
+    path: String,
+    status: String,
+    diff: Option<String>,
+}
+
+fn short(sha: &str) -> String {
+    sha.chars().take(7).collect()
+}
+
+/// The ref's commits past the served one, as far as the last add, refresh or poll read them.
+fn updates_line(s: &crate::store::AgentSource) -> String {
+    let served = skills::commit_of(s);
+    match (s.behind_by, s.behind_of.as_deref()) {
+        (Some(0), Some(of)) if of == served => "Up to date".into(),
+        (Some(1), Some(of)) if of == served => "1 commit behind".into(),
+        (Some(n), Some(of)) if of == served => format!("{n} commits behind"),
+        _ => match s.seen_commit.as_deref() {
+            Some(seen) if seen != served => format!("Behind: newer commit {} seen", short(seen)),
+            Some(_) => "Up to date at the last poll".into(),
+            None => "Not checked yet: Refresh reads it".into(),
+        },
+    }
+}
+
+fn update_card(c: crate::store::PendingChange) -> UpdateCard {
+    let v = c.to_value.unwrap_or_default();
+    let text = |k: &str| v[k].as_str().unwrap_or_default().to_owned();
+    let (from, to) = (short(&text("from")), short(&text("to")));
+    let repo = c.subject;
+    let (title, explain) = match v["kind"].as_str() {
+        Some("auto") => (
+            format!("{repo} changed without review: {from} to {to}"),
+            format!("Approve keeps {to}; Reject reverts to {from}."),
+        ),
+        Some("gone") => (
+            format!("{repo} moved, was deleted or was transferred: pinned at {from}"),
+            "Approve follows it again; Reject keeps it pinned.".into(),
+        ),
+        _ => (
+            format!("{repo} update: {from} to {to}"),
+            format!("Approve serves {to}; Reject keeps serving {from}."),
+        ),
+    };
+    UpdateCard {
+        id: c.id.to_string(),
+        title,
+        explain,
+        reasons: v["reasons"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r.as_str().map(str::to_owned))
+            .collect(),
+        files: v["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|f| FileDiff {
+                path: f["path"].as_str().unwrap_or_default().to_owned(),
+                status: f["status"].as_str().unwrap_or_default().to_owned(),
+                diff: f["diff"].as_str().map(str::to_owned),
+            })
+            .collect(),
+        more: v["more_files"].as_u64().unwrap_or(0),
+    }
 }
 
 pub async fn page(
@@ -113,28 +209,76 @@ pub async fn page(
         Some(p) => state.store.source_disables(p.id.as_uuid()).await?,
         None => vec![],
     };
+    let names: std::collections::HashMap<String, String> = state
+        .store
+        .list_projects()
+        .await?
+        .into_iter()
+        .flat_map(|p| {
+            [
+                (p.id.to_string(), p.display_name.clone()),
+                (p.key, p.display_name),
+            ]
+        })
+        .collect();
     let sources = state
         .store
         .list_sources()
         .await?
         .into_iter()
-        .filter(skills::servable)
-        .filter_map(|s| {
-            let layer = skills::layer(&s, project.as_ref())?;
-            Some(SourceRow {
-                commit: skills::commit_of(&s).chars().take(7).collect(),
-                applies: if layer == "project" {
-                    "This project"
-                } else {
-                    "All projects"
+        .map(|s| {
+            let servable = skills::servable(&s);
+            let layer = skills::layer(&s, project.as_ref());
+            let disabled = disables
+                .iter()
+                .any(|d| d.kind == KIND_SOURCE && d.target == s.repo);
+            let locked = skills::locked(&locks, &s.repo);
+            let state = match () {
+                _ if !servable => "Not served",
+                _ if project.is_some() && layer.is_none() => "Not for this project",
+                _ if project.is_none() && layer.is_none() => "Served to its projects",
+                _ if locked && disabled => "Locked by axle.toml: the disable is ignored",
+                _ if locked => "Locked by axle.toml",
+                _ if disabled => "Off for this project",
+                _ => "Served",
+            };
+            SourceRow {
+                commit: short(skills::commit_of(&s)),
+                applies: match s.applies_to.as_array() {
+                    None => "All projects".into(),
+                    Some(ids) => ids
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(|id| names.get(id).map_or(id, String::as_str))
+                        .collect::<Vec<_>>()
+                        .join(", "),
                 },
-                disabled: disables
+                mode: s.mode.clone(),
+                why: skills::mode_why(&s),
+                policy: s.policy.clone(),
+                updates: updates_line(&s),
+                license: s.license.clone().unwrap_or_else(|| "Not reported".into()),
+                dropped: served
+                    .dropped
                     .iter()
-                    .any(|d| d.kind == KIND_SOURCE && d.target == s.repo),
-                locked: skills::locked(&locks, &s.repo),
+                    .filter(|d| d.source.eq_ignore_ascii_case(&s.repo))
+                    .map(|d| format!("{}: {}", d.name, d.reason))
+                    .collect(),
+                state,
+                switch: project.is_some() && servable && layer.is_some(),
+                disabled,
+                locked,
                 repo: s.repo,
-            })
+            }
         })
+        .collect();
+    let updates = state
+        .store
+        .open_pending_changes()
+        .await?
+        .into_iter()
+        .filter(|c| c.kind == sources::updates::KIND)
+        .map(update_card)
         .collect();
     let disabled_skills = disables
         .iter()
@@ -151,6 +295,8 @@ pub async fn page(
                 skills::DESCRIPTION_CHARS,
             ),
             source: x.source.clone(),
+            commit: short(&x.commit),
+            digest: skills::digest(&x.skill),
             locked: x.locked,
         })
         .collect();
@@ -175,7 +321,6 @@ pub async fn page(
         .unwrap_or_else(|| "Workspace defaults".to_string());
     let page = Page {
         shell: Shell::load(&state, &session, Nav::Settings).await?,
-        scope,
         name,
         owner,
         project: project_text,
@@ -192,9 +337,13 @@ pub async fn page(
         project_id: project.as_ref().map(|p| p.id.to_string()),
         sources,
         skills: skill_rows,
+        updates,
+        single_owner: true,
+        back: back_to(&scope),
         disabled_skills,
         dropped: served.dropped,
         skill_errors: served.errors,
+        scope,
     };
     html(&page)
 }
@@ -247,4 +396,117 @@ pub async fn switch(
         project.id
     ))
     .into_response())
+}
+
+/// The Agent context page of `scope` (`user` or a project id), at its sources.
+fn back_to(scope: &str) -> String {
+    format!("/ui/settings/context?scope={scope}#context-sources")
+}
+
+/// A source action's error as the page shows it: the service's words for a bad input.
+fn refused(e: StoreError) -> super::views::UiError {
+    match e {
+        StoreError::Invalid(why) => super::views::UiError::Invalid(why),
+        StoreError::NotFound(_) => super::views::UiError::NotFound("No such source."),
+        e => e.into(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SourceForm {
+    pub repo: String,
+    /// The page to return to: `user` or a project id.
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub mode: String,
+    /// `all` or `project` (the page's project), for an add.
+    #[serde(default)]
+    pub applies: String,
+    /// `pin` or `review`, for a pin.
+    #[serde(default)]
+    pub policy: String,
+}
+
+/// The form's scope, checked: `user`, or a project that exists.
+async fn form_scope(state: &AppState, scope: &str) -> UiResult<Option<crate::domain::Project>> {
+    if scope.is_empty() || scope == "user" {
+        return Ok(None);
+    }
+    let id = scope
+        .parse::<ProjectId>()
+        .map_err(|_| super::views::UiError::NotFound("No such project."))?;
+    Ok(Some(state.store.get_project(id).await?.ok_or(
+        super::views::UiError::NotFound("No such project."),
+    )?))
+}
+
+/// "Add for this project" or "Add for all projects": the same `sources::add` as
+/// `axl sources add`, so the repository is read at its resolved commit before it is saved.
+pub async fn add_source(
+    State(state): State<AppState>,
+    Form(form): Form<SourceForm>,
+) -> UiResult<Response> {
+    let project = form_scope(&state, &form.scope).await?;
+    let applies_to = match (form.applies.as_str(), &project) {
+        ("all", _) => serde_json::json!("all"),
+        ("project", Some(p)) => serde_json::json!([p.id.to_string()]),
+        _ => {
+            return Err(super::views::UiError::Invalid(
+                "Add a source for this project or for all projects.".into(),
+            ));
+        }
+    };
+    let mode = serde_json::from_value::<Mode>(serde_json::json!(form.mode))
+        .map_err(|_| super::views::UiError::Invalid("Mode is auto, serve or install.".into()))?;
+    let forge = crate::http::registry_admin::read_forge(&state);
+    sources::add(
+        &*state.store,
+        forge.transport(),
+        &form.repo,
+        mode,
+        applies_to,
+        state.clock.now(),
+    )
+    .await
+    .map_err(refused)?;
+    Ok(Redirect::to(&back_to(&scope_word(project.as_ref()))).into_response())
+}
+
+fn scope_word(project: Option<&crate::domain::Project>) -> String {
+    project.map_or_else(|| "user".into(), |p| p.id.to_string())
+}
+
+/// `refresh`, `pin` or `remove` one source, through the same service as `axl sources`.
+pub async fn source_action(
+    State(state): State<AppState>,
+    Path(action): Path<String>,
+    Form(form): Form<SourceForm>,
+) -> UiResult<Response> {
+    let project = form_scope(&state, &form.scope).await?;
+    let now = state.clock.now();
+    match action.as_str() {
+        "refresh" => {
+            let forge = crate::http::registry_admin::read_forge(&state);
+            sources::refresh(&*state.store, forge.transport(), &form.repo, now)
+                .await
+                .map(drop)
+        }
+        "pin" => {
+            let policy = if form.policy == "review" {
+                Policy::Review
+            } else {
+                Policy::Pin
+            };
+            sources::set_policy(&*state.store, &form.repo, policy, now)
+                .await
+                .map(drop)
+        }
+        "remove" => sources::remove_repo(&*state.store, &form.repo)
+            .await
+            .map(drop),
+        _ => return Err(super::views::UiError::NotFound("No such action.")),
+    }
+    .map_err(refused)?;
+    Ok(Redirect::to(&back_to(&scope_word(project.as_ref()))).into_response())
 }

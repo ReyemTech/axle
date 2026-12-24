@@ -506,6 +506,9 @@ mod tests {
             audience: json!([]),
             live_commit: None,
             seen_commit: None,
+            license: None,
+            behind_by: None,
+            behind_of: None,
             created_at: t,
             updated_at: t,
         }
