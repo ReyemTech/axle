@@ -10,7 +10,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::bridge::session_file::SessionInfo;
-use crate::service::plugin_installs::{InstalledPlugin, MAX_REPORTED};
+use crate::shared::plugin_installs::{InstalledPlugin, MAX_REPORTED};
 
 /// The installed plugins under `home` for a session in `folder`; `None` when the plugin
 /// files are missing or unreadable.

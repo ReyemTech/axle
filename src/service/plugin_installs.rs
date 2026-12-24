@@ -4,33 +4,14 @@
 //! is one whose mode may install (`auto` or `install`) and that applies to the session's
 //! project. A source with nothing installed gets one `installed = false` row, global when it
 //! applies to every project, else for the project.
-use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::domain::Project;
 use crate::store::{PluginInstall, PluginInstallReport, Store, StoreResult};
 
-/// At most this many installed plugins are read from one report.
-pub const MAX_REPORTED: usize = 500;
+pub use crate::shared::plugin_installs::{InstalledPlugin, MAX_REPORTED};
 /// Longer fields mark an entry as bogus, and it is skipped.
 const MAX_FIELD: usize = 200;
-
-/// One installed plugin as the hook reads it from the harness's plugin files.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InstalledPlugin {
-    /// `name@marketplace`.
-    pub plugin: String,
-    /// The marketplace's GitHub `owner/repo`, when it is a GitHub marketplace.
-    #[serde(default)]
-    pub marketplace_repo: Option<String>,
-    /// `user`, `project` or `local`; a `project` or `local` entry is only sent for the
-    /// session's own folder.
-    pub scope: String,
-    #[serde(default)]
-    pub version: Option<String>,
-    #[serde(default)]
-    pub git_commit_sha: Option<String>,
-}
 
 /// Record one report: the machine's rows for `project` and its global rows are replaced.
 pub async fn record(
