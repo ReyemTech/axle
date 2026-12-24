@@ -165,16 +165,20 @@ impl Store for PausingStore {
         &self,
         hash: &str,
         now: OffsetDateTime,
-    ) -> StoreResult<Option<(TokenId, Vec<ScopeInfo>, axle::domain::TokenKind)>> {
+    ) -> StoreResult<Option<axle::store::VerifiedToken>> {
         self.before("check_token_scopes").await;
-        let Some((token, mut scopes, kind)) = self.inner.check_token_scopes(hash, now).await?
-        else {
+        let Some(mut verified) = self.inner.check_token_scopes(hash, now).await? else {
             return Ok(None);
         };
         if let Some(extra) = self.extra_scope.lock().unwrap().clone() {
-            scopes.push(extra);
+            verified.scopes.push(extra);
         }
-        Ok(Some((token, scopes, kind)))
+        Ok(Some(verified))
+    }
+
+    async fn list_operator_tokens(&self) -> StoreResult<Vec<axle::store::OperatorToken>> {
+        self.before("list_operator_tokens").await;
+        self.inner.list_operator_tokens().await
     }
 
     async fn token_scopes(&self, token: TokenId) -> StoreResult<Vec<ScopeInfo>> {
@@ -243,10 +247,11 @@ impl Store for PausingStore {
         &self,
         id: EnrollmentId,
         approve: bool,
+        role: Option<axle::domain::OperatorRole>,
         now: OffsetDateTime,
     ) -> StoreResult<Option<Enrollment>> {
         self.before("decide_device").await;
-        self.inner.decide_device(id, approve, now).await
+        self.inner.decide_device(id, approve, role, now).await
     }
 
     async fn poll_device(

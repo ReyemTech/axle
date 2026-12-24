@@ -1764,6 +1764,9 @@ a.heat-cell:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px
 .result { padding: 10px 12px; background: var(--surface); border: 1px solid var(--rule-strong); border-radius: 4px; }
 .code-line { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
 .code-big { font: 600 20px var(--mono); letter-spacing: .08em; }
+/* The pairing QR keeps a white quiet zone in both themes, so any camera reads it. */
+.pair-qr { margin: 8px 0; width: 224px; max-width: 100%; padding: 8px; background: #ffffff; border: 1px solid var(--rule-strong); border-radius: 4px; }
+.pair-qr svg { display: block; width: 100%; height: auto; }
 .cmd { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 10px; align-items: center; margin-top: 8px; }
 .cmd > .muted { grid-column: 1 / -1; font-size: 12.5px; }
 .cmd code { padding: 6px 8px; background: var(--card); border: 1px solid var(--rule); border-radius: 4px; }

@@ -442,6 +442,19 @@ impl AutonomyService {
         }
     }
 
+    /// Runs `action` as one owner action ([`Self::begin_change`]) and publishes the snapshot
+    /// again once it is done, before returning, so the answer after it never shows the state
+    /// from before it. Every UI POST runs under it; so will each operator API write.
+    pub async fn changing<F: std::future::Future>(self: &Arc<Self>, action: F) -> F::Output {
+        let change = self.begin_change();
+        let out = action.await;
+        drop(change);
+        if let Err(e) = self.publish().await {
+            eprintln!("axl: autonomy snapshot failed after an action: {e}");
+        }
+        out
+    }
+
     /// `AutonomyStatusChanged` for a snapshot computed at `at` arrived (from this process or,
     /// relayed, from the worker's): a held snapshot computed before it is read from the
     /// store again on the next read instead of served.

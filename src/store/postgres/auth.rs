@@ -11,8 +11,8 @@ use crate::domain::{
     Enrollment, EnrollmentId, EnrollmentStatus, ScopeId, ScopeInfo, TokenId, TokenInfo, TokenKind,
 };
 use crate::store::{
-    NewEnrollment, NewToken, PollOutcome, ScopeKeyKind, StoreError, StoreResult,
-    enrollment_token_label,
+    NewEnrollment, NewToken, OperatorToken, PollOutcome, ScopeKeyKind, StoreError, StoreResult,
+    VerifiedToken, enrollment_token_label,
 };
 
 use super::PostgresStore;
@@ -132,6 +132,18 @@ async fn consume_row(
         )
         .await?;
     }
+    if e.purpose == crate::domain::EnrollmentPurpose::Operator {
+        // The role the approval chose; a paired phone (a code) is always a `device`.
+        sqlx::query(
+            "UPDATE tokens SET kind = 'operator',
+                    role = COALESCE((SELECT role FROM enrollments WHERE id = $1), 'device')
+              WHERE id = $2",
+        )
+        .bind(e.id.as_uuid())
+        .bind(token.id.as_uuid())
+        .execute(&mut *tx)
+        .await?;
+    }
     sqlx::query("UPDATE enrollments SET token_id = $1 WHERE id = $2")
         .bind(token.id.as_uuid())
         .bind(e.id.as_uuid())
@@ -228,6 +240,28 @@ impl PostgresStore {
         .await?
         .iter()
         .map(token_from)
+        .collect()
+    }
+
+    pub(super) async fn list_operator_tokens(&self) -> StoreResult<Vec<OperatorToken>> {
+        sqlx::query(
+            "SELECT id, label, created_at, last_used_at, revoked_at, replaced_by, role
+               FROM tokens t
+              WHERE t.kind = 'operator' AND t.revoked_at IS NULL
+                AND EXISTS (SELECT 1 FROM token_grants g
+                             WHERE g.token_id = t.id AND g.scope_id = axl_current_scope())
+             ORDER BY created_at, id",
+        )
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(|row| {
+            let role: Option<&str> = row.try_get("role")?;
+            Ok(OperatorToken {
+                info: token_from(row)?,
+                role: role.map(parse_text).transpose()?,
+            })
+        })
         .collect()
     }
 
@@ -328,6 +362,7 @@ impl PostgresStore {
         &self,
         id: EnrollmentId,
         approve: bool,
+        role: Option<crate::domain::OperatorRole>,
         now: OffsetDateTime,
     ) -> StoreResult<Option<Enrollment>> {
         let (status, approved_at) = if approve {
@@ -337,7 +372,9 @@ impl PostgresStore {
         };
         let mut tx = self.db.write().await?;
         let row = sqlx::query(concat!(
-            "UPDATE enrollments SET status = $1, approved_at = $2
+            "UPDATE enrollments SET status = $1, approved_at = $2,
+                    role = CASE WHEN purpose = 'operator' AND $1 = 'approved'
+                                THEN COALESCE($5, 'device') END
              WHERE id = $3 AND kind = 'device' AND status = 'pending' AND expires_at > $4
              RETURNING ",
             enrollment_cols!()
@@ -346,6 +383,7 @@ impl PostgresStore {
         .bind(approved_at)
         .bind(id.as_uuid())
         .bind(now)
+        .bind(role.map(|r| r.as_str()))
         .fetch_optional(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -470,11 +508,12 @@ impl PostgresStore {
         &self,
         hash: &str,
         now: OffsetDateTime,
-    ) -> StoreResult<Option<(TokenId, Vec<ScopeInfo>, TokenKind)>> {
+    ) -> StoreResult<Option<VerifiedToken>> {
         // `check_token`'s conditions, joined to every active grant: when the token passes,
         // this handle's scope is one of the rows, so no rows means `check_token`'s `None`.
         let rows = sqlx::query(
-            "SELECT t.id AS token_id, t.kind AS token_kind, s.id, s.name, s.state, s.created_at
+            "SELECT t.id AS token_id, t.label AS token_label, t.kind AS token_kind,
+                    t.role AS token_role, s.id, s.name, s.state, s.created_at
                FROM tokens t
                JOIN token_grants g ON g.token_id = t.id
                JOIN scopes s ON s.id = g.scope_id
@@ -493,10 +532,14 @@ impl PostgresStore {
         let Some(first) = rows.first() else {
             return Ok(None);
         };
-        let token: TokenId = first.try_get::<Uuid, _>("token_id")?.into();
-        let kind: TokenKind = parse_text(first.try_get("token_kind")?)?;
-        let scopes = rows.iter().map(scope_from).collect::<StoreResult<_>>()?;
-        Ok(Some((token, scopes, kind)))
+        let role: Option<&str> = first.try_get("token_role")?;
+        Ok(Some(VerifiedToken {
+            id: first.try_get::<Uuid, _>("token_id")?.into(),
+            label: first.try_get("token_label")?,
+            kind: parse_text::<TokenKind>(first.try_get("token_kind")?)?,
+            role: role.map(parse_text).transpose()?,
+            scopes: rows.iter().map(scope_from).collect::<StoreResult<_>>()?,
+        }))
     }
 
     pub(super) async fn grant_token_scope(

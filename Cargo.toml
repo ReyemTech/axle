@@ -94,6 +94,8 @@ url = "2.5.9"
 unicode-normalization = { version = "0.1.26", optional = true }
 prometheus-client = { version = "0.26.0", optional = true }
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"], optional = true }
+# Phone pairing on /ui/tokens: the QR code, drawn server-side as inline SVG.
+qrcode = { version = "0.14", default-features = false, features = ["svg"], optional = true }
 globset = "0.4"
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake"] }
 comfy-table = { version = "8.0.1", default-features = false }
@@ -111,6 +113,7 @@ server = [
     "dep:chacha20poly1305",
     "dep:prometheus-client",
     "dep:pulldown-cmark",
+    "dep:qrcode",
     "dep:schemars",
     "dep:serde_urlencoded",
     "dep:tower-http",

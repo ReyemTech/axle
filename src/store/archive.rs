@@ -153,7 +153,7 @@ pub const TABLES: &[TableSpec] = &[
         identity: None, columns: [
         "id" => Uuid, "label" => Text, "hash" => Text, "created_at" => Ts,
         "last_used_at" => Ts, "revoked_at" => Ts, "replaced_by" => Uuid, "kind" => Text,
-        "expires_at" => Ts,
+        "expires_at" => Ts, "role" => Text,
     ]),
     export!("host_aliases", key: ["token_id", "host"], order: "token_id, host", deferred: [],
         identity: None, columns: [

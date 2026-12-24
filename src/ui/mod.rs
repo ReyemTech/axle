@@ -1120,6 +1120,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         )
         .route("/ui/tokens/{id}/rename-host", post(actions::rename_host))
         .route("/ui/tokens/connect", post(connect::connect_machine))
+        .route("/ui/tokens/pair", post(connect::pair_phone))
         .route("/ui/enrollments/pending", get(connect::pending_fragment))
         .route("/ui/enrollments/{id}/revoke", post(connect::revoke))
         .route("/ui/connect", get(connect::connect_page))
@@ -1364,15 +1365,11 @@ async fn require_session(State(state): State<AppState>, req: Request, next: Next
     // switch, a task's status): while it runs autonomy is read live, and once it is done the
     // status snapshot is published again before the response goes out, so the page after a
     // click never shows the state from before it.
-    let change = (!matches!(*req.method(), Method::GET | Method::HEAD))
-        .then(|| state.autonomy.begin_change());
-    let mut res = next.run(req).await;
-    if let Some(change) = change {
-        drop(change);
-        if let Err(e) = state.autonomy.publish().await {
-            eprintln!("axl: autonomy snapshot failed after an action: {e}");
-        }
-    }
+    let mut res = if matches!(*req.method(), Method::GET | Method::HEAD) {
+        next.run(req).await
+    } else {
+        state.autonomy.changing(next.run(req)).await
+    };
     for cookie in [new_cookie, clear_notice].into_iter().flatten() {
         res.headers_mut().append(header::SET_COOKIE, cookie);
     }

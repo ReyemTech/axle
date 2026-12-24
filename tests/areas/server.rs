@@ -31,6 +31,8 @@ mod http_fleet;
 mod http_forge_webhook;
 #[path = "../http_hosts.rs"]
 mod http_hosts;
+#[path = "../http_operator.rs"]
+mod http_operator;
 #[path = "../http_starting.rs"]
 mod http_starting;
 #[path = "../http_usage.rs"]

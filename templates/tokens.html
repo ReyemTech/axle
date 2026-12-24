@@ -7,7 +7,7 @@
 {#- The included partials read the token as `csrf`, as their fragment structs do. -#}
 {% let csrf = shell.csrf %}
 {% call layout::page_head("Tokens") %}
-  <p class="muted">The credentials Axle works with: <a href="#machine-tokens">machine tokens</a> its agents sign in with, and <a href="#{{ github.anchor }}">GitHub tokens</a> it reads and merges with.</p>
+  <p class="muted">The credentials Axle works with: <a href="#machine-tokens">machine tokens</a> its agents sign in with, <a href="#devices">devices</a> that act as you, and <a href="#{{ github.anchor }}">GitHub tokens</a> it reads and merges with.</p>
 {% endcall %}
 {#- Fleet tokens are not shown: no fleet credential exists yet. When fleets land
     (docs/superpowers/specs/2026-12-11-fleets-design.md), they get a third section here. -#}
@@ -78,6 +78,59 @@
       </form>
     </div>
     {% endif %}{% endif %}
+  </li>
+{% endfor %}
+</ul>
+{% endif %}
+</section>
+<section class="tokens-section" id="devices" aria-labelledby="devices-title">
+<div class="section-head">
+  <h2 class="section-title" id="devices-title">Devices</h2>
+</div>
+<p class="settings-scope">Phones and other clients that act as you through the operator API: they read everything here, act on tasks, approve plans and change settings. They cannot manage devices or tokens. Revoking one stops it at its next request.</p>
+<section class="panel connect" id="pair">
+  <h3 class="panel-title">Pair a phone</h3>
+{% if connect.hint.is_none() %}
+{% if let Some(issued) = connect.pair.issued %}
+  <div class="result pair-result" id="pair-result" role="status">
+    <p>{% call ui::state_with("done") %}<strong>Pairing code for {{ issued.label }}</strong>{% endcall %}</p>
+    <figure class="pair-qr" role="img" aria-label="QR code that pairs {{ issued.label }}">{{ issued.qr_svg|safe }}</figure>
+    <p class="muted">Scan it with the Axle app, or type the code there. Shown once, valid for 5 minutes, works once. <span data-countdown="{{ issued.left }}" data-expires-at="{{ issued.expires_iso }}" data-expire-scope="pair-result">{{ issued.left_text }}</span>.</p>
+    <p class="code-line"><code class="code-big" id="pair-code">{{ issued.code }}</code> <button type="button" class="secondary" data-copy="pair-code" aria-label="Copy pairing code">Copy</button></p>
+    <div class="cmd">
+      <span class="muted">Pairing link</span>
+      <code id="pair-link">{{ issued.link }}</code>
+      <button type="button" class="secondary" data-copy="pair-link" aria-label="Copy pairing link">Copy</button>
+    </div>
+  </div>
+{% endif %}
+  <form class="stack" method="post" action="/ui/tokens/pair">
+    {% if let Some(token) = shell.csrf %}{% call ui::csrf(token) %}{% endcall %}{% endif %}
+    <label for="pair-label">Name this device</label>
+    <input id="pair-label" name="label" type="text" maxlength="64" value="{{ connect.pair.label }}" placeholder="my phone" autocomplete="off" required>
+    {% if let Some(message) = connect.pair.error %}{% call ui::error_line(message) %}{% endcall %}{% endif %}
+    <button type="submit">Create pairing code</button>
+  </form>
+{% else %}
+  <p class="callout">{% call ui::state_with("stale") %}Set <code>AXL_PUBLIC_URL</code> first: a phone needs the address to reach this server.{% endcall %}</p>
+{% endif %}
+</section>
+<h3 class="panel-subtitle">Paired devices</h3>
+{% if devices.is_empty() %}
+{% call ui::empty_with() %}No devices yet. Pair a phone above.{% endcall %}
+{% else %}
+<ul class="rows" id="device-list">
+{% for d in devices %}
+  <li class="row" id="device-{{ d.id }}" data-nav tabindex="-1">
+    <div class="row-main">
+      <span class="row-title">{{ d.label }}</span>
+      <span class="muted">role <strong>{{ d.role }}</strong></span>
+      <span class="muted">last used {% if let Some(u) = d.last_used %}<time datetime="{{ u.iso }}" title="{{ u.text }}">{{ u.ago }}</time>{% else %}never{% endif %}</span>
+      <span class="muted">created <time datetime="{{ d.created.iso }}" title="{{ d.created.text }}">{{ d.created.text }}</time></span>
+    </div>
+    {% if let Some(token) = shell.csrf %}
+    <div class="button-row">{% call confirm::dialog("revoke-device-" ~ d.id, "Revoke…", "Revoke " ~ d.label ~ "?", "The device stops working at its next request.", "/ui/tokens/" ~ d.id ~ "/revoke", "Revoke", token, true) %}{% endcall %}</div>
+    {% endif %}
   </li>
 {% endfor %}
 </ul>
