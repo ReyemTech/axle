@@ -12,9 +12,7 @@ use crate::domain::{FleetRunId, PlanState, Project, Task, WakeTrigger};
 use crate::service::capacity::{self, Candidate};
 use crate::settings::Effective;
 use crate::shared::links::is_github_key;
-use crate::store::{
-    NewRun, NodeStatus, QueueRefusal, RunFilter, RunPurpose, StoreResult, placeable,
-};
+use crate::store::{NewRun, NodeStatus, RunFilter, RunPurpose, StoreResult, placeable};
 
 use super::{AutonomyService, ProjectStatus};
 
@@ -39,54 +37,79 @@ impl AutonomyService {
         {
             return Ok(0);
         }
-        let harness = eff.fleet_default_harness();
+        let default_harness = eff.fleet_default_harness();
         let (node, labels) = (eff.fleet_node(), eff.fleet_labels());
-        // Nodes the project's placement admits that can take the harness now, kept by the
-        // subscription gate on the node's own account readings (a `local` credential is the
-        // machine's login), fail-open as for sessions.
+        // Nodes the project's placement admits that are online now, with their own account
+        // readings for the subscription gate (a `local` credential is the machine's login).
         let mut nodes = Vec::new();
         for n in self.store.fleet_nodes().await? {
-            let offers = n.harnesses.iter().any(|h| {
-                h.name == harness
-                    && h.signed_in()
-                    && crate::shared::fleet::version_accepted(&h.name, &h.version)
-            });
             if n.status != NodeStatus::Active
                 || !n.online(now)
-                || !offers
                 || !placeable(&n, node.as_deref(), &labels)
             {
                 continue;
             }
-            let rows: Vec<_> = self
-                .store
-                .account_limits(Some(&n.name))
-                .await?
-                .into_iter()
-                .filter(|l| l.key.harness == harness)
-                .collect();
-            nodes.push(Candidate {
-                headroom: capacity::headroom_of(&rows, now),
-                item: n.capacity,
-            });
+            let rows = crate::service::fleet::node_limits(&*self.store, &n.name).await?;
+            nodes.push((n, rows));
         }
-        let nodes = capacity::gate(nodes, status.limit_percent, WakeTrigger::AutonomyPickup);
-        // Never reserve more tasks than the kept nodes can start: a run past their capacity
-        // would keep its task from a session that comes online later. The store counts the
-        // scope's live runs against it in the guarded insert, with the policy's limit.
-        let capacity: u32 = nodes.iter().map(|c| c.item).sum();
-        if capacity == 0 {
+        if nodes.is_empty() {
             return Ok(0);
         }
-        let max_live = self
+        let policy_max = self
             .lifecycle
             .fleet_limits(Some(project.id))
-            .max_concurrent_runs
-            .map_or(capacity, |n| n.min(capacity));
+            .max_concurrent_runs;
         let a = eff.autonomy();
         let today = self.today_starts();
         let mut queued = 0;
         for task in left {
+            // The task's eligibility: a harness pin picks the harness, a host pin the node
+            // (which must agree with the project's own node pin). The run carries both, so
+            // the claim's harness and `require_node` match enforce them.
+            let e = &task.eligibility;
+            let harness = e.harness.clone().unwrap_or_else(|| default_harness.clone());
+            let require_node = match (e.host.as_deref(), node.as_deref()) {
+                (Some(h), Some(p)) if h != p => continue,
+                (Some(h), _) => Some(h.to_string()),
+                (None, p) => p.map(str::to_string),
+            };
+            // The nodes that can take it, kept by the subscription gate, fail-open as for
+            // sessions.
+            let candidates = nodes
+                .iter()
+                .filter(|(n, _)| {
+                    require_node.as_deref().is_none_or(|r| r == n.name)
+                        && n.harnesses.iter().any(|h| {
+                            h.name == harness
+                                && h.signed_in()
+                                && crate::shared::fleet::version_accepted(&h.name, &h.version)
+                        })
+                })
+                .map(|(n, rows)| {
+                    let rows: Vec<_> = rows
+                        .iter()
+                        .filter(|l| l.key.harness == harness)
+                        .cloned()
+                        .collect();
+                    Candidate {
+                        headroom: capacity::headroom_of(&rows, now),
+                        item: n.capacity,
+                    }
+                })
+                .collect();
+            let kept = capacity::gate(
+                candidates,
+                status.limit_percent,
+                WakeTrigger::AutonomyPickup,
+            );
+            // Never reserve more tasks than the kept nodes can start: a run past their
+            // capacity would keep its task from a session that comes online later. The store
+            // counts the scope's live runs against it in the guarded insert.
+            let capacity: u32 = kept.iter().map(|c| c.item).sum();
+            if capacity == 0 {
+                continue;
+            }
+            let max_live = policy_max.map_or(capacity, |n| n.min(capacity));
             // Autonomy's per-task cap: at most `work.autonomy_max_nudges` runs a day.
             let tries = self
                 .store
@@ -114,35 +137,32 @@ impl AutonomyService {
             let run = NewRun {
                 id: FleetRunId::new(),
                 task: task.id,
-                harness: harness.clone(),
+                harness,
                 purpose,
                 requested_by: "axle".into(),
                 reason: REASON.into(),
                 max_runtime_minutes: eff.fleet_max_runtime_minutes(),
                 max_retries: eff.fleet_max_retries(),
-                require_node: node.clone(),
+                require_node,
                 require_labels: labels.clone(),
                 now,
                 max_live: Some(max_live),
                 unreserved_only: true,
             };
-            match self.store.fleet_queue_run(&run).await? {
-                Ok(r) => {
-                    queued += 1;
-                    if let Some(bus) = &self.events {
-                        bus.emit(crate::events::Event::FleetHint {
-                            fleet_hint: "run_queued".into(),
-                            node: None,
-                            run: Some(r.id),
-                            task: None,
-                            drain: None,
-                        })
-                        .await;
-                    }
+            // A refusal (this task's nodes at their limit, or taken meanwhile: a run, a
+            // session reserved, a claim) moves on to the next task.
+            if let Ok(r) = self.store.fleet_queue_run(&run).await? {
+                queued += 1;
+                if let Some(bus) = &self.events {
+                    bus.emit(crate::events::Event::FleetHint {
+                        fleet_hint: "run_queued".into(),
+                        node: None,
+                        run: Some(r.id),
+                        task: None,
+                        drain: None,
+                    })
+                    .await;
                 }
-                Err(QueueRefusal::Limit(_)) => break,
-                // Taken meanwhile (a run, a session reserved, a claim): the next task.
-                Err(_) => {}
             }
         }
         Ok(queued)

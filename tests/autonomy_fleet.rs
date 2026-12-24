@@ -8,8 +8,8 @@ use std::sync::Arc;
 use axle::clock::{Clock, TestClock};
 use axle::config::ServerConfig;
 use axle::domain::{
-    Billing, EnrollmentId, EnrollmentKind, EnrollmentPurpose, SessionId, Task, TaskId, TokenId,
-    TurnState, WakeChannel,
+    Billing, Eligibility, EnrollmentId, EnrollmentKind, EnrollmentPurpose, SessionId, Task, TaskId,
+    TokenId, TurnState, WakeChannel,
 };
 use axle::events::EventBus;
 use axle::service::autonomy::AutonomyService;
@@ -180,6 +180,10 @@ impl Env {
     }
 
     async fn open(&self, by: &Resolved, title: &str) -> Task {
+        self.open_pinned(by, title, Eligibility::default()).await
+    }
+
+    async fn open_pinned(&self, by: &Resolved, title: &str, eligibility: Eligibility) -> Task {
         self.tasks
             .create(
                 Caller::Agent(by),
@@ -187,11 +191,37 @@ impl Env {
                     project_id: by.agent.project_id.unwrap(),
                     title: title.into(),
                     requires_plan: Some(false),
+                    eligibility,
                     ..NewTask::default()
                 },
             )
             .await
             .unwrap()
+    }
+
+    /// A reading of `used` percent for `harness` reported under `host`.
+    async fn reading(&self, by: &Resolved, host: &str, harness: &str, used: f64) {
+        let now = self.now();
+        self.store
+            .record_account_limits(&LimitReport {
+                key: AccountKey {
+                    host: host.into(),
+                    harness: harness.into(),
+                    account_ref: format!("acct-{host}"),
+                },
+                source: LimitSource::ClaudeStatusline,
+                plan: None,
+                session: by.session.id,
+                observed_at: now,
+                received_at: now,
+                windows: vec![LimitWindow {
+                    minutes: 300,
+                    used_percent: used,
+                    resets_at: Some(now + Duration::hours(4)),
+                }],
+            })
+            .await
+            .unwrap();
     }
 
     /// Enrolls a node by a node code and reports it online with both harnesses signed in.
@@ -240,17 +270,22 @@ impl Env {
     }
 
     async fn beat(&self, node: &FleetNode) {
+        self.beat_with(node, &["claude-code", "codex"]).await;
+    }
+
+    async fn beat_with(&self, node: &FleetNode, harnesses: &[&str]) {
         self.store
             .fleet_heartbeat(
                 node.id,
                 &HeartbeatReport {
-                    harnesses: ["claude-code", "codex"]
+                    harnesses: harnesses
+                        .iter()
                         .map(|h| HarnessOffer {
-                            name: h.into(),
+                            name: (*h).into(),
                             version: "9.9.9".into(),
                             login: "ok".into(),
                         })
-                        .to_vec(),
+                        .collect(),
                     capacity: 2,
                     labels: Vec::new(),
                     active: Vec::new(),
@@ -379,4 +414,77 @@ store_matrix!(nothing_is_queued_when_autonomy_holds, |store: Arc<
     env.usage(&author, Billing::Api).await;
     env.autonomy.tick().await.unwrap();
     assert!(env.runs(t.id).await.is_empty(), "an API hold");
+});
+
+store_matrix!(
+    a_node_slot_reading_over_the_limit_stops_dispatch,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let author = env.session("author").await;
+        let t = env.open(&author, "loose").await;
+        env.clock.advance(Duration::hours(1));
+        env.node("macmini").await;
+        // A run on slot 1 reports under `macmini.f1` (`node::exec::run_env`).
+        env.reading(&author, "macmini.f1", "claude-code", 100.0)
+            .await;
+        env.set(&author, "work.autonomy", json!("pickup")).await;
+        env.set(&author, "fleet.auto_dispatch", json!(true)).await;
+        env.autonomy.tick().await.unwrap();
+        assert!(
+            env.runs(t.id).await.is_empty(),
+            "the node's account is spent"
+        );
+    }
+);
+
+store_matrix!(
+    a_harness_pinned_task_runs_only_on_that_harness,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let author = env.session("author").await;
+        let codex = Eligibility {
+            harness: Some("codex".into()),
+            host: None,
+        };
+        let t = env.open_pinned(&author, "codex only", codex).await;
+        env.clock.advance(Duration::hours(1));
+        let node = env.node("macmini").await;
+        env.beat_with(&node, &["claude-code"]).await;
+        env.set(&author, "work.autonomy", json!("pickup")).await;
+        env.set(&author, "fleet.auto_dispatch", json!(true)).await;
+        env.autonomy.tick().await.unwrap();
+        assert!(env.runs(t.id).await.is_empty(), "no node offers Codex");
+
+        env.clock.advance(Duration::hours(2));
+        env.beat(&node).await;
+        env.autonomy.tick().await.unwrap();
+        let runs = env.runs(t.id).await;
+        assert_eq!(runs.len(), 1, "queued once a node offers Codex");
+        assert_eq!(runs[0].harness, "codex");
+    }
+);
+
+store_matrix!(a_host_pinned_task_runs_only_on_that_node, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let author = env.session("author").await;
+    let pinned = Eligibility {
+        harness: None,
+        host: Some("studio".into()),
+    };
+    let t = env.open_pinned(&author, "studio only", pinned).await;
+    env.clock.advance(Duration::hours(1));
+    env.node("macmini").await;
+    env.set(&author, "work.autonomy", json!("pickup")).await;
+    env.set(&author, "fleet.auto_dispatch", json!(true)).await;
+    env.autonomy.tick().await.unwrap();
+    assert!(env.runs(t.id).await.is_empty(), "no node named studio");
+
+    env.clock.advance(Duration::hours(2));
+    env.node("studio").await;
+    env.autonomy.tick().await.unwrap();
+    let runs = env.runs(t.id).await;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].require_node.as_deref(), Some("studio"));
 });

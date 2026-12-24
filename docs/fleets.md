@@ -164,12 +164,16 @@ up pass offers a sitting task and no idle session of the project can take it, it
 run on the project's `fleet.default_harness` instead (requested by `axle`, reason
 `autonomy`). Nothing else changes: the run is held by exactly autonomy's gates.
 
+A task's eligibility holds too: a task pinned to a harness runs on that harness, and only
+when a node offers it; a task pinned to a host runs only on the node of that name (the run
+carries it as its node selector). Otherwise the task is not queued.
+
 - Autonomy off or `resume`, wake-ups paused and quiet hours queue nothing.
 - An API budget hold on the project (`work.autonomy_daily_budget`, the owner-wide budget,
   unpriced API usage) queues nothing.
 - A node must be active, online, match the project's `fleet.node` and `fleet.labels` (the run
   carries that selector) and offer the harness signed in. Its account readings (host =
-  the node's name) go through the same subscription gate as sessions: a reading at or above
+  the node's name, or `<node>.f<slot>` as its runs report them) go through the same subscription gate as sessions: a reading at or above
   `work.autonomy_limit_percent` holds it; no reading does not. A node is checked again when
   it claims: a node held for a harness takes no autonomous run on it (the owner-level
   `work.autonomy_limit_percent` applies there), while your own **Run on fleet** runs still go.

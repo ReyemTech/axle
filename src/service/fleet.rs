@@ -125,6 +125,30 @@ pub fn run_prompt(
     p
 }
 
+/// `node`'s account readings: those reported under its own name and under its runs' slot
+/// hosts, `<node>.f<slot>` (`node::exec::run_env` sets `AXL_HOST` so).
+pub async fn node_limits(
+    store: &dyn Store,
+    node: &str,
+) -> Result<Vec<crate::store::AccountLimit>, StoreError> {
+    let mut rows = store.account_limits(Some(node)).await?;
+    rows.extend(
+        store
+            .account_limits(None)
+            .await?
+            .into_iter()
+            .filter(|l| is_slot_host(&l.key.host, node)),
+    );
+    Ok(rows)
+}
+
+/// Whether `host` is `<node>.f<digits>`.
+fn is_slot_host(host: &str, node: &str) -> bool {
+    host.strip_prefix(node)
+        .and_then(|r| r.strip_prefix(".f"))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// The fleet run whose session holds `task` (plan §13, PR 1b): the task is `claimed`,
 /// `planning`, `blocked`, `review` or `delivering` under a session a run of it bound. `None`
 /// for a task an agent or nobody holds.
@@ -498,7 +522,7 @@ impl FleetService {
             .await?
             .autonomy()
             .limit_percent;
-        let readings = self.store.account_limits(Some(&node.name)).await?;
+        let readings = node_limits(&*self.store, &node.name).await?;
         let held_autonomy = offered
             .iter()
             .filter(|h| {
@@ -866,5 +890,22 @@ mod tests {
         assert_eq!(repo.to_string(), "acme/platform");
         assert_eq!(url, "https://github.com/acme/platform.git");
         assert!(repo_of("local/mac/folder").is_none());
+    }
+
+    #[test]
+    fn slot_hosts_are_anchored() {
+        assert!(is_slot_host("mac.f1", "mac"));
+        assert!(is_slot_host("mac.f12", "mac"));
+        for host in [
+            "mac",
+            "mac.f",
+            "mac.fx",
+            "mac.f1x",
+            "macmini.f1",
+            "xmac.f1",
+            "mac.g1",
+        ] {
+            assert!(!is_slot_host(host, "mac"), "{host}");
+        }
     }
 }
