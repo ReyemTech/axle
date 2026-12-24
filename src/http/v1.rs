@@ -3214,40 +3214,6 @@ fn preview(body: &str) -> String {
     cut
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{HeartbeatRequest, PREVIEW_CHARS, preview};
-
-    #[test]
-    fn preview_flattens_and_cuts() {
-        assert_eq!(preview("a\n  b\tc"), "a b c");
-        let long = "é".repeat(300);
-        let p = preview(&long);
-        assert_eq!(p.chars().count(), PREVIEW_CHARS);
-        assert!(p.ends_with('…'));
-        assert_eq!(
-            preview(&"x".repeat(PREVIEW_CHARS)).chars().count(),
-            PREVIEW_CHARS
-        );
-    }
-
-    #[test]
-    fn heartbeat_workspace_live_is_optional_for_older_bridges() {
-        let old: HeartbeatRequest = serde_json::from_value(serde_json::json!({
-            "session_id": crate::domain::SessionId::new()
-        }))
-        .unwrap();
-        assert_eq!(old.workspace_live, None);
-
-        let live: HeartbeatRequest = serde_json::from_value(serde_json::json!({
-            "session_id": crate::domain::SessionId::new(),
-            "workspace_live": true
-        }))
-        .unwrap();
-        assert_eq!(live.workspace_live, Some(true));
-    }
-}
-
 // ---------------------------------------------------------------- handoff reset
 
 #[derive(Debug, Deserialize)]
@@ -3285,5 +3251,39 @@ async fn handoff_reset(
             StatusCode::CONFLICT,
             "that handoff is not being reset for this session",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HeartbeatRequest, PREVIEW_CHARS, preview};
+
+    #[test]
+    fn preview_flattens_and_cuts() {
+        assert_eq!(preview("a\n  b\tc"), "a b c");
+        let long = "é".repeat(300);
+        let p = preview(&long);
+        assert_eq!(p.chars().count(), PREVIEW_CHARS);
+        assert!(p.ends_with('…'));
+        assert_eq!(
+            preview(&"x".repeat(PREVIEW_CHARS)).chars().count(),
+            PREVIEW_CHARS
+        );
+    }
+
+    #[test]
+    fn heartbeat_workspace_live_is_optional_for_older_bridges() {
+        let old: HeartbeatRequest = serde_json::from_value(serde_json::json!({
+            "session_id": crate::domain::SessionId::new()
+        }))
+        .unwrap();
+        assert_eq!(old.workspace_live, None);
+
+        let live: HeartbeatRequest = serde_json::from_value(serde_json::json!({
+            "session_id": crate::domain::SessionId::new(),
+            "workspace_live": true
+        }))
+        .unwrap();
+        assert_eq!(live.workspace_live, Some(true));
     }
 }

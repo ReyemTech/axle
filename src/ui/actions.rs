@@ -1672,30 +1672,6 @@ pub async fn revoke_token(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn addresses_parse_by_kind() {
-        let id = uuid::Uuid::now_v7();
-        assert_eq!(
-            address("project", &id.to_string()).unwrap(),
-            Address::Project(id.into())
-        );
-        assert!(address("session", &id.to_string()).is_err());
-        assert!(address("agent", "nope").is_err());
-        assert_eq!(capitalise("cannot move"), "Cannot move.");
-    }
-
-    #[test]
-    fn quick_reply_leads_the_typed_text() {
-        assert_eq!(reply_body("", "typed".into()), "typed");
-        assert_eq!(reply_body("Yes", " \n ".into()), "Yes");
-        assert_eq!(reply_body(" Yes ", "and more".into()), "Yes\n\nand more");
-    }
-}
-
 #[derive(Deserialize)]
 pub struct StallForm {
     #[serde(default)]
@@ -2038,4 +2014,28 @@ fn handoff_page_back(back: &str) -> Option<&str> {
         .strip_prefix("/ui/tasks/")
         .or_else(|| back.strip_prefix("/ui/handoffs/"))?;
     (!id.is_empty() && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-')).then_some(back)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_parse_by_kind() {
+        let id = uuid::Uuid::now_v7();
+        assert_eq!(
+            address("project", &id.to_string()).unwrap(),
+            Address::Project(id.into())
+        );
+        assert!(address("session", &id.to_string()).is_err());
+        assert!(address("agent", "nope").is_err());
+        assert_eq!(capitalise("cannot move"), "Cannot move.");
+    }
+
+    #[test]
+    fn quick_reply_leads_the_typed_text() {
+        assert_eq!(reply_body("", "typed".into()), "typed");
+        assert_eq!(reply_body("Yes", " \n ".into()), "Yes");
+        assert_eq!(reply_body(" Yes ", "and more".into()), "Yes\n\nand more");
+    }
 }

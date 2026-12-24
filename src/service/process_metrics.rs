@@ -539,7 +539,7 @@ pub async fn report(
     let owner_waits = owner_waits(store, project_id, days, now).await?;
     let push_to_deploy = push_to_deploy(store, project_id, days, now).await?;
     let flake_rate = (metrics.flakes.failure_episodes > 0)
-        .then(|| metrics.flakes.recovered as f64 / metrics.flakes.failure_episodes as f64);
+        .then_some(metrics.flakes.recovered as f64 / metrics.flakes.failure_episodes as f64);
 
     Ok(ProcessMetricsReport {
         project: project.map(|p| p.key),

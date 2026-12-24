@@ -218,7 +218,7 @@ impl AxleMcp {
                 "deadline_at": run.deadline_at.map(timestamp),
                 "exit_code": run.exit_code,
                 "error": run.error.as_deref().map(|e| frame(&head(e, 2_000))),
-                "branch": run.branch.as_deref().map(&frame),
+                "branch": run.branch.as_deref().map(frame),
                 "head_sha": run.head_sha.as_deref().map(|s| fragment(s, 64)),
             },
             "task": self.summary(&mut labels, &task).await?,
