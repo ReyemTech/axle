@@ -1020,8 +1020,8 @@ fn configure_harnesses(
                     harness: h,
                     outcome: Outcome::NeedsManual(redact(&e.to_string())),
                     // `manifest.axl` moves anyway, so re-running the same `--harness`
-                    // would not retry a repointed harness; a refresh replans them all.
-                    next_step: Some(if also {
+                    // would not revisit the recorded dirs; a refresh replans them all.
+                    next_step: Some(if repath {
                         "make the change shown above, then run `axl install --refresh`".into()
                     } else {
                         "make the change shown above, then re-run".into()
