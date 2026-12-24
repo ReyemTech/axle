@@ -1,12 +1,12 @@
 //! Delivery's GitHub source: ETags, the in-flight set, PR snapshots, CI, reviews and health.
 
-use sqlx::{PgConnection, Row};
+use sqlx::Row;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::domain::{
-    CiState, GithubHealth, HealthState, Message, ProjectDelivery, ProjectId, ReviewFinding,
-    ReviewMarks, Task, TaskEvent, TaskId, TaskPr, merge_commits,
+    CiState, GithubHealth, HealthState, Message, ProjectId, ReviewFinding, ReviewMarks, Task,
+    TaskEvent, TaskId, TaskPr, merge_commits,
 };
 use crate::store::{
     CiWrite, CiWritten, FINDING_TEXT_MAX, InFlight, PR_TITLE_MAX, PendingPrMerge, PrSnapshot,
@@ -20,24 +20,6 @@ use super::common::{
 };
 use super::process_metrics::{observe_ci, observe_reviews};
 use crate::store::{LinkedRepoRow, followed_pairs, own_stages_max, stages_from_json};
-
-/// The project's stored delivery settings.
-async fn delivery_of(
-    conn: &mut PgConnection,
-    project: ProjectId,
-) -> StoreResult<Option<ProjectDelivery>> {
-    sqlx::query(concat!(
-        "SELECT ",
-        delivery_cols!(),
-        " FROM project_delivery WHERE project_id = $1"
-    ))
-    .bind(project.as_uuid())
-    .fetch_optional(&mut *conn)
-    .await?
-    .as_ref()
-    .map(delivery_from)
-    .transpose()
-}
 
 impl PostgresStore {
     pub(super) async fn get_etag(&self, key: &str) -> StoreResult<Option<String>> {
