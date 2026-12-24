@@ -17,6 +17,8 @@ pub enum ConfigError {
     Empty(&'static str),
     #[error("{0} must be a positive whole number, got {1:?}")]
     BadNumber(&'static str, String),
+    #[error("AXL_DB_MIN_CONNECTIONS ({0}) must not exceed AXL_DB_POOL_SIZE ({1})")]
+    MinOverPool(u32, u32),
     #[error("invalid AXL_BIND address: {0}")]
     BadBind(String),
     #[error("--role and AXL_ROLE must be web, worker or all (api is an alias of web), got {0:?}")]
@@ -357,6 +359,12 @@ pub struct ServerConfig {
     /// Maximum runtime database connections (`AXL_DB_POOL_SIZE`), unset to keep SQLx's
     /// backend default. In-memory SQLite always uses one connection.
     pub db_pool_size: Option<u32>,
+    /// Connections the runtime pool keeps open (`AXL_DB_MIN_CONNECTIONS`), unset for SQLx's 0.
+    pub db_min_connections: Option<u32>,
+    /// Seconds an idle pool connection lives (`AXL_DB_IDLE_TIMEOUT_SECS`), unset for SQLx's 600.
+    pub db_idle_timeout_secs: Option<u32>,
+    /// Tokio worker threads of `axl serve` (`AXL_WORKER_THREADS`), unset for one per core.
+    pub worker_threads: Option<u32>,
     /// SQLite lock wait (`AXL_SQLITE_BUSY_TIMEOUT_SECS`, default 5).
     pub sqlite_busy_timeout_secs: u32,
     pub bind: SocketAddr,
@@ -512,6 +520,19 @@ fn positive(
     }
 }
 
+/// An optional positive integer variable, `None` when unset.
+fn optional_positive(
+    get: &impl Fn(&str) -> Option<String>,
+    name: &'static str,
+) -> Result<Option<u32>, ConfigError> {
+    get(name).map(|_| positive(get, name, 1)).transpose()
+}
+
+/// `AXL_WORKER_THREADS`, read before the runtime (and so before `ServerConfig`) exists.
+pub fn worker_threads_from_env() -> Result<Option<u32>, ConfigError> {
+    optional_positive(&|k: &str| std::env::var(k).ok(), "AXL_WORKER_THREADS")
+}
+
 /// An optional integer variable, 0 or more, `default` when unset.
 fn non_negative(
     get: &impl Fn(&str) -> Option<String>,
@@ -644,18 +665,25 @@ impl ServerConfig {
             Some(raw) => trusted_header_name(&raw)?,
             None => None,
         };
-        let db_pool_size = match get("AXL_DB_POOL_SIZE") {
-            None => None,
-            Some(raw) => match raw.trim().parse::<u32>() {
-                Ok(size) if size > 0 => Some(size),
-                _ => return Err(ConfigError::BadNumber("AXL_DB_POOL_SIZE", raw)),
-            },
-        };
+        let db_pool_size = optional_positive(&get, "AXL_DB_POOL_SIZE")?;
+        let db_min_connections = get("AXL_DB_MIN_CONNECTIONS")
+            .map(|_| non_negative(&get, "AXL_DB_MIN_CONNECTIONS", 0))
+            .transpose()?;
+        if let (Some(min), Some(size)) = (db_min_connections, db_pool_size)
+            && min > size
+        {
+            return Err(ConfigError::MinOverPool(min, size));
+        }
+        let db_idle_timeout_secs = optional_positive(&get, "AXL_DB_IDLE_TIMEOUT_SECS")?;
+        let worker_threads = optional_positive(&get, "AXL_WORKER_THREADS")?;
         let sqlite_busy_timeout_secs = positive(&get, "AXL_SQLITE_BUSY_TIMEOUT_SECS", 5)?;
         Ok(Self {
             backend: Backend::from_urls(&url, get("AXL_MIGRATE_DATABASE_URL").as_deref())?,
             role,
             db_pool_size,
+            db_min_connections,
+            db_idle_timeout_secs,
+            worker_threads,
             sqlite_busy_timeout_secs,
             bind,
             ui_auth: resolve_ui_auth(mode, bind, admin_secret, trusted_header)?,
@@ -1018,16 +1046,52 @@ mod tests {
         .unwrap();
         assert_eq!(config.db_pool_size, Some(7));
         assert_eq!(config.sqlite_busy_timeout_secs, 12);
+        assert_eq!(
+            (
+                config.db_min_connections,
+                config.db_idle_timeout_secs,
+                config.worker_threads
+            ),
+            (None, None, None)
+        );
+
+        let config = with(&[
+            ("AXL_DB_POOL_SIZE", "7"),
+            ("AXL_DB_MIN_CONNECTIONS", "7"),
+            ("AXL_DB_IDLE_TIMEOUT_SECS", "30"),
+            ("AXL_WORKER_THREADS", " 3 "),
+        ])
+        .unwrap();
+        assert_eq!(config.db_min_connections, Some(7));
+        assert_eq!(config.db_idle_timeout_secs, Some(30));
+        assert_eq!(config.worker_threads, Some(3));
+        // A minimum of 0 is SQLx's own default, so it is accepted.
+        let config = with(&[("AXL_DB_MIN_CONNECTIONS", "0")]).unwrap();
+        assert_eq!(config.db_min_connections, Some(0));
 
         for (name, value) in [
             ("AXL_DB_POOL_SIZE", "0"),
             ("AXL_SQLITE_BUSY_TIMEOUT_SECS", "0"),
+            ("AXL_DB_IDLE_TIMEOUT_SECS", "0"),
+            ("AXL_WORKER_THREADS", "0"),
+            ("AXL_DB_POOL_SIZE", "lots"),
+            ("AXL_DB_MIN_CONNECTIONS", "-1"),
+            ("AXL_DB_MIN_CONNECTIONS", "some"),
+            ("AXL_DB_IDLE_TIMEOUT_SECS", "1m"),
+            ("AXL_WORKER_THREADS", "many"),
         ] {
-            assert!(matches!(
-                with(&[(name, value)]),
-                Err(ConfigError::BadNumber(got, _)) if got == name
-            ));
+            assert!(
+                matches!(
+                    with(&[(name, value)]),
+                    Err(ConfigError::BadNumber(got, _)) if got == name
+                ),
+                "{name}={value}"
+            );
         }
+        assert!(matches!(
+            with(&[("AXL_DB_POOL_SIZE", "4"), ("AXL_DB_MIN_CONNECTIONS", "5")]),
+            Err(ConfigError::MinOverPool(5, 4))
+        ));
     }
 
     #[test]

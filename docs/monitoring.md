@@ -59,6 +59,7 @@ on each series, including bucket boundaries.
 | `axl_db_pool_acquire_seconds` | histogram (0.1 ms … 5 s) | | Wait for a pool connection before an operation's first statement. Does not include SQLite's write lock (that shows in `axl_store_query_seconds`). |
 | `axl_db_pool_connections` | gauge | `state` (`in_use`, `idle`) | Connections the pool holds at the scrape. |
 | `axl_db_pool_size` | gauge | | The pool's cap: `AXL_DB_POOL_SIZE`, or sqlx's default of 10. |
+| `axl_runtime_worker_threads` | gauge | | Async runtime threads: `AXL_WORKER_THREADS`, or one per core. |
 | `axl_table_rows` | gauge, *leader* | `table` (`outbox`, `messages`, `message_recipients`, `task_events`, `wake_attempts`) | Rows in the tables that grow with use (a live-row estimate on PostgreSQL). |
 | `axl_sqlite_wal_bytes` | gauge | | SQLite only: the write-ahead log's size. Steady growth means checkpoints cannot finish. |
 

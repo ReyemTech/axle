@@ -3255,11 +3255,13 @@ pub async fn open_storage(backend: &Backend) -> StoreResult<Arc<dyn Storage>> {
     open_storage_with_options(backend, DatabasePoolOptions::default()).await
 }
 
-/// Runtime database pool settings. An unset pool size preserves SQLx's defaults; in-memory
+/// Runtime database pool settings. An unset setting preserves SQLx's default; in-memory
 /// SQLite always uses one connection so all operations share the same database.
 #[derive(Debug, Clone, Copy)]
 pub struct DatabasePoolOptions {
     pub max_connections: Option<u32>,
+    pub min_connections: Option<u32>,
+    pub idle_timeout_secs: Option<u32>,
     pub sqlite_busy_timeout_secs: u32,
 }
 
@@ -3267,8 +3269,29 @@ impl Default for DatabasePoolOptions {
     fn default() -> Self {
         Self {
             max_connections: None,
+            min_connections: None,
+            idle_timeout_secs: None,
             sqlite_busy_timeout_secs: 5,
         }
+    }
+}
+
+impl DatabasePoolOptions {
+    /// Applies the set sizes and idle timeout to a runtime pool of either backend.
+    fn apply<DB: sqlx::Database>(
+        &self,
+        mut pool: sqlx::pool::PoolOptions<DB>,
+    ) -> sqlx::pool::PoolOptions<DB> {
+        if let Some(n) = self.max_connections {
+            pool = pool.max_connections(n);
+        }
+        if let Some(n) = self.min_connections {
+            pool = pool.min_connections(n);
+        }
+        if let Some(secs) = self.idle_timeout_secs {
+            pool = pool.idle_timeout(std::time::Duration::from_secs(u64::from(secs)));
+        }
+        pool
     }
 }
 

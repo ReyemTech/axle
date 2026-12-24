@@ -32,6 +32,12 @@ autoscaling:
   maxReplicas: 5
   targetCPUUtilizationPercentage: 70
 
+server:
+  # AXL_WORKER_THREADS: async runtime threads of each axl serve process. null renders nothing
+  # and keeps one per CPU core the container sees. Threads are rarely the limit; scale with
+  # replicaCount (docs/configuration.md#threads-pool-and-replicas).
+  workerThreads: null
+
 image:
   repository: ghcr.io/reyemtech/axle
   # Defaults to the chart appVersion.
@@ -53,6 +59,17 @@ database:
   # Optional key in the same Secret holding the Postgres schema owner's URL.
   # Leave empty to use the runtime URL for migrations as well.
   migrateUrlKey: ""
+  # The runtime pool of each pod (docs/configuration.md#threads-pool-and-replicas). null
+  # renders nothing and keeps the default. On Postgres, size it so every pod fits:
+  # replicas x (poolSize + 1 leader + up to 8 lock connections) stays under the server's
+  # max_connections, less what other clients use.
+  # AXL_DB_POOL_SIZE: the most connections a pod opens (default 10).
+  poolSize: null
+  # AXL_DB_MIN_CONNECTIONS: connections each pod keeps open (default 0); at most poolSize.
+  minConnections: null
+  # AXL_DB_IDLE_TIMEOUT_SECS: seconds before an idle connection above the minimum closes
+  # (default 600).
+  idleTimeoutSeconds: null
 
 persistence:
   # sqlite mode only.

@@ -13,6 +13,9 @@ variables. In the Docker image, `axl` is the thin client and these commands run 
 | `DATABASE_URL` | required | Database to use: `sqlite://…` or `postgres://…` (see [below](#database_url)). Also read by `axl migrate` and `axl token`. |
 | `AXL_MIGRATE_DATABASE_URL` | unset | Postgres only: the schema owner's URL. When set, migrations run as this role, which then grants the `DATABASE_URL` role what serving needs; the server runs as that role. See [Postgres roles](#postgres-roles). |
 | `AXL_DB_POOL_SIZE` | backend default | Maximum connections in the runtime database pool. A positive whole number; in-memory SQLite stays at one connection. |
+| `AXL_DB_MIN_CONNECTIONS` | `0` | Connections the runtime pool keeps open even when idle. A whole number, at most `AXL_DB_POOL_SIZE` when that is set; in-memory SQLite stays at one. See [Threads, pool and replicas](#threads-pool-and-replicas). |
+| `AXL_DB_IDLE_TIMEOUT_SECS` | `600` | Seconds an idle connection above the minimum stays open before the pool closes it. A positive whole number; in-memory SQLite never closes its one connection. |
+| `AXL_WORKER_THREADS` | one per core | Async runtime threads of `axl serve` (other commands ignore it). A positive whole number. Logged at startup and exported as `axl_runtime_worker_threads`. See [Threads, pool and replicas](#threads-pool-and-replicas). |
 | `AXL_SQLITE_BUSY_TIMEOUT_SECS` | `5` | Seconds each SQLite connection waits for a busy database before returning an error. A positive whole number. |
 | `AXL_BIND` | `127.0.0.1:7420` | Listen address: a socket address such as `0.0.0.0:7420` or `[::1]:7420`, or `localhost:<port>`. `--bind` overrides it. |
 | `AXL_ROLE` | `all` | Which parts of the server this process runs; `axl serve --role` overrides it. `web` serves the API, MCP, the UI and the event streams and runs no background work (`api` is an alias of `web`). `worker` runs the background work (behind the leader lease on Postgres) and serves only `/healthz`, `/readyz` and metrics on `AXL_BIND`. `all` does both: by default as a supervisor that runs a `web` and a `worker` child process of the same binary on this machine (`AXL_SUPERVISE`). `/readyz` reports the role when asked for JSON, and `axl status` shows it. See [Process roles](architecture.md#process-roles). A configured metrics listener works in every role. |
@@ -762,6 +765,7 @@ answers `200` with its last readings and `axl_scrape_errors_total` goes up by on
 | `axl_tick_errors_total` | counter | `loop` (as in `axl_tick_seconds`) | Background job passes that failed (the error is also logged). Every loop is listed from the start at `0`. A delivery engine tick counts when queueing its work or publishing its activity failed; a GitHub job that failed is retried by the queue and is not a tick error. An autonomy snapshot that was computed but could not be stored counts too: this replica still serves it, other replicas keep the older one. |
 | `axl_db_pool_connections` | gauge | `state` (`in_use`, `idle`) | Connections the database pool holds at the scrape: checked out by an operation, or idle. Read from the pool at every scrape, with no query. Their sum stays at or below `AXL_DB_POOL_SIZE` (sqlx's default of 10 when unset); `in_use` at the cap with a rising `axl_db_pool_acquire_seconds` means operations queue for a connection. |
 | `axl_db_pool_size` | gauge | | The most connections the database pool opens: `AXL_DB_POOL_SIZE`, or the default when unset. `axl_db_pool_connections{state="in_use"}` divided by it is the pool's saturation. |
+| `axl_runtime_worker_threads` | gauge | | Worker threads of this process's async runtime: `AXL_WORKER_THREADS`, or one per CPU core when unset. |
 | `axl_db_pool_acquire_seconds` | histogram, buckets 0.1 ms, 0.5 ms, 1 ms, 5 ms, 25 ms, 100 ms, 500 ms, 1 s, 5 s | | How long each database operation waited for a pool connection, before its first statement. It does not include a transaction's `BEGIN`, nor SQLite's wait for its write lock (that shows in `axl_store_query_seconds`). |
 | `axl_table_rows` | gauge | `table` (`outbox`, `messages`, `message_recipients`, `task_events`, `wake_attempts`) | Rows in the tables that grow with use. Counted at scrape time at most once every 50 seconds. SQLite counts them; on PostgreSQL it is the statistics collector's live-row estimate (`pg_stat_user_tables.n_live_tup`, every scope, no table scan), which trails writes by a few seconds. |
 | `axl_sqlite_wal_bytes` | gauge | | SQLite only: the size of the database's write-ahead log file (`<database>-wal`), read at every scrape. SQLite reuses the file after a checkpoint instead of shrinking it, so it shows the high-water mark; steady growth means checkpoints cannot finish (a long-lived reader). Absent on PostgreSQL and for an in-memory database. |
@@ -907,8 +911,9 @@ keeps SQLx's default of 10 connections; in-memory SQLite always uses one connect
 operation sees the same database. The Postgres migration pool remains separate. SQLite's
 `AXL_SQLITE_BUSY_TIMEOUT_SECS` is applied to each connection and defaults to five seconds.
 
-On Postgres every replica also opens, on demand, up to 6 connections outside
-`AXL_DB_POOL_SIZE` for cluster locks (4 for wake routing, 2 for **Merge PR**): each routing
+On Postgres every replica also opens, on demand, up to 8 connections outside
+`AXL_DB_POOL_SIZE` for cluster locks (4 for wake routing, 2 for **Merge PR**, 2 for the
+knowledge embeddings pass): each routing
 or merge holds one while it runs, so replicas serialise them. Count them toward the database's `max_connections` per
 replica.
 
@@ -937,6 +942,34 @@ are server-wide and are granted scopes (`axl token scopes|grant|ungrant`, see th
 [CLI reference](cli.md#server-and-tokens)). On Postgres the store sets the scope for each
 transaction (`axl.scope_id`), and an insert made outside the store without it fails with
 `axl.scope_id is not set`. Any other scheme is refused: `unsupported database scheme: mysql`.
+
+### Threads, pool and replicas
+
+`axl serve` logs its sizing at startup, e.g. `axl: worker threads: 8; database pool: max
+default, min default, idle timeout default`.
+
+- **Threads are rarely the limit.** Requests spend their time waiting on the database, not
+  on the CPU, so the runtime's default of one thread per core is enough. Set
+  `AXL_WORKER_THREADS` only to keep a server within a CPU quota smaller than the cores it
+  sees (a container limit), or to match the cores a container was given. With role `all`
+  the supervisor's `web` and `worker` children each get that many.
+- **The pool is the limit.** `axl_db_pool_connections{state="in_use"}` at
+  `axl_db_pool_size` with a rising `axl_db_pool_acquire_seconds` means operations queue for
+  a connection; raise `AXL_DB_POOL_SIZE` if the database has the connections to spare.
+  `AXL_DB_MIN_CONNECTIONS` keeps that many open so a quiet server answers its first
+  requests without connecting; `AXL_DB_IDLE_TIMEOUT_SECS` closes the rest sooner (or
+  later) than SQLx's ten minutes.
+- **Size Postgres per replica.** Each replica (each process, with role `all` supervised)
+  opens up to `AXL_DB_POOL_SIZE`, plus one leader connection, one relay listener per scope
+  and up to 8 cluster-lock connections. Keep replicas times that sum under the server's
+  `max_connections`, less what other clients use.
+- **Scale with replicas, not processes per pod.** On Postgres add replicas (the chart's
+  `replicaCount`, or `autoscaling` with `worker.enabled`): each is a full server behind the
+  Service and its pods spread across nodes. There is no mode that runs several servers in
+  one pod. SQLite stays one replica.
+
+The chart sets these with `server.workerThreads`, `database.poolSize`,
+`database.minConnections` and `database.idleTimeoutSeconds`; each renders only when set.
 
 ### Postgres roles
 

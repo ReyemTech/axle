@@ -222,3 +222,15 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 http://{{ include "axle.embeddingsName" . }}.{{ .Release.Namespace }}.svc:8080
 {{- end -}}
 {{- end }}
+
+{{/* Threads and database pool env (server.workerThreads, database.pool*), each only when set
+and not already in extraEnv. Takes (dict "root" $ "extraNames" $extraNames). */}}
+{{- define "axle.concurrencyEnv" -}}
+{{- $v := .root.Values -}}
+{{- range $name, $value := dict "AXL_WORKER_THREADS" $v.server.workerThreads "AXL_DB_POOL_SIZE" $v.database.poolSize "AXL_DB_MIN_CONNECTIONS" $v.database.minConnections "AXL_DB_IDLE_TIMEOUT_SECS" $v.database.idleTimeoutSeconds }}
+{{- if and (not (kindIs "invalid" $value)) (not (has $name $.extraNames)) }}
+- name: {{ $name }}
+  value: {{ $value | int64 | toString | quote }}
+{{- end }}
+{{- end }}
+{{- end }}

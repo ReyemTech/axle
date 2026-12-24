@@ -148,7 +148,7 @@ impl SqliteStore {
             .busy_timeout(Duration::from_secs(u64::from(
                 options.sqlite_busy_timeout_secs,
             )));
-        let pool = sqlite_pool_options(in_memory, options.max_connections);
+        let pool = sqlite_pool_options(in_memory, &options);
         if !in_memory {
             opts = opts.journal_mode(SqliteJournalMode::Wal);
         }
@@ -193,17 +193,15 @@ impl SqliteStore {
     }
 }
 
-fn sqlite_pool_options(in_memory: bool, max_connections: Option<u32>) -> SqlitePoolOptions {
+fn sqlite_pool_options(in_memory: bool, options: &DatabasePoolOptions) -> SqlitePoolOptions {
     if in_memory {
         SqlitePoolOptions::new()
             .max_connections(1)
             .min_connections(1)
             .idle_timeout(None)
             .max_lifetime(None)
-    } else if let Some(max_connections) = max_connections {
-        SqlitePoolOptions::new().max_connections(max_connections)
     } else {
-        SqlitePoolOptions::new()
+        options.apply(SqlitePoolOptions::new())
     }
 }
 
@@ -3453,12 +3451,44 @@ impl Store for SqliteStore {
 
 #[cfg(test)]
 mod pool_options_tests {
-    use super::sqlite_pool_options;
+    use super::{DatabasePoolOptions, sqlite_pool_options};
+    use std::time::Duration;
 
     #[test]
     fn sqlite_pool_size_preserves_defaults_and_single_connection_memory() {
-        assert_eq!(sqlite_pool_options(false, None).get_max_connections(), 10);
-        assert_eq!(sqlite_pool_options(false, Some(4)).get_max_connections(), 4);
-        assert_eq!(sqlite_pool_options(true, Some(4)).get_max_connections(), 1);
+        let size = |n| DatabasePoolOptions {
+            max_connections: n,
+            ..DatabasePoolOptions::default()
+        };
+        assert_eq!(
+            sqlite_pool_options(false, &size(None)).get_max_connections(),
+            10
+        );
+        assert_eq!(
+            sqlite_pool_options(false, &size(Some(4))).get_max_connections(),
+            4
+        );
+        assert_eq!(
+            sqlite_pool_options(true, &size(Some(4))).get_max_connections(),
+            1
+        );
+    }
+
+    #[test]
+    fn sqlite_pool_min_and_idle_apply_to_files_but_not_memory() {
+        let default = sqlite_pool_options(false, &DatabasePoolOptions::default());
+        assert_eq!(default.get_min_connections(), 0);
+        assert_eq!(default.get_idle_timeout(), Some(Duration::from_secs(600)));
+        let tuned = DatabasePoolOptions {
+            min_connections: Some(2),
+            idle_timeout_secs: Some(30),
+            ..DatabasePoolOptions::default()
+        };
+        let file = sqlite_pool_options(false, &tuned);
+        assert_eq!(file.get_min_connections(), 2);
+        assert_eq!(file.get_idle_timeout(), Some(Duration::from_secs(30)));
+        let memory = sqlite_pool_options(true, &tuned);
+        assert_eq!(memory.get_min_connections(), 1);
+        assert_eq!(memory.get_idle_timeout(), None);
     }
 }

@@ -868,8 +868,27 @@ fn configured_server() -> Result<String, Box<dyn std::error::Error>> {
     Ok(url)
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    runtime.enable_all();
+    // Only `axl serve` sizes its runtime; a bad value is left for `ServerConfig` to report.
+    // The thin build execs `axl-server` for `serve`, which inherits the variable and applies it.
+    #[cfg(feature = "server")]
+    if let Ok(Some(n)) = axle::config::worker_threads_from_env()
+        && matches!(
+            Cli::try_parse().map(|c| c.command),
+            Ok(Command::Serve { .. })
+        )
+    {
+        runtime.worker_threads(n as usize);
+    }
+    runtime
+        .build()
+        .expect("build the tokio runtime")
+        .block_on(run())
+}
+
+async fn run() -> ExitCode {
     // Hooks run inside the harness, where exit 2 blocks the user's prompt: bypass clap
     // (whose usage errors exit 2) and never exit non-zero.
     if std::env::args().nth(1).as_deref() == Some("hook") {
@@ -1348,10 +1367,22 @@ async fn serve(
         "axl: starting on http://{} (/healthz ok, /readyz 503 until the database is ready)",
         listener.local_addr()?
     );
+    let defaulted = |v: Option<u32>| v.map_or("default".to_string(), |n| n.to_string());
+    eprintln!(
+        "axl: worker threads: {}; database pool: max {}, min {}, idle timeout {}",
+        tokio::runtime::Handle::current().metrics().num_workers(),
+        defaulted(config.db_pool_size),
+        defaulted(config.db_min_connections),
+        config
+            .db_idle_timeout_secs
+            .map_or("default".to_string(), |s| format!("{s}s")),
+    );
     let storage = axle::store::open_storage_with_options(
         &config.backend,
         axle::store::DatabasePoolOptions {
             max_connections: config.db_pool_size,
+            min_connections: config.db_min_connections,
+            idle_timeout_secs: config.db_idle_timeout_secs,
             sqlite_busy_timeout_secs: config.sqlite_busy_timeout_secs,
         },
     )

@@ -384,6 +384,7 @@ pub struct Metrics {
     sqlite_wal_bytes: Family<Unlabelled, Gauge>,
     process_resident_memory: Family<Unlabelled, Gauge>,
     process_open_fds: Family<Unlabelled, Gauge>,
+    runtime_worker_threads: Family<Unlabelled, Gauge>,
     /// The last hour of readings for `/ui/admin/health`, fed from the same calls as the
     /// series above (see `crate::health`).
     health: crate::health::HealthWindow,
@@ -646,6 +647,12 @@ impl Metrics {
             "Open file descriptors of this server process, read at every scrape (Linux and macOS)",
             process_open_fds.clone(),
         );
+        let runtime_worker_threads = Family::<Unlabelled, Gauge>::default();
+        registry.register(
+            "runtime_worker_threads",
+            "Worker threads of this process's async runtime (AXL_WORKER_THREADS, or one per core)",
+            runtime_worker_threads.clone(),
+        );
         Self {
             registry,
             stored_state,
@@ -679,6 +686,7 @@ impl Metrics {
             sqlite_wal_bytes,
             process_resident_memory,
             process_open_fds,
+            runtime_worker_threads,
             health: crate::health::HealthWindow::new(clock),
             refreshed: tokio::sync::Mutex::new(ScrapeCache::default()),
         }
@@ -773,6 +781,11 @@ impl Metrics {
         }
         if let Some(n) = process::open_fds() {
             self.process_open_fds.get_or_create(&[]).set(gauge_value(n));
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            self.runtime_worker_threads
+                .get_or_create(&[])
+                .set(gauge_value(runtime.metrics().num_workers() as u64));
         }
     }
 
