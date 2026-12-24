@@ -665,7 +665,7 @@ async fn one_store_call_records_one_sample_for_its_method() {
             l.starts_with("axl_store_query_seconds_bucket{") && l.contains("method=\"list_tokens\"")
         })
         .count();
-    assert_eq!(buckets, 9, "8 buckets and +Inf:\n{body}");
+    assert_eq!(buckets, 11, "10 buckets and +Inf:\n{body}");
     assert!(
         parse_openmetrics(&body)
             .iter()
