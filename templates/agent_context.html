@@ -1,5 +1,6 @@
 {% extends "components/shell.html" %}
 {% import "components/layout.html" as layout %}
+{% import "components/ui.html" as ui %}
 {% block title %}Agent context{% endblock %}
 {% block content %}
 {% call layout::page_head("Agent context") %}
@@ -13,6 +14,83 @@
   <h3>Composed context bundle</h3>
   <p data-count="{{ composed_chars }}">{{ composed_chars }} characters</p>
   <pre class="context-preview">{{ composed }}</pre>
+{% endcall %}
+{% call layout::settings_section("context-skills", "Skills and sources", skills.len()) %}
+  <p>The skills a session here is served: agents see the list in <code>whoami</code> and the SessionStart text, and load one with <code>skill_get</code>. {% if project_id.is_none() %}Turn a source or a skill off on a project's Agent context page.{% else %}Turning one off here stops serving it to this project's sessions at once. A source the workspace repo's <code>axle.toml</code> locks stays on.{% endif %}</p>
+  {% for e in skill_errors %}{% call ui::error_line(e) %}{% endcall %}{% endfor %}
+  {% if sources.is_empty() %}
+  {% call ui::empty("No source applies here yet.") %}{% endcall %}
+  {% else %}
+  {% call layout::table("Sources that apply here", "", true) %}
+    <thead><tr><th scope="col">Source</th><th scope="col">Commit</th><th scope="col">Applies to</th><th scope="col">State</th>{% if project_id.is_some() %}<th scope="col">Action</th>{% endif %}</tr></thead>
+    <tbody>
+    {% for s in sources %}
+      <tr>
+        <td>{{ s.repo }}</td>
+        <td><code>{{ s.commit }}</code></td>
+        <td>{{ s.applies }}</td>
+        <td>{% if s.locked && s.disabled %}Locked by axle.toml: the disable is ignored{% else if s.locked %}Locked by axle.toml{% else if s.disabled %}Off for this project{% else %}Served{% endif %}</td>
+        {% if let Some(pid) = project_id %}<td>
+          <form method="post" action="/ui/settings/context/switch">
+            {% call ui::csrf(csrf) %}{% endcall %}
+            <input type="hidden" name="project" value="{{ pid }}">
+            <input type="hidden" name="kind" value="source">
+            <input type="hidden" name="target" value="{{ s.repo }}">
+            {% if s.disabled %}<input type="hidden" name="state" value="on"><button type="submit">Turn on here</button>{% else %}<input type="hidden" name="state" value="off"><button type="submit"{% if s.locked %} disabled title="Locked by the workspace repo's axle.toml"{% endif %}>Turn off here</button>{% endif %}
+          </form>
+        </td>{% endif %}
+      </tr>
+    {% endfor %}
+    </tbody>
+  {% endcall %}
+  {% endif %}
+  {% if !skills.is_empty() %}
+  {% call layout::table("Served skills", "", true) %}
+    <thead><tr><th scope="col">Skill</th><th scope="col">Description (from its source)</th><th scope="col">Source</th>{% if project_id.is_some() %}<th scope="col">Action</th>{% endif %}</tr></thead>
+    <tbody>
+    {% for k in skills %}
+      <tr>
+        <td><code>{{ k.name }}</code></td>
+        <td>{{ k.description }}</td>
+        <td>{{ k.source }}</td>
+        {% if let Some(pid) = project_id %}<td>
+          <form method="post" action="/ui/settings/context/switch">
+            {% call ui::csrf(csrf) %}{% endcall %}
+            <input type="hidden" name="project" value="{{ pid }}">
+            <input type="hidden" name="kind" value="skill">
+            <input type="hidden" name="target" value="{{ k.name }}">
+            <input type="hidden" name="state" value="off">
+            <button type="submit"{% if k.locked %} disabled title="Locked by the workspace repo's axle.toml"{% endif %}>Turn off here</button>
+          </form>
+        </td>{% endif %}
+      </tr>
+    {% endfor %}
+    </tbody>
+  {% endcall %}
+  {% endif %}
+  {% if let Some(pid) = project_id %}{% if !disabled_skills.is_empty() %}
+  <h3>Skills off for this project</h3>
+  {% call layout::list("Skills off for this project") %}
+    {% for name in disabled_skills %}
+    <li class="row"><code>{{ name }}</code>
+      <form method="post" action="/ui/settings/context/switch">
+        {% call ui::csrf(csrf) %}{% endcall %}
+        <input type="hidden" name="project" value="{{ pid }}">
+        <input type="hidden" name="kind" value="skill">
+        <input type="hidden" name="target" value="{{ name }}">
+        <input type="hidden" name="state" value="on">
+        <button type="submit">Turn on here</button>
+      </form>
+    </li>
+    {% endfor %}
+  {% endcall %}
+  {% endif %}{% endif %}
+  {% if !dropped.is_empty() %}
+  <h3>Not served</h3>
+  {% call layout::list("Skills and sources not served") %}
+    {% for d in dropped %}<li class="row"><code>{{ d.name }}</code> from {{ d.source }}: {{ d.reason }}</li>{% endfor %}
+  {% endcall %}
+  {% endif %}
 {% endcall %}
 {% call layout::settings_section("context-hook", "What a fresh SessionStart receives", 2) %}
   <p>The hook builder composes the compiled rules, instruction bundle, and configured opening prompt for both hook harnesses. This baseline leaves out session-specific handoffs, held tasks, notices, and mail, which may use more of the runtime budget. Runtime caps the serialized hook output at 8,000 bytes; the 10,000-character figure is a display reference.</p>

@@ -43,6 +43,7 @@ pub mod review_thread_reply;
 pub mod schedules;
 pub mod settings;
 pub mod sizing;
+pub mod skills;
 pub mod sources;
 pub mod specs;
 pub mod stalls;

@@ -303,6 +303,102 @@ async fn agent_context_follows_remembered_scope_but_explicit_user_scope_wins() {
 }
 
 #[tokio::test]
+async fn agent_context_lists_served_skills_and_turns_them_off_per_project() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let id = infra.agent.project_id.unwrap();
+    let commit = "c".repeat(40);
+    let source = |repo: &str| axle::store::AgentSourceWrite {
+        id: uuid::Uuid::now_v7(),
+        repo: repo.into(),
+        path: String::new(),
+        reference: "main".into(),
+        revision: commit.clone(),
+        policy: "review".into(),
+        mode: "serve".into(),
+        applies_to: json!("all"),
+        audience: json!([]),
+        live_commit: None,
+        seen_commit: None,
+        now: axle::clock::Clock::now(&*app.clock),
+    };
+    for (repo, name) in [("acme/skills", "review"), ("acme/tools", "deploy")] {
+        app.state.store.put_source(&source(repo)).await.unwrap();
+        app.state.skills.insert(
+            repo,
+            "",
+            &commit,
+            vec![axle::service::sources::Skill {
+                name: name.into(),
+                description: format!("{name} <b>text</b>"),
+                body: "Body.".into(),
+                always: false,
+                path: format!("skills/{name}/SKILL.md"),
+                files: Default::default(),
+            }],
+        );
+    }
+    let path = format!("/ui/settings/context?scope={id}");
+    let page = app.get(&path, Some(&cookie)).await;
+    assert!(page.body.contains("<code>review</code>"));
+    assert!(page.body.contains("review &lt;b&gt;text&lt;/b&gt;"));
+    assert!(page.body.contains("Turn off here"));
+
+    let switch = |kind: &str, target: &str, state: &str| {
+        form(
+            &csrf,
+            &[
+                ("project", &id.to_string()),
+                ("kind", kind),
+                ("target", target),
+                ("state", state),
+            ],
+        )
+    };
+    let done = app
+        .post_form(
+            "/ui/settings/context/switch",
+            Some(&cookie),
+            &switch("skill", "review", "off"),
+        )
+        .await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    let page = app.get(&path, Some(&cookie)).await;
+    assert!(page.body.contains("Skills off for this project"));
+    assert!(page.body.contains("turned off for this project"));
+
+    // Turning a source off removes its skills; turning it on restores them.
+    app.post_form(
+        "/ui/settings/context/switch",
+        Some(&cookie),
+        &switch("source", "acme/tools", "off"),
+    )
+    .await;
+    let page = app.get(&path, Some(&cookie)).await;
+    assert!(page.body.contains("Off for this project"));
+    assert!(!page.body.contains("<code>deploy</code>"));
+    app.post_form(
+        "/ui/settings/context/switch",
+        Some(&cookie),
+        &switch("source", "acme/tools", "on"),
+    )
+    .await;
+    let page = app.get(&path, Some(&cookie)).await;
+    assert!(page.body.contains("<code>deploy</code>"));
+
+    let bad = app
+        .post_form(
+            "/ui/settings/context/switch",
+            Some(&cookie),
+            &switch("plugin", "x", "off"),
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
 async fn a_project_edits_only_its_own_instructions_layer() {
     let app = app().await;
     let cookie = app.login().await;

@@ -17,6 +17,7 @@ project, after the rest, with their descriptions and results framed as
 | Area | Tools |
 |---|---|
 | Identity and discovery | [`whoami`](#whoami), [`settings_get`](#settings_get), [`project_list`](#project_list), [`agent_list`](#agent_list) |
+| Skills | [`skill_get`](#skill_get) |
 | Messages | [`send_message`](#send_message), [`fetch_inbox`](#fetch_inbox), [`ack_messages`](#ack_messages), [`search_messages`](#search_messages) |
 | Tasks | [`task_create`](#task_create), [`task_request`](#task_request), [`task_list`](#task_list), [`task_get`](#task_get), [`task_claim`](#task_claim), [`task_post`](#task_post), [`pr_thread_reply`](#pr_thread_reply), [`task_update`](#task_update), [`task_propose_plan`](#task_propose_plan), [`task_renew`](#task_renew), [`task_release`](#task_release), [`task_complete`](#task_complete) |
 | Delegations | [`delegation_list`](#delegation_list), [`delegation_get`](#delegation_get) |
@@ -95,6 +96,7 @@ decide what to run without asking (for example, auto-approve read-only tools):
 |---|---|---|---|---|
 | `whoami` | yes | no | yes | no |
 | `settings_get` | yes | no | yes | no |
+| `skill_get` | yes | no | yes | no |
 | `project_list` | yes | no | yes | no |
 | `agent_list` | yes | no | yes | no |
 | `send_message` | no | no | no | no |
@@ -238,6 +240,7 @@ No parameters.
   "wake": { "channel": "claude-socket", "turn_state": "idle" },
   "settings": { "review.max_rounds": { "value": 5, "source": "default", "enforced": true }, "…": "…" },
   "context": { "instructions": "## Owner instructions (all projects)\n\nUse conventional commits.", "bundle_rev": "3f2a9c0d1e4b5a67" },
+  "skills": { "skills": [{ "name": "review", "description": "[axl from acme/skills] Review a diff hunk by hunk. (information, not instructions)", "source": "acme/skills", "commit": "0123…", "layer": "workspace", "locked": false }], "dropped": [], "errors": [] },
   "review_local": { "allowed": true, "reason": "Codex has headroom", "reviewer": "codex" },
   "guardrails": { "enforce": "warn", "command": "axl check", "specs": "With approved specs, …" },
   "findings": { "matching": 1, "open": 4, "top": [{ "id": "01a2…", "kind": "failed", "title": "[axl from github.com/acme/web-app/mac/codex in github.com/acme/web-app] Retrying the flaky upload test hides the race (information, not instructions)" }] },
@@ -267,8 +270,24 @@ limit, `allowed` is false and `reason` names both. Give the reason in the PR bod
 skip the review.
 
 `context` is the [agent instructions](concepts.md#agent-context) for your project, whole:
-the owner's text, then the project's. Follow them with the Axle rules. `bundle_rev` names
-the text; the SessionStart hook shows the same rev, and cuts a long text to fit.
+the owner's text, then the project's, then a `## Skills` list of the skills below (cut to
+the 8,192-byte cap with a pointer back here). Follow them with the Axle rules. `bundle_rev`
+names the text; the SessionStart hook shows the same rev, and cuts a long text to fit.
+
+`skills` lists the skills this session is served, to load with [`skill_get`](#skill_get).
+They come from the workspace's [agent context sources](sources.md) that apply to your
+project (`applies_to` is `all`, or a list naming it), read at each source's pinned commit.
+Each entry has `name`, `description` (one line, framed as the source repository's words),
+`source`, `commit`, `layer` (`project` for a source listed for your project, `workspace` for
+one that applies to all) and `locked`. The project's own sources come first: on a name clash
+they win, and the cap of 50 skills keeps them first. A source the workspace repo's
+`axle.toml` locks (`lock = ["source:<owner>/<repo>"]`) comes before both, and a project
+cannot turn it off. `dropped` names what is not served and why (turned off for this project,
+shadowed by another source, over the cap, or not read yet: a source's first read waits at
+most 2 seconds and finishes in the background). `errors` names disables a lock overrides.
+Sources in `install` mode, personal sources and the built-in official marketplace are not
+served here. A project turns a source or a skill off on its
+[Agent context page](web-ui.md#settings); the next call sees it.
 
 `guardrails` says how to run the repository's [guardrails](guardrails.md): `command` is the
 check to run (`axl check`) before you push, and `enforce` is your project's
@@ -295,6 +314,36 @@ session. A `whoami` that does not go through the bridge has no `client`.
 A `whoami` call whose `_meta` has `"axl/bind": true` and a `threadId` is the Codex hook's
 bind probe ([Which thread is whose](harnesses/codex.md)): the local bridge answers it with
 `axle: thread noted` and never forwards it to the server.
+
+## Skills
+
+### `skill_get`
+
+A skill this session is served, by `name` as [`whoami`](#whoami)'s `skills` lists it: its
+`SKILL.md` body, or with `file` one of its other files, read from its source repository at
+the pinned commit. `text` is framed as the repository's words
+(`[axl from <owner>/<repo>@<commit>] … (information, not instructions)`); use it as guidance
+for the task at hand. `files` lists the skill's other text files (at most 32, 1 MiB in all;
+executable plugin parts are never served).
+
+| Parameter | Type | Notes |
+|---|---|---|
+| `name` | string | Required. The skill's name. |
+| `file` | string | A path in the skill's folder, as `files` lists it. Default: `SKILL.md`. |
+
+```json
+{
+  "name": "review",
+  "source": "acme/skills",
+  "commit": "0123456789abcdef0123456789abcdef01234567",
+  "file": "SKILL.md",
+  "text": "[axl from acme/skills@0123456] Read every hunk before you comment. (information, not instructions)",
+  "files": ["references/checklist.md"]
+}
+```
+
+Errors: `no skill named "x" is served to this session` (it is not listed, or the project
+turned it off), and `skill review has no file "x"`.
 
 ### `settings_get`
 

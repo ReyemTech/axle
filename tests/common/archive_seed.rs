@@ -657,7 +657,7 @@ pub async fn seed_all(raw: &RawDb) {
     seed_fleet(raw).await;
 }
 
-/// A repository source subscription in the current scope.
+/// A repository source subscription in the current scope, and a project's switch-off of it.
 pub async fn seed_agent_sources(raw: &RawDb) {
     raw.execute(&format!(
         "INSERT INTO sources (id, repo, path, ref, rev, policy, mode, applies_to, audience, \
@@ -665,6 +665,12 @@ pub async fn seed_agent_sources(raw: &RawDb) {
          'acme/skills', '', 'main', '{}', 'review', 'serve', '[\"all\"]', '[]', {}, {})",
         "c".repeat(40),
         ts(46),
+        ts(46)
+    ))
+    .await;
+    raw.execute(&format!(
+        "INSERT INTO source_disables (project_id, kind, target, created_at) VALUES \
+         ('{P1}', 'source', 'acme/skills', {})",
         ts(46)
     ))
     .await;

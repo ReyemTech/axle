@@ -60,6 +60,7 @@ pub fn inspect_layout(files: impl IntoIterator<Item = (String, Vec<u8>)>) -> Lay
                     body: text.trim().to_owned(),
                     always: false,
                     path: path.clone(),
+                    files: BTreeMap::new(),
                 });
             }
         }

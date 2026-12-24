@@ -15,6 +15,7 @@ type Hints = (bool, bool, bool, bool);
 const EXPECTED: &[(&str, Hints)] = &[
     ("whoami", (true, false, true, false)),
     ("settings_get", (true, false, true, false)),
+    ("skill_get", (true, false, true, false)),
     ("project_list", (true, false, true, false)),
     ("agent_list", (true, false, true, false)),
     ("send_message", (false, false, false, false)),
@@ -72,6 +73,7 @@ const READ_ONLY: &[&str] = &[
     "run_context",
     "search_messages",
     "settings_get",
+    "skill_get",
     "task_get",
     "task_list",
     "whoami",

@@ -2039,6 +2039,16 @@ string, as do Claude Code and Codex at MCP initialization. The page shows that s
 its 4,096-character display budget separately. It is independent of workspace and project
 instructions. The display budgets do not change runtime limits.
 
+On a project, **Skills and sources** lists the sources that apply to it (commit, whether they
+apply to all projects or this one, and their state) and the skills its sessions are served,
+with each description as its source wrote it. **Turn off here** stops serving a source or a
+single skill to that project's sessions at once (the next `whoami` or SessionStart sees it);
+**Turn on here** undoes it. A source the workspace repo's `axle.toml` locks
+(`lock = ["source:<owner>/<repo>"]`) cannot be turned off: its button is disabled, and a
+disable stored before the lock shows as an error and is ignored. **Not served** lists skills
+dropped by a disable, a name clash, the 50-skill cap or a first read still running. On the
+workspace defaults the lists show what applies to every project, without the switches.
+
 Agent context repositories are pinned to a resolved commit and bounded before Axle reads their
 files. Standalone skills are read as text; executable plugin parts are listed as dropped and
 put in **Needs you** for a first owner decision. See [Agent context sources](sources.md) for

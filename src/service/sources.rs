@@ -21,6 +21,9 @@ pub mod layout;
 pub mod updates;
 
 pub const MAX_SKILL_BYTES: usize = 65_536;
+/// The most supporting files, and their total bytes, one skill keeps besides its `SKILL.md`.
+pub const MAX_SKILL_FILES: usize = 32;
+pub const MAX_SKILL_FILE_BYTES: usize = 1024 * 1024;
 pub const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SOURCE_FILE_BYTES: usize = MAX_SKILL_BYTES + 32_768;
 const MAX_SOURCE_FILE_CONCURRENCY: usize = 8;
@@ -113,6 +116,10 @@ pub struct Skill {
     pub body: String,
     pub always: bool,
     pub path: String,
+    /// The skill's other text files, by path relative to its folder (`skill_get`'s `file`).
+    /// Not part of the approval card.
+    #[serde(skip)]
+    pub files: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -579,6 +586,7 @@ pub async fn check(
         path.clone(),
         commit.clone(),
         0,
+        false,
         &mut seen,
     )
     .await
@@ -788,8 +796,54 @@ pub fn inspect_files(input_files: impl IntoIterator<Item = (String, Vec<u8>)>) -
             }
         }
     }
+    attach_skill_files(&files, &mut contents);
     contents.skills.sort_by(|a, b| a.name.cmp(&b.name));
     contents
+}
+
+/// Gives each `SKILL.md` skill the text files in its folder (not those of a nested skill),
+/// within [`MAX_SKILL_FILES`] and [`MAX_SKILL_FILE_BYTES`]. Executable parts never qualify.
+fn attach_skill_files(files: &BTreeMap<String, Vec<u8>>, contents: &mut SourceContents) {
+    let dir_of = |p: &str| p.strip_suffix("SKILL.md").unwrap_or("").to_owned();
+    let dirs: Vec<String> = contents
+        .skills
+        .iter()
+        .filter(|s| is_skill_path(&s.path))
+        .map(|s| dir_of(&s.path))
+        .collect();
+    for skill in contents
+        .skills
+        .iter_mut()
+        .filter(|s| is_skill_path(&s.path))
+    {
+        let dir = dir_of(&skill.path);
+        let mut total = 0usize;
+        for (path, bytes) in files {
+            let Some(rel) = path.strip_prefix(&dir) else {
+                continue;
+            };
+            // The file belongs to the deepest skill folder holding it.
+            let owner = dirs
+                .iter()
+                .filter(|d| path.starts_with(d.as_str()))
+                .max_by_key(|d| d.len());
+            if rel == "SKILL.md" || owner != Some(&dir) || executable_component(path) {
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(bytes) else {
+                continue;
+            };
+            total += bytes.len();
+            if skill.files.len() >= MAX_SKILL_FILES || total > MAX_SKILL_FILE_BYTES {
+                contents.dropped.push(DroppedPart {
+                    path: path.clone(),
+                    reason: "skill file over the 32-file or 1 MiB cap".into(),
+                });
+                continue;
+            }
+            skill.files.insert(rel.to_owned(), text.to_owned());
+        }
+    }
 }
 
 fn executable_component(path: &str) -> bool {
@@ -864,6 +918,7 @@ fn parse_skill(path: &str, source: &str) -> Option<Skill> {
         body: body.trim_start_matches('\n').trim_end().to_owned(),
         always,
         path: path.to_owned(),
+        files: BTreeMap::new(),
     })
 }
 
@@ -889,6 +944,25 @@ mod tests {
         assert!(result.skills[0].always);
         assert!(result.requires_install_approval);
         assert_eq!(result.dropped.len(), 2);
+    }
+
+    #[test]
+    fn a_skill_keeps_its_own_text_files_not_a_nested_skills() {
+        let skill = |name: &str| format!("---\nname: {name}\n---\nBody.").into_bytes();
+        let result = inspect_files([
+            ("SKILL.md".into(), skill("root")),
+            ("references/guide.md".into(), b"Guide.".to_vec()),
+            ("nested/SKILL.md".into(), skill("nested")),
+            ("nested/notes.md".into(), b"Notes.".to_vec()),
+            ("nested/hooks/run.sh".into(), b"echo".to_vec()),
+            ("nested/blob.bin".into(), vec![0xff, 0xfe]),
+        ]);
+        let by = |n: &str| result.skills.iter().find(|s| s.name == n).unwrap();
+        assert_eq!(
+            by("root").files.keys().collect::<Vec<_>>(),
+            ["references/guide.md"]
+        );
+        assert_eq!(by("nested").files.keys().collect::<Vec<_>>(), ["notes.md"]);
     }
 
     #[test]

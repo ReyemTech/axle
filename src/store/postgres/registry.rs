@@ -7,6 +7,42 @@ use uuid::Uuid;
 const REGISTRY_LOCK_CLASS: i32 = 0x7265_6773; // "regs"
 
 impl PostgresStore {
+    pub(super) async fn set_source_disable(
+        &self,
+        project: Uuid,
+        kind: &str,
+        target: &str,
+        disabled: bool,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
+        if disabled {
+            sqlx::query("INSERT INTO source_disables(scope_id,project_id,kind,target,created_at) VALUES(axl_current_scope(),$1,$2,$3,$4) ON CONFLICT DO NOTHING")
+                .bind(project).bind(kind).bind(target).bind(now)
+                .execute(&mut *tx).await?;
+        } else {
+            sqlx::query("DELETE FROM source_disables WHERE scope_id=axl_current_scope() AND project_id=$1 AND kind=$2 AND target=$3")
+                .bind(project).bind(kind).bind(target)
+                .execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+    pub(super) async fn source_disables(&self, project: Uuid) -> StoreResult<Vec<SourceDisable>> {
+        let mut conn = self.db.read().await?;
+        let rows = sqlx::query("SELECT project_id,kind,target,created_at FROM source_disables WHERE scope_id=axl_current_scope() AND project_id=$1 ORDER BY kind,target")
+            .bind(project).fetch_all(&mut *conn).await?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(SourceDisable {
+                    project_id: r.try_get("project_id")?,
+                    kind: r.try_get("kind")?,
+                    target: r.try_get("target")?,
+                    created_at: r.try_get("created_at")?,
+                })
+            })
+            .collect()
+    }
     pub(super) async fn put_source(&self, x: &AgentSourceWrite) -> StoreResult<AgentSource> {
         let mut tx = self.db.write().await?;
         use sqlx::Row;

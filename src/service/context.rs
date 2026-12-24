@@ -38,6 +38,23 @@ pub fn compose(e: &Effective) -> Context {
     }
 }
 
+/// [`compose`], ended with the session's skill list (`service::skills::section`) in what
+/// is left of [`MAX_COMPOSED`]; the rev covers both.
+pub fn compose_with(e: &Effective, skills: &crate::service::skills::SessionSkills) -> Context {
+    let base = compose(e).instructions;
+    let sep = if base.is_empty() { 0 } else { 2 };
+    let room = MAX_COMPOSED.saturating_sub(base.len() + sep);
+    let instructions = match crate::service::skills::section(skills, room) {
+        Some(list) if base.is_empty() => list,
+        Some(list) => format!("{base}\n\n{list}"),
+        None => base,
+    };
+    Context {
+        bundle_rev: rev(&instructions),
+        instructions,
+    }
+}
+
 /// Records on the session row that it received `c`, when it had not already.
 pub async fn record(store: &dyn Store, session: &Session, c: &Context) -> Result<(), StoreError> {
     if session.bundle_rev.as_deref() == Some(c.bundle_rev.as_str()) {

@@ -35,6 +35,16 @@ pub struct AgentSource {
     pub updated_at: OffsetDateTime,
 }
 
+/// A project's switch-off of an agent context source (`kind` `source`, `target` its
+/// `owner/repo`) or of one served skill (`kind` `skill`, `target` the skill's name).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceDisable {
+    pub project_id: Uuid,
+    pub kind: String,
+    pub target: String,
+    pub created_at: OffsetDateTime,
+}
+
 #[derive(Debug, Clone)]
 pub struct ConfigSnapshotWrite {
     pub id: Uuid,
