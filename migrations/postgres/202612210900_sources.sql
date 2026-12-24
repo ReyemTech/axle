@@ -1,6 +1,6 @@
 CREATE TABLE sources (
-    scope_id text NOT NULL DEFAULT current_setting('axl.scope_id'),
-    id text NOT NULL,
+    scope_id uuid NOT NULL DEFAULT axl_current_scope(),
+    id uuid NOT NULL,
     repo text NOT NULL,
     path text NOT NULL DEFAULT '',
     ref text NOT NULL,
@@ -19,4 +19,4 @@ CREATE TABLE sources (
 CREATE INDEX sources_scope_repo ON sources(scope_id, repo);
 ALTER TABLE sources ENABLE ROW LEVEL SECURITY;
 ALTER TABLE sources FORCE ROW LEVEL SECURITY;
-CREATE POLICY axl_scope ON sources USING (scope_id = current_setting('axl.scope_id', true)) WITH CHECK (scope_id = current_setting('axl.scope_id', true));
+CREATE POLICY axl_scope ON sources USING (scope_id = axl_current_scope()) WITH CHECK (scope_id = axl_current_scope());

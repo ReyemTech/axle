@@ -775,10 +775,11 @@ enum Source {
     WaitingOnAgents,
     Fleet,
     Config,
+    SourceInstall,
     Replies,
 }
 
-const EVERY_SOURCE: [Source; 20] = [
+const EVERY_SOURCE: [Source; 21] = [
     Source::Requests,
     Source::Plans,
     Source::Blocked,
@@ -798,6 +799,7 @@ const EVERY_SOURCE: [Source; 20] = [
     Source::WaitingOnAgents,
     Source::Fleet,
     Source::Config,
+    Source::SourceInstall,
     Source::Replies,
 ];
 
@@ -826,6 +828,14 @@ pub(super) async fn needs_you(
 /// that has meanwhile been archived hides nothing and is pruned on the next full read.
 pub(super) async fn card_by_key(state: &AppState, key: &str) -> StoreResult<Option<NeedCard>> {
     let (kind, subject) = key.split_once(':').unwrap_or((key, ""));
+    if kind == "source_install" {
+        return Ok(
+            source_install_needs(state, state.clock.now(), Some(subject))
+                .await?
+                .into_iter()
+                .find(|c| c.key == key),
+        );
+    }
     let ids = |s: &str| -> Vec<TaskId> { s.split(':').filter_map(|p| p.parse().ok()).collect() };
     let (from, tasks): (&[Source], Vec<TaskId>) = match kind {
         "request" => (&[Source::Requests], ids(subject)),
@@ -945,23 +955,20 @@ async fn reply_card(state: &AppState, id: &str) -> StoreResult<Option<NeedCard>>
     }))
 }
 
-/// The cards of the builders in `from`, in `needs_you`'s order.
-async fn cards_from(
+/// Open source-install approvals, optionally narrowed to one pending-change id for a hide.
+async fn source_install_needs(
     state: &AppState,
-    labels: &mut Labels<'_>,
-    from: &[Source],
+    now: OffsetDateTime,
+    only: Option<&str>,
 ) -> StoreResult<Vec<NeedCard>> {
-    let want = |s: Source| from.contains(&s);
-    let now = state.clock.now();
-    let since = |t: OffsetDateTime| t.format(&Rfc3339).unwrap_or_default();
     let mut cards = Vec::new();
-
     for change in state
         .store
         .open_pending_changes()
         .await?
         .into_iter()
         .filter(|c| c.kind == "source_install")
+        .filter(|c| only.is_none_or(|id| c.id.to_string() == id))
     {
         cards.push(NeedCard {
             need: Need::SourceInstall,
@@ -978,7 +985,7 @@ async fn cards_from(
             plan_model: None,
             plan_specs: Vec::new(),
             waited: waited(now, change.created_at),
-            since: since(change.created_at),
+            since: change.created_at.format(&Rfc3339).unwrap_or_default(),
             task_id: Some(change.id.to_string()),
             plan_id: None,
             message_id: None,
@@ -1004,6 +1011,20 @@ async fn cards_from(
             about: None,
         });
     }
+    Ok(cards)
+}
+
+/// The cards of the builders in `from`, in `needs_you`'s order.
+async fn cards_from(
+    state: &AppState,
+    labels: &mut Labels<'_>,
+    from: &[Source],
+) -> StoreResult<Vec<NeedCard>> {
+    let want = |s: Source| from.contains(&s);
+    let now = state.clock.now();
+    let since = |t: OffsetDateTime| t.format(&Rfc3339).unwrap_or_default();
+    let mut cards = Vec::new();
+
     // A full load labels an agent on most cards: every live agent in one read. (One card,
     // re-read by key, asks for one or two sources and reads its agent alone.)
     if from.len() > 2 {
@@ -1311,6 +1332,9 @@ async fn cards_from(
     if want(Source::Config) {
         cards.extend(config_needs(state, labels, now).await?);
         cards.extend(sink_needs(state, labels, now).await?);
+    }
+    if want(Source::SourceInstall) {
+        cards.extend(source_install_needs(state, now, None).await?);
     }
 
     if want(Source::Replies) {

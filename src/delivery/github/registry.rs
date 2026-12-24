@@ -35,11 +35,6 @@ struct TreeResponse {
     tree: Vec<TreeEntry>,
 }
 
-#[derive(Deserialize)]
-struct CommitResponse {
-    sha: String,
-}
-
 fn valid_commit(commit: &str) -> bool {
     commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -236,24 +231,7 @@ pub async fn resolve_ref(
     repo: &RepoRef,
     reference: &str,
 ) -> Result<String, ObserveError> {
-    if reference.is_empty() || reference.len() > 256 || reference.starts_with('-') {
-        return Err(query_error("invalid external repository ref"));
-    }
-    let url = format!(
-        "/repos/{}/{}/commits/{}",
-        segment(&repo.owner),
-        segment(&repo.name),
-        segment(reference),
-    );
-    let (commit, _) = transport
-        .rest_get_public_bounded::<CommitResponse>(repo, &url, 16 * 1024)
-        .await?;
-    if !valid_commit(&commit.sha) {
-        return Err(query_error(
-            "external ref did not resolve to a full commit SHA",
-        ));
-    }
-    Ok(commit.sha)
+    resolve_commit(transport, repo, Some(reference)).await
 }
 
 #[cfg(test)]
@@ -292,6 +270,14 @@ mod tests {
                 if request.contains("if-none-match: \"file-v1\"") {
                     seen.fetch_add(1, Ordering::SeqCst);
                     let _ = socket.write_all(b"HTTP/1.1 304 Not Modified\r\nconnection: close\r\ncontent-length: 0\r\n\r\n").await;
+                } else if path.contains("/commits?per_page=1") {
+                    let body = r#"[{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
                 } else if path.contains("contents/large") {
                     let body =
                         r#"{"sha":"blob","encoding":"base64","content":"YWJjZA==","size":4}"#;
@@ -355,6 +341,10 @@ mod tests {
         assert_eq!(first, second);
         assert_eq!(first.bytes, b"abc");
         assert_eq!(not_modified.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            resolve_ref(&transport, &repo, "v1").await.unwrap(),
+            "a".repeat(40)
+        );
         assert!(
             read_file(&transport, &repo, &commit, "large", 3)
                 .await

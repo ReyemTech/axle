@@ -3806,10 +3806,7 @@ impl Store for PausingStore {
         self.before("create_pending_change").await;
         self.inner.create_pending_change(x).await
     }
-    async fn open_pending_changes(&self) -> StoreResult<Vec<PendingChange>> {
-        self.before("open_pending_changes").await;
-        self.inner.open_pending_changes().await
-    }
+
     async fn find_pending_change(
         &self,
         kind: &str,

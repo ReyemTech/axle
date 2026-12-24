@@ -1960,6 +1960,53 @@ async fn source_install_pending_change_appears_and_can_be_approved_from_needs_yo
 }
 
 #[tokio::test]
+async fn source_install_cards_can_be_dismissed_and_restored() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let id = uuid::Uuid::now_v7();
+    app.state
+        .store
+        .create_pending_change(&PendingChangeWrite {
+            id,
+            kind: "source_install".into(),
+            subject: "acme/skills @ 0123456789abcdef0123456789abcdef01234567".into(),
+            from_value: None,
+            to_value: Some(serde_json::json!({"skills": []})),
+            snapshot_id: None,
+            created_at: app.clock.now(),
+        })
+        .await
+        .unwrap();
+
+    let card = hide_fields(&app, &cookie, "source-install").await;
+    assert_eq!(card.0, format!("source_install:{id}"));
+    let dismissed = hide(&app, &cookie, &card, "dismiss").await;
+    assert_eq!(
+        dismissed.status,
+        StatusCode::SEE_OTHER,
+        "{}",
+        dismissed.body
+    );
+    assert!(
+        select_texts(
+            &app.get("/ui/needs", Some(&cookie)).await,
+            ".need-card[data-need=source-install] .card-title"
+        )
+        .is_empty()
+    );
+
+    let restored = unhide(&app, &cookie, &card.0).await;
+    assert_eq!(restored.status, StatusCode::SEE_OTHER, "{}", restored.body);
+    assert_eq!(
+        select_texts(
+            &app.get("/ui/needs", Some(&cookie)).await,
+            ".need-card[data-need=source-install] .card-title"
+        ),
+        ["acme/skills @ 0123456789abcdef0123456789abcdef01234567"]
+    );
+}
+
+#[tokio::test]
 async fn the_nav_and_the_top_bar_lead_to_the_needs_page() {
     let app = app().await;
     let cookie = app.login().await;
