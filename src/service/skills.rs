@@ -59,8 +59,19 @@ pub struct SkillCache {
     inflight: Mutex<HashSet<String>>,
 }
 
-fn key(repo: &str, path: &str, commit: &str) -> String {
-    format!("{repo}\n{path}\n{commit}")
+/// A read's cache key: the commit, and whether it served pinned external entries only, so a
+/// policy change between `auto` and `pin`/`review` selects the other read.
+fn key(repo: &str, path: &str, commit: &str, pinned_only: bool) -> String {
+    format!("{repo}\n{path}\n{commit}\n{pinned_only}")
+}
+
+fn key_of(source: &AgentSource) -> String {
+    key(
+        &source.repo,
+        &source.path,
+        commit_of(source),
+        crate::service::sources::pinned_only(source),
+    )
 }
 
 /// The commit a source is served at: the approved one when set, else the subscribed one.
@@ -69,9 +80,17 @@ pub fn commit_of(source: &AgentSource) -> &str {
 }
 
 impl SkillCache {
-    /// Stores the complete read of `repo` (under `path`) at `commit`.
-    pub fn insert(&self, repo: &str, path: &str, commit: &str, read: impl Into<SourceRead>) {
-        self.put(key(repo, path, commit), read.into(), None);
+    /// Stores the complete read of `repo` (under `path`) at `commit`, for a source whose
+    /// policy is `pin` or `review` (`pinned_only`) or `auto`.
+    pub fn insert(
+        &self,
+        repo: &str,
+        path: &str,
+        commit: &str,
+        pinned_only: bool,
+        read: impl Into<SourceRead>,
+    ) {
+        self.put(key(repo, path, commit, pinned_only), read.into(), None);
     }
 
     fn put(&self, k: String, read: SourceRead, expires: Option<Instant>) {
@@ -100,7 +119,7 @@ impl SkillCache {
         source: &AgentSource,
         forge: impl FnOnce() -> Arc<GithubForge>,
     ) -> Option<Arc<SourceRead>> {
-        let k = key(&source.repo, &source.path, commit_of(source));
+        let k = key_of(source);
         if let Some(hit) = self.get(&k) {
             return Some(hit);
         }
@@ -660,8 +679,8 @@ mod tests {
             Some(Instant::now() + PARTIAL_TTL),
         );
         assert!(cache.get("k").is_some());
-        cache.insert("r", "", "c", vec![skill("x")]);
-        assert!(cache.get(&key("r", "", "c")).is_some());
+        cache.insert("r", "", "c", true, vec![skill("x")]);
+        assert!(cache.get(&key("r", "", "c", true)).is_some());
     }
 
     /// A GitHub that accepts connections and never answers: a miss must still return at once.
@@ -691,5 +710,29 @@ mod tests {
         let s = resolve(None, &[(src, None)], &[], &[]);
         assert!(s.dropped[0].reason.starts_with("not read yet"));
         drop(listener);
+    }
+
+    #[tokio::test]
+    async fn a_policy_switch_selects_the_other_read() {
+        let cache = Arc::new(SkillCache::default());
+        let mut src = source("acme/m", json!("all"));
+        let commit = src.revision.clone();
+        cache.insert("acme/m", "", &commit, true, vec![skill("pinned")]);
+        cache.insert(
+            "acme/m",
+            "",
+            &commit,
+            false,
+            vec![skill("pinned"), skill("child")],
+        );
+        // No miss below reaches the forge.
+        let forge = || -> Arc<GithubForge> { unreachable!("served from the cache") };
+        let names =
+            |r: Arc<SourceRead>| r.skills.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(cache.load(&src, forge).unwrap()), ["pinned"]);
+        src.policy = "auto".into();
+        assert_eq!(names(cache.load(&src, forge).unwrap()), ["pinned", "child"]);
+        src.policy = "pin".into();
+        assert_eq!(names(cache.load(&src, forge).unwrap()), ["pinned"]);
     }
 }

@@ -330,6 +330,7 @@ async fn agent_context_lists_served_skills_and_turns_them_off_per_project() {
             repo,
             "",
             &commit,
+            true,
             vec![axle::service::sources::Skill {
                 name: name.into(),
                 description: format!("{name} <b>text</b>"),

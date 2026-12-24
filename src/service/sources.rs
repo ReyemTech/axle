@@ -245,7 +245,12 @@ pub async fn fetch_served_layout(
     transport: &crate::delivery::engine::github::transport::Transport,
     source: &AgentSource,
 ) -> Result<layout::LayoutContents, crate::delivery::engine::ObserveError> {
-    fetch_source_layout_with(transport, source, source.policy != "auto").await
+    fetch_source_layout_with(transport, source, pinned_only(source)).await
+}
+
+/// Whether a source serves pinned external entries only (`pin` and `review`; not `auto`).
+pub fn pinned_only(source: &AgentSource) -> bool {
+    source.policy != "auto"
 }
 
 /// Why a served `pin` or `review` source left out an external entry.

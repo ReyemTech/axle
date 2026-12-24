@@ -6282,6 +6282,7 @@ store_matrix!(
             "acme/skills",
             "",
             &commit,
+            true,
             vec![Skill {
                 name: "review".into(),
                 description: "Review the diff.".into(),
