@@ -1,0 +1,28 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-sources-validate 1  axl 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-sources\-validate \- Read owner/repo[@ref][:path] as a source would, and save nothing: the skills found and what was dropped, to check a layout after pushing it to a branch
+.SH SYNOPSIS
+\fBaxl sources validate\fR \fISPEC\fR [\fB\-\-json\fR] [\fB\-\-no\-browser\fR]
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Read owner/repo[@ref][:path] as a source would, and save nothing: the skills found and what was dropped, to check a layout after pushing it to a branch
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-json\fR
+Print the server\*(Aqs answer as JSON
+.TP
+\fB\-\-no\-browser\fR
+Print the owner\-approval URL instead of opening a browser
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fISPEC\fR>
+

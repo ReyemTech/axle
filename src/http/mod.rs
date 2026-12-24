@@ -19,6 +19,7 @@ mod process_metrics;
 pub mod rate_limit;
 pub mod registry_admin;
 pub mod scope;
+pub mod sources_admin;
 pub mod starting;
 pub mod timing;
 pub mod v1;

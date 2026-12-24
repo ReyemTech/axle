@@ -514,6 +514,186 @@ pub async fn bootstrap_builtin_sources(
     Ok(())
 }
 
+/// A repository read at one commit and not saved: what `validate` answers and `add` stores.
+#[derive(Debug, Clone)]
+pub struct Checked {
+    pub repo: String,
+    pub path: String,
+    pub reference: String,
+    pub commit: String,
+    pub contents: layout::LayoutContents,
+}
+
+/// Splits `owner/repo[@ref][:path]` into the repo, the ref (empty: the default branch) and
+/// the path. Git refs cannot hold `:`, so the first one starts the path.
+pub fn parse_spec(spec: &str) -> StoreResult<(String, String, String)> {
+    let (head, path) = spec.trim().split_once(':').unwrap_or((spec.trim(), ""));
+    let (repo, reference) = head.split_once('@').unwrap_or((head, ""));
+    let path = path.trim_matches('/');
+    if !valid_repo(repo) || !safe_source_path(path) || head.ends_with('@') {
+        return Err(StoreError::Invalid(format!(
+            "{spec:?} is not owner/repo[@ref][:path]"
+        )));
+    }
+    Ok((repo.into(), reference.into(), path.into()))
+}
+
+fn forge_error(repo: &str, error: impl std::fmt::Display) -> StoreError {
+    StoreError::Invalid(format!("could not read {repo}: {error}"))
+}
+
+/// Resolves the spec's ref (the default branch when it names none) to a commit and reads the
+/// source layout there. Saves nothing.
+pub async fn check(
+    transport: &crate::delivery::engine::github::transport::Transport,
+    spec: &str,
+) -> StoreResult<Checked> {
+    let (repo, reference, path) = parse_spec(spec)?;
+    let repo_ref = crate::delivery::links::RepoRef::parse(&repo)
+        .ok_or_else(|| StoreError::Invalid("source repo is invalid".into()))?;
+    let reference = if reference.is_empty() {
+        crate::delivery::github::registry::repo_info(transport, &repo_ref)
+            .await
+            .map_err(|e| forge_error(&repo, e))?
+            .default_branch
+    } else {
+        reference
+    };
+    let commit = crate::delivery::github::registry::resolve_ref(transport, &repo_ref, &reference)
+        .await
+        .map_err(|e| forge_error(&repo, e))?;
+    let mut seen = std::collections::BTreeSet::new();
+    let contents = fetch_layout_inner(
+        transport,
+        repo_ref,
+        path.clone(),
+        commit.clone(),
+        0,
+        &mut seen,
+    )
+    .await
+    .map_err(|e| forge_error(&repo, e))?;
+    Ok(Checked {
+        repo,
+        path,
+        reference,
+        commit,
+        contents,
+    })
+}
+
+fn find_source(sources: Vec<AgentSource>, repo: &str) -> Option<AgentSource> {
+    sources
+        .into_iter()
+        .find(|s| s.repo.eq_ignore_ascii_case(repo))
+}
+
+fn parse_word<T: serde::de::DeserializeOwned>(word: &str) -> Option<T> {
+    serde_json::from_value(serde_json::Value::String(word.into())).ok()
+}
+
+/// Stores a checked source and queues the owner's install decision its contents need.
+#[allow(clippy::too_many_arguments)]
+async fn save_checked(
+    store: &dyn Store,
+    checked: &Checked,
+    repo: &str,
+    policy: Policy,
+    mode: Mode,
+    applies_to: serde_json::Value,
+    audience: serde_json::Value,
+    now: OffsetDateTime,
+) -> StoreResult<AgentSource> {
+    let source = subscribe(
+        store,
+        repo,
+        &checked.path,
+        &checked.reference,
+        &checked.commit,
+        policy,
+        mode,
+        applies_to,
+        audience,
+        now,
+    )
+    .await?;
+    if checked.contents.contents.requires_install_approval {
+        request_install_approval(store, &source, &checked.commit, &checked.contents, now).await?;
+    }
+    Ok(source)
+}
+
+/// `axl sources add`: check the spec, then subscribe at the resolved commit. Adding a
+/// subscribed repo again moves it to the new ref and path, sets its mode and widens where it
+/// applies; it keeps its policy and audience.
+pub async fn add(
+    store: &dyn Store,
+    transport: &crate::delivery::engine::github::transport::Transport,
+    spec: &str,
+    mode: Mode,
+    applies_to: serde_json::Value,
+    now: OffsetDateTime,
+) -> StoreResult<(AgentSource, Checked)> {
+    let checked = check(transport, spec).await?;
+    let existing = find_source(store.list_sources().await?, &checked.repo);
+    let (repo, policy, audience) = match existing {
+        Some(s) => (
+            s.repo,
+            parse_word(&s.policy).unwrap_or(Policy::Review),
+            s.audience,
+        ),
+        None => (checked.repo.clone(), Policy::Review, serde_json::json!([])),
+    };
+    let source = save_checked(
+        store, &checked, &repo, policy, mode, applies_to, audience, now,
+    )
+    .await?;
+    Ok((source, checked))
+}
+
+/// `axl sources refresh`: read a subscribed source again. A `pin` source is read at its
+/// commit; any other follows its ref to the current head.
+pub async fn refresh(
+    store: &dyn Store,
+    transport: &crate::delivery::engine::github::transport::Transport,
+    repo: &str,
+    now: OffsetDateTime,
+) -> StoreResult<(AgentSource, Checked)> {
+    let s = find_source(store.list_sources().await?, repo).ok_or(StoreError::NotFound("source"))?;
+    let policy = parse_word(&s.policy).unwrap_or(Policy::Review);
+    let reference = if policy == Policy::Pin {
+        &s.revision
+    } else {
+        &s.reference
+    };
+    let mut spec = format!("{}@{}", s.repo, reference);
+    if !s.path.is_empty() {
+        spec = format!("{spec}:{}", s.path);
+    }
+    let mut checked = check(transport, &spec).await?;
+    // The pinned commit was the ref read; keep the ref the source follows.
+    checked.reference = s.reference.clone();
+    let source = save_checked(
+        store,
+        &checked,
+        &s.repo,
+        policy,
+        parse_word(&s.mode).unwrap_or(Mode::Auto),
+        s.applies_to,
+        s.audience,
+        now,
+    )
+    .await?;
+    Ok((source, checked))
+}
+
+/// `axl sources remove`: unsubscribe a repo.
+pub async fn remove_repo(store: &dyn Store, repo: &str) -> StoreResult<AgentSource> {
+    let s = find_source(store.list_sources().await?, repo).ok_or(StoreError::NotFound("source"))?;
+    remove(store, s.id).await?;
+    Ok(s)
+}
+
 fn valid_repo(repo: &str) -> bool {
     let mut p = repo.split('/');
     p.next().is_some_and(|s| !s.is_empty())
@@ -725,6 +905,30 @@ mod tests {
         assert!(contents.requires_install_approval);
         assert_eq!(contents.dropped.len(), 1);
         assert_eq!(contents.dropped[0].path, "plugins/example");
+    }
+
+    #[test]
+    fn parses_repo_ref_and_path() {
+        let parse = |s| parse_spec(s).ok();
+        let triple = |a: &str, b: &str, c: &str| Some((a.into(), b.into(), c.into()));
+        assert_eq!(parse("acme/skills"), triple("acme/skills", "", ""));
+        assert_eq!(
+            parse("acme/skills@v1:plugins/a/"),
+            triple("acme/skills", "v1", "plugins/a")
+        );
+        assert_eq!(
+            parse("acme/skills:skills"),
+            triple("acme/skills", "", "skills")
+        );
+        for bad in [
+            "acme",
+            "acme/skills/x",
+            "acme/skills@",
+            "acme/skills:../x",
+            "",
+        ] {
+            assert_eq!(parse(bad), None, "{bad}");
+        }
     }
 
     #[test]

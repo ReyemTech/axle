@@ -308,6 +308,18 @@ enum Command {
         #[command(subcommand)]
         command: GithubCommand,
     },
+    /// Subscribe the server to agent context sources (GitHub repos of skills and plugins) as
+    /// the owner. Code a source runs waits for the owner's approval
+    Sources {
+        #[command(subcommand)]
+        command: SourcesCommand,
+        /// Print the server's answer as JSON
+        #[arg(long, global = true)]
+        json: bool,
+        /// Print the owner-approval URL instead of opening a browser
+        #[arg(long, global = true)]
+        no_browser: bool,
+    },
     /// Subscribe the server to extension registries (GitHub repos with an
     /// axle-registry.toml) as the owner. Adding one installs nothing
     Registry {
@@ -684,6 +696,40 @@ enum ServiceCommand {
         #[arg(long)]
         node: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum SourcesCommand {
+    /// Subscribe to owner/repo[@ref][:path] at the ref's current commit (default: the default
+    /// branch). Again on a subscribed repo: move it to the new ref and path, set its mode and
+    /// widen where it applies
+    #[command(group(clap::ArgGroup::new("scope").required(true).args(["all", "workspace", "project"])))]
+    Add {
+        /// owner/repo, optionally @branch, @tag or @sha, and :path to a subdirectory
+        spec: String,
+        /// auto: serve skills, ask before installing anything that runs code; serve: skills
+        /// only; install: install the plugin once approved
+        #[arg(long, default_value = "auto", value_parser = ["auto", "serve", "install"])]
+        mode: String,
+        /// For all my projects (the same as --workspace until workspaces have members)
+        #[arg(long)]
+        all: bool,
+        /// For every project in this workspace
+        #[arg(long)]
+        workspace: bool,
+        /// For this project (its key, e.g. github.com/acme/web); repeat for several
+        #[arg(long, value_name = "KEY")]
+        project: Vec<String>,
+    },
+    /// The subscribed sources: ref, commit, mode, policy and where each applies
+    List,
+    /// Read a source again: a pin source at its commit, any other at its ref's head
+    Refresh { repo: String },
+    /// Unsubscribe from owner/repo
+    Remove { repo: String },
+    /// Read owner/repo[@ref][:path] as a source would, and save nothing: the skills found and
+    /// what was dropped, to check a layout after pushing it to a branch
+    Validate { spec: String },
 }
 
 #[derive(Subcommand)]
@@ -1097,6 +1143,11 @@ async fn run() -> ExitCode {
             json,
             no_browser,
         } => registry(command, json, no_browser).await,
+        Command::Sources {
+            command,
+            json,
+            no_browser,
+        } => sources(command, json, no_browser).await,
         Command::Effects {
             command,
             json,
@@ -1597,6 +1648,39 @@ async fn registry(command: RegistryCommand, json: bool, no_browser: bool) -> Cli
         RegistryCommand::Secret { repo } => Cmd::Secret(repo),
     };
     axle::cli::registry::run(&mut env, command, json, no_browser).await?;
+    Ok(())
+}
+
+async fn sources(command: SourcesCommand, json: bool, no_browser: bool) -> CliResult {
+    use axle::cli::github::{GithubEnv, SystemGithubHooks};
+    use axle::cli::sources::SourcesCommand as Cmd;
+    let home = home_dir()?;
+    let mut stdout = std::io::stdout();
+    let mut stderr = std::io::stderr();
+    let mut env = GithubEnv {
+        home,
+        server_url: std::env::var("AXL_SERVER_URL").ok(),
+        out: &mut stdout,
+        err: &mut stderr,
+        hooks: &SystemGithubHooks,
+    };
+    let command = match command {
+        SourcesCommand::Add {
+            spec,
+            mode,
+            project,
+            ..
+        } => Cmd::Add {
+            spec,
+            mode,
+            projects: project,
+        },
+        SourcesCommand::List => Cmd::List,
+        SourcesCommand::Refresh { repo } => Cmd::Refresh(repo),
+        SourcesCommand::Remove { repo } => Cmd::Remove(repo),
+        SourcesCommand::Validate { spec } => Cmd::Validate(spec),
+    };
+    axle::cli::sources::run(&mut env, command, json, no_browser).await?;
     Ok(())
 }
 

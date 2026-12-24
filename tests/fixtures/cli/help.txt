@@ -23,6 +23,7 @@ Projects & work:
 GitHub & delivery:
   github     Connect the server to GitHub as the owner: create a GitHub App, store a token, see which credential serves each repository
   registry   Subscribe the server to extension registries (GitHub repos with an axle-registry.toml) as the owner. Adding one installs nothing
+  sources    Subscribe the server to agent context sources (GitHub repos of skills and plugins) as the owner. Code a source runs waits for the owner's approval
   effects    Inspect and retry durable background effects as the owner
   engine     The delivery engine's decision log, shadow comparisons and rule owners (this machine's agent token; set-rule needs AXL_ADMIN_SECRET)
   token      Manage agent bearer tokens (needs DATABASE_URL)

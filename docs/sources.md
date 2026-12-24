@@ -20,3 +20,6 @@ skipped. Axle never runs plugin code.
 When executable plugin content requires a first decision, Axle creates a pending `source_install`
 change. It appears in Needs you with approve and reject actions. The decision records the pending
 change state; it does not execute the plugin.
+
+The owner adds, lists, refreshes, removes and validates sources with
+[`axl sources`](cli.md#axl-sources), over the owner-only `/v1/admin/sources` routes.

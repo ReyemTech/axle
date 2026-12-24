@@ -39,6 +39,8 @@ mod cli_plain_output;
 mod cli_report;
 #[path = "../cli_server.rs"]
 mod cli_server;
+#[path = "../cli_sources.rs"]
+mod cli_sources;
 #[path = "../cli_upgrade.rs"]
 mod cli_upgrade;
 #[path = "../latest_release.rs"]

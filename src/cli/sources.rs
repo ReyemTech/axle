@@ -1,0 +1,175 @@
+//! `axl sources add|list|refresh|remove|validate` (`docs/sources.md`): the owner's agent
+//! context sources, on the server's `/v1/admin/sources*` routes. Like `axl registry`, every
+//! command acts as the owner: with `AXL_ADMIN_SECRET`, else a `github` owner grant approved in
+//! the browser.
+
+use std::fmt::Write as _;
+
+use serde_json::{Value, json};
+
+use super::github::{GithubEnv, OwnerClient};
+use crate::client::ClientError;
+
+pub enum SourcesCommand {
+    /// `owner/repo[@ref][:path]`, `auto|serve|install`, and project keys (none: every project).
+    Add {
+        spec: String,
+        mode: String,
+        projects: Vec<String>,
+    },
+    List,
+    Refresh(String),
+    Remove(String),
+    /// `owner/repo[@ref][:path]`, read and not saved.
+    Validate(String),
+}
+
+/// Runs one command and prints its answer (the server's JSON with `json`).
+pub async fn run(
+    env: &mut GithubEnv<'_>,
+    command: SourcesCommand,
+    json_out: bool,
+    no_browser: bool,
+) -> Result<Value, ClientError> {
+    let client = OwnerClient::connect(env, no_browser).await?;
+    let answer = match &command {
+        SourcesCommand::List => client.get("/v1/admin/sources").await?,
+        SourcesCommand::Add {
+            spec,
+            mode,
+            projects,
+        } => {
+            // --all and --workspace write the same owner row until workspaces have members.
+            let applies_to = if projects.is_empty() {
+                json!("all")
+            } else {
+                json!(projects)
+            };
+            client
+                .post(
+                    "/v1/admin/sources",
+                    &json!({ "repo": spec, "mode": mode, "applies_to": applies_to }),
+                )
+                .await?
+        }
+        SourcesCommand::Refresh(repo) => post(&client, "refresh", repo).await?,
+        SourcesCommand::Remove(repo) => post(&client, "remove", repo).await?,
+        SourcesCommand::Validate(spec) => post(&client, "validate", spec).await?,
+    };
+    let text = if json_out {
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&answer).unwrap_or_default()
+        )
+    } else {
+        match (&command, &answer) {
+            (_, Value::Array(list)) if list.is_empty() => "No sources.\n".to_string(),
+            (_, Value::Array(list)) => list.iter().map(render).collect(),
+            (SourcesCommand::Validate(_), checked) => render_check(checked),
+            (SourcesCommand::Remove(_), one) => format!("Removed {}\n", s(one, "repo")),
+            (_, one) => format!("{}{}", render(one), render_check(&one["check"])),
+        }
+    };
+    let _ = env.out.write_all(text.as_bytes());
+    Ok(answer)
+}
+
+async fn post(client: &OwnerClient, verb: &str, repo: &str) -> Result<Value, ClientError> {
+    client
+        .post(
+            &format!("/v1/admin/sources/{verb}"),
+            &json!({ "repo": repo }),
+        )
+        .await
+}
+
+fn s(v: &Value, k: &str) -> String {
+    v[k].as_str().unwrap_or_default().to_string()
+}
+
+fn short(commit: &str) -> &str {
+    commit.get(..12).unwrap_or(commit)
+}
+
+/// `owner/repo@ref[:path]`.
+fn spec(v: &Value) -> String {
+    let path = s(v, "path");
+    format!(
+        "{}@{}{}",
+        s(v, "repo"),
+        s(v, "ref"),
+        if path.is_empty() {
+            String::new()
+        } else {
+            format!(":{path}")
+        }
+    )
+}
+
+/// One source on one line.
+pub fn render(v: &Value) -> String {
+    let applies = match &v["applies_to"] {
+        Value::Array(keys) => keys
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(", "),
+        other => other.as_str().unwrap_or_default().to_string(),
+    };
+    format!(
+        "{}  mode {}  policy {}  commit {}  applies to {}\n",
+        spec(v),
+        s(v, "mode"),
+        s(v, "policy"),
+        short(&s(v, "revision")),
+        applies,
+    )
+}
+
+/// What a read found: its commit, one line per skill and per dropped part, and whether the
+/// owner must approve an install.
+pub fn render_check(c: &Value) -> String {
+    let mut out = format!("{} at commit {}\n", spec(c), short(&s(c, "commit")));
+    let skills = c["skills"].as_array().cloned().unwrap_or_default();
+    if skills.is_empty() {
+        out.push_str("  no skills\n");
+    }
+    for skill in skills {
+        let _ = writeln!(out, "  skill {}  {}", s(&skill, "name"), s(&skill, "path"));
+    }
+    for d in c["dropped"].as_array().cloned().unwrap_or_default() {
+        let _ = writeln!(out, "  dropped {}: {}", s(&d, "path"), s(&d, "reason"));
+    }
+    if c["requires_install_approval"].as_bool() == Some(true) {
+        out.push_str("  runs code: the owner approves its install in Needs you\n");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_a_source_and_its_check() {
+        let source = json!({
+            "repo": "acme/skills", "ref": "main", "path": "plugins/a", "mode": "auto",
+            "policy": "review", "revision": "0123456789abcdef0123456789abcdef01234567",
+            "applies_to": ["github.com/acme/web", "github.com/acme/api"],
+        });
+        assert_eq!(
+            render(&source),
+            "acme/skills@main:plugins/a  mode auto  policy review  commit 0123456789ab  applies to github.com/acme/web, github.com/acme/api\n"
+        );
+        let check = json!({
+            "repo": "acme/skills", "ref": "main", "path": "", "commit": "abc",
+            "skills": [{"name": "review", "path": "skills/review/SKILL.md"}],
+            "dropped": [{"path": "hooks/hooks.json", "reason": "runs code"}],
+            "requires_install_approval": true,
+        });
+        assert_eq!(
+            render_check(&check),
+            "acme/skills@main at commit abc\n  skill review  skills/review/SKILL.md\n  dropped hooks/hooks.json: runs code\n  runs code: the owner approves its install in Needs you\n"
+        );
+    }
+}

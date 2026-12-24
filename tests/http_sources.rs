@@ -1,0 +1,210 @@
+//! `/v1/admin/sources*`: owner-only, validate saves nothing, add maps project keys to ids and
+//! queues the install decision, refresh follows the ref, remove unsubscribes.
+
+use crate::common;
+
+use std::sync::Arc;
+
+use axle::clock::SystemClock;
+use axle::config::ServerConfig;
+use axle::http::{AppState, router};
+use axle::store::Store;
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use common::github_stub::{GithubStub, StubResponse};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+const SECRET: &str = "test-secret-0123456789";
+const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+struct App {
+    store: Arc<dyn Store>,
+    stub: GithubStub,
+    router: axum::Router,
+    _file: common::TempDb,
+}
+
+async fn app() -> App {
+    let (store, file) = common::sqlite_store().await;
+    let stub = GithubStub::start().await;
+    let url = stub.url.clone();
+    let config = ServerConfig::from_lookup(move |k| match k {
+        "DATABASE_URL" => Some("sqlite::memory:".into()),
+        "AXL_ADMIN_SECRET" => Some(SECRET.into()),
+        "AXL_GITHUB_API_URL" => Some(url.clone()),
+        _ => None,
+    })
+    .unwrap();
+    store
+        .upsert_project(
+            "github.com/acme/web",
+            "acme/web",
+            time::OffsetDateTime::now_utc(),
+        )
+        .await
+        .unwrap();
+    let state = AppState::new(store.clone(), Arc::new(SystemClock), config);
+    App {
+        store,
+        stub,
+        router: router(state),
+        _file: file,
+    }
+}
+
+impl App {
+    async fn call(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        owner: bool,
+    ) -> (StatusCode, Value) {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json");
+        if owner {
+            req = req.header("x-axl-admin-secret", SECRET);
+        }
+        let body = body.map_or_else(Body::empty, |b| Body::from(b.to_string()));
+        let res = self
+            .router
+            .clone()
+            .oneshot(req.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+}
+
+#[tokio::test]
+async fn only_the_owner_reaches_the_routes() {
+    let a = app().await;
+    let (status, _) = a.call("GET", "/v1/admin/sources", None, false).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn validate_reads_the_layout_and_saves_nothing() {
+    let a = app().await;
+    a.stub.skills_repo("acme/skills", A);
+    let (status, v) = a
+        .call(
+            "POST",
+            "/v1/admin/sources/validate",
+            Some(json!({"repo": "acme/skills"})),
+            true,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["ref"], "main");
+    assert_eq!(v["commit"], A);
+    assert_eq!(v["skills"][0]["name"], "review");
+    assert_eq!(v["requires_install_approval"], true);
+    assert!(a.store.list_sources().await.unwrap().is_empty());
+
+    let (status, v) = a
+        .call(
+            "POST",
+            "/v1/admin/sources/validate",
+            Some(json!({"repo": "not a repo"})),
+            true,
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+}
+
+#[tokio::test]
+async fn add_refresh_and_remove_a_project_source() {
+    let a = app().await;
+    a.stub.skills_repo("acme/skills", A);
+    let (status, v) = a
+        .call(
+            "POST",
+            "/v1/admin/sources",
+            Some(json!({"repo": "acme/skills", "mode": "serve", "applies_to": ["github.com/nope/x"]})),
+            true,
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+
+    let (status, v) = a
+        .call(
+            "POST",
+            "/v1/admin/sources",
+            Some(json!({"repo": "acme/skills", "mode": "serve", "applies_to": ["github.com/acme/web"]})),
+            true,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["applies_to"], json!(["github.com/acme/web"]));
+    assert_eq!(v["mode"], "serve");
+    assert_eq!(v["policy"], "review");
+    assert_eq!(v["revision"], A);
+    // The store keeps the project's id; the hook needs the owner's install decision.
+    let project = a
+        .store
+        .get_project_by_key("github.com/acme/web")
+        .await
+        .unwrap()
+        .unwrap();
+    let stored = a.store.list_sources().await.unwrap();
+    assert_eq!(stored[0].applies_to, json!([project.id.to_string()]));
+    let pending = a.store.open_pending_changes().await.unwrap();
+    assert!(pending.iter().any(|c| c.kind == "source_install"));
+
+    let (status, list) = a.call("GET", "/v1/admin/sources", None, true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list.as_array().unwrap().len(), 1);
+
+    // The branch moved: refresh follows it.
+    a.stub.get(
+        "/repos/acme/skills/commits?per_page=1&sha=main",
+        vec![StubResponse::ok(json!([{ "sha": B }]))],
+    );
+    a.stub.get(
+        &format!("/repos/acme/skills/git/trees/{B}?recursive=1"),
+        vec![StubResponse::ok(json!({"truncated": false, "tree": []}))],
+    );
+    let (status, v) = a
+        .call(
+            "POST",
+            "/v1/admin/sources/refresh",
+            Some(json!({"repo": "ACME/skills"})),
+            true,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["revision"], B);
+    assert_eq!(v["ref"], "main");
+    assert_eq!(v["mode"], "serve");
+
+    let (status, _) = a
+        .call(
+            "POST",
+            "/v1/admin/sources/remove",
+            Some(json!({"repo": "acme/skills"})),
+            true,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(a.store.list_sources().await.unwrap().is_empty());
+    let (status, _) = a
+        .call(
+            "POST",
+            "/v1/admin/sources/remove",
+            Some(json!({"repo": "acme/skills"})),
+            true,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

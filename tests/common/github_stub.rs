@@ -259,6 +259,45 @@ impl GithubStub {
         self.on("GET", path_and_query, responses);
     }
 
+    /// `owner/name` as an agent context source: default branch `main` at `commit`, holding a
+    /// `review` skill and a plugin hook (code that needs the owner's install approval).
+    pub fn skills_repo(&self, repo: &str, commit: &str) {
+        use base64::Engine;
+        let skill = b"---\nname: review\ndescription: Review code\n---\nReview carefully.";
+        let hook = b"{}";
+        let file = |bytes: &[u8]| {
+            StubResponse::ok(serde_json::json!({
+                "sha": "blob", "encoding": "base64", "size": bytes.len(),
+                "content": base64::engine::general_purpose::STANDARD.encode(bytes),
+            }))
+        };
+        self.get(
+            &format!("/repos/{repo}"),
+            vec![StubResponse::ok(
+                serde_json::json!({"id": 1, "full_name": repo, "default_branch": "main"}),
+            )],
+        );
+        self.get(
+            &format!("/repos/{repo}/commits?per_page=1&sha=main"),
+            vec![StubResponse::ok(serde_json::json!([{ "sha": commit }]))],
+        );
+        self.get(
+            &format!("/repos/{repo}/git/trees/{commit}?recursive=1"),
+            vec![StubResponse::ok(serde_json::json!({"truncated": false, "tree": [
+                {"path": "skills/review/SKILL.md", "type": "blob", "sha": "b1", "size": skill.len()},
+                {"path": "hooks/hooks.json", "type": "blob", "sha": "b2", "size": hook.len()},
+            ]}))],
+        );
+        self.get(
+            &format!("/repos/{repo}/contents/skills/review/SKILL.md?ref={commit}"),
+            vec![file(skill)],
+        );
+        self.get(
+            &format!("/repos/{repo}/contents/hooks/hooks.json?ref={commit}"),
+            vec![file(hook)],
+        );
+    }
+
     pub fn requests(&self) -> Vec<RecordedRequest> {
         self.requests.lock().unwrap().clone()
     }
