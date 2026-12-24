@@ -123,8 +123,11 @@ body, prompt, agent or session. Events are hints: on one, re-read what it names.
   then the live ones, with none repeated or skipped between the two.
 - **Reset.** When the outbox no longer holds that id (it keeps
   `AXL_OUTBOX_RETENTION_DAYS`, 30 days by default) or it is not one this stream sent, the
-  stream sends one `event: reset` (data `{}`), then live events from now. Re-read everything
-  you show; the ids after it are new to you.
+  stream sends one `event: reset` (data `{}`, `id:` the newest event), then live events
+  from there. Re-read everything you show; the ids after it are new to you.
+- **Limit.** On PostgreSQL, an event that commits after a higher id you already read, while
+  you were disconnected, is not replayed (the resume sends nothing twice). Events are
+  hints, so the next re-read of what you show picks its change up.
 - **Liveness.** Every 30 seconds the stream checks its token again and ends when it was
   revoked or lost the scope's grant; the reconnect is then a 401. A server shutting down
   ends it too. Comments (`:`) keep the connection open.

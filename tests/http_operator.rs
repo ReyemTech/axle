@@ -1262,8 +1262,9 @@ async fn next_frame(frames: &mut Frames) -> Option<Frame> {
             for line in raw.lines() {
                 if let Some(v) = line.strip_prefix("event: ") {
                     name = Some(v.to_string());
-                } else if let Some(v) = line.strip_prefix("id: ") {
-                    id = Some(v.parse().unwrap());
+                } else if let Some(v) = line.strip_prefix("id:") {
+                    // An empty id clears the client's.
+                    id = v.trim().parse().ok();
                 } else if let Some(v) = line.strip_prefix("data: ") {
                     data = Some(serde_json::from_str(v).unwrap());
                 }
@@ -1372,6 +1373,9 @@ async fn a_pruned_event_id_gets_one_reset_then_live() {
         let (_, mut frames) = app.events(&device, Some(&last)).await;
         let reset = next_frame(&mut frames).await.expect("a reset");
         assert_eq!(reset.name.as_deref(), Some("reset"), "{reset:?}");
+        let newest = app.state.store.outbox_high_watermark().await.unwrap();
+        // A reconnect resumes from it; none while the outbox is empty.
+        assert_eq!(reset.id, (newest > 0).then_some(newest));
         let task = app.task_changed(infra).await;
         let live = next_frame(&mut frames).await.expect("then live");
         assert!(

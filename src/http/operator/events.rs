@@ -9,8 +9,10 @@
 //! the stream's start position is read, so nothing committed in between is missed.
 //!
 //! With `Last-Event-ID: N` the stream starts after N when the outbox still holds N;
-//! otherwise (pruned, or never one of this scope's ids) it sends one `reset` event and
-//! starts at the newest row. Every `operator_stream_recheck` (30 s) it verifies its token
+//! otherwise (pruned, or never one of this scope's ids) it sends one `reset` event, whose
+//! `id:` is the newest row, and starts there. On Postgres a row that commits after a
+//! higher one the client already had, while it was away, is not replayed: the resume is
+//! exactly-once, and catching it would resend the rows before `Last-Event-ID`. Every `operator_stream_recheck` (30 s) it verifies its token
 //! again and ends when the token is revoked or lost the scope's grant.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -77,7 +79,14 @@ pub(super) async fn events(
     };
     let mut pending = VecDeque::new();
     if reset {
-        pending.push_back(SseEvent::default().event(RESET).data("{}"));
+        // The newest row's id (none on an empty outbox, which clears it), so a client that
+        // reconnects before the next event resumes from here instead of resetting again.
+        let id = if cursor > 0 {
+            cursor.to_string()
+        } else {
+            String::new()
+        };
+        pending.push_back(SseEvent::default().event(RESET).id(id).data("{}"));
     }
     let tail = Tail {
         state: state.clone(),
