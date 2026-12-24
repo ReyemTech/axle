@@ -207,6 +207,18 @@
         },
         "migrateUrlKey": {
           "type": "string"
+        },
+        "poolSize": {
+          "type": ["integer", "null"],
+          "minimum": 1
+        },
+        "minConnections": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "idleTimeoutSeconds": {
+          "type": ["integer", "null"],
+          "minimum": 1
         }
       },
       "if": {
@@ -225,6 +237,16 @@
             "type": "string",
             "minLength": 1
           }
+        }
+      }
+    },
+    "server": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "workerThreads": {
+          "type": ["integer", "null"],
+          "minimum": 1
         }
       }
     },

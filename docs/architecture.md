@@ -669,8 +669,10 @@ Requirements for more than one replica:
   backend session across queries, which transaction pooling does not give.
 - **Synchronised clocks** (NTP): the leader heartbeat compares replica clocks.
 - **Connections:** each replica opens `AXL_DB_POOL_SIZE` plus the leader connection, the
-  relay's listener and up to 6 cluster-lock connections
+  relay's listener and up to 8 cluster-lock connections
   ([configuration](configuration.md#database_url)); count them toward `max_connections`.
+  [Threads, pool and replicas](configuration.md#threads-pool-and-replicas) covers sizing
+  the pool and runtime threads, and why to add replicas rather than processes per pod.
 - **Long-lived streams:** `/v1/events` and `/ui/live` are SSE streams that a client keeps
   open; the proxy in front must not buffer them and must allow hour-long idle reads (the
   chart sets this for ingress-nginx). Any replica serves any request: no sticky sessions.

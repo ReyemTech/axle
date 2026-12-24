@@ -910,6 +910,8 @@ async fn pool_size_reports_the_pools_maximum() {
     let idle = sample(&body, "axl_db_pool_connections{state=\"idle\"}").unwrap();
     let in_use = sample(&body, "axl_db_pool_connections{state=\"in_use\"}").unwrap();
     assert!(size >= 1.0 && idle + in_use <= size, "{body}");
+    let threads = sample(&body, "axl_runtime_worker_threads").expect("axl_runtime_worker_threads");
+    assert!(threads >= 1.0, "{body}");
 }
 
 #[tokio::test]

@@ -230,6 +230,24 @@ expect "$(env_val AXL_PUBLIC_URL --set ingress.enabled=true --set 'ingress.hosts
 expect "$(has_env AXL_PUBLIC_URL --set ingress.enabled=true --set 'ingress.hosts[0].paths[0].path=/')" 0 \
   "no AXL_PUBLIC_URL when no ingress entry has a host"
 
+# Threads and pool: nothing renders unless set (0 is a valid minimum), on web and worker pods
+for v in AXL_WORKER_THREADS AXL_DB_POOL_SIZE AXL_DB_MIN_CONNECTIONS AXL_DB_IDLE_TIMEOUT_SECS; do
+  expect "$(has_env $v)" 0 "no $v by default"
+done
+C=(--set server.workerThreads=4 --set database.poolSize=20 --set database.minConnections=0 \
+  --set database.idleTimeoutSeconds=120)
+expect "$(env_val AXL_WORKER_THREADS "${C[@]}")" 4 "server.workerThreads"
+expect "$(env_val AXL_DB_POOL_SIZE "${C[@]}")" 20 "database.poolSize"
+expect "$(env_val AXL_DB_MIN_CONNECTIONS "${C[@]}")" 0 "database.minConnections=0 renders"
+expect "$(env_val AXL_DB_IDLE_TIMEOUT_SECS "${C[@]}")" 120 "database.idleTimeoutSeconds"
+expect "$(render -f "$CHART/ci/postgres-values.yaml" --set worker.enabled=true "${C[@]}" | \
+  yq 'select(.kind == "Deployment" and (.metadata.name | test("-worker$"))) | .spec.template.spec.containers[0].env[] | select(.name == "AXL_DB_POOL_SIZE") | .value')" 20 \
+  "worker pods get database.poolSize"
+expect "$(has_env AXL_DB_POOL_SIZE --set database.poolSize=20 \
+  --set 'extraEnv[0].name=AXL_DB_POOL_SIZE' --set 'extraEnv[0].value=5')" 1 "extraEnv AXL_DB_POOL_SIZE: exactly one entry"
+render --set server.workerThreads=0 >/dev/null 2>&1 && fail "server.workerThreads=0 passes the schema"
+render --set database.poolSize=lots >/dev/null 2>&1 && fail "a non-number database.poolSize passes the schema"
+
 # extraEnv overrides chart-rendered env without duplicate entries
 expect "$(has_env AXL_TRUSTED_PROXY_HEADER --set ingress.enabled=true \
   --set 'extraEnv[0].name=AXL_TRUSTED_PROXY_HEADER' --set 'extraEnv[0].value=X-Real-IP')" 1 \

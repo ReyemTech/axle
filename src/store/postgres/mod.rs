@@ -135,9 +135,7 @@ impl PostgresStore {
         urls: &crate::config::PgUrls,
         options: super::DatabasePoolOptions,
     ) -> StoreResult<Self> {
-        let runtime = pg_pool_options(options.max_connections)
-            .connect(&urls.url)
-            .await?;
+        let runtime = pg_pool_options(&options).connect(&urls.url).await?;
         let Some(migrate_url) = &urls.migrate_url else {
             return Self::from_pool(runtime).await;
         };
@@ -218,12 +216,8 @@ async fn migrate(pool: &PgPool, grant: Option<&str>) -> StoreResult<()> {
     run
 }
 
-fn pg_pool_options(max_connections: Option<u32>) -> PgPoolOptions {
-    if let Some(max_connections) = max_connections {
-        PgPoolOptions::new().max_connections(max_connections)
-    } else {
-        PgPoolOptions::new()
-    }
+fn pg_pool_options(options: &super::DatabasePoolOptions) -> PgPoolOptions {
+    options.apply(PgPoolOptions::new())
 }
 
 #[async_trait]
@@ -3475,10 +3469,28 @@ impl Store for PostgresStore {
 #[cfg(test)]
 mod pool_options_tests {
     use super::pg_pool_options;
+    use crate::store::DatabasePoolOptions;
 
     #[test]
     fn postgres_pool_size_preserves_default_and_accepts_override() {
-        assert_eq!(pg_pool_options(None).get_max_connections(), 10);
-        assert_eq!(pg_pool_options(Some(6)).get_max_connections(), 6);
+        let default = pg_pool_options(&DatabasePoolOptions::default());
+        assert_eq!(default.get_max_connections(), 10);
+        assert_eq!(default.get_min_connections(), 0);
+        assert_eq!(
+            default.get_idle_timeout(),
+            Some(std::time::Duration::from_secs(600))
+        );
+        let tuned = pg_pool_options(&DatabasePoolOptions {
+            max_connections: Some(6),
+            min_connections: Some(2),
+            idle_timeout_secs: Some(45),
+            ..DatabasePoolOptions::default()
+        });
+        assert_eq!(tuned.get_max_connections(), 6);
+        assert_eq!(tuned.get_min_connections(), 2);
+        assert_eq!(
+            tuned.get_idle_timeout(),
+            Some(std::time::Duration::from_secs(45))
+        );
     }
 }

@@ -41,6 +41,20 @@ An `extraEnv` entry named `AXL_PUBLIC_URL`, `AXL_TRUSTED_PROXY_HEADER` or `AXL_G
 
 See [a separate worker](../../../docs/deploy/kubernetes.md#a-separate-worker).
 
+## Threads and database pool (`server`, `database`)
+
+Each value is unset (`null`) by default and renders its env var on the web and worker pods
+only when set; an `extraEnv` entry of the same name wins.
+
+| Value | Env | Meaning |
+|---|---|---|
+| `server.workerThreads` | `AXL_WORKER_THREADS` | Async runtime threads per process (default one per core the container sees). |
+| `database.poolSize` | `AXL_DB_POOL_SIZE` | Most connections per pod (default 10). On Postgres keep replicas × (poolSize + about 10) under `max_connections`. |
+| `database.minConnections` | `AXL_DB_MIN_CONNECTIONS` | Connections each pod keeps open (default 0), at most `poolSize`. |
+| `database.idleTimeoutSeconds` | `AXL_DB_IDLE_TIMEOUT_SECS` | Seconds before an idle connection above the minimum closes (default 600). |
+
+See [threads, pool and replicas](../../../docs/configuration.md#threads-pool-and-replicas).
+
 ## Migrations and probes (`migrations`, `probes`)
 
 | Value | Default | Meaning |
