@@ -439,10 +439,9 @@ async fn ack_own_mail(
         sqlx::query(concat!(
             "INSERT INTO message_recipients
                  (message_id, recipient_agent_id, delivered_at, read_at, acked_at)
-             SELECT m.id, $1::uuid, $3, $3, $3 FROM messages m
-              WHERE m.from_agent_id = $2 AND ",
+             SELECT m.id, $1::uuid, $3, $3, $3 FROM ",
             pending_messages!(),
-            " ON CONFLICT ON CONSTRAINT message_recipients_unique DO NOTHING"
+            " AND m.from_agent_id = $2 ON CONFLICT ON CONSTRAINT message_recipients_unique DO NOTHING"
         ))
         .bind(target)
         .bind(sender)
