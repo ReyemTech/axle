@@ -340,6 +340,54 @@ pub async fn approve_plan(
     )
 }
 
+#[derive(Deserialize)]
+pub struct SourceDecisionForm {
+    pub back: String,
+}
+
+pub async fn approve_source_install(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Form(form): Form<SourceDecisionForm>,
+) -> UiResult<Response> {
+    decide_source_install(state, id, form.back, "approved").await
+}
+
+pub async fn reject_source_install(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Form(form): Form<SourceDecisionForm>,
+) -> UiResult<Response> {
+    decide_source_install(state, id, form.back, "rejected").await
+}
+
+async fn decide_source_install(
+    state: AppState,
+    id: String,
+    back: String,
+    decision: &'static str,
+) -> UiResult<Response> {
+    let id = uuid::Uuid::parse_str(&id)
+        .map_err(|_| UiError::Invalid("invalid source approval id".into()))?;
+    let change = state
+        .store
+        .open_pending_changes()
+        .await?
+        .into_iter()
+        .find(|x| x.id == id && x.kind == "source_install")
+        .ok_or_else(|| UiError::Invalid("source approval is no longer open".into()))?;
+    state
+        .store
+        .decide_pending_change(change.id, decision, "owner", state.clock.now())
+        .await?;
+    let target = if back.starts_with("/ui/") {
+        back
+    } else {
+        "/ui/#needs-you".into()
+    };
+    Ok(see_other(&target))
+}
+
 /// The human asks for changes to the submitted plan (a note is required).
 pub async fn request_plan_changes(
     State(state): State<AppState>,

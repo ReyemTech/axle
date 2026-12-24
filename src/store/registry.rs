@@ -3,6 +3,39 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
+pub struct AgentSourceWrite {
+    pub id: Uuid,
+    pub repo: String,
+    pub path: String,
+    pub reference: String,
+    pub revision: String,
+    pub policy: String,
+    pub mode: String,
+    pub applies_to: serde_json::Value,
+    pub audience: serde_json::Value,
+    pub live_commit: Option<String>,
+    pub seen_commit: Option<String>,
+    pub now: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentSource {
+    pub id: Uuid,
+    pub repo: String,
+    pub path: String,
+    pub reference: String,
+    pub revision: String,
+    pub policy: String,
+    pub mode: String,
+    pub applies_to: serde_json::Value,
+    pub audience: serde_json::Value,
+    pub live_commit: Option<String>,
+    pub seen_commit: Option<String>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone)]
 pub struct ConfigSnapshotWrite {
     pub id: Uuid,
     pub project_id: Option<Uuid>,

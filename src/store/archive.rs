@@ -675,6 +675,12 @@ pub const TABLES: &[TableSpec] = &[
         ),
     },
     TableSpec {
+        name: "sources",
+        decision: Decision::Skipped(
+            "agent context sources must be re-subscribed on the target server",
+        ),
+    },
+    TableSpec {
         name: "review_jobs",
         decision: Decision::Skipped(
             "queued and leased local reviews; the poller queues a job again for any head \

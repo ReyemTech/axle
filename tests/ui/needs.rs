@@ -6,6 +6,7 @@ use super::*;
 use axle::clock::Clock;
 use axle::domain::{Message, MessageId, MessageKind, PrState, TaskEvent, TaskEventKind};
 use axle::settings::SettingScope;
+use axle::store::PendingChangeWrite;
 use axle::store::{ActionMode, ActionOutcome, DecisionKind, EngineActionWrite, PrKey, PrSnapshot};
 
 /// A claimed, human-created task in `by`'s project with GitHub PR #12 linked.
@@ -1903,6 +1904,106 @@ async fn the_needs_page_shows_full_cards_by_kind_and_returns_to_itself() {
     assert_eq!(sent.location.as_deref(), Some("/ui/needs"));
     let page = app.get("/ui/needs", Some(&cookie)).await;
     assert!(select_texts(&page, "#needs-you .need-card[data-need=plan]").is_empty());
+}
+
+#[tokio::test]
+async fn source_install_pending_change_appears_and_can_be_approved_from_needs_you() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let id = uuid::Uuid::now_v7();
+    app.state
+        .store
+        .create_pending_change(&PendingChangeWrite {
+            id,
+            kind: "source_install".into(),
+            subject: "acme/skills @ 0123456789abcdef0123456789abcdef01234567".into(),
+            from_value: None,
+            to_value: Some(serde_json::json!({
+                "warning": "Review executable plugin parts before approving.",
+                "skills": [{"name": "review", "body": "Read the code."}],
+                "external": [{
+                    "repo": "acme/hooks",
+                    "path": "plugin",
+                    "reference": "v1",
+                    "resolved_sha": "0123456789abcdef0123456789abcdef01234567"
+                }],
+                "dropped": []
+            })),
+            snapshot_id: None,
+            created_at: app.clock.now(),
+        })
+        .await
+        .unwrap();
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains("Approve plugin install"));
+    assert!(page.body.contains("acme/skills"));
+    assert!(page.body.contains("acme/hooks"));
+    assert!(
+        page.body
+            .contains("0123456789abcdef0123456789abcdef01234567")
+    );
+    assert!(page.body.contains("executable plugin parts"));
+    let csrf = csrf_for(&app, &cookie).await;
+    let response = app
+        .post_form(
+            &format!("/ui/sources/pending/{id}/approve"),
+            Some(&cookie),
+            &form(&csrf, &[("back", "/ui/needs")]),
+        )
+        .await;
+    assert_eq!(response.location.as_deref(), Some("/ui/needs"));
+    assert_eq!(
+        app.state.store.open_pending_changes().await.unwrap().len(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn source_install_cards_can_be_dismissed_and_restored() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let id = uuid::Uuid::now_v7();
+    app.state
+        .store
+        .create_pending_change(&PendingChangeWrite {
+            id,
+            kind: "source_install".into(),
+            subject: "acme/skills @ 0123456789abcdef0123456789abcdef01234567".into(),
+            from_value: None,
+            to_value: Some(serde_json::json!({"skills": []})),
+            snapshot_id: None,
+            created_at: app.clock.now(),
+        })
+        .await
+        .unwrap();
+
+    let card = hide_fields(&app, &cookie, "source-install").await;
+    assert_eq!(card.0, format!("source_install:{id}"));
+    let dismissed = hide(&app, &cookie, &card, "dismiss").await;
+    assert_eq!(
+        dismissed.status,
+        StatusCode::SEE_OTHER,
+        "{}",
+        dismissed.body
+    );
+    assert!(
+        select_texts(
+            &app.get("/ui/needs", Some(&cookie)).await,
+            ".need-card[data-need=source-install] .card-title"
+        )
+        .is_empty()
+    );
+
+    let restored = unhide(&app, &cookie, &card.0).await;
+    assert_eq!(restored.status, StatusCode::SEE_OTHER, "{}", restored.body);
+    assert_eq!(
+        select_texts(
+            &app.get("/ui/needs", Some(&cookie)).await,
+            ".need-card[data-need=source-install] .card-title"
+        ),
+        ["acme/skills @ 0123456789abcdef0123456789abcdef01234567"]
+    );
 }
 
 #[tokio::test]

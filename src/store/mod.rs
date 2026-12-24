@@ -134,6 +134,8 @@ use crate::settings::{SettingEvent, SettingScope, StoredSetting};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
+    #[error("invalid source configuration: {0}")]
+    Invalid(String),
     #[error("{0} not found")]
     NotFound(&'static str),
     #[error("database error: {0}")]
@@ -3065,6 +3067,11 @@ pub trait Store: Send + Sync {
         &self,
         change: &PendingChangeWrite,
     ) -> StoreResult<PendingChange>;
+    async fn find_pending_change(
+        &self,
+        kind: &str,
+        subject: &str,
+    ) -> StoreResult<Option<PendingChange>>;
     async fn decide_pending_change(
         &self,
         id: uuid::Uuid,
@@ -3155,6 +3162,9 @@ pub trait Store: Send + Sync {
         error: Option<&str>,
         now: OffsetDateTime,
     ) -> StoreResult<bool>;
+    async fn put_source(&self, source: &AgentSourceWrite) -> StoreResult<AgentSource>;
+    async fn list_sources(&self) -> StoreResult<Vec<AgentSource>>;
+    async fn remove_source(&self, id: uuid::Uuid) -> StoreResult<()>;
     async fn put_extension_approval(&self, approval: &ExtensionApprovalWrite) -> StoreResult<()>;
     async fn extension_approvals(
         &self,

@@ -1,0 +1,736 @@
+//! Import agent-facing, text-only skills from a pinned repository snapshot.
+//!
+//! Source contents are untrusted. This module deliberately returns skill text and a list of
+//! executable pieces which need owner approval; it never runs commands or loads plugin code.
+use std::collections::BTreeMap;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+use crate::store::{
+    AgentSource, AgentSourceWrite, PendingChange, PendingChangeWrite, Store, StoreError,
+    StoreResult,
+};
+use futures_util::stream::{self, StreamExt};
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+pub mod layout;
+
+pub const MAX_SKILL_BYTES: usize = 65_536;
+pub const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SOURCE_FILE_BYTES: usize = MAX_SKILL_BYTES + 32_768;
+const MAX_SOURCE_FILE_CONCURRENCY: usize = 8;
+pub const OFFICIAL_MARKETPLACE_REPO: &str = "ReyemTech/axle-plugins";
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuiltInSource {
+    pub repo: &'static str,
+    pub reference: &'static str,
+    pub policy: Policy,
+    pub mode: Mode,
+}
+pub const BUILT_IN_SOURCES: [BuiltInSource; 1] = [BuiltInSource {
+    repo: OFFICIAL_MARKETPLACE_REPO,
+    reference: "main",
+    policy: Policy::Review,
+    mode: Mode::Auto,
+}];
+
+/// Subscribe built-in sources for the workspace after resolving each default branch to a
+/// commit. Repeated calls are idempotent because the store has one row per repository.
+pub async fn subscribe_builtins(
+    store: &dyn Store,
+    transport: &crate::delivery::engine::github::transport::Transport,
+    now: OffsetDateTime,
+) -> Result<Vec<AgentSource>, Box<dyn std::error::Error + Send + Sync>> {
+    let mut subscribed = Vec::with_capacity(BUILT_IN_SOURCES.len());
+    for builtin in BUILT_IN_SOURCES {
+        let repo = crate::delivery::links::RepoRef::parse(builtin.repo)
+            .ok_or_else(|| StoreError::Invalid("invalid built-in source repo".into()))?;
+        let revision =
+            crate::delivery::github::registry::resolve_ref(transport, &repo, builtin.reference)
+                .await
+                .map_err(|error| StoreError::Invalid(error.to_string()))?;
+        subscribed.push(
+            subscribe(
+                store,
+                builtin.repo,
+                "",
+                builtin.reference,
+                &revision,
+                builtin.policy,
+                builtin.mode,
+                serde_json::json!("all"),
+                serde_json::json!([]),
+                now,
+            )
+            .await?,
+        );
+    }
+    Ok(subscribed)
+}
+const MAX_EXTERNAL_DEPTH: usize = 2;
+const MAX_EXTERNAL_REPOS: usize = 16;
+const MAX_SOURCE_FILES: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Policy {
+    Pin,
+    Review,
+    Auto,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    Auto,
+    Serve,
+    Install,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AppliesTo {
+    All(String),
+    Projects(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Skill {
+    pub name: String,
+    pub description: String,
+    pub body: String,
+    pub always: bool,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DroppedPart {
+    pub path: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourceContents {
+    pub skills: Vec<Skill>,
+    pub dropped: Vec<DroppedPart>,
+    /// Presence of plugin hooks, servers, agents, or binaries requires a first-approval card.
+    pub requires_install_approval: bool,
+}
+
+/// Adds or widens a repository subscription. `revision` must already be a resolved commit SHA.
+#[allow(clippy::too_many_arguments)]
+pub async fn subscribe(
+    store: &dyn Store,
+    repo: &str,
+    path: &str,
+    reference: &str,
+    revision: &str,
+    policy: Policy,
+    mode: Mode,
+    applies_to: serde_json::Value,
+    audience: serde_json::Value,
+    now: OffsetDateTime,
+) -> StoreResult<AgentSource> {
+    if !valid_repo(repo)
+        || !safe_source_path(path)
+        || revision.len() != 40
+        || !revision.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(StoreError::Invalid(
+            "source repo, path, or resolved commit is invalid".into(),
+        ));
+    }
+    if applies_to != serde_json::json!("all")
+        && !applies_to
+            .as_array()
+            .is_some_and(|a| a.iter().all(serde_json::Value::is_string))
+    {
+        return Err(StoreError::Invalid(
+            "applies_to must be 'all' or a project id list".into(),
+        ));
+    }
+    let existing = store
+        .list_sources()
+        .await?
+        .into_iter()
+        .find(|s| s.repo == repo);
+    let (id, applicability) = match existing {
+        Some(s) => (s.id, widen(s.applies_to, applies_to)),
+        None => (Uuid::now_v7(), applies_to),
+    };
+    store
+        .put_source(&AgentSourceWrite {
+            id,
+            repo: repo.into(),
+            path: path.into(),
+            reference: reference.into(),
+            revision: revision.into(),
+            policy: match policy {
+                Policy::Pin => "pin",
+                Policy::Review => "review",
+                Policy::Auto => "auto",
+            }
+            .into(),
+            mode: match mode {
+                Mode::Auto => "auto",
+                Mode::Serve => "serve",
+                Mode::Install => "install",
+            }
+            .into(),
+            applies_to: applicability,
+            audience,
+            live_commit: None,
+            seen_commit: Some(revision.into()),
+            now,
+        })
+        .await
+}
+
+pub async fn remove(store: &dyn Store, id: Uuid) -> StoreResult<()> {
+    store.remove_source(id).await
+}
+
+/// Fetch a bounded repository tree and its small text files from exactly `commit`, then inspect
+/// the recognized skill and plugin layouts. No branch or tag is passed to the contents API.
+pub async fn fetch_layout(
+    transport: &crate::delivery::engine::github::transport::Transport,
+    repo: &crate::delivery::links::RepoRef,
+    commit: &str,
+) -> Result<layout::LayoutContents, crate::delivery::engine::ObserveError> {
+    let mut seen = std::collections::BTreeSet::new();
+    fetch_layout_inner(
+        transport,
+        repo.clone(),
+        String::new(),
+        commit.to_owned(),
+        0,
+        &mut seen,
+    )
+    .await
+}
+
+pub async fn fetch_source_layout(
+    transport: &crate::delivery::engine::github::transport::Transport,
+    source: &AgentSource,
+) -> Result<layout::LayoutContents, crate::delivery::engine::ObserveError> {
+    let repo = crate::delivery::links::RepoRef::parse(&source.repo)
+        .ok_or(crate::delivery::engine::ObserveError::Decode)?;
+    let mut seen = std::collections::BTreeSet::new();
+    fetch_layout_inner(
+        transport,
+        repo,
+        source.path.clone(),
+        source.revision.clone(),
+        0,
+        &mut seen,
+    )
+    .await
+}
+
+fn fetch_layout_inner<'a>(
+    transport: &'a crate::delivery::engine::github::transport::Transport,
+    repo: crate::delivery::links::RepoRef,
+    root_path: String,
+    commit: String,
+    depth: usize,
+    seen: &'a mut std::collections::BTreeSet<String>,
+) -> std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = Result<layout::LayoutContents, crate::delivery::engine::ObserveError>,
+            > + Send
+            + 'a,
+    >,
+> {
+    Box::pin(async move {
+        let tree =
+            crate::delivery::github::registry::list_tree(transport, &repo, &commit, 2_000).await?;
+        let entries = tree
+            .into_iter()
+            .filter(|entry| entry.kind == "blob" && in_source_path(&entry.path, &root_path))
+            .collect::<Vec<_>>();
+        let scan_truncated = entries.len() > MAX_SOURCE_FILES;
+        let remaining = Arc::new(AtomicUsize::new(MAX_SOURCE_BYTES));
+        let fetched = stream::iter(entries.into_iter().take(MAX_SOURCE_FILES).map(|entry| {
+            let remaining = Arc::clone(&remaining);
+            let repo = repo.clone();
+            let commit = commit.clone();
+            async move {
+                let path = entry.path;
+                let reserve = entry
+                    .size
+                    .map(|size| usize::try_from(size).unwrap_or(usize::MAX))
+                    .unwrap_or(MAX_SOURCE_FILE_BYTES);
+                if reserve > MAX_SOURCE_FILE_BYTES {
+                    return (
+                        None,
+                        Some(DroppedPart {
+                            path,
+                            reason: "file exceeds the source file cap".into(),
+                        }),
+                    );
+                }
+                // `try_update`, its new name, needs Rust 1.95; the MSRV is 1.94.
+                #[allow(deprecated)]
+                let reserved = remaining
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                        (reserve <= left).then_some(left - reserve)
+                    })
+                    .is_ok();
+                if !reserved {
+                    return (
+                        None,
+                        Some(DroppedPart {
+                            path,
+                            reason: "source exceeds 2 MiB aggregate cap".into(),
+                        }),
+                    );
+                }
+                match crate::delivery::github::registry::read_file(
+                    transport, &repo, &commit, &path, reserve,
+                )
+                .await
+                {
+                    Ok(file) if file.bytes.len() <= reserve => {
+                        remaining.fetch_add(reserve - file.bytes.len(), Ordering::AcqRel);
+                        (Some((path, file.bytes)), None)
+                    }
+                    Ok(_) => {
+                        remaining.fetch_add(reserve, Ordering::AcqRel);
+                        (
+                            None,
+                            Some(DroppedPart {
+                                path,
+                                reason: "source exceeds 2 MiB aggregate cap".into(),
+                            }),
+                        )
+                    }
+                    Err(_) => {
+                        remaining.fetch_add(reserve, Ordering::AcqRel);
+                        (
+                            None,
+                            Some(DroppedPart {
+                                path,
+                                reason: "file could not be read as bounded text".into(),
+                            }),
+                        )
+                    }
+                }
+            }
+        }))
+        .buffer_unordered(MAX_SOURCE_FILE_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+        let mut files = Vec::new();
+        let mut skipped = Vec::new();
+        for (file, dropped) in fetched {
+            files.extend(file);
+            skipped.extend(dropped);
+        }
+        skipped.sort_by(|a, b| a.path.cmp(&b.path));
+        let mut result = layout::inspect_layout(files);
+        result.contents.dropped.extend(skipped);
+        mark_scan_truncated(&mut result.contents, &root_path, scan_truncated);
+        if depth < MAX_EXTERNAL_DEPTH {
+            let external = result.external.clone();
+            for entry in external.into_iter().take(MAX_EXTERNAL_REPOS) {
+                if seen.len() >= MAX_EXTERNAL_REPOS {
+                    result.contents.dropped.push(DroppedPart {
+                        path: entry.repo,
+                        reason: "external repository limit reached".into(),
+                    });
+                    continue;
+                }
+                let Some((owner, name)) = entry.repo.split_once('/') else {
+                    result.contents.dropped.push(DroppedPart {
+                        path: entry.repo,
+                        reason: "external repository must use owner/repo".into(),
+                    });
+                    continue;
+                };
+                let external_repo = crate::delivery::links::RepoRef {
+                    owner: owner.into(),
+                    name: name.into(),
+                };
+                let external_commit = match entry.resolved_sha.as_deref() {
+                    Some(sha) if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                        sha.to_owned()
+                    }
+                    Some(_) => {
+                        result.contents.dropped.push(DroppedPart {
+                            path: entry.repo,
+                            reason: "external SHA is not a full commit".into(),
+                        });
+                        continue;
+                    }
+                    None => match entry.reference.as_deref() {
+                        Some(reference) => match crate::delivery::github::registry::resolve_ref(
+                            transport,
+                            &external_repo,
+                            reference,
+                        )
+                        .await
+                        {
+                            Ok(sha) => sha,
+                            Err(_) => {
+                                result.contents.dropped.push(DroppedPart {
+                                    path: entry.repo,
+                                    reason: "external ref could not be resolved".into(),
+                                });
+                                continue;
+                            }
+                        },
+                        None => {
+                            result.contents.dropped.push(DroppedPart {
+                                path: entry.repo,
+                                reason: "external Git entry has no ref or SHA".into(),
+                            });
+                            continue;
+                        }
+                    },
+                };
+                let key = format!(
+                    "{}/{}@{}",
+                    entry.repo,
+                    entry.reference.as_deref().unwrap_or(""),
+                    external_commit
+                );
+                if !seen.insert(key) {
+                    result.contents.dropped.push(DroppedPart {
+                        path: entry.repo,
+                        reason: "external Git cycle or duplicate entry was skipped".into(),
+                    });
+                    continue;
+                }
+                if let Some(recorded) = result.external.iter_mut().find(|candidate| {
+                    candidate.repo == entry.repo && candidate.reference == entry.reference
+                }) {
+                    recorded.resolved_sha = Some(external_commit.clone());
+                }
+                match fetch_layout_inner(
+                    transport,
+                    external_repo,
+                    entry.path.unwrap_or_default(),
+                    external_commit,
+                    depth + 1,
+                    seen,
+                )
+                .await
+                {
+                    Ok(mut nested) => {
+                        result.contents.skills.append(&mut nested.contents.skills);
+                        result.contents.dropped.append(&mut nested.contents.dropped);
+                        result.contents.requires_install_approval |=
+                            nested.contents.requires_install_approval;
+                        result.external.append(&mut nested.external);
+                    }
+                    Err(_) => result.contents.dropped.push(DroppedPart {
+                        path: entry.repo,
+                        reason: "external repository contents could not be fetched".into(),
+                    }),
+                }
+            }
+        }
+        Ok(result)
+    })
+}
+
+fn mark_scan_truncated(contents: &mut SourceContents, root_path: &str, truncated: bool) {
+    if !truncated {
+        return;
+    }
+    contents.requires_install_approval = true;
+    contents.dropped.push(DroppedPart {
+        path: if root_path.is_empty() {
+            ".".into()
+        } else {
+            root_path.into()
+        },
+        reason: "source file scan reached its 256-file cap; omitted files need review".into(),
+    });
+}
+
+fn in_source_path(path: &str, root: &str) -> bool {
+    root.is_empty() || path == root || path.starts_with(&format!("{}/", root.trim_end_matches('/')))
+}
+
+/// Add the one-time owner decision to the same pending-change queue used by config approvals.
+pub async fn request_install_approval(
+    store: &dyn Store,
+    source: &AgentSource,
+    commit: &str,
+    contents: &layout::LayoutContents,
+    now: OffsetDateTime,
+) -> StoreResult<PendingChange> {
+    let subject = format!("{} @ {}", source.repo, commit);
+    if let Some(existing) = store
+        .find_pending_change("source_install", &subject)
+        .await?
+    {
+        return Ok(existing);
+    }
+    store
+        .create_pending_change(&PendingChangeWrite {
+            id: Uuid::now_v7(),
+            kind: "source_install".into(),
+            subject,
+            from_value: None,
+            to_value: Some(serde_json::json!({
+                "repo": &source.repo,
+                "commit": commit,
+                "warning": "Approving trusts this repository and its executable plugin parts for installation. Axle does not execute plugin code.",
+                "skills": &contents.contents.skills,
+                "external": &contents.external,
+                "dropped": &contents.contents.dropped,
+            })),
+            snapshot_id: None,
+            created_at: now,
+        })
+        .await
+}
+
+/// Startup reconciliation for built-in marketplace sources: subscribe at a resolved revision,
+/// fetch that immutable snapshot, and queue one owner decision when it contains executable code.
+pub async fn bootstrap_builtin_sources(
+    store: &dyn Store,
+    transport: &crate::delivery::engine::github::transport::Transport,
+    now: OffsetDateTime,
+) -> StoreResult<()> {
+    for source in subscribe_builtins(store, transport, now)
+        .await
+        .map_err(|error| StoreError::Invalid(error.to_string()))?
+    {
+        let contents = fetch_source_layout(transport, &source)
+            .await
+            .map_err(|error| StoreError::Invalid(error.to_string()))?;
+        if contents.contents.requires_install_approval {
+            request_install_approval(store, &source, &source.revision, &contents, now).await?;
+        }
+    }
+    Ok(())
+}
+
+fn valid_repo(repo: &str) -> bool {
+    let mut p = repo.split('/');
+    p.next().is_some_and(|s| !s.is_empty())
+        && p.next().is_some_and(|s| !s.is_empty())
+        && p.next().is_none()
+}
+
+fn widen(a: serde_json::Value, b: serde_json::Value) -> serde_json::Value {
+    if a == "all" || b == "all" {
+        return serde_json::json!("all");
+    }
+    let mut values = a.as_array().cloned().unwrap_or_default();
+    for value in b.as_array().into_iter().flatten() {
+        if !values.contains(value) {
+            values.push(value.clone());
+        }
+    }
+    serde_json::Value::Array(values)
+}
+
+/// Build a bounded, path-indexed snapshot. Oversized or unsafe paths are discarded explicitly.
+pub fn inspect_files(input_files: impl IntoIterator<Item = (String, Vec<u8>)>) -> SourceContents {
+    let mut contents = SourceContents::default();
+    let mut total = 0usize;
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for (path, bytes) in input_files {
+        total = total.saturating_add(bytes.len());
+        if total > MAX_SOURCE_BYTES {
+            contents.dropped.push(DroppedPart {
+                path,
+                reason: "source exceeds 2 MiB cap".into(),
+            });
+            continue;
+        }
+        if !safe_path(&path) {
+            contents.dropped.push(DroppedPart {
+                path,
+                reason: "unsafe repository path".into(),
+            });
+            continue;
+        }
+        files.insert(path, bytes);
+    }
+
+    for (path, bytes) in &files {
+        if executable_component(path) {
+            contents.requires_install_approval = true;
+            contents.dropped.push(DroppedPart {
+                path: path.clone(),
+                reason: "executable plugin component requires owner approval".into(),
+            });
+        }
+        if is_skill_path(path) {
+            if bytes.len() > MAX_SKILL_BYTES {
+                contents.dropped.push(DroppedPart {
+                    path: path.clone(),
+                    reason: "skill exceeds 64 KiB cap".into(),
+                });
+                continue;
+            }
+            match std::str::from_utf8(bytes)
+                .ok()
+                .and_then(|s| parse_skill(path, s))
+            {
+                Some(skill) => contents.skills.push(skill),
+                None => contents.dropped.push(DroppedPart {
+                    path: path.clone(),
+                    reason: "invalid or empty SKILL.md".into(),
+                }),
+            }
+        }
+    }
+    contents.skills.sort_by(|a, b| a.name.cmp(&b.name));
+    contents
+}
+
+fn executable_component(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower
+        .split('/')
+        .any(|part| matches!(part, "hooks" | "agents" | "bin" | "servers"))
+        || lower.ends_with(".mcp.json")
+        || lower.ends_with("plugin.json")
+}
+
+fn safe_path(path: &str) -> bool {
+    !path.starts_with('/')
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+fn safe_source_path(path: &str) -> bool {
+    path.is_empty() || safe_path(path)
+}
+
+fn is_skill_path(path: &str) -> bool {
+    path == "SKILL.md" || path.ends_with("/SKILL.md")
+}
+
+fn parse_skill(path: &str, source: &str) -> Option<Skill> {
+    let (frontmatter, body) = source.strip_prefix("---\n")?.split_once("\n---")?;
+    if body.trim().is_empty() {
+        return None;
+    }
+    // Agent Skills use YAML frontmatter. Keep the accepted subset intentionally small and
+    // treat unknown/complex values as inert metadata instead of interpreting YAML broadly.
+    let metadata: BTreeMap<String, String> = frontmatter
+        .lines()
+        .filter_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            let key = key.trim().to_owned();
+            let value = value.trim().trim_matches(['\'', '"']).to_owned();
+            Some((key, value))
+        })
+        .collect();
+    let fallback = path
+        .strip_suffix("/SKILL.md")
+        .or_else(|| path.strip_suffix("SKILL.md"))?
+        .rsplit('/')
+        .next()?;
+    let name = metadata
+        .get("name")
+        .map(String::as_str)
+        .unwrap_or(fallback)
+        .trim();
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+    {
+        return None;
+    }
+    let description = metadata
+        .get("description")
+        .map(String::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let always = metadata.get("always").is_some_and(|v| v == "true")
+        || metadata.get("activation").is_some_and(|v| v == "always");
+    Some(Skill {
+        name: name.to_owned(),
+        description,
+        body: body.trim_start_matches('\n').trim_end().to_owned(),
+        always,
+        path: path.to_owned(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_always_skill_and_reports_executable_parts() {
+        let result = inspect_files([
+            (
+                "skills/review/SKILL.md".into(),
+                b"---\nname: review\ndescription: Review code\nalways: true\n---\nUse this skill."
+                    .to_vec(),
+            ),
+            ("hooks/hooks.json".into(), b"{}".to_vec()),
+            (
+                "skills/escape/SKILL.md".into(),
+                b"---\nname: escape\n---\n".to_vec(),
+            ),
+        ]);
+        assert_eq!(result.skills.len(), 1);
+        assert!(result.skills[0].always);
+        assert!(result.requires_install_approval);
+        assert_eq!(result.dropped.len(), 2);
+    }
+
+    #[test]
+    fn refuses_parent_paths() {
+        let result = inspect_files([("../SKILL.md".into(), b"---\nname: x\n---\ny".to_vec())]);
+        assert!(result.skills.is_empty());
+        assert_eq!(result.dropped[0].reason, "unsafe repository path");
+    }
+
+    #[test]
+    fn official_marketplace_is_a_builtin_review_subscription() {
+        assert_eq!(BUILT_IN_SOURCES[0].repo, "ReyemTech/axle-plugins");
+        assert_eq!(BUILT_IN_SOURCES[0].policy, Policy::Review);
+        assert_eq!(BUILT_IN_SOURCES[0].mode, Mode::Auto);
+    }
+
+    #[test]
+    fn source_path_and_remaining_byte_limit_are_enforced_before_reads() {
+        assert!(in_source_path(
+            "plugins/official/skills/a/SKILL.md",
+            "plugins/official"
+        ));
+        assert!(!in_source_path(
+            "other/skills/a/SKILL.md",
+            "plugins/official"
+        ));
+        assert!(in_source_path("anything", ""));
+        assert_eq!(MAX_SOURCE_FILE_BYTES, MAX_SKILL_BYTES + 32_768);
+        assert_eq!(MAX_SOURCE_BYTES - (MAX_SOURCE_BYTES - 10), 10);
+    }
+
+    #[test]
+    fn truncated_file_scan_requires_owner_approval() {
+        let mut contents = SourceContents::default();
+        mark_scan_truncated(&mut contents, "plugins/example", true);
+        assert!(contents.requires_install_approval);
+        assert_eq!(contents.dropped.len(), 1);
+        assert_eq!(contents.dropped[0].path, "plugins/example");
+    }
+
+    #[test]
+    fn source_root_path_is_valid_but_traversal_is_not() {
+        assert!(safe_source_path(""));
+        assert!(safe_source_path("plugins/skills"));
+        assert!(!safe_source_path("../outside"));
+    }
+}

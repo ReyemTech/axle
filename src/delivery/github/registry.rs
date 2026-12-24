@@ -225,6 +225,15 @@ pub async fn list_directory(
     Ok(entries)
 }
 
+/// Resolve a branch or tag once to the immutable commit used by subsequent bounded reads.
+pub async fn resolve_ref(
+    transport: &Transport,
+    repo: &RepoRef,
+    reference: &str,
+) -> Result<String, ObserveError> {
+    resolve_commit(transport, repo, Some(reference)).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,6 +270,14 @@ mod tests {
                 if request.contains("if-none-match: \"file-v1\"") {
                     seen.fetch_add(1, Ordering::SeqCst);
                     let _ = socket.write_all(b"HTTP/1.1 304 Not Modified\r\nconnection: close\r\ncontent-length: 0\r\n\r\n").await;
+                } else if path.contains("/commits?per_page=1") {
+                    let body = r#"[{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
                 } else if path.contains("contents/large") {
                     let body =
                         r#"{"sha":"blob","encoding":"base64","content":"YWJjZA==","size":4}"#;
@@ -324,6 +341,10 @@ mod tests {
         assert_eq!(first, second);
         assert_eq!(first.bytes, b"abc");
         assert_eq!(not_modified.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            resolve_ref(&transport, &repo, "v1").await.unwrap(),
+            "a".repeat(40)
+        );
         assert!(
             read_file(&transport, &repo, &commit, "large", 3)
                 .await

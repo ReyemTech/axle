@@ -5,6 +5,69 @@ use sqlx::Row;
 use uuid::Uuid;
 
 impl SqliteStore {
+    pub(super) async fn put_source(&self, x: &AgentSourceWrite) -> StoreResult<AgentSource> {
+        let mut tx = self.db.write().await?;
+        let now = ts::enc(x.now);
+        let row = sqlx::query("INSERT INTO sources(scope_id,id,repo,path,ref,rev,policy,mode,applies_to,audience,live_commit,seen_commit,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14) ON CONFLICT(scope_id,repo) DO UPDATE SET path=excluded.path,ref=excluded.ref,rev=excluded.rev,policy=excluded.policy,mode=excluded.mode,applies_to=CASE WHEN sources.applies_to='\"all\"' OR excluded.applies_to='\"all\"' THEN '\"all\"' ELSE (SELECT json_group_array(value) FROM (SELECT value,MIN(ord) AS ord FROM (SELECT value,CAST(key AS INTEGER) AS ord FROM json_each(sources.applies_to) UNION ALL SELECT value,1000000+CAST(key AS INTEGER) AS ord FROM json_each(excluded.applies_to)) GROUP BY value ORDER BY ord)) END,audience=excluded.audience,seen_commit=excluded.seen_commit,updated_at=excluded.updated_at RETURNING id,created_at,applies_to")
+            .bind(self.db.scope()).bind(x.id.to_string()).bind(&x.repo).bind(&x.path).bind(&x.reference).bind(&x.revision).bind(&x.policy).bind(&x.mode)
+            .bind(x.applies_to.to_string()).bind(x.audience.to_string()).bind(&x.live_commit).bind(&x.seen_commit).bind(&now).bind(&now).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        use sqlx::Row;
+        Ok(AgentSource {
+            id: Uuid::parse_str(&row.try_get::<String, _>("id")?)
+                .map_err(|e| StoreError::Corrupt(e.to_string()))?,
+            repo: x.repo.clone(),
+            path: x.path.clone(),
+            reference: x.reference.clone(),
+            revision: x.revision.clone(),
+            policy: x.policy.clone(),
+            mode: x.mode.clone(),
+            applies_to: serde_json::from_str(&row.try_get::<String, _>("applies_to")?)
+                .map_err(|e| StoreError::Corrupt(e.to_string()))?,
+            audience: x.audience.clone(),
+            live_commit: x.live_commit.clone(),
+            seen_commit: x.seen_commit.clone(),
+            created_at: ts::dec(row.try_get("created_at")?)?,
+            updated_at: x.now,
+        })
+    }
+    pub(super) async fn list_sources(&self) -> StoreResult<Vec<AgentSource>> {
+        use sqlx::Row;
+        let mut conn = self.db.read().await?;
+        let rows = sqlx::query("SELECT id,repo,path,ref,rev,policy,mode,applies_to,audience,live_commit,seen_commit,created_at,updated_at FROM sources WHERE scope_id=?1 ORDER BY repo").bind(self.db.scope()).fetch_all(&mut *conn).await?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(AgentSource {
+                    id: Uuid::parse_str(&r.try_get::<String, _>("id")?)
+                        .map_err(|e| StoreError::Corrupt(e.to_string()))?,
+                    repo: r.try_get::<String, _>("repo")?,
+                    path: r.try_get::<String, _>("path")?,
+                    reference: r.try_get::<String, _>("ref")?,
+                    revision: r.try_get::<String, _>("rev")?,
+                    policy: r.try_get::<String, _>("policy")?,
+                    mode: r.try_get::<String, _>("mode")?,
+                    applies_to: serde_json::from_str(&r.try_get::<String, _>("applies_to")?)
+                        .map_err(|e| StoreError::Corrupt(e.to_string()))?,
+                    audience: serde_json::from_str(&r.try_get::<String, _>("audience")?)
+                        .map_err(|e| StoreError::Corrupt(e.to_string()))?,
+                    live_commit: r.try_get::<Option<String>, _>("live_commit")?,
+                    seen_commit: r.try_get::<Option<String>, _>("seen_commit")?,
+                    created_at: ts::dec(&r.try_get::<String, _>("created_at")?)?,
+                    updated_at: ts::dec(&r.try_get::<String, _>("updated_at")?)?,
+                })
+            })
+            .collect()
+    }
+    pub(super) async fn remove_source(&self, id: Uuid) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
+        sqlx::query("DELETE FROM sources WHERE scope_id=?1 AND id=?2")
+            .bind(self.db.scope())
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
     pub(super) async fn put_config_snapshot(
         &self,
         x: &ConfigSnapshotWrite,
@@ -237,6 +300,44 @@ impl SqliteStore {
             decided_at: None,
             created_at: x.created_at,
         })
+    }
+
+    pub(super) async fn find_pending_change(
+        &self,
+        kind: &str,
+        subject: &str,
+    ) -> StoreResult<Option<PendingChange>> {
+        use sqlx::Row;
+        let mut conn = self.db.read().await?;
+        let Some(r) = sqlx::query("SELECT id,kind,subject,from_value,to_value,snapshot_id,state,decided_by,decided_at,created_at FROM pending_changes WHERE scope_id=?1 AND kind=?2 AND subject=?3 ORDER BY created_at DESC LIMIT 1")
+            .bind(self.db.scope()).bind(kind).bind(subject).fetch_optional(&mut *conn).await? else { return Ok(None); };
+        Ok(Some(PendingChange {
+            id: Uuid::parse_str(&r.try_get::<String, _>("id")?)
+                .map_err(|e| StoreError::Corrupt(e.to_string()))?,
+            kind: r.try_get::<String, _>("kind")?,
+            subject: r.try_get::<String, _>("subject")?,
+            from_value: r
+                .try_get::<Option<String>, _>("from_value")?
+                .map(|s| serde_json::from_str(&s))
+                .transpose()
+                .map_err(|e| StoreError::Corrupt(e.to_string()))?,
+            to_value: r
+                .try_get::<Option<String>, _>("to_value")?
+                .map(|s| serde_json::from_str(&s))
+                .transpose()
+                .map_err(|e| StoreError::Corrupt(e.to_string()))?,
+            snapshot_id: r
+                .try_get::<Option<String>, _>("snapshot_id")?
+                .map(|s| Uuid::parse_str(&s).map_err(|e| StoreError::Corrupt(e.to_string())))
+                .transpose()?,
+            state: r.try_get::<String, _>("state")?,
+            decided_by: r.try_get::<Option<String>, _>("decided_by")?,
+            decided_at: r
+                .try_get::<Option<String>, _>("decided_at")?
+                .map(|s| ts::dec(&s))
+                .transpose()?,
+            created_at: ts::dec(&r.try_get::<String, _>("created_at")?)?,
+        }))
     }
     pub(super) async fn decide_pending_change(
         &self,

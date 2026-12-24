@@ -523,7 +523,7 @@ store_matrix_raw!(
                 assert_eq!(column, 1, "{t} has no scope_id defaulting to the scope");
             }
         }
-        assert_eq!(scoped, 99, "{tables:?}");
+        assert_eq!(scoped, 100, "{tables:?}");
     }
 );
 

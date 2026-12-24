@@ -60,7 +60,7 @@ use crate::domain::{
 use crate::http::AppState;
 use crate::service::settings;
 use crate::settings::Effective;
-use crate::store::{StoreResult, TaskFilter};
+use crate::store::{PendingChange, StoreResult, TaskFilter};
 
 /// Most messages of each importance the strip looks at.
 const MESSAGE_LIMIT: u32 = 100;
@@ -109,6 +109,8 @@ pub enum Need {
     HandoffReady,
     /// A handoff was loaded into a fresh session no continue prompt reached.
     HandoffLoaded,
+    /// A plugin contains executable parts whose first install needs owner approval.
+    SourceInstall,
     /// The GitHub App lacks a permission, event or webhook setting Axle asks for, or an
     /// installation has not accepted one (`service::github_app_sync`).
     GithubApp,
@@ -145,6 +147,7 @@ impl Need {
             | Need::Reply
             | Need::HandoffReady
             | Need::HandoffLoaded
+            | Need::SourceInstall
             | Need::GithubApp
             | Need::WaitingOnAgents
             | Need::ReviewCap
@@ -192,6 +195,7 @@ impl Need {
             Need::StaleHolder => "stale-holder",
             Need::HandoffReady => "handoff-ready",
             Need::HandoffLoaded => "handoff-loaded",
+            Need::SourceInstall => "source-install",
             Need::GithubApp => "github-app",
             Need::WaitingOnAgents => "waiting-on-agents",
             Need::RunFailed => "run-failed",
@@ -226,6 +230,7 @@ impl Need {
             Need::StaleHolder => "Stale holder",
             Need::HandoffReady => "Handoff ready",
             Need::HandoffLoaded => "Handoff loaded",
+            Need::SourceInstall => "Approve plugin install",
             Need::GithubApp => "GitHub App settings",
             Need::WaitingOnAgents => "Waiting on agents",
             Need::RunFailed => "Fleet run failed",
@@ -262,6 +267,7 @@ impl Need {
             Need::StaleHolder => ("stale holder", "stale holders"),
             Need::HandoffReady => ("handoff ready", "handoffs ready"),
             Need::HandoffLoaded => ("handoff loaded", "handoffs loaded"),
+            Need::SourceInstall => ("plugin install approval", "plugin install approvals"),
             Need::GithubApp => ("GitHub App settings", "GitHub App settings"),
             Need::WaitingOnAgents => ("waiting on agents", "waiting on agents"),
             Need::RunFailed => ("fleet run failed", "fleet runs failed"),
@@ -769,10 +775,11 @@ enum Source {
     WaitingOnAgents,
     Fleet,
     Config,
+    Installs,
     Replies,
 }
 
-const EVERY_SOURCE: [Source; 20] = [
+const EVERY_SOURCE: [Source; 21] = [
     Source::Requests,
     Source::Plans,
     Source::Blocked,
@@ -792,6 +799,7 @@ const EVERY_SOURCE: [Source; 20] = [
     Source::WaitingOnAgents,
     Source::Fleet,
     Source::Config,
+    Source::Installs,
     Source::Replies,
 ];
 
@@ -820,6 +828,15 @@ pub(super) async fn needs_you(
 /// that has meanwhile been archived hides nothing and is pruned on the next full read.
 pub(super) async fn card_by_key(state: &AppState, key: &str) -> StoreResult<Option<NeedCard>> {
     let (kind, subject) = key.split_once(':').unwrap_or((key, ""));
+    if kind == "source_install" {
+        return Ok(source_install_needs(
+            state.store.open_pending_changes().await?,
+            state.clock.now(),
+            Some(subject),
+        )
+        .into_iter()
+        .find(|c| c.key == key));
+    }
     let ids = |s: &str| -> Vec<TaskId> { s.split(':').filter_map(|p| p.parse().ok()).collect() };
     let (from, tasks): (&[Source], Vec<TaskId>) = match kind {
         "request" => (&[Source::Requests], ids(subject)),
@@ -939,6 +956,63 @@ async fn reply_card(state: &AppState, id: &str) -> StoreResult<Option<NeedCard>>
     }))
 }
 
+/// Open source-install approvals among the open `pending` changes, optionally narrowed to
+/// one pending-change id for a hide.
+fn source_install_needs(
+    pending: Vec<PendingChange>,
+    now: OffsetDateTime,
+    only: Option<&str>,
+) -> Vec<NeedCard> {
+    let mut cards = Vec::new();
+    for change in pending
+        .into_iter()
+        .filter(|c| c.kind == "source_install")
+        .filter(|c| only.is_none_or(|id| c.id.to_string() == id))
+    {
+        cards.push(NeedCard {
+            need: Need::SourceInstall,
+            class: Need::SourceInstall.class(),
+            aspect: "plan-submitted",
+            title: peer_line(&change.subject, TITLE_CUT),
+            href: "/ui/".into(),
+            project: None,
+            agent: None,
+            task_title: None,
+            preview: change.to_value.as_ref().map(source_approval_preview),
+            plan_html: None,
+            plan_only: false,
+            plan_model: None,
+            plan_specs: Vec::new(),
+            waited: waited(now, change.created_at),
+            since: change.created_at.format(&Rfc3339).unwrap_or_default(),
+            task_id: Some(change.id.to_string()),
+            plan_id: None,
+            message_id: None,
+            importance: "high",
+            options: Vec::new(),
+            reply: None,
+            reply_task: None,
+            request_head: None,
+            request_version: None,
+            pr_url: None,
+            stall: None,
+            stall_line: None,
+            lost_work: None,
+            handoff_id: None,
+            app_checklist: None,
+            config: None,
+            priority: None,
+            autonomy_project: None,
+            also_unblocks: Vec::new(),
+            subject: None,
+            key: format!("source_install:{}", change.id),
+            fingerprint: fingerprint(&[&change.id.to_string()]),
+            about: None,
+        });
+    }
+    cards
+}
+
 /// The cards of the builders in `from`, in `needs_you`'s order.
 async fn cards_from(
     state: &AppState,
@@ -949,6 +1023,7 @@ async fn cards_from(
     let now = state.clock.now();
     let since = |t: OffsetDateTime| t.format(&Rfc3339).unwrap_or_default();
     let mut cards = Vec::new();
+
     // A full load labels an agent on most cards: every live agent in one read. (One card,
     // re-read by key, asks for one or two sources and reads its agent alone.)
     if from.len() > 2 {
@@ -1253,9 +1328,18 @@ async fn cards_from(
     if want(Source::Fleet) {
         cards.extend(fleet_needs(state, labels, &all, now).await?);
     }
+    // Config change cards and source-install cards share one read of the open changes.
+    let pending = if want(Source::Config) || want(Source::Installs) {
+        state.store.open_pending_changes().await?
+    } else {
+        Vec::new()
+    };
     if want(Source::Config) {
-        cards.extend(config_needs(state, labels, now).await?);
+        cards.extend(config_needs(state, labels, &pending, now).await?);
         cards.extend(sink_needs(state, labels, now).await?);
+    }
+    if want(Source::Installs) {
+        cards.extend(source_install_needs(pending, now, None));
     }
 
     if want(Source::Replies) {
@@ -1346,6 +1430,56 @@ async fn cards_from(
         run.sort_by_key(|c| std::cmp::Reverse(c.priority.unwrap_or_default().rank()));
     }
     Ok(cards)
+}
+
+fn source_approval_preview(value: &serde_json::Value) -> String {
+    let mut parts = vec![
+        value
+            .get("warning")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Review executable plugin content before approving.")
+            .to_owned(),
+    ];
+    if let Some(skills) = value.get("skills").and_then(|v| v.as_array()) {
+        for skill in skills.iter().take(3) {
+            if let Some(name) = skill.get("name").and_then(|v| v.as_str()) {
+                let body = skill.get("body").and_then(|v| v.as_str()).unwrap_or("");
+                parts.push(format!("Skill {name}: {}", peer_line(body, 100)));
+            }
+        }
+        if skills.len() > 3 {
+            parts.push(format!("and {} more skills", skills.len() - 3));
+        }
+    }
+    if let Some(external) = value.get("external").and_then(|v| v.as_array()) {
+        for source in external.iter().take(3) {
+            let Some(repo) = source.get("repo").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let revision = source
+                .get("resolved_sha")
+                .and_then(|v| v.as_str())
+                .or_else(|| source.get("reference").and_then(|v| v.as_str()));
+            parts.push(match revision {
+                Some(revision) => format!("External repository {repo} @ {revision}"),
+                None => format!("External repository {repo}"),
+            });
+        }
+        if external.len() > 3 {
+            parts.push(format!(
+                "and {} more external repositories",
+                external.len() - 3
+            ));
+        }
+    }
+    if let Some(dropped) = value.get("dropped").and_then(|v| v.as_array()) {
+        parts.extend(dropped.iter().take(3).filter_map(|x| {
+            x.get("path")
+                .and_then(|v| v.as_str())
+                .map(|path| format!("Dropped executable part: {path}"))
+        }));
+    }
+    peer_line(&parts.join(" · "), PREVIEW)
 }
 
 /// When each task (now in `review`) entered review: the latest event that moves a task there,
@@ -2342,10 +2476,10 @@ async fn github_app_needs(state: &AppState, now: OffsetDateTime) -> Vec<NeedCard
 async fn config_needs(
     state: &AppState,
     labels: &Labels<'_>,
+    pending: &[PendingChange],
     now: OffsetDateTime,
 ) -> StoreResult<Vec<NeedCard>> {
     use super::settings::{file_error, pending_row};
-    let pending = state.store.open_pending_changes().await?;
     let refused = state.store.refused_config_snapshots().await?;
     if pending.is_empty() && refused.is_empty() {
         return Ok(Vec::new());
@@ -2409,7 +2543,7 @@ async fn config_needs(
         priority: None,
     };
     let mut cards = Vec::new();
-    for c in &pending {
+    for c in pending {
         let Some((project, key, row)) = pending_row(c, &live) else {
             continue;
         };
