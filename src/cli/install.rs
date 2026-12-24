@@ -876,22 +876,33 @@ fn plan_dirs(
 ) -> Option<Result<(Plan, Vec<ManifestEntry>, Vec<String>), EditError>> {
     let mut merged: Option<(Plan, Vec<ManifestEntry>, Vec<String>)> = None;
     for dir in dirs.iter().filter(|d| d.is_dir()) {
-        let (plan, entries, adopted) = match plan_in(h, dir, axl, manifest) {
-            Ok(p) => p,
+        match plan_in(h, dir, axl, manifest) {
+            Ok(p) => merge_plan(merged.get_or_insert_with(Default::default), p),
             Err(e) => return Some(Err(e)),
-        };
-        let m = merged.get_or_insert_with(Default::default);
-        m.0.edits.extend(plan.edits);
-        m.0.links.extend(plan.links);
-        for n in plan.notes {
-            if !m.0.notes.contains(&n) {
-                m.0.notes.push(n);
-            }
         }
-        m.1.extend(entries);
-        m.2.extend(adopted);
     }
     merged.map(Ok)
+}
+
+/// Adds `p` to `m`, skipping the files and links `m` already plans.
+fn merge_plan(
+    m: &mut (Plan, Vec<ManifestEntry>, Vec<String>),
+    (plan, entries, adopted): (Plan, Vec<ManifestEntry>, Vec<String>),
+) {
+    let known: HashSet<PathBuf> = m.0.edits.iter().map(|e| e.path.clone()).collect();
+    let known_links: HashSet<PathBuf> = m.0.links.iter().map(|l| l.path.clone()).collect();
+    m.0.edits
+        .extend(plan.edits.into_iter().filter(|e| !known.contains(&e.path)));
+    m.0.links
+        .extend(plan.links.into_iter().filter(|l| !known_links.contains(&l.path)));
+    for n in plan.notes {
+        if !m.0.notes.contains(&n) {
+            m.0.notes.push(n);
+        }
+    }
+    // `Manifest::record` drops the entries both plans name.
+    m.1.extend(entries);
+    m.2.extend(adopted);
 }
 
 /// `plan_for` in an explicit config directory (`recorded_dirs`).
@@ -945,12 +956,12 @@ fn configure_harnesses(
         // A refresh goes to the directory the manifest recorded for a harness whose
         // directory comes from the environment (`$COPILOT_HOME`, `$DSH_HOME`, `$OPENCLAW_*`), never to
         // wherever the current environment points.
-        let recorded = if refresh || also {
+        let recorded = if refresh || repath {
             recorded_dirs(h, manifest)
         } else {
             Vec::new()
         };
-        let plan = if recorded.is_empty() {
+        let plan_here = || {
             h.detect(&env.home, env.path_env.as_deref()).then(|| {
                 // A repointed Codex keeps the delegation hooks it has, without probing `codex`.
                 let delegations = if also && h == Harness::Codex {
@@ -967,8 +978,21 @@ fn configure_harnesses(
                     delegations,
                 )
             })
-        } else {
+        };
+        let plan = if recorded.is_empty() {
+            plan_here()
+        } else if refresh || also {
             plan_dirs(h, &recorded, axl, manifest)
+        } else {
+            // Asked for, from another axl: the current directory and the ones installed before.
+            match (plan_here(), plan_dirs(h, &recorded, axl, manifest)) {
+                (Some(Err(e)), _) | (_, Some(Err(e))) => Some(Err(e)),
+                (Some(Ok(mut a)), Some(Ok(b))) => {
+                    merge_plan(&mut a, b);
+                    Some(Ok(a))
+                }
+                (a, b) => a.or(b),
+            }
         };
         let Some(plan) = plan else {
             if !also {
@@ -1268,11 +1292,14 @@ fn apply_and_record(
         }
     }
     // Also when only the stamp is stale, so `installed_by` and `axl` name the axl that last
-    // ran.
+    // ran. After a failure `axl` stays, so the re-run still sees another axl and repoints
+    // the harnesses this one did not reach.
     if manifest.entries.len() != before
         || (!manifest.entries.is_empty() && manifest.stale_stamp(axl))
     {
-        manifest.axl = Some(axl.to_path_buf());
+        if failure.is_none() {
+            manifest.axl = Some(axl.to_path_buf());
+        }
         manifest.save(dir)?;
         manifest.installed_by = Some(crate::version::VERSION.to_string());
     }

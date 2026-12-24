@@ -462,3 +462,39 @@ fn refresh_updates_every_recorded_dir() {
     let out = axl_at(&new, &home, &["install", "--refresh"], &[]);
     assert!(out.contains("no harness config changed"), "{out}");
 }
+
+/// `install --harness copilot` from another axl, with `$COPILOT_HOME` moved since the last
+/// install: Copilot goes into the new directory and the one installed before names the new
+/// axl too, so the manifest's one `axl` is true of every config.
+#[test]
+fn a_harness_install_from_another_axl_repoints_its_recorded_dirs() {
+    let home = TempHome::new();
+    let dir = AxlDir::new(home.path());
+    save_config(
+        &dir,
+        &ClientConfig {
+            server_url: Some("http://127.0.0.1:9".into()),
+            ..ClientConfig::default()
+        },
+    )
+    .unwrap();
+    write_token(&dir, "axl_not-a-real-token").unwrap();
+    let first = home.path().join("first-copilot");
+    let second = home.path().join("second-copilot");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    let old = home.path().join("old").join("axl");
+    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_axl"), &old).unwrap();
+    let harness = ["install", "--harness", "copilot"];
+    axl_at(&old, &home, &harness, &[("COPILOT_HOME", first.clone())]);
+    let new = PathBuf::from(env!("CARGO_BIN_EXE_axl"));
+    axl_at(&new, &home, &harness, &[("COPILOT_HOME", second.clone())]);
+    for d in [&first, &second] {
+        let text = std::fs::read_to_string(d.join("mcp-config.json")).unwrap();
+        assert!(text.contains(&*new.to_string_lossy()), "{}: {text}", d.display());
+        assert!(!text.contains(&*old.to_string_lossy()), "{}: {text}", d.display());
+    }
+    let m = Manifest::load(&dir).unwrap();
+    assert_eq!(m.axl.as_deref(), Some(new.as_path()));
+}
