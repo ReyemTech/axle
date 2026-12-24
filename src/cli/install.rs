@@ -893,8 +893,11 @@ fn merge_plan(
     let known_links: HashSet<PathBuf> = m.0.links.iter().map(|l| l.path.clone()).collect();
     m.0.edits
         .extend(plan.edits.into_iter().filter(|e| !known.contains(&e.path)));
-    m.0.links
-        .extend(plan.links.into_iter().filter(|l| !known_links.contains(&l.path)));
+    m.0.links.extend(
+        plan.links
+            .into_iter()
+            .filter(|l| !known_links.contains(&l.path)),
+    );
     for n in plan.notes {
         if !m.0.notes.contains(&n) {
             m.0.notes.push(n);

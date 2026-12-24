@@ -492,8 +492,16 @@ fn a_harness_install_from_another_axl_repoints_its_recorded_dirs() {
     axl_at(&new, &home, &harness, &[("COPILOT_HOME", second.clone())]);
     for d in [&first, &second] {
         let text = std::fs::read_to_string(d.join("mcp-config.json")).unwrap();
-        assert!(text.contains(&*new.to_string_lossy()), "{}: {text}", d.display());
-        assert!(!text.contains(&*old.to_string_lossy()), "{}: {text}", d.display());
+        assert!(
+            text.contains(&*new.to_string_lossy()),
+            "{}: {text}",
+            d.display()
+        );
+        assert!(
+            !text.contains(&*old.to_string_lossy()),
+            "{}: {text}",
+            d.display()
+        );
     }
     let m = Manifest::load(&dir).unwrap();
     assert_eq!(m.axl.as_deref(), Some(new.as_path()));
