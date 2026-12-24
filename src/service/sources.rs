@@ -136,6 +136,19 @@ pub struct SourceContents {
     pub dropped: Vec<DroppedPart>,
     /// Presence of plugin hooks, servers, agents, or binaries requires a first-approval card.
     pub requires_install_approval: bool,
+    /// The file scan hit its cap, so parts may be missing from the contents list.
+    pub truncated: bool,
+}
+
+/// Whether a source at these contents goes to the owner as an install: never in `serve`
+/// mode; in `auto` mode only when the plugin runs code (its contents list is not empty, or
+/// the scan was cut short); in `install` mode whenever it has plugin parts.
+pub fn wants_install(mode: &str, layout: &layout::LayoutContents) -> bool {
+    match serde_json::from_value::<Mode>(serde_json::json!(mode)).unwrap_or(Mode::Auto) {
+        Mode::Serve => false,
+        Mode::Auto => !layout.inventory.is_empty() || layout.contents.truncated,
+        Mode::Install => layout.contents.requires_install_approval,
+    }
 }
 
 /// Adds or widens a repository subscription. `revision` must already be a resolved commit SHA.
@@ -381,6 +394,10 @@ fn fetch_layout_inner<'a>(
         skipped.sort_by(|a, b| a.path.cmp(&b.path));
         let mut result = layout::inspect_layout(files);
         result.incomplete = skipped.iter().any(|d| d.reason == READ_FAILED);
+        for entry in &mut result.inventory {
+            entry.repo = format!("{}/{}", repo.owner, repo.name);
+            entry.commit.clone_from(&commit);
+        }
         result.contents.dropped.extend(skipped);
         mark_scan_truncated(&mut result.contents, &root_path, scan_truncated);
         if depth < MAX_EXTERNAL_DEPTH {
@@ -484,6 +501,8 @@ fn fetch_layout_inner<'a>(
                         result.contents.dropped.append(&mut nested.contents.dropped);
                         result.contents.requires_install_approval |=
                             nested.contents.requires_install_approval;
+                        result.contents.truncated |= nested.contents.truncated;
+                        result.inventory.append(&mut nested.inventory);
                         result.external.append(&mut nested.external);
                     }
                     Err(_) => {
@@ -505,6 +524,7 @@ fn mark_scan_truncated(contents: &mut SourceContents, root_path: &str, truncated
         return;
     }
     contents.requires_install_approval = true;
+    contents.truncated = true;
     contents.dropped.push(DroppedPart {
         path: if root_path.is_empty() {
             ".".into()
@@ -534,6 +554,19 @@ pub async fn request_install_approval(
     {
         return Ok(existing);
     }
+    // An update: the contents list of the live commit's decision, to show what changed.
+    let previous = match source.live_commit.as_deref().filter(|c| *c != commit) {
+        Some(live) => store
+            .find_pending_change("source_install", &format!("{} @ {live}", source.repo))
+            .await?
+            .and_then(|c| c.to_value?.get("inventory").cloned())
+            .and_then(|v| serde_json::from_value::<Vec<layout::ContentEntry>>(v).ok()),
+        None => None,
+    };
+    let changes = previous.map(|old| {
+        let (added, removed) = layout::inventory_changes(&old, &contents.inventory);
+        serde_json::json!({"from": source.live_commit, "added": added, "removed": removed})
+    });
     store
         .create_pending_change(&PendingChangeWrite {
             id: Uuid::now_v7(),
@@ -547,6 +580,8 @@ pub async fn request_install_approval(
                 "skills": &contents.contents.skills,
                 "external": &contents.external,
                 "dropped": &contents.contents.dropped,
+                "inventory": &contents.inventory,
+                "changes": changes,
             })),
             snapshot_id: None,
             created_at: now,
@@ -568,7 +603,7 @@ pub async fn bootstrap_builtin_sources(
         let contents = fetch_source_layout(transport, &source)
             .await
             .map_err(|error| StoreError::Invalid(error.to_string()))?;
-        if contents.contents.requires_install_approval {
+        if wants_install(&source.mode, &contents) {
             request_install_approval(store, &source, &source.revision, &contents, now).await?;
         }
     }
@@ -682,7 +717,7 @@ async fn save_checked(
         now,
     )
     .await?;
-    if checked.contents.contents.requires_install_approval {
+    if wants_install(&source.mode, &checked.contents) {
         request_install_approval(store, &source, &checked.commit, &checked.contents, now).await?;
     }
     Ok(source)
@@ -1071,6 +1106,22 @@ mod tests {
         ] {
             assert_eq!(parse(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn auto_mode_installs_only_plugins_that_run_code() {
+        let mut layout = layout::LayoutContents::default();
+        layout.contents.requires_install_approval = true; // a skill-only plugin's manifest
+        assert!(!wants_install("auto", &layout));
+        assert!(wants_install("install", &layout));
+        assert!(!wants_install("serve", &layout));
+        layout.contents.truncated = true;
+        assert!(wants_install("auto", &layout));
+        layout.contents.truncated = false;
+        layout.inventory =
+            layout::inspect_layout([("bin/run".to_owned(), b"x".to_vec())]).inventory;
+        assert!(wants_install("auto", &layout));
+        assert!(!wants_install("serve", &layout));
     }
 
     #[test]

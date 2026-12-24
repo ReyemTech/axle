@@ -94,6 +94,7 @@ mod ui_sessions;
 #[doc(hidden)]
 pub use process_metrics::QUERIES as PROCESS_METRICS_QUERIES;
 mod ci_episodes;
+mod plugin_installs;
 mod projects;
 mod registry;
 mod reservations;
@@ -3407,6 +3408,15 @@ impl Store for SqliteStore {
     }
     async fn source_disables(&self, project: uuid::Uuid) -> StoreResult<Vec<SourceDisable>> {
         SqliteStore::source_disables(self, project).await
+    }
+    async fn replace_plugin_installs(
+        &self,
+        report: &crate::store::PluginInstallReport,
+    ) -> StoreResult<()> {
+        SqliteStore::replace_plugin_installs(self, report).await
+    }
+    async fn list_plugin_installs(&self) -> StoreResult<Vec<crate::store::PluginInstall>> {
+        SqliteStore::list_plugin_installs(self).await
     }
     async fn put_extension_approval(&self, x: &ExtensionApprovalWrite) -> StoreResult<()> {
         SqliteStore::put_extension_approval(self, x).await

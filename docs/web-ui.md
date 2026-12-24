@@ -2055,6 +2055,12 @@ files. Standalone skills are read as text; executable plugin parts are listed as
 put in **Needs you** for a first owner decision. See [Agent context sources](sources.md) for
 the source fields, supported layouts and fetch limits.
 
+The install card on the Needs you page lists what the plugin runs: a table of each hook, MCP
+or LSP server, binary, monitor, mod, agent, dependency plugin and npm package, with what it
+runs and a link to its file at that commit. A plugin that runs nothing says so. For an update,
+**Changes since** the live commit comes first, with the entries **Added** and **Removed**.
+Everything in the table is text from the plugin's repository, framed as information.
+
 `/ui/settings` holds your preferences. **Your defaults** apply everywhere; each
 project can override them for that project. Settings follows the bar's [project scope](#the-top-bar):
 in **All** scope it edits **Your defaults**, and in a project scope it edits that project's

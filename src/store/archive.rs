@@ -687,6 +687,12 @@ pub const TABLES: &[TableSpec] = &[
         ),
     },
     TableSpec {
+        name: "plugin_installs",
+        decision: Decision::Skipped(
+            "plugin installs are each machine's own report and are sent again at its next session",
+        ),
+    },
+    TableSpec {
         name: "review_jobs",
         decision: Decision::Skipped(
             "queued and leased local reviews; the poller queues a job again for any head \

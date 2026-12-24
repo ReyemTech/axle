@@ -1,0 +1,70 @@
+use super::PostgresStore;
+use crate::store::*;
+use sqlx::Row;
+
+impl PostgresStore {
+    pub(super) async fn replace_plugin_installs(
+        &self,
+        report: &PluginInstallReport,
+    ) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
+        sqlx::query(
+            "DELETE FROM plugin_installs WHERE scope_id = axl_current_scope() AND host = $1
+               AND harness = $2 AND (project_id IS NULL OR project_id = $3)",
+        )
+        .bind(&report.host)
+        .bind(&report.harness)
+        .bind(report.project_id)
+        .execute(&mut *tx)
+        .await?;
+        for r in &report.rows {
+            sqlx::query(
+                "INSERT INTO plugin_installs(scope_id,id,host,harness,project_id,repo,plugin,installed,
+                   install_scope,version,git_commit_sha,reported_at)
+                 VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+            )
+            .bind(uuid::Uuid::now_v7())
+            .bind(&report.host)
+            .bind(&report.harness)
+            .bind(r.project_id)
+            .bind(&r.repo)
+            .bind(&r.plugin)
+            .bind(r.installed)
+            .bind(&r.install_scope)
+            .bind(&r.version)
+            .bind(&r.git_commit_sha)
+            .bind(report.now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(super) async fn list_plugin_installs(&self) -> StoreResult<Vec<PluginInstall>> {
+        let rows = sqlx::query(
+            "SELECT host,harness,project_id,repo,plugin,installed,install_scope,version,
+                    git_commit_sha,reported_at
+               FROM plugin_installs WHERE scope_id = axl_current_scope()
+              ORDER BY host, harness, repo, plugin, (project_id IS NOT NULL), project_id",
+        )
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(PluginInstall {
+                    host: r.try_get("host")?,
+                    harness: r.try_get("harness")?,
+                    project_id: r.try_get("project_id")?,
+                    repo: r.try_get("repo")?,
+                    plugin: r.try_get("plugin")?,
+                    installed: r.try_get("installed")?,
+                    install_scope: r.try_get("install_scope")?,
+                    version: r.try_get("version")?,
+                    git_commit_sha: r.try_get("git_commit_sha")?,
+                    reported_at: r.try_get("reported_at")?,
+                })
+            })
+            .collect()
+    }
+}

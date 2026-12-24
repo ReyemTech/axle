@@ -37,3 +37,19 @@ pinned commit: `whoami` lists them (see [`skill_get`](mcp-tools.md#skill_get)) a
 SessionStart text ends with the list. A project can turn a source or a skill off on its Agent
 context page, unless the workspace repo's `axle.toml` locks the source
 (`lock = ["source:<owner>/<repo>"]`).
+
+The install card lists what the plugin runs at that commit: every hook (its event, matcher
+and command), MCP and LSP server, `bin/` file, monitor, mod, agent, dependency plugin and npm
+package, each linked to the file that declares it on GitHub at that commit. For an update of a
+source whose live commit has a recorded decision, the card shows the entries added and
+removed since that commit first.
+
+The mode decides which plugins go to that card. `serve` never asks to install. `auto` serves
+skill-only plugins (an empty contents list) and asks to install anything that runs code, or
+whose file scan was cut short. `install` asks for any plugin manifest or executable part.
+
+On a fresh start, the Claude Code SessionStart hook reports the installed plugins from
+`~/.claude/plugins/installed_plugins.json` and `known_marketplaces.json`, and the server
+records the expected ones in `plugin_installs`: whether each is installed, its install scope,
+version and `gitCommitSha`. A `user`-scope install has no project (it covers every project on
+the machine). See [`POST /v1/plugin-installs`](http-api.md#post-v1plugin-installs).

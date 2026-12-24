@@ -3973,6 +3973,14 @@ impl Store for PausingStore {
         self.before("source_disables").await;
         self.inner.source_disables(project).await
     }
+    async fn replace_plugin_installs(&self, report: &PluginInstallReport) -> StoreResult<()> {
+        self.before("replace_plugin_installs").await;
+        self.inner.replace_plugin_installs(report).await
+    }
+    async fn list_plugin_installs(&self) -> StoreResult<Vec<PluginInstall>> {
+        self.before("list_plugin_installs").await;
+        self.inner.list_plugin_installs().await
+    }
     async fn put_extension_approval(&self, x: &ExtensionApprovalWrite) -> StoreResult<()> {
         self.before("put_extension_approval").await;
         self.inner.put_extension_approval(x).await
