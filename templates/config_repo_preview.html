@@ -15,7 +15,6 @@
   <form method="post" action="/ui/settings/config-repo/confirm">
     {% call ui::csrf(csrf) %}{% endcall %}
     <input type="hidden" name="key" value="{{ key }}">
-    <input type="hidden" name="value" value="{{ value }}">
     <input type="hidden" name="base_sha" value="{{ base_sha }}">
     <textarea hidden name="content">{{ content }}</textarea>
     <button type="submit">Open PR as Axle App</button>
