@@ -25,6 +25,7 @@ pub mod registry;
 pub mod report;
 pub mod server;
 pub mod service;
+pub mod sources;
 pub mod status;
 pub mod statusline;
 pub mod ui;

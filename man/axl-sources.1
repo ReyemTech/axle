@@ -1,0 +1,41 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-sources 1  axl 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-sources \- Subscribe the server to agent context sources (GitHub repos of skills and plugins) as the owner. Code a source runs waits for the owner\*(Aqs approval
+.SH SYNOPSIS
+\fBaxl sources\fR [\fB\-\-json\fR] [\fB\-\-no\-browser\fR] <\fIcommand\fR>
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Subscribe the server to agent context sources (GitHub repos of skills and plugins) as the owner. Code a source runs waits for the owner\*(Aqs approval
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-json\fR
+Print the server\*(Aqs answer as JSON
+.TP
+\fB\-\-no\-browser\fR
+Print the owner\-approval URL instead of opening a browser
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH SUBCOMMANDS
+.TP
+\fBaxl\-sources\-add\fR(1)
+Subscribe to owner/repo[@ref][:path] at the ref's current commit (default: the default branch). Again on a subscribed repo: move it to the new ref and path, set its mode and widen where it applies
+.TP
+\fBaxl\-sources\-list\fR(1)
+The subscribed sources: ref, commit, mode, policy and where each applies
+.TP
+\fBaxl\-sources\-refresh\fR(1)
+Read a source again: an auto source at its ref's head, a pin or review source at its commit (a review source says when a newer commit waits for review)
+.TP
+\fBaxl\-sources\-remove\fR(1)
+Unsubscribe from owner/repo
+.TP
+\fBaxl\-sources\-validate\fR(1)
+Read owner/repo[@ref][:path] as a source would, and save nothing: the skills found and what was dropped, to check a layout after pushing it to a branch

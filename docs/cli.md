@@ -1110,6 +1110,44 @@ credential at all), or a writing one while it started without one that writes, i
 the server's next restart; the CLI says so. Replacing a stored App or token takes effect
 without a restart.
 
+## `axl sources`
+
+```sh
+axl sources add <owner/repo[@ref][:path]> (--workspace | --all | --project <key>...) [--mode auto|serve|install] [--json] [--no-browser]
+axl sources list [--json] [--no-browser]
+axl sources refresh <owner/repo> [--json] [--no-browser]
+axl sources remove <owner/repo> [--json] [--no-browser]
+axl sources validate <owner/repo[@ref][:path]> [--json] [--no-browser]
+```
+
+Subscribes the current server to [agent context sources](sources.md): GitHub repositories of
+Agent Skills and Claude or Codex plugins. Like `axl registry`, every command acts as the
+owner: `AXL_ADMIN_SECRET` when it is set in your shell, otherwise a `github` owner grant you
+approve in the browser.
+
+- **`add`** resolves `@ref` (a branch, tag or commit; the default branch without one) to a
+  commit, reads the layout under `:path` (the repository root without one) there, and
+  subscribes at that commit with the `review` policy. It prints the source, the skills found
+  and the parts it dropped. When the source holds code (hooks, servers, agents, binaries),
+  the install waits for your approval in Needs you; Axle never runs it. Say where it applies:
+  `--workspace` for every project in the workspace, `--project <key>` (a project key such as
+  `github.com/acme/web`, repeatable) for some. `--all`, "all my projects", writes the same
+  as `--workspace` until workspaces have members. `--mode` is `auto` (the default: serve
+  skills, ask before installing anything that runs code), `serve` or `install`. Run on a
+  repository you already have, it moves it to the new ref and path, sets its mode and widens
+  where it applies; its policy stays.
+- **`list`** shows each source with its ref, path, commit, mode, policy and where it applies.
+- **`refresh`** reads a source again. Only an `auto` source moves to its ref's current head;
+  a `pin` or `review` source is read again at its commit, so new content never lands
+  without you. For a `review` source it says when the ref has a newer commit, which waits
+  for your review. It asks again for approval when the read holds code.
+- **`remove`** unsubscribes.
+- **`validate`** reads `owner/repo[@ref][:path]` as `add` would and saves nothing: push a
+  skill or plugin layout to a branch and check what Axle keeps and drops before you add it.
+
+`--json` prints the server's answer (`/v1/admin/sources`). Turning a source off for one
+project comes with per-project disables.
+
 ## `axl registry`
 
 ```sh

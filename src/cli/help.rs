@@ -54,7 +54,9 @@ pub const SECTIONS: &[Section] = &[
     },
     Section {
         heading: "GitHub & delivery",
-        commands: &["github", "registry", "effects", "engine", "token", "stats"],
+        commands: &[
+            "github", "registry", "sources", "effects", "engine", "token", "stats",
+        ],
         layout: Layout::Rows,
     },
     Section {

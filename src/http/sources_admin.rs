@@ -1,0 +1,223 @@
+//! The owner's agent context source routes, for `axl sources` (`docs/sources.md`). They sit
+//! behind `admin::require_github_owner`, beside the registry routes: a source is a GitHub
+//! repository the server reads.
+//!
+//! - `GET /v1/admin/sources`: the subscribed sources;
+//! - `POST /v1/admin/sources` `{"repo": "owner/repo[@ref][:path]", "mode": "auto",
+//!   "applies_to": "all" | ["<project key>", …]}`: subscribe, or move and widen a subscribed one;
+//! - `POST /v1/admin/sources/refresh|remove` `{"repo": "owner/repo"}`;
+//! - `POST /v1/admin/sources/validate` `{"repo": "owner/repo[@ref][:path]"}`: read the layout
+//!   at the resolved commit and save nothing.
+
+use std::collections::HashMap;
+
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::AppState;
+use crate::service::sources::{self, Checked, Mode};
+use crate::store::{AgentSource, StoreError};
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/admin/sources", get(list).post(add))
+        .route("/admin/sources/refresh", post(refresh))
+        .route("/admin/sources/remove", post(remove))
+        .route("/admin/sources/validate", post(validate))
+        .layer(DefaultBodyLimit::max(16 * 1024))
+}
+
+#[derive(Deserialize)]
+struct RepoBody {
+    repo: String,
+}
+
+#[derive(Deserialize)]
+struct AddBody {
+    repo: String,
+    #[serde(default = "auto_mode")]
+    mode: Mode,
+    applies_to: Value,
+}
+
+fn auto_mode() -> Mode {
+    Mode::Auto
+}
+
+fn error(e: StoreError) -> Response {
+    let (status, class) = match &e {
+        StoreError::Invalid(_) => (StatusCode::UNPROCESSABLE_ENTITY, "invalid"),
+        StoreError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
+        _ => return super::ApiError::internal(e).into_response(),
+    };
+    (
+        status,
+        Json(json!({ "error": class, "detail": e.to_string() })),
+    )
+        .into_response()
+}
+
+/// Project id → key, to show and accept keys while the store keeps ids.
+async fn project_keys(state: &AppState) -> Result<HashMap<String, String>, StoreError> {
+    Ok(state
+        .store
+        .list_projects()
+        .await?
+        .into_iter()
+        .map(|p| (p.id.to_string(), p.key))
+        .collect())
+}
+
+fn source_json(s: &AgentSource, keys: &HashMap<String, String>) -> Value {
+    let applies_to = match s.applies_to.as_array() {
+        Some(ids) => Value::Array(
+            ids.iter()
+                .filter_map(Value::as_str)
+                .map(|id| Value::String(keys.get(id).cloned().unwrap_or_else(|| id.into())))
+                .collect(),
+        ),
+        None => s.applies_to.clone(),
+    };
+    json!({
+        "id": s.id,
+        "repo": s.repo,
+        "path": s.path,
+        "ref": s.reference,
+        "revision": s.revision,
+        "policy": s.policy,
+        "mode": s.mode,
+        "applies_to": applies_to,
+        "live_commit": s.live_commit,
+        "seen_commit": s.seen_commit,
+    })
+}
+
+/// What was read at the commit: skill names (not their text), dropped parts and external repos.
+fn checked_json(c: &Checked) -> Value {
+    let skills: Vec<Value> = c
+        .contents
+        .contents
+        .skills
+        .iter()
+        .map(|s| json!({ "name": s.name, "description": s.description, "path": s.path, "always": s.always }))
+        .collect();
+    json!({
+        "repo": c.repo,
+        "path": c.path,
+        "ref": c.reference,
+        "commit": c.commit,
+        "skills": skills,
+        "dropped": c.contents.contents.dropped,
+        "external": c.contents.external,
+        "requires_install_approval": c.contents.contents.requires_install_approval,
+        "newer_commit": c.newer_commit,
+    })
+}
+
+async fn with_check(state: &AppState, r: Result<(AgentSource, Checked), StoreError>) -> Response {
+    let keys = match project_keys(state).await {
+        Ok(k) => k,
+        Err(e) => return error(e),
+    };
+    match r {
+        Ok((source, checked)) => {
+            let mut v = source_json(&source, &keys);
+            v["check"] = checked_json(&checked);
+            Json(v).into_response()
+        }
+        Err(e) => error(e),
+    }
+}
+
+async fn list(State(state): State<AppState>) -> Response {
+    let r = async {
+        let keys = project_keys(&state).await?;
+        let list = state.store.list_sources().await?;
+        Ok::<_, StoreError>(
+            list.iter()
+                .map(|s| source_json(s, &keys))
+                .collect::<Vec<_>>(),
+        )
+    }
+    .await;
+    match r {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => error(e),
+    }
+}
+
+/// `"all"`, or project keys turned into the ids the store keeps.
+async fn applies_to_ids(state: &AppState, applies_to: &Value) -> Result<Value, StoreError> {
+    if applies_to == "all" {
+        return Ok(applies_to.clone());
+    }
+    let keys = applies_to
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| {
+            StoreError::Invalid("applies_to must be \"all\" or a list of project keys".into())
+        })?;
+    let mut ids = Vec::with_capacity(keys.len());
+    for key in keys {
+        let key = key
+            .as_str()
+            .ok_or_else(|| StoreError::Invalid("project keys are strings".into()))?;
+        let project = state
+            .store
+            .get_project_by_key(key)
+            .await?
+            .ok_or_else(|| StoreError::Invalid(format!("no project {key:?}")))?;
+        ids.push(Value::String(project.id.to_string()));
+    }
+    Ok(Value::Array(ids))
+}
+
+async fn add(State(state): State<AppState>, Json(b): Json<AddBody>) -> Response {
+    let applies_to = match applies_to_ids(&state, &b.applies_to).await {
+        Ok(v) => v,
+        Err(e) => return error(e),
+    };
+    let forge = super::registry_admin::read_forge(&state);
+    let r = sources::add(
+        &*state.store,
+        forge.transport(),
+        &b.repo,
+        b.mode,
+        applies_to,
+        state.clock.now(),
+    )
+    .await;
+    with_check(&state, r).await
+}
+
+async fn refresh(State(state): State<AppState>, Json(b): Json<RepoBody>) -> Response {
+    let forge = super::registry_admin::read_forge(&state);
+    let r = sources::refresh(&*state.store, forge.transport(), &b.repo, state.clock.now()).await;
+    with_check(&state, r).await
+}
+
+async fn remove(State(state): State<AppState>, Json(b): Json<RepoBody>) -> Response {
+    let r = async {
+        let keys = project_keys(&state).await?;
+        let s = sources::remove_repo(&*state.store, &b.repo).await?;
+        Ok::<_, StoreError>(source_json(&s, &keys))
+    }
+    .await;
+    match r {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => error(e),
+    }
+}
+
+async fn validate(State(state): State<AppState>, Json(b): Json<RepoBody>) -> Response {
+    let forge = super::registry_admin::read_forge(&state);
+    match sources::check(forge.transport(), &b.repo).await {
+        Ok(c) => Json(checked_json(&c)).into_response(),
+        Err(e) => error(e),
+    }
+}
