@@ -493,10 +493,14 @@ pub async fn source_action(
                 .map(drop)
         }
         "pin" => {
-            let policy = if form.policy == "review" {
-                Policy::Review
-            } else {
-                Policy::Pin
+            let policy = match form.policy.as_str() {
+                "pin" => Policy::Pin,
+                "review" => Policy::Review,
+                _ => {
+                    return Err(super::views::UiError::Invalid(
+                        "Pin a source, or unpin it to review.".into(),
+                    ));
+                }
             };
             sources::set_policy(&*state.store, &form.repo, policy, now)
                 .await

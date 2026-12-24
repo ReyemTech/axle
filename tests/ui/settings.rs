@@ -3434,7 +3434,10 @@ async fn agent_context_adds_refreshes_pins_and_removes_sources() {
         page.body
     );
 
-    // Pin, then unpin.
+    // Pin, then unpin; any other policy is refused.
+    let (to, body) = action("pin", &[("policy", "auto")]);
+    let bad = app.post_form(&to, Some(&cookie), &body).await;
+    assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY);
     let (to, body) = action("pin", &[("policy", "pin")]);
     let done = app.post_form(&to, Some(&cookie), &body).await;
     assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
