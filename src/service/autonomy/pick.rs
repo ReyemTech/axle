@@ -79,6 +79,23 @@ pub fn order(picks: &mut [Pick]) {
     });
 }
 
+/// The pick order's rules up to priority (own work, unblockers, priority): fit reorders
+/// only picks equal on these.
+pub fn tier(p: &Pick) -> (bool, Reverse<u32>, Reverse<i64>) {
+    (!p.own, Reverse(p.unblocks), Reverse(p.task.priority.rank()))
+}
+
+/// Sorts `(pick, aged fit score, pick-order index)` triples: [`tier`] first, then higher fit,
+/// then the pick order.
+pub fn fit_order(ranked: &mut [(Pick, u8, usize)]) {
+    ranked.sort_by(|a, b| {
+        tier(&a.0)
+            .cmp(&tier(&b.0))
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,6 +112,31 @@ mod tests {
 
     fn titles(picks: &[Pick]) -> Vec<&str> {
         picks.iter().map(|p| p.task.title.as_str()).collect()
+    }
+
+    #[test]
+    fn fit_orders_only_within_a_priority() {
+        // Pick order (index) puts the poor-fit normal task first; fit still outranks it
+        // within normal, and the high-priority task beats both whatever its fit.
+        let mut ranked = vec![
+            (
+                Pick::open(at("normal poor fit", 0, Priority::Normal), 0),
+                20,
+                0,
+            ),
+            (
+                Pick::open(at("normal good fit", 1, Priority::Normal), 0),
+                100,
+                1,
+            ),
+            (Pick::open(at("high poor fit", 2, Priority::High), 0), 10, 2),
+        ];
+        fit_order(&mut ranked);
+        let titles: Vec<&str> = ranked.iter().map(|r| r.0.task.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            ["high poor fit", "normal good fit", "normal poor fit"]
+        );
     }
 
     #[test]

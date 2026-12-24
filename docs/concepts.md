@@ -738,9 +738,10 @@ event in the task's history (and the wake's lead line) says why a task came firs
 
 **Capability fit.** For autonomous pick up and chain, a task is excluded for a session when
 that session's profile marks one of the task's required capabilities as incapable. A missing
-profile or unknown capability stays eligible. Among eligible tasks, a stronger capability
-match ranks first; each full day open adds 10 points, up to 40, so age can lift an older task
-ahead of a better fit. Ties keep the pick order above. Chain applies this comparison separately
+profile or unknown capability stays eligible. Fit never overrides the pick order's first three
+rules (own work, unblockers, priority): within the same rule and priority, a stronger
+capability match ranks first; each full day open adds 10 points, up to 40, so age can lift an
+older task ahead of a better fit. Ties keep the pick order above. Chain applies this comparison separately
 for each recipient session, so it gets the best-fitting task available to that session. These
 profile checks affect routing only: they do not prevent a task from being claimed manually.
 Session, wake, usage, quiet-hour and concurrency gates still apply.

@@ -642,7 +642,7 @@ impl AutonomyService {
             (fit.match_state != crate::service::task_fit::RequirementMatch::Incapable)
                 .then(|| crate::service::task_fit::aged_score(fit, task.created_at, now))
         };
-        // Keep the existing pick order for equal fit. Better fit is advisory ranking only.
+        // Fit reorders only within a priority tier (`pick::fit_order`). Advisory ranking only.
         let mut ranked = Vec::new();
         for (index, pick) in offer.drain(..).enumerate() {
             let best = allow.iter().filter_map(|s| fit_for(&pick.task, *s)).max();
@@ -651,7 +651,7 @@ impl AutonomyService {
                 None => left.push((index, pick.task)),
             }
         }
-        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+        pick::fit_order(&mut ranked);
         let mut offer: Vec<(usize, pick::Pick)> = ranked
             .into_iter()
             .map(|(pick, _, index)| (index, pick))
@@ -678,8 +678,8 @@ impl AutonomyService {
                     .iter()
                     .enumerate()
                     .filter_map(|(at, (_, p))| fit_for(&p.task, session).map(|score| (at, score)))
-                    .max_by(|(at_a, score_a), (at_b, score_b)| {
-                        score_a.cmp(score_b).then_with(|| at_b.cmp(at_a))
+                    .min_by_key(|(at, score)| {
+                        (pick::tier(&offer[*at].1), std::cmp::Reverse(*score), *at)
                     })
                 else {
                     continue;

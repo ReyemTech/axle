@@ -86,6 +86,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/knowledge/summary", get(super::knowledge::summary))
         .merge(super::knowledge::deprecated_routes())
+        .merge(super::sizing::routes())
 }
 
 #[derive(Debug, Deserialize)]

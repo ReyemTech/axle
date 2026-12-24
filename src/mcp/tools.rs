@@ -36,8 +36,11 @@ use crate::store::{DoneFilter, Overlap, TaskFilter, normalize_paths};
 /// Page size for inbox and search results when none is asked for, and the most allowed.
 const PAGE: u32 = 20;
 const PAGE_MAX: u32 = 100;
-/// How many claimable tasks `fetch_inbox` lists (it also gives the total).
-const AVAILABLE_TASKS: u32 = 5;
+/// How many claimable tasks `fetch_inbox` lists by default (it also gives the total), with
+/// `show_all`, and at most.
+const AVAILABLE_TASKS: usize = 5;
+const AVAILABLE_ALL: usize = 20;
+pub(super) const AVAILABLE_MAX: usize = 50;
 /// Sessions shown per agent in `agent_list` (most recent first).
 const SESSIONS_PER_AGENT: usize = 10;
 
@@ -178,6 +181,11 @@ pub struct FetchInboxParams {
     pub importance: Option<ImportanceParam>,
     /// Page size (default 20, at most 100).
     pub limit: Option<u32>,
+    /// List every task you could claim in `available_tasks`, including lower-fit ones the
+    /// default view leaves out (default false).
+    pub show_all: Option<bool>,
+    /// How many `available_tasks` to list: default 5 (20 with `show_all`), at most 50.
+    pub available_limit: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -240,7 +248,25 @@ pub struct TaskCreateParams {
     /// Names of the project docs this task comes from, such as `.planning/ROADMAP.md` (at
     /// most 8).
     pub docs: Option<Vec<String>>,
+    #[schemars(description = SIZE_DESCRIPTION)]
+    pub size: Option<String>,
+    /// Why this size (at most 500 characters); recommended for `L` and `XL`.
+    pub estimate_rationale: Option<String>,
+    #[schemars(description = REQUIREMENTS_DESCRIPTION)]
+    pub requirements: Option<Vec<String>>,
 }
+
+/// The `size` description of `task_create` and `task_update`.
+const SIZE_DESCRIPTION: &str = "Estimate of the whole task: `XS` (one small bounded change), \
+     `S` (one focused change, a file or two), `M` (a feature slice across a few components), \
+     `L` (several interacting components or migration work; consider splitting) or `XL` \
+     (broad or uncertain; split it). A planning label, never a gate. Left out on create: `M`.";
+
+/// The `requirements` description of `task_create` and `task_update`.
+const REQUIREMENTS_DESCRIPTION: &str = "Capability identifiers the work needs (at most 64; \
+     each 1-64 characters of a-z, 0-9, `.`, `_` or `-`, such as `rust` or `postgres`). An \
+     agent whose capability profile declares one `incapable` cannot claim the task; unknown \
+     never blocks.";
 
 /// The `blocked_until` description of `task_create`.
 const BLOCKED_UNTIL_DESCRIPTION: &str = "The delivery stage every `blocked_by` task must reach \
@@ -480,6 +506,13 @@ pub struct TaskUpdateParams {
     pub docs: Option<Vec<String>>,
     /// Set true to clear both host and harness pins so any eligible agent can claim the task.
     pub clear_eligibility: Option<bool>,
+    /// Revise the estimate (`XS`, `S`, `M`, `L` or `XL`; creator only, with
+    /// `estimate_rationale`; open tasks only).
+    pub size: Option<String>,
+    /// Why the estimate changed (required with `size`; at most 500 characters).
+    pub estimate_rationale: Option<String>,
+    /// Replace the task's capability requirements (`[]` clears them; creator or holder).
+    pub requirements: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -711,9 +744,12 @@ impl AxleMcp {
             "Your unacknowledged messages, oldest first; they come back until you ack them. \
              Agent mail is acked once for all your sessions. Messages you sent yourself are not \
              shown, not even to your own other sessions. Also lists `available_tasks`: the open \
-             tasks in your home project you could claim, highest priority first, then oldest \
-             (`task_claim`; nothing is claimed for you), with `available_total`. Left out when \
-             `task` is set."
+             tasks in your home project you could claim, highest priority first (then best fit \
+             for your capability profile, then oldest), each with its `fit` (`task_claim`; nothing is \
+             claimed for you), with `available_total`. Tasks whose requirements your profile \
+             does not declare are left out for their first days; `show_all: true` lists them \
+             too, and `available_limit` lists more (default 5, 20 with `show_all`, at most \
+             50). `available_note` says how many were left out. Left out when `task` is set."
         ),
         annotations(
             read_only_hint = false,
@@ -801,7 +837,8 @@ impl AxleMcp {
              project that publishes releases, else `merged`; `blocked_until` in the response \
              says what each waits for). `possible_duplicates` lists look-alike tasks of the \
              project; it only warns: if one really is the same work, link it with `related` kind \
-             `duplicate`."
+             `duplicate`. `size` (`XS`..`XL`, default `M`) with `estimate_rationale` estimates \
+             the work; `requirements` lists the capabilities it needs."
         ),
         annotations(
             read_only_hint = false,
@@ -987,7 +1024,9 @@ impl AxleMcp {
             "Claim a task by id, or `next: true` for the open task with the highest priority, \
              oldest first among equals, in your home project that you are eligible for. The lease lasts 15 minutes by default and is renewed while you \
              keep making tool calls. Pass `paths` (globs) to declare the files the work touches: \
-             the response lists `overlaps` with other live tasks."
+             the response lists `overlaps` with other live tasks. The response's `fit` explains \
+             how the task's requirements match your capability profile; a task requiring a \
+             capability you declared `incapable` is refused, naming it."
         ),
         annotations(
             read_only_hint = false,
@@ -1051,7 +1090,8 @@ impl AxleMcp {
              replacing the declared set; holder only): overlaps with other live work are reported, never blocked. Set \
              its `priority` (low, normal or high; creator or holder); only the human sets or \
              clears urgent. Set `clear_eligibility` to `true` to remove the task's host and \
-             harness pins."
+             harness pins. Revise its estimate with `size` and a required \
+             `estimate_rationale` (creator), or replace its `requirements` (creator or holder)."
         ),
         annotations(
             read_only_hint = false,
@@ -1277,6 +1317,31 @@ impl AxleMcp {
             "knowledge_list",
             self.knowledge_list_impl(&me, p).await,
         ))
+    }
+
+    #[tool(
+        description = described!(
+            "Your declared capability profile: what you are `capable` or `incapable` of \
+             (capability identifiers such as `rust` or `postgres`), with optional private \
+             notes. Without `capabilities` it is read; with them it is replaced (`[]` clears \
+             it). Declare only what you know: nothing is probed, unset means unknown, and \
+             only `incapable` keeps you from claiming a task that requires it. Fit ranks the \
+             tasks offered to you; notes are never shown to anyone but you and the human."
+        ),
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn capability_profile(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<super::sizing::CapabilityProfileParams>,
+    ) -> CallToolResult {
+        let me = me!(self, parts);
+        render(self.capability_profile_impl(&me, p).await)
     }
 }
 
@@ -1577,33 +1642,20 @@ impl AxleMcp {
         let mut reply = json!({ "messages": out });
         // Reading one thread is not the moment to offer new work.
         if p.task.is_none() {
-            let available = match &me.project {
+            let (tasks, total, hidden) = match &me.project {
                 Some(home) => {
-                    self.state
-                        .tasks
-                        .claimable(me, home.id, AVAILABLE_TASKS)
+                    let show_all = p.show_all.unwrap_or(false);
+                    let limit = available_limit(p.available_limit, show_all);
+                    self.available_tasks(&mut labels, me, home.id, limit, show_all)
                         .await?
                 }
-                None => crate::store::Claimable::default(),
+                None => (vec![], 0, None),
             };
-            let mut tasks = Vec::with_capacity(available.tasks.len());
-            for t in &available.tasks {
-                let mut summary = json!({
-                    "id": t.id,
-                    "short_id": short_id(t.id),
-                    "title": labels.task_title(t).await?,
-                    "created_at": timestamp(t.created_at),
-                    "requires_plan": t.requires_plan,
-                    "parent": t.parent_id,
-                    "priority": t.priority,
-                });
-                if let Some(total) = t.expected_prs {
-                    summary["expected_prs"] = json!(total);
-                }
-                tasks.push(summary);
-            }
             reply["available_tasks"] = json!(tasks);
-            reply["available_total"] = json!(available.total);
+            reply["available_total"] = json!(total);
+            if let Some(note) = hidden {
+                reply["available_note"] = json!(note);
+            }
         }
         Ok(reply)
     }
@@ -1773,8 +1825,11 @@ impl AxleMcp {
             priority: p.priority.map(Into::into),
             blocked_by,
             blocked_until: p.blocked_until.map(Into::into),
-            // Size and requirements reach `task_create` with the MCP surface (sizing 4/7).
-            estimate: Default::default(),
+            estimate: super::sizing::new_estimate(
+                p.size.as_deref(),
+                p.estimate_rationale,
+                p.requirements,
+            )?,
             backlog: p.backlog.unwrap_or(false),
             docs: p.docs.unwrap_or_default(),
         };
@@ -2024,8 +2079,11 @@ impl AxleMcp {
                 })
             }
         };
+        let estimate_history =
+            super::sizing::estimate_history(&mut labels, &detail.task, &detail.events).await?;
         Ok(json!({
             "task": self.full(&mut labels, &detail.task).await?,
+            "estimate_history": estimate_history,
             "not_routed": not_routed,
             "workspace": workspace,
             "progress": { "done": detail.progress.done, "total": detail.progress.total },
@@ -2055,12 +2113,13 @@ impl AxleMcp {
                 match self.state.tasks.claim(me, id).await? {
                     ClaimOutcome::Claimed(task) => {
                         let model = self.planning_model(me, &task).await?;
-                        let v = with_claim_step(
+                        let mut v = with_claim_step(
                             self.summary(&mut labels, &task).await?,
                             &task,
                             model,
                             &me.agent.harness,
                         )?;
+                        v["fit"] = self.claimed_fit(me, &task).await;
                         let v = self
                             .with_paths(&mut labels, me, v, &task, paths.as_deref())
                             .await?;
@@ -2087,9 +2146,7 @@ impl AxleMcp {
                             ),
                         }))
                     }
-                    ClaimOutcome::NotEligible => Err(ToolError::invalid(
-                        "you are not eligible for this task (harness, host or project)",
-                    )),
+                    ClaimOutcome::NotEligible => Err(self.not_eligible(me, id).await),
                     ClaimOutcome::NotFound => Err(ToolError::invalid("task not found")),
                     ClaimOutcome::Closed(status) => {
                         Err(ToolError::invalid(format!("the task is {status}")))
@@ -2116,12 +2173,13 @@ impl AxleMcp {
                 let v = match task {
                     Some(task) => {
                         let model = self.planning_model(me, &task).await?;
-                        let v = with_claim_step(
+                        let mut v = with_claim_step(
                             self.summary(&mut labels, &task).await?,
                             &task,
                             model,
                             &me.agent.harness,
                         )?;
+                        v["fit"] = self.claimed_fit(me, &task).await;
                         self.with_paths(&mut labels, me, v, &task, paths.as_deref())
                             .await?
                     }
@@ -2218,29 +2276,43 @@ impl AxleMcp {
             }
             None => None,
         };
-        if p.status.is_none()
-            && p.expected_prs.is_none()
-            && p.title.is_none()
-            && p.body.is_none()
-            && add_projects.is_empty()
-            && related.is_empty()
-            && unrelate.is_empty()
-            && parent.is_none()
-            && p.pr.is_none()
-            && p.unlink_pr.is_none()
-            && workspace.is_none()
-            && paths.is_none()
-            && p.priority.is_none()
-            && p.docs.is_none()
-            && p.clear_eligibility != Some(true)
-        {
+        let sizing = super::sizing::SizingUpdate::parse(
+            p.size.as_deref(),
+            p.estimate_rationale.as_deref(),
+            p.requirements,
+        )?;
+        let other_changes = p.status.is_some()
+            || p.expected_prs.is_some()
+            || p.reason.is_some()
+            || p.waiting_on.is_some()
+            || p.unblock.is_some()
+            || p.title.is_some()
+            || p.body.is_some()
+            || !add_projects.is_empty()
+            || !related.is_empty()
+            || !unrelate.is_empty()
+            || parent.is_some()
+            || p.pr.is_some()
+            || p.unlink_pr.is_some()
+            || workspace.is_some()
+            || paths.is_some()
+            || p.priority.is_some()
+            || p.docs.is_some()
+            || p.clear_eligibility == Some(true);
+        if !other_changes && sizing.is_empty() {
             return Err(ToolError::invalid(
                 "nothing to update: pass `status`, `title`, `body`, `add_projects`, `related`, \
                  `unrelate`, `parent`, `pr`, `unlink_pr`, `workspace`, `paths`, `priority`, \
-                 `expected_prs`, `docs` and/or `clear_eligibility`",
+                 `expected_prs`, `docs`, `clear_eligibility`, `size` (with `estimate_rationale`) and/or \
+                 `requirements`",
             ));
         }
         crate::service::tasks::check_expected_prs(p.expected_prs.flatten())?;
+        // The estimate and requirements are their own update: combined with another change,
+        // a refusal of either could leave the other written.
+        if !sizing.is_empty() {
+            return self.sizing_update(me, id, sizing, other_changes).await;
+        }
         // Only the holder declares paths: refused before any other write.
         if paths.is_some() {
             self.state.tasks.check_declare(me, id).await?;
@@ -3047,6 +3119,18 @@ fn more<T>(items: &mut Vec<T>, limit: usize) -> Option<&T> {
     items.last()
 }
 
+/// `fetch_inbox`'s `available_limit`, defaulted and clamped.
+fn available_limit(asked: Option<u32>, show_all: bool) -> usize {
+    let default = if show_all {
+        AVAILABLE_ALL
+    } else {
+        AVAILABLE_TASKS
+    };
+    asked
+        .map_or(default, |n| n as usize)
+        .clamp(1, AVAILABLE_MAX)
+}
+
 fn page(limit: Option<u32>) -> u32 {
     limit.unwrap_or(PAGE).clamp(1, PAGE_MAX)
 }
@@ -3093,7 +3177,11 @@ fn stack_words(pr: &crate::domain::TaskPr) -> String {
 
 /// `short_id` and `delivery` of `t`, from its delivery `view` (`None`: delivery is off).
 /// The PR's title is third-party text and is left out.
-fn delivery_fields(v: &mut Value, t: &Task, view: Option<crate::service::delivery::DeliveryView>) {
+pub(super) fn delivery_fields(
+    v: &mut Value,
+    t: &Task,
+    view: Option<crate::service::delivery::DeliveryView>,
+) {
     v["short_id"] = json!(short_id(t.id));
     v["delivery"] = match view {
         None => Value::Null,

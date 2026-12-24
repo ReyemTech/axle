@@ -409,8 +409,8 @@ Click **Key** for the legend.
 board's project filter) lists open tasks grouped by priority, urgent first, numbered with the
 reason each comes where it does ("unblocks 2 tasks", "high priority", "ranked by hand", "oldest
 open"). It shows the general [pick order](concepts.md#autonomy), not a guaranteed autonomy
-offer sequence: tasks a session marks incapable are skipped, and remaining offers are ordered
-by capability fit with an age bonus. Chain chooses the best-fitting task separately for each
+offer sequence: tasks a session marks incapable are skipped, and within a priority the
+remaining offers are ordered by capability fit with an age bonus. Chain chooses the best-fitting task separately for each
 recipient. Session availability and wake gates can also change what is offered. Like the board's
 columns it updates live as tasks change, except while you are dragging a row.
 

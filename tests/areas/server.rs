@@ -7,6 +7,8 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+#[path = "../api_sizing.rs"]
+mod api_sizing;
 #[path = "../config_sync.rs"]
 mod config_sync;
 #[path = "../event_sinks.rs"]

@@ -752,6 +752,29 @@ store_matrix!(
     }
 );
 
+store_matrix!(priority_ranks_before_fit, |store| async move {
+    let env = Env::new(store);
+    let me = env.session(HOME, "laptop").await;
+    let home = project(&me);
+    env.declare(&me, &[("rust", "capable", None)]).await;
+    let mut good = env.needs(home, "normal good fit", &["rust"]).await;
+    let mut poor = env
+        .needs(home, "high poor fit", &["rust", "docs", "ci"])
+        .await;
+    good.priority = axle::domain::Priority::Normal;
+    poor.priority = axle::domain::Priority::High;
+    let profile = env
+        .store
+        .agent_capabilities(me.agent.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let view = rank_tasks(&profile, vec![good, poor], false, env.clock.now());
+    assert_eq!(titles(&view), ["high poor fit", "normal good fit"]);
+    // The poorer fit still ranks first: priority decides before fit.
+    assert!(view.tasks[0].aged_score < view.tasks[1].aged_score);
+});
+
 store_matrix!(
     fit_explanations_never_include_profile_notes,
     |store| async move {
