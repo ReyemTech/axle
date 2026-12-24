@@ -1501,6 +1501,13 @@ fn source_update_preview(v: &serde_json::Value) -> String {
                 .to_owned(),
         );
     }
+    if v["rewritten"] == true {
+        parts.push(
+            "The new commit does not contain the approved one: the history was rewritten or \
+             the repository was deleted and re-created, possibly by someone else."
+                .to_owned(),
+        );
+    }
     if let Some(reasons) = v["reasons"].as_array().filter(|r| !r.is_empty()) {
         let reasons: Vec<&str> = reasons.iter().filter_map(|r| r.as_str()).collect();
         parts.push(format!("Needs review: {}", reasons.join("; ")));

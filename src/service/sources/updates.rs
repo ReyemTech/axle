@@ -9,6 +9,10 @@
 //!   and only when every changed file is markdown that adds no skill and touches no `always`
 //!   skill. Anything else falls back to `review`.
 //!
+//! A new head that does not contain the served commit (a force-push, or a repository deleted
+//! and re-created under the same name) is never applied automatically: its card says the
+//! history was rewritten.
+//!
 //! A repository that answers 404, 410 or a redirect (deleted, renamed or transferred) keeps
 //! its snapshot: the source is set to `pin` and a card asks the owner to follow it again.
 use std::collections::BTreeMap;
@@ -21,7 +25,7 @@ use uuid::Uuid;
 
 use crate::delivery::engine::ObserveError;
 use crate::delivery::engine::github::transport::Transport;
-use crate::delivery::github::registry::{list_tree, read_file, resolve_ref};
+use crate::delivery::github::registry::{contains, list_tree, read_file, resolve_ref};
 use crate::delivery::links::RepoRef;
 use crate::store::{
     AgentSource, PendingChangeWrite, SourceMove, SourcePollWrite, Store, StoreError, StoreResult,
@@ -31,6 +35,8 @@ use crate::store::{
 pub const KIND: &str = "source_update";
 /// How often `axl serve` polls every source.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// Why an update whose head does not contain the served commit needs review.
+const REWRITTEN: &str = "the history was rewritten or the repository re-created";
 /// The most changed files one card reads and diffs.
 const MAX_DIFF_FILES: usize = 50;
 /// The most bytes of one file's diff a card keeps.
@@ -100,9 +106,14 @@ pub async fn poll_source(
         return record_seen(store, source, &head, now).await;
     }
     let observe = |e: ObserveError| StoreError::Invalid(e.to_string());
-    let old = files(transport, &repo, &source.revision, &source.path)
+    let rewritten = !contains(transport, &repo, &source.revision, &head)
         .await
         .map_err(observe)?;
+    let old = match files(transport, &repo, &source.revision, &source.path).await {
+        // A re-created repository no longer has the served commit: every file is new.
+        Err(ObserveError::NotFound) if rewritten => BTreeMap::new(),
+        old => old.map_err(observe)?,
+    };
     let new = files(transport, &repo, &head, &source.path)
         .await
         .map_err(observe)?;
@@ -130,7 +141,10 @@ pub async fn poll_source(
         .buffered(super::MAX_SOURCE_FILE_CONCURRENCY)
         .collect::<Vec<_>>()
         .await;
-    let reasons = auto_refusals(source, trusted_owners, &read, truncated);
+    let mut reasons = auto_refusals(source, trusted_owners, &read, truncated);
+    if rewritten {
+        reasons.push(REWRITTEN);
+    }
     let auto = source.policy == "auto" && reasons.is_empty();
     let change = PendingChangeWrite {
         id: Uuid::now_v7(),
@@ -145,6 +159,7 @@ pub async fn poll_source(
             "to": &head,
             "files": read.iter().map(FileChange::card).collect::<Vec<_>>(),
             "more_files": changed.len().saturating_sub(MAX_DIFF_FILES),
+            "rewritten": rewritten,
             "reasons": if source.policy == "auto" { reasons } else { Vec::new() },
         })),
         snapshot_id: None,
