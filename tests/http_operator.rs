@@ -1327,6 +1327,49 @@ async fn a_live_event_arrives_with_its_outbox_seq() {
 }
 
 #[tokio::test]
+async fn an_adopted_project_streams_under_its_new_key() {
+    let app = app().await;
+    let (token, _) = app.state.auth.create("mac").await.unwrap();
+    let session = |key: &str| IdentityInput {
+        project_key: Some(key.into()),
+        folder: Some("0123456789abcdef".into()),
+        host: "mac".into(),
+        harness: "claude-code".into(),
+        session: SessionId::new(),
+        token,
+    };
+    let local = IdentityService::resolve(
+        &*app.state.store,
+        &*app.state.clock,
+        session("local/mac/platform-infra"),
+    )
+    .await
+    .unwrap()
+    .agent
+    .project_id
+    .unwrap();
+    let viewer = app.operator("viewer", OperatorRole::Teammate).await;
+    let (_, mut frames) = app.events(&viewer, None).await;
+    app.task_changed(local).await;
+    let frame = next_frame(&mut frames).await.expect("the event before");
+    assert_eq!(frame.data["project"], "local/mac/platform-infra");
+    // The folder now has a git key; adopting renames the project in place.
+    IdentityService::resolve(&*app.state.store, &*app.state.clock, session(INFRA))
+        .await
+        .unwrap();
+    let adopted = IdentityService::adopt(&*app.state.store, &*app.state.clock, local)
+        .await
+        .unwrap();
+    assert!(
+        matches!(adopted, axle::domain::Adoption::Renamed(_)),
+        "{adopted:?}"
+    );
+    let task = app.task_changed(local).await;
+    let frame = next_frame(&mut frames).await.expect("the event after");
+    assert!(is_task(&frame, task), "the new key: {frame:?}");
+}
+
+#[tokio::test]
 async fn event_stream_resumes_after_last_event_id() {
     let app = app().await;
     let infra = app.agent(INFRA, "mac").await.agent.project_id.unwrap();

@@ -136,7 +136,7 @@ struct Tail {
     cursor: i64,
     /// The `seq`s read within [`LOOKBACK`] of the cursor, so a reread sends none twice.
     seen: HashSet<i64>,
-    /// Project keys by id (`None`: gone).
+    /// Project keys by id (`None`: gone), for one page: an adoption renames a key in place.
     keys: HashMap<ProjectId, Option<String>>,
     pending: VecDeque<SseEvent>,
     /// The outbox may have rows after the cursor.
@@ -206,6 +206,7 @@ impl Tail {
     /// of it); `true` when more may follow. One page at a time keeps the queue bounded.
     async fn read_outbox(&mut self) -> crate::store::StoreResult<bool> {
         {
+            self.keys.clear();
             let after = self.floor.max(self.cursor - LOOKBACK);
             let rows = self.state.store.relay_outbox_since(after, PAGE).await?;
             let full = rows.len() >= PAGE as usize;
