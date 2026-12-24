@@ -435,7 +435,7 @@ pub struct FollowupCounts {
 impl FollowupCounts {
     /// Follow-ups per 1,000 merges (`None` without merges).
     pub fn rate(&self) -> Option<f64> {
-        (self.merges > 0).then(|| self.followed_up as f64 * 1000.0 / self.merges as f64)
+        (self.merges > 0).then_some(self.followed_up as f64 * 1000.0 / self.merges as f64)
     }
 }
 
