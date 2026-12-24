@@ -388,6 +388,61 @@ async fn decide_source_install(
     Ok(see_other(&target))
 }
 
+/// Approves a source update card: pins a reviewed update, keeps an automatic one, or follows a
+/// moved repository again.
+pub async fn approve_source_update(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Form(form): Form<SourceDecisionForm>,
+) -> UiResult<Response> {
+    decide_source_update(state, id, form.back, true).await
+}
+
+/// Rejects a source update card: the served commit stays, an automatic update is reverted.
+pub async fn reject_source_update(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Form(form): Form<SourceDecisionForm>,
+) -> UiResult<Response> {
+    decide_source_update(state, id, form.back, false).await
+}
+
+async fn decide_source_update(
+    state: AppState,
+    id: String,
+    back: String,
+    approve: bool,
+) -> UiResult<Response> {
+    let id = uuid::Uuid::parse_str(&id)
+        .map_err(|_| UiError::Invalid("invalid source update id".into()))?;
+    let done = match crate::service::sources::updates::decide(
+        &*state.store,
+        id,
+        approve,
+        "owner",
+        state.clock.now(),
+    )
+    .await
+    {
+        Ok(done) => done,
+        Err(crate::store::StoreError::NotFound(_)) => {
+            return Err(UiError::Invalid("source update is no longer open".into()));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if !done {
+        return Err(UiError::Invalid(
+            "the source changed since this card was written; reload Needs you".into(),
+        ));
+    }
+    let target = if back.starts_with("/ui/") {
+        back
+    } else {
+        "/ui/#needs-you".into()
+    };
+    Ok(see_other(&target))
+}
+
 /// The human asks for changes to the submitted plan (a note is required).
 pub async fn request_plan_changes(
     State(state): State<AppState>,

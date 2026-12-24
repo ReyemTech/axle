@@ -23,3 +23,8 @@ change state; it does not execute the plugin.
 
 The owner adds, lists, refreshes, removes and validates sources with
 [`axl sources`](cli.md#axl-sources), over the owner-only `/v1/admin/sources` routes.
+
+Axle polls each source hourly and serves the commit the owner approved until a new one is
+approved: `pin` sources never move, `review` sources ask with a diff on **Needs you**, and
+`auto` sources from trusted owners apply markdown-only updates with a revert. See
+[Agent context source updates](configuration.md#agent-context-source-updates).

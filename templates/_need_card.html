@@ -59,6 +59,15 @@
     </details>
     <a class="need-open" href="{{ n.href }}">Read the request</a>
   {% endif %}{% endif %}
+  {#- Before the plan branch, which takes every card with a `task_id`. -#}
+  {% else if n.need.key() == "source-update" || n.need.key() == "source-auto-updated" %}{% if let Some(change) = n.task_id %}
+    <form method="post" action="/ui/sources/updates/{{ change }}/approve">
+      {% call ui::csrf(token) %}{% endcall %}
+      <input type="hidden" name="back" value="{{ back }}">
+      <button type="submit">{% if n.need.key() == "source-auto-updated" %}Keep update{% else %}Approve{% endif %}</button>
+      <button type="submit" class="secondary" formaction="/ui/sources/updates/{{ change }}/reject">{% if n.need.key() == "source-auto-updated" %}Revert{% else %}Reject{% endif %}</button>
+    </form>
+  {% endif %}
   {% else if let Some(tid) = n.task_id %}{% if let Some(pid) = n.plan_id %}
     {% if !n.options.is_empty() %}
     <form class="stack quick-form plan-quick" method="post" action="/ui/tasks/{{ tid }}/plan/approve">

@@ -82,6 +82,14 @@
           {% call ui::csrf(token) %}{% endcall %}<input type="hidden" name="back" value="{{ back }}"><button type="submit" class="secondary">Reject</button>
         </form>
       {% endif %}
+      {% else if n.need.key() == "source-update" || n.need.key() == "source-auto-updated" %}{% if let Some(change) = n.task_id %}
+        <form method="post" action="/ui/sources/updates/{{ change }}/approve">
+          {% call ui::csrf(token) %}{% endcall %}<input type="hidden" name="back" value="{{ back }}"><button type="submit">{% if n.need.key() == "source-auto-updated" %}Keep update{% else %}Approve{% endif %}</button>
+        </form>
+        <form method="post" action="/ui/sources/updates/{{ change }}/reject">
+          {% call ui::csrf(token) %}{% endcall %}<input type="hidden" name="back" value="{{ back }}"><button type="submit" class="secondary">{% if n.need.key() == "source-auto-updated" %}Revert{% else %}Reject{% endif %}</button>
+        </form>
+      {% endif %}
       {% else if n.need.key() == "ci-failing" || n.need.key() == "pr-conflict" || n.need.key() == "pr-overlap" || n.need.key() == "review-cap" || n.need.key() == "review-round" || n.need.key() == "repeated-dequeue" %}
         {% if let Some(u) = n.pr_url %}<a class="button-like" href="{{ u }}" rel="noopener noreferrer" target="_blank">Open the PR</a>{% else %}<a class="button-like" href="{{ n.href }}">Open the task</a>{% endif %}
       {% else if n.need.key() == "pr-fixer" %}

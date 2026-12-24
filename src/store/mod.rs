@@ -53,6 +53,7 @@ mod review_jobs;
 mod scopes;
 mod sessions;
 mod signals;
+mod source_updates;
 mod standing_jobs;
 mod task_sources;
 mod task_spans;
@@ -104,6 +105,7 @@ pub use scopes::{
 };
 pub use sessions::*;
 pub use signals::*;
+pub use source_updates::*;
 pub use standing_jobs::*;
 pub use task_sources::*;
 pub use task_spans::*;
@@ -3161,6 +3163,21 @@ pub trait Store: Send + Sync {
         synced: Option<&str>,
         error: Option<&str>,
         now: OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// In one transaction, only while the source still serves `poll.expect_rev`: the seen
+    /// commit, `apply`, and `change` (superseding every open change of its kind and subject).
+    /// `false`: the source moved or is gone and nothing was written.
+    async fn record_source_poll(&self, poll: &SourcePollWrite) -> StoreResult<bool>;
+    /// In one transaction: decides the open change `id` as `state` (by `actor`) and applies
+    /// `apply`. `NotFound`: the change is not open. `false`: the source no longer serves
+    /// `apply.expect` and nothing was written.
+    async fn decide_source_change(
+        &self,
+        id: uuid::Uuid,
+        state: &str,
+        actor: &str,
+        now: OffsetDateTime,
+        apply: Option<&SourceMove>,
     ) -> StoreResult<bool>;
     async fn put_source(&self, source: &AgentSourceWrite) -> StoreResult<AgentSource>;
     async fn list_sources(&self) -> StoreResult<Vec<AgentSource>>;

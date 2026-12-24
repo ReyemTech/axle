@@ -63,7 +63,7 @@ async fn every_key_sits_in_one_of_ten_sections() {
             "Handoff 5",
             "Knowledge 4",
             "Done 1",
-            "Agent context 1",
+            "Agent context 2",
         ]
     );
     let mut seen = 0;

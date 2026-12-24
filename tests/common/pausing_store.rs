@@ -3927,6 +3927,23 @@ impl Store for PausingStore {
             .finish_config_sync(token, seen, synced, error, now)
             .await
     }
+    async fn record_source_poll(&self, poll: &SourcePollWrite) -> StoreResult<bool> {
+        self.before("record_source_poll").await;
+        self.inner.record_source_poll(poll).await
+    }
+    async fn decide_source_change(
+        &self,
+        id: uuid::Uuid,
+        state: &str,
+        actor: &str,
+        now: OffsetDateTime,
+        apply: Option<&SourceMove>,
+    ) -> StoreResult<bool> {
+        self.before("decide_source_change").await;
+        self.inner
+            .decide_source_change(id, state, actor, now, apply)
+            .await
+    }
     async fn put_source(&self, x: &AgentSourceWrite) -> StoreResult<AgentSource> {
         self.before("put_source").await;
         self.inner.put_source(x).await

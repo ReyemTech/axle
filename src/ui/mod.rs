@@ -1011,6 +1011,14 @@ pub fn routes(state: AppState) -> Router<AppState> {
             post(actions::reject_source_install),
         )
         .route(
+            "/ui/sources/updates/{id}/approve",
+            post(actions::approve_source_update),
+        )
+        .route(
+            "/ui/sources/updates/{id}/reject",
+            post(actions::reject_source_update),
+        )
+        .route(
             "/ui/tasks/{id}/plan/changes",
             post(actions::request_plan_changes),
         )

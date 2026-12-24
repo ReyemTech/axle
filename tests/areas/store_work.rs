@@ -53,6 +53,8 @@ mod store_project_activity;
 mod store_projects;
 #[path = "../store_reservations.rs"]
 mod store_reservations;
+#[path = "../store_source_updates.rs"]
+mod store_source_updates;
 #[path = "../store_sources.rs"]
 mod store_sources;
 #[path = "../store_task_flow.rs"]

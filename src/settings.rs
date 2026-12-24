@@ -336,7 +336,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 79] = [
+pub static KEYS: [KeySpec; 80] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -1381,6 +1381,19 @@ pub static KEYS: [KeySpec; 79] = [
         gated: false,
         from_file: true,
         default: || json!(14),
+    },
+    KeySpec {
+        key: "sources.trusted_owners",
+        label: "Trusted source owners",
+        help: "GitHub owners whose agent context sources may use the auto update policy. \
+               Other sources with auto policy get a review card for each update, as the \
+               official marketplace's does when an update is more than a markdown edit.",
+        kind: Kind::Labels,
+        per_project: false,
+        enforced: true,
+        gated: true,
+        from_file: true,
+        default: || json!([]),
     },
 ];
 
@@ -2899,6 +2912,11 @@ impl Effective {
     /// `fleet.labels`.
     pub fn fleet_labels(&self) -> Vec<String> {
         serde_json::from_value(self.value("fleet.labels")).unwrap_or_default()
+    }
+
+    /// `sources.trusted_owners`.
+    pub fn sources_trusted_owners(&self) -> Vec<String> {
+        serde_json::from_value(self.value("sources.trusted_owners")).unwrap_or_default()
     }
 
     /// `fleet.auto_dispatch`.
@@ -5039,7 +5057,7 @@ mod tests {
         let gated = KEYS.iter().filter(|s| s.gated).count();
         let never = KEYS.iter().filter(|s| !s.from_file).count();
         let plain = KEYS.iter().filter(|s| s.from_file && !s.gated).count();
-        assert_eq!((gated, never, plain), (34, 8, 37));
+        assert_eq!((gated, never, plain), (35, 8, 37));
         assert!(KEYS.iter().all(|s| s.from_file || !s.gated));
         for key in [
             "delivery.auto_merge_paused",

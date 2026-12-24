@@ -100,6 +100,7 @@ mod scoped_pool;
 mod scopes;
 mod settings;
 mod signals;
+mod source_updates;
 mod standing_jobs;
 mod task_flow;
 mod task_sources;
@@ -3388,6 +3389,19 @@ impl Store for PostgresStore {
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
         PostgresStore::finish_config_sync(self, token, seen, synced, error, now).await
+    }
+    async fn record_source_poll(&self, poll: &crate::store::SourcePollWrite) -> StoreResult<bool> {
+        PostgresStore::record_source_poll(self, poll).await
+    }
+    async fn decide_source_change(
+        &self,
+        id: uuid::Uuid,
+        state: &str,
+        actor: &str,
+        now: OffsetDateTime,
+        apply: Option<&crate::store::SourceMove>,
+    ) -> StoreResult<bool> {
+        PostgresStore::decide_source_change(self, id, state, actor, now, apply).await
     }
     async fn put_source(&self, x: &AgentSourceWrite) -> StoreResult<AgentSource> {
         PostgresStore::put_source(self, x).await
