@@ -44,6 +44,11 @@ routed because no idle, eligible session was left is handed to `autonomy/fleet.r
    sessions do (fail-open on no reading, as the capacity module's contract says).
 4. The store's guarded insert admits it (below).
 
+The subscription gate holds at claim too (`ClaimOffer::held_autonomy`): `FleetService::claim`
+lists the offered harnesses whose account on the claiming node is over the owner-level
+`work.autonomy_limit_percent`, and the claim statement skips `reason = 'autonomy'` runs on
+them, so a held node never takes an autonomous run another node's headroom admitted.
+
 A task routed to a session is never queued (it left the offer), and a route that queued a
 wake (`RouteOutcome::Queued`) or was refused by a pass-wide gate stops the fleet step too.
 

@@ -481,6 +481,7 @@ impl PostgresStore {
                 AND (r.require_node IS NULL OR r.require_node = $2)
                 AND (r.require_labels_json IS NULL
                      OR $3::jsonb @> r.require_labels_json::jsonb)
+                AND NOT (r.reason = 'autonomy' AND r.harness = ANY($4))
               ORDER BY ",
             priority_rank!(),
             " DESC, r.queued_at, r.id LIMIT 1 FOR UPDATE OF r SKIP LOCKED"
@@ -488,6 +489,7 @@ impl PostgresStore {
         .bind(&offer.harnesses)
         .bind(&name)
         .bind(&labels)
+        .bind(&offer.held_autonomy)
         .fetch_optional(&mut *tx)
         .await?;
         let Some(picked) = picked else {

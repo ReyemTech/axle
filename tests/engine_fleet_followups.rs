@@ -223,6 +223,7 @@ async fn claim(
                 token_hash: format!("run-hash-{token}"),
                 now: clock.now(),
                 max_running: None,
+                held_autonomy: Vec::new(),
             },
         )
         .await

@@ -219,6 +219,7 @@ impl Env {
                     token_hash: format!("run-hash-{token}"),
                     now: self.now(),
                     max_running: None,
+                    held_autonomy: Vec::new(),
                 },
             )
             .await
@@ -1220,6 +1221,7 @@ store_matrix!(claim_stops_at_the_running_limit, |store| async move {
                         token_hash: format!("run-hash-{token}"),
                         now,
                         max_running: max,
+                        held_autonomy: Vec::new(),
                     },
                 )
                 .await
@@ -1315,3 +1317,56 @@ store_matrix!(
         );
     }
 );
+
+// A node whose account is at autonomy's limit for a harness takes no autonomous run on it; a
+// human's run still goes.
+store_matrix!(a_held_harness_skips_autonomous_runs, |store| async move {
+    let env = Env::new(store);
+    let a = env.agent("mbp").await;
+    let node = env.node("macmini", 4).await;
+    let auto_task = env.task(&a, None).await;
+    let auto = env
+        .store
+        .fleet_queue_run(&NewRun {
+            reason: "autonomy".into(),
+            ..env.new_run(&auto_task, "claude-code", 0)
+        })
+        .await
+        .unwrap()
+        .expect("queued");
+    let claim = |held: Vec<String>| {
+        let token = TokenId::new();
+        let store = env.store.clone();
+        let node = node.id;
+        let now = env.now();
+        async move {
+            store
+                .fleet_claim(
+                    node,
+                    &ClaimOffer {
+                        harnesses: vec!["claude-code".into()],
+                        token_id: token,
+                        token_hash: format!("run-hash-{token}"),
+                        now,
+                        max_running: None,
+                        held_autonomy: held,
+                    },
+                )
+                .await
+                .unwrap()
+        }
+    };
+    assert!(claim(vec!["claude-code".into()]).await.is_none());
+    let manual_task = env.task(&a, None).await;
+    let manual = env.queue(&manual_task, "claude-code", 0).await;
+    assert_eq!(
+        claim(vec!["claude-code".into()]).await.map(|r| r.id),
+        Some(manual.id),
+        "the human's run goes"
+    );
+    assert_eq!(
+        claim(Vec::new()).await.map(|r| r.id),
+        Some(auto.id),
+        "not held: the autonomous run goes"
+    );
+});

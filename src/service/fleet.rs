@@ -16,6 +16,7 @@ use crate::domain::{
 };
 use crate::events::{Event, EventBus};
 use crate::service::auth::{self, AuthError};
+use crate::service::capacity;
 use crate::service::settings::effective;
 use crate::service::tasks::TaskService;
 use crate::shared::fleet as wire;
@@ -490,13 +491,34 @@ impl FleetService {
         if offered.is_empty() || req.free == 0 {
             return Ok(None);
         }
+        // Autonomy's subscription gate, on the claiming node's own account readings (owner
+        // level `work.autonomy_limit_percent`): a held harness takes no autonomous run.
+        let now = self.clock.now();
+        let limit_percent = effective(&*self.store, None)
+            .await?
+            .autonomy()
+            .limit_percent;
+        let readings = self.store.account_limits(Some(&node.name)).await?;
+        let held_autonomy = offered
+            .iter()
+            .filter(|h| {
+                let rows: Vec<_> = readings
+                    .iter()
+                    .filter(|l| &l.key.harness == *h)
+                    .cloned()
+                    .collect();
+                capacity::over_limit(capacity::headroom_of(&rows, now), limit_percent)
+            })
+            .cloned()
+            .collect();
         let (plaintext, hash) = auth::mint()?;
         let offer = ClaimOffer {
             harnesses: offered,
             token_id: TokenId::new(),
             token_hash: hash,
-            now: self.clock.now(),
+            now,
             max_running: self.lifecycle.fleet_limits(None).max_concurrent_runs,
+            held_autonomy,
         };
         let Some(run) = self.store.fleet_claim(node.id, &offer).await? else {
             return Ok(None);

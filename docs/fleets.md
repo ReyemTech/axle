@@ -169,7 +169,9 @@ run on the project's `fleet.default_harness` instead (requested by `axle`, reaso
   unpriced API usage) queues nothing.
 - A node must be active, online and offer the harness signed in. Its account readings (host =
   the node's name) go through the same subscription gate as sessions: a reading at or above
-  `work.autonomy_limit_percent` holds it; no reading does not.
+  `work.autonomy_limit_percent` holds it; no reading does not. A node is checked again when
+  it claims: a node held for a harness takes no autonomous run on it (the owner-level
+  `work.autonomy_limit_percent` applies there), while your own **Run on fleet** runs still go.
 - Autonomy queues no more runs than the kept nodes have capacity for, counting the scope's
   live runs, and at most `work.autonomy_max_nudges` runs of one task a day.
 - The task's sit time and offer backoff are pick up's own.

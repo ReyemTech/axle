@@ -242,6 +242,9 @@ pub struct ClaimOffer {
     /// `FleetLimits::max_concurrent_runs`: no claim while the scope holds this many
     /// claimed, preparing or running runs.
     pub max_running: Option<u32>,
+    /// Harnesses whose account on this node is at autonomy's subscription limit: the claim
+    /// skips autonomy's runs (`reason = 'autonomy'`) on them, a human's runs still go.
+    pub held_autonomy: Vec<String>,
 }
 
 /// A node's heartbeat (`Store::fleet_heartbeat`).

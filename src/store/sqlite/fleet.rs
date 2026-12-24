@@ -513,6 +513,8 @@ impl SqliteStore {
                 AND (r.require_labels_json IS NULL
                      OR NOT EXISTS (SELECT 1 FROM json_each(r.require_labels_json) w
                                      WHERE w.value NOT IN (SELECT value FROM json_each(?4))))
+                AND NOT (r.reason = 'autonomy'
+                         AND r.harness IN (SELECT value FROM json_each(?5)))
               ORDER BY ",
             priority_rank!(),
             " DESC, r.queued_at, r.id LIMIT 1"
@@ -521,6 +523,7 @@ impl SqliteStore {
         .bind(&harnesses)
         .bind(&name)
         .bind(&labels)
+        .bind(serde_json::to_string(&offer.held_autonomy).unwrap_or_default())
         .fetch_optional(&mut *tx)
         .await?;
         let Some(picked) = picked else {

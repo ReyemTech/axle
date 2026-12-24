@@ -5853,6 +5853,7 @@ store_matrix!(run_context_returns_a_runs_framed_record, |store: Arc<
                 token_hash: "run-token-hash".into(),
                 now,
                 max_running: None,
+                held_autonomy: Vec::new(),
             },
         )
         .await
