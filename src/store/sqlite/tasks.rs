@@ -29,7 +29,14 @@ use super::common::{
     transition_in, ts, unsatisfied_in, uuid_of, write_task_rows,
 };
 
-type PreviousTaskEdit = (String, String, String, Option<String>, Option<String>);
+type PreviousTaskEdit = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+);
 
 pub(super) async fn enqueue_source_lifecycle_in(
     tx: &mut SqliteConnection,
@@ -1999,12 +2006,12 @@ impl SqliteStore {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let previous: Option<PreviousTaskEdit> =
-            sqlx::query_as("SELECT title, body, docs, eligible_host, eligible_harness FROM tasks WHERE scope_id = ?1 AND id = ?2")
+            sqlx::query_as("SELECT title, body, docs, eligible_host, eligible_harness, expected_prs FROM tasks WHERE scope_id = ?1 AND id = ?2")
                 .bind(in_scope)
                 .bind(req.task.to_string())
                 .fetch_optional(&mut *tx)
                 .await?;
-        let Some((title, body, docs, host, harness)) = previous else {
+        let Some((title, body, docs, host, harness, expected_prs)) = previous else {
             return Ok(None);
         };
         let docs: Vec<String> = serde_json::from_str(&docs)
@@ -2013,11 +2020,16 @@ impl SqliteStore {
             "UPDATE tasks
                 SET title = COALESCE(?2, title), body = COALESCE(?3, body),
                     docs = COALESCE(?8, docs),
+                    expected_prs = CASE WHEN ?10 THEN ?11 ELSE expected_prs END,
                     eligible_host = CASE WHEN ?9 THEN NULL ELSE eligible_host END,
                     eligible_harness = CASE WHEN ?9 THEN NULL ELSE eligible_harness END,
                     version = version + 1, updated_at = ?4
               WHERE scope_id = ?1 AND id = ?5
                 AND status NOT IN ('done', 'cancelled')
+                AND (NOT ?10 OR (status <> 'delivering'
+                     AND (delivery_stage IS NULL OR delivery_stage = 'in_pr')
+                     AND NOT EXISTS (SELECT 1 FROM task_stages s WHERE s.task_id = tasks.id
+                     AND s.scope_id = tasks.scope_id AND s.stage <> 'in_pr')))
                 AND (created_by_agent_id = ?6
                      OR (owner_session_id = ?7
                          AND status IN ('planning', 'claimed', 'blocked', 'review')))
@@ -2036,6 +2048,8 @@ impl SqliteStore {
                 .map(|d| serde_json::Value::from(d.to_vec()).to_string()),
         )
         .bind(req.clear_eligibility)
+        .bind(req.expected_prs.is_some())
+        .bind(req.expected_prs.flatten())
         .fetch_optional(&mut *tx)
         .await?
         .as_ref()
@@ -2049,6 +2063,7 @@ impl SqliteStore {
                 body,
                 docs,
                 Eligibility { host, harness },
+                expected_prs,
             ));
             insert_event(&mut tx, in_scope, &event, req.token).await?;
         }

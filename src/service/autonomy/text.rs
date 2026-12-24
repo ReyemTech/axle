@@ -108,6 +108,7 @@ pub(crate) mod tests {
             done_at: None,
             acked_at: None,
             version: 0,
+            expected_prs: None,
             requires_plan: false,
             plan_state: PlanState::None,
             sanctioned: false,

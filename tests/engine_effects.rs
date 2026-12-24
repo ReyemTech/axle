@@ -2402,3 +2402,162 @@ store_matrix!(
         assert!(seen.contains("the PR comment failed (server)"), "{seen}");
     }
 );
+
+store_matrix!(
+    expected_prs_keeps_blocked_task_and_dependencies_until_last_merge,
+    |store| async move {
+        use axle::domain::{DependUntil, PrState, WaitingOn};
+        use axle::service::tasks::BlockInput;
+        let f = fx(store).await;
+        let blocked = f
+            .tasks
+            .block_with(
+                &f.owner,
+                f.task,
+                BlockInput {
+                    reason: Some("more PRs".into()),
+                    waiting_on: Some(WaitingOn::Human),
+                    unblock: None,
+                    until: None,
+                },
+            )
+            .await
+            .unwrap();
+        let declared = f
+            .tasks
+            .edit_with_options(&f.owner, f.task, None, None, None, false, Some(Some(3)))
+            .await
+            .unwrap();
+        assert_eq!(declared.version, blocked.version + 1);
+        let mut dependents = Vec::new();
+        for until in [DependUntil::Merged, DependUntil::Done] {
+            dependents.push(
+                f.tasks
+                    .create(
+                        Caller::Human,
+                        NewTask {
+                            project_id: blocked.project_id,
+                            title: until.as_str().into(),
+                            blocked_by: vec![f.task],
+                            blocked_until: Some(until),
+                            ..NewTask::default()
+                        },
+                    )
+                    .await
+                    .unwrap()
+                    .id,
+            );
+        }
+        for number in [9, 9, 10, 11, 12] {
+            if number != 9 {
+                f.delivery
+                    .link_pr(
+                        Caller::Agent(&f.owner),
+                        f.task,
+                        &format!("https://github.com/acme/web/pull/{number}"),
+                    )
+                    .await
+                    .unwrap();
+            }
+            f.store
+                .update_pr_snapshot(
+                    &axle::store::PrSnapshot {
+                        repo: "acme/web".into(),
+                        number,
+                        state: if number == 10 {
+                            PrState::Closed
+                        } else {
+                            PrState::Merged
+                        },
+                        title: "t".into(),
+                        head_ref: format!("feat/{number}"),
+                        head_sha: "aaaaaaaa1".into(),
+                        base_ref: "main".into(),
+                        default_branch: Some("main".into()),
+                        merged_at: (number != 10).then_some(T0),
+                        merge_commit_sha: Some("abcd1234".into()),
+                        mergeable: None,
+                        opened_at: None,
+                    },
+                    T0,
+                )
+                .await
+                .unwrap();
+            let pr = f
+                .store
+                .task_prs(&[f.task])
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|p| p.number == Some(number))
+                .unwrap();
+            let seen = if number == 9 {
+                blocked.clone()
+            } else {
+                f.task().await
+            };
+            f.delivery
+                .engine_advance_merged(&seen, &pr, Some("abcd1234"))
+                .await
+                .unwrap();
+            f.delivery
+                .engine_complete_merged(&seen, &pr, number, Some("abcd1234"), None)
+                .await
+                .unwrap();
+            assert_eq!(f.delivery.complete_released().await.unwrap(), 0);
+            let current = f.task().await;
+            if number < 12 {
+                assert_eq!(current.delivery_stage, Some(DeliveryStage::InPr));
+                assert_eq!(current.status, TaskStatus::Blocked);
+                assert_eq!(current.block, blocked.block);
+            } else {
+                assert_eq!(current.delivery_stage, Some(DeliveryStage::Merged));
+                assert_eq!(current.status, TaskStatus::Delivering);
+                assert!(
+                    f.tasks
+                        .edit_with_options(&f.owner, f.task, None, None, None, false, Some(None))
+                        .await
+                        .is_err()
+                );
+            }
+            for (i, &id) in dependents.iter().enumerate() {
+                let open = f.store.unsatisfied_blockers(id).await.unwrap().is_empty();
+                assert_eq!(open, number == 12 && i == 0);
+            }
+        }
+        // Replaying a delivery cannot unblock either dependent twice.
+        for _ in 0..2 {
+            f.store
+                .advance_stage(&axle::store::StageMove {
+                    task: f.task,
+                    to: DeliveryStage::Released,
+                    implied: vec![],
+                    signal_id: None,
+                    detail: None,
+                    actor: axle::domain::Actor::Human,
+                    token: None,
+                    now: T0,
+                    unblock: Some(axle::store::UnblockRule {
+                        live_since: T0 - Duration::seconds(90),
+                        default_ttl: Duration::minutes(15),
+                    }),
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(f.task().await.status, TaskStatus::Done);
+        for id in dependents {
+            assert!(f.store.unsatisfied_blockers(id).await.unwrap().is_empty());
+            assert_eq!(
+                f.store
+                    .task_events(id)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .filter(|e| e.kind == axle::domain::TaskEventKind::Unblocked)
+                    .count(),
+                1
+            );
+        }
+    }
+);

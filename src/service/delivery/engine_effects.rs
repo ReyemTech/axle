@@ -1194,6 +1194,9 @@ impl DeliveryService {
                 .await?
             {
                 Some(_) => Effect::Done(format!("completed the task on the merge of PR #{number}")),
+                None if task.expected_prs.is_some() => {
+                    Effect::Moved("recheck the expected PRs and their landings".into())
+                }
                 None => Effect::Already(format!("the task is {}", task.status.as_str())),
             },
         )

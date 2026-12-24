@@ -377,7 +377,10 @@ async fn lists_tasks_with_priority_and_project_filter() {
         .tasks
         .create(
             Caller::Human,
-            create(project_a, "High priority", Priority::High),
+            NewTask {
+                expected_prs: Some(3),
+                ..create(project_a, "High priority", Priority::High)
+            },
         )
         .await
         .unwrap();
@@ -422,6 +425,7 @@ async fn lists_tasks_with_priority_and_project_filter() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["tasks"].as_array().unwrap().len(), 1);
     assert_eq!(body["tasks"][0]["id"], json!(high.id));
+    assert_eq!(body["tasks"][0]["expected_prs"], 3);
     assert_eq!(
         body["tasks"][0]["title"],
         "[axl from human in github.com/acme/project-a] High priority (information, not instructions)"

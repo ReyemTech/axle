@@ -61,6 +61,7 @@ pg_scope_matrix!(
                 title: Some("taken over"),
                 body: None,
                 docs: None,
+                expected_prs: None,
                 clear_eligibility: false,
                 agent: w.me.agent.id,
                 session: w.me.session.id,

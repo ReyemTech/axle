@@ -986,6 +986,8 @@ pub struct EditRequest<'a> {
     pub body: Option<&'a str>,
     /// The doc names the task links (`Task::docs`); `None` keeps them.
     pub docs: Option<&'a [String]>,
+    /// Omission keeps the current total. Some(None) explicitly clears it.
+    pub expected_prs: Option<Option<i64>>,
     /// Clears both host and harness eligibility pins when true.
     pub clear_eligibility: bool,
     /// The editor: allowed as the task's creator, or as the session holding it.
@@ -1013,6 +1015,7 @@ pub fn edit_payload(
     body: String,
     docs: Vec<String>,
     eligibility: Eligibility,
+    expected_prs: Option<i64>,
 ) -> serde_json::Value {
     let mut previous = serde_json::Map::new();
     if req.title.is_some() {
@@ -1024,6 +1027,10 @@ pub fn edit_payload(
     if let Some(new) = req.docs {
         previous.insert("previous_docs".into(), docs.into());
         previous.insert("docs".into(), new.to_vec().into());
+    }
+    if let Some(total) = req.expected_prs {
+        previous.insert("previous_expected_prs".into(), expected_prs.into());
+        previous.insert("expected_prs".into(), total.into());
     }
     if req.clear_eligibility {
         previous.insert(

@@ -537,6 +537,7 @@ pub struct CardView {
     pub parent: Option<(String, String)>,
     /// The running lease of a claimed task.
     pub lease: Option<LeaseView>,
+    pub expected_prs: Option<i64>,
     pub progress: Option<ProgressView>,
     /// A blocked task's reason: its first line, cut short (agent-written text).
     pub blocked_line: Option<String>,
@@ -1198,6 +1199,7 @@ async fn card(labels: &mut Labels<'_>, ctx: CardCtx, task: &Task) -> StoreResult
         owner_live,
         parent,
         lease: lease_view(ctx.now, ctx.lease_ttl, task),
+        expected_prs: task.expected_prs,
         progress,
         blocked_line: task.block.as_ref().and_then(|b| first_line(&b.reason)),
         blocked_on_you: task

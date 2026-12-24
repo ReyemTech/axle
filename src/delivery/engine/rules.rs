@@ -1697,6 +1697,7 @@ impl RulePass {
                     completed_at: None,
                     live_children,
                     // Read for auto-complete only; auto-merge's gates do not look at it.
+                    expected_prs: g.task.expected_prs,
                     specs_pending: None,
                 })
             }
@@ -2166,6 +2167,7 @@ impl RulePass {
                 stage,
                 completed_at,
                 live_children,
+                expected_prs: f.task.expected_prs,
                 specs_pending,
             }),
             review_max_rounds: max,

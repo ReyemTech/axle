@@ -163,6 +163,10 @@ fn by_table(rows: &[(String, ArchiveRow)]) -> BTreeMap<String, Vec<String>> {
 
 async fn seed_store(store: &dyn Store, raw: &RawDb) {
     seed(raw).await;
+    raw.execute(&format!(
+        "UPDATE tasks SET expected_prs = 3 WHERE id = '{K1}'"
+    ))
+    .await;
     seed_task_sources(raw).await;
     raw.execute(&format!(
         r#"INSERT INTO process_observations
@@ -984,9 +988,19 @@ async fn carries_priority(
             .iter()
             .any(|r| r.get("priority") == Some(&"urgent".into()))
     );
+    assert!(
+        tasks
+            .iter()
+            .any(|row| row.get("expected_prs") == Some(&3.into()))
+    );
     let seq = sink.snapshot.as_ref().unwrap().outbox_seq;
     import(&*dst, &sink, &plan(seq)).await.expect("import");
     for raw in [&src_raw, &dst_raw] {
+        assert_eq!(
+            raw.count("SELECT COUNT(*) FROM tasks WHERE expected_prs = 3")
+                .await,
+            1
+        );
         assert_eq!(
             raw.count("SELECT COUNT(*) FROM tasks WHERE priority = 'urgent'")
                 .await,
@@ -1006,6 +1020,7 @@ async fn without_task_extensions_import_defaults(
     let mut sink = export(&*src).await;
     for (table, row) in &mut sink.rows {
         if table == "tasks" {
+            row.remove("expected_prs");
             row.remove("priority");
             row.remove("size");
             row.remove("requirements_json");
@@ -1017,7 +1032,7 @@ async fn without_task_extensions_import_defaults(
     assert!(tasks > 0);
     assert_eq!(
         dst_raw
-            .count("SELECT COUNT(*) FROM tasks WHERE priority = 'normal'")
+            .count("SELECT COUNT(*) FROM tasks WHERE priority = 'normal' AND expected_prs IS NULL")
             .await,
         tasks
     );

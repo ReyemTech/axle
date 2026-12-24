@@ -580,3 +580,35 @@ store_matrix!(complete_released_is_bounded_and_gated, |store| async move {
     let t = f.store.get_task(gated).await.unwrap().unwrap();
     assert_eq!(t.status, TaskStatus::Open);
 });
+
+store_matrix!(
+    expected_prs_holds_release_that_skips_merged,
+    |store| async move {
+        let f = fx(store).await;
+        f.delivery
+            .set_stages(
+                &f.project,
+                vec![DeliveryStage::InPr, DeliveryStage::Released],
+            )
+            .await
+            .unwrap();
+        let id = f.tasks[0];
+        f.svc
+            .edit_with_options(&f.owner, id, None, None, None, false, Some(Some(3)))
+            .await
+            .unwrap();
+        let r = release("release:1", "v1", Some(true));
+        let s = snapshot(9, view(vec![r.clone()], vec![]));
+        f.perform(0, released(r), &s).await;
+        assert_eq!(f.stage(0).await, Some(DeliveryStage::InPr));
+        assert_eq!(f.delivery.complete_released().await.unwrap(), 0);
+        assert!(
+            f.store
+                .task_stages(id)
+                .await
+                .unwrap()
+                .iter()
+                .all(|row| row.stage == DeliveryStage::InPr)
+        );
+    }
+);

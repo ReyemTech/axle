@@ -920,7 +920,8 @@ impl Observer {
         // any), so PRs that keep failing cannot hold the allowance from the rest.
         let mut due = Vec::new();
         for f in linked {
-            if !f.delivery.stages.contains(&DeliveryStage::Merged)
+            if (!f.delivery.stages.contains(&DeliveryStage::Merged)
+                && f.task.expected_prs.is_none())
                 || f.task
                     .delivery_stage
                     .is_some_and(|stage| stage >= DeliveryStage::Merged)

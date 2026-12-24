@@ -1196,6 +1196,15 @@
             }
           ]
         },
+        "expected_prs": {
+          "description": "Total PRs that must land before automatic completion. Include plan PRs.",
+          "format": "int64",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "from_message": {
           "description": "Promote this message (id) to the task; an empty title / body default to its own.",
           "type": [
@@ -1881,6 +1890,16 @@
           },
           "type": [
             "array",
+            "null"
+          ]
+        },
+        "expected_prs": {
+          "default": null,
+          "description": "Total PRs that must land. Set before the first merge. Null clears it before\ncompletion or Merged. Creator or owner only.",
+          "format": "int64",
+          "minimum": 1,
+          "type": [
+            "integer",
             "null"
           ]
         },
