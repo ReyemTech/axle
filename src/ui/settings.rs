@@ -2628,28 +2628,21 @@ async fn write(
     key: &str,
     w: Write,
 ) -> UiResult<(&'static KeySpec, Option<Value>, bool)> {
-    let spec = crate::settings::check_key(scope, key)
-        .map_err(|e| write_error(SettingsError::Invalid(e)))?;
-    let previous = state
-        .store
-        .list_settings(scope)
-        .await?
-        .into_iter()
-        .find(|r| r.key == spec.key)
-        .map(|r| r.value);
-    let now = state.clock.now();
-    let changed = match w {
-        Write::Set(v) => settings::set(&*state.store, now, scope, spec.key, &v).await,
-        Write::Reset => settings::reset(&*state.store, now, scope, spec.key).await,
-    }
+    let value = match &w {
+        Write::Set(v) => Some(v),
+        Write::Reset => None,
+    };
+    let w = settings::write(
+        &*state.store,
+        &state.bus,
+        state.clock.now(),
+        scope,
+        key,
+        value,
+    )
+    .await
     .map_err(write_error)?;
-    if changed {
-        state
-            .bus
-            .emit(Event::settings_changed(scope, spec.key))
-            .await;
-    }
-    Ok((spec, previous, changed))
+    Ok((w.spec, w.previous, w.changed))
 }
 
 /// The answer to a one-key write: with htmx, the row out of band and a toast with Undo

@@ -1702,6 +1702,10 @@ impl Store for SqliteStore {
         SqliteStore::task_events_page(self, id, kind, before, limit).await
     }
 
+    async fn human_event_devices(&self, id: TaskId) -> StoreResult<Vec<(uuid::Uuid, String)>> {
+        SqliteStore::human_event_devices(self, id).await
+    }
+
     async fn task_events_activity_page(
         &self,
         project: Option<ProjectId>,
@@ -2245,6 +2249,14 @@ impl Store for SqliteStore {
 
     async fn insert_message_once(&self, message: &Message) -> StoreResult<Option<Message>> {
         SqliteStore::insert_message_once(self, message).await
+    }
+
+    async fn insert_request_reply(
+        &self,
+        message: &Message,
+        version: i64,
+    ) -> StoreResult<Option<Message>> {
+        SqliteStore::insert_request_reply(self, message, version).await
     }
 
     async fn insert_free_pusher_note(

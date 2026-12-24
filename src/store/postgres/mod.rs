@@ -1723,6 +1723,10 @@ impl Store for PostgresStore {
         PostgresStore::task_events_page(self, id, kind, before, limit).await
     }
 
+    async fn human_event_devices(&self, id: TaskId) -> StoreResult<Vec<(Uuid, String)>> {
+        PostgresStore::human_event_devices(self, id).await
+    }
+
     async fn task_events_activity_page(
         &self,
         project: Option<ProjectId>,
@@ -2266,6 +2270,14 @@ impl Store for PostgresStore {
 
     async fn insert_message_once(&self, message: &Message) -> StoreResult<Option<Message>> {
         PostgresStore::insert_message_once(self, message).await
+    }
+
+    async fn insert_request_reply(
+        &self,
+        message: &Message,
+        version: i64,
+    ) -> StoreResult<Option<Message>> {
+        PostgresStore::insert_request_reply(self, message, version).await
     }
 
     async fn insert_free_pusher_note(

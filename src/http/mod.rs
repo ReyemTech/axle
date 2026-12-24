@@ -950,8 +950,9 @@ pub(crate) fn router_with(state: AppState, extensions: Router) -> Router {
             "/v1",
             v1::routes()
                 .merge(fleet::routes())
-                .merge(operator::routes())
+                .merge(operator::routes(state.clone()))
                 .route_layer(middleware::from_fn_with_state(state.clone(), require_token))
+                .merge(operator::spec_routes())
                 .merge(enroll::routes())
                 .merge(forge::routes())
                 .merge(admin::routes(state.clone()))

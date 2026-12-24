@@ -1242,6 +1242,20 @@ impl PostgresStore {
         .collect()
     }
 
+    pub(super) async fn human_event_devices(&self, id: TaskId) -> StoreResult<Vec<(Uuid, String)>> {
+        sqlx::query(
+            "SELECT e.id, t.label
+               FROM task_events e JOIN tokens t ON t.id = e.token_id
+              WHERE e.task_id = $1 AND e.actor_agent_id IS NULL AND t.kind = 'operator'",
+        )
+        .bind(id.as_uuid())
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(|r| Ok((r.try_get("id")?, r.try_get("label")?)))
+        .collect()
+    }
+
     pub(super) async fn task_events_activity_page(
         &self,
         project: Option<ProjectId>,

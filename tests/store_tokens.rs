@@ -475,3 +475,97 @@ store_matrix!(an_operator_login_keeps_the_approved_role, |store: Arc<
     assert_eq!(verified.kind, TokenKind::Agent);
     assert_eq!(verified.role, None);
 });
+
+store_matrix!(
+    human_writes_through_a_device_record_its_token,
+    |store: Arc<dyn Store>| async move {
+        use axle::domain::EnrollmentPurpose;
+        use axle::service::enroll::EnrollService;
+        use axle::service::identity::{IdentityInput, IdentityService};
+        use axle::service::tasks::{Caller, NewTask, TaskService};
+        use axle::store::HUMAN_VIA;
+        let clock = Arc::new(TestClock::new(datetime!(2026-12-23 9:00 UTC)));
+        let auth = AuthService::new(store.clone(), clock.clone());
+        let enroll = EnrollService::new(
+            store.clone(),
+            clock.clone(),
+            EventBus::new(store.clone(), clock.clone()),
+        );
+        let issued = enroll
+            .issue_code_for("my phone", EnrollmentPurpose::Operator)
+            .await
+            .unwrap();
+        let (plaintext, _) = enroll
+            .exchange_for(&issued.code, "pixel", None, EnrollmentPurpose::Operator)
+            .await
+            .unwrap()
+            .unwrap();
+        let device = auth
+            .verify_scoped(&plaintext, clock.now())
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        let (agent_token, _) = auth.create("mac").await.unwrap();
+        let agent = IdentityService::resolve(
+            &*store,
+            &*clock,
+            IdentityInput {
+                project_key: Some("github.com/acme/infra".into()),
+                folder: None,
+                host: "mac".into(),
+                harness: "claude-code".into(),
+                session: SessionId::new(),
+                token: agent_token,
+            },
+        )
+        .await
+        .unwrap();
+        let svc = TaskService::new(
+            store.clone(),
+            clock.clone(),
+            Duration::minutes(15),
+            Duration::hours(2),
+            Duration::seconds(90),
+        );
+        let new = || NewTask {
+            project_id: agent.agent.project_id.unwrap(),
+            title: "rotate the keys".into(),
+            body: "all of them".into(),
+            ..NewTask::default()
+        };
+
+        // The UI's write: no device.
+        let plain = svc.create(Caller::Human, new()).await.unwrap();
+        assert!(
+            store
+                .human_event_devices(plain.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Through the device: every event the human wrote names it.
+        let via = HUMAN_VIA
+            .scope(device, svc.create(Caller::Human, new()))
+            .await
+            .unwrap();
+        let devices = store.human_event_devices(via.id).await.unwrap();
+        let events = svc.get(via.id).await.unwrap().events;
+        assert_eq!(devices.len(), events.len());
+        assert!(devices.iter().all(|(id, label)| {
+            label == "my phone (pixel)" && events.iter().any(|e| e.id == *id)
+        }));
+        // An agent's write keeps its own token, even inside the scope.
+        let agents = HUMAN_VIA
+            .scope(device, svc.create(Caller::Agent(&agent), new()))
+            .await
+            .unwrap();
+        assert!(
+            store
+                .human_event_devices(agents.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+);

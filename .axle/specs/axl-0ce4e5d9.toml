@@ -1,0 +1,15 @@
+# .axle/specs/axl-0ce4e5d9.toml: operator routes and the OpenAPI spec
+
+[[spec]]
+name = "plan-approval-as-human-via-device"
+run = "cargo nextest run --test server -E 'test(/^http_operator::plan_approval_is_the_human_via_the_device/)'"
+
+# Option C lets a device write settings; the name stays, the meaning is
+# "a device token cannot list or revoke devices".
+[[spec]]
+name = "device-cannot-write-settings"
+run = "cargo nextest run --test server -E 'test(/^http_operator::device_token_cannot_write_settings/)'"
+
+[[spec]]
+name = "openapi-matches-router"
+run = "cargo nextest run --test server -E 'test(/^http_operator::openapi_lists_every_operator_route/)'"

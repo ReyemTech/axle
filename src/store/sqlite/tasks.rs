@@ -1339,6 +1339,27 @@ impl SqliteStore {
         .collect()
     }
 
+    pub(super) async fn human_event_devices(
+        &self,
+        id: TaskId,
+    ) -> StoreResult<Vec<(uuid::Uuid, String)>> {
+        let in_scope = self.db.scope();
+        sqlx::query(
+            "SELECT e.id, t.label
+               FROM task_events e
+               JOIN tokens t /* unscoped: server-level */ ON t.id = e.token_id
+              WHERE e.scope_id = ?1 AND e.task_id = ?2 AND e.actor_agent_id IS NULL
+                AND t.kind = 'operator'",
+        )
+        .bind(in_scope)
+        .bind(id.to_string())
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(|r| Ok((uuid_of(r.try_get("id")?)?, r.try_get("label")?)))
+        .collect()
+    }
+
     pub(super) async fn task_events_activity_page(
         &self,
         project: Option<ProjectId>,

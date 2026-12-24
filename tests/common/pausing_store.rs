@@ -1309,6 +1309,11 @@ impl Store for PausingStore {
         self.inner.task_events_page(id, kind, before, limit).await
     }
 
+    async fn human_event_devices(&self, id: TaskId) -> StoreResult<Vec<(uuid::Uuid, String)>> {
+        self.before("human_event_devices").await;
+        self.inner.human_event_devices(id).await
+    }
+
     async fn task_events_activity_page(
         &self,
         project: Option<ProjectId>,
@@ -1497,6 +1502,15 @@ impl Store for PausingStore {
         self.before("insert_free_pusher_note").await;
         self.maybe_fail("insert_free_pusher_note")?;
         self.inner.insert_free_pusher_note(req).await
+    }
+
+    async fn insert_request_reply(
+        &self,
+        message: &Message,
+        version: i64,
+    ) -> StoreResult<Option<Message>> {
+        self.before("insert_request_reply").await;
+        self.inner.insert_request_reply(message, version).await
     }
 
     async fn insert_message_once(&self, message: &Message) -> StoreResult<Option<Message>> {

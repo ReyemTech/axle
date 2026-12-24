@@ -1630,6 +1630,9 @@ pub trait Store: Send + Sync {
         before: Option<uuid::Uuid>,
         limit: u32,
     ) -> StoreResult<Vec<TaskEvent>>;
+    /// The human's events on task `id` made through an operator device (`HUMAN_VIA`): each
+    /// event's id with the device token's label, for "you, via <device>" on the timeline.
+    async fn human_event_devices(&self, id: TaskId) -> StoreResult<Vec<(uuid::Uuid, String)>>;
     /// Cross-project task event feed, newest first. When `project` is set, includes tasks
     /// led by or involving that project. `before` is the last event id from the prior page.
     async fn task_events_activity_page(
@@ -2145,6 +2148,15 @@ pub trait Store: Send + Sync {
     /// transaction that locks the task (on Postgres the task row, across replicas; SQLite's
     /// write lock), so concurrent calls insert it once. `None` when it was already there.
     async fn insert_message_once(&self, message: &Message) -> StoreResult<Option<Message>>;
+    /// Inserts `message` (the human's reply in a work request's thread) only while its task
+    /// is still a `requested` task at `version`: the check and the insert are one
+    /// transaction holding the task (the row lock on Postgres, SQLite's write lock). `None`:
+    /// the request changed, nothing was written.
+    async fn insert_request_reply(
+        &self,
+        message: &Message,
+        version: i64,
+    ) -> StoreResult<Option<Message>>;
     /// Inserts a free pusher announcement only while its follow-up remains unheld.
     async fn insert_free_pusher_note(
         &self,

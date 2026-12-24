@@ -1416,9 +1416,19 @@ pub(super) async fn render_task_page_with(
     } else {
         None
     };
+    // The human's events made through a paired device say which ("you, via Pixel").
+    let devices: std::collections::HashMap<_, _> = if page.iter().any(|e| e.actor == Actor::Human) {
+        store.human_event_devices(id).await?.into_iter().collect()
+    } else {
+        Default::default()
+    };
     let mut events = Vec::with_capacity(page.len());
     for e in &page {
-        events.push(event_view(&mut labels, now, e).await?);
+        let mut view = event_view(&mut labels, now, e).await?;
+        if let Some(device) = devices.get(&e.id) {
+            view.actor = format!("{}, via {device}", view.actor);
+        }
+        events.push(view);
     }
 
     let evidence = store

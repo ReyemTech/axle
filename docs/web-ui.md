@@ -1343,6 +1343,8 @@ list. One-line previews stay plain text.
   the note *busy* when your post or decision reached the agent mid-turn (or a peer/task cap
   that held it, such as *session cap: 1 wake per minute*), then *wake sent* once its session
   was idle and the cap allowed it. Human mail bypasses these caps ([wake-ups](concepts.md#wake-ups)).
+  What you did through a paired device ([the operator API](operator-api.md)) shows as *you,
+  via* the device's name.
   Autonomy's own steps say why: *autonomy nudged* "Autonomy nudge 2 of 3: Axle started this
   turn because the agent was idle 15 minutes holding this task", *routed* "Routed to
   `project/host/harness` by autonomy (oldest open task)" or "(next after a finished task)",

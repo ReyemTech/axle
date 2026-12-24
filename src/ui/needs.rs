@@ -795,6 +795,13 @@ const EVERY_SOURCE: [Source; 20] = [
     Source::Replies,
 ];
 
+/// The cards Needs you shows now (neither snoozed nor dismissed), in its order: what
+/// `GET /v1/operator/needs` lists.
+pub(crate) async fn shown(state: &AppState) -> StoreResult<Vec<NeedCard>> {
+    let mut labels = Labels::load(&*state.store).await?;
+    Ok(Needs::load(state, &mut labels).await?.cards)
+}
+
 /// Every card, plans first, then tasks blocked on the human, then reviews, then messages;
 /// each group highest priority first, then oldest.
 pub(super) async fn needs_you(

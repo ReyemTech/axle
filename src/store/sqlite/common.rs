@@ -440,6 +440,7 @@ pub(super) async fn insert_event(
     event: &TaskEvent,
     token: Option<TokenId>,
 ) -> StoreResult<()> {
+    let token = crate::store::token_for(event.actor, token);
     let (agent, session) = live_actor(&mut *conn, in_scope, event.actor).await?.ids();
     sqlx::query(
         "INSERT INTO task_events
@@ -1109,6 +1110,7 @@ pub(super) async fn insert_message(
     m: &Message,
     token: Option<TokenId>,
 ) -> StoreResult<Message> {
+    let token = crate::store::token_for(m.from, token);
     let live = live_message(&mut *conn, in_scope, m).await?;
     let m = &live;
     let (from_agent, from_session) = m.from.ids();
@@ -1939,6 +1941,7 @@ pub(super) async fn insert_task_row(
     task: &Task,
     token: Option<TokenId>,
 ) -> StoreResult<()> {
+    let token = crate::store::token_for(task.created_by, token);
     let (by_agent, by_session) = task.created_by.ids();
     sqlx::query(
         "INSERT INTO tasks

@@ -250,6 +250,47 @@ pub async fn reset(
     Ok(store.put_setting(scope, spec.key, None, HUMAN, now).await? || old)
 }
 
+/// A one-key write ([`write`]): its spec, the scope's own value before it (`None`: it set
+/// none), and whether anything changed.
+#[derive(Debug, Clone)]
+pub struct Written {
+    pub spec: &'static crate::settings::KeySpec,
+    pub previous: Option<Value>,
+    pub changed: bool,
+}
+
+/// The human's write of one key (the UI's settings rows and `/v1/operator/settings`):
+/// `Some(value)` sets it (`set`), `None` resets it (`reset`). A change is published on
+/// `bus` (`SettingsChanged`).
+pub async fn write(
+    store: &dyn Store,
+    bus: &EventBus,
+    now: OffsetDateTime,
+    scope: SettingScope,
+    key: &str,
+    value: Option<&Value>,
+) -> Result<Written, SettingsError> {
+    let spec = check_key(scope, key)?;
+    let previous = store
+        .list_settings(scope)
+        .await?
+        .into_iter()
+        .find(|r| r.key == spec.key)
+        .map(|r| r.value);
+    let changed = match value {
+        Some(v) => set(store, now, scope, spec.key, v).await?,
+        None => reset(store, now, scope, spec.key).await?,
+    };
+    if changed {
+        bus.emit(Event::settings_changed(scope, spec.key)).await;
+    }
+    Ok(Written {
+        spec,
+        previous,
+        changed,
+    })
+}
+
 /// Every project's effective settings at once, from one read: projects that set nothing
 /// share the owner's.
 #[derive(Debug, Clone)]

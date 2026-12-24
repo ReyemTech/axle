@@ -1,9 +1,9 @@
 # HTTP API
 
-Axle's HTTP surface today is small: health probes, the MCP endpoint, and a `/v1` JSON API
-that exists for the bridge and the hooks. A documented public API covering every MCP tool
-and UI action is planned; see [the roadmap](../ROADMAP.md#2-public-http-api). Until then,
-treat `/v1` as internal: it may change between releases.
+Axle's HTTP surface: health probes, the MCP endpoint, and a `/v1` JSON API. **`/v1/operator`
+is stable**: the [operator API](operator-api.md), for clients that act as you, described by
+`GET /v1/openapi.json`. The rest of `/v1` exists for the bridge and the hooks: treat it as
+internal, it may change between releases.
 
 | Path | Auth | Purpose |
 |---|---|---|
@@ -47,7 +47,8 @@ treat `/v1` as internal: it may change between releases.
 | `GET /v1/settings` | bearer token | The effective settings, for the owner or one project (read-only) |
 | `GET /v1/autonomy` | bearer token | What autonomy does per project and why not: mode, holds, limits, budget (read-only) |
 | `POST /v1/token/revoke` | bearer token | Revoke the calling token |
-| `GET /v1/operator/me` | operator token | The operator token's label, role and scope |
+| `/v1/operator/*` | operator token | The [operator API](operator-api.md): act as you (stable) |
+| `GET /v1/openapi.json` | none | The operator API's OpenAPI 3.0 document |
 | `/ui/…` | UI sign-in | The [web UI](web-ui.md) (HTML, not an API) |
 
 ## Authentication
@@ -366,20 +367,17 @@ ignored, so there is no CSRF check. Each route takes a least role: `teammate`, t
 `device`, then `owner`. A token below it is 403 `{"error":"insufficient_role"}`. What a
 device token can and cannot do is in [the operator API threat model](operator-api-threat-model.md).
 
-| Route | Least role | Answer |
-|---|---|---|
-| `GET /v1/operator/me` | `teammate` | `{"token_id","label","role","scope":{"id","name"}}` |
-
-More routes (tasks, plans, messages, settings and an event stream) follow; see
-`docs/superpowers/specs/2026-12-23-public-operator-api-design.md`.
+Every route, with its body, answer and least role, is in [the operator API](operator-api.md)
+and in `GET /v1/openapi.json`. What a device does through it is recorded as you, with the
+device's token: the task page's history says "you, via <device>".
 
 ### `GET /v1/settings`
 
 The effective [settings](web-ui.md#settings) for `?project=<key>`, or the owner's defaults
 without it: the same object the [`settings_get`](mcp-tools.md#settings_get) tool returns,
 `{"project": {"key","display_name"} | null, "settings": {<key>: {"value","source","enforced"}}}`.
-An unknown project is 404. Settings are read-only here; only the web UI writes them, with a
-CSRF token.
+An unknown project is 404. Settings are read-only here; the web UI writes them (with a
+CSRF token), and so does a `device` operator token (`POST /v1/operator/settings/set`).
 
 ### `GET /v1/autonomy`
 

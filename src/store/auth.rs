@@ -72,3 +72,20 @@ pub(crate) fn enrollment_token_label(e: &Enrollment) -> String {
         EnrollmentKind::Device => format!("{} (device login)", e.host),
     }
 }
+
+tokio::task_local! {
+    /// The operator device token a request acts through (`http::operator`): the human's
+    /// task events, messages and tasks written while it is set record it as their
+    /// `token_id` (NULL for the human otherwise).
+    pub static HUMAN_VIA: TokenId;
+}
+
+/// The token a write by `actor` records: `token` when the caller gave one, else the
+/// operator device the human acts through (`HUMAN_VIA`), else none.
+pub fn token_for(actor: crate::domain::Actor, token: Option<TokenId>) -> Option<TokenId> {
+    token.or_else(|| {
+        matches!(actor, crate::domain::Actor::Human)
+            .then(|| HUMAN_VIA.try_with(|t| *t).ok())
+            .flatten()
+    })
+}

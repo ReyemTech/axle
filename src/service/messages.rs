@@ -64,6 +64,10 @@ pub enum MessageError {
     /// Quick replies are buttons in the human's UI; no other recipient can press them.
     #[error("options are only for messages to the human (to: {{\"human\": true}})")]
     OptionsNeedHuman,
+    /// A reply to a work request that is no longer the version the human read, or no
+    /// longer pending.
+    #[error("this request changed: review it again")]
+    RequestChanged,
     #[error(transparent)]
     Store(#[from] StoreError),
 }
@@ -322,6 +326,17 @@ pub fn check_body(body: &str) -> Result<(), MessageError> {
     Ok(())
 }
 
+/// How `send_inner` writes a message.
+#[derive(Debug, Clone, Copy)]
+enum Insert {
+    Plain,
+    /// The human's reply to their mail: the original is archived in the same transaction.
+    HumanReply,
+    /// The human's reply in a work request's thread, only while it is pending at this
+    /// version.
+    RequestAt(i64),
+}
+
 pub struct MessageService {
     store: Arc<dyn Store>,
     clock: Arc<dyn Clock>,
@@ -355,7 +370,8 @@ impl MessageService {
     }
 
     pub async fn send(&self, caller: &Actor, new: NewMessage) -> Result<Message, MessageError> {
-        self.send_inner(caller, new, Vec::new(), false).await
+        self.send_inner(caller, new, Vec::new(), Insert::Plain)
+            .await
     }
 
     /// `send`, offering the human quick replies (`check_options`). Only a message to the
@@ -370,7 +386,7 @@ impl MessageService {
         if !options.is_empty() && new.to != Address::Human {
             return Err(MessageError::OptionsNeedHuman);
         }
-        self.send_inner(caller, new, options, false).await
+        self.send_inner(caller, new, options, Insert::Plain).await
     }
 
     /// The human sends a message. When it replies to a message addressed to the human, it
@@ -405,8 +421,13 @@ impl MessageService {
             }
             None => false,
         };
+        let insert = if answers_human {
+            Insert::HumanReply
+        } else {
+            Insert::Plain
+        };
         let message = self
-            .send_inner(&Actor::Human, new, Vec::new(), answers_human)
+            .send_inner(&Actor::Human, new, Vec::new(), insert)
             .await?;
         if answers_human {
             self.archived(message.reply_to.into_iter().collect()).await;
@@ -427,7 +448,7 @@ impl MessageService {
         caller: &Actor,
         new: NewMessage,
         options: Vec<String>,
-        archive_original: bool,
+        insert: Insert,
     ) -> Result<Message, MessageError> {
         check_body(&new.body)?;
         if let Some(subject) = &new.subject {
@@ -456,12 +477,18 @@ impl MessageService {
         };
         // Publish and return the message as stored: an adoption that committed after `place`
         // resolved the recipient has the store redirect it to the survivor.
-        let message = if archive_original {
-            self.store
-                .insert_human_reply(&message, self.clock.now())
+        let message = match insert {
+            Insert::HumanReply => {
+                self.store
+                    .insert_human_reply(&message, self.clock.now())
+                    .await?
+            }
+            Insert::RequestAt(version) => self
+                .store
+                .insert_request_reply(&message, version)
                 .await?
-        } else {
-            self.store.insert_message(&message, token).await?
+                .ok_or(MessageError::RequestChanged)?,
+            Insert::Plain => self.store.insert_message(&message, token).await?,
         };
         if let Some(bus) = &self.events {
             bus.emit(Event::MessageCreated {
@@ -568,6 +595,105 @@ impl MessageService {
             .store
             .inbox(recipient(caller), &filter, self.clock.now())
             .await?)
+    }
+
+    /// The wake-up kill switch (the UI's toggle, `POST /v1/operator/wake-pause`): pauses or
+    /// resumes every wake-up, notes it in the human's inbox, and on resuming places the work
+    /// that queued up meanwhile (a failed placement is logged; the ticker retries). Returns
+    /// whether it changed.
+    pub async fn set_wake_paused(&self, pause: bool) -> Result<bool, MessageError> {
+        let mut settings = self.store.server_settings().await?;
+        if settings.wake_paused == pause {
+            return Ok(false);
+        }
+        settings.wake_paused = pause;
+        self.store
+            .put_server_settings(&settings, self.clock.now())
+            .await?;
+        let note = if pause {
+            "Wake-ups paused"
+        } else {
+            "Wake-ups resumed"
+        };
+        self.human_note(None, note.into()).await?;
+        if !pause
+            && let Some(wake) = &self.wake
+            && let Err(e) = wake.place_queued().await
+        {
+            eprintln!("axl: failed to place queued work after resuming wake-ups: {e}");
+        }
+        Ok(true)
+    }
+
+    /// Writes a thread-less system note to the human's inbox (and tells the live UI).
+    pub async fn human_note(
+        &self,
+        project: Option<ProjectId>,
+        body: String,
+    ) -> Result<(), MessageError> {
+        let message = Message {
+            id: MessageId::new(),
+            project_id: project,
+            from: Actor::Human,
+            to: Address::Human,
+            subject: None,
+            body,
+            importance: Importance::Normal,
+            task_id: None,
+            reply_to: None,
+            created_at: self.clock.now(),
+            kind: crate::domain::MessageKind::System,
+            options: Vec::new(),
+        };
+        let message = self.store.insert_message(&message, None).await?;
+        if let Some(bus) = &self.events {
+            bus.emit(Event::MessageCreated {
+                id: message.id,
+                to: message.to,
+                project_id: message.project_id,
+            })
+            .await;
+        }
+        Ok(())
+    }
+
+    /// The human answers the requester of work request `task` in its thread. The request
+    /// stays pending; the requester's agent is woken to read the answer (a requested task
+    /// has no owner, so the post itself wakes nobody). The reply is saved even when the wake
+    /// fails: that is logged, never a failed reply. `NotFound("task")`: no such task;
+    /// `RequestChanged`: it is no longer the pending request at `version` the human read.
+    pub async fn reply_to_request(
+        &self,
+        task: TaskId,
+        version: i64,
+        body: String,
+    ) -> Result<Message, MessageError> {
+        let found = self
+            .store
+            .get_task(task)
+            .await?
+            .ok_or(MessageError::NotFound("task"))?;
+        // The version is checked in the insert's transaction (`insert_request_reply`).
+        let sent = self
+            .send_inner(
+                &Actor::Human,
+                NewMessage {
+                    to: Address::Task(task),
+                    subject: None,
+                    body,
+                    importance: Importance::Normal,
+                    reply_to: None,
+                },
+                Vec::new(),
+                Insert::RequestAt(version),
+            )
+            .await?;
+        if let (Some(requester), Some(wake)) = (found.created_by.ids().0, &self.wake)
+            && let Err(e) = wake.wake_agent(requester, WakeTrigger::HumanReply).await
+        {
+            eprintln!("axl: failed to wake the requester of request {task}: {e}");
+        }
+        Ok(sent)
     }
 
     /// The human's unacked messages, oldest first; marks the returned ones delivered.

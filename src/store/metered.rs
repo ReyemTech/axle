@@ -1756,6 +1756,11 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn human_event_devices(&self, id: TaskId) -> StoreResult<Vec<(uuid::Uuid, String)>> {
+        self.timed("human_event_devices", self.inner.human_event_devices(id))
+            .await
+    }
+
     async fn task_events_activity_page(
         &self,
         project: Option<ProjectId>,
@@ -1960,6 +1965,18 @@ impl Store for MeteredStore {
     ) -> StoreResult<Message> {
         self.timed("insert_message", self.inner.insert_message(message, token))
             .await
+    }
+
+    async fn insert_request_reply(
+        &self,
+        message: &Message,
+        version: i64,
+    ) -> StoreResult<Option<Message>> {
+        self.timed(
+            "insert_request_reply",
+            self.inner.insert_request_reply(message, version),
+        )
+        .await
     }
 
     async fn insert_message_once(&self, message: &Message) -> StoreResult<Option<Message>> {
