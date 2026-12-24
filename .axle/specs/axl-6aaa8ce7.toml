@@ -1,19 +1,19 @@
 [[spec]]
 name = "partial-pr-count-keeps-task-open"
 run = "cargo test --test engine --test store_work --test store_ship expected_prs"
-expect = "fail"
+expect = "pass"
 
 [[spec]]
 name = "expected-pr-count-completes"
 run = "cargo test --test engine --test store_work --test store_ship expected_prs"
-expect = "fail"
+expect = "pass"
 
 [[spec]]
 name = "nonmerged-and-duplicate-prs-do-not-count"
 run = "cargo test --test engine --test store_work --test store_ship expected_prs"
-expect = "fail"
+expect = "pass"
 
 [[spec]]
 name = "legacy-and-stale-state"
 run = "cargo test --test store_work --test store -- expected_prs migrations::"
-expect = "fail"
+expect = "pass"
