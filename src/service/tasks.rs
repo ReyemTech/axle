@@ -2723,7 +2723,7 @@ impl TaskService {
                 .iter()
                 .any(|d| d.task_id == Some(id));
             let prs = self.store.task_prs(&[id]).await?;
-            let open_pr = link.is_some()
+            let open_pr = link.is_some_and(|link| link.pr.number.is_some())
                 || crate::store::current_pr(&prs)
                     .is_some_and(|pr| pr.state == crate::domain::PrState::Open);
             if delegated {
