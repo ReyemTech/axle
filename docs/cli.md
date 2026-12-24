@@ -135,7 +135,7 @@ adds the bridge, hooks and a short instructions block to each harness it finds.
 |---|---|
 | `--server URL` | Connect to this server, logging in first if the machine has no token for it. |
 | `--code CODE` | A one-time code from the web UI (`XXXXX-XXXXX`), used with `--server`. Skips the browser. |
-| `--harness NAME` | Only configure this harness: `claude-code`, `codex`, `copilot`, `opencode`, `qwen`, `goose`, `deepseek`, `gemini`, `cursor`, `grok`, `kiro`, `devin`, `antigravity`, `openclaw` or `openhands`. Repeat for several. |
+| `--harness NAME` | Only configure this harness: `claude-code`, `codex`, `copilot`, `opencode`, `qwen`, `goose`, `deepseek`, `gemini`, `cursor`, `grok`, `kiro`, `devin`, `antigravity`, `openclaw` or `openhands`. Repeat for several. When this axl is not the one the earlier install recorded, harnesses installed before are repointed at it too (one machine, one axl), each with an "also updated" line. If one of them needs a manual step, the recorded axl stays the old one, so re-running the same command after the fix repoints it. |
 | `--local` | Run the server on this machine as a [background service](#axl-service). |
 | `--port PORT` | Port for the local service (implies `--local`; default 7420). |
 | `--force` | With `--server`: switch even if this machine is connected to another server. A `--code` counts as consent already. Without a code, a saved token the new server already accepts is kept (see [`axl login`](#axl-login)). |

@@ -51,8 +51,18 @@ fn session_start_err(
     stdin: &str,
     envs: &[(&str, &str)],
 ) -> (String, Duration, String) {
+    session_start_as(Path::new(env!("CARGO_BIN_EXE_axl")), home, stdin, envs)
+}
+
+/// `session_start_err`, run as `axl`.
+fn session_start_as(
+    axl: &Path,
+    home: &Path,
+    stdin: &str,
+    envs: &[(&str, &str)],
+) -> (String, Duration, String) {
     let started = Instant::now();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_axl"))
+    let mut child = Command::new(axl)
         .args(["hook", "session-start"])
         .env_clear()
         .env("HOME", home)
@@ -544,4 +554,154 @@ async fn a_fleet_run_never_refreshes() {
     assert_eq!(std::fs::read_to_string(&config).unwrap(), before);
     let m = Manifest::load(&AxlDir::new(home.path())).unwrap();
     assert_eq!(m.installed_by.as_deref(), Some("0.0.1"));
+}
+
+/// A copy of this build at `~/<dir>/axl`: another file (another inode), as a second install
+/// method or a moved binary is.
+fn copy_of_build(home: &Path, dir: &str) -> PathBuf {
+    let b = home.join(dir).join("axl");
+    std::fs::create_dir_all(b.parent().unwrap()).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_axl"), &b).unwrap();
+    b
+}
+
+/// `axl install --harness claude-code` as `axl`, with `~/.claude` present.
+fn install_claude_as(axl: &Path, home: &Path) -> String {
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    let out = Command::new(axl)
+        .args(["install", "--harness", "claude-code"])
+        .env_clear()
+        .env("HOME", home)
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", axl.parent().unwrap().display()),
+        )
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Codex installed through link A, then copy B installs only Claude Code: B is the one axl
+/// the manifest records, so Codex is repointed at B too. Returns (A, B).
+fn partial_install_from_another_axl(home: &Path) -> (PathBuf, PathBuf) {
+    let a = install_codex_via_link(home);
+    let b = copy_of_build(home, "other");
+    let out = install_claude_as(&b, home);
+    assert!(
+        out.contains("Codex: also updated, its config named another axl"),
+        "{out}"
+    );
+    (a, b)
+}
+
+#[test]
+fn a_partial_install_from_another_axl_repoints_every_recorded_harness() {
+    let home = TempHome::new();
+    let (a, b) = partial_install_from_another_axl(home.path());
+    let text = std::fs::read_to_string(home.path().join(".codex/config.toml")).unwrap();
+    assert!(text.contains(&*b.to_string_lossy()), "{text}");
+    assert!(!text.contains(&*a.to_string_lossy()), "{text}");
+    let m = Manifest::load(&AxlDir::new(home.path())).unwrap();
+    assert_eq!(m.axl.as_deref(), Some(b.as_path()));
+}
+
+/// After the partial install, an upgrade of B (A gone) still refreshes Codex: its config
+/// names the axl the manifest records.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_a_partial_install_the_new_axl_refreshes_every_harness() {
+    let home = TempHome::new();
+    let (a, b) = partial_install_from_another_axl(home.path());
+    age_config(home.path(), &b);
+    stamp(home.path(), Some("0.0.1"));
+    std::fs::remove_file(&a).unwrap();
+    let h = home.path().to_path_buf();
+    let (ctx, _, err) = blocking(move || session_start_as(&b, &h, "{}", &[])).await;
+    assert!(ctx.contains("Axle updated its hooks"), "{ctx}");
+    assert!(!err.contains(SKIPPED), "{err}");
+}
+
+#[test]
+fn a_partial_install_from_the_same_axl_leaves_other_harnesses_alone() {
+    let home = TempHome::new();
+    let a = install_codex_via_link(home.path());
+    age_config(home.path(), &a);
+    let config = home.path().join(".codex/config.toml");
+    let before = std::fs::read(&config).unwrap();
+    let out = install_claude_as(&a, home.path());
+    assert!(!out.contains("also updated"), "{out}");
+    assert_eq!(std::fs::read(&config).unwrap(), before);
+}
+
+#[test]
+fn a_partial_install_over_a_pathless_manifest_repoints_every_recorded_harness() {
+    let home = TempHome::new();
+    let a = install_codex_via_link(home.path());
+    let old = age_config(home.path(), &a);
+    let path = AxlDir::new(home.path()).manifest_path();
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    v.as_object_mut().unwrap().remove("axl");
+    std::fs::write(&path, v.to_string()).unwrap();
+    install_claude_as(&a, home.path());
+    let text = std::fs::read_to_string(home.path().join(".codex/config.toml")).unwrap();
+    assert!(text.contains(&*a.to_string_lossy()), "{text}");
+    assert!(!text.contains(&*old.to_string_lossy()), "{text}");
+    let m = Manifest::load(&AxlDir::new(home.path())).unwrap();
+    assert_eq!(m.axl.as_deref(), Some(a.as_path()));
+}
+
+/// A recorded harness the repoint cannot plan (here: a Codex config that no longer parses)
+/// keeps `manifest.axl` on the old path, through a repoint and a refresh, so the same command
+/// retries it once it is fixed.
+#[test]
+fn a_repoint_that_cannot_plan_a_recorded_harness_keeps_the_old_axl() {
+    let home = TempHome::new();
+    let a = install_codex_via_link(home.path());
+    let config = home.path().join(".codex/config.toml");
+    let good = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("{good}\n[[[ not toml\n")).unwrap();
+    let b = copy_of_build(home.path(), "other");
+    std::fs::create_dir_all(home.path().join(".claude")).unwrap();
+    let out = Command::new(&b)
+        .args(["install", "--harness", "claude-code"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", b.parent().unwrap().display()),
+        )
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("re-run this command"), "{stdout}");
+    let m = Manifest::load(&AxlDir::new(home.path())).unwrap();
+    assert_eq!(m.axl.as_deref(), Some(a.as_path()));
+    // `install --refresh` keeps it too.
+    Command::new(&b)
+        .args(["install", "--refresh"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", b.parent().unwrap().display()),
+        )
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let m = Manifest::load(&AxlDir::new(home.path())).unwrap();
+    assert_eq!(m.axl.as_deref(), Some(a.as_path()));
+    std::fs::write(&config, good).unwrap();
+    let out = install_claude_as(&b, home.path());
+    assert!(
+        out.contains("Codex: also updated, its config named another axl"),
+        "{out}"
+    );
+    let m = Manifest::load(&AxlDir::new(home.path())).unwrap();
+    assert_eq!(m.axl.as_deref(), Some(b.as_path()));
 }
