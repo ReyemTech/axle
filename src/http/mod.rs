@@ -680,46 +680,52 @@ impl AppState {
                                     ),
                                 },
                             );
-                            let mut retry_delay = Duration::from_secs(30);
-                            loop {
-                                let result = tokio::select! {
-                                    _ = bootstrap_term.wait() => return,
-                                    result = crate::service::sources::bootstrap_builtin_sources(
-                                        &*bootstrap_state.store,
-                                        forge.transport(),
-                                        bootstrap_state.clock.now(),
-                                    ) => result,
-                                };
-                                match result {
-                                    Ok(()) => break,
-                                    Err(error) => {
-                                        eprintln!("axl: built-in source refresh: {error}");
+                            // Built-in bootstrap with retries.
+                            let bootstrap = async {
+                                let mut retry_delay = Duration::from_secs(30);
+                                loop {
+                                    let result = tokio::select! {
+                                        _ = bootstrap_term.wait() => return,
+                                        result = crate::service::sources::bootstrap_builtin_sources(
+                                            &*bootstrap_state.store,
+                                            forge.transport(),
+                                            bootstrap_state.clock.now(),
+                                        ) => result,
+                                    };
+                                    match result {
+                                        Ok(()) => break,
+                                        Err(error) => {
+                                            eprintln!("axl: built-in source refresh: {error}");
+                                        }
+                                    }
+                                    tokio::select! {
+                                        _ = bootstrap_term.wait() => return,
+                                        _ = tokio::time::sleep(retry_delay) => {}
+                                    }
+                                    retry_delay = retry_delay
+                                        .saturating_mul(2)
+                                        .min(Duration::from_secs(15 * 60));
+                                }
+                            };
+                            // Every source hourly on the same transport (its ETags make an
+                            // unmoved ref a free 304), whether or not the bootstrap succeeded.
+                            let poll = async {
+                                loop {
+                                    tokio::select! {
+                                        _ = bootstrap_term.wait() => return,
+                                        _ = tokio::time::sleep(crate::service::sources::updates::POLL_INTERVAL) => {}
+                                    }
+                                    tokio::select! {
+                                        _ = bootstrap_term.wait() => return,
+                                        _ = crate::service::sources::updates::poll_sources(
+                                            &*bootstrap_state.store,
+                                            forge.transport(),
+                                            bootstrap_state.clock.now(),
+                                        ) => {}
                                     }
                                 }
-                                tokio::select! {
-                                    _ = bootstrap_term.wait() => return,
-                                    _ = tokio::time::sleep(retry_delay) => {}
-                                }
-                                retry_delay = retry_delay
-                                    .saturating_mul(2)
-                                    .min(Duration::from_secs(15 * 60));
-                            }
-                            // Then poll every source hourly on the same transport, so its
-                            // ETags make an unmoved ref a free 304.
-                            loop {
-                                tokio::select! {
-                                    _ = bootstrap_term.wait() => return,
-                                    _ = tokio::time::sleep(crate::service::sources::updates::POLL_INTERVAL) => {}
-                                }
-                                tokio::select! {
-                                    _ = bootstrap_term.wait() => return,
-                                    _ = crate::service::sources::updates::poll_sources(
-                                        &*bootstrap_state.store,
-                                        forge.transport(),
-                                        bootstrap_state.clock.now(),
-                                    ) => {}
-                                }
-                            }
+                            };
+                            tokio::join!(bootstrap, poll);
                         });
                         // Each loop is boxed: inline, the join holds all their futures at
                         // once and polling it overflowed a debug build's 2 MiB test stack.

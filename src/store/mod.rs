@@ -3164,9 +3164,9 @@ pub trait Store: Send + Sync {
         error: Option<&str>,
         now: OffsetDateTime,
     ) -> StoreResult<bool>;
-    /// In one transaction: `apply`, the seen commit, and `change` (superseding every open
-    /// change of its kind and subject). `false`: the source no longer serves `apply.expect`
-    /// (or is gone) and nothing was written.
+    /// In one transaction, only while the source still serves `poll.expect_rev`: the seen
+    /// commit, `apply`, and `change` (superseding every open change of its kind and subject).
+    /// `false`: the source moved or is gone and nothing was written.
     async fn record_source_poll(&self, poll: &SourcePollWrite) -> StoreResult<bool>;
     /// In one transaction: decides the open change `id` as `state` (by `actor`) and applies
     /// `apply`. `NotFound`: the change is not open. `false`: the source no longer serves

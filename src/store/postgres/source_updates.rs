@@ -17,17 +17,16 @@ async fn apply_move(
 impl PostgresStore {
     pub(super) async fn record_source_poll(&self, x: &SourcePollWrite) -> StoreResult<bool> {
         let mut tx = self.db.write().await?;
+        // The guard first: every write below assumes the source still serves `expect_rev`.
+        let current = sqlx::query("UPDATE sources SET seen_commit=COALESCE($2,seen_commit),updated_at=$3 WHERE scope_id=axl_current_scope() AND id=$1 AND rev=$4")
+            .bind(x.source_id).bind(&x.seen_commit).bind(x.now).bind(&x.expect_rev).execute(&mut *tx).await?;
+        if current.rows_affected() == 0 {
+            return Ok(false);
+        }
         if let Some(apply) = &x.apply
             && !apply_move(&mut tx, apply, x.now).await?
         {
             return Ok(false);
-        }
-        if let Some(seen) = &x.seen_commit {
-            let updated = sqlx::query("UPDATE sources SET seen_commit=$2,updated_at=$3 WHERE scope_id=axl_current_scope() AND id=$1")
-                .bind(x.source_id).bind(seen).bind(x.now).execute(&mut *tx).await?;
-            if updated.rows_affected() == 0 {
-                return Ok(false);
-            }
         }
         if let Some(c) = &x.change {
             sqlx::query("UPDATE pending_changes SET state='superseded',decided_by='axle',decided_at=$3 WHERE scope_id=axl_current_scope() AND kind=$1 AND subject=$2 AND state='open'")

@@ -153,6 +153,7 @@ pub async fn poll_source(
     let written = store
         .record_source_poll(&SourcePollWrite {
             source_id: source.id,
+            expect_rev: source.revision.clone(),
             seen_commit: Some(head.clone()),
             apply: auto.then(|| SourceMove {
                 source_id: source.id,
@@ -220,6 +221,7 @@ async fn record_seen(
     let written = store
         .record_source_poll(&SourcePollWrite {
             source_id: source.id,
+            expect_rev: source.revision.clone(),
             seen_commit: Some(head.to_owned()),
             apply: None,
             change: None,
@@ -295,6 +297,7 @@ async fn pin_gone(
     let written = store
         .record_source_poll(&SourcePollWrite {
             source_id: source.id,
+            expect_rev: source.revision.clone(),
             seen_commit: None,
             apply: Some(SourceMove {
                 source_id: source.id,
@@ -417,6 +420,7 @@ fn auto_refusals(
     if files
         .iter()
         .any(|f| f.status == "added" && super::is_skill_path(&f.path))
+        || adds_skill_name(files)
     {
         reasons.push("the update adds a skill");
     }
@@ -430,6 +434,23 @@ fn auto_refusals(
         reasons.push("the update touches an always-on skill");
     }
     reasons
+}
+
+/// A skill name parses after the update that did not before: an edited `SKILL.md` that
+/// becomes valid, or one renamed.
+fn adds_skill_name(files: &[FileChange]) -> bool {
+    let names = |side: fn(&FileChange) -> &Option<String>| {
+        files
+            .iter()
+            .filter(|f| super::is_skill_path(&f.path))
+            .filter_map(|f| super::parse_skill(&f.path, side(f).as_deref()?))
+            .map(|skill| skill.name)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = names(|f| &f.before);
+    names(|f| &f.after)
+        .iter()
+        .any(|name| !before.contains(name))
 }
 
 /// The official marketplace, or a repository whose owner is in `sources.trusted_owners`.
@@ -528,6 +549,21 @@ mod tests {
         )];
         assert_eq!(
             auto_refusals(&source("acme/skills", "serve"), &owners, &added, false),
+            ["the update adds a skill"]
+        );
+        let became_valid = [change(
+            "skills/b/SKILL.md",
+            "modified",
+            Some("not a skill yet"),
+            Some("---\nname: b\n---\nx"),
+        )];
+        assert_eq!(
+            auto_refusals(
+                &source("acme/skills", "serve"),
+                &owners,
+                &became_valid,
+                false
+            ),
             ["the update adds a skill"]
         );
         let always = [change(

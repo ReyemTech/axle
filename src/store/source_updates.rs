@@ -18,6 +18,9 @@ pub struct SourceMove {
 #[derive(Debug, Clone)]
 pub struct SourcePollWrite {
     pub source_id: Uuid,
+    /// The commit the source served when the poll read it: nothing is written unless it still
+    /// serves it, so a decision or another poll meanwhile wins.
+    pub expect_rev: String,
     /// The newest commit the poll saw on the source's ref; `None` keeps the stored one.
     pub seen_commit: Option<String>,
     pub apply: Option<SourceMove>,

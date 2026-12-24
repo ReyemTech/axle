@@ -291,6 +291,7 @@ store_matrix!(
         };
         let poll = SourcePollWrite {
             source_id: s.id,
+            expect_rev: A.into(),
             seen_commit: Some(C.into()),
             apply: Some(stale.clone()),
             change: Some(change.clone()),
@@ -323,5 +324,35 @@ store_matrix!(
                 .await,
             Err(axle::store::StoreError::NotFound(_))
         ));
+    }
+);
+
+store_matrix!(
+    a_poll_of_a_source_that_moved_writes_nothing,
+    |store: Arc<dyn Store>| async move {
+        // The poll read the source at B, but it serves A now (a decision won meanwhile).
+        let s = subscribe(&*store, "acme/moved", "review").await;
+        let poll = SourcePollWrite {
+            source_id: s.id,
+            expect_rev: B.into(),
+            seen_commit: Some(C.into()),
+            apply: None,
+            change: Some(axle::store::PendingChangeWrite {
+                id: uuid::Uuid::now_v7(),
+                kind: KIND.into(),
+                subject: s.repo.clone(),
+                from_value: None,
+                to_value: Some(json!({"kind": "update", "source_id": s.id, "from": B, "to": C})),
+                snapshot_id: None,
+                created_at: now(),
+            }),
+            now: now(),
+        };
+        assert!(!store.record_source_poll(&poll).await.unwrap());
+        assert!(store.open_pending_changes().await.unwrap().is_empty());
+        assert_eq!(
+            source(&*store, "acme/moved").await.seen_commit.as_deref(),
+            Some(A)
+        );
     }
 );
