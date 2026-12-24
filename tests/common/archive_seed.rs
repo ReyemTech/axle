@@ -639,7 +639,7 @@ pub async fn seed_later(raw: &RawDb) {
 
 /// `seed`, `seed_rest`, `seed_later`, `seed_task_sources`, `seed_forge`, `seed_webhooks`,
 /// `seed_rollups`, `seed_delivery_merges`, `seed_branch_hunks`, `seed_findings`,
-/// `seed_standing_jobs` and `seed_registry`: a row in every scoped table.
+/// `seed_standing_jobs`, `seed_registry` and `seed_agent_sources`: a row in every scoped table.
 pub async fn seed_all(raw: &RawDb) {
     seed(raw).await;
     seed_rest(raw).await;
@@ -653,7 +653,21 @@ pub async fn seed_all(raw: &RawDb) {
     seed_findings(raw).await;
     seed_standing_jobs(raw).await;
     seed_registry(raw).await;
+    seed_agent_sources(raw).await;
     seed_fleet(raw).await;
+}
+
+/// A repository source subscription in the current scope.
+pub async fn seed_agent_sources(raw: &RawDb) {
+    raw.execute(&format!(
+        "INSERT INTO sources (id, repo, path, ref, rev, policy, mode, applies_to, audience, \
+         created_at, updated_at) VALUES ('01900000-0000-7000-8000-000000002601', \
+         'acme/skills', '', 'main', '{}', 'review', 'serve', '[\"all\"]', '[]', {}, {})",
+        "c".repeat(40),
+        ts(46),
+        ts(46)
+    ))
+    .await;
 }
 
 /// A fleet node with token `TK1` and an ended run of task `K1` on it, bound to session
