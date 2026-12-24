@@ -409,14 +409,17 @@ pub struct WaitingOnParam {
 pub struct TaskUpdateParams {
     /// Task id.
     pub id: String,
-    /// `blocked` (needs `reason`) or `review` (work done, awaiting the coordinator / human).
+    /// `blocked` (needs `reason`; only when work cannot progress) or `review` (work done,
+    /// awaiting the coordinator / human). Never block to hold a claim; a running subagent or
+    /// open PR keeps it.
     /// `blocked` on a task you already hold blocked updates its reason, `waiting_on` and/or
     /// `unblock`.
     pub status: Option<UpdateStatusParam>,
     /// Why it is blocked, or a note for review.
     pub reason: Option<String>,
     /// With `status: blocked`: what it waits on, `{"human": true}`, `{"task": "<id>"}` or
-    /// `{"external": "<text>"}`.
+    /// `{"external": "<text>"}`. A wait on an open, unstarted task returns a hint to add a
+    /// `blocked-by` link and call `task_release`.
     pub waiting_on: Option<WaitingOnParam>,
     /// With `status: blocked`: what would unblock it (at most 500 characters).
     pub unblock: Option<String>,
@@ -1025,7 +1028,10 @@ impl AxleMcp {
              parent (`parent`; creator or owner). `blocked` on a task you hold blocked updates its \
              reason, `waiting_on` or `unblock`. A task waiting on another task is unblocked when \
              that task is done or reaches `waiting_on.until` (same stages and default as \
-             `related`). Report the pull request you opened for it with `pr` \
+             `related`). A wait on an open, unstarted task returns a hint to add a `blocked-by` \
+             link and call `task_release`. Block only when the task cannot progress; never to \
+             hold a claim. A running subagent or open PR keeps your claim, so end your turn. \
+             Report the pull request you opened for it with `pr` \
              (its URL; creator or owner). Declare the files it touches with `paths` (globs, \
              replacing the declared set; holder only): overlaps with other live work are reported, never blocked. Set \
              its `priority` (low, normal or high; creator or holder); only the human sets or \
@@ -2270,6 +2276,16 @@ impl AxleMcp {
             }
             None => (None, None),
         };
+        let unstarted_wait = if blocking {
+            match &waiting_on {
+                Some(WaitingOn::Task(target)) => {
+                    self.state.tasks.get(*target).await?.task.status == TaskStatus::Open
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
         if p.unblock
             .as_deref()
             .is_some_and(|u| u.trim().chars().count() > UNBLOCK_MAX)
@@ -2496,6 +2512,11 @@ impl AxleMcp {
             if let Some(pr) = stack.iter().find(|s| s.url == link.pr.url) {
                 v["pr_stack"] = json!(stack_words(pr));
             }
+        }
+        if unstarted_wait {
+            v["hint"] = json!(
+                "The task you are waiting on is open and has not started. Add a `blocked-by` link with `related` so Axle tracks the dependency; use `task_release` to free your claim while waiting."
+            );
         }
         Ok(v)
     }

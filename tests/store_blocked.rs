@@ -355,7 +355,7 @@ store_matrix!(waits_that_could_never_end_are_refused, |store: Arc<
         .unwrap();
     assert!(raw.is_none(), "a cycle is a guard miss");
 
-    // A subtask may not wait on its parent; a parent may wait on its subtask.
+    // A subtask may not wait on its parent, nor a parent on its subtask.
     let parent = env.claimed(&a, "parent", None).await;
     let child = env.claimed(&a, "child", Some(&parent)).await;
     let grandchild = env.claimed(&a, "grandchild", Some(&child)).await;
@@ -363,9 +363,10 @@ store_matrix!(waits_that_could_never_end_are_refused, |store: Arc<
         env.wait(&a, &grandchild, WaitingOn::Task(parent.id)).await,
         Err(TaskError::WaitOnAncestor)
     ));
-    env.wait(&a, &parent, WaitingOn::Task(child.id))
-        .await
-        .unwrap();
+    assert!(matches!(
+        env.wait(&a, &parent, WaitingOn::Task(child.id)).await,
+        Err(TaskError::WaitOnDescendant)
+    ));
 
     // A finished task never unblocks anything.
     let done = env.claimed(&a, "done", None).await;

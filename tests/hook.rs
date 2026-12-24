@@ -2861,10 +2861,10 @@ store_matrix!(
         assert_eq!(d.last_tool.as_deref(), Some("Grep"));
         assert_eq!(d.status, DelegationStatus::Active);
 
-        // A compaction marks it lost (SessionStart still prints the rules and status).
+        // A resumed session marks it lost (SessionStart still prints the rules and status).
         let o = run(
             "session-start",
-            json!({"session_id": "cc1", "hook_event_name": "SessionStart", "source": "compact"}),
+            json!({"session_id": "cc1", "hook_event_name": "SessionStart", "source": "resume"}),
         )
         .await;
         assert_eq!(o.code, 0);

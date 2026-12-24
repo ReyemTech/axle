@@ -1,5 +1,5 @@
 //! Delegations: dispatches and their task link, launch reports paired by call id, subagent
-//! activity attached and bumped, `quiet` at read time, `lost` after a compaction (and
+//! activity attached and bumped, `quiet` at read time, `lost` after a resume (and
 //! revived by activity), and the rows following a folded agent and project.
 
 use crate::common;
@@ -9,6 +9,7 @@ use std::sync::Arc;
 use axle::clock::{Clock, TestClock};
 use axle::domain::{Adoption, Eligibility, ProjectId, SessionId, Task, short_id};
 use axle::service::delegations::task_hints;
+use axle::service::delegations::{DelegationService, HookActivity, HookEvent};
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{Caller, ClaimOutcome, Completion, NewTask, TaskService};
 use axle::store::{
@@ -456,6 +457,44 @@ store_matrix!(
         env.activity(&a, "ag-1", None, None, true).await.unwrap();
         env.clock.advance(Duration::hours(1));
         assert_eq!(env.of_session(&a).await[0].status, DelegationStatus::Done);
+    }
+);
+
+store_matrix!(
+    compaction_keeps_delegations,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac").await;
+        let active = env
+            .dispatch(&a, Some("c-compact"), "keep working", None, None)
+            .await;
+
+        let session_start = |source: &str| HookActivity {
+            event: HookEvent::SessionStart,
+            source: Some(source.into()),
+            tool_name: None,
+            tool_use_id: None,
+            agent_id: None,
+            agent_type: None,
+            dispatch: None,
+            launch: None,
+            output_path: None,
+        };
+        DelegationService::record(&*env.store, &*env.clock, &a, &session_start("compact"))
+            .await
+            .unwrap();
+        assert_eq!(
+            env.of_session(&a).await[0].status,
+            DelegationStatus::Active,
+            "compaction preserves the in-process subagent"
+        );
+
+        DelegationService::record(&*env.store, &*env.clock, &a, &session_start("resume"))
+            .await
+            .unwrap();
+        let rows = env.of_session(&a).await;
+        assert_eq!(rows[0].status, DelegationStatus::Lost);
+        assert_eq!(rows[0].id, active.id);
     }
 );
 

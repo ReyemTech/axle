@@ -1595,6 +1595,7 @@ fn own_fix(trigger: WakeTrigger) -> bool {
         trigger,
         WakeTrigger::ReviewActivity
             | WakeTrigger::CiFailing
+            | WakeTrigger::BlockedClean
             | WakeTrigger::PrConflict
             | WakeTrigger::Restack
             | WakeTrigger::Dequeued

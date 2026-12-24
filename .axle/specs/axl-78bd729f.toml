@@ -1,0 +1,29 @@
+[[spec]]
+name = "block-refused-under-live-delegation"
+run = "cargo nextest run --test server -E 'test(/^mcp_tools::block_refused_under_live_delegation/)'"
+expect = "fail"
+
+[[spec]]
+name = "block-refused-with-open-pr"
+run = "cargo nextest run --test server -E 'test(/^mcp_tools::block_refused_with_open_pr/)'"
+expect = "fail"
+
+[[spec]]
+name = "block-on-child-or-unstarted-task"
+run = "cargo nextest run --test server -E 'test(/^mcp_tools::block_on_child_or_unstarted_task/)'"
+expect = "fail"
+
+[[spec]]
+name = "compaction-keeps-delegations"
+run = "cargo nextest run --test store_work -E 'test(/^store_delegations::compaction_keeps_delegations/)'"
+expect = "fail"
+
+[[spec]]
+name = "child-blocked-wake-text"
+run = "cargo nextest run --test wake -E 'test(/^wake_triggers::child_blocked_wake_text/)'"
+expect = "fail"
+
+[[spec]]
+name = "blocked-task-clean-pr-wakes-owner"
+run = "cargo nextest run --test engine -E 'test(/^engine_decide::blocked_task_with_clean_pr_wakes_owner_once/)'"
+expect = "fail"

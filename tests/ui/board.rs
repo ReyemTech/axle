@@ -871,11 +871,7 @@ mod shipping {
             .link_pr(Caller::Agent(&web), stuck.id, &pr(6))
             .await
             .unwrap();
-        app.state
-            .tasks
-            .block(&web, stuck.id, "waiting")
-            .await
-            .unwrap();
+        block(&app, &web, stuck.id, "waiting", WaitingOn::Human, "say").await;
 
         let page = app.get("/ui/board", Some(&cookie)).await;
         assert_eq!(

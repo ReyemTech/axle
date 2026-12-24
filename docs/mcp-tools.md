@@ -56,8 +56,9 @@ project, after the rest, with their descriptions and results framed as
 - **Timestamps** are RFC 3339 in UTC.
 - **Autonomous wakes.** With [autonomy](concepts.md#autonomy) on, Axle may start a turn on
   its own; the prompt says why and ends in a `Next:` line. The server instructions add: "When
-  Axle wakes you because autonomy is on, follow the wake's Next line; if you are waiting on
-  something, block the task with `waiting_on` instead of ending your turn."
+  Axle wakes you because autonomy is on, follow the wake's Next line. Block only when the task
+  cannot progress: an owner decision, another task, or an outside dependency. Never to hold a
+  claim. A running subagent or an open PR keeps your claim; end your turn."
 
 When a turn ends without a task post, push or status change on a still-claimed task, autonomy
 may add a short reminder to that session's inbox, rate-limited by
@@ -933,6 +934,12 @@ it began; wait for a later stage instead),
 or on a task that already waits on it or is blocked by it (directly or through others,
 following both waits and `blocked-by` links).
 
+Block only when the task cannot progress because of an owner decision, another task, or an
+outside dependency. Never block to hold a claim: a running subagent or an open PR keeps the
+claim, so end the turn. A new block with an external or missing wait is refused while the task
+has a live delegation or open PR; waiting on the human is always allowed. Waiting on an open,
+unstarted task succeeds with a hint to add a `blocked-by` link and call `task_release`.
+
 **Automatic unblock.** When a task is done (by `task_complete`, or later through delivery: its
 last stage, **Mark done**, stages turned off, or its last delivering child finishing), or its
 own delivery stage reaches a waiting task's `until` (`merged` by default; even before it is
@@ -1276,7 +1283,7 @@ Axle records the subagents a session dispatches through its harness (Claude Code
 tool, Codex's `spawn_agent`) from its hooks, without the agent reporting them; see
 [architecture: delegations](architecture.md#delegations). These two tools only read that
 record. A delegation's `status` is `active`, `quiet` (no activity for 5 minutes), `done`, or
-`lost` (still open when its session compacted or restarted, with no activity since). One
+`lost` (still open when its session was resumed, with no activity since). One
 whose last tool was the subagent's `SubagentHandback` is `done`. A Codex delegation's
 `output_path` is the child's transcript, recorded when it stopped; its `isolation` is
 `fork:<fork_turns>`.

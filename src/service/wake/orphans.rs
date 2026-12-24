@@ -275,7 +275,10 @@ impl WakeService {
 pub(super) fn droppable(t: WakeTrigger) -> bool {
     matches!(
         t,
-        WakeTrigger::ReviewActivity | WakeTrigger::CiFailing | WakeTrigger::PrConflict
+        WakeTrigger::ReviewActivity
+            | WakeTrigger::CiFailing
+            | WakeTrigger::BlockedClean
+            | WakeTrigger::PrConflict
     )
 }
 

@@ -21,11 +21,12 @@ use axle::delivery::engine::review::Codex;
 use axle::delivery::engine::rules::RulePass;
 use axle::domain::{
     Actor, Address, DeliveryStage, Importance, Message, MessageId, MessageKind, SessionId, TaskId,
+    WaitingOn,
 };
 use axle::metrics::Metrics;
 use axle::service::delivery::DeliveryService;
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
-use axle::service::tasks::{Caller, Completion, NewTask, TaskService};
+use axle::service::tasks::{BlockInput, Caller, Completion, NewTask, TaskService};
 use axle::store::metered::{MeteredStore, StoreTally};
 use axle::store::{
     ActionMode, ActionOutcome, DecisionKind, EngineActionFilter, EngineActionWrite, PrKey,
@@ -1009,6 +1010,45 @@ fn clean_snapshot() -> PrSnapshot {
     });
     s
 }
+
+store_matrix!(blocked_task_with_clean_pr_wakes_owner_once, |store: Arc<
+    dyn Store,
+>| async move {
+    let clock = Arc::new(TestClock::new(T0));
+    let (task, owner, tasks, _) = linked_with(&store, &clock).await;
+    tasks
+        .block_with(
+            &owner,
+            task,
+            BlockInput {
+                reason: Some("waiting for owner decision".into()),
+                waiting_on: Some(WaitingOn::Human),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    store_snapshot(&store, &clean_snapshot()).await;
+    pass(&store, &clock).run().await;
+    clock.advance(Duration::minutes(1));
+    pass(&store, &clock).run().await;
+    let rows = store
+        .list_engine_actions(&EngineActionFilter {
+            rule: Some("blocked_clean_note".into()),
+            number: Some(9),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].decision, DecisionKind::Action);
+    assert_eq!(rows[0].action_kind.as_deref(), Some("note_blocked_clean"));
+    let expected_key = format!("blocked_clean_note:github.com/acme/web#9@aaaaaaaa1:task:{task}");
+    assert_eq!(
+        rows[0].idempotency_key.as_deref(),
+        Some(expected_key.as_str())
+    );
+});
 
 store_matrix!(pass_holds_a_clean_stack_on_pending_specs, |store: Arc<
     dyn Store,

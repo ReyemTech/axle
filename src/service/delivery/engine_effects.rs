@@ -254,6 +254,31 @@ impl DeliveryService {
         .await
     }
 
+    /// The note and owner wake for a blocked task whose open PR stack is clean.
+    pub async fn engine_blocked_clean_note(
+        &self,
+        task: &Task,
+        pr: &TaskPr,
+        since: Option<OffsetDateTime>,
+    ) -> Result<Effect, DeliveryError> {
+        let number = pr.number.unwrap_or_default();
+        let at = place(pr);
+        self.engine_note(
+            task,
+            format!("Blocked task has clean PR #{number}{at}"),
+            format!(
+                "This task is blocked, and PR #{number}{at} is clean. Review whether the wait \
+                 still applies, then complete the task when ready.\n\nPR: {}",
+                pr.url
+            ),
+            true,
+            WakeTrigger::BlockedClean,
+            TaskEventKind::Edited,
+            since,
+        )
+        .await
+    }
+
     /// Holds a CI failure that main also has ("main is red"): no note and no wake, only the
     /// hold mark on the PR's head (`main_red::MAIN_RED`), which the "main is fixed" nudge
     /// reads once main is green. The mark is one guarded insert per PR head, so a retry or a

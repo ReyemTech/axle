@@ -257,9 +257,9 @@ or restart that kills them. `axl hook` sees every step and sends it in its activ
   only SubagentStart (a resume) opens one again (a new dispatch is a new delegation).
 - **The task's outcome**: when a task becomes `done` or `cancelled`, its `active`
   delegations become `done` in the same write.
-- **SessionStart after a compaction or resume**: open delegations become `lost` (one that
-  recorded its `SubagentHandback` is already `done`); the next event from their subagent
-  makes them active again.
+- **SessionStart after a resume**: open delegations become `lost` (one that recorded its
+  `SubagentHandback` is already `done`); the next event from their subagent makes them
+  active again. A compaction keeps running subagents, so their delegations stay active.
 
 Stored status is `active`, `done` or `lost`; an `active` one with no activity for 5 minutes
 reads as `quiet`. An `active` one with no activity for its project's `work.stall_minutes`

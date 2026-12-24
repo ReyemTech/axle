@@ -1503,6 +1503,150 @@ store_matrix!(
 );
 
 store_matrix!(
+    block_on_child_or_unstarted_task,
+    |store: Arc<dyn Store>| async move {
+        let server = start(store).await;
+        let client = server.agent("mac", "claude-code").await;
+        let parent = ok(
+            &client,
+            "task_create",
+            json!({"title": "parent", "body": "b"}),
+        )
+        .await;
+        let parent_id = parent["id"].as_str().unwrap();
+        ok(&client, "task_claim", json!({"id": parent_id})).await;
+        let child = ok(
+            &client,
+            "task_create",
+            json!({"title": "child", "body": "b", "parent": parent_id}),
+        )
+        .await;
+        let child_id = child["id"].as_str().unwrap();
+        let (err, text) = call(&client, "task_update", json!({
+            "id": parent_id, "status": "blocked", "reason": "wait", "waiting_on": {"task": child_id}
+        })).await;
+        assert!(err && text.contains("descendant"), "{text}");
+        ok(&client, "task_update", json!({
+            "id": parent_id, "status": "blocked", "reason": "needs a decision", "waiting_on": {"human": true}
+        })).await;
+        let (err, text) = call(&client, "task_update", json!({
+            "id": parent_id, "status": "blocked", "reason": "still waiting", "waiting_on": {"task": child_id}
+        })).await;
+        assert!(err && text.contains("descendant"), "{text}");
+        let open = ok(
+            &client,
+            "task_create",
+            json!({"title": "unstarted", "body": "b"}),
+        )
+        .await;
+        let open_id = open["id"].as_str().unwrap();
+        let blocked = ok(&client, "task_update", json!({
+            "id": parent_id, "status": "blocked", "reason": "wait", "waiting_on": {"task": open_id}
+        })).await;
+        assert_eq!(blocked["status"], "blocked");
+        assert!(
+            blocked["hint"]
+                .as_str()
+                .is_some_and(|h| h.contains("blocked-by") && h.contains("task_release")),
+            "{blocked}"
+        );
+        // Human waits remain allowed even while this task has delegated/open work.
+        let human = ok(&client, "task_update", json!({
+            "id": parent_id, "status": "blocked", "reason": "needs a decision", "waiting_on": {"human": true}
+        })).await;
+        assert_eq!(human["status"], "blocked");
+        client.cancel().await.unwrap();
+    }
+);
+
+store_matrix!(block_refused_under_live_delegation, |store: Arc<
+    dyn Store,
+>| async move {
+    use axle::store::{DelegationDispatch, DelegationLaunch};
+    let server = start(store).await;
+    let client = server.agent("mac", "claude-code").await;
+    let task = claimed_task(&client).await;
+    let task_id: TaskId = serde_json::from_value(task["id"].clone()).unwrap();
+    let who = ok(&client, "whoami", json!({})).await;
+    let session = serde_json::from_value(who["session"].clone()).unwrap();
+    let agent = server.agent_id("mac", "claude-code").await;
+    let project = server
+        .store
+        .get_project_by_key(PROJECT)
+        .await
+        .unwrap()
+        .map(|p| p.id);
+    let brief = format!("Work on {task_id}");
+    server
+        .store
+        .record_delegation(&DelegationDispatch {
+            session,
+            agent,
+            project,
+            call_id: Some("toolu_block_guard"),
+            description: "work",
+            brief: &brief,
+            model: None,
+            subagent_type: None,
+            isolation: None,
+            task_hints: &axle::service::delegations::task_hints(&brief),
+            launch: Some(DelegationLaunch {
+                harness_agent_id: Some("agent-1"),
+                output_path: None,
+                completed: false,
+            }),
+            now: server.clock.now(),
+        })
+        .await
+        .unwrap();
+    let (err, text) = call(&client, "task_update", json!({
+        "id": task["id"], "status": "blocked", "reason": "waiting", "waiting_on": {"external": "review"}
+    })).await;
+    assert!(err && text.contains("subagent"), "{text}");
+    client.cancel().await.unwrap();
+});
+
+store_matrix!(
+    block_refused_with_open_pr,
+    |store: Arc<dyn Store>| async move {
+        let server = start(store).await;
+        let client = delivering_agent(&server, &[DeliveryStage::InPr]).await;
+        let task = claimed_task(&client).await;
+        ok(
+            &client,
+            "task_update",
+            json!({
+                "id": task["id"], "pr": "https://github.com/acme/web-app/pull/81"
+            }),
+        )
+        .await;
+        let (err, text) = call(
+            &client,
+            "task_update",
+            json!({
+                "id": task["id"], "status": "blocked", "reason": "waiting"
+            }),
+        )
+        .await;
+        assert!(err && text.contains("open PR"), "{text}");
+        let another = claimed_task(&client).await;
+        let (err, text) = call(
+            &client,
+            "task_update",
+            json!({
+                "id": another["id"],
+                "status": "blocked",
+                "reason": "waiting",
+                "pr": "https://github.com/acme/web-app/pull/82"
+            }),
+        )
+        .await;
+        assert!(err && text.contains("open PR"), "{text}");
+        client.cancel().await.unwrap();
+    }
+);
+
+store_matrix!(
     task_update_blocks_with_waiting_on_and_unblock,
     |store: Arc<dyn Store>| async move {
         let server = start(store).await;
@@ -3024,11 +3168,12 @@ store_matrix!(task_update_refused_status_links_no_pr, |store: Arc<
     let after = ok(&client, "task_get", json!({"id": task["id"]})).await;
     assert_eq!(after, before, "a refused block linked the PR");
 
-    // The same PR with a valid status change applies both.
+    // The same PR with a valid status change applies both (an open PR blocks only on a human).
     let both = ok(
         &client,
         "task_update",
-        json!({"id": task["id"], "status": "blocked", "reason": "waiting on CI", "pr": pr}),
+        json!({"id": task["id"], "status": "blocked", "reason": "needs a decision",
+               "waiting_on": {"human": true}, "pr": pr}),
     )
     .await;
     assert_eq!(both["status"], "blocked");

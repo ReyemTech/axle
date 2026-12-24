@@ -103,8 +103,9 @@ pub fn run_prompt(
          and its newest thread posts, and do the work under your Axle rules: a worktree on a \
          branch named {short}, a PR reported with task_update, then task_complete with \
          evidence. If the task needs a plan, submit it with task_propose_plan and stop. If you \
-         need the human or anything else, block the task with task_update (waiting_on and what \
-         would unblock it) and stop.\n\
+         need the human or an outside dependency to progress, block the task with task_update \
+         (waiting_on and what would unblock it) and stop. Never block to hold a claim; a running \
+         subagent or open PR keeps it.\n\
          Do not wait for input. When you stop, this run ends.",
         id = task.id,
     );

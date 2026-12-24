@@ -9,11 +9,12 @@ use std::sync::Arc;
 use axle::clock::TestClock;
 use axle::domain::{
     Actor, DeliveryStage, PrLinkedBy, Project, ProjectDelivery, SessionId, Task, TaskStatus,
+    WaitingOn,
 };
 use axle::events::EventBus;
 use axle::service::delivery::DeliveryService;
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
-use axle::service::tasks::{Caller, Completion, NewTask, TaskService};
+use axle::service::tasks::{BlockInput, Caller, Completion, NewTask, TaskService};
 use axle::store::{LinkPrRequest, NewTaskPr, PrKey, REPO_WORK, Store, WorkReason};
 use time::macros::datetime;
 
@@ -394,8 +395,17 @@ store_matrix!(
         let parent = fx.store.get_task(parent.id).await.unwrap().unwrap();
         fx.link_in_store(&parent, 12).await;
         fx.tasks.claim(&fx.owner, child.id).await.unwrap();
+        // With its PR open, the parent blocks only on a human.
         fx.tasks
-            .block(&fx.owner, parent.id, "waiting on the child")
+            .block_with(
+                &fx.owner,
+                parent.id,
+                BlockInput {
+                    reason: Some("needs a decision".into()),
+                    waiting_on: Some(WaitingOn::Human),
+                    ..BlockInput::default()
+                },
+            )
             .await
             .unwrap();
         // Blocking the parent nudged its repo; a pass takes and ends that work.

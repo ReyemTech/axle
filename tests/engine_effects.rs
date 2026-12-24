@@ -12,13 +12,13 @@ use axle::delivery::engine::model::PrSnapshot;
 use axle::delivery::engine::perform::{PerformTarget, Performed, Performer, ServicePerformer};
 use axle::delivery::engine::registry::ActionHandlers;
 use axle::domain::{
-    DeliveryStage, MessageKind, SessionId, Task, TaskId, TaskStatus, TurnState, WakeChannel,
-    WakeKind, WakeOutcome, WakeTrigger,
+    DeliveryStage, MessageKind, SessionId, Task, TaskId, TaskStatus, TurnState, WaitingOn,
+    WakeChannel, WakeKind, WakeOutcome, WakeTrigger,
 };
 use axle::service::delivery::DeliveryService;
 use axle::service::delivery::engine_effects::{Effect, Feedback, MainFixed, QueueRemovalNote};
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
-use axle::service::tasks::{Caller, Completion, NewTask, TaskService};
+use axle::service::tasks::{BlockInput, Caller, Completion, NewTask, TaskService};
 use axle::service::wake::WakeService;
 use axle::store::{AttemptQuery, PrKey, Store};
 use time::Duration;
@@ -231,6 +231,63 @@ store_matrix!(
             .unwrap();
         assert!(matches!(e, Effect::Already(_)), "{e:?}");
         assert_eq!(f.notes("CI failing on PR #9").await, 1);
+    }
+);
+
+store_matrix!(
+    engine_effect_blocked_clean_note_wakes_owner_once,
+    |store: Arc<dyn Store>| async move {
+        let f = fx_with(store, false, true, true).await;
+        f.tasks
+            .block_with(
+                &f.owner,
+                f.task,
+                BlockInput {
+                    reason: Some("waiting for the owner".into()),
+                    waiting_on: Some(WaitingOn::Human),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        store_snapshot(&f, &clean_at("aaaaaaaa1")).await;
+        // The owner's session is idle and wakeable, so the note's wake is sent.
+        f.store
+            .report_turn(
+                f.owner.session.id,
+                Some(TurnState::Idle),
+                Some(WakeChannel::CodexAppServer),
+                f.clock.now() - Duration::seconds(6),
+            )
+            .await
+            .unwrap();
+        f.store
+            .touch_heartbeat(f.owner.session.id, f.clock.now())
+            .await
+            .unwrap();
+
+        let first = live_pass(&f).run().await;
+        assert_eq!(f.task().await.status, TaskStatus::Blocked, "{first:?}");
+        assert_eq!(f.notes("Blocked task has clean PR #9").await, 1);
+        f.clock.advance(Duration::minutes(1));
+        let second = live_pass(&f).run().await;
+        assert_eq!(f.task().await.status, TaskStatus::Blocked, "{second:?}");
+        assert_eq!(f.notes("Blocked task has clean PR #9").await, 1);
+        let wakes = f
+            .store
+            .count_wake_attempts(&AttemptQuery {
+                kind: WakeKind::Wake,
+                outcome: WakeOutcome::Sent,
+                session: Some(f.owner.session.id),
+                task: Some(f.task),
+                from_agent: None,
+                triggers: Some(vec![WakeTrigger::BlockedClean]),
+                since: T0,
+                per_prompt: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(wakes, 1, "the task owner receives one blocked-clean wake");
     }
 );
 

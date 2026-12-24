@@ -520,6 +520,8 @@ pub enum WakeTrigger {
     ReviewActivity,
     /// CI turned failing on the task's PR: sent once per head SHA, with the failing note.
     CiFailing,
+    /// A blocked task's open PR became clean: its owner is asked to review the wait.
+    BlockedClean,
     /// The task's PR started conflicting with its base: sent once per head SHA and conflict
     /// episode, with the conflict note.
     PrConflict,
@@ -551,7 +553,7 @@ pub enum WakeTrigger {
 
 impl WakeTrigger {
     /// Every trigger (a match in `every_trigger_is_listed` keeps it complete).
-    pub const ALL: [WakeTrigger; 24] = [
+    pub const ALL: [WakeTrigger; 25] = [
         WakeTrigger::HumanPost,
         WakeTrigger::HumanReply,
         WakeTrigger::HumanDecision,
@@ -564,6 +566,7 @@ impl WakeTrigger {
         WakeTrigger::Queue,
         WakeTrigger::ReviewActivity,
         WakeTrigger::CiFailing,
+        WakeTrigger::BlockedClean,
         WakeTrigger::PrConflict,
         WakeTrigger::Restack,
         WakeTrigger::AutonomyResume,
@@ -592,6 +595,7 @@ text_enum!(WakeTrigger {
     Queue => "queue",
     ReviewActivity => "review_activity",
     CiFailing => "ci_failing",
+    BlockedClean => "blocked_clean",
     PrConflict => "pr_conflict",
     Restack => "restack",
     AutonomyResume => "autonomy_resume",
@@ -2497,6 +2501,7 @@ mod tests {
             WakeTrigger::Queue,
             WakeTrigger::ReviewActivity,
             WakeTrigger::CiFailing,
+            WakeTrigger::BlockedClean,
             WakeTrigger::PrConflict,
             WakeTrigger::NewTask,
             WakeTrigger::DirectMessage,
@@ -2801,6 +2806,7 @@ mod handoff_tests {
                 WakeTrigger::Queue => {}
                 WakeTrigger::ReviewActivity => {}
                 WakeTrigger::CiFailing => {}
+                WakeTrigger::BlockedClean => {}
                 WakeTrigger::PrConflict => {}
                 WakeTrigger::Restack => {}
                 WakeTrigger::AutonomyResume => {}
@@ -2815,6 +2821,6 @@ mod handoff_tests {
                 WakeTrigger::Dequeued => {}
             }
         }
-        assert_eq!(WakeTrigger::ALL.len(), 24);
+        assert_eq!(WakeTrigger::ALL.len(), 25);
     }
 }
