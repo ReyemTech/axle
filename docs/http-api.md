@@ -89,6 +89,7 @@ every `/mcp` and `/v1` request, after the token check:
 |---|---|---|
 | 403 | `{"error":"scope_not_granted","detail":"this token is not granted scope \"x\"; it is granted: default"}` | `X-Axl-Scope` names a scope the token is not granted. |
 | 403 | `{"error":"scope_required","detail":"…"}` | No header, and the token is granted several scopes. |
+| 403 | `{"error":"scope_not_served","detail":"this server does not serve that scope"}` | The request's scope is granted, but this server (an embedder bound to one scope) serves another. |
 
 A token is granted the scope it was created in (every token from before scopes is granted
 the server's `default`); `axl token grant` adds more. With one grant, requests without the

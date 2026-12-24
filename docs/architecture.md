@@ -369,7 +369,10 @@ SQLite holds one (`create_scope` is refused with `SingleScope`); Postgres holds 
 table has `scope_id NOT NULL`, and natural unique keys lead with it. `tokens` is
 server-level: `token_grants` lists the scopes each token may act in, and `scope_keys` maps
 token, enrollment and hook hashes to a scope for lookups that run before a request has one;
-both are written in the same transaction as the row. On Postgres the `scope_id` column
+both are written in the same transaction as the row. A request's scope (`X-Axl-Scope`, or
+the token's only grant) must be one the token is granted and, when the state is bound to a
+scope (`AppState::scope_id`, an embedder's), that scope: `require_token` refuses any other
+with 403 `scope_not_served`, since the state's store would act in its own. On Postgres the `scope_id` column
 defaults to `axl_current_scope()`, which reads the transaction's `axl.scope_id` and raises
 42501 when it is unset, and every scoped table has forced row-level security with one
 policy, `axl_scope`, whose `USING` and `WITH CHECK` are `scope_id = axl_current_scope()`:
