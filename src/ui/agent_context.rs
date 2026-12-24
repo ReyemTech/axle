@@ -118,7 +118,7 @@ pub async fn page(
         .list_sources()
         .await?
         .into_iter()
-        .filter(|s| skills::servable(s))
+        .filter(skills::servable)
         .filter_map(|s| {
             let layer = skills::layer(&s, project.as_ref())?;
             Some(SourceRow {

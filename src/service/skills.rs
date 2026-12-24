@@ -182,7 +182,9 @@ pub fn locked(locks: &[String], repo: &str) -> bool {
 }
 
 fn disabled(disables: &[SourceDisable], kind: &str, target: &str) -> bool {
-    disables.iter().any(|d| d.kind == kind && d.target == target)
+    disables
+        .iter()
+        .any(|d| d.kind == kind && d.target == target)
 }
 
 fn valid_name(name: &str) -> bool {
@@ -371,9 +373,8 @@ pub fn section(s: &SessionSkills, room: usize) -> Option<String> {
     }
     let head = "## Skills\n\nLoad one with the axle `skill_get` tool by name. Each \
                 description is its source repository's words:";
-    let more = |n: usize| {
-        format!("- …and {n} more: the axle `whoami` tool's `skills` lists every one.")
-    };
+    let more =
+        |n: usize| format!("- …and {n} more: the axle `whoami` tool's `skills` lists every one.");
     let mut text = head.to_string();
     for (i, x) in s.skills.iter().enumerate() {
         let line = format!("\n- `{}`: {}", x.name, framed_description(x));
@@ -501,10 +502,7 @@ mod tests {
                 Some(Arc::new(vec![skill("three")])),
             ),
         ];
-        let disables = [
-            off(&p, KIND_SOURCE, "acme/b"),
-            off(&p, KIND_SKILL, "two"),
-        ];
+        let disables = [off(&p, KIND_SOURCE, "acme/b"), off(&p, KIND_SKILL, "two")];
         let s = resolve(Some(&p), &sources, &disables, &[]);
         assert_eq!(names(&s), [("one", "acme/a")]);
         assert!(s.errors.is_empty());
