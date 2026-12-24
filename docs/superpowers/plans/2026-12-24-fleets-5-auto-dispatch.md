@@ -12,8 +12,11 @@ take; a `FleetPolicy` seam whose concurrency limit the store enforces in guarded
 Out (follow-ups): automatic follow-up runs from settle triggers beyond what
 `delivery/followup.rs` already does, `node_enrollment` admission, the hosted-only limits
 (`max_concurrent_hosted`, `hosted_seconds_per_period`, `allowed_placements`, `max_runtime`),
-`RunFinished` and `fleet_run_usage`, the unclaimed-alert reason "tier limit", placement
-(`require_node`/`require_labels`, PR #733, not on `main`).
+`RunFinished` and `fleet_run_usage`, the unclaimed-alert reason "tier limit".
+
+Placement (PR #733) landed while this was built: an autonomous run carries the project's
+`fleet.node` / `fleet.labels` selector, and only nodes `store::placeable` admits count for the
+subscription gate and the capacity bound.
 
 ## Decision taken by default: auto dispatch is off unless enabled
 

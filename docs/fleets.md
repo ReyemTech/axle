@@ -167,7 +167,8 @@ run on the project's `fleet.default_harness` instead (requested by `axle`, reaso
 - Autonomy off or `resume`, wake-ups paused and quiet hours queue nothing.
 - An API budget hold on the project (`work.autonomy_daily_budget`, the owner-wide budget,
   unpriced API usage) queues nothing.
-- A node must be active, online and offer the harness signed in. Its account readings (host =
+- A node must be active, online, match the project's `fleet.node` and `fleet.labels` (the run
+  carries that selector) and offer the harness signed in. Its account readings (host =
   the node's name) go through the same subscription gate as sessions: a reading at or above
   `work.autonomy_limit_percent` holds it; no reading does not. A node is checked again when
   it claims: a node held for a harness takes no autonomous run on it (the owner-level
