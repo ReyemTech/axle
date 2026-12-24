@@ -115,6 +115,7 @@ fn checked_json(c: &Checked) -> Value {
         "dropped": c.contents.contents.dropped,
         "external": c.contents.external,
         "requires_install_approval": c.contents.contents.requires_install_approval,
+        "newer_commit": c.newer_commit,
     })
 }
 

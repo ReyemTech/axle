@@ -140,6 +140,14 @@ pub fn render_check(c: &Value) -> String {
     for d in c["dropped"].as_array().cloned().unwrap_or_default() {
         let _ = writeln!(out, "  dropped {}: {}", s(&d, "path"), s(&d, "reason"));
     }
+    if let Some(newer) = c["newer_commit"].as_str() {
+        let _ = writeln!(
+            out,
+            "  newer commit {} on {} waits for review; this source stays at its commit",
+            short(newer),
+            s(c, "ref")
+        );
+    }
     if c["requires_install_approval"].as_bool() == Some(true) {
         out.push_str("  runs code: the owner approves its install in Needs you\n");
     }
@@ -171,5 +179,16 @@ mod tests {
             render_check(&check),
             "acme/skills@main at commit abc\n  skill review  skills/review/SKILL.md\n  dropped hooks/hooks.json: runs code\n  runs code: the owner approves its install in Needs you\n"
         );
+    }
+
+    #[test]
+    fn says_a_newer_commit_waits_for_review() {
+        let check = json!({
+            "repo": "acme/skills", "ref": "main", "path": "", "commit": "abc",
+            "skills": [], "newer_commit": "0123456789abcdef0123456789abcdef01234567",
+        });
+        assert!(render_check(&check).contains(
+            "  newer commit 0123456789ab on main waits for review; this source stays at its commit\n"
+        ));
     }
 }

@@ -1137,8 +1137,10 @@ approve in the browser.
   repository you already have, it moves it to the new ref and path, sets its mode and widens
   where it applies; its policy stays.
 - **`list`** shows each source with its ref, path, commit, mode, policy and where it applies.
-- **`refresh`** reads a source again: a `pin` source at its commit, any other at its ref's
-  current head, and asks again for approval when the read holds code.
+- **`refresh`** reads a source again. Only an `auto` source moves to its ref's current head;
+  a `pin` or `review` source is read again at its commit, so new content never lands
+  without you. For a `review` source it says when the ref has a newer commit, which waits
+  for your review. It asks again for approval when the read holds code.
 - **`remove`** unsubscribes.
 - **`validate`** reads `owner/repo[@ref][:path]` as `add` would and saves nothing: push a
   skill or plugin layout to a branch and check what Axle keeps and drops before you add it.

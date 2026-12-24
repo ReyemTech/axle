@@ -723,7 +723,8 @@ enum SourcesCommand {
     },
     /// The subscribed sources: ref, commit, mode, policy and where each applies
     List,
-    /// Read a source again: a pin source at its commit, any other at its ref's head
+    /// Read a source again: an auto source at its ref's head, a pin or review source at its
+    /// commit (a review source says when a newer commit waits for review)
     Refresh { repo: String },
     /// Unsubscribe from owner/repo
     Remove { repo: String },

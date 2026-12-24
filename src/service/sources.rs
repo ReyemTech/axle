@@ -522,6 +522,8 @@ pub struct Checked {
     pub reference: String,
     pub commit: String,
     pub contents: layout::LayoutContents,
+    /// On a `review` refresh: the ref's newer head, which waits for the owner's review.
+    pub newer_commit: Option<String>,
 }
 
 /// Splits `owner/repo[@ref][:path]` into the repo, the ref (empty: the default branch) and
@@ -579,6 +581,7 @@ pub async fn check(
         reference,
         commit,
         contents,
+        newer_commit: None,
     })
 }
 
@@ -651,8 +654,10 @@ pub async fn add(
     Ok((source, checked))
 }
 
-/// `axl sources refresh`: read a subscribed source again. A `pin` source is read at its
-/// commit; any other follows its ref to the current head.
+/// `axl sources refresh`: read a subscribed source again. Only an `auto` source follows its
+/// ref to the current head; `pin` and `review` sources are read again at their commit, so new
+/// content never lands without the owner. A `review` source reports a newer head, which waits
+/// for review.
 pub async fn refresh(
     store: &dyn Store,
     transport: &crate::delivery::engine::github::transport::Transport,
@@ -661,18 +666,27 @@ pub async fn refresh(
 ) -> StoreResult<(AgentSource, Checked)> {
     let s = find_source(store.list_sources().await?, repo).ok_or(StoreError::NotFound("source"))?;
     let policy = parse_word(&s.policy).unwrap_or(Policy::Review);
-    let reference = if policy == Policy::Pin {
-        &s.revision
-    } else {
+    let reference = if policy == Policy::Auto {
         &s.reference
+    } else {
+        &s.revision
     };
     let mut spec = format!("{}@{}", s.repo, reference);
     if !s.path.is_empty() {
         spec = format!("{spec}:{}", s.path);
     }
     let mut checked = check(transport, &spec).await?;
-    // The pinned commit was the ref read; keep the ref the source follows.
+    // The commit was the ref read; keep the ref the source follows.
     checked.reference = s.reference.clone();
+    if policy == Policy::Review
+        && let Some(repo_ref) = crate::delivery::links::RepoRef::parse(&s.repo)
+    {
+        let head =
+            crate::delivery::github::registry::resolve_ref(transport, &repo_ref, &s.reference)
+                .await
+                .map_err(|e| forge_error(&s.repo, e))?;
+        checked.newer_commit = (head != s.revision).then_some(head);
+    }
     let source = save_checked(
         store,
         &checked,

@@ -166,27 +166,59 @@ async fn add_refresh_and_remove_a_project_source() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(list.as_array().unwrap().len(), 1);
 
-    // The branch moved: refresh follows it.
+    // The branch moved. A `review` source is read again at its commit and reports the head.
     a.stub.get(
         "/repos/acme/skills/commits?per_page=1&sha=main",
         vec![StubResponse::ok(json!([{ "sha": B }]))],
     );
     a.stub.get(
+        &format!("/repos/acme/skills/commits?per_page=1&sha={A}"),
+        vec![StubResponse::ok(json!([{ "sha": A }]))],
+    );
+    a.stub.get(
         &format!("/repos/acme/skills/git/trees/{B}?recursive=1"),
         vec![StubResponse::ok(json!({"truncated": false, "tree": []}))],
     );
-    let (status, v) = a
-        .call(
+    let refresh = || {
+        a.call(
             "POST",
             "/v1/admin/sources/refresh",
             Some(json!({"repo": "ACME/skills"})),
             true,
         )
-        .await;
+    };
+    let (status, v) = refresh().await;
     assert_eq!(status, StatusCode::OK, "{v}");
-    assert_eq!(v["revision"], B);
+    assert_eq!(v["revision"], A);
+    assert_eq!(v["check"]["commit"], A);
+    assert_eq!(v["check"]["newer_commit"], B);
     assert_eq!(v["ref"], "main");
     assert_eq!(v["mode"], "serve");
+    assert_eq!(a.store.list_sources().await.unwrap()[0].revision, A);
+
+    // An `auto` source follows its ref.
+    let s = a.store.list_sources().await.unwrap().remove(0);
+    a.store
+        .put_source(&axle::store::AgentSourceWrite {
+            id: s.id,
+            repo: s.repo,
+            path: s.path,
+            reference: s.reference,
+            revision: s.revision,
+            policy: "auto".into(),
+            mode: s.mode,
+            applies_to: s.applies_to,
+            audience: s.audience,
+            live_commit: s.live_commit,
+            seen_commit: s.seen_commit,
+            now: time::OffsetDateTime::now_utc(),
+        })
+        .await
+        .unwrap();
+    let (status, v) = refresh().await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["revision"], B);
+    assert_eq!(v["check"]["newer_commit"], Value::Null);
 
     let (status, _) = a
         .call(
