@@ -122,6 +122,7 @@ pub struct SourceContents {
 }
 
 /// Adds or widens a repository subscription. `revision` must already be a resolved commit SHA.
+#[allow(clippy::too_many_arguments)]
 pub async fn subscribe(
     store: &dyn Store,
     repo: &str,
@@ -273,12 +274,14 @@ fn fetch_layout_inner<'a>(
                         }),
                     );
                 }
-                if remaining
-                    .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                // `try_update`, its new name, needs Rust 1.95; the MSRV is 1.94.
+                #[allow(deprecated)]
+                let reserved = remaining
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
                         (reserve <= left).then_some(left - reserve)
                     })
-                    .is_err()
-                {
+                    .is_ok();
+                if !reserved {
                     return (
                         None,
                         Some(DroppedPart {

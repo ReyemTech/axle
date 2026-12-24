@@ -775,7 +775,7 @@ enum Source {
     WaitingOnAgents,
     Fleet,
     Config,
-    SourceInstall,
+    Installs,
     Replies,
 }
 
@@ -799,7 +799,7 @@ const EVERY_SOURCE: [Source; 21] = [
     Source::WaitingOnAgents,
     Source::Fleet,
     Source::Config,
-    Source::SourceInstall,
+    Source::Installs,
     Source::Replies,
 ];
 
@@ -1333,7 +1333,7 @@ async fn cards_from(
         cards.extend(config_needs(state, labels, now).await?);
         cards.extend(sink_needs(state, labels, now).await?);
     }
-    if want(Source::SourceInstall) {
+    if want(Source::Installs) {
         cards.extend(source_install_needs(state, now, None).await?);
     }
 

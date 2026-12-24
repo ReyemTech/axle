@@ -27,40 +27,40 @@ pub fn inspect_layout(files: impl IntoIterator<Item = (String, Vec<u8>)>) -> Lay
         external: Vec::new(),
     };
     for (path, bytes) in &files {
-        if path.contains("/commands/") || path.starts_with("commands/") {
-            if let Ok(text) = std::str::from_utf8(bytes) {
-                if text.lines().any(|line| {
-                    let reference = line.trim_start().strip_prefix('@').unwrap_or("").trim();
-                    reference.starts_with('/')
-                        || reference.starts_with("../")
-                        || reference.starts_with("~/")
-                }) {
-                    out_drop(
-                        &mut result,
-                        path,
-                        "command has an external @ include and was refused",
-                    );
-                    continue;
-                }
-                let name = path
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(path)
-                    .trim_end_matches(".md");
-                if !text.trim().is_empty() {
-                    result.contents.skills.push(Skill {
-                        name: name.to_owned(),
-                        description: text
-                            .lines()
-                            .find(|l| !l.trim().is_empty())
-                            .unwrap_or("")
-                            .trim()
-                            .to_owned(),
-                        body: text.trim().to_owned(),
-                        always: false,
-                        path: path.clone(),
-                    });
-                }
+        if (path.contains("/commands/") || path.starts_with("commands/"))
+            && let Ok(text) = std::str::from_utf8(bytes)
+        {
+            if text.lines().any(|line| {
+                let reference = line.trim_start().strip_prefix('@').unwrap_or("").trim();
+                reference.starts_with('/')
+                    || reference.starts_with("../")
+                    || reference.starts_with("~/")
+            }) {
+                out_drop(
+                    &mut result,
+                    path,
+                    "command has an external @ include and was refused",
+                );
+                continue;
+            }
+            let name = path
+                .rsplit('/')
+                .next()
+                .unwrap_or(path)
+                .trim_end_matches(".md");
+            if !text.trim().is_empty() {
+                result.contents.skills.push(Skill {
+                    name: name.to_owned(),
+                    description: text
+                        .lines()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned(),
+                    body: text.trim().to_owned(),
+                    always: false,
+                    path: path.clone(),
+                });
             }
         }
         if path.ends_with("marketplace.json") || path.ends_with("plugin.json") {
@@ -88,6 +88,42 @@ fn out_drop(result: &mut LayoutContents, path: &str, reason: &str) {
         path: path.into(),
         reason: reason.into(),
     });
+}
+
+fn inventory_manifest(path: &str, value: &serde_json::Value, out: &mut LayoutContents) {
+    if let Some(plugins) = value.get("plugins").and_then(serde_json::Value::as_array) {
+        for plugin in plugins {
+            let src = plugin.get("source").unwrap_or(plugin);
+            if src.get("source").and_then(serde_json::Value::as_str) == Some("github")
+                && let Some(repo) = src.get("repo").and_then(serde_json::Value::as_str)
+            {
+                out.external.push(ExternalGitEntry {
+                    repo: repo.to_owned(),
+                    path: src
+                        .get("path")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                    reference: src
+                        .get("ref")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                    resolved_sha: src
+                        .get("sha")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                });
+            }
+        }
+    }
+    // Manifests describe executable plugin surfaces. Their names are inventoried for owner
+    // approval; the manifest itself is never interpreted as executable configuration.
+    out.contents.requires_install_approval = true;
+    if !out.contents.dropped.iter().any(|d| d.path == path) {
+        out.contents.dropped.push(DroppedPart {
+            path: path.into(),
+            reason: "plugin manifest needs owner approval".into(),
+        });
+    }
 }
 
 #[cfg(test)]
@@ -158,41 +194,5 @@ mod tests {
                 .iter()
                 .any(|d| d.path.ends_with("refuse.md"))
         );
-    }
-}
-
-fn inventory_manifest(path: &str, value: &serde_json::Value, out: &mut LayoutContents) {
-    if let Some(plugins) = value.get("plugins").and_then(serde_json::Value::as_array) {
-        for plugin in plugins {
-            let src = plugin.get("source").unwrap_or(plugin);
-            if src.get("source").and_then(serde_json::Value::as_str) == Some("github") {
-                if let Some(repo) = src.get("repo").and_then(serde_json::Value::as_str) {
-                    out.external.push(ExternalGitEntry {
-                        repo: repo.to_owned(),
-                        path: src
-                            .get("path")
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::to_owned),
-                        reference: src
-                            .get("ref")
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::to_owned),
-                        resolved_sha: src
-                            .get("sha")
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::to_owned),
-                    });
-                }
-            }
-        }
-    }
-    // Manifests describe executable plugin surfaces. Their names are inventoried for owner
-    // approval; the manifest itself is never interpreted as executable configuration.
-    out.contents.requires_install_approval = true;
-    if !out.contents.dropped.iter().any(|d| d.path == path) {
-        out.contents.dropped.push(DroppedPart {
-            path: path.into(),
-            reason: "plugin manifest needs owner approval".into(),
-        });
     }
 }
