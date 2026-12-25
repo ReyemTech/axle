@@ -47,6 +47,8 @@ mod store_needs_you;
 mod store_options;
 #[path = "../store_plan.rs"]
 mod store_plan;
+#[path = "../store_plugin_installs.rs"]
+mod store_plugin_installs;
 #[path = "../store_project_activity.rs"]
 mod store_project_activity;
 #[path = "../store_projects.rs"]

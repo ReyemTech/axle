@@ -45,6 +45,7 @@ mod needs_you;
 mod notices;
 mod options;
 mod patch_drift;
+mod plugin_installs;
 mod process_metrics;
 mod projects;
 mod registry;
@@ -95,6 +96,7 @@ pub use needs_you::*;
 pub use notices::*;
 pub use options::*;
 pub use patch_drift::*;
+pub use plugin_installs::*;
 pub use process_metrics::*;
 pub use projects::*;
 pub use registry::*;
@@ -3202,6 +3204,9 @@ pub trait Store: Send + Sync {
     ) -> StoreResult<()>;
     /// What `project` has turned off, by kind then target.
     async fn source_disables(&self, project: uuid::Uuid) -> StoreResult<Vec<SourceDisable>>;
+    /// Replace one machine's plugin install rows for a project and its global rows.
+    async fn replace_plugin_installs(&self, report: &PluginInstallReport) -> StoreResult<()>;
+    async fn list_plugin_installs(&self) -> StoreResult<Vec<PluginInstall>>;
     async fn put_extension_approval(&self, approval: &ExtensionApprovalWrite) -> StoreResult<()>;
     async fn extension_approvals(
         &self,

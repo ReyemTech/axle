@@ -59,6 +59,7 @@ pub fn routes() -> Router<AppState> {
         .route("/conversations/{agent}", get(conversation))
         .route("/metrics", get(super::process_metrics::metrics))
         .route("/workspace", post(workspace))
+        .route("/plugin-installs", post(plugin_installs))
         .route("/push", post(push))
         .route("/checks", post(checks))
         .route("/resume", post(resume))
@@ -2069,6 +2070,35 @@ async fn record_workspace(
         .await
         .map_err(ApiError::internal)?;
     Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PluginInstallsRequest {
+    pub session_id: SessionId,
+    #[serde(default)]
+    pub plugins: Vec<crate::service::plugin_installs::InstalledPlugin>,
+}
+
+/// The SessionStart hook's report of the harness's installed plugins
+/// (`service::plugin_installs`): the expected ones are recorded for the session's machine and
+/// project. `204`.
+async fn plugin_installs(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    Json(req): Json<PluginInstallsRequest>,
+) -> Result<StatusCode, ApiError> {
+    let r = session_for(&state, token, req.session_id).await?;
+    crate::service::plugin_installs::record(
+        &*state.store,
+        &r.agent.host,
+        &r.agent.harness,
+        r.project.as_ref(),
+        &req.plugins,
+        state.clock.now(),
+    )
+    .await
+    .map_err(ApiError::internal)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Debug, Deserialize)]

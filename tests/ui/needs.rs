@@ -2038,6 +2038,59 @@ async fn source_update_cards_review_and_revert_from_needs_you() {
 }
 
 #[tokio::test]
+async fn source_install_card_lists_plugin_contents_with_changes_first() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let entry = |kind: &str, name: &str, detail: &str, path: &str| {
+        serde_json::json!({"kind": kind, "name": name, "detail": detail, "path": path,
+            "repo": "acme/hooks", "commit": "2222222222222222222222222222222222222222"})
+    };
+    app.state
+        .store
+        .create_pending_change(&PendingChangeWrite {
+            id: uuid::Uuid::now_v7(),
+            kind: "source_install".into(),
+            subject: "acme/hooks @ 2222222222222222222222222222222222222222".into(),
+            from_value: None,
+            to_value: Some(serde_json::json!({
+                "skills": [],
+                "inventory": [
+                    entry("hook", "PreToolUse", "matcher Bash: ./bin/guard", "hooks/hooks.json"),
+                    entry("mcp_server", "db", "npx db-mcp", ".mcp.json"),
+                ],
+                "changes": {
+                    "from": "1111111111111111111111111111111111111111",
+                    "added": [entry("mcp_server", "db", "npx db-mcp", ".mcp.json")],
+                    "removed": [],
+                },
+            })),
+            snapshot_id: None,
+            created_at: app.clock.now(),
+        })
+        .await
+        .unwrap();
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    let card = ".need-card[data-need=source-install] .plugin-contents";
+    assert_eq!(
+        select_texts(&page, &format!("{card} h4")),
+        [
+            "Changes since 1111111111111111111111111111111111111111",
+            "What this plugin runs"
+        ]
+    );
+    assert_eq!(
+        select_texts(&page, &format!("{card} .plugin-change")),
+        ["Added"]
+    );
+    assert!(page.body.contains("matcher Bash: ./bin/guard"));
+    assert!(page.body.contains(
+        "https://github.com/acme/hooks/blob/2222222222222222222222222222222222222222/hooks/hooks.json"
+    ));
+    assert!(page.body.contains("MCP server"));
+}
+
+#[tokio::test]
 async fn source_install_cards_can_be_dismissed_and_restored() {
     let app = app().await;
     let cookie = app.login().await;

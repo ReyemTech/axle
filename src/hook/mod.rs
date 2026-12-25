@@ -64,6 +64,7 @@ pub mod guard;
 pub mod hermes;
 pub mod instructions;
 pub mod nudge;
+pub mod plugins;
 pub mod push;
 pub mod rewake;
 pub mod upgrade;
@@ -2356,7 +2357,8 @@ async fn session_start_extra(
     // Settings are optional and need the project, so they get what is left of the same
     // budget afterwards: a slow settings read costs only the opening prompt.
     let deadline = tokio::time::Instant::now() + network_budget();
-    let (items, leases, project, findings, context) = budget(async {
+    let folder = input.folder();
+    let (items, leases, project, findings, context, ()) = budget(async {
         tokio::join!(
             fetch(&client, &info, &token),
             async {
@@ -2441,6 +2443,14 @@ async fn session_start_extra(
                 match tokio::time::timeout_at(by, read).await {
                     Ok(c) => c,
                     Err(_) => instructions::offline(home, &info),
+                }
+            },
+            // Best effort, on a fresh Claude Code start only (Codex: a later step).
+            async {
+                if harness == Harness::ClaudeCode && !resuming {
+                    let by = deadline - network_budget() / 10;
+                    let send = plugins::report(&client, &info, &token, home, folder.as_deref());
+                    let _ = tokio::time::timeout_at(by, send).await;
                 }
             }
         )

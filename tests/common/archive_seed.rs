@@ -639,7 +639,8 @@ pub async fn seed_later(raw: &RawDb) {
 
 /// `seed`, `seed_rest`, `seed_later`, `seed_task_sources`, `seed_forge`, `seed_webhooks`,
 /// `seed_rollups`, `seed_delivery_merges`, `seed_branch_hunks`, `seed_findings`,
-/// `seed_standing_jobs`, `seed_registry` and `seed_agent_sources`: a row in every scoped table.
+/// `seed_standing_jobs`, `seed_registry`, `seed_agent_sources` and `seed_fleet`: a row in
+/// every scoped table.
 pub async fn seed_all(raw: &RawDb) {
     seed(raw).await;
     seed_rest(raw).await;
@@ -671,6 +672,13 @@ pub async fn seed_agent_sources(raw: &RawDb) {
     raw.execute(&format!(
         "INSERT INTO source_disables (project_id, kind, target, created_at) VALUES \
          ('{P1}', 'source', 'acme/skills', {})",
+        ts(46)
+    ))
+    .await;
+    raw.execute(&format!(
+        "INSERT INTO plugin_installs (id, host, harness, project_id, repo, plugin, installed, \
+         reported_at) VALUES ('01900000-0000-7000-8000-000000002602', 'macmini', 'claude-code', \
+         NULL, 'acme/skills', 'skills@acme', true, {})",
         ts(46)
     ))
     .await;

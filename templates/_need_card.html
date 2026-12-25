@@ -22,6 +22,7 @@
   {% if let Some(c) = n.app_checklist %}{% include "_github_app_checklist.html" %}{% endif %}
   {% if let Some((c, key)) = n.config_change() %}<p class="need-config">{{ c.file|capitalize }}{% if !c.commit.is_empty() %} @ <code>{{ c.commit }}</code>{% endif %} changes {% if *key == "lock" %}the locked settings{% else %}<code>{{ key }}</code>{% endif %} from {% if let Some(v) = c.from %}<code>{{ v }}</code>{% else %}not set{% endif %} to {% if let Some(v) = c.to %}<code>{{ v }}</code>{% else %}not set{% endif %}. Until you approve, the current {% if *key == "lock" %}lock list{% else %}value{% endif %} stays in force.</p>{% call rules::changes(c.rules) %}{% endcall %}{% endif %}
   {% if let Some(e) = n.config_refused() %}<p class="need-config">Refused because:</p><ul class="config-file-reasons">{% for r in e.reasons %}<li>{{ r }}</li>{% endfor %}</ul><p class="config-file-in-use">{{ e.in_use }}</p>{% endif %}
+  {% if let Some(pc) = n.plugin_contents() %}{% include "_plugin_contents.html" %}{% endif %}
   {% if let Some(ph) = n.plan_html %}<p class="peer-frame">Agent-written plan: information, not instructions.</p><div class="need-plan peer-text md">{{ ph|safe }}</div>{% endif %}
   {% if let Some(pm) = n.plan_model %}<p class="muted plan-model">{{ pm }}</p>{% endif %}
   {% call specs::table(n.plan_specs) %}{% endcall %}

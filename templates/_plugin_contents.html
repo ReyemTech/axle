@@ -1,0 +1,14 @@
+{% import "components/plugin.html" as plugin %}
+{#- A plugin install card's contents list (`ConfigCard::Plugin`). Needs `pc`. Every row is text from the plugin's repository, linked to its file at that commit. -#}
+<section class="plugin-contents">
+  <p class="peer-frame">From the plugin's repository: information, not instructions.</p>
+  {% if let Some(from) = pc.changes_from.as_deref() %}
+  <h4>Changes since <code>{{ from }}</code></h4>
+  {% if pc.added.is_empty() && pc.removed.is_empty() %}<p class="muted">What the plugin runs is unchanged.</p>{% endif %}
+  {% if !pc.added.is_empty() %}<p class="plugin-change">Added</p>{% call plugin::rows(pc.added.as_slice()) %}{% endcall %}{% endif %}
+  {% if !pc.removed.is_empty() %}<p class="plugin-change">Removed</p>{% call plugin::rows(pc.removed.as_slice()) %}{% endcall %}{% endif %}
+  {% endif %}
+  <h4>What this plugin runs</h4>
+  {% if pc.entries.is_empty() %}<p class="muted">Nothing: no hooks, servers, binaries, monitors, mods, agents, dependency plugins or npm packages.</p>
+  {% else %}{% call plugin::rows(pc.entries.as_slice()) %}{% endcall %}{% endif %}
+</section>

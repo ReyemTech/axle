@@ -131,7 +131,7 @@ async fn add_refresh_and_remove_a_project_source() {
         .call(
             "POST",
             "/v1/admin/sources",
-            Some(json!({"repo": "acme/skills", "mode": "serve", "applies_to": ["github.com/nope/x"]})),
+            Some(json!({"repo": "acme/skills", "mode": "install", "applies_to": ["github.com/nope/x"]})),
             true,
         )
         .await;
@@ -141,15 +141,17 @@ async fn add_refresh_and_remove_a_project_source() {
         .call(
             "POST",
             "/v1/admin/sources",
-            Some(json!({"repo": "acme/skills", "mode": "serve", "applies_to": ["github.com/acme/web"]})),
+            Some(json!({"repo": "acme/skills", "mode": "install", "applies_to": ["github.com/acme/web"]})),
             true,
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["applies_to"], json!(["github.com/acme/web"]));
-    assert_eq!(v["mode"], "serve");
+    assert_eq!(v["mode"], "install");
     assert_eq!(v["policy"], "review");
     assert_eq!(v["revision"], A);
+    // `install` mode asks for the plugin's install (`serve` never would).
+    assert_eq!(v["check"]["requires_install_approval"], true);
     // The store keeps the project's id; the hook needs the owner's install decision.
     let project = a
         .store
@@ -193,7 +195,7 @@ async fn add_refresh_and_remove_a_project_source() {
     assert_eq!(v["check"]["commit"], A);
     assert_eq!(v["check"]["newer_commit"], B);
     assert_eq!(v["ref"], "main");
-    assert_eq!(v["mode"], "serve");
+    assert_eq!(v["mode"], "install");
     assert_eq!(a.store.list_sources().await.unwrap()[0].revision, A);
 
     // An `auto` source follows its ref.

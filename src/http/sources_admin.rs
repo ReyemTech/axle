@@ -131,6 +131,9 @@ async fn with_check(state: &AppState, r: Result<(AgentSource, Checked), StoreErr
         Ok((source, checked)) => {
             let mut v = source_json(&source, &keys);
             v["check"] = checked_json(&checked);
+            // A saved source asks for an install only as its mode decides (`save_checked`).
+            v["check"]["requires_install_approval"] =
+                crate::service::sources::wants_install(&source.mode, &checked.contents).into();
             Json(v).into_response()
         }
         Err(e) => error(e),

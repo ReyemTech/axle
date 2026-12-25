@@ -18,6 +18,7 @@ pub mod labels;
 pub mod limits;
 pub mod links;
 pub mod models;
+pub mod plugin_installs;
 pub mod protocol;
 pub mod review;
 pub mod seal;

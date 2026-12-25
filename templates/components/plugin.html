@@ -1,0 +1,11 @@
+{#- Rows of a plugin contents list (`ConfigCard::Plugin`): kind, name, what it runs and its file at that commit. -#}
+{% macro rows(list) %}
+<div class="usage-scroll">
+<table class="usage-table plugin-contents-table">
+  <thead><tr><th scope="col">Kind</th><th scope="col">Name</th><th scope="col">Runs</th><th scope="col">File</th></tr></thead>
+  <tbody>
+  {% for e in list %}<tr><td>{{ e.kind }}</td><td class="peer-text">{{ e.name }}</td><td class="peer-text">{% if !e.detail.is_empty() %}<code>{{ e.detail }}</code>{% endif %}</td><td>{% if let Some(u) = e.url.as_deref() %}<a href="{{ u }}" rel="noopener noreferrer" target="_blank">{{ e.path }}</a>{% else %}<code>{{ e.path }}</code>{% endif %}</td></tr>{% endfor %}
+  </tbody>
+</table>
+</div>
+{% endmacro %}

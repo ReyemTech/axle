@@ -1120,6 +1120,35 @@ heartbeat. `204` with no body; a path that is not absolute is `400`.
 change appends a `workspace` event to the task's history. A workspace set explicitly with
 `task_update` is kept while the task's owner is the same and the reported path differs.
 
+## `POST /v1/plugin-installs`
+
+The Claude Code SessionStart hook's report of the harness's installed plugins, read from
+`~/.claude/plugins/installed_plugins.json` and `known_marketplaces.json` on a fresh start
+(no process is started; any failure sends nothing). A `project` or `local` install is sent
+only when the session runs in its folder, and the folder itself is not sent. `204` with no
+body.
+
+```json
+{
+  "session_id": "0199a000-0000-7000-8000-000000000001",
+  "plugins": [
+    {"plugin": "superpowers@axle-plugins", "marketplace_repo": "ReyemTech/axle-plugins",
+     "scope": "user", "version": "7.0.2",
+     "git_commit_sha": "22f0b463e7a5e579904dd6211a520321035526f7"}
+  ]
+}
+```
+
+The server keeps only plugins from an expected [source](sources.md): one in `auto` or
+`install` mode that applies to the session's project, matched by its marketplace repository.
+Each becomes a `plugin_installs` row for the session's host and harness, with no project for
+a `user`-scope install (every project on the machine) and the session's project otherwise.
+An expected source with nothing installed gets one row with `installed = false`. A report
+replaces the machine's rows for its project and its global rows, of the sources expected for
+its project only: another project's report leaves the rest alone. Reports from one machine
+are serialized. A missing or unreadable `known_marketplaces.json` sends no report. At most
+500 plugins are read; an entry with a field over 200 characters is skipped.
+
 ## `POST /v1/checks`
 
 An [`axl check`](guardrails.md) result, posted by `axl check` itself for the session that

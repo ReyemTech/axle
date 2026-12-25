@@ -18,6 +18,63 @@ pub struct LayoutContents {
     /// A file or external repository could not be read this time (a transient failure, not
     /// a cap): the read is not a complete snapshot of the commit.
     pub incomplete: bool,
+    /// Everything the plugin runs or pulls in, for the contents card (`inventory`).
+    pub inventory: Vec<ContentEntry>,
+}
+
+/// One thing a plugin runs or pulls in: a hook, MCP or LSP server, `bin/` file, monitor, mod,
+/// agent, dependency plugin or npm package, with the file that declares it. `repo` and
+/// `commit` say where that file is (set by the fetch; empty from `inspect_layout` alone).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct ContentEntry {
+    pub kind: String,
+    pub name: String,
+    pub detail: String,
+    pub path: String,
+    #[serde(default)]
+    pub repo: String,
+    #[serde(default)]
+    pub commit: String,
+}
+
+impl ContentEntry {
+    fn new(kind: &str, name: &str, detail: String, path: &str) -> Self {
+        ContentEntry {
+            kind: kind.into(),
+            name: name.into(),
+            detail,
+            path: path.into(),
+            repo: String::new(),
+            commit: String::new(),
+        }
+    }
+
+    /// What identifies the entry across commits: everything but where its file is.
+    fn key(&self) -> (&str, &str, &str, &str) {
+        (&self.kind, &self.name, &self.detail, &self.path)
+    }
+
+    /// The entry's file on GitHub at its commit, when the fetch recorded one.
+    pub fn url(&self) -> Option<String> {
+        (!self.repo.is_empty() && !self.commit.is_empty()).then(|| {
+            format!(
+                "https://github.com/{}/blob/{}/{}",
+                self.repo, self.commit, self.path
+            )
+        })
+    }
+}
+
+/// What an update changes in the contents list: entries only in `new`, then only in `old`.
+pub fn inventory_changes(
+    old: &[ContentEntry],
+    new: &[ContentEntry],
+) -> (Vec<ContentEntry>, Vec<ContentEntry>) {
+    let had = |list: &[ContentEntry], e: &ContentEntry| list.iter().any(|x| x.key() == e.key());
+    (
+        new.iter().filter(|e| !had(old, e)).cloned().collect(),
+        old.iter().filter(|e| !had(new, e)).cloned().collect(),
+    )
 }
 
 /// Detect a standalone Agent Skill, Claude marketplace/plugin, or Codex plugin tree.
@@ -29,6 +86,7 @@ pub fn inspect_layout(files: impl IntoIterator<Item = (String, Vec<u8>)>) -> Lay
         contents: inspect_files(files.iter().map(|(p, b)| (p.clone(), b.clone()))),
         external: Vec::new(),
         incomplete: false,
+        inventory: inventory(&files),
     };
     for (path, bytes) in &files {
         if (path.contains("/commands/") || path.starts_with("commands/"))
@@ -131,6 +189,257 @@ fn inventory_manifest(path: &str, value: &serde_json::Value, out: &mut LayoutCon
     }
 }
 
+/// The contents list of a tree: every hook, server, `bin/` file, monitor, mod, agent,
+/// dependency plugin and npm package, read from the files and manifests, sorted, deduped.
+fn inventory(files: &BTreeMap<String, Vec<u8>>) -> Vec<ContentEntry> {
+    let json = |path: &str| {
+        files
+            .get(path)
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
+    };
+    let mut out = Vec::new();
+    for (path, bytes) in files {
+        let parts: Vec<&str> = path.split('/').collect();
+        let file = parts.last().copied().unwrap_or("");
+        let dirs = &parts[..parts.len().saturating_sub(1)];
+        let in_dir = |d: &str| dirs.contains(&d);
+        if in_dir("bin") {
+            out.push(ContentEntry::new("bin", file, String::new(), path));
+        }
+        if in_dir("agents") && file.ends_with(".md") {
+            out.push(ContentEntry::new(
+                "agent",
+                file.trim_end_matches(".md"),
+                String::new(),
+                path,
+            ));
+        }
+        for (dir, kind) in [("monitors", "monitor"), ("mods", "mod")] {
+            if in_dir(dir) && !file.ends_with(".json") {
+                out.push(ContentEntry::new(kind, file, String::new(), path));
+            }
+        }
+        let Some(value) = serde_json::from_slice::<serde_json::Value>(bytes).ok() else {
+            continue;
+        };
+        if file == "hooks.json" && in_dir("hooks") {
+            hooks(&value, path, &mut out);
+        } else if file == ".mcp.json" {
+            servers(
+                "mcp_server",
+                value.get("mcpServers").unwrap_or(&value),
+                path,
+                &mut out,
+            );
+        } else if file == ".lsp.json" {
+            servers(
+                "lsp_server",
+                value.get("lspServers").unwrap_or(&value),
+                path,
+                &mut out,
+            );
+        } else if file == "package.json" {
+            for key in ["dependencies", "optionalDependencies", "peerDependencies"] {
+                for (name, version) in value
+                    .get(key)
+                    .and_then(|v| v.as_object())
+                    .into_iter()
+                    .flatten()
+                {
+                    out.push(ContentEntry::new("npm_package", name, text(version), path));
+                }
+            }
+        } else if file == "plugin.json" {
+            let root = plugin_root(path);
+            plugin_entry(&value, path, &root, &json, &mut out);
+        } else if file == "marketplace.json" {
+            let root = plugin_root(path);
+            for plugin in value
+                .get("plugins")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+            {
+                let src = plugin.get("source");
+                if src.and_then(|s| s.get("source")).and_then(|s| s.as_str()) == Some("npm")
+                    && let Some(package) =
+                        src.and_then(|s| s.get("package")).and_then(|s| s.as_str())
+                {
+                    let version = src
+                        .and_then(|s| s.get("version"))
+                        .map(text)
+                        .unwrap_or_default();
+                    out.push(ContentEntry::new("npm_package", package, version, path));
+                }
+                // An entry may declare its plugin's parts inline (`strict: false`).
+                plugin_entry(plugin, path, &root, &json, &mut out);
+            }
+        }
+    }
+    out.sort();
+    out.dedup_by(|a, b| a.key() == b.key());
+    out
+}
+
+/// The parts one plugin manifest (or marketplace entry) declares inline or by path.
+fn plugin_entry(
+    value: &serde_json::Value,
+    path: &str,
+    root: &str,
+    json: &dyn Fn(&str) -> Option<serde_json::Value>,
+    out: &mut Vec<ContentEntry>,
+) {
+    // A string names a file relative to the plugin root; it is read when the tree has it.
+    let referenced = |v: &serde_json::Value| -> Option<(String, Option<serde_json::Value>)> {
+        let rel = v.as_str()?.trim_start_matches("./");
+        let full = if root.is_empty() {
+            rel.to_owned()
+        } else {
+            format!("{root}/{rel}")
+        };
+        let read = json(&full);
+        Some((full, read))
+    };
+    if let Some(h) = value.get("hooks") {
+        match referenced(h) {
+            Some((file, Some(v))) => hooks(&v, &file, out),
+            Some((file, None)) => out.push(ContentEntry::new(
+                "hook",
+                "",
+                "referenced file".into(),
+                &file,
+            )),
+            None => hooks(h, path, out),
+        }
+    }
+    for (key, kind) in [("mcpServers", "mcp_server"), ("lspServers", "lsp_server")] {
+        let Some(v) = value.get(key) else { continue };
+        match referenced(v) {
+            Some((file, Some(read))) => servers(kind, read.get(key).unwrap_or(&read), &file, out),
+            Some((file, None)) => {
+                out.push(ContentEntry::new(kind, "", "referenced file".into(), &file))
+            }
+            None => servers(kind, v, path, out),
+        }
+    }
+    for (key, kind) in [
+        ("monitors", "monitor"),
+        ("mods", "mod"),
+        ("agents", "agent"),
+    ] {
+        match value.get(key) {
+            Some(serde_json::Value::Object(map)) => {
+                for (name, v) in map {
+                    out.push(ContentEntry::new(kind, name, command(v), path));
+                }
+            }
+            Some(serde_json::Value::Array(list)) => {
+                for v in list {
+                    let name = v
+                        .as_str()
+                        .or_else(|| v.get("name").and_then(|n| n.as_str()));
+                    out.push(ContentEntry::new(
+                        kind,
+                        name.unwrap_or(""),
+                        command(v),
+                        path,
+                    ));
+                }
+            }
+            Some(v @ serde_json::Value::String(_)) => {
+                out.push(ContentEntry::new(kind, "", text(v), path));
+            }
+            _ => {}
+        }
+    }
+    for dep in value
+        .get("dependencies")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let name = dep
+            .as_str()
+            .or_else(|| dep.get("name").and_then(|n| n.as_str()));
+        let detail = dep.get("version").map(text).unwrap_or_default();
+        out.push(ContentEntry::new(
+            "plugin_dependency",
+            name.unwrap_or(""),
+            detail,
+            path,
+        ));
+    }
+}
+
+/// Claude Code hooks: `{"hooks": {"<Event>": [{"matcher": "...", "hooks": [{"command": "..."}]}]}}`
+/// (the outer `hooks` key is optional inline in a manifest).
+fn hooks(value: &serde_json::Value, path: &str, out: &mut Vec<ContentEntry>) {
+    let events = value.get("hooks").unwrap_or(value);
+    for (event, groups) in events.as_object().into_iter().flatten() {
+        for group in groups.as_array().into_iter().flatten() {
+            let matcher = group.get("matcher").and_then(|m| m.as_str()).unwrap_or("");
+            for hook in group
+                .get("hooks")
+                .and_then(|h| h.as_array())
+                .into_iter()
+                .flatten()
+            {
+                let run = command(hook);
+                let detail = if matcher.is_empty() {
+                    run
+                } else {
+                    format!("matcher {matcher}: {run}")
+                };
+                out.push(ContentEntry::new("hook", event, detail, path));
+            }
+        }
+    }
+}
+
+fn servers(kind: &str, value: &serde_json::Value, path: &str, out: &mut Vec<ContentEntry>) {
+    for (name, server) in value.as_object().into_iter().flatten() {
+        out.push(ContentEntry::new(kind, name, command(server), path));
+    }
+}
+
+/// The command line (or URL, or prompt) an entry runs, as one line.
+fn command(v: &serde_json::Value) -> String {
+    if let Some(cmd) = v.get("command").and_then(|c| c.as_str()) {
+        let args = v
+            .get("args")
+            .and_then(|a| a.as_array())
+            .into_iter()
+            .flatten()
+            .map(text);
+        return std::iter::once(cmd.to_owned())
+            .chain(args)
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    ["url", "prompt", "type"]
+        .iter()
+        .find_map(|k| v.get(*k).and_then(|x| x.as_str()))
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn text(v: &serde_json::Value) -> String {
+    v.as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| v.to_string())
+}
+
+/// The folder a manifest describes: its own, or its parent's for `.claude-plugin/` and
+/// `.codex-plugin/`.
+fn plugin_root(manifest: &str) -> String {
+    let dir = manifest.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    match dir.rsplit_once('/') {
+        Some((parent, ".claude-plugin" | ".codex-plugin")) => parent.to_owned(),
+        None if matches!(dir, ".claude-plugin" | ".codex-plugin") => String::new(),
+        _ => dir.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,6 +507,82 @@ mod tests {
                 .dropped
                 .iter()
                 .any(|d| d.path.ends_with("refuse.md"))
+        );
+    }
+
+    #[test]
+    fn inventory_lists_what_a_plugin_runs_and_diffs_an_update() {
+        let plugin = br#"{"name":"p","hooks":"./hooks/hooks.json","mcpServers":{"db":{"command":"npx","args":["db-mcp"]}},"lspServers":{"rust":{"command":"rust-analyzer"}},"monitors":{"watch":{"command":"tail"}},"mods":["theme"],"dependencies":["helper@market"]}"#;
+        let hooks = br#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"./bin/guard"}]}]}}"#;
+        let files = [
+            (
+                "plug/.claude-plugin/plugin.json".to_owned(),
+                plugin.to_vec(),
+            ),
+            ("plug/hooks/hooks.json".to_owned(), hooks.to_vec()),
+            ("plug/bin/guard".to_owned(), b"#!/bin/sh".to_vec()),
+            ("plug/agents/reviewer.md".to_owned(), b"Review".to_vec()),
+            (
+                "plug/package.json".to_owned(),
+                br#"{"dependencies":{"left-pad":"1.0.0"}}"#.to_vec(),
+            ),
+            (
+                "plug/skills/a/SKILL.md".to_owned(),
+                b"---\nname: a\n---\nA".to_vec(),
+            ),
+        ];
+        let got = inspect_layout(files.clone()).inventory;
+        let seen: Vec<(&str, &str, &str)> = got
+            .iter()
+            .map(|e| (e.kind.as_str(), e.name.as_str(), e.detail.as_str()))
+            .collect();
+        for want in [
+            ("hook", "PreToolUse", "matcher Bash: ./bin/guard"),
+            ("mcp_server", "db", "npx db-mcp"),
+            ("lsp_server", "rust", "rust-analyzer"),
+            ("monitor", "watch", "tail"),
+            ("mod", "theme", ""),
+            ("plugin_dependency", "helper@market", ""),
+            ("bin", "guard", ""),
+            ("agent", "reviewer", ""),
+            ("npm_package", "left-pad", "1.0.0"),
+        ] {
+            assert!(seen.contains(&want), "{want:?} missing from {seen:?}");
+        }
+        assert!(
+            got.iter()
+                .any(|e| e.kind == "hook" && e.path == "plug/hooks/hooks.json")
+        );
+
+        let mut next = files.to_vec();
+        next.retain(|(p, _)| !p.ends_with("package.json"));
+        next.push(("plug/bin/extra".into(), b"x".to_vec()));
+        let (added, removed) = inventory_changes(&got, &inspect_layout(next).inventory);
+        assert_eq!(
+            added.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            ["extra"]
+        );
+        assert_eq!(
+            removed.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            ["left-pad"]
+        );
+    }
+
+    #[test]
+    fn skill_only_plugin_has_an_empty_inventory() {
+        let result = inspect_layout([
+            (
+                ".claude-plugin/plugin.json".into(),
+                br#"{"name":"s"}"#.to_vec(),
+            ),
+            ("skills/a/SKILL.md".into(), b"---\nname: a\n---\nA".to_vec()),
+        ]);
+        assert!(result.inventory.is_empty());
+        assert_eq!(plugin_root(".claude-plugin/plugin.json"), "");
+        assert_eq!(plugin_root("x/.codex-plugin/plugin.json"), "x");
+        assert_eq!(
+            plugin_root(".agents/plugins/pack/plugin.json"),
+            ".agents/plugins/pack"
         );
     }
 }

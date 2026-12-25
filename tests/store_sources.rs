@@ -179,3 +179,54 @@ store_matrix!(
         assert_eq!(left[0].target, "review");
     }
 );
+
+store_matrix!(
+    update_approval_lists_contents_changes_first,
+    |store: Arc<dyn Store>| async move {
+        use axle::service::sources::layout::inspect_layout;
+        let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let old_commit = "1111111111111111111111111111111111111111";
+        let new_commit = "2222222222222222222222222222222222222222";
+        let mut write = AgentSourceWrite {
+            id: uuid::Uuid::now_v7(),
+            repo: "acme/plugin".into(),
+            path: "".into(),
+            reference: "main".into(),
+            revision: old_commit.into(),
+            policy: "review".into(),
+            mode: "auto".into(),
+            applies_to: json!("all"),
+            audience: json!([]),
+            live_commit: None,
+            seen_commit: None,
+            now,
+        };
+        let source = store.put_source(&write).await.unwrap();
+        let first = inspect_layout([("bin/old".to_owned(), b"x".to_vec())]);
+        let decided = request_install_approval(&*store, &source, old_commit, &first, now)
+            .await
+            .unwrap();
+        assert_eq!(
+            decided.to_value.as_ref().unwrap()["inventory"][0]["name"],
+            "old"
+        );
+        assert!(decided.to_value.as_ref().unwrap()["changes"].is_null());
+        store
+            .decide_pending_change(decided.id, "approved", "owner", now)
+            .await
+            .unwrap();
+
+        store.remove_source(source.id).await.unwrap();
+        write.live_commit = Some(old_commit.into());
+        write.revision = new_commit.into();
+        let source = store.put_source(&write).await.unwrap();
+        let next = inspect_layout([("bin/new".to_owned(), b"x".to_vec())]);
+        let update = request_install_approval(&*store, &source, new_commit, &next, now)
+            .await
+            .unwrap();
+        let changes = &update.to_value.as_ref().unwrap()["changes"];
+        assert_eq!(changes["from"], old_commit);
+        assert_eq!(changes["added"][0]["name"], "new");
+        assert_eq!(changes["removed"][0]["name"], "old");
+    }
+);

@@ -639,6 +639,67 @@ pub enum ConfigCard {
     /// A change waiting for Approve or Reject, and the key it changes (`lock`: the lock list).
     Change(super::settings::PendingRow, String),
     Refused(super::settings::FileError),
+    /// A plugin install card's contents list (and, for an update, what changed first).
+    Plugin(PluginContents),
+}
+
+/// What a plugin install card lists: everything the plugin runs at that commit, each with
+/// its file, and for an update the entries added and removed since the live commit.
+pub struct PluginContents {
+    pub entries: Vec<PluginEntry>,
+    /// The live commit an update is compared with; `None` for a first install.
+    pub changes_from: Option<String>,
+    pub added: Vec<PluginEntry>,
+    pub removed: Vec<PluginEntry>,
+}
+
+/// One contents-list row, peer text from the plugin's repository.
+pub struct PluginEntry {
+    pub kind: &'static str,
+    pub name: String,
+    pub detail: String,
+    pub path: String,
+    pub url: Option<String>,
+}
+
+impl PluginContents {
+    fn from_value(value: &serde_json::Value) -> Self {
+        use crate::service::sources::layout::ContentEntry;
+        let list = |v: Option<&serde_json::Value>| -> Vec<PluginEntry> {
+            v.and_then(|v| serde_json::from_value::<Vec<ContentEntry>>(v.clone()).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|e| PluginEntry {
+                    kind: match e.kind.as_str() {
+                        "hook" => "Hook",
+                        "mcp_server" => "MCP server",
+                        "lsp_server" => "LSP server",
+                        "bin" => "Binary",
+                        "monitor" => "Monitor",
+                        "mod" => "Mod",
+                        "agent" => "Agent",
+                        "plugin_dependency" => "Dependency plugin",
+                        "npm_package" => "npm package",
+                        _ => "Other",
+                    },
+                    url: e.url(),
+                    name: peer_line(&e.name, TITLE_CUT),
+                    detail: peer_line(&e.detail, PREVIEW),
+                    path: e.path,
+                })
+                .collect()
+        };
+        let changes = value.get("changes").filter(|c| !c.is_null());
+        PluginContents {
+            entries: list(value.get("inventory")),
+            changes_from: changes
+                .and_then(|c| c.get("from"))
+                .and_then(|f| f.as_str())
+                .map(str::to_owned),
+            added: list(changes.and_then(|c| c.get("added"))),
+            removed: list(changes.and_then(|c| c.get("removed"))),
+        }
+    }
 }
 
 impl NeedCard {
@@ -654,6 +715,14 @@ impl NeedCard {
     pub fn config_refused(&self) -> Option<&super::settings::FileError> {
         match &self.config {
             Some(ConfigCard::Refused(e)) => Some(e),
+            _ => None,
+        }
+    }
+
+    /// For a plugin install card: its contents list.
+    pub fn plugin_contents(&self) -> Option<&PluginContents> {
+        match &self.config {
+            Some(ConfigCard::Plugin(c)) => Some(c),
             _ => None,
         }
     }
@@ -1030,7 +1099,10 @@ fn source_install_needs(
             lost_work: None,
             handoff_id: None,
             app_checklist: None,
-            config: None,
+            config: change
+                .to_value
+                .as_ref()
+                .map(|v| ConfigCard::Plugin(PluginContents::from_value(v))),
             priority: None,
             autonomy_project: None,
             also_unblocks: Vec::new(),

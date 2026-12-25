@@ -4825,6 +4825,17 @@ impl Store for MeteredStore {
         self.timed("source_disables", self.inner.source_disables(project))
             .await
     }
+    async fn replace_plugin_installs(&self, report: &PluginInstallReport) -> StoreResult<()> {
+        self.timed(
+            "replace_plugin_installs",
+            self.inner.replace_plugin_installs(report),
+        )
+        .await
+    }
+    async fn list_plugin_installs(&self) -> StoreResult<Vec<PluginInstall>> {
+        self.timed("list_plugin_installs", self.inner.list_plugin_installs())
+            .await
+    }
     async fn put_extension_approval(&self, x: &ExtensionApprovalWrite) -> StoreResult<()> {
         self.timed(
             "put_extension_approval",
