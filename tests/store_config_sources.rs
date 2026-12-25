@@ -340,3 +340,51 @@ fn source_entries_are_checked() {
         .is_err()
     );
 }
+
+store_matrix!(
+    a_ui_source_for_another_project_does_not_shadow_a_file_source,
+    |store: Arc<dyn Store>| async move {
+        use axle::delivery::engine::github::GithubForge;
+        use axle::service::skills::{SkillCache, for_project};
+        use axle::service::sources::Skill;
+        let s = store.as_ref();
+        let (site, other) = (project(s).await, project(s).await);
+        s.put_source(&axle::store::AgentSourceWrite {
+            id: uuid::Uuid::now_v7(),
+            repo: "a/b".into(),
+            path: String::new(),
+            reference: "main".into(),
+            revision: REV.into(),
+            policy: "pin".into(),
+            mode: "serve".into(),
+            applies_to: json!([site.key]),
+            audience: json!([]),
+            live_commit: None,
+            seen_commit: Some(REV.into()),
+            origin: None,
+            now: NOW,
+        })
+        .await
+        .unwrap();
+        let repo = format!("version = 1\n[[sources]]\nrepo = \"a/b\"\nrev = \"{REV}\"\n");
+        push(s, Some(other.id), "r1", &repo, false, &Extras::default()).await;
+        approve_all(s).await;
+        let cache = Arc::new(SkillCache::default());
+        let skill = Skill {
+            name: "x".into(),
+            description: "x".into(),
+            body: "Body.".into(),
+            always: false,
+            path: "skills/x/SKILL.md".into(),
+            files: Default::default(),
+        };
+        cache.insert("a/b", "", REV, true, vec![skill]);
+        let forge = || -> Arc<GithubForge> { unreachable!("served from the cache") };
+        let served = for_project(s, &cache, forge, Some(&other)).await.unwrap();
+        assert_eq!(served.skills.len(), 1, "{served:?}");
+        assert_eq!(
+            (served.skills[0].source.as_str(), served.skills[0].layer),
+            ("a/b", "project")
+        );
+    }
+);

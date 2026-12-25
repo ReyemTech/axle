@@ -497,8 +497,12 @@ pub async fn for_project(
     let mut sources = store.list_sources().await?;
     sources.retain(|s| !official_pending(s));
     for s in from_files {
-        // One source per repo: one added in the UI or CLI keeps its subscription.
-        if !sources.iter().any(|x| x.repo.eq_ignore_ascii_case(&s.repo)) {
+        // One source per repo: one added in the UI or CLI keeps its subscription, where it
+        // applies to this project.
+        if !sources
+            .iter()
+            .any(|x| x.repo.eq_ignore_ascii_case(&s.repo) && layer(x, project).is_some())
+        {
             sources.push(s);
         }
     }
