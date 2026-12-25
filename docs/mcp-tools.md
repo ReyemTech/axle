@@ -288,6 +288,9 @@ pinned `sha` in a `pin` or `review` source). `whoami` and the SessionStart text 
 GitHub: a source commit not read yet is read in the background and served from the next
 call; a read where a file failed is read again after a minute. `errors` names disables a
 lock overrides.
+A session whose client declared the [MCP Skills extension](#the-mcp-skills-extension) gets
+those skills from its harness instead: `skills` and the `## Skills` list leave out every
+skill the extension serves it (the ones whose name it cannot carry stay).
 Sources in `install` mode, personal sources and the built-in official marketplace are not
 served here. A project turns a source or a skill off on its
 [Agent context page](web-ui.md#settings); the next call sees it.
@@ -347,6 +350,27 @@ executable plugin parts are never served).
 
 Errors: `no skill by that name is served to this session` (it is not listed, or the project
 turned it off), and `skill review has no such file`.
+
+### The MCP Skills extension
+
+`/mcp` and the local bridge also declare the MCP Skills extension
+(`io.modelcontextprotocol/skills`, SEP-2640) with the `resources` capability, so a harness
+that supports it lists the same skills natively: `skills/list` and `skills/get` answer with
+each skill's manifest, and `resources/read` serves its files at `skill://<name>/<path>`
+(`skill://review/SKILL.md`, `skill://review/references/checklist.md`). They answer for the
+caller's project, with the same sources, disables and locks as `skill_get`, and never enrol
+a session. Each file is framed exactly as `skill_get` frames it; `SKILL.md` starts with a
+frontmatter of `name` and the framed one-line `description`. Each manifest entry carries the
+`sha256:` digest and size of the bytes `resources/read` returns. A skill whose name is not
+lowercase letters, digits and hyphens is served by `skill_get` only. Results carry
+`ttlMs: 0` and `cacheScope: private` on protocol revision 2026-07-28. An unknown skill is
+`-32602`; on revisions before 2026-07-28 an unknown file in `resources/read` is `-32002`.
+
+The bridge forwards these methods to the server. When its harness declared the extension,
+it sends `X-Axl-Skills: mcp` on its requests to `/mcp`, and `whoami` leaves those skills out
+only for such a session (as it does for a 2026-07-28 client that declares the extension in a
+request's `_meta`). `/mcp` keeps no session, so a client that only declared it in
+`initialize` keeps the full list.
 
 ### `settings_get`
 

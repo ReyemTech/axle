@@ -181,3 +181,15 @@ pub fn not_empty_text(blocking: &std::collections::BTreeMap<String, u64>) -> Str
 
 /// A session counts as idle once it has reported `idle` for this long.
 pub const IDLE_SETTLE: time::Duration = time::Duration::seconds(5);
+
+/// Sent by the bridge (value `mcp`) when its harness declared the MCP Skills extension: `/mcp`
+/// answers each POST on its own, so the harness's `initialize` never reaches a tool call.
+pub const SKILLS_HEADER: &str = "x-axl-skills";
+
+/// Whether a client declared the MCP Skills extension (SEP-2640): such a session lists and
+/// reads skills itself (`skills/list`, `skills/get`, `resources/read`), so the tool path
+/// (`whoami`'s skill list) leaves out the skills it can get that way.
+pub fn skills_negotiated(caps: Option<&rmcp::model::ClientCapabilities>) -> bool {
+    caps.and_then(|c| c.extensions.as_ref())
+        .is_some_and(|e| e.contains_key(rmcp::model::SKILLS_EXTENSION_ID))
+}

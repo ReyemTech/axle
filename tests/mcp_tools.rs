@@ -6360,3 +6360,115 @@ store_matrix!(
         other.cancel().await.unwrap();
     }
 );
+
+store_matrix!(
+    skills_extension_serves_skills_and_drops_them_from_whoami,
+    |store: Arc<dyn Store>| async move {
+        use axle::service::sources::Skill;
+        use rmcp::model::{GetSkillRequestParams, ReadResourceRequestParams, SkillResources};
+        let server = start(store).await;
+        let commit = "c".repeat(40);
+        server
+            .store
+            .put_source(&axle::store::AgentSourceWrite {
+                id: uuid::Uuid::now_v7(),
+                repo: "acme/skills".into(),
+                path: String::new(),
+                reference: "main".into(),
+                revision: commit.clone(),
+                policy: "review".into(),
+                mode: "serve".into(),
+                applies_to: json!("all"),
+                audience: json!([]),
+                live_commit: None,
+                seen_commit: Some(commit.clone()),
+                now: server.clock.now(),
+            })
+            .await
+            .unwrap();
+        let skill = |name: &str| Skill {
+            name: name.into(),
+            description: "Review the diff.".into(),
+            body: "Read every hunk.".into(),
+            always: false,
+            path: format!("skills/{name}/SKILL.md"),
+            files: [("refs/checklist.md".to_string(), "Tests pass.".to_string())].into(),
+        };
+        // `Upper_Case` is outside the extension's name rule: it stays on the tool path.
+        server.skills.insert(
+            "acme/skills",
+            "",
+            &commit,
+            true,
+            vec![skill("review"), skill("Upper_Case")],
+        );
+        // The bridge says its harness declared the extension: `/mcp` is stateless, so a
+        // harness's `initialize` never reaches a tool call.
+        let session = uuid::Uuid::now_v7().to_string();
+        let m = server
+            .connect(&[
+                ("x-axl-project", PROJECT),
+                ("x-axl-host", "mac"),
+                ("x-axl-harness", "claude-code"),
+                ("x-axl-session", &session),
+                ("x-axl-skills", "mcp"),
+            ])
+            .await;
+
+        let listed = m.list_skills(None).await.unwrap();
+        assert_eq!(listed.skills.len(), 1, "{listed:?}");
+        let entry = &listed.skills[0];
+        assert_eq!(entry.uri, "skill://review/SKILL.md");
+        let got = m
+            .get_skill(GetSkillRequestParams::new("skill://review/SKILL.md"))
+            .await
+            .unwrap();
+        assert_eq!(got.skill, *entry);
+        let SkillResources::Files(files) = &entry.resources else {
+            panic!("a manifest: {entry:?}");
+        };
+        assert_eq!(files.len(), 2);
+        for f in files {
+            let read = m
+                .read_resource(ReadResourceRequestParams::new(f.uri.clone()))
+                .await
+                .unwrap();
+            let rmcp::model::ResourceContents::TextResourceContents { text, .. } =
+                &read.contents[0]
+            else {
+                panic!("text contents");
+            };
+            f.verify(text.as_bytes())
+                .expect("the digest matches the bytes");
+        }
+        assert!(
+            m.get_skill(GetSkillRequestParams::new("skill://nope/SKILL.md"))
+                .await
+                .is_err()
+        );
+        assert!(
+            m.read_resource(ReadResourceRequestParams::new("skill://review/../x"))
+                .await
+                .is_err()
+        );
+
+        // The session that negotiated the extension keeps only what it cannot get that way.
+        let me = ok(&m, "whoami", json!({})).await;
+        let names: Vec<_> = me["skills"]["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["name"].clone())
+            .collect();
+        assert_eq!(names, vec![json!("Upper_Case")]);
+        // skill_get still serves every skill.
+        ok(&m, "skill_get", json!({"name": "review"})).await;
+
+        // A session without the extension keeps the whole list.
+        let t = server.agent("mac", "codex").await;
+        let me = ok(&t, "whoami", json!({})).await;
+        assert_eq!(me["skills"]["skills"].as_array().unwrap().len(), 2);
+        m.cancel().await.unwrap();
+        t.cancel().await.unwrap();
+    }
+);

@@ -530,7 +530,12 @@ async fn spawn_bridge_as(harness: &str, cwd: &Path, env: &[(&str, &str)]) -> Bri
 
 /// Spawns `cmd` (a bridge, or a wrapper that runs one) and connects an MCP client to its
 /// stdio.
-async fn connect(mut cmd: Command) -> Bridge {
+async fn connect(cmd: Command) -> Bridge {
+    connect_caps(cmd, ClientCapabilities::default()).await
+}
+
+/// `connect`, the harness declaring `caps`.
+async fn connect_caps(mut cmd: Command, caps: ClientCapabilities) -> Bridge {
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -538,13 +543,10 @@ async fn connect(mut cmd: Command) -> Bridge {
     let mut child = cmd.spawn().unwrap();
     let stdout = child.stdout.take().unwrap();
     let stdin = child.stdin.take().unwrap();
-    let client = ClientConfig::new(
-        ClientCapabilities::default(),
-        Implementation::new("axle-bridge-test", "0"),
-    )
-    .serve((stdout, stdin))
-    .await
-    .expect("initialize the bridge over stdio");
+    let client = ClientConfig::new(caps, Implementation::new("axle-bridge-test", "0"))
+        .serve((stdout, stdin))
+        .await
+        .expect("initialize the bridge over stdio");
     Bridge { child, client }
 }
 
@@ -5171,3 +5173,103 @@ async fn one_shot_codex_bridge_lists_the_servers_extension_tools() {
     assert!(ok);
     assert!(stderr.contains("one-shot `codex exec` run"), "{stderr}");
 }
+
+store_matrix!(bridge_forwards_the_skills_extension, |store: Arc<
+    dyn Store,
+>| async move {
+    use rmcp::model::{ReadResourceRequestParams, SkillResources};
+    let config = ServerConfig::from_lookup(|k| match k {
+        "DATABASE_URL" => Some("sqlite::memory:".into()),
+        "AXL_ADMIN_SECRET" => Some("test-secret-0123456789".into()),
+        _ => None,
+    })
+    .unwrap();
+    let state = AppState::new(store, Arc::new(SystemClock), config);
+    let token = state.auth.create("bridge").await.unwrap().1;
+    let commit = "d".repeat(40);
+    state
+        .store
+        .put_source(&axle::store::AgentSourceWrite {
+            id: uuid::Uuid::now_v7(),
+            repo: "acme/skills".into(),
+            path: String::new(),
+            reference: "main".into(),
+            revision: commit.clone(),
+            policy: "review".into(),
+            mode: "serve".into(),
+            applies_to: serde_json::json!("all"),
+            audience: serde_json::json!([]),
+            live_commit: None,
+            seen_commit: Some(commit.clone()),
+            now: time::OffsetDateTime::now_utc(),
+        })
+        .await
+        .unwrap();
+    state.skills.insert(
+        "acme/skills",
+        "",
+        &commit,
+        true,
+        vec![axle::service::sources::Skill {
+            name: "review".into(),
+            description: "Review the diff.".into(),
+            body: "Read every hunk.".into(),
+            always: false,
+            path: "skills/review/SKILL.md".into(),
+            files: Default::default(),
+        }],
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, router(state)).into_future());
+    let home = TempDir::new();
+    let axl_dir = home.0.join(".axl");
+    std::fs::create_dir_all(&axl_dir).unwrap();
+    let token_file = axl_dir.join("token");
+    std::fs::write(&token_file, format!("{token}\n")).unwrap();
+    let work = TempDir::new();
+    std::fs::write(
+        work.0.join(".axl"),
+        "project = \"github.com/reyemtech/bridge-skills\"\n",
+    )
+    .unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_axl"));
+    cmd.args(["bridge", "--harness", "claude-code"])
+        .current_dir(&work.0)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("AXL_OPENCODE_BIN", "/nonexistent/opencode")
+        .env("HOME", home.0.to_str().unwrap())
+        .env("AXL_SERVER_URL", server.as_str())
+        .env("AXL_HOST", "bridge-skills");
+    let mut caps = ClientCapabilities::default();
+    caps.extensions = Some(
+        [(
+            rmcp::model::SKILLS_EXTENSION_ID.to_string(),
+            Default::default(),
+        )]
+        .into(),
+    );
+    let bridge = connect_caps(cmd, caps).await;
+    let listed = bridge.client.list_skills(None).await.unwrap();
+    assert_eq!(listed.skills.len(), 1);
+    let SkillResources::Files(files) = &listed.skills[0].resources else {
+        panic!("a manifest");
+    };
+    let read = bridge
+        .client
+        .read_resource(ReadResourceRequestParams::new(files[0].uri.clone()))
+        .await
+        .unwrap();
+    let rmcp::model::ResourceContents::TextResourceContents { text, .. } = &read.contents[0] else {
+        panic!("text contents");
+    };
+    files[0].verify(text.as_bytes()).unwrap();
+
+    // The bridge declares the extension upstream, so whoami leaves the skill out.
+    let (is_error, text) = bridge.call("whoami").await;
+    assert!(!is_error, "{text}");
+    let me: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(me["skills"]["skills"], serde_json::json!([]), "{me}");
+    bridge.close().await;
+});
