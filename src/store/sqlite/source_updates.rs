@@ -20,15 +20,17 @@ impl SqliteStore {
     pub(super) async fn record_source_poll(&self, x: &SourcePollWrite) -> StoreResult<bool> {
         let mut tx = self.db.write().await?;
         let now = ts::enc(x.now);
-        // The guard first: every write below assumes the source still serves `expect_rev`.
+        // The guard first: every write below assumes the source still serves `expect_rev` under
+        // `expect_policy`; the row stays locked (or the database written) until commit.
         let current = sqlx::query(
-            "UPDATE sources SET seen_commit=COALESCE(?3,seen_commit),updated_at=?4 WHERE scope_id=?1 AND id=?2 AND rev=?5",
+            "UPDATE sources SET seen_commit=COALESCE(?3,seen_commit),updated_at=?4 WHERE scope_id=?1 AND id=?2 AND rev=?5 AND policy=?6",
         )
         .bind(self.db.scope())
         .bind(x.source_id.to_string())
         .bind(&x.seen_commit)
         .bind(&now)
         .bind(&x.expect_rev)
+        .bind(&x.expect_policy)
         .execute(&mut *tx)
         .await?;
         if current.rows_affected() == 0 {

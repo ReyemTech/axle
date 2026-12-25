@@ -15,22 +15,78 @@
   <p data-count="{{ composed_chars }}">{{ composed_chars }} characters</p>
   <pre class="context-preview">{{ composed }}</pre>
 {% endcall %}
-{% call layout::settings_section("context-skills", "Skills and sources", skills.len()) %}
-  <p>The skills a session here is served: agents see the list in <code>whoami</code> and the SessionStart text, and load one with <code>skill_get</code>. {% if project_id.is_none() %}Turn a source or a skill off on a project's Agent context page.{% else %}Turning one off here stops serving it to this project's sessions at once. A source the workspace repo's <code>axle.toml</code> locks stays on.{% endif %}</p>
+{% call layout::settings_section("context-needs", "Needs you", updates.len()) %}
+  <p>Source updates waiting for a decision, with each changed file's diff. The commit the owner approved keeps serving until then. The same cards are on <a href="/ui/#needs-you">Needs you</a>.</p>
+  {% if updates.is_empty() %}
+  {% call ui::empty("No source update waits for you.") %}{% endcall %}
+  {% else %}
+  {% call layout::list("Source updates waiting for a decision") %}
+    {% for u in updates %}
+    <li class="row source-update">
+      <h3>{{ u.title }}</h3>
+      <p>{{ u.explain }}</p>
+      {% if !u.reasons.is_empty() %}<p>Needs review: {% for r in u.reasons %}{{ r }}{% if !loop.last %}; {% endif %}{% endfor %}</p>{% endif %}
+      {% for f in u.files %}
+      <details>
+        <summary>{{ f.status }} <code>{{ f.path }}</code></summary>
+        {% if let Some(d) = f.diff %}<pre class="context-preview">{{ d }}</pre>{% else %}<p class="muted">Not readable as text: no diff.</p>{% endif %}
+      </details>
+      {% endfor %}
+      {% if u.more > 0 %}<p class="muted">And {{ u.more }} more files, not shown.</p>{% endif %}
+      <form method="post" action="/ui/sources/updates/{{ u.id }}/approve">
+        {% call ui::csrf(csrf) %}{% endcall %}
+        <input type="hidden" name="back" value="{{ back }}">
+        <button type="submit">Approve</button>
+      </form>
+      <form method="post" action="/ui/sources/updates/{{ u.id }}/reject">
+        {% call ui::csrf(csrf) %}{% endcall %}
+        <input type="hidden" name="back" value="{{ back }}">
+        <button type="submit">Reject</button>
+      </form>
+    </li>
+    {% endfor %}
+  {% endcall %}
+  {% endif %}
+{% endcall %}
+{% call layout::settings_section("context-sources", "Sources", sources.len()) %}
+  <p>Repositories of skills and plugins, read at the commit the owner approved. {% if project_id.is_none() %}Turn a source off for one project on that project's Agent context page.{% else %}Turning one off here stops serving it to this project's sessions at once. A source the workspace repo's <code>axle.toml</code> locks stays on.{% endif %} The licence and the commits behind are read when a source is added or refreshed.</p>
+  <form class="source-add" method="post" action="/ui/settings/context/sources">
+    {% call ui::csrf(csrf) %}{% endcall %}
+    <input type="hidden" name="scope" value="{{ scope }}">
+    <div class="field">
+      <label for="source-repo">Repository</label>
+      <input id="source-repo" type="text" name="repo" required placeholder="owner/repo[@ref][:path]">
+    </div>
+    <div class="field">
+      <label for="source-mode">Mode</label>
+      <select id="source-mode" name="mode">
+        <option value="auto" selected>Auto: serve skills, ask before installing</option>
+        <option value="serve">Serve: skills only</option>
+        <option value="install">Install: the harness installs it</option>
+      </select>
+    </div>
+    {% if project_id.is_some() %}<button type="submit" name="applies" value="project">Add for this project</button>{% endif %}
+    {% if single_owner %}<button type="submit" name="applies" value="all">Add for all projects</button>{% endif %}
+  </form>
   {% for e in skill_errors %}{% call ui::error_line(e) %}{% endcall %}{% endfor %}
   {% if sources.is_empty() %}
-  {% call ui::empty("No source applies here yet.") %}{% endcall %}
+  {% call ui::empty("No source yet.") %}{% endcall %}
   {% else %}
-  {% call layout::table("Sources that apply here", "", true) %}
-    <thead><tr><th scope="col">Source</th><th scope="col">Commit</th><th scope="col">Applies to</th><th scope="col">State</th>{% if project_id.is_some() %}<th scope="col">Action</th>{% endif %}</tr></thead>
+  {% call layout::table("Sources", "", true) %}
+    <thead><tr><th scope="col">Source</th><th scope="col">Applies to</th><th scope="col">Mode and why</th><th scope="col">Live commit</th><th scope="col">Updates</th><th scope="col">Licence</th><th scope="col">Dropped parts</th><th scope="col">State</th><th scope="col">Actions</th></tr></thead>
     <tbody>
     {% for s in sources %}
       <tr>
         <td>{{ s.repo }}</td>
-        <td><code>{{ s.commit }}</code></td>
         <td>{{ s.applies }}</td>
-        <td>{% if s.locked && s.disabled %}Locked by axle.toml: the disable is ignored{% else if s.locked %}Locked by axle.toml{% else if s.disabled %}Off for this project{% else %}Served{% endif %}</td>
-        {% if let Some(pid) = project_id %}<td>
+        <td><strong>{{ s.mode }}</strong>: {{ s.why }}</td>
+        <td><code>{{ s.commit }}</code></td>
+        <td>Policy {{ s.policy }}: {{ s.updates }}</td>
+        <td>{{ s.license }}</td>
+        <td>{% if s.dropped.is_empty() %}None{% else %}<details><summary>{{ s.dropped.len() }} dropped</summary><ul>{% for d in s.dropped %}<li>{{ d }}</li>{% endfor %}</ul></details>{% endif %}</td>
+        <td>{{ s.state }}</td>
+        <td class="source-actions">
+          {% if s.switch %}{% if let Some(pid) = project_id %}
           <form method="post" action="/ui/settings/context/switch">
             {% call ui::csrf(csrf) %}{% endcall %}
             <input type="hidden" name="project" value="{{ pid }}">
@@ -38,21 +94,48 @@
             <input type="hidden" name="target" value="{{ s.repo }}">
             {% if s.disabled %}<input type="hidden" name="state" value="on"><button type="submit">Turn on here</button>{% else %}<input type="hidden" name="state" value="off"><button type="submit"{% if s.locked %} disabled title="Locked by the workspace repo's axle.toml"{% endif %}>Turn off here</button>{% endif %}
           </form>
-        </td>{% endif %}
+          {% endif %}{% endif %}
+          <form method="post" action="/ui/settings/context/sources/refresh">
+            {% call ui::csrf(csrf) %}{% endcall %}
+            <input type="hidden" name="scope" value="{{ scope }}">
+            <input type="hidden" name="repo" value="{{ s.repo }}">
+            <button type="submit">Refresh</button>
+          </form>
+          <form method="post" action="/ui/settings/context/sources/pin">
+            {% call ui::csrf(csrf) %}{% endcall %}
+            <input type="hidden" name="scope" value="{{ scope }}">
+            <input type="hidden" name="repo" value="{{ s.repo }}">
+            {% if s.policy == "pin" %}<input type="hidden" name="policy" value="review"><button type="submit">Unpin</button>{% else %}<input type="hidden" name="policy" value="pin"><button type="submit">Pin</button>{% endif %}
+          </form>
+          <form method="post" action="/ui/settings/context/sources/remove">
+            {% call ui::csrf(csrf) %}{% endcall %}
+            <input type="hidden" name="scope" value="{{ scope }}">
+            <input type="hidden" name="repo" value="{{ s.repo }}">
+            <button type="submit">Remove</button>
+          </form>
+        </td>
       </tr>
     {% endfor %}
     </tbody>
   {% endcall %}
   {% endif %}
-  {% if !skills.is_empty() %}
+{% endcall %}
+{% call layout::settings_section("context-skills", "Skills", skills.len()) %}
+  <p>The skills a session here is served: agents see the list in <code>whoami</code> and the SessionStart text, and load one with <code>skill_get</code>. The digest is the first 12 hex digits of the SHA-256 of the skill's text, so the same text shows the same digest at any commit.</p>
+  {% if skills.is_empty() %}
+  {% call ui::empty("No skill is served here.") %}{% endcall %}
+  {% else %}
   {% call layout::table("Served skills", "", true) %}
-    <thead><tr><th scope="col">Skill</th><th scope="col">Description (from its source)</th><th scope="col">Source</th>{% if project_id.is_some() %}<th scope="col">Action</th>{% endif %}</tr></thead>
+    <thead><tr><th scope="col">Skill</th><th scope="col">Description (from its source)</th><th scope="col">Source</th><th scope="col">Commit</th><th scope="col">Digest</th><th scope="col">State</th>{% if project_id.is_some() %}<th scope="col">Action</th>{% endif %}</tr></thead>
     <tbody>
     {% for k in skills %}
       <tr>
         <td><code>{{ k.name }}</code></td>
         <td>{{ k.description }}</td>
         <td>{{ k.source }}</td>
+        <td><code>{{ k.commit }}</code></td>
+        <td><code>{{ k.digest }}</code></td>
+        <td>{% if k.locked %}Served, locked by axle.toml{% else %}Served{% endif %}</td>
         {% if let Some(pid) = project_id %}<td>
           <form method="post" action="/ui/settings/context/switch">
             {% call ui::csrf(csrf) %}{% endcall %}

@@ -350,6 +350,21 @@ async fn agent_context_lists_served_skills_and_turns_them_off_per_project() {
             .contains("<td>review &#60;b&#62;text&#60;/b&#62;</td>")
     );
     assert!(page.body.contains("Turn off here"));
+    // Each served skill shows its commit and digest.
+    let digest = axle::service::skills::digest(&axle::service::sources::Skill {
+        name: "review".into(),
+        description: String::new(),
+        body: "Body.".into(),
+        always: false,
+        path: String::new(),
+        files: Default::default(),
+    });
+    assert_eq!(digest.len(), 12);
+    assert!(
+        page.body
+            .contains(&format!("<td><code>{digest}</code></td>"))
+    );
+    assert!(page.body.contains("<td><code>ccccccc</code></td>"));
 
     let switch = |kind: &str, target: &str, state: &str| {
         form(
@@ -3271,4 +3286,328 @@ async fn registry_preset_is_offered_and_selected_only_in_its_project() {
         engine_tiers(&app, Some(project), &["docs/a.md", "src/lib.rs"]).await,
         ["low", "high"]
     );
+}
+
+const SRC_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const SRC_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+/// The app with its GitHub API on `stub`, signed in: the cookie and the CSRF token.
+async fn sources_app(stub: &crate::github_stub::GithubStub) -> (App, String, String) {
+    let url = stub.url.clone();
+    let app = app_with(move |c| {
+        *c = ServerConfig::from_lookup(|k| match k {
+            "DATABASE_URL" => Some("sqlite::memory:".into()),
+            "AXL_ADMIN_SECRET" => Some(SECRET.into()),
+            "AXL_GITHUB_API_URL" => Some(url.clone()),
+            _ => None,
+        })
+        .unwrap();
+    })
+    .await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    (app, cookie, csrf)
+}
+
+#[tokio::test]
+async fn agent_context_adds_refreshes_pins_and_removes_sources() {
+    use crate::github_stub::{GithubStub, StubResponse};
+    let stub = GithubStub::start().await;
+    let (app, cookie, csrf) = sources_app(&stub).await;
+    let id = app
+        .agent(INFRA, "mac", "claude-code")
+        .await
+        .agent
+        .project_id
+        .unwrap();
+    let scope = id.to_string();
+    let path = format!("/ui/settings/context?scope={id}");
+
+    // The sections render; one owner gets "Add for all projects" on both pages, and only a
+    // project's page offers "Add for this project".
+    let page = app.get(&path, Some(&cookie)).await;
+    for section in ["context-needs", "context-sources", "context-skills"] {
+        assert!(
+            page.body.contains(&format!("id=\"{section}\"")),
+            "{section}"
+        );
+    }
+    assert!(page.body.contains("Add for this project"));
+    assert!(page.body.contains("Add for all projects"));
+    let defaults = app
+        .get("/ui/settings/context?scope=user", Some(&cookie))
+        .await;
+    assert!(defaults.body.contains("Add for all projects"));
+    assert!(!defaults.body.contains("Add for this project"));
+
+    // Every source action requires the CSRF token.
+    for (action, extra) in [
+        ("", ("applies", "project")),
+        ("/refresh", ("scope", scope.as_str())),
+        ("/pin", ("policy", "pin")),
+        ("/remove", ("scope", scope.as_str())),
+    ] {
+        let body = serde_urlencoded::to_string([("repo", "acme/skills"), ("scope", &scope), extra])
+            .unwrap();
+        let refused = app
+            .post_form(
+                &format!("/ui/settings/context/sources{action}"),
+                Some(&cookie),
+                &body,
+            )
+            .await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{action}");
+    }
+    assert!(app.state.store.list_sources().await.unwrap().is_empty());
+
+    // Add for this project: read at the resolved commit, with GitHub's licence.
+    stub.skills_repo("acme/skills", SRC_A);
+    stub.get(
+        "/repos/acme/skills",
+        vec![StubResponse::ok(json!({
+            "id": 1, "full_name": "acme/skills", "default_branch": "main",
+            "license": {"spdx_id": "MIT"},
+        }))],
+    );
+    let add = |applies: &str| {
+        form(
+            &csrf,
+            &[
+                ("repo", "acme/skills"),
+                ("mode", "serve"),
+                ("scope", &scope),
+                ("applies", applies),
+            ],
+        )
+    };
+    let done = app
+        .post_form(
+            "/ui/settings/context/sources",
+            Some(&cookie),
+            &add("project"),
+        )
+        .await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    assert_eq!(
+        done.location.as_deref(),
+        Some(format!("/ui/settings/context?scope={id}#context-sources").as_str())
+    );
+    let stored = app.state.store.list_sources().await.unwrap().remove(0);
+    assert_eq!(stored.applies_to, json!([id.to_string()]));
+    assert_eq!(stored.mode, "serve");
+    assert_eq!(stored.license.as_deref(), Some("MIT"));
+    assert_eq!(stored.behind_by, Some(0));
+    let page = app.get(&path, Some(&cookie)).await;
+    assert!(page.body.contains("<td>MIT</td>"), "{}", page.body);
+    assert!(page.body.contains("Policy review: Up to date"));
+    assert!(page.body.contains("<code>aaaaaaa</code>"));
+    assert!(page.body.contains("Its skills are served to sessions"));
+
+    // The branch moved three commits: a refresh counts them; the review source stays at A.
+    stub.get(
+        "/repos/acme/skills/commits?per_page=1&sha=main",
+        vec![StubResponse::ok(json!([{ "sha": SRC_B }]))],
+    );
+    stub.get(
+        &format!("/repos/acme/skills/commits?per_page=1&sha={SRC_A}"),
+        vec![StubResponse::ok(json!([{ "sha": SRC_A }]))],
+    );
+    stub.get(
+        &format!("/repos/acme/skills/compare/{SRC_A}...{SRC_B}?per_page=1"),
+        vec![StubResponse::ok(json!({ "ahead_by": 3 }))],
+    );
+    let action = |name: &str, extra: &[(&str, &str)]| {
+        let mut fields = vec![("repo", "acme/skills"), ("scope", scope.as_str())];
+        fields.extend_from_slice(extra);
+        (
+            format!("/ui/settings/context/sources/{name}"),
+            form(&csrf, &fields),
+        )
+    };
+    let (to, body) = action("refresh", &[]);
+    let done = app.post_form(&to, Some(&cookie), &body).await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    let page = app.get(&path, Some(&cookie)).await;
+    assert!(
+        page.body.contains("Policy review: 3 commits behind"),
+        "{}",
+        page.body
+    );
+
+    // Pin, then unpin; any other policy is refused.
+    let (to, body) = action("pin", &[("policy", "auto")]);
+    let bad = app.post_form(&to, Some(&cookie), &body).await;
+    assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (to, body) = action("pin", &[("policy", "pin")]);
+    let done = app.post_form(&to, Some(&cookie), &body).await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    let stored = app.state.store.list_sources().await.unwrap().remove(0);
+    assert_eq!(
+        (stored.policy.as_str(), stored.revision.as_str()),
+        ("pin", SRC_A)
+    );
+    let page = app.get(&path, Some(&cookie)).await;
+    assert!(page.body.contains(">Unpin</button>"));
+    let (to, body) = action("pin", &[("policy", "review")]);
+    app.post_form(&to, Some(&cookie), &body).await;
+    assert_eq!(
+        app.state.store.list_sources().await.unwrap()[0].policy,
+        "review"
+    );
+
+    // Add for all projects widens it (read at the branch's new head); a bad spec is the
+    // service's error.
+    stub.get(
+        &format!("/repos/acme/skills/git/trees/{SRC_B}?recursive=1"),
+        vec![StubResponse::ok(json!({"truncated": false, "tree": []}))],
+    );
+    let done = app
+        .post_form("/ui/settings/context/sources", Some(&cookie), &add("all"))
+        .await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    assert_eq!(
+        app.state.store.list_sources().await.unwrap()[0].applies_to,
+        json!("all")
+    );
+    let bad = app
+        .post_form(
+            "/ui/settings/context/sources",
+            Some(&cookie),
+            &form(
+                &csrf,
+                &[
+                    ("repo", "not a repo"),
+                    ("mode", "serve"),
+                    ("applies", "all"),
+                ],
+            ),
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (to, body) = action("remove", &[]);
+    let done = app.post_form(&to, Some(&cookie), &body).await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    assert!(app.state.store.list_sources().await.unwrap().is_empty());
+    let done = app.post_form(&to, Some(&cookie), &body).await;
+    assert_eq!(done.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn agent_context_shows_source_diffs_and_decides_them() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let now = axle::clock::Clock::now(&*app.clock);
+    let mut cards = Vec::new();
+    for repo in ["acme/one", "acme/two"] {
+        let source = app
+            .state
+            .store
+            .put_source(&axle::store::AgentSourceWrite {
+                id: uuid::Uuid::now_v7(),
+                repo: repo.into(),
+                path: String::new(),
+                reference: "main".into(),
+                revision: SRC_A.into(),
+                policy: "review".into(),
+                mode: "serve".into(),
+                applies_to: json!("all"),
+                audience: json!([]),
+                live_commit: None,
+                seen_commit: None,
+                now,
+            })
+            .await
+            .unwrap();
+        // The add counted nothing behind A; the poll below sees B, so that count is stale.
+        app.state
+            .store
+            .set_source_facts(source.id, None, Some((0, SRC_A)))
+            .await
+            .unwrap();
+        let card = uuid::Uuid::now_v7();
+        assert!(
+            app.state
+                .store
+                .record_source_poll(&axle::store::SourcePollWrite {
+                    source_id: source.id,
+                    expect_rev: SRC_A.into(),
+                    expect_policy: "review".into(),
+                    seen_commit: Some(SRC_B.into()),
+                    apply: None,
+                    change: Some(axle::store::PendingChangeWrite {
+                        id: card,
+                        kind: "source_update".into(),
+                        subject: repo.into(),
+                        from_value: None,
+                        to_value: Some(json!({
+                            "kind": "update", "source_id": source.id, "repo": repo,
+                            "from": SRC_A, "to": SRC_B, "more_files": 0, "reasons": [],
+                            "files": [{"path": "skills/review/SKILL.md", "status": "modified",
+                                "diff": "-Review <b>carefully</b>.\n+Review quickly."}],
+                        })),
+                        snapshot_id: None,
+                        created_at: now,
+                    }),
+                    now,
+                })
+                .await
+                .unwrap()
+        );
+        cards.push(card);
+    }
+    let page = app
+        .get("/ui/settings/context?scope=user", Some(&cookie))
+        .await;
+    assert!(page.body.contains("acme/one update: aaaaaaa to bbbbbbb"));
+    // The diff is peer text: escaped, never markup.
+    assert!(
+        page.body
+            .contains("-Review &#60;b&#62;carefully&#60;/b&#62;.")
+    );
+    assert!(page.body.contains("Behind: newer commit bbbbbbb seen"));
+    assert!(
+        !page.body.contains("Policy review: Up to date"),
+        "{}",
+        page.body
+    );
+    let back = "/ui/settings/context?scope=user#context-sources";
+    assert!(page.body.contains(&format!("value=\"{back}\"")));
+
+    let decide = |id: uuid::Uuid, word: &str| {
+        (
+            format!("/ui/sources/updates/{id}/{word}"),
+            form(&csrf, &[("back", back)]),
+        )
+    };
+    let (to, body) = decide(cards[0], "approve");
+    let refused = app
+        .post_form(
+            &to,
+            Some(&cookie),
+            &serde_urlencoded::to_string([("back", back)]).unwrap(),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    let done = app.post_form(&to, Some(&cookie), &body).await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    assert_eq!(done.location.as_deref(), Some(back));
+    let (to, body) = decide(cards[1], "reject");
+    let done = app.post_form(&to, Some(&cookie), &body).await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+
+    let sources = app.state.store.list_sources().await.unwrap();
+    assert_eq!(
+        sources[0].revision, SRC_B,
+        "approved: serves the new commit"
+    );
+    assert_eq!(
+        sources[1].revision, SRC_A,
+        "rejected: keeps serving the old one"
+    );
+    let page = app
+        .get("/ui/settings/context?scope=user", Some(&cookie))
+        .await;
+    assert!(page.body.contains("No source update waits for you."));
 }

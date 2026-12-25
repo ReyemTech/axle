@@ -4790,6 +4790,18 @@ impl Store for MeteredStore {
     async fn list_sources(&self) -> StoreResult<Vec<AgentSource>> {
         self.timed("list_sources", self.inner.list_sources()).await
     }
+    async fn set_source_facts(
+        &self,
+        id: uuid::Uuid,
+        license: Option<&str>,
+        behind: Option<(i64, &str)>,
+    ) -> StoreResult<()> {
+        self.timed(
+            "set_source_facts",
+            self.inner.set_source_facts(id, license, behind),
+        )
+        .await
+    }
     async fn remove_source(&self, id: uuid::Uuid) -> StoreResult<()> {
         self.timed("remove_source", self.inner.remove_source(id))
             .await

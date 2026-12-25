@@ -31,6 +31,11 @@ pub struct AgentSource {
     pub audience: serde_json::Value,
     pub live_commit: Option<String>,
     pub seen_commit: Option<String>,
+    /// The licence GitHub reports (an SPDX id), read at the last add or refresh.
+    pub license: Option<String>,
+    /// How many commits the ref was ahead of `behind_of` at the last add or refresh.
+    pub behind_by: Option<i64>,
+    pub behind_of: Option<String>,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
 }

@@ -2039,16 +2039,33 @@ string, as do Claude Code and Codex at MCP initialization. The page shows that s
 its 4,096-character display budget separately. It is independent of workspace and project
 instructions. The display budgets do not change runtime limits.
 
-On a project, **Skills and sources** lists the sources that apply to it (commit, whether they
-apply to all projects or this one, and their state) and the skills its sessions are served,
-with each description as its source wrote it. **Turn off here** stops serving a source or a
-single skill to that project's sessions at once (the next `whoami` or SessionStart sees it);
-**Turn on here** undoes it. A source the workspace repo's `axle.toml` locks
-(`lock = ["source:<owner>/<repo>"]`) cannot be turned off: its button is disabled, and a
-disable stored before the lock shows as an error and is ignored. **Not served** lists skills
-dropped by a disable, a name clash, the 50-skill cap, a first read still running in the
-background, or an unpinned marketplace entry in a `pin` or `review` source. On the
-workspace defaults the lists show what applies to every project, without the switches.
+Three sections manage skills and sources. Every action is a form with the session's CSRF
+token and calls the same service as [`axl sources`](cli.md#axl-sources).
+
+- **Needs you** shows each open source update (a review, an automatic update, or a repository
+  that moved) with its reasons and every changed file's diff. **Approve** and **Reject** make
+  the same decision as the card on the home page's Needs you, and return here.
+- **Sources** lists every source: where it applies, its mode and why it is or is not served,
+  the live commit, its policy and how many commits its ref is ahead of the live one, the
+  licence GitHub reports, the parts its read dropped, and its state for the page's project.
+  The licence and the count are read when the source is added or refreshed; between those,
+  a newer commit the hourly poll saw is named instead. The form adds a repository
+  (`owner/repo[@ref][:path]`) with a mode: **Add for this project** on a project's page, and
+  **Add for all projects** (the server has one owner, so all of your projects are the whole
+  workspace). **Refresh** reads the source again, **Pin** stops polling it at the live commit
+  (**Unpin** follows its ref again, with review), and **Remove** unsubscribes it.
+- **Skills** lists the skills a session here is served: the source, the commit, a digest (the
+  first 12 hex digits of the SHA-256 of the skill's text) and its state, with each description
+  as its source wrote it.
+
+On a project's page, **Turn off here** stops serving a source or a single skill to that
+project's sessions at once (the next `whoami` or SessionStart sees it); **Turn on here** undoes
+it. A source the workspace repo's `axle.toml` locks (`lock = ["source:<owner>/<repo>"]`)
+cannot be turned off: its button is disabled, and a disable stored before the lock shows as an
+error and is ignored. **Not served** lists skills dropped by a disable, a name clash, the
+50-skill cap, a first read still running in the background, or an unpinned marketplace entry
+in a `pin` or `review` source. On the workspace defaults the lists show what applies to every
+project, without the switches.
 
 Agent context repositories are pinned to a resolved commit and bounded before Axle reads their
 files. Standalone skills are read as text; executable plugin parts are listed as dropped and

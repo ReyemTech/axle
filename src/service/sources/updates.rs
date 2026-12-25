@@ -169,6 +169,7 @@ pub async fn poll_source(
         .record_source_poll(&SourcePollWrite {
             source_id: source.id,
             expect_rev: source.revision.clone(),
+            expect_policy: source.policy.clone(),
             seen_commit: Some(head.clone()),
             apply: auto.then(|| SourceMove {
                 source_id: source.id,
@@ -237,6 +238,7 @@ async fn record_seen(
         .record_source_poll(&SourcePollWrite {
             source_id: source.id,
             expect_rev: source.revision.clone(),
+            expect_policy: source.policy.clone(),
             seen_commit: Some(head.to_owned()),
             apply: None,
             change: None,
@@ -313,6 +315,7 @@ async fn pin_gone(
         .record_source_poll(&SourcePollWrite {
             source_id: source.id,
             expect_rev: source.revision.clone(),
+            expect_policy: source.policy.clone(),
             seen_commit: None,
             apply: Some(SourceMove {
                 source_id: source.id,
@@ -506,6 +509,9 @@ mod tests {
             audience: json!([]),
             live_commit: None,
             seen_commit: None,
+            license: None,
+            behind_by: None,
+            behind_of: None,
             created_at: t,
             updated_at: t,
         }

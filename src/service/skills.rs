@@ -227,6 +227,46 @@ pub fn servable(source: &AgentSource) -> bool {
             .any(|b| b.repo.eq_ignore_ascii_case(&source.repo))
 }
 
+/// Why `source` is or is not served, in words, for its mode column on the Agent context page.
+pub fn mode_why(source: &AgentSource) -> &'static str {
+    if BUILT_IN_SOURCES
+        .iter()
+        .any(|b| b.repo.eq_ignore_ascii_case(&source.repo))
+    {
+        "Built-in marketplace: nothing is served until a plugin is enabled from it"
+    } else if source.audience.as_array().is_some_and(|a| !a.is_empty()) {
+        "Personal source: not served until the workspace has members"
+    } else {
+        match source.mode.as_str() {
+            "install" => {
+                "The harness installs it after the owner's approval; Axle does not serve it"
+            }
+            "serve" => "Its skills are served to sessions",
+            _ => {
+                "Its self-contained skills are served; executable parts are dropped and wait for an install decision"
+            }
+        }
+    }
+}
+
+/// A served skill's digest: the first 12 hex digits of the SHA-256 of its body and files, so
+/// two commits serving the same text show the same digest.
+pub fn digest(skill: &Skill) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(skill.body.as_bytes());
+    for (path, text) in &skill.files {
+        h.update([0]);
+        h.update(path.as_bytes());
+        h.update([0]);
+        h.update(text.as_bytes());
+    }
+    h.finalize()[..6]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// Whether the workspace repo's `lock` list names `repo` as `source:<repo>`.
 pub fn locked(locks: &[String], repo: &str) -> bool {
     locks.iter().any(|l| {
@@ -474,6 +514,9 @@ mod tests {
             audience: json!([]),
             live_commit: None,
             seen_commit: None,
+            license: None,
+            behind_by: None,
+            behind_of: None,
             created_at: OffsetDateTime::UNIX_EPOCH,
             updated_at: OffsetDateTime::UNIX_EPOCH,
         }

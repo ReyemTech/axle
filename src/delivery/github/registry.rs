@@ -108,12 +108,47 @@ pub async fn read_file(
     })
 }
 
-/// A repository's identity: its numeric id, `owner/repo` and default branch.
+/// A repository's identity: its numeric id, `owner/repo` and default branch, and the licence
+/// GitHub detected.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct RepoInfo {
     pub id: i64,
     pub full_name: String,
     pub default_branch: String,
+    #[serde(default)]
+    pub license: Option<RepoLicense>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct RepoLicense {
+    pub spdx_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CompareCount {
+    ahead_by: i64,
+}
+
+/// How many commits `head` is ahead of `base`. `per_page=1` keeps the commit list short; a
+/// compare with many changed files can still outgrow the bound, which is an error.
+pub async fn commits_ahead(
+    transport: &Transport,
+    repo: &RepoRef,
+    base: &str,
+    head: &str,
+) -> Result<i64, ObserveError> {
+    if !valid_commit(base) || !valid_commit(head) {
+        return Err(query_error("invalid commit"));
+    }
+    let url = format!(
+        "/repos/{}/{}/compare/{base}...{head}?per_page=1",
+        segment(&repo.owner),
+        segment(&repo.name)
+    );
+    let (c, _) = transport
+        .rest_get_public_bounded::<CompareCount>(repo, &url, 1024 * 1024)
+        .await?;
+    Ok(c.ahead_by)
 }
 
 pub async fn repo_info(transport: &Transport, repo: &RepoRef) -> Result<RepoInfo, ObserveError> {
