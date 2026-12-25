@@ -55,8 +55,16 @@ fn lines_in(path: &Path) -> usize {
     std::fs::read_to_string(path).map_or(0, |t| t.lines().count())
 }
 
-/// Runs until signalled, writing `term` on SIGTERM and exiting 0.
-const TRAPS_TERM: &str = "trap 'echo term > \"$(dirname \"$0\")/term-$(basename \"$0\")\"; exit 0' TERM\nwhile :; do sleep 0.05; done";
+/// Runs until signalled, writing `term` on SIGTERM and exiting 0; writes `ready-<name>` once
+/// the trap is in place.
+const TRAPS_TERM: &str = "trap 'echo term > \"$(dirname \"$0\")/term-$(basename \"$0\")\"; exit 0' TERM\n: > \"$(dirname \"$0\")/ready-$(basename \"$0\")\"\nwhile :; do sleep 0.05; done";
+
+/// Resolves once every path exists: a child that writes one has installed its trap.
+async fn ready(paths: &[PathBuf]) {
+    while !paths.iter().all(|p| p.exists()) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
 
 #[tokio::test]
 async fn a_failing_child_is_restarted_with_backoff_then_given_up_on() {
@@ -64,7 +72,7 @@ async fn a_failing_child_is_restarted_with_backoff_then_given_up_on() {
     let flaky = child(
         &dir,
         "flaky",
-        "echo run >> \"$(dirname \"$0\")/runs\"\nexit 3",
+        "until [ -e \"$(dirname \"$0\")/ready-steady\" ]; do sleep 0.01; done\necho run >> \"$(dirname \"$0\")/runs\"\nexit 3",
     );
     let steady = child(&dir, "steady", TRAPS_TERM);
     let (sink, lines) = capture();
@@ -143,7 +151,7 @@ async fn the_stop_signal_reaches_every_child_as_sigterm() {
         run(
             vec![web, worker],
             quick(),
-            tokio::time::sleep(Duration::from_millis(300)),
+            ready(&[dir.join("ready-web"), dir.join("ready-worker")]),
             sink,
         ),
     )
@@ -161,7 +169,7 @@ async fn a_child_that_ignores_sigterm_is_killed_after_the_grace() {
     let stubborn = child(
         &dir,
         "stubborn",
-        "trap '' TERM\nwhile :; do sleep 0.05; done",
+        "trap '' TERM\n: > \"$(dirname \"$0\")/ready-stubborn\"\nwhile :; do sleep 0.05; done",
     );
     let policy = Policy {
         grace: Duration::from_millis(300),
@@ -174,15 +182,14 @@ async fn a_child_that_ignores_sigterm_is_killed_after_the_grace() {
         run(
             vec![stubborn],
             policy,
-            tokio::time::sleep(Duration::from_millis(100)),
+            ready(&[dir.join("ready-stubborn")]),
             sink,
         ),
     )
     .await
     .expect("killed in time");
     assert_eq!(outcome, Outcome::Stopped);
-    // Under load, the stop timer may be ready before the supervisor first polls it; only the
-    // grace period after SIGTERM is guaranteed.
+    // The stop waits for the trap, so SIGTERM is ignored and the kill comes after the grace.
     assert!(started.elapsed() >= policy.grace);
     let log: Vec<String> = lines
         .lock()
@@ -196,7 +203,11 @@ async fn a_child_that_ignores_sigterm_is_killed_after_the_grace() {
 #[tokio::test]
 async fn a_clean_exit_stops_the_other_child_and_the_supervisor() {
     let dir = temp_dir("clean");
-    let done = child(&dir, "web", "sleep 0.1\nexit 0");
+    let done = child(
+        &dir,
+        "web",
+        "until [ -e \"$(dirname \"$0\")/ready-worker\" ]; do sleep 0.01; done\nexit 0",
+    );
     let worker = child(&dir, "worker", TRAPS_TERM);
     let (sink, _) = capture();
     let outcome = tokio::time::timeout(
