@@ -127,4 +127,5 @@ project to it, pinned, exactly as a source added on the Agent context page would
 install card when the contents need one. The approval pins the entry's checksum, which covers
 the commit, so a new commit is a new entry version and needs a new approval. The entry's kill
 switch turns the source off for that project. A repository already subscribed at another
-commit or path is refused; remove it on the Agent context page first.
+commit or path, or one that follows its ref (not `pin`), is refused; remove it on the Agent
+context page first.

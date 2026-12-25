@@ -1318,6 +1318,32 @@ mode = "serve"
             entry.skill_source_line().as_deref(),
             Some(format!("acme/skills @ {rev}").as_str())
         );
+        // A subscription that follows its ref could move past the approved commit: refused.
+        store
+            .put_source(&axle::store::AgentSourceWrite {
+                id: uuid::Uuid::now_v7(),
+                repo: "acme/skills".into(),
+                path: String::new(),
+                reference: "main".into(),
+                revision: rev.clone(),
+                policy: "review".into(),
+                mode: "serve".into(),
+                applies_to: json!([]),
+                audience: json!([]),
+                live_commit: None,
+                seen_commit: None,
+                now: datetime!(2026-12-21 9:00 UTC),
+            })
+            .await
+            .unwrap();
+        let refused = svc
+            .approve(project_id, registry.id, &entry, "live", "owner")
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("review policy"), "{refused}");
+        assert!(store.extension_approvals(project_id).await.unwrap().is_empty());
+        let id = store.list_sources().await.unwrap()[0].id;
+        store.remove_source(id).await.unwrap();
         svc.approve(project_id, registry.id, &entry, "live", "owner")
             .await
             .unwrap();

@@ -163,7 +163,7 @@ pub fn section_of(key: &str) -> &'static str {
         "needs_you" => "needs-you",
         "handoff" => "handoff",
         "knowledge" => "knowledge",
-        "agent" | "sources" => "agent",
+        "agent" | "sources" | "registry" => "agent",
         _ => "done",
     }
 }

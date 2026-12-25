@@ -695,7 +695,8 @@ pub async fn decide_install(
 /// registry `skill-source` entry does, and queues the install decision its contents need,
 /// like an add on the Agent context page. The repository is read first, so a failed read
 /// subscribes nothing. A repository already subscribed at another commit or path is refused:
-/// its own subscription stays, as with a config-file source.
+/// its own subscription stays, as with a config-file source. So is one that follows its ref
+/// (not `pin`): it could move past the approved commit.
 #[allow(clippy::too_many_arguments)]
 pub async fn subscribe_pinned(
     store: &dyn Store,
@@ -710,12 +711,13 @@ pub async fn subscribe_pinned(
 ) -> StoreResult<AgentSource> {
     let existing = find_source(store.list_sources().await?, repo);
     if let Some(s) = &existing
-        && (s.revision != commit || s.path != path)
+        && (s.revision != commit || s.path != path || s.policy != "pin")
     {
         return Err(StoreError::Invalid(format!(
-            "{} is already subscribed at {}; remove it on the Agent context page to subscribe at this entry's commit",
+            "{} is already subscribed at {} with the {} policy; remove it on the Agent context page to subscribe pinned at this entry's commit",
             s.repo,
-            &s.revision[..s.revision.len().min(12)]
+            &s.revision[..s.revision.len().min(12)],
+            s.policy
         )));
     }
     let repo_ref = crate::delivery::links::RepoRef::parse(repo)
@@ -732,13 +734,9 @@ pub async fn subscribe_pinned(
     )
     .await
     .map_err(|e| forge_error(repo, e))?;
-    let (repo, policy, audience) = match existing {
-        Some(s) => (
-            s.repo,
-            parse_word(&s.policy).unwrap_or(Policy::Pin),
-            s.audience,
-        ),
-        None => (repo.to_owned(), Policy::Pin, serde_json::json!([])),
+    let (repo, audience) = match existing {
+        Some(s) => (s.repo, s.audience),
+        None => (repo.to_owned(), serde_json::json!([])),
     };
     let source = subscribe(
         store,
@@ -746,7 +744,7 @@ pub async fn subscribe_pinned(
         path,
         reference,
         commit,
-        policy,
+        Policy::Pin,
         mode,
         serde_json::json!([project.to_string()]),
         audience,
