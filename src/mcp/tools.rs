@@ -644,9 +644,18 @@ impl AxleMcp {
             open_world_hint = false
         )
     )]
-    async fn whoami(&self, Extension(parts): Extension<Parts>) -> CallToolResult {
+    async fn whoami(
+        &self,
+        Extension(parts): Extension<Parts>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> CallToolResult {
         let me = me!(self, parts);
-        render(self.whoami_impl(&me).await)
+        let skills_over_mcp = parts
+            .headers
+            .get(crate::shared::protocol::SKILLS_HEADER)
+            .is_some_and(|v| v == "mcp")
+            || crate::shared::protocol::skills_negotiated(context.client_capabilities().as_ref());
+        render(self.whoami_impl(&me, skills_over_mcp).await)
     }
 
     #[tool(
@@ -1386,7 +1395,7 @@ impl AxleMcp {
         Labels::new(&*self.state.store)
     }
 
-    async fn whoami_impl(&self, me: &Resolved) -> ToolResult {
+    async fn whoami_impl(&self, me: &Resolved, skills_over_mcp: bool) -> ToolResult {
         let mut labels = self.labels();
         let list = || {
             self.state.tasks.list(TaskFilter {
@@ -1432,7 +1441,11 @@ impl AxleMcp {
         }
         let effective =
             settings::effective(&*self.state.store, me.project.as_ref().map(|p| p.id)).await?;
-        let skills = self.state.session_skills(me.project.as_ref()).await?;
+        let mut skills = self.state.session_skills(me.project.as_ref()).await?;
+        if skills_over_mcp {
+            // The harness lists these itself (`skills/list`); only the rest stay here.
+            skills.skills.retain(|x| super::skills::skill(x).is_none());
+        }
         let context = crate::service::context::compose_with(&effective, &skills);
         crate::service::context::record(&*self.state.store, &me.session, &context).await?;
         let now = self.state.clock.now();
@@ -1502,17 +1515,12 @@ impl AxleMcp {
                 }
             },
         };
-        let from = format!("{}@{}", x.source, &x.commit[..x.commit.len().min(7)]);
         Ok(json!({
             "name": x.name,
             "source": x.source,
             "commit": x.commit,
             "file": file,
-            "text": crate::shared::untrusted::Untrusted::new(
-                crate::service::skills::source_frame(&from),
-                text,
-            )
-            .frame(),
+            "text": crate::service::skills::framed_text(x, text),
             "files": x.skill.files.keys().collect::<Vec<_>>(),
         }))
     }

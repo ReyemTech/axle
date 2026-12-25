@@ -14,6 +14,7 @@ mod handoff;
 pub(crate) mod knowledge;
 mod runs;
 pub mod sizing;
+pub mod skills;
 pub mod tools;
 
 use std::collections::HashMap;
@@ -155,9 +156,15 @@ pub fn workspace_input(headers: &HeaderMap) -> Option<WorkspaceInput> {
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for AxleMcp {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("axle", env!("CARGO_PKG_VERSION")))
-            .with_instructions(INSTRUCTIONS)
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .enable_skills()
+                .build(),
+        )
+        .with_server_info(Implementation::new("axle", env!("CARGO_PKG_VERSION")))
+        .with_instructions(INSTRUCTIONS)
     }
 
     /// The core tools (in the catalog's order), then the embedder's (`with_mcp_tools`, in
@@ -201,6 +208,67 @@ impl ServerHandler for AxleMcp {
         self.tool_router.call(tcc).await
     }
 
+    /// SEP-2640 `skills/list`: the skills `skill_get` serves the caller's project that the
+    /// extension can carry (`skills::skill`).
+    async fn list_skills(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::ListSkillsResult, rmcp::ErrorData> {
+        let served = self.served_skills(&context).await?;
+        let (ttl_ms, cache_scope) = cache_hints(&context);
+        Ok(rmcp::model::ListSkillsResult {
+            skills: served.iter().filter_map(skills::skill).collect(),
+            ttl_ms,
+            cache_scope,
+            ..Default::default()
+        })
+    }
+
+    /// SEP-2640 `skills/get`: one served skill by the URI of its `SKILL.md`.
+    async fn get_skill(
+        &self,
+        request: rmcp::model::GetSkillRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::GetSkillResult, rmcp::ErrorData> {
+        let served = self.served_skills(&context).await?;
+        let skill = served
+            .iter()
+            .filter_map(skills::skill)
+            .find(|s| s.uri == request.uri)
+            .ok_or_else(|| {
+                rmcp::ErrorData::invalid_params(
+                    "no skill at that uri is served to this session",
+                    None,
+                )
+            })?;
+        let mut result = rmcp::model::GetSkillResult::new(skill);
+        (result.ttl_ms, result.cache_scope) = cache_hints(&context);
+        Ok(result)
+    }
+
+    /// `resources/read` of a served skill's file at `skill://<name>/<path>`.
+    async fn read_resource(
+        &self,
+        request: rmcp::model::ReadResourceRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::ReadResourceResponse, rmcp::ErrorData> {
+        let served = self.served_skills(&context).await?;
+        let text = skills::read(&served, &request.uri).ok_or_else(|| {
+            rmcp::ErrorData::resource_not_found(
+                "no resource at that uri is served to this session",
+                None,
+            )
+        })?;
+        let mut result =
+            rmcp::model::ReadResourceResult::new(vec![rmcp::model::ResourceContents::text(
+                text,
+                request.uri,
+            )]);
+        (result.ttl_ms, result.cache_scope) = cache_hints(&context);
+        Ok(result.into())
+    }
+
     fn get_tool(&self, name: &str) -> Option<Tool> {
         self.tool_router
             .get(name)
@@ -218,19 +286,7 @@ impl AxleMcp {
         &self,
         context: &rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Vec<Tool> {
-        let Some(parts) = context.extensions.get::<Parts>() else {
-            return Vec::new();
-        };
-        let get = |name: &str| header(&parts.headers, name);
-        let host = get(HOST_HEADER).unwrap_or_else(|| UNKNOWN.to_string());
-        let found = IdentityService::find_project(
-            &*self.state.store,
-            get(PROJECT_HEADER).as_deref(),
-            get(FOLDER_HEADER).as_deref(),
-            &host,
-        )
-        .await;
-        let Ok(Some(project)) = found else {
+        let Ok(Some(project)) = self.find_project(context).await else {
             return Vec::new();
         };
         let mut tools = Vec::new();
@@ -244,6 +300,45 @@ impl AxleMcp {
             tools.push(tool);
         }
         tools
+    }
+
+    /// The caller's project, found as a call resolves it (a folder's local project first,
+    /// then the key) but never created: listing enrols nothing.
+    async fn find_project(
+        &self,
+        context: &rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<Option<Project>, IdentityError> {
+        let Some(parts) = context.extensions.get::<Parts>() else {
+            return Ok(None);
+        };
+        let get = |name: &str| header(&parts.headers, name);
+        let host = get(HOST_HEADER).unwrap_or_else(|| UNKNOWN.to_string());
+        IdentityService::find_project(
+            &*self.state.store,
+            get(PROJECT_HEADER).as_deref(),
+            get(FOLDER_HEADER).as_deref(),
+            &host,
+        )
+        .await
+    }
+
+    /// The skills the caller's project is served (`skill_get`'s list), for the extension's
+    /// methods. An unknown project is served the workspace's skills, as it would be.
+    async fn served_skills(
+        &self,
+        context: &rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<Vec<crate::service::skills::Served>, rmcp::ErrorData> {
+        let internal = |e: String| rmcp::ErrorData::internal_error(e, None);
+        let project = self
+            .find_project(context)
+            .await
+            .map_err(|e| internal(e.to_string()))?;
+        Ok(self
+            .state
+            .session_skills(project.as_ref())
+            .await
+            .map_err(|e| internal(e.to_string()))?
+            .skills)
     }
 
     /// Calls a proxied extension tool for the caller's project; its text comes back framed.
@@ -308,6 +403,20 @@ impl AxleMcp {
         );
         crate::embed::tools::run(tool, ctx, request.arguments.unwrap_or_default()).await
     }
+}
+
+/// SEP-2549 cache hints for a skills result: fresh for no time and private to this caller,
+/// on 2026-07-28 and later (older revisions carry none).
+fn cache_hints(
+    context: &rmcp::service::RequestContext<rmcp::RoleServer>,
+) -> (Option<u64>, Option<rmcp::model::CacheScope>) {
+    let hints = context
+        .protocol_version()
+        .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
+    (
+        hints.then_some(0),
+        hints.then_some(rmcp::model::CacheScope::Private),
+    )
 }
 
 /// A proxied tool's result as the model sees it: one framed text block. Non-text blocks and

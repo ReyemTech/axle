@@ -488,6 +488,9 @@ struct Inner {
     urgent_notices_seen: StdMutex<HashMap<SessionId, UrgentNoticeState>>,
     /// `Enrol::OnFirstCall`: the presence loop the first tool call started.
     late_presence: StdMutex<Option<tokio::task::JoinHandle<()>>>,
+    /// The harness declared the MCP Skills extension: upstream connections say so
+    /// (`SKILLS_HEADER`), so the server leaves those skills out of `whoami`'s list.
+    harness_skills: std::sync::atomic::AtomicBool,
     /// Wakes and resets being delivered: an in-place switch waits for them.
     busy: reexec::Busy,
     /// Set once the server turned out to be from before the `X-Axl-Session` header: no
@@ -642,6 +645,7 @@ impl Bridge {
                 lease_check: WorkspaceLiveCache::default(),
                 urgent_notices_seen: Default::default(),
                 late_presence: StdMutex::new(None),
+                harness_skills: std::sync::atomic::AtomicBool::new(false),
                 busy: reexec::Busy::default(),
                 events_too_old: std::sync::atomic::AtomicBool::new(false),
                 wake_pending_missing: std::sync::atomic::AtomicBool::new(false),
@@ -942,6 +946,16 @@ impl Bridge {
         ws: Option<&workspace::Detected>,
     ) -> HashMap<HeaderName, HeaderValue> {
         let mut headers = self.identity_headers(session);
+        if self
+            .inner
+            .harness_skills
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            headers.insert(
+                HeaderName::from_static(crate::shared::protocol::SKILLS_HEADER),
+                HeaderValue::from_static("mcp"),
+            );
+        }
         if let Some(ws) = ws {
             let mut put = |name: &'static str, value: &str| {
                 if let Ok(v) = HeaderValue::from_str(&workspace::encode(value)) {
@@ -1698,6 +1712,8 @@ impl ServerHandler for Bridge {
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_tool_list_changed()
+                .enable_resources()
+                .enable_skills()
                 .build(),
         )
         .with_server_info(Implementation::new("axle", env!("CARGO_PKG_VERSION")))
@@ -1707,8 +1723,9 @@ impl ServerHandler for Bridge {
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        self.note_harness(&context);
         // With the session off no request reaches the server. A one-shot run lists the
         // server's tools (an embedder's too): listing resolves no caller, so it enrols nothing.
         if self.inner.config.enrol == Enrol::Never {
@@ -1754,6 +1771,7 @@ impl ServerHandler for Bridge {
     ) -> Result<CallToolResponse, ErrorData> {
         // rmcp moves the request's `_meta` into the context; a client that kept it on the
         // params is read too.
+        self.note_harness(&context);
         let meta: serde_json::Map<String, serde_json::Value> = match request.meta.as_ref() {
             Some(meta) if context.meta.is_empty() => (***meta).clone(),
             _ => (**context.meta).clone(),
@@ -1794,9 +1812,96 @@ impl ServerHandler for Bridge {
         }
         Ok(result.into())
     }
+
+    /// SEP-2640 `skills/list`, forwarded: the server answers for this session's project.
+    async fn list_skills(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::ListSkillsResult, ErrorData> {
+        if self.inner.config.enrol == Enrol::Never {
+            return Ok(Default::default());
+        }
+        self.note_harness(&context);
+        self.forward_skills(|c| async move { c.list_skills(request).await })
+            .await
+    }
+
+    async fn get_skill(
+        &self,
+        request: rmcp::model::GetSkillRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::GetSkillResult, ErrorData> {
+        self.note_harness(&context);
+        self.forward_skills(|c| async move { c.get_skill(request).await })
+            .await
+    }
+
+    /// `resources/read` of a skill file, forwarded.
+    async fn read_resource(
+        &self,
+        request: rmcp::model::ReadResourceRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::ReadResourceResponse, ErrorData> {
+        self.note_harness(&context);
+        self.forward_skills(|c| async move { c.read_resource(request).await })
+            .await
+            .map(Into::into)
+    }
 }
 
 impl Bridge {
+    /// Records whether the harness declared the MCP Skills extension (its capabilities come
+    /// with every request), before any upstream connection is made for it.
+    fn note_harness(&self, context: &RequestContext<RoleServer>) {
+        if crate::shared::protocol::skills_negotiated(context.client_capabilities().as_ref()) {
+            self.inner
+                .harness_skills
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// One skills request to the server as this process's session. The server's JSON-RPC
+    /// error is passed on as is; a failed connection is an internal error.
+    async fn forward_skills<T, F>(
+        &self,
+        send: impl FnOnce(Arc<Upstream>) -> F,
+    ) -> Result<T, ErrorData>
+    where
+        F: Future<Output = Result<T, ServiceError>>,
+    {
+        if self.inner.config.enrol == Enrol::Never {
+            return Err(ErrorData::invalid_params(
+                crate::session_mode::SESSION_OFF,
+                None,
+            ));
+        }
+        let client = self
+            .upstream(self.inner.config.session_id, None)
+            .await
+            .map_err(|reason| {
+                ErrorData::internal_error(format!("{UNAVAILABLE}: {reason}"), None)
+            })?;
+        match tokio::time::timeout(CALL_TIMEOUT, send(client.clone())).await {
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(ServiceError::McpError(e))) => Err(e),
+            Ok(Err(e)) => {
+                self.discard(&client).await;
+                Err(ErrorData::internal_error(
+                    format!("{UNAVAILABLE}: call to the server failed: {e}"),
+                    None,
+                ))
+            }
+            Err(_) => {
+                self.discard(&client).await;
+                Err(ErrorData::internal_error(
+                    format!("{UNAVAILABLE}: the server did not answer within 60 s"),
+                    None,
+                ))
+            }
+        }
+    }
+
     /// `Enrol::OnFirstCall`: starts the presence loop (it registers at once) unless a
     /// call already did.
     fn start_late_presence(&self) {

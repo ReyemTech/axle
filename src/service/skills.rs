@@ -441,6 +441,17 @@ pub fn framed_description(served: &Served) -> String {
     Untrusted::new(source_frame(&served.source), &served.description).line(DESCRIPTION_CHARS)
 }
 
+/// A file of `served` (its body or another file's `text`), framed as its source's words at
+/// its commit: what `skill_get` and the MCP Skills extension serve.
+pub fn framed_text(served: &Served, text: &str) -> String {
+    let from = format!(
+        "{}@{}",
+        served.source,
+        &served.commit[..served.commit.len().min(7)]
+    );
+    Untrusted::new(source_frame(&from), text).frame()
+}
+
 /// The frame source for text from `repo`.
 pub fn source_frame(repo: &str) -> Source<'_> {
     Source::Peer {
