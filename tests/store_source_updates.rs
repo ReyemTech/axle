@@ -108,6 +108,7 @@ async fn subscribe(store: &dyn Store, repo: &str, policy: &str) -> AgentSource {
             audience: json!([]),
             live_commit: None,
             seen_commit: Some(A.into()),
+            origin: None,
             now: now(),
         })
         .await
@@ -473,3 +474,191 @@ store_matrix!(a_poll_read_before_a_pin_writes_nothing, |store: Arc<
         ("pin", A, Some(A))
     );
 });
+
+const OFFICIAL: &str = "ReyemTech/axle-plugins";
+
+store_matrix!(
+    the_official_marketplace_is_subscribed_and_served_after_one_click,
+    |store: Arc<dyn Store>| async move {
+        use axle::service::sources::{bootstrap_builtin_sources, decide_install};
+        let stub = GithubStub::start().await;
+        let t = transport(&stub);
+        stub.skills_repo("reyemtech/axle-plugins", A); // The forge path is lower case.
+        bootstrap_builtin_sources(&*store, &t, now()).await.unwrap();
+        let sources = store.list_sources().await.unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].repo, OFFICIAL);
+        assert_eq!(sources[0].policy, "review");
+        assert_eq!(
+            sources[0].live_commit, None,
+            "nothing is enabled by default"
+        );
+        let cards: Vec<_> = store
+            .open_pending_changes()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.kind == "source_install")
+            .collect();
+        assert_eq!(cards.len(), 1, "the contents card shows");
+        let v = cards[0].to_value.clone().unwrap();
+        assert_eq!(v["trust"], "official");
+        assert!(
+            v["warning"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("Official marketplace {OFFICIAL}"))
+        );
+        assert!(v["warning"].as_str().unwrap().contains(A));
+        // A second reconcile asks nothing new and reads no tree.
+        let trees = || {
+            stub.paths()
+                .iter()
+                .filter(|p| p.contains("/git/trees/"))
+                .count()
+        };
+        let before = trees();
+        bootstrap_builtin_sources(&*store, &t, now()).await.unwrap();
+        assert_eq!(trees(), before);
+        // One click: the card is approved and the commit goes live.
+        assert!(
+            decide_install(&*store, cards[0].id, true, "owner", now())
+                .await
+                .unwrap()
+        );
+        let source = store.list_sources().await.unwrap().remove(0);
+        assert_eq!(source.live_commit.as_deref(), Some(A));
+        assert_eq!(source.origin.as_deref(), Some("official"));
+        assert!(!axle::service::skills::official_pending(&source));
+    }
+);
+
+store_matrix!(
+    turning_the_official_marketplace_off_drops_it_until_approved,
+    |store: Arc<dyn Store>| async move {
+        use axle::service::sources::bootstrap_builtin_sources;
+        use axle::settings::SettingScope;
+        let stub = GithubStub::start().await;
+        let t = transport(&stub);
+        stub.skills_repo("reyemtech/axle-plugins", A); // The forge path is lower case.
+        stub.skills_repo("acme/market", B);
+        bootstrap_builtin_sources(&*store, &t, now()).await.unwrap();
+        assert_eq!(store.list_sources().await.unwrap().len(), 1);
+        // Another official repository: the unapproved default one goes, the new one comes.
+        store
+            .put_setting(
+                SettingScope::User,
+                "registry.official_repo",
+                Some(&json!("acme/market")),
+                "human",
+                now(),
+            )
+            .await
+            .unwrap();
+        bootstrap_builtin_sources(&*store, &t, now()).await.unwrap();
+        let repos: Vec<_> = store
+            .list_sources()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.repo)
+            .collect();
+        assert_eq!(repos, vec!["acme/market".to_string()]);
+        // Off: nothing official is subscribed.
+        store
+            .put_setting(
+                SettingScope::User,
+                "registry.official",
+                Some(&json!("off")),
+                "human",
+                now(),
+            )
+            .await
+            .unwrap();
+        bootstrap_builtin_sources(&*store, &t, now()).await.unwrap();
+        assert!(store.list_sources().await.unwrap().is_empty());
+    }
+);
+
+store_matrix!(
+    an_unapproved_official_source_never_goes_live_automatically,
+    |store: Arc<dyn Store>| async move {
+        let stub = GithubStub::start().await;
+        let t = transport(&stub);
+        let repo = "reyemtech/axle-plugins"; // The forge path is lower case.
+        let (old, new) = (skill("old"), skill("new"));
+        commit_files(&stub, repo, A, &[(SKILL, "1", &old)]);
+        commit_files(&stub, repo, B, &[(SKILL, "2", &new)]);
+        head(&stub, repo, B);
+        // Trusted and markdown-only: everything but the approval allows an automatic update.
+        let s = store
+            .put_source(&AgentSourceWrite {
+                id: uuid::Uuid::now_v7(),
+                repo: OFFICIAL.into(),
+                path: String::new(),
+                reference: "main".into(),
+                revision: A.into(),
+                policy: "auto".into(),
+                mode: "serve".into(),
+                applies_to: json!("all"),
+                audience: json!([]),
+                live_commit: None,
+                seen_commit: Some(A.into()),
+                origin: Some("official".into()),
+                now: now(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            poll_source(&*store, &t, &s, &[OFFICIAL.to_string()], now())
+                .await
+                .unwrap(),
+            PollOutcome::Review
+        );
+        let after = source(&*store, OFFICIAL).await;
+        assert_eq!(after.revision, A);
+        assert_eq!(after.live_commit, None, "still not live");
+        let card = store.open_pending_changes().await.unwrap().remove(0);
+        assert_eq!(card.to_value.as_ref().unwrap()["kind"], "update");
+        assert_eq!(
+            card.to_value.as_ref().unwrap()["reasons"],
+            json!(["the install decision for the served commit is not approved"])
+        );
+    }
+);
+
+store_matrix!(
+    a_custom_official_repo_named_away_before_approval_is_removed,
+    |store: Arc<dyn Store>| async move {
+        use axle::service::sources::bootstrap_builtin_sources;
+        use axle::settings::SettingScope;
+        let stub = GithubStub::start().await;
+        let t = transport(&stub);
+        stub.skills_repo("acme/market", A);
+        stub.skills_repo("acme/other", B);
+        let set = |repo: &'static str| {
+            let store = store.clone();
+            async move {
+                store
+                    .put_setting(
+                        SettingScope::User,
+                        "registry.official_repo",
+                        Some(&json!(repo)),
+                        "human",
+                        now(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        set("acme/market").await;
+        bootstrap_builtin_sources(&*store, &t, now()).await.unwrap();
+        // Neither the default nor the configured repo any more: the marker still finds it.
+        set("acme/other").await;
+        bootstrap_builtin_sources(&*store, &t, now()).await.unwrap();
+        let sources = store.list_sources().await.unwrap();
+        let repos: Vec<_> = sources.iter().map(|s| s.repo.as_str()).collect();
+        assert_eq!(repos, vec!["acme/other"]);
+        assert!(axle::service::skills::official_pending(&sources[0]));
+    }
+);

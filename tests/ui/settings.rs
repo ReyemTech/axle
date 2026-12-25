@@ -63,7 +63,7 @@ async fn every_key_sits_in_one_of_ten_sections() {
             "Handoff 5",
             "Knowledge 4",
             "Done 1",
-            "Agent context 2",
+            "Agent context 4",
         ]
     );
     let mut seen = 0;
@@ -322,6 +322,7 @@ async fn agent_context_lists_served_skills_and_turns_them_off_per_project() {
         audience: json!([]),
         live_commit: None,
         seen_commit: None,
+        origin: None,
         now: axle::clock::Clock::now(&*app.clock),
     };
     for (repo, name) in [("acme/skills", "review"), ("acme/tools", "deploy")] {
@@ -3516,6 +3517,7 @@ async fn agent_context_shows_source_diffs_and_decides_them() {
                 audience: json!([]),
                 live_commit: None,
                 seen_commit: None,
+                origin: None,
                 now,
             })
             .await
@@ -3610,4 +3612,46 @@ async fn agent_context_shows_source_diffs_and_decides_them() {
         .get("/ui/settings/context?scope=user", Some(&cookie))
         .await;
     assert!(page.body.contains("No source update waits for you."));
+}
+
+#[tokio::test]
+async fn agent_context_labels_the_official_marketplace_and_holds_it_until_approved() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let commit = "c".repeat(40);
+    for repo in ["ReyemTech/axle-plugins", "acme/skills"] {
+        app.state
+            .store
+            .put_source(&axle::store::AgentSourceWrite {
+                id: uuid::Uuid::now_v7(),
+                repo: repo.into(),
+                path: String::new(),
+                reference: "main".into(),
+                revision: commit.clone(),
+                policy: "review".into(),
+                mode: "auto".into(),
+                applies_to: json!("all"),
+                audience: json!([]),
+                live_commit: None,
+                seen_commit: None,
+                origin: (repo == "ReyemTech/axle-plugins").then(|| "official".into()),
+                now: axle::clock::Clock::now(&*app.clock),
+            })
+            .await
+            .unwrap();
+    }
+    let page = app.get("/ui/settings/context", Some(&cookie)).await;
+    let rows = select_texts(&page, "tbody tr");
+    let row = |repo: &str| {
+        rows.iter()
+            .find(|r| r.contains(repo))
+            .unwrap_or_else(|| panic!("no row for {repo}"))
+            .clone()
+    };
+    let official = row("ReyemTech/axle-plugins");
+    assert!(official.contains("official"), "{official}");
+    assert!(official.contains("nothing is served until you approve"));
+    assert!(official.contains("Not served"));
+    let other = row("acme/skills");
+    assert!(other.contains("untrusted"), "{other}");
 }

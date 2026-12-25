@@ -46,9 +46,9 @@ impl PostgresStore {
     pub(super) async fn put_source(&self, x: &AgentSourceWrite) -> StoreResult<AgentSource> {
         let mut tx = self.db.write().await?;
         use sqlx::Row;
-        let row = sqlx::query("INSERT INTO sources(scope_id,id,repo,path,ref,rev,policy,mode,applies_to,audience,live_commit,seen_commit,created_at,updated_at) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$12) ON CONFLICT(scope_id,repo) DO UPDATE SET path=excluded.path,ref=excluded.ref,rev=excluded.rev,policy=excluded.policy,mode=excluded.mode,applies_to=CASE WHEN sources.applies_to='\"all\"'::jsonb OR excluded.applies_to='\"all\"'::jsonb THEN '\"all\"'::jsonb ELSE COALESCE((SELECT jsonb_agg(v ORDER BY ord) FROM (SELECT value AS v,MIN(ord) AS ord FROM (SELECT value,ordinality AS ord FROM jsonb_array_elements(sources.applies_to) WITH ORDINALITY UNION ALL SELECT value,1000000+ordinality AS ord FROM jsonb_array_elements(excluded.applies_to) WITH ORDINALITY) entries GROUP BY value) merged),'[]'::jsonb) END,audience=excluded.audience,seen_commit=excluded.seen_commit,updated_at=excluded.updated_at RETURNING id,created_at,applies_to,license,behind_by,behind_of")
+        let row = sqlx::query("INSERT INTO sources(scope_id,id,repo,path,ref,rev,policy,mode,applies_to,audience,live_commit,seen_commit,created_at,updated_at,origin) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$12,$13) ON CONFLICT(scope_id,repo) DO UPDATE SET path=excluded.path,ref=excluded.ref,rev=excluded.rev,policy=excluded.policy,mode=excluded.mode,applies_to=CASE WHEN sources.applies_to='\"all\"'::jsonb OR excluded.applies_to='\"all\"'::jsonb THEN '\"all\"'::jsonb ELSE COALESCE((SELECT jsonb_agg(v ORDER BY ord) FROM (SELECT value AS v,MIN(ord) AS ord FROM (SELECT value,ordinality AS ord FROM jsonb_array_elements(sources.applies_to) WITH ORDINALITY UNION ALL SELECT value,1000000+ordinality AS ord FROM jsonb_array_elements(excluded.applies_to) WITH ORDINALITY) entries GROUP BY value) merged),'[]'::jsonb) END,audience=excluded.audience,seen_commit=excluded.seen_commit,updated_at=excluded.updated_at RETURNING id,created_at,applies_to,license,behind_by,behind_of,origin")
             .bind(x.id).bind(&x.repo).bind(&x.path).bind(&x.reference).bind(&x.revision).bind(&x.policy).bind(&x.mode)
-            .bind(&x.applies_to).bind(&x.audience).bind(&x.live_commit).bind(&x.seen_commit).bind(x.now).fetch_one(&mut *tx).await?;
+            .bind(&x.applies_to).bind(&x.audience).bind(&x.live_commit).bind(&x.seen_commit).bind(x.now).bind(&x.origin).fetch_one(&mut *tx).await?;
         tx.commit().await?;
         Ok(AgentSource {
             id: row.try_get("id")?,
@@ -65,6 +65,7 @@ impl PostgresStore {
             license: row.try_get("license")?,
             behind_by: row.try_get("behind_by")?,
             behind_of: row.try_get("behind_of")?,
+            origin: row.try_get("origin")?,
             created_at: row.try_get("created_at")?,
             updated_at: x.now,
         })
@@ -72,7 +73,7 @@ impl PostgresStore {
     pub(super) async fn list_sources(&self) -> StoreResult<Vec<AgentSource>> {
         use sqlx::Row;
         let mut conn = self.db.read().await?;
-        let rows = sqlx::query("SELECT id,repo,path,ref,rev,policy,mode,applies_to,audience,live_commit,seen_commit,license,behind_by,behind_of,created_at,updated_at FROM sources WHERE scope_id=axl_current_scope() ORDER BY repo").fetch_all(&mut *conn).await?;
+        let rows = sqlx::query("SELECT id,repo,path,ref,rev,policy,mode,applies_to,audience,live_commit,seen_commit,license,behind_by,behind_of,origin,created_at,updated_at FROM sources WHERE scope_id=axl_current_scope() ORDER BY repo").fetch_all(&mut *conn).await?;
         rows.into_iter()
             .map(|r| {
                 Ok(AgentSource {
@@ -90,6 +91,7 @@ impl PostgresStore {
                     license: r.try_get("license")?,
                     behind_by: r.try_get("behind_by")?,
                     behind_of: r.try_get("behind_of")?,
+                    origin: r.try_get("origin")?,
                     created_at: r.try_get("created_at")?,
                     updated_at: r.try_get("updated_at")?,
                 })
@@ -529,6 +531,23 @@ impl PostgresStore {
         sqlx::query("SELECT id,project_id,source_id,commit_sha,path,blob_sha,parsed_json,errors,state,created_at FROM config_snapshots WHERE scope_id = axl_current_scope() AND source_id = $1 AND commit_sha = $2 AND state = 'valid' ORDER BY created_at DESC, id DESC LIMIT 1")
             .bind(source_id)
             .bind(commit_sha)
+            .fetch_optional(&mut *self.db.read().await?)
+            .await?
+            .map(|r| snapshot_of(&r))
+            .transpose()
+    }
+    pub(super) async fn registry_entry_read(
+        &self,
+        source_id: Uuid,
+        name: &str,
+        version: &str,
+        checksum: &str,
+    ) -> StoreResult<Option<ConfigSnapshot>> {
+        sqlx::query("SELECT id,project_id,source_id,commit_sha,path,blob_sha,parsed_json,errors,state,created_at FROM config_snapshots WHERE scope_id = axl_current_scope() AND source_id = $1 AND state = 'valid' AND parsed_json->'entries' @> jsonb_build_array(jsonb_build_object('name', $2::text, 'version', $3::text, 'checksum', $4::text)) ORDER BY created_at DESC, id DESC LIMIT 1")
+            .bind(source_id)
+            .bind(name)
+            .bind(version)
+            .bind(checksum)
             .fetch_optional(&mut *self.db.read().await?)
             .await?
             .map(|r| snapshot_of(&r))

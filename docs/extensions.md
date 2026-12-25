@@ -67,14 +67,16 @@ An index is refused whole, with every problem listed, when:
   twice;
 - a `version` is missing, or a `kind` is not one of `tier-preset`, `settings`, `prices`,
   `check-rules`, `rule`, `fact`, `action`, `mcp-tool`, `event-sink`,
-  `task-source`, `link`, `source`;
+  `task-source`, `link`, `skill-source`;
 - a permission is not one of `pr.read_meta`, `pr.read_files`, `pr.read_diff`, `pr.comment`,
   `pr.label`, `task.note`, `remote.action` or `net:<host>` (one exact host, no wildcard, no
   port);
 - a remote kind (`fact`, `action`, `mcp-tool`, `event-sink`, `task-source`) has no `source`,
   or its `source` is not `https` on port 443, or its host is not one of its `net:`
   permissions, or it is a literal address that is not public;
-- a `link` has no `https` source.
+- a `link` has no `https` source;
+- a `skill-source` has no `repo` (`owner/repo`), its `rev` is not a full 40-character commit
+  SHA, its `path` leaves the repository, or its `mode` is not `auto`, `serve` or `install`.
 
 Other fields (`set`, `when`, `action`, `events`, `needs`, …) are kept with the entry as
 written and count toward the checksum.
@@ -150,6 +152,29 @@ default = "high"
 ```
 
 Use Skills sources for shared instructions. The registry rejects the `instructions` kind.
+
+## Skill sources
+
+A `skill-source` entry points at a skills or plugin repository at one commit:
+
+```toml
+[[extension]]
+name = "acme.review-skills"
+version = "1"
+kind = "skill-source"
+repo = "acme/skills"
+rev = "<full 40-character commit SHA>"   # required: the commit served
+ref = "main"                             # optional, informational
+path = ""                                # optional subdirectory
+mode = "auto"                            # auto (default) | serve | install
+```
+
+Approving it for a project reads the repository at `rev` and subscribes that project to it
+with the `pin` policy: the same [agent context source](sources.md#sources-from-registries) as
+one added on the Agent context page, with the same install card when its contents need one.
+The checksum covers `rev`, so a new commit is a new version that needs a new approval. The
+entry's kill switch turns the source off for that project (and back on); so does a config
+file's `disable`. A config file can enable one only after it was approved in the Registry tab.
 
 ## Declarative rules
 

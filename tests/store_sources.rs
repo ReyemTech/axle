@@ -21,6 +21,7 @@ store_matrix!(
             audience: json!([]),
             live_commit: None,
             seen_commit: Some("abc123".into()),
+            origin: None,
             now,
         };
         let saved = store.put_source(&first).await.unwrap();
@@ -57,6 +58,7 @@ store_matrix!(
             audience: json!([]),
             live_commit: None,
             seen_commit: None,
+            origin: None,
             now,
         };
         store.put_source(&source).await.unwrap();
@@ -86,6 +88,7 @@ store_matrix!(builtin_approval_is_deduped_after_decision, |store: Arc<
             audience: json!([]),
             live_commit: None,
             seen_commit: None,
+            origin: None,
             now,
         })
         .await
@@ -199,6 +202,7 @@ store_matrix!(
             audience: json!([]),
             live_commit: None,
             seen_commit: None,
+            origin: None,
             now,
         };
         let source = store.put_source(&write).await.unwrap();

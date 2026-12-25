@@ -1979,6 +1979,7 @@ async fn source_update_cards_review_and_revert_from_needs_you() {
             audience: serde_json::json!([]),
             live_commit: None,
             seen_commit: Some(b.clone()),
+            origin: None,
             now: app.clock.now(),
         })
         .await

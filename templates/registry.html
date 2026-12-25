@@ -14,7 +14,7 @@
 {% if no_project %}<aside class="notice warning">Choose a project scope in the top bar to approve or manage extension switches.</aside>{% endif %}
 <section aria-label="Third-party registries">
 {% for r in rows %}<article class="engine-registry-source">
-<header><h2>{{ r.repo }}</h2><p><strong>untrusted · from {{ r.origin }}</strong> · {{ r.state }} · revision {{ r.commit }}</p>
+<header><h2>{{ r.repo }}</h2><p><strong>{{ r.trust }} · from {{ r.origin }}</strong> · {{ r.state }} · revision {{ r.commit }}</p>
 <form method="post" action="/ui/engine/registry/refresh">{% call ui::csrf(csrf) %}{% endcall %}<input type="hidden" name="id" value="{{ r.id }}"><button class="secondary" type="submit">Refresh</button></form>
 <form method="post" action="/ui/engine/registry/switch">{% call ui::csrf(csrf) %}{% endcall %}<input type="hidden" name="id" value="{{ r.id }}"><button class="secondary" type="submit">{% if r.state == "disabled" %}Enable registry{% else %}Disable registry{% endif %}</button></form>
 </header>
@@ -23,6 +23,7 @@
 <p>{{ e.description }}</p>
 <p>{{ e.kind }} · <code>{{ e.checksum }}</code></p>
 {% if e.kind == "check-rules" %}<p>Approval creates a task to propose these rules in a pull request for human review. Axle never installs them.</p>{% endif %}
+{% if let Some(line) = e.skill_source %}<p>Enabling subscribes this project to the skills repository {{ line }}, pinned (never updated), with the same install card as a source added on Agent context.</p>{% endif %}
 {% if e.kind == "prices" %}<p>Approval changes prices for new usage in this project. Stored costs stay unchanged until you run <code>axl usage reprice</code>.</p>{% endif %}
 {% if let Some(content) = e.content %}<details><summary>Review untrusted file</summary><pre>{{ content }}</pre></details>{% endif %}
 {% if let Some(error) = e.pack_error %}<p class="notice warning">{{ error }}</p>{% endif %}

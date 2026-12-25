@@ -29,60 +29,86 @@ const MAX_SOURCE_FILE_BYTES: usize = MAX_SKILL_BYTES + 32_768;
 const MAX_SOURCE_FILE_CONCURRENCY: usize = 8;
 /// Why a file a source lists was not read: a transient failure, unlike a cap.
 const READ_FAILED: &str = "file could not be read as bounded text";
+/// The default of `registry.official_repo`.
 pub const OFFICIAL_MARKETPLACE_REPO: &str = "ReyemTech/axle-plugins";
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BuiltInSource {
-    pub repo: &'static str,
-    pub reference: &'static str,
-    pub policy: Policy,
-    pub mode: Mode,
-}
-pub const BUILT_IN_SOURCES: [BuiltInSource; 1] = [BuiltInSource {
-    repo: OFFICIAL_MARKETPLACE_REPO,
-    reference: "main",
-    policy: Policy::Review,
-    mode: Mode::Auto,
-}];
+/// The update policy and mode the official marketplace is subscribed with.
+pub const OFFICIAL_POLICY: Policy = Policy::Review;
+pub const OFFICIAL_MODE: Mode = Mode::Auto;
 
-/// Subscribe built-in sources for the workspace after resolving each default branch to a
-/// commit. Repeated calls are idempotent because the store has one row per repository.
+/// The official marketplace's repository from the workspace settings; `None` when
+/// `registry.official` is off.
+pub async fn official_repo(store: &dyn Store) -> Option<String> {
+    crate::service::settings::effective_or_defaults(store, None)
+        .await
+        .official_marketplace()
+}
+
+/// [`AgentSource::origin`] of the subscription Axle makes to the official marketplace.
+pub const ORIGIN_OFFICIAL: &str = "official";
+
+/// Whether `repo` is the official marketplace (`official`, from [`official_repo`]).
+pub fn is_official(repo: &str, official: Option<&str>) -> bool {
+    official.is_some_and(|o| o.eq_ignore_ascii_case(repo))
+}
+
+/// Reconciles the official marketplace subscription with the workspace settings: subscribes
+/// `registry.official_repo` at its default branch's head when `registry.official` is on and
+/// it is not subscribed yet (marked [`ORIGIN_OFFICIAL`]), and removes a subscription so
+/// marked that is no longer the official one and was never approved (no live commit), so a
+/// marketplace nobody approved is never served as an ordinary source. Returns the official
+/// subscription, if any.
 pub async fn subscribe_builtins(
     store: &dyn Store,
     transport: &crate::delivery::engine::github::transport::Transport,
+    settings: &crate::settings::Effective,
     now: OffsetDateTime,
-) -> Result<Vec<AgentSource>, Box<dyn std::error::Error + Send + Sync>> {
-    let mut subscribed = Vec::with_capacity(BUILT_IN_SOURCES.len());
+) -> Result<Option<AgentSource>, Box<dyn std::error::Error + Send + Sync>> {
+    let official = settings.official_marketplace();
     let existing = store.list_sources().await?;
-    for builtin in BUILT_IN_SOURCES {
-        // Once subscribed, the poll (`updates`) moves its commit under its policy; a restart
-        // must not pin the branch head without review.
-        if let Some(source) = existing.iter().find(|s| s.repo == builtin.repo) {
-            subscribed.push(source.clone());
-            continue;
+    for s in &existing {
+        // By the stored marker, not the setting: a repo named official earlier and never
+        // approved goes, whatever the setting says now.
+        if s.origin.as_deref() == Some(ORIGIN_OFFICIAL)
+            && s.live_commit.is_none()
+            && !is_official(&s.repo, official.as_deref())
+        {
+            store.remove_source(s.id).await?;
         }
-        let repo = crate::delivery::links::RepoRef::parse(builtin.repo)
-            .ok_or_else(|| StoreError::Invalid("invalid built-in source repo".into()))?;
-        let revision =
-            crate::delivery::github::registry::resolve_ref(transport, &repo, builtin.reference)
-                .await
-                .map_err(|error| StoreError::Invalid(error.to_string()))?;
-        subscribed.push(
-            subscribe(
-                store,
-                builtin.repo,
-                "",
-                builtin.reference,
-                &revision,
-                builtin.policy,
-                builtin.mode,
-                serde_json::json!("all"),
-                serde_json::json!([]),
-                now,
-            )
-            .await?,
-        );
     }
-    Ok(subscribed)
+    let Some(official) = official else {
+        return Ok(None);
+    };
+    // Once subscribed, the poll (`updates`) moves its commit under its policy; a restart
+    // must not pin the branch head without review.
+    if let Some(source) = existing
+        .into_iter()
+        .find(|s| is_official(&s.repo, Some(&official)))
+    {
+        return Ok(Some(source));
+    }
+    let repo = crate::delivery::links::RepoRef::parse(&official)
+        .ok_or_else(|| StoreError::Invalid("invalid official marketplace repo".into()))?;
+    let reference = crate::delivery::github::registry::repo_info(transport, &repo)
+        .await?
+        .default_branch;
+    let revision =
+        crate::delivery::github::registry::resolve_ref(transport, &repo, &reference).await?;
+    Ok(Some(
+        subscribe(
+            store,
+            &official,
+            "",
+            &reference,
+            &revision,
+            OFFICIAL_POLICY,
+            OFFICIAL_MODE,
+            serde_json::json!("all"),
+            serde_json::json!([]),
+            Some(ORIGIN_OFFICIAL),
+            now,
+        )
+        .await?,
+    ))
 }
 const MAX_EXTERNAL_DEPTH: usize = 2;
 const MAX_EXTERNAL_REPOS: usize = 16;
@@ -163,6 +189,7 @@ pub async fn subscribe(
     mode: Mode,
     applies_to: serde_json::Value,
     audience: serde_json::Value,
+    origin: Option<&str>,
     now: OffsetDateTime,
 ) -> StoreResult<AgentSource> {
     if !valid_repo(repo)
@@ -215,6 +242,7 @@ pub async fn subscribe(
             audience,
             live_commit: None,
             seen_commit: Some(revision.into()),
+            origin: origin.map(str::to_owned),
             now,
         })
         .await
@@ -567,6 +595,21 @@ pub async fn request_install_approval(
         let (added, removed) = layout::inventory_changes(&old, &contents.inventory);
         serde_json::json!({"from": source.live_commit, "added": added, "removed": removed})
     });
+    let official = is_official(&source.repo, official_repo(store).await.as_deref());
+    let warning = if official {
+        format!(
+            "Official marketplace {}: approving enables it at the pinned commit {commit}, and \
+             plugins install from this marketplace at that commit. Axle does not execute \
+             plugin code.",
+            source.repo
+        )
+    } else {
+        format!(
+            "Untrusted · from {}: approving trusts this repository and its executable plugin \
+             parts for installation. Axle does not execute plugin code.",
+            source.repo
+        )
+    };
     store
         .create_pending_change(&PendingChangeWrite {
             id: Uuid::now_v7(),
@@ -576,7 +619,8 @@ pub async fn request_install_approval(
             to_value: Some(serde_json::json!({
                 "repo": &source.repo,
                 "commit": commit,
-                "warning": "Approving trusts this repository and its executable plugin parts for installation. Axle does not execute plugin code.",
+                "trust": if official { "official" } else { "untrusted" },
+                "warning": warning,
                 "skills": &contents.contents.skills,
                 "external": &contents.external,
                 "dropped": &contents.contents.dropped,
@@ -589,25 +633,140 @@ pub async fn request_install_approval(
         .await
 }
 
-/// Startup reconciliation for built-in marketplace sources: subscribe at a resolved revision,
-/// fetch that immutable snapshot, and queue one owner decision when it contains executable code.
+/// Reconciles the official marketplace (at startup and with each hourly poll): subscribes
+/// it as the settings say, and until its pinned commit is approved, queues one install card
+/// for that commit. The card lists the contents whatever they are: approving it is what
+/// starts serving the marketplace (nothing from it is enabled by default).
 pub async fn bootstrap_builtin_sources(
     store: &dyn Store,
     transport: &crate::delivery::engine::github::transport::Transport,
     now: OffsetDateTime,
 ) -> StoreResult<()> {
-    for source in subscribe_builtins(store, transport, now)
+    let settings = crate::service::settings::effective_or_defaults(store, None).await;
+    let Some(source) = subscribe_builtins(store, transport, &settings, now)
         .await
         .map_err(|error| StoreError::Invalid(error.to_string()))?
+    else {
+        return Ok(());
+    };
+    let subject = format!("{} @ {}", source.repo, source.revision);
+    // Approved (live), or already asked (open or decided): nothing to read.
+    if source.live_commit.is_some()
+        || store
+            .find_pending_change("source_install", &subject)
+            .await?
+            .is_some()
     {
-        let contents = fetch_source_layout(transport, &source)
-            .await
-            .map_err(|error| StoreError::Invalid(error.to_string()))?;
-        if wants_install(&source.mode, &contents) {
-            request_install_approval(store, &source, &source.revision, &contents, now).await?;
-        }
+        return Ok(());
     }
+    let contents = fetch_source_layout(transport, &source)
+        .await
+        .map_err(|error| StoreError::Invalid(error.to_string()))?;
+    request_install_approval(store, &source, &source.revision, &contents, now).await?;
     Ok(())
+}
+
+/// Decides an open `source_install` card. Approving the official marketplace's card also
+/// makes its commit live, which is what starts serving it; that is one click, and only while
+/// the source still serves the card's commit. `false`: the source moved and nothing was
+/// written. `NotFound`: the card is not open.
+pub async fn decide_install(
+    store: &dyn Store,
+    id: Uuid,
+    approve: bool,
+    actor: &str,
+    now: OffsetDateTime,
+) -> StoreResult<bool> {
+    let change = store
+        .open_pending_changes()
+        .await?
+        .into_iter()
+        .find(|c| c.id == id && c.kind == "source_install")
+        .ok_or(StoreError::NotFound("pending change"))?;
+    let mut apply = None;
+    if approve
+        && let Some((repo, commit)) = change.subject.split_once(" @ ")
+        && let Some(source) = find_source(store.list_sources().await?, repo)
+        && source.origin.as_deref() == Some(ORIGIN_OFFICIAL)
+    {
+        apply = Some(crate::store::SourceMove {
+            source_id: source.id,
+            expect: commit.into(),
+            revision: commit.into(),
+            policy: None,
+        });
+    }
+    let state = if approve { "approved" } else { "rejected" };
+    store
+        .decide_source_change(id, state, actor, now, apply.as_ref())
+        .await
+}
+
+/// Subscribes `project` to `repo` at exactly `commit` with the `pin` policy, as enabling a
+/// registry `skill-source` entry does, and queues the install decision its contents need,
+/// like an add on the Agent context page. The repository is read first, so a failed read
+/// subscribes nothing. A repository already subscribed at another commit or path is refused:
+/// its own subscription stays, as with a config-file source. So is one that follows its ref
+/// (not `pin`): it could move past the approved commit.
+#[allow(clippy::too_many_arguments)]
+pub async fn subscribe_pinned(
+    store: &dyn Store,
+    transport: &crate::delivery::engine::github::transport::Transport,
+    repo: &str,
+    path: &str,
+    reference: &str,
+    commit: &str,
+    mode: Mode,
+    project: Uuid,
+    now: OffsetDateTime,
+) -> StoreResult<AgentSource> {
+    let existing = find_source(store.list_sources().await?, repo);
+    if let Some(s) = &existing
+        && (s.revision != commit || s.path != path || s.policy != "pin")
+    {
+        return Err(StoreError::Invalid(format!(
+            "{} is already subscribed at {} with the {} policy; remove it on the Agent context page to subscribe pinned at this entry's commit",
+            s.repo,
+            &s.revision[..s.revision.len().min(12)],
+            s.policy
+        )));
+    }
+    let repo_ref = crate::delivery::links::RepoRef::parse(repo)
+        .ok_or_else(|| StoreError::Invalid("source repo is invalid".into()))?;
+    let mut seen = std::collections::BTreeSet::new();
+    let contents = fetch_layout_inner(
+        transport,
+        repo_ref,
+        path.into(),
+        commit.into(),
+        0,
+        true,
+        &mut seen,
+    )
+    .await
+    .map_err(|e| forge_error(repo, e))?;
+    let (repo, audience) = match existing {
+        Some(s) => (s.repo, s.audience),
+        None => (repo.to_owned(), serde_json::json!([])),
+    };
+    let source = subscribe(
+        store,
+        &repo,
+        path,
+        reference,
+        commit,
+        Policy::Pin,
+        mode,
+        serde_json::json!([project.to_string()]),
+        audience,
+        None,
+        now,
+    )
+    .await?;
+    if wants_install(&source.mode, &contents) {
+        request_install_approval(store, &source, commit, &contents, now).await?;
+    }
+    Ok(source)
 }
 
 /// A repository read at one commit and not saved: what `validate` answers and `add` stores.
@@ -720,6 +879,7 @@ async fn save_checked(
         mode,
         applies_to,
         audience,
+        None,
         now,
     )
     .await?;
@@ -1033,7 +1193,7 @@ fn safe_path(path: &str) -> bool {
             .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
-fn safe_source_path(path: &str) -> bool {
+pub(crate) fn safe_source_path(path: &str) -> bool {
     path.is_empty() || safe_path(path)
 }
 
@@ -1145,9 +1305,18 @@ mod tests {
 
     #[test]
     fn official_marketplace_is_a_builtin_review_subscription() {
-        assert_eq!(BUILT_IN_SOURCES[0].repo, "ReyemTech/axle-plugins");
-        assert_eq!(BUILT_IN_SOURCES[0].policy, Policy::Review);
-        assert_eq!(BUILT_IN_SOURCES[0].mode, Mode::Auto);
+        assert_eq!(OFFICIAL_MARKETPLACE_REPO, "ReyemTech/axle-plugins");
+        assert_eq!(OFFICIAL_POLICY, Policy::Review);
+        assert_eq!(OFFICIAL_MODE, Mode::Auto);
+        assert!(is_official(
+            "reyemtech/AXLE-plugins",
+            Some(OFFICIAL_MARKETPLACE_REPO)
+        ));
+        assert!(!is_official(
+            "acme/plugins",
+            Some(OFFICIAL_MARKETPLACE_REPO)
+        ));
+        assert!(!is_official(OFFICIAL_MARKETPLACE_REPO, None));
     }
 
     #[test]

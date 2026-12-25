@@ -734,6 +734,19 @@ impl AppState {
                                         _ = bootstrap_term.wait() => return,
                                         _ = tokio::time::sleep(crate::service::sources::updates::POLL_INTERVAL) => {}
                                     }
+                                    // A changed `registry.official` or
+                                    // `registry.official_repo` lands within the hour.
+                                    let reconcile = tokio::select! {
+                                        _ = bootstrap_term.wait() => return,
+                                        result = crate::service::sources::bootstrap_builtin_sources(
+                                            &*bootstrap_state.store,
+                                            forge.transport(),
+                                            bootstrap_state.clock.now(),
+                                        ) => result,
+                                    };
+                                    if let Err(error) = reconcile {
+                                        eprintln!("axl: official marketplace: {error}");
+                                    }
                                     tokio::select! {
                                         _ = bootstrap_term.wait() => return,
                                         _ = crate::service::sources::updates::poll_sources(

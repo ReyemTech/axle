@@ -369,17 +369,26 @@ async fn decide_source_install(
 ) -> UiResult<Response> {
     let id = uuid::Uuid::parse_str(&id)
         .map_err(|_| UiError::Invalid("invalid source approval id".into()))?;
-    let change = state
-        .store
-        .open_pending_changes()
-        .await?
-        .into_iter()
-        .find(|x| x.id == id && x.kind == "source_install")
-        .ok_or_else(|| UiError::Invalid("source approval is no longer open".into()))?;
-    state
-        .store
-        .decide_pending_change(change.id, decision, "owner", state.clock.now())
-        .await?;
+    let done = match crate::service::sources::decide_install(
+        &*state.store,
+        id,
+        decision == "approved",
+        "owner",
+        state.clock.now(),
+    )
+    .await
+    {
+        Ok(done) => done,
+        Err(crate::store::StoreError::NotFound(_)) => {
+            return Err(UiError::Invalid("source approval is no longer open".into()));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if !done {
+        return Err(UiError::Invalid(
+            "the source moved since this card was written; reload Needs you".into(),
+        ));
+    }
     let target = if back.starts_with("/ui/") {
         back
     } else {

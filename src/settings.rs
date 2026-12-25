@@ -336,7 +336,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 80] = [
+pub static KEYS: [KeySpec; 82] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -1394,6 +1394,32 @@ pub static KEYS: [KeySpec; 80] = [
         gated: true,
         from_file: true,
         default: || json!([]),
+    },
+    KeySpec {
+        key: "registry.official",
+        label: "Official marketplace",
+        help: "on: every workspace subscribes to the official marketplace (registry.official_repo) \
+               as an agent context source. Nothing from it is served or installed until you \
+               approve its pinned commit. off: it is not subscribed, and a subscription to it \
+               that was never approved is removed.",
+        kind: Kind::Choice(&["on", "off"]),
+        per_project: false,
+        enforced: true,
+        gated: true,
+        from_file: true,
+        default: || json!("on"),
+    },
+    KeySpec {
+        key: "registry.official_repo",
+        label: "Official marketplace repository",
+        help: "The GitHub repository (owner/repo) Axle treats as the official marketplace: \
+               its entries are labelled official, and the others untrusted.",
+        kind: Kind::Text { max: 140 },
+        per_project: false,
+        enforced: true,
+        gated: true,
+        from_file: true,
+        default: || json!(crate::service::sources::OFFICIAL_MARKETPLACE_REPO),
     },
 ];
 
@@ -2917,6 +2943,26 @@ impl Effective {
     /// `sources.trusted_owners`.
     pub fn sources_trusted_owners(&self) -> Vec<String> {
         serde_json::from_value(self.value("sources.trusted_owners")).unwrap_or_default()
+    }
+
+    /// The official marketplace's repository (`registry.official_repo`), or `None` when
+    /// `registry.official` is off or the repository is not `owner/repo`.
+    pub fn official_marketplace(&self) -> Option<String> {
+        if self.value("registry.official").as_str() == Some("off") {
+            return None;
+        }
+        let repo = self.value("registry.official_repo");
+        let repo = repo.as_str()?.trim();
+        // A GitHub owner and name: letters, digits, `-`, `_` and `.`, never `.` or `..`.
+        let part = |p: &str| {
+            !p.is_empty()
+                && p != "."
+                && p != ".."
+                && p.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        };
+        let (owner, name) = repo.split_once('/')?;
+        (part(owner) && part(name)).then(|| repo.to_owned())
     }
 
     /// `fleet.auto_dispatch`.
@@ -5226,11 +5272,28 @@ mod tests {
     /// the owner), never from a file, or applied as soon as it merges. Decide it on purpose
     /// and update `docs/configuration.md`.
     #[test]
+    fn the_official_marketplace_needs_a_valid_repo() {
+        let with = |repo: &str| {
+            let rows = [StoredSetting {
+                key: "registry.official_repo".into(),
+                value: json!(repo),
+                updated_at: OffsetDateTime::UNIX_EPOCH,
+                updated_by: "human".into(),
+            }];
+            Effective::resolve(&rows, None).official_marketplace()
+        };
+        assert_eq!(with("acme/market.v2").as_deref(), Some("acme/market.v2"));
+        for bad in ["../x", "acme/..", "acme", "acme/x/y", "acme/a b", "/x"] {
+            assert_eq!(with(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
     fn every_key_is_classified_for_files() {
         let gated = KEYS.iter().filter(|s| s.gated).count();
         let never = KEYS.iter().filter(|s| !s.from_file).count();
         let plain = KEYS.iter().filter(|s| s.from_file && !s.gated).count();
-        assert_eq!((gated, never, plain), (35, 8, 37));
+        assert_eq!((gated, never, plain), (37, 8, 37));
         assert!(KEYS.iter().all(|s| s.from_file || !s.gated));
         for key in [
             "delivery.auto_merge_paused",

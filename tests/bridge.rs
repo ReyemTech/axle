@@ -5201,6 +5201,7 @@ store_matrix!(bridge_forwards_the_skills_extension, |store: Arc<
             audience: serde_json::json!([]),
             live_commit: None,
             seen_commit: Some(commit.clone()),
+            origin: None,
             now: time::OffsetDateTime::now_utc(),
         })
         .await

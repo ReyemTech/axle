@@ -3340,6 +3340,15 @@ impl Store for PostgresStore {
     ) -> StoreResult<Option<ConfigSnapshot>> {
         PostgresStore::latest_config_snapshot(self, source_id, commit_sha).await
     }
+    async fn registry_entry_read(
+        &self,
+        source_id: uuid::Uuid,
+        name: &str,
+        version: &str,
+        checksum: &str,
+    ) -> StoreResult<Option<ConfigSnapshot>> {
+        PostgresStore::registry_entry_read(self, source_id, name, version, checksum).await
+    }
     async fn publish_registry_read(
         &self,
         read: &super::RegistryReadWrite,

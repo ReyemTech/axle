@@ -26,6 +26,8 @@ struct Repo {
 
 type Shared = Arc<Mutex<Repo>>;
 
+const SKILL_SOURCE_SKILL: &str = "---\nname: review\ndescription: Review code\n---\nReview.";
+
 /// A stub GitHub serving one repo's commit list and `axle-registry.toml`.
 async fn stub(repo: Shared) -> String {
     async fn commits(State(r): State<Shared>) -> Json<Value> {
@@ -33,8 +35,11 @@ async fn stub(repo: Shared) -> String {
     }
     async fn contents(State(r): State<Shared>, uri: axum::http::Uri) -> Json<Value> {
         let repo = r.lock().unwrap();
+        let skill = SKILL_SOURCE_SKILL.to_string();
         let m = if uri.path().ends_with("/axle-registry.toml") {
             &repo.manifest
+        } else if uri.path().ends_with("/SKILL.md") {
+            &skill
         } else {
             assert!(uri.path().ends_with("/packs/data.toml"));
             assert_eq!(uri.query().unwrap(), format!("ref={}", repo.commit));
@@ -47,8 +52,16 @@ async fn stub(repo: Shared) -> String {
             "content": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, m),
         }))
     }
+    // A skills repository: one skill, for `skill-source` entries.
+    async fn tree() -> Json<Value> {
+        Json(json!({"truncated": false, "tree": [{
+            "path": "skills/review/SKILL.md", "type": "blob", "sha": "b1",
+            "size": SKILL_SOURCE_SKILL.len(),
+        }]}))
+    }
     let app = Router::new()
         .route("/repos/{o}/{r}/commits", get(commits))
+        .route("/repos/{o}/{r}/git/trees/{sha}", get(tree))
         .route("/repos/{o}/{r}/contents/{*path}", get(contents))
         .with_state(repo);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1276,3 +1289,419 @@ fn event_sink_needs_known_events() {
     let other = parse_index(index("events = [\"task.changed\"]\n").as_bytes()).unwrap();
     assert_ne!(ok[0].checksum, other[0].checksum);
 }
+
+store_matrix!(
+    a_skill_source_entry_subscribes_its_project_at_the_pinned_commit,
+    |store: Arc<dyn Store>| async move {
+        let project_id = project(&*store, "skills").await.as_uuid();
+        let rev = sha('a');
+        let repo: Shared = Arc::new(Mutex::new(Repo {
+            commit: sha('e'),
+            manifest: format!(
+                r#"version = 1
+
+[[extension]]
+name = "acme.review-skills"
+version = "1"
+kind = "skill-source"
+repo = "acme/skills"
+rev = "{rev}"
+mode = "serve"
+"#
+            ),
+            file: String::new(),
+        }));
+        let svc = service(store.clone(), repo).await;
+        let registry = svc.add("acme/registry", "owner").await.unwrap();
+        let entry = registry.entries[0].clone();
+        assert_eq!(
+            entry.skill_source_line().as_deref(),
+            Some(format!("acme/skills @ {rev}").as_str())
+        );
+        // A subscription that follows its ref could move past the approved commit: refused.
+        store
+            .put_source(&axle::store::AgentSourceWrite {
+                id: uuid::Uuid::now_v7(),
+                repo: "acme/skills".into(),
+                path: String::new(),
+                reference: "main".into(),
+                revision: rev.clone(),
+                policy: "review".into(),
+                mode: "serve".into(),
+                applies_to: json!([]),
+                audience: json!([]),
+                live_commit: None,
+                seen_commit: None,
+                origin: None,
+                now: datetime!(2026-12-21 9:00 UTC),
+            })
+            .await
+            .unwrap();
+        let refused = svc
+            .approve(project_id, registry.id, &entry, "live", "owner")
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("review policy"), "{refused}");
+        assert!(
+            store
+                .extension_approvals(project_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let id = store.list_sources().await.unwrap()[0].id;
+        store.remove_source(id).await.unwrap();
+        svc.approve(project_id, registry.id, &entry, "live", "owner")
+            .await
+            .unwrap();
+        let sources = store.list_sources().await.unwrap();
+        assert_eq!(sources.len(), 1);
+        let s = &sources[0];
+        assert_eq!(s.repo, "acme/skills");
+        assert_eq!(s.revision, rev);
+        assert_eq!(s.policy, "pin");
+        assert_eq!(s.mode, "serve");
+        assert_eq!(s.applies_to, json!([project_id.to_string()]));
+        // The kill switch is the project's source switch.
+        let off = |store: Arc<dyn Store>| async move {
+            store
+                .source_disables(project_id)
+                .await
+                .unwrap()
+                .iter()
+                .any(|d| d.kind == "source" && d.target == "acme/skills")
+        };
+        svc.set_extension_state(
+            project_id,
+            registry.id,
+            &entry.name,
+            "1",
+            "disabled",
+            "owner",
+        )
+        .await
+        .unwrap();
+        assert!(off(store.clone()).await);
+        svc.set_extension_state(
+            project_id,
+            registry.id,
+            &entry.name,
+            "1",
+            "enabled",
+            "owner",
+        )
+        .await
+        .unwrap();
+        assert!(!off(store.clone()).await);
+    }
+);
+
+#[test]
+fn a_skill_source_needs_a_repo_and_a_full_commit() {
+    let index = |extra: &str| {
+        format!(
+            "version = 1\n[[extension]]\nname = \"acme.s\"\nversion = \"1\"\nkind = \"skill-source\"\n{extra}"
+        )
+    };
+    let rev = sha('a');
+    assert!(
+        axle::service::registry::parse_index(
+            index(&format!(
+                "repo = \"acme/skills\"\nrev = \"{rev}\"\npath = \"plugins/x\"\n"
+            ))
+            .as_bytes()
+        )
+        .is_ok()
+    );
+    for bad in [
+        format!("rev = \"{rev}\"\n"),
+        "repo = \"acme/skills\"\nrev = \"main\"\n".to_string(),
+        format!("repo = \"acme/skills\"\nrev = \"{rev}\"\nmode = \"run\"\n"),
+        format!("repo = \"acme/skills\"\nrev = \"{rev}\"\npath = \"../x\"\n"),
+    ] {
+        assert!(
+            axle::service::registry::parse_index(index(&bad).as_bytes()).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+fn skill_source_manifest(repo: &str, version: &str, rev: &str) -> String {
+    format!(
+        r#"version = 1
+
+[[extension]]
+name = "acme.review-skills"
+version = "{version}"
+kind = "skill-source"
+repo = "{repo}"
+rev = "{rev}"
+"#
+    )
+}
+
+async fn switched_off(store: &dyn Store, project_id: uuid::Uuid, repo: &str) -> bool {
+    store
+        .source_disables(project_id)
+        .await
+        .unwrap()
+        .iter()
+        .any(|d| d.kind == "source" && d.target == repo)
+}
+
+store_matrix!(
+    a_skill_source_kill_switch_finds_its_subscription_after_a_refresh,
+    |store: Arc<dyn Store>| async move {
+        let project_id = project(&*store, "skills").await.as_uuid();
+        let repo: Shared = Arc::new(Mutex::new(Repo {
+            commit: sha('e'),
+            manifest: skill_source_manifest("acme/skills", "1", &sha('a')),
+            file: String::new(),
+        }));
+        let svc = service(store.clone(), repo.clone()).await;
+        let registry = svc.add("acme/registry", "owner").await.unwrap();
+        let entry = registry.entries[0].clone();
+        svc.approve(project_id, registry.id, &entry, "live", "owner")
+            .await
+            .unwrap();
+        // A refresh drops the entry: the approval's kill switch still reaches the source.
+        {
+            let mut r = repo.lock().unwrap();
+            r.commit = sha('f');
+            r.manifest = "version = 1\n".into();
+        }
+        svc.refresh("acme/registry", "owner").await.unwrap();
+        svc.set_extension_state(
+            project_id,
+            registry.id,
+            &entry.name,
+            "1",
+            "disabled",
+            "owner",
+        )
+        .await
+        .unwrap();
+        assert!(switched_off(&*store, project_id, "acme/skills").await);
+    }
+);
+
+store_matrix!(
+    a_skill_source_kill_switch_uses_the_stored_spelling,
+    |store: Arc<dyn Store>| async move {
+        let project_id = project(&*store, "skills").await.as_uuid();
+        let rev = sha('a');
+        // Subscribed already, pinned at the entry's commit, spelled in lower case.
+        store
+            .put_source(&axle::store::AgentSourceWrite {
+                id: uuid::Uuid::now_v7(),
+                repo: "acme/skills".into(),
+                path: String::new(),
+                reference: "main".into(),
+                revision: rev.clone(),
+                policy: "pin".into(),
+                mode: "auto".into(),
+                applies_to: json!([]),
+                audience: json!([]),
+                live_commit: None,
+                seen_commit: None,
+                origin: None,
+                now: datetime!(2026-12-21 9:00 UTC),
+            })
+            .await
+            .unwrap();
+        let repo: Shared = Arc::new(Mutex::new(Repo {
+            commit: sha('e'),
+            manifest: skill_source_manifest("Acme/Skills", "1", &rev),
+            file: String::new(),
+        }));
+        let svc = service(store.clone(), repo).await;
+        let registry = svc.add("acme/registry", "owner").await.unwrap();
+        let entry = registry.entries[0].clone();
+        svc.approve(project_id, registry.id, &entry, "live", "owner")
+            .await
+            .unwrap();
+        svc.set_extension_state(
+            project_id,
+            registry.id,
+            &entry.name,
+            "1",
+            "disabled",
+            "owner",
+        )
+        .await
+        .unwrap();
+        assert!(switched_off(&*store, project_id, "acme/skills").await);
+        assert!(!switched_off(&*store, project_id, "Acme/Skills").await);
+    }
+);
+
+store_matrix!(
+    two_projects_entries_on_one_subscription_switch_off_separately,
+    |store: Arc<dyn Store>| async move {
+        let a = project(&*store, "skills-a").await.as_uuid();
+        let b = project(&*store, "skills-b").await.as_uuid();
+        let rev = sha('a');
+        let entry = |name: &str| {
+            format!(
+                "\n[[extension]]\nname = \"{name}\"\nversion = \"1\"\nkind = \"skill-source\"\nrepo = \"acme/skills\"\nrev = \"{rev}\"\n"
+            )
+        };
+        let repo: Shared = Arc::new(Mutex::new(Repo {
+            commit: sha('e'),
+            manifest: format!("version = 1\n{}{}", entry("acme.x"), entry("acme.y")),
+            file: String::new(),
+        }));
+        let svc = service(store.clone(), repo).await;
+        let registry = svc.add("acme/registry", "owner").await.unwrap();
+        let find = |name: &str| {
+            registry
+                .entries
+                .iter()
+                .find(|e| e.name == name)
+                .unwrap()
+                .clone()
+        };
+        let (x, y) = (find("acme.x"), find("acme.y"));
+        svc.approve(a, registry.id, &x, "live", "owner")
+            .await
+            .unwrap();
+        svc.approve(b, registry.id, &y, "live", "owner")
+            .await
+            .unwrap();
+        assert_eq!(store.list_sources().await.unwrap().len(), 1);
+        svc.set_extension_state(a, registry.id, "acme.x", "1", "disabled", "owner")
+            .await
+            .unwrap();
+        assert!(switched_off(&*store, a, "acme/skills").await);
+        assert!(!switched_off(&*store, b, "acme/skills").await);
+        svc.set_extension_state(b, registry.id, "acme.y", "1", "disabled", "owner")
+            .await
+            .unwrap();
+        assert!(switched_off(&*store, b, "acme/skills").await);
+    }
+);
+
+store_matrix!(
+    an_owner_pinned_subscription_keeps_no_origin_after_a_registry_approval,
+    |store: Arc<dyn Store>| async move {
+        let project_id = project(&*store, "skills").await.as_uuid();
+        let rev = sha('a');
+        store
+            .put_source(&axle::store::AgentSourceWrite {
+                id: uuid::Uuid::now_v7(),
+                repo: "acme/skills".into(),
+                path: String::new(),
+                reference: "main".into(),
+                revision: rev.clone(),
+                policy: "pin".into(),
+                mode: "auto".into(),
+                applies_to: json!([]),
+                audience: json!([]),
+                live_commit: None,
+                seen_commit: None,
+                origin: None,
+                now: datetime!(2026-12-21 9:00 UTC),
+            })
+            .await
+            .unwrap();
+        let repo: Shared = Arc::new(Mutex::new(Repo {
+            commit: sha('e'),
+            manifest: skill_source_manifest("acme/skills", "1", &rev),
+            file: String::new(),
+        }));
+        let svc = service(store.clone(), repo).await;
+        let registry = svc.add("acme/registry", "owner").await.unwrap();
+        svc.approve(
+            project_id,
+            registry.id,
+            &registry.entries[0],
+            "live",
+            "owner",
+        )
+        .await
+        .unwrap();
+        let sources = store.list_sources().await.unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].origin, None);
+        assert_eq!(sources[0].applies_to, json!([project_id.to_string()]));
+    }
+);
+
+store_matrix!(
+    a_skill_source_kill_switch_finds_an_entry_older_than_any_read_window,
+    |store: Arc<dyn Store>| async move {
+        let project_id = project(&*store, "skills").await.as_uuid();
+        let repo: Shared = Arc::new(Mutex::new(Repo {
+            commit: sha('e'),
+            manifest: skill_source_manifest("acme/skills", "1", &sha('a')),
+            file: String::new(),
+        }));
+        let svc = service(store.clone(), repo.clone()).await;
+        let registry = svc.add("acme/registry", "owner").await.unwrap();
+        let entry = registry.entries[0].clone();
+        svc.approve(project_id, registry.id, &entry, "live", "owner")
+            .await
+            .unwrap();
+        // More later reads without the entry than the registry's history window holds.
+        repo.lock().unwrap().manifest = "version = 1\n".into();
+        for i in 0..=axle::service::registry::HISTORY_READS {
+            repo.lock().unwrap().commit = format!("{i:040x}");
+            svc.refresh("acme/registry", "owner").await.unwrap();
+        }
+        svc.set_extension_state(
+            project_id,
+            registry.id,
+            &entry.name,
+            "1",
+            "disabled",
+            "owner",
+        )
+        .await
+        .unwrap();
+        assert!(switched_off(&*store, project_id, "acme/skills").await);
+    }
+);
+
+store_matrix!(
+    a_kill_switch_that_cannot_resolve_its_entry_fails_and_records_nothing,
+    |store: Arc<dyn Store>| async move {
+        let project_id = project(&*store, "skills").await.as_uuid();
+        let repo: Shared = Arc::new(Mutex::new(Repo {
+            commit: sha('e'),
+            manifest: "version = 1\n".into(),
+            file: String::new(),
+        }));
+        let svc = service(store.clone(), repo).await;
+        let registry = svc.add("acme/registry", "owner").await.unwrap();
+        // An approval of an entry no read of the registry holds.
+        store
+            .put_extension_approval(&axle::store::ExtensionApprovalWrite {
+                project_id,
+                registry_id: registry.id,
+                name: "acme.gone".into(),
+                version: "1".into(),
+                checksum: "sha256:0".into(),
+                permissions: json!([]),
+                mode: "live".into(),
+                state: "enabled".into(),
+                now: datetime!(2026-12-21 9:00 UTC),
+                clears_pin: true,
+            })
+            .await
+            .unwrap();
+        assert!(
+            svc.set_extension_state(
+                project_id,
+                registry.id,
+                "acme.gone",
+                "1",
+                "disabled",
+                "owner"
+            )
+            .await
+            .is_err()
+        );
+        let approvals = store.extension_approvals(project_id).await.unwrap();
+        assert_eq!(approvals[0].state, "enabled");
+    }
+);

@@ -15,6 +15,9 @@ pub struct AgentSourceWrite {
     pub audience: serde_json::Value,
     pub live_commit: Option<String>,
     pub seen_commit: Option<String>,
+    /// [`AgentSource::origin`], written only when the row is created: a re-subscribe never
+    /// changes a stored origin (nor gives an owner's own subscription one).
+    pub origin: Option<String>,
     pub now: OffsetDateTime,
 }
 
@@ -36,6 +39,10 @@ pub struct AgentSource {
     /// How many commits the ref was ahead of `behind_of` at the last add or refresh.
     pub behind_by: Option<i64>,
     pub behind_of: Option<String>,
+    /// `official` for the official marketplace subscription Axle's reconcile made; `None`
+    /// otherwise. It decides withholding and reconcile, and is set only when the row is
+    /// created.
+    pub origin: Option<String>,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
 }

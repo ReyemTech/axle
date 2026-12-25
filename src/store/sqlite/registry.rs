@@ -45,9 +45,9 @@ impl SqliteStore {
     pub(super) async fn put_source(&self, x: &AgentSourceWrite) -> StoreResult<AgentSource> {
         let mut tx = self.db.write().await?;
         let now = ts::enc(x.now);
-        let row = sqlx::query("INSERT INTO sources(scope_id,id,repo,path,ref,rev,policy,mode,applies_to,audience,live_commit,seen_commit,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14) ON CONFLICT(scope_id,repo) DO UPDATE SET path=excluded.path,ref=excluded.ref,rev=excluded.rev,policy=excluded.policy,mode=excluded.mode,applies_to=CASE WHEN sources.applies_to='\"all\"' OR excluded.applies_to='\"all\"' THEN '\"all\"' ELSE (SELECT json_group_array(value) FROM (SELECT value,MIN(ord) AS ord FROM (SELECT value,CAST(key AS INTEGER) AS ord FROM json_each(sources.applies_to) UNION ALL SELECT value,1000000+CAST(key AS INTEGER) AS ord FROM json_each(excluded.applies_to)) GROUP BY value ORDER BY ord)) END,audience=excluded.audience,seen_commit=excluded.seen_commit,updated_at=excluded.updated_at RETURNING id,created_at,applies_to,license,behind_by,behind_of")
+        let row = sqlx::query("INSERT INTO sources(scope_id,id,repo,path,ref,rev,policy,mode,applies_to,audience,live_commit,seen_commit,created_at,updated_at,origin) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15) ON CONFLICT(scope_id,repo) DO UPDATE SET path=excluded.path,ref=excluded.ref,rev=excluded.rev,policy=excluded.policy,mode=excluded.mode,applies_to=CASE WHEN sources.applies_to='\"all\"' OR excluded.applies_to='\"all\"' THEN '\"all\"' ELSE (SELECT json_group_array(value) FROM (SELECT value,MIN(ord) AS ord FROM (SELECT value,CAST(key AS INTEGER) AS ord FROM json_each(sources.applies_to) UNION ALL SELECT value,1000000+CAST(key AS INTEGER) AS ord FROM json_each(excluded.applies_to)) GROUP BY value ORDER BY ord)) END,audience=excluded.audience,seen_commit=excluded.seen_commit,updated_at=excluded.updated_at RETURNING id,created_at,applies_to,license,behind_by,behind_of,origin")
             .bind(self.db.scope()).bind(x.id.to_string()).bind(&x.repo).bind(&x.path).bind(&x.reference).bind(&x.revision).bind(&x.policy).bind(&x.mode)
-            .bind(x.applies_to.to_string()).bind(x.audience.to_string()).bind(&x.live_commit).bind(&x.seen_commit).bind(&now).bind(&now).fetch_one(&mut *tx).await?;
+            .bind(x.applies_to.to_string()).bind(x.audience.to_string()).bind(&x.live_commit).bind(&x.seen_commit).bind(&now).bind(&now).bind(&x.origin).fetch_one(&mut *tx).await?;
         tx.commit().await?;
         use sqlx::Row;
         Ok(AgentSource {
@@ -67,6 +67,7 @@ impl SqliteStore {
             license: row.try_get("license")?,
             behind_by: row.try_get("behind_by")?,
             behind_of: row.try_get("behind_of")?,
+            origin: row.try_get("origin")?,
             created_at: ts::dec(row.try_get("created_at")?)?,
             updated_at: x.now,
         })
@@ -74,7 +75,7 @@ impl SqliteStore {
     pub(super) async fn list_sources(&self) -> StoreResult<Vec<AgentSource>> {
         use sqlx::Row;
         let mut conn = self.db.read().await?;
-        let rows = sqlx::query("SELECT id,repo,path,ref,rev,policy,mode,applies_to,audience,live_commit,seen_commit,license,behind_by,behind_of,created_at,updated_at FROM sources WHERE scope_id=?1 ORDER BY repo").bind(self.db.scope()).fetch_all(&mut *conn).await?;
+        let rows = sqlx::query("SELECT id,repo,path,ref,rev,policy,mode,applies_to,audience,live_commit,seen_commit,license,behind_by,behind_of,origin,created_at,updated_at FROM sources WHERE scope_id=?1 ORDER BY repo").bind(self.db.scope()).fetch_all(&mut *conn).await?;
         rows.into_iter()
             .map(|r| {
                 Ok(AgentSource {
@@ -95,6 +96,7 @@ impl SqliteStore {
                     license: r.try_get("license")?,
                     behind_by: r.try_get("behind_by")?,
                     behind_of: r.try_get("behind_of")?,
+                    origin: r.try_get("origin")?,
                     created_at: ts::dec(&r.try_get::<String, _>("created_at")?)?,
                     updated_at: ts::dec(&r.try_get::<String, _>("updated_at")?)?,
                 })
@@ -615,6 +617,24 @@ impl SqliteStore {
             .bind(self.db.scope())
             .bind(source_id.to_string())
             .bind(commit_sha)
+            .fetch_optional(&mut *self.db.read().await?)
+            .await?
+            .map(|r| snapshot_of(&r))
+            .transpose()
+    }
+    pub(super) async fn registry_entry_read(
+        &self,
+        source_id: Uuid,
+        name: &str,
+        version: &str,
+        checksum: &str,
+    ) -> StoreResult<Option<ConfigSnapshot>> {
+        sqlx::query("SELECT id,project_id,source_id,commit_sha,path,blob_sha,parsed_json,errors,state,created_at FROM config_snapshots c WHERE scope_id = ?1 AND source_id = ?2 AND state = 'valid' AND EXISTS (SELECT 1 FROM json_each(c.parsed_json, '$.entries') e WHERE json_extract(e.value, '$.name') = ?3 AND json_extract(e.value, '$.version') = ?4 AND json_extract(e.value, '$.checksum') = ?5) ORDER BY created_at DESC, id DESC LIMIT 1")
+            .bind(self.db.scope())
+            .bind(source_id.to_string())
+            .bind(name)
+            .bind(version)
+            .bind(checksum)
             .fetch_optional(&mut *self.db.read().await?)
             .await?
             .map(|r| snapshot_of(&r))

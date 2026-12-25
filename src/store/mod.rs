@@ -3105,6 +3105,16 @@ pub trait Store: Send + Sync {
         source_id: uuid::Uuid,
         commit_sha: &str,
     ) -> StoreResult<Option<ConfigSnapshot>>;
+    /// The newest `valid` read of registry `source_id`, at any commit, whose entries hold one
+    /// with this `name`, `version` and `checksum`: where an approved entry is found after a
+    /// refresh changed or dropped it.
+    async fn registry_entry_read(
+        &self,
+        source_id: uuid::Uuid,
+        name: &str,
+        version: &str,
+        checksum: &str,
+    ) -> StoreResult<Option<ConfigSnapshot>>;
     /// Publishes one read of a registry index atomically (`RegistryReadWrite`).
     async fn publish_registry_read(
         &self,

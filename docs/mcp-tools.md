@@ -291,8 +291,9 @@ lock overrides.
 A session whose client declared the [MCP Skills extension](#the-mcp-skills-extension) gets
 those skills from its harness instead: `skills` and the `## Skills` list leave out every
 skill the extension serves it (the ones whose name it cannot carry stay).
-Sources in `install` mode, personal sources and the built-in official marketplace are not
-served here. A project turns a source or a skill off on its
+Sources in `install` mode, personal sources, and the
+[official marketplace](sources.md#the-official-marketplace) until its pinned commit is
+approved, are not served here. A project turns a source or a skill off on its
 [Agent context page](web-ui.md#settings); the next call sees it.
 
 `guardrails` says how to run the repository's [guardrails](guardrails.md): `command` is the

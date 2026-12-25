@@ -603,7 +603,10 @@ The **Registry** tab lists built-in rules, their descriptions, settings keys and
 configuration; each entry is marked **built-in** and shows whether the engine acts for it.
 `GET /v1/engine/rules` returns the same description and settings metadata with each rule.
 Below them, **Third-party registries** lists registry subscriptions. Entries are labelled
-**untrusted · from owner/repo**; **From** filters by registry origin. Choose a project scope
+**untrusted · from owner/repo** (**official · from owner/repo** for the official marketplace's
+repository, `registry.official_repo`); **From** filters by registry origin. A
+[`skill-source`](extensions.md#skill-sources) entry names the repository and commit approving
+it subscribes the project to. Choose a project scope
 before approving or switching an extension. The page spells out each permission in plain
 language. An update with unchanged permissions can be approved in one click; if permissions
 changed, the full list and added/removed permissions appear for review first. Registry and
@@ -2045,7 +2048,8 @@ token and calls the same service as [`axl sources`](cli.md#axl-sources).
 - **Needs you** shows each open source update (a review, an automatic update, or a repository
   that moved) with its reasons and every changed file's diff. **Approve** and **Reject** make
   the same decision as the card on the home page's Needs you, and return here.
-- **Sources** lists every source: where it applies, its mode and why it is or is not served,
+- **Sources** lists every source, labelled **official** (the official marketplace,
+  `registry.official_repo`) or **untrusted**: where it applies, its mode and why it is or is not served,
   the live commit, its policy and how many commits its ref is ahead of the live one, the
   licence GitHub reports, the parts its read dropped, and its state for the page's project.
   The licence and the count are read when the source is added or refreshed; between those,
@@ -2077,6 +2081,9 @@ or LSP server, binary, monitor, mod, agent, dependency plugin and npm package, w
 runs and a link to its file at that commit. A plugin that runs nothing says so. For an update,
 **Changes since** the live commit comes first, with the entries **Added** and **Removed**.
 Everything in the table is text from the plugin's repository, framed as information.
+The official marketplace's card names it and its pinned commit; **Approve install** there
+makes that commit live, which is what starts serving it (nothing from it is enabled before).
+Other repositories' cards say **Untrusted · from owner/repo**.
 
 `/ui/settings` holds your preferences. **Your defaults** apply everywhere; each
 project can override them for that project. Settings follows the bar's [project scope](#the-top-bar):
