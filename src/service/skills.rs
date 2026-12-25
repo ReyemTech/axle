@@ -405,19 +405,20 @@ pub async fn workspace_locks(store: &dyn Store) -> Result<Vec<String>, StoreErro
 
 /// The sources the applied config files subscribe to (the workspace repo's `axle.toml`, then
 /// `project`'s `.axle/config.toml`, each with its repo's own skills directory), and what the
-/// project's file turns off. Each is pinned at the commit its file names, as approved.
+/// project's file turns off. Each is pinned at the commit its file names, as approved. Only
+/// sources that apply to `project` are returned (with `None`, only workspace-wide ones).
 pub fn file_sources(
     live: &[ConfigSnapshot],
     project: Option<&Project>,
 ) -> (Vec<AgentSource>, Vec<SourceDisable>) {
     use crate::service::config_files::APPLIED;
     use crate::settings::ConfigFile;
-    let layer = |p: Option<uuid::Uuid>, file: ConfigFile| {
+    let file_at = |p: Option<uuid::Uuid>, file: ConfigFile| {
         live.iter()
             .find(|s| s.state == APPLIED && s.project_id == p && s.path == file.path())
     };
-    let workspace = layer(None, ConfigFile::Workspace);
-    let repo = project.and_then(|p| layer(Some(p.id.as_uuid()), ConfigFile::Repo));
+    let workspace = file_at(None, ConfigFile::Workspace);
+    let repo = project.and_then(|p| file_at(Some(p.id.as_uuid()), ConfigFile::Repo));
     let mut sources = Vec::new();
     for snap in workspace.into_iter().chain(repo) {
         let entries = snap
@@ -427,13 +428,7 @@ pub fn file_sources(
         for e in entries.into_iter().flatten() {
             let text = |k: &str| e[k].as_str().unwrap_or_default().to_string();
             let rev = text("rev");
-            if sources
-                .iter()
-                .any(|s: &AgentSource| s.repo.eq_ignore_ascii_case(&text("repo")))
-            {
-                continue;
-            }
-            sources.push(AgentSource {
+            let source = AgentSource {
                 id: uuid::Uuid::nil(),
                 repo: text("repo"),
                 path: text("path"),
@@ -451,7 +446,17 @@ pub fn file_sources(
                 behind_of: None,
                 created_at: snap.created_at,
                 updated_at: snap.created_at,
-            });
+            };
+            // Applicability first: a workspace entry for other projects must not shadow
+            // this project's own entry for the same repo.
+            if layer(&source, project).is_none()
+                || sources
+                    .iter()
+                    .any(|s: &AgentSource| s.repo.eq_ignore_ascii_case(&source.repo))
+            {
+                continue;
+            }
+            sources.push(source);
         }
     }
     let mut disables = Vec::new();

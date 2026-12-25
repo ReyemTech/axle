@@ -159,9 +159,30 @@ store_matrix!(
         push(s, None, "c1", &file, false, &Extras::default()).await;
         approve_all(s).await;
         let live = store.live_config_snapshots().await.unwrap();
-        let source = file_sources(&live, None).0.remove(0);
+        let source = file_sources(&live, Some(&site)).0.remove(0);
         assert_eq!(layer(&source, Some(&site)), Some("project"));
-        assert_eq!(layer(&source, Some(&other)), None);
+        assert!(file_sources(&live, Some(&other)).0.is_empty());
+        assert!(file_sources(&live, None).0.is_empty());
+    }
+);
+
+store_matrix!(
+    a_workspace_source_for_another_project_does_not_shadow_a_repo_source,
+    |store: Arc<dyn Store>| async move {
+        let s = store.as_ref();
+        let (site, other) = (project(s).await, project(s).await);
+        let ws = format!(
+            "version = 1\n[[sources]]\nrepo = \"a/b\"\nrev = \"{REV}\"\napplies_to = [\"{}\"]\n",
+            site.key
+        );
+        push(s, None, "c1", &ws, false, &Extras::default()).await;
+        let repo = format!("version = 1\n[[sources]]\nrepo = \"a/b\"\nrev = \"{REV}\"\n");
+        push(s, Some(other.id), "r1", &repo, false, &Extras::default()).await;
+        approve_all(s).await;
+        let live = store.live_config_snapshots().await.unwrap();
+        let sources = file_sources(&live, Some(&other)).0;
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].applies_to, json!([other.id.to_string()]));
     }
 );
 
