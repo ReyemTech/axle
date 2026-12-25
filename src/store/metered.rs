@@ -4779,6 +4779,42 @@ impl Store for MeteredStore {
         )
         .await
     }
+    async fn queue_project_config_sync(
+        &self,
+        project: ProjectId,
+        commit: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        self.timed(
+            "queue_project_config_sync",
+            self.inner.queue_project_config_sync(project, commit, now),
+        )
+        .await
+    }
+    async fn claim_project_config_syncs(
+        &self,
+        projects: &[ProjectId],
+        limit: u32,
+        until: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<QueuedEffect>> {
+        self.timed(
+            "claim_project_config_syncs",
+            self.inner
+                .claim_project_config_syncs(projects, limit, until, now),
+        )
+        .await
+    }
+    async fn finish_project_config_sync(
+        &self,
+        finish: &ProjectConfigSyncFinish,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "finish_project_config_sync",
+            self.inner.finish_project_config_sync(finish),
+        )
+        .await
+    }
     async fn record_source_poll(&self, poll: &SourcePollWrite) -> StoreResult<bool> {
         self.timed("record_source_poll", self.inner.record_source_poll(poll))
             .await

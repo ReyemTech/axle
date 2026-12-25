@@ -53,6 +53,9 @@ pub struct Extras {
     /// The repo's own skills directory (`skills/` in the workspace repo, `.axle/skills/` in
     /// a project's): served as a source of that repo, changes gated like `[[sources]]`.
     pub skills: Option<RepoSkills>,
+    /// Why what was read beside the file refuses it whole (a project sync's non-UTF-8 file or
+    /// oversized skills directory), so the refusal is stored like a parse error's.
+    pub refusals: Vec<String>,
 }
 
 /// A repo's own skills directory at the synced commit.
@@ -200,6 +203,9 @@ async fn attempt(
         }
         if let Some(k) = &extras.skills {
             bytes.push_str(&format!("{}\0{}\0{}\0", k.repo, k.path, k.digest));
+        }
+        for r in &extras.refusals {
+            bytes.push_str(&format!("refused\0{r}\0"));
         }
         crate::service::registry::sha256_hex(bytes.as_bytes())
     };
@@ -607,6 +613,9 @@ fn with_extras(
     extras: &Extras,
 ) -> Result<ParsedConfig, Vec<String>> {
     const KEY: &str = "agent.instructions";
+    if !extras.refusals.is_empty() {
+        return Err(extras.refusals.clone());
+    }
     if let Some(text) = &extras.instructions
         && project.is_none()
     {

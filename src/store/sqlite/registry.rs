@@ -201,13 +201,19 @@ impl SqliteStore {
         let mut tx = self.db.write().await?;
         // BEGIN IMMEDIATE holds the one write lock, so a re-bind cannot land before commit.
         if let Some(token) = fence {
-            let held: Option<i64> = sqlx::query_scalar(
-                "SELECT 1 FROM config_bindings WHERE scope_id = ?1 AND sync_lease = ?2",
-            )
-            .bind(self.db.scope())
-            .bind(token)
-            .fetch_optional(&mut *tx)
-            .await?;
+            // A project's file is fenced by its sync row's lease, the workspace's by the binding's.
+            let held: Option<i64> = match x.project_id {
+                Some(p) => sqlx::query_scalar("SELECT 1 FROM effects_queue WHERE scope_id = ?1 AND kind = ?2 AND effect_key = ?3 AND lease_token = ?4 AND state = 'leased'")
+                    .bind(self.db.scope()).bind(PROJECT_CONFIG_SYNC).bind(p.to_string()).bind(token)
+                    .fetch_optional(&mut *tx).await?,
+                None => sqlx::query_scalar(
+                    "SELECT 1 FROM config_bindings WHERE scope_id = ?1 AND sync_lease = ?2",
+                )
+                .bind(self.db.scope())
+                .bind(token)
+                .fetch_optional(&mut *tx)
+                .await?,
+            };
             if held.is_none() {
                 return Err(StoreError::NotFound(LEASE_LOST));
             }

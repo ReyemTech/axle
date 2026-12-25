@@ -110,7 +110,8 @@ applies_to = "all"                       # or a list of project keys or ids
   disable_skills = ["critique"]        # skills, by name
   ```
 
-  The server reads these once project repo files are synced, which is not built yet.
+  The server reads these from the project's repo on a push to its default branch and hourly
+  (see [A project's own repo](configuration.md#a-projects-own-repo)).
 
 Every change to sources from a file waits on **Needs you** as a config change, even from a
 workspace repo that trusts merges: adding, removing or moving a source (a new `rev`, or a

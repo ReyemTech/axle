@@ -128,6 +128,26 @@ pub struct PendingChange {
 /// config sync's lease, no longer holds: the sync lost the binding and writes nothing.
 pub const LEASE_LOST: &str = "config sync lease";
 
+/// The effects-queue kind of a project's `.axle/config.toml` sync: one row per project
+/// (`effect_key` its id), `payload_ref` a pushed commit no sync has read yet (empty: none).
+pub const PROJECT_CONFIG_SYNC: &str = "project_config_sync";
+
+/// How a project's config sync ended (`Store::finish_project_config_sync`).
+#[derive(Debug, Clone)]
+pub struct ProjectConfigSyncFinish {
+    /// The claimed row and its lease token.
+    pub id: Uuid,
+    pub token: Uuid,
+    /// The `payload_ref` the claim saw: cleared only while it is still that, so a push that
+    /// lands during the sync is read next.
+    pub seen: String,
+    /// The read failed: `next` is a retry (after the attempts run out, the row is dead).
+    pub failed: bool,
+    /// When to read again (unless a newer push asks for now).
+    pub next: OffsetDateTime,
+    pub now: OffsetDateTime,
+}
+
 /// The scope's workspace config repo as the owner binds it (`axl config bind`).
 #[derive(Debug, Clone)]
 pub struct ConfigBindingWrite {

@@ -459,7 +459,32 @@ again with another repository or branch starts its sync afresh.
   and a `skills/` directory are read at the same commit, and `axle.toml` may declare
   `[[sources]]` and `source:` locks. Each change waits for you, even when the binding trusts
   merges. See [Sources from config files](sources.md#sources-from-config-files).
-- Unbinding, and syncing a project's `.axle/config.toml` from its repo, are not built yet.
+- Unbinding is not built yet.
+
+#### A project's own repo
+
+Each project whose key is a GitHub repository (`github.com/<owner>/<name>`) has its
+`.axle/config.toml` read from that repository's default branch, with the GitHub App token the
+workspace sync uses. No binding is needed: the project key names the repo.
+
+- **Sync.** A `push` webhook for the repo's default branch queues a read of every project in
+  that repo, and the same background job reads its head within 30 seconds. Every hour (on
+  the engine's reconcile interval while webhooks are unhealthy) each project is read again.
+  One sync runs at a time per project, and its write is fenced by its lease.
+- **What is read.** `.axle/config.toml`, the presets under `.axle/presets/` and the skills
+  under `.axle/skills/`, at the same commit. The checks, the approval gates (gated keys,
+  `[[sources]]`, `[context]` disables) and the workspace's `lock` are the same as for
+  `axle.toml`; a repo file's gated keys never apply without you.
+- **A missing file** means the project has no file config: the layer is replaced by an empty
+  file, so its values clear (a gated value through a pending change, like any edit). A project
+  that never had a file stores nothing.
+- **A file that fails a check** is refused whole and the last good one stays; Settings lists it
+  under **Config files** with its reasons and commit.
+- A repo the server cannot see (no App installation on it) is skipped quietly. Another forge
+  error is retried with the effects queue's backoff (kind `project_config_sync`) and, after 10
+  attempts, shows under **Engine → Effects**.
+- A monorepo key (`github.com/acme/mono/web`) reads the repo-root `.axle/config.toml`, like
+  every other project in that repo.
 
 Before pushing a config change, run `axl config validate [path]` to check it against the
 server's registered settings and project-specific references. The default path is

@@ -185,8 +185,13 @@ impl PostgresStore {
         let mut tx = self.db.write().await?;
         // The binding row stays locked until commit, so a re-bind waits for this write.
         if let Some(token) = fence {
-            let held: Option<i32> = sqlx::query_scalar("SELECT 1 FROM config_bindings WHERE scope_id = axl_current_scope() AND sync_lease = $1 FOR UPDATE")
-                .bind(token).fetch_optional(&mut *tx).await?;
+            // A project's file is fenced by its sync row's lease, the workspace's by the binding's.
+            let held: Option<i32> = match x.project_id {
+                Some(p) => sqlx::query_scalar("SELECT 1 FROM effects_queue WHERE scope_id = axl_current_scope() AND kind = $1 AND effect_key = $2 AND lease_token::text = $3 AND state = 'leased' FOR UPDATE")
+                    .bind(PROJECT_CONFIG_SYNC).bind(p.to_string()).bind(token).fetch_optional(&mut *tx).await?,
+                None => sqlx::query_scalar("SELECT 1 FROM config_bindings WHERE scope_id = axl_current_scope() AND sync_lease = $1 FOR UPDATE")
+                    .bind(token).fetch_optional(&mut *tx).await?,
+            };
             if held.is_none() {
                 return Err(StoreError::NotFound(LEASE_LOST));
             }
