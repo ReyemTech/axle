@@ -2909,7 +2909,7 @@ pub async fn decide_pending(
             // A rejection changes no value, but the event still refreshes Needs you's counts.
             let layer = project.map_or(SettingScope::User, SettingScope::Project);
             state.bus.emit(Event::settings_changed(layer, key)).await;
-            let anchor = if c.kind == "lock" {
+            let anchor = if matches!(c.kind.as_str(), "lock" | "sources" | "context") {
                 "config-files".to_string()
             } else {
                 format!("setting-{key}")

@@ -82,6 +82,21 @@ async fn stub(repo: Shared) -> String {
         if key.1.starts_with(".axle/presets/") && key.1.ends_with(".toml") {
             r.preset_reads += 1;
         }
+        // A directory (`skills`): its immediate children, as the contents API lists them.
+        let dir = format!("{}/", key.1);
+        let children: Vec<Value> = r
+            .files
+            .iter()
+            .filter(|((c, p), _)| c == &key.0 && p.starts_with(&dir))
+            .map(|((_, p), text)| {
+                let rest = &p[dir.len()..];
+                let (name, kind) = rest.split_once('/').map_or((rest, "file"), |(n, _)| (n, "dir"));
+                json!({ "path": format!("{dir}{name}"), "type": kind, "sha": format!("{:x}", text.len()), "size": 0 })
+            })
+            .collect();
+        if !r.files.contains_key(&key) && !children.is_empty() {
+            return Json(children).into_response();
+        }
         match r.files.get(&key) {
             Some(text) => Json(json!({
                 // The blob SHA follows the content, as git's does.
@@ -743,3 +758,53 @@ store_matrix!(a_lost_lease_fences_the_snapshot_write, |store: Arc<
     assert_eq!(live.len(), 1);
     assert_eq!(live[0].commit_sha, sha('b'));
 });
+
+store_matrix!(
+    instructions_and_skills_from_the_workspace_repo_wait_for_review,
+    |store: Arc<dyn Store>| async move {
+        let repo: Shared = Arc::default();
+        push(&repo, &sha('a'), "version = 1\n", None);
+        {
+            let mut r = repo.lock().unwrap();
+            r.files.insert(
+                (sha('a'), "instructions.md".into()),
+                "Run the tests.".into(),
+            );
+            r.files.insert(
+                (sha('a'), "skills/review/SKILL.md".into()),
+                "---\nname: review\n---\nReview.".into(),
+            );
+        }
+        let clock = Arc::new(TestClock::new(NOW));
+        let svc = service_with_clock(store.clone(), repo.clone(), clock).await;
+        store
+            .put_config_binding(&ConfigBindingWrite {
+                repo_id: 7,
+                repo: "acme/workspace".into(),
+                branch: "main".into(),
+                trust_merges: false,
+                now: NOW,
+            })
+            .await
+            .unwrap();
+        let out = svc.sync().await.unwrap();
+        assert_eq!((out.outcome, out.pending), ("applied", 2), "{out:?}");
+        let mut kinds: Vec<_> = store
+            .open_pending_changes()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.subject)
+            .collect();
+        kinds.sort();
+        assert_eq!(kinds, ["workspace/agent.instructions", "workspace/sources"]);
+        let sources = store.open_pending_changes().await.unwrap();
+        let sources = sources.iter().find(|c| c.kind == "sources").unwrap();
+        let to = sources.to_value.as_ref().unwrap();
+        assert_eq!(to[0]["repo"], "acme/workspace");
+        assert_eq!(to[0]["path"], "skills");
+        assert_eq!(to[0]["rev"], sha('a'));
+        // The same head again is a no-op.
+        assert_eq!(svc.sync().await.unwrap().outcome, "unchanged");
+    }
+);

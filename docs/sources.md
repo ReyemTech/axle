@@ -58,3 +58,47 @@ On a fresh start, the Claude Code SessionStart hook reports the installed plugin
 records the expected ones in `plugin_installs`: whether each is installed, its install scope,
 version and `gitCommitSha`. A `user`-scope install has no project (it covers every project on
 the machine). See [`POST /v1/plugin-installs`](http-api.md#post-v1plugin-installs).
+
+## Sources from config files
+
+The workspace repo can declare agent context too, read with its `axle.toml` at the bound
+branch's head (see [The workspace config repo](configuration.md#the-workspace-config-repo)):
+
+```toml
+# axle.toml
+version = 1
+lock = ["source:obra/superpowers"]
+
+[[sources]]
+repo = "obra/superpowers"
+rev = "<full 40-character commit SHA>"   # required: the commit served
+ref = "main"                             # optional, informational
+path = ""                                # optional subdirectory
+mode = "auto"                            # auto | serve | install
+applies_to = "all"                       # or a list of project keys or ids
+```
+
+- **`instructions.md`** at the repo root becomes `agent.instructions` (setting it in
+  `axle.toml` too refuses the commit).
+- **`skills/`** at the repo root is served to every project as a source of the workspace repo
+  itself, at the commit its directory last changed in.
+- A project's `.axle/config.toml` may list `[[sources]]` the same way, without `applies_to`
+  (refused there: they apply to that project only), its own skills in `.axle/skills/<name>/`,
+  and what it turns off:
+
+  ```toml
+  [context]
+  disable = ["pbakaus/impeccable"]     # sources
+  disable_skills = ["critique"]        # skills, by name
+  ```
+
+  The server reads these once project repo files are synced, which is not built yet.
+
+Every change to sources from a file waits on **Needs you** as a config change, even from a
+workspace repo that trusts merges: adding, removing or moving a source (a new `rev`, or a
+changed skills directory), and a disable. Until you approve, the approved list keeps serving.
+A changed `instructions.md` waits like any `agent.instructions` change (at once only when the
+binding trusts merges). A file source is pinned at its `rev`; a repo added with `axl sources` keeps its own
+subscription when a file names the same repo. Sources from files are served to sessions
+(`whoami`, `skill_get`); the Agent context page and `axl sources list` show only sources added
+there.

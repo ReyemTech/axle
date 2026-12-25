@@ -455,6 +455,10 @@ again with another repository or branch starts its sync afresh.
   The shared effects queue retries after 5 seconds, doubling to 30 minutes, and stops after
   10 attempts. A newer push resets the budget and is tried immediately. An exhausted sync is
   visible under **Engine → Effects** for an owner retry.
+- **Agent context.** Beside `axle.toml`, `instructions.md` (the `agent.instructions` text)
+  and a `skills/` directory are read at the same commit, and `axle.toml` may declare
+  `[[sources]]` and `source:` locks. Each change waits for you, even when the binding trusts
+  merges. See [Sources from config files](sources.md#sources-from-config-files).
 - Unbinding, and syncing a project's `.axle/config.toml` from its repo, are not built yet.
 
 Before pushing a config change, run `axl config validate [path]` to check it against the

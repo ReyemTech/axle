@@ -3231,6 +3231,10 @@ pub struct ParsedConfig {
     pub local_rules: Vec<Value>,
     /// Repo-local tier-two risk presets from `.axle/presets/<name>.toml`.
     pub local_presets: Map<String, Value>,
+    /// Agent context sources this file subscribes to (`[[sources]]`), as stored.
+    pub sources: Vec<Value>,
+    /// A repo file's `[context]`: the sources and skills it turns off for its project.
+    pub context: Value,
 }
 
 /// Parses the repo-local risk presets from a synced commit. Names are file stems; only the
@@ -3460,7 +3464,8 @@ pub fn parse_config(file: ConfigFile, text: &str) -> Result<ParsedConfig, Vec<St
                 }
                 None => errors.push("extensions must be a table".into()),
             },
-            ("sources", _) => {}
+            ("sources", _) => out.sources = source_list(file, v, &mut errors),
+            ("context", ConfigFile::Repo) => out.context = context_table(v, &mut errors),
             ("extension", ConfigFile::Repo) => out.local_rules = local_rules(v, &mut errors),
             (other, _) => errors.push(format!("{} may not hold {other:?}", file.path())),
         }
@@ -3471,6 +3476,174 @@ pub fn parse_config(file: ConfigFile, text: &str) -> Result<ParsedConfig, Vec<St
     } else {
         Err(errors)
     }
+}
+
+/// Whether `repo` is `owner/name` with GitHub's characters in each part.
+fn valid_repo_name(repo: &str) -> bool {
+    repo.split_once('/').is_some_and(|(owner, name)| {
+        let segment_ok = |s: &str| {
+            !s.is_empty()
+                && s != "."
+                && s != ".."
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        };
+        segment_ok(owner) && segment_ok(name)
+    })
+}
+
+/// The most `[[sources]]` one file may declare.
+pub const MAX_FILE_SOURCES: usize = 50;
+
+/// `[[sources]]`: each pinned to a full commit `rev` (a moved ref is a file change, which the
+/// owner reviews). `applies_to` (`"all"`, the default, or project keys) is the workspace
+/// file's alone; a repo file's sources apply to its own project.
+fn source_list(file: ConfigFile, v: &toml::Value, errors: &mut Vec<String>) -> Vec<Value> {
+    let Some(items) = v.as_array() else {
+        errors.push("sources must be an array of tables ([[sources]])".into());
+        return vec![];
+    };
+    if items.len() > MAX_FILE_SOURCES {
+        errors.push(format!(
+            "a file declares at most {MAX_FILE_SOURCES} sources"
+        ));
+        return vec![];
+    }
+    let mut out: Vec<Value> = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let at = format!("sources entry {}", i + 1);
+        let Some(t) = item.as_table() else {
+            errors.push(format!("{at} must be a table"));
+            continue;
+        };
+        let before = errors.len();
+        let str_of = |k: &str| t.get(k).and_then(toml::Value::as_str);
+        if let Some(k) = t
+            .keys()
+            .find(|k| !["repo", "path", "ref", "rev", "mode", "applies_to"].contains(&k.as_str()))
+        {
+            errors.push(format!("{at}: unknown field {k:?}"));
+        }
+        let repo = str_of("repo").unwrap_or("");
+        if !valid_repo_name(repo) {
+            errors.push(format!("{at}: repo must be owner/repo"));
+        } else if out.iter().any(|s| {
+            s["repo"]
+                .as_str()
+                .is_some_and(|r| r.eq_ignore_ascii_case(repo))
+        }) {
+            errors.push(format!("{at}: {repo} is listed twice"));
+        }
+        if !str_of("rev").is_some_and(|r| r.len() == 40 && r.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            errors.push(format!("{at}: rev must be a full 40-character commit SHA"));
+        }
+        let path = str_of("path").unwrap_or("").trim_matches('/');
+        if t.get("path").is_some_and(|p| !p.is_str())
+            || (!path.is_empty()
+                && path
+                    .split('/')
+                    .any(|p| p.is_empty() || p == "." || p == ".."))
+        {
+            errors.push(format!("{at}: path must be a relative directory"));
+        }
+        if t.get("ref").is_some_and(|r| !r.is_str()) {
+            errors.push(format!("{at}: ref must be a string"));
+        }
+        let mode = str_of("mode").unwrap_or("auto");
+        if t.get("mode").is_some_and(|m| !m.is_str())
+            || !["auto", "serve", "install"].contains(&mode)
+        {
+            errors.push(format!("{at}: mode must be auto, serve or install"));
+        }
+        let applies_to = match (file, t.get("applies_to")) {
+            (ConfigFile::Repo, Some(_)) => {
+                errors.push(format!(
+                    "{at}: applies_to is set in the workspace repo's axle.toml only; a repo \
+                     file's sources apply to its own project"
+                ));
+                Value::Null
+            }
+            (ConfigFile::Repo, None) => Value::Null,
+            (ConfigFile::Workspace, None) => json!("all"),
+            (ConfigFile::Workspace, Some(toml::Value::String(s))) if s == "all" => json!("all"),
+            (ConfigFile::Workspace, Some(toml::Value::Array(a)))
+                if !a.is_empty()
+                    && a.iter()
+                        .all(|p| p.as_str().is_some_and(|p| !p.trim().is_empty())) =>
+            {
+                serde_json::to_value(a).unwrap_or(Value::Null)
+            }
+            (ConfigFile::Workspace, Some(_)) => {
+                errors.push(format!(
+                    "{at}: applies_to must be \"all\" or a list of projects"
+                ));
+                Value::Null
+            }
+        };
+        if errors.len() == before {
+            let mut entry = json!({
+                "repo": repo,
+                "path": path,
+                "ref": str_of("ref").unwrap_or(""),
+                "rev": str_of("rev").unwrap_or("").to_ascii_lowercase(),
+                "mode": mode,
+            });
+            if !applies_to.is_null() {
+                entry["applies_to"] = applies_to;
+            }
+            out.push(entry);
+        }
+    }
+    out
+}
+
+/// A repo file's `[context]`: `disable` (sources, `owner/repo`) and `disable_skills` (skill
+/// names) it turns off for its project.
+fn context_table(v: &toml::Value, errors: &mut Vec<String>) -> Value {
+    let Some(t) = v.as_table() else {
+        errors.push("context must be a table".into());
+        return Value::Null;
+    };
+    if t.keys()
+        .any(|k| !["disable", "disable_skills"].contains(&k.as_str()))
+    {
+        errors.push("context may contain only disable and disable_skills".into());
+    }
+    let skill_ok = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 64
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+    };
+    let mut out = json!({});
+    for (key, ok, what) in [
+        (
+            "disable",
+            &valid_repo_name as &dyn Fn(&str) -> bool,
+            "owner/repo sources",
+        ),
+        (
+            "disable_skills",
+            &skill_ok as &dyn Fn(&str) -> bool,
+            "skill names",
+        ),
+    ] {
+        let Some(list) = t.get(key) else { continue };
+        let names: Option<Vec<&str>> = list
+            .as_array()
+            .and_then(|a| a.iter().map(toml::Value::as_str).collect());
+        match names {
+            Some(names) if names.iter().all(|n| ok(n)) => {
+                let mut names: Vec<&str> = names;
+                names.sort_unstable();
+                names.dedup();
+                out[key] = json!(names);
+            }
+            _ => errors.push(format!("context.{key} must be a list of {what}")),
+        }
+    }
+    out
 }
 
 /// Checks `[extensions] live`: each name must be enabled and a `local.*` rule this file

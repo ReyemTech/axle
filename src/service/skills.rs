@@ -15,7 +15,7 @@ use crate::delivery::engine::github::GithubForge;
 use crate::domain::Project;
 use crate::service::sources::{BUILT_IN_SOURCES, Skill};
 use crate::shared::untrusted::{Source, Untrusted};
-use crate::store::{AgentSource, SourceDisable, Store, StoreError};
+use crate::store::{AgentSource, ConfigSnapshot, SourceDisable, Store, StoreError};
 
 /// The most skills one session is served.
 pub const MAX_SKILLS: usize = 50;
@@ -403,6 +403,76 @@ pub async fn workspace_locks(store: &dyn Store) -> Result<Vec<String>, StoreErro
         .unwrap_or_default())
 }
 
+/// The sources the applied config files subscribe to (the workspace repo's `axle.toml`, then
+/// `project`'s `.axle/config.toml`, each with its repo's own skills directory), and what the
+/// project's file turns off. Each is pinned at the commit its file names, as approved.
+pub fn file_sources(
+    live: &[ConfigSnapshot],
+    project: Option<&Project>,
+) -> (Vec<AgentSource>, Vec<SourceDisable>) {
+    use crate::service::config_files::APPLIED;
+    use crate::settings::ConfigFile;
+    let layer = |p: Option<uuid::Uuid>, file: ConfigFile| {
+        live.iter()
+            .find(|s| s.state == APPLIED && s.project_id == p && s.path == file.path())
+    };
+    let workspace = layer(None, ConfigFile::Workspace);
+    let repo = project.and_then(|p| layer(Some(p.id.as_uuid()), ConfigFile::Repo));
+    let mut sources = Vec::new();
+    for snap in workspace.into_iter().chain(repo) {
+        let entries = snap
+            .parsed_json
+            .as_ref()
+            .and_then(|p| p["sources"].as_array());
+        for e in entries.into_iter().flatten() {
+            let text = |k: &str| e[k].as_str().unwrap_or_default().to_string();
+            let rev = text("rev");
+            if sources
+                .iter()
+                .any(|s: &AgentSource| s.repo.eq_ignore_ascii_case(&text("repo")))
+            {
+                continue;
+            }
+            sources.push(AgentSource {
+                id: uuid::Uuid::nil(),
+                repo: text("repo"),
+                path: text("path"),
+                reference: text("ref"),
+                revision: rev.clone(),
+                // Pinned: the file names the commit, and a change to it is a file change.
+                policy: "pin".into(),
+                mode: text("mode"),
+                applies_to: e["applies_to"].clone(),
+                audience: serde_json::json!([]),
+                live_commit: Some(rev.clone()),
+                seen_commit: Some(rev),
+                created_at: snap.created_at,
+                updated_at: snap.created_at,
+            });
+        }
+    }
+    let mut disables = Vec::new();
+    if let (Some(p), Some(snap)) = (project, repo) {
+        let context = snap.parsed_json.as_ref().map(|j| &j["context"]);
+        for (key, kind) in [("disable", KIND_SOURCE), ("disable_skills", KIND_SKILL)] {
+            let names = context.and_then(|c| c[key].as_array());
+            for name in names
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+            {
+                disables.push(SourceDisable {
+                    project_id: p.id.as_uuid(),
+                    kind: kind.into(),
+                    target: name.into(),
+                    created_at: snap.created_at,
+                });
+            }
+        }
+    }
+    (sources, disables)
+}
+
 /// What a session in `project` is served now: reads the sources, the project's disables and
 /// the workspace's locks, and each source's skills from `cache` (`forge` builds the GitHub
 /// reader for a miss's background read). It never waits on GitHub.
@@ -412,15 +482,27 @@ pub async fn for_project(
     forge: impl Fn() -> Arc<GithubForge>,
     project: Option<&Project>,
 ) -> Result<SessionSkills, StoreError> {
-    let sources = store.list_sources().await?;
+    let live = store.live_config_snapshots().await?;
+    let (from_files, file_disables) = file_sources(&live, project);
+    let mut sources = store.list_sources().await?;
+    for s in from_files {
+        // One source per repo: one added in the UI or CLI keeps its subscription.
+        if !sources.iter().any(|x| x.repo.eq_ignore_ascii_case(&s.repo)) {
+            sources.push(s);
+        }
+    }
     if sources.is_empty() {
         return Ok(SessionSkills::default());
     }
-    let disables = match project {
+    let mut disables = match project {
         Some(p) => store.source_disables(p.id.as_uuid()).await?,
         None => vec![],
     };
-    let locks = workspace_locks(store).await?;
+    disables.extend(file_disables);
+    let locks = crate::service::config_files::file_layers(&live, None)
+        .workspace
+        .map(|w| w.lock)
+        .unwrap_or_default();
     let mut read = Vec::with_capacity(sources.len());
     for source in sources {
         let wanted = layer(&source, project).is_some()
