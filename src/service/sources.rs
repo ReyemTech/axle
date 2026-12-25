@@ -46,11 +46,6 @@ pub async fn official_repo(store: &dyn Store) -> Option<String> {
 /// [`AgentSource::origin`] of the subscription Axle makes to the official marketplace.
 pub const ORIGIN_OFFICIAL: &str = "official";
 
-/// [`AgentSource::origin`] of a subscription a registry `skill-source` entry made.
-pub fn registry_origin(registry_id: Uuid, name: &str) -> String {
-    format!("registry:{registry_id}:{name}")
-}
-
 /// Whether `repo` is the official marketplace (`official`, from [`official_repo`]).
 pub fn is_official(repo: &str, official: Option<&str>) -> bool {
     official.is_some_and(|o| o.eq_ignore_ascii_case(repo))
@@ -723,7 +718,6 @@ pub async fn subscribe_pinned(
     commit: &str,
     mode: Mode,
     project: Uuid,
-    origin: &str,
     now: OffsetDateTime,
 ) -> StoreResult<AgentSource> {
     let existing = find_source(store.list_sources().await?, repo);
@@ -765,7 +759,7 @@ pub async fn subscribe_pinned(
         mode,
         serde_json::json!([project.to_string()]),
         audience,
-        Some(origin),
+        None,
         now,
     )
     .await?;

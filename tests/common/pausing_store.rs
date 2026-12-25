@@ -3855,6 +3855,14 @@ impl Store for PausingStore {
         self.before("list_extension_registries").await;
         self.inner.list_extension_registries().await
     }
+    async fn config_snapshot_history(
+        &self,
+        source_id: uuid::Uuid,
+        limit: u32,
+    ) -> StoreResult<Vec<ConfigSnapshot>> {
+        self.before("config_snapshot_history").await;
+        self.inner.config_snapshot_history(source_id, limit).await
+    }
     async fn latest_config_snapshot(
         &self,
         source_id: uuid::Uuid,

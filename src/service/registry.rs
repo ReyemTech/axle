@@ -156,21 +156,50 @@ impl Entry {
     }
 }
 
-/// The repository (as the subscription stores it) that registry `registry_id`'s
-/// `skill-source` entry `name` subscribed, found by the subscription's origin: `None` when
-/// none is subscribed any more.
+/// The repository a project's approved `skill-source` entry subscribed: read from the approved
+/// entry itself, found by name, version and checksum among the registry's reads (so an entry a
+/// refresh changed or dropped still resolves), and spelled as the matching subscription
+/// stores it (case-insensitively; the entry's own spelling when none is subscribed). `None`:
+/// no read holds such a `skill-source` entry.
 pub async fn skill_source_repo(
     store: &dyn Store,
     registry_id: Uuid,
     name: &str,
+    version: &str,
+    checksum: &str,
 ) -> Result<Option<String>, StoreError> {
-    let origin = crate::service::sources::registry_origin(registry_id, name);
-    Ok(store
-        .list_sources()
+    let mut repo = None;
+    for snapshot in store
+        .config_snapshot_history(registry_id, HISTORY_READS)
         .await?
-        .into_iter()
-        .find(|s| s.origin.as_deref() == Some(origin.as_str()))
-        .map(|s| s.repo))
+    {
+        let Some(parsed) = snapshot
+            .parsed_json
+            .and_then(|v| serde_json::from_value::<Parsed>(v).ok())
+        else {
+            continue;
+        };
+        if let Some(e) = parsed.entries.iter().find(|e| {
+            e.kind == "skill-source"
+                && e.name == name
+                && e.version == version
+                && e.checksum == checksum
+        }) {
+            repo = Some(e.text("repo").to_owned());
+            break;
+        }
+    }
+    let Some(repo) = repo else {
+        return Ok(None);
+    };
+    Ok(Some(
+        store
+            .list_sources()
+            .await?
+            .into_iter()
+            .find(|s| s.repo.eq_ignore_ascii_case(&repo))
+            .map_or(repo, |s| s.repo),
+    ))
 }
 
 /// A registry as the routes and the CLI show it.
@@ -764,8 +793,7 @@ impl RegistryService {
             }
         }
         if entry.kind == "skill-source" {
-            self.subscribe_skill_source(project_id, registry_id, entry)
-                .await?;
+            self.subscribe_skill_source(project_id, entry).await?;
         }
         self.store
             .put_extension_approval(&ExtensionApprovalWrite {
@@ -826,13 +854,13 @@ impl RegistryService {
                 self.propose_rules(project_id.into(), &r, entry).await?;
             }
             if entry.kind == "skill-source" {
-                self.subscribe_skill_source(project_id, registry_id, entry)
-                    .await?;
+                self.subscribe_skill_source(project_id, entry).await?;
             }
-        } else if let Some(repo) = skill_source_repo(&*self.store, registry_id, name).await? {
+        } else if let Some(repo) =
+            skill_source_repo(&*self.store, registry_id, name, version, &old.checksum).await?
+        {
             // The kill switch turns the subscription off for this project, as the Agent
-            // context page's switch does. Found by the subscription's origin, so an entry a
-            // refresh changed or dropped is still switched off.
+            // context page's switch does, for the repo the approved entry names.
             self.store
                 .set_source_disable(
                     project_id,
@@ -880,7 +908,6 @@ impl RegistryService {
     async fn subscribe_skill_source(
         &self,
         project_id: Uuid,
-        registry_id: Uuid,
         entry: &Entry,
     ) -> Result<(), RegistryError> {
         use crate::service::sources::Mode;
@@ -899,7 +926,6 @@ impl RegistryService {
             entry.text("rev"),
             mode,
             project_id,
-            &crate::service::sources::registry_origin(registry_id, &entry.name),
             now,
         )
         .await?;

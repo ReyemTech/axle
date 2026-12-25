@@ -1534,3 +1534,95 @@ store_matrix!(
         assert!(!switched_off(&*store, project_id, "Acme/Skills").await);
     }
 );
+
+store_matrix!(
+    two_projects_entries_on_one_subscription_switch_off_separately,
+    |store: Arc<dyn Store>| async move {
+        let a = project(&*store, "skills-a").await.as_uuid();
+        let b = project(&*store, "skills-b").await.as_uuid();
+        let rev = sha('a');
+        let entry = |name: &str| {
+            format!(
+                "\n[[extension]]\nname = \"{name}\"\nversion = \"1\"\nkind = \"skill-source\"\nrepo = \"acme/skills\"\nrev = \"{rev}\"\n"
+            )
+        };
+        let repo: Shared = Arc::new(Mutex::new(Repo {
+            commit: sha('e'),
+            manifest: format!("version = 1\n{}{}", entry("acme.x"), entry("acme.y")),
+            file: String::new(),
+        }));
+        let svc = service(store.clone(), repo).await;
+        let registry = svc.add("acme/registry", "owner").await.unwrap();
+        let find = |name: &str| {
+            registry
+                .entries
+                .iter()
+                .find(|e| e.name == name)
+                .unwrap()
+                .clone()
+        };
+        let (x, y) = (find("acme.x"), find("acme.y"));
+        svc.approve(a, registry.id, &x, "live", "owner")
+            .await
+            .unwrap();
+        svc.approve(b, registry.id, &y, "live", "owner")
+            .await
+            .unwrap();
+        assert_eq!(store.list_sources().await.unwrap().len(), 1);
+        svc.set_extension_state(a, registry.id, "acme.x", "1", "disabled", "owner")
+            .await
+            .unwrap();
+        assert!(switched_off(&*store, a, "acme/skills").await);
+        assert!(!switched_off(&*store, b, "acme/skills").await);
+        svc.set_extension_state(b, registry.id, "acme.y", "1", "disabled", "owner")
+            .await
+            .unwrap();
+        assert!(switched_off(&*store, b, "acme/skills").await);
+    }
+);
+
+store_matrix!(
+    an_owner_pinned_subscription_keeps_no_origin_after_a_registry_approval,
+    |store: Arc<dyn Store>| async move {
+        let project_id = project(&*store, "skills").await.as_uuid();
+        let rev = sha('a');
+        store
+            .put_source(&axle::store::AgentSourceWrite {
+                id: uuid::Uuid::now_v7(),
+                repo: "acme/skills".into(),
+                path: String::new(),
+                reference: "main".into(),
+                revision: rev.clone(),
+                policy: "pin".into(),
+                mode: "auto".into(),
+                applies_to: json!([]),
+                audience: json!([]),
+                live_commit: None,
+                seen_commit: None,
+                origin: None,
+                now: datetime!(2026-12-21 9:00 UTC),
+            })
+            .await
+            .unwrap();
+        let repo: Shared = Arc::new(Mutex::new(Repo {
+            commit: sha('e'),
+            manifest: skill_source_manifest("acme/skills", "1", &rev),
+            file: String::new(),
+        }));
+        let svc = service(store.clone(), repo).await;
+        let registry = svc.add("acme/registry", "owner").await.unwrap();
+        svc.approve(
+            project_id,
+            registry.id,
+            &registry.entries[0],
+            "live",
+            "owner",
+        )
+        .await
+        .unwrap();
+        let sources = store.list_sources().await.unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].origin, None);
+        assert_eq!(sources[0].applies_to, json!([project_id.to_string()]));
+    }
+);

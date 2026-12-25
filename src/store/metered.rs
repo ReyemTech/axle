@@ -4682,6 +4682,17 @@ impl Store for MeteredStore {
         )
         .await
     }
+    async fn config_snapshot_history(
+        &self,
+        source_id: uuid::Uuid,
+        limit: u32,
+    ) -> StoreResult<Vec<ConfigSnapshot>> {
+        self.timed(
+            "config_snapshot_history",
+            self.inner.config_snapshot_history(source_id, limit),
+        )
+        .await
+    }
     async fn latest_config_snapshot(
         &self,
         source_id: uuid::Uuid,

@@ -979,12 +979,17 @@ async fn apply_extension_config_change_atomic(
     };
     // A skill source's switch is its project's source switch (as the Registry tab's kill
     // switch sets it), applied once the approvals are written. The repo comes from the
-    // subscription the entry made, so a refreshed or dropped entry is still switched.
+    // approved entry, so a refreshed or dropped entry is still switched.
     let mut switches = Vec::<(Uuid, String, bool)>::new();
     for a in &approval_writes {
-        if let Some(repo) =
-            crate::service::registry::skill_source_repo(&*state.store, a.registry_id, &a.name)
-                .await?
+        if let Some(repo) = crate::service::registry::skill_source_repo(
+            &*state.store,
+            a.registry_id,
+            &a.name,
+            &a.version,
+            &a.checksum,
+        )
+        .await?
         {
             switches.push((a.project_id, repo, a.state == "enabled"));
         }

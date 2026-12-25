@@ -3105,6 +3105,13 @@ pub trait Store: Send + Sync {
         source_id: uuid::Uuid,
         commit_sha: &str,
     ) -> StoreResult<Option<ConfigSnapshot>>;
+    /// The newest `limit` `valid` snapshots read for `source_id`, at any commit, newest first:
+    /// a registry's earlier reads, where an approved entry is found after a refresh dropped it.
+    async fn config_snapshot_history(
+        &self,
+        source_id: uuid::Uuid,
+        limit: u32,
+    ) -> StoreResult<Vec<ConfigSnapshot>>;
     /// Publishes one read of a registry index atomically (`RegistryReadWrite`).
     async fn publish_registry_read(
         &self,
