@@ -7,6 +7,97 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.3.6](https://github.com/ReyemTech/axle/compare/v0.3.5...v0.3.6) - 2026-12-25
+
+### Added
+
+- *(node)* recipe and Docker executors for axl node
+- *(skills)* official marketplace as a default source and registry skill-source entries
+- *(skills)* sync instructions, skills and sources from config repos
+- *(skills)* serve skills with the MCP Skills extension on /mcp and the bridge
+- *(cli)* axl sources disable and enable for one project
+- *(sources)* plugin contents card and installed plugin reports
+- *(ui)* skills, sources and pending source diffs on Agent context
+- *(mcp)* skill_get, the skill list in whoami and per-project source disables
+- *(sources)* poll sources for updates with review diffs and auto-update for trusted owners
+- *(sizing)* sort by priority before fit
+- *(api)* task size and capability profile on HTTP and MCP
+- *(cli)* axl sources add, list, refresh, remove, validate
+- *(config)* open pull requests from settings
+- add agent source subscriptions
+- *(serve)* configurable worker threads and pool min/idle
+- *(fleet)* auto dispatch through autonomy with FleetPolicy limits
+- gate delivery on expected PR count
+
+### Fixed
+
+- *(node)* identify a leftover create script by its start time, not its argv
+- *(node)* journal the create script's group and target, mark recipe runs finished only when reported
+- *(registry)* find an approved skill-source entry in any registry read
+- *(settings)* ignore a registry.official_repo that is not a GitHub owner/repo
+- *(registry)* resolve a skill-source kill switch from the approved entry
+- *(sources)* an unapproved source never goes live through an automatic update
+- *(skills)* refuse a skill-source over a subscription that follows its ref
+- apply applies_to before deduplicating config-file sources
+- *(skills)* fill the source fields main added for file sources
+- *(skills)* quote skill names in SKILL.md frontmatter
+- *(sources)* ask for installs on add and refresh by the source's mode
+- *(sources)* scope plugin install replacement to covered sources
+- *(ui)* drop a stale behind count once a poll sees another head
+- fence in-flight source polls on the policy they read
+- *(ui)* refuse an unknown policy on the source pin action
+- *(skills)* key cached source reads by their pinned-only mode
+- *(skills)* serve skills from the cache only, retry partial reads, refuse unpinned entries
+- *(sources)* hold updates when a source repo's history was rewritten or re-created
+- *(bridge)* record a reconcile notice as sent when it is delivered
+- *(sources)* guard every poll write on the served commit, poll apart from the bootstrap, review new skill names
+- *(sources)* refresh keeps review sources at their commit
+- *(config)* remove unused preview value
+- *(config)* remove unused preview input
+- *(config)* remove unused confirm value
+- *(config)* address settings PR CI findings
+- read open pending changes once for config and source install cards
+- clear clippy on agent sources
+- re-stamp the sources migration after main's latest
+- address agent source review findings
+- *(fleet)* read node slot quota readings; honour task eligibility in auto dispatch
+- *(store)* lock the task row before checking live runs in a reservation
+- *(fleet)* hold autonomous runs at claim on a node at the subscription limit
+- *(fleet)* refuse session reservations for run-held tasks and cap auto queue at node capacity
+- scope expected-prs edit guard subqueries by bound scope
+- register blocked_clean_note as a built-in rule and update fixtures
+- make blocked-clean review decisions fresh
+- only treat PR links as open pull requests
+- reject block with newly linked pull request
+- guard descendant waits on block updates
+- prevent blocking active task work
+- remove unused delivery lookup helper
+- build expected-prs on current main
+- reject late expected PR declarations
+- set expected PR count for registry tasks
+
+### Other
+
+- cargo fmt
+- Merge pull request #761 from ReyemTech/feat/axl-a9911a62-mcp-skills
+- Merge pull request #762 from ReyemTech/feat/axl-7909ef40-sources-disable-cli
+- Merge pull request #755 from ReyemTech/feat/axl-aea9b5b7-plugin-installs
+- share the installed-plugin report type with the hook
+- pin component-wise project folder match for plugin reports
+- count skill_get in the builder and whoami budgets
+- pin skill_get errors, escaped descriptions and the composite FK count
+- Merge pull request #753 from ReyemTech/feat/axl-45768252-source-updates
+- *(autonomy)* pick order puts priority before fit
+- *(config)* preserve valid inline setting
+- satisfy clippy 1.101 lints
+- Merge pull request #749 from ReyemTech/feat/axl-6d375b57-sources
+- Merge pull request #747 from ReyemTech/feat/axl-cb98501f-server-concurrency
+- Merge pull request #742 from ReyemTech/feat/axl-662d49b4-fleet-auto-dispatch
+- Merge pull request #740 from ReyemTech/feat/axl-6aaa8ce7-expected-prs
+- *(store)* drive pending inbox messages from the agent's cursors and tasks
+- *(store)* hot-path indexes and finer store-query buckets
+- batch PostgreSQL delivery row lookups
+
 ## [0.3.5](https://github.com/ReyemTech/axle/compare/v0.3.4...v0.3.5) - 2026-12-24
 
 ### Added
