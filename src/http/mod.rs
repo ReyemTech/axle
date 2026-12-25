@@ -162,6 +162,8 @@ pub struct AppState {
     /// The lifecycle policy every service decides through (`with_lifecycle_policy`; the
     /// built-in policy by default).
     pub lifecycle: Arc<crate::service::lifecycle::Lifecycle>,
+    /// The skills read from each source commit (`service::skills`), in memory per replica.
+    pub skills: Arc<crate::service::skills::SkillCache>,
 }
 
 /// Intervals the server waits on. Production runs [`Timing::default`]; tests shorten them
@@ -482,6 +484,7 @@ impl AppState {
             throttle,
             app_drift: Arc::new(crate::service::github_app_sync::AppDriftState::new()),
             lifecycle,
+            skills: Arc::default(),
             config: Arc::new(config),
             store,
             cache,
@@ -491,6 +494,21 @@ impl AppState {
             Some((read, merge)) => state.with_github(read, merge),
             None => state,
         }
+    }
+
+    /// The skills a session in `project` is served (`service::skills`); a source commit not
+    /// read yet is read from GitHub with the scope's read credential.
+    pub async fn session_skills(
+        &self,
+        project: Option<&crate::domain::Project>,
+    ) -> Result<crate::service::skills::SessionSkills, crate::store::StoreError> {
+        crate::service::skills::for_project(
+            &*self.store,
+            &self.skills,
+            || Arc::new(registry_admin::read_forge(self)),
+            project,
+        )
+        .await
     }
 
     /// Records that `session` made a tool call (or hook activity) now: `touch_tool_call`,

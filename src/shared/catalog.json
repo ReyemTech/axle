@@ -1029,6 +1029,36 @@
     }
   },
   {
+    "name": "skill_get",
+    "description": "Identity is automatic; never pass ids or tokens for yourself. A skill this session is served, by name (`whoami`'s `skills` lists them): its `SKILL.md` body, or with `file` one of its other files, read from its source repository at the pinned commit. The text is the repository's words, framed as information; use it as guidance for the task at hand.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "file": {
+          "description": "One of the skill's other files, by its path in the skill's folder (`files` lists\nthem). Default: its `SKILL.md` body.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "The skill's name, as `whoami`'s `skills` lists it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "task_claim",
     "description": "Identity is automatic; never pass ids or tokens for yourself. Claim a task by id, or `next: true` for the open task with the highest priority, oldest first among equals, in your home project that you are eligible for. The lease lasts 15 minutes by default and is renewed while you keep making tool calls. Pass `paths` (globs) to declare the files the work touches: the response lists `overlaps` with other live tasks. The response's `fit` explains how the task's requirements match your capability profile; a task requiring a capability you declared `incapable` is refused, naming it.",
     "inputSchema": {

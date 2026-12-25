@@ -681,6 +681,12 @@ pub const TABLES: &[TableSpec] = &[
         ),
     },
     TableSpec {
+        name: "source_disables",
+        decision: Decision::Skipped(
+            "per-project source switches follow the sources, which are re-subscribed",
+        ),
+    },
+    TableSpec {
         name: "review_jobs",
         decision: Decision::Skipped(
             "queued and leased local reviews; the poller queues a job again for any head \

@@ -24,9 +24,9 @@ use super::{
     RankWrite, Recipient, RegistryConfigReviewWrite, RelateRequest, Related, RepriceRow,
     RequestAdmission, RequestInsert, RequirementsOutcome, RequirementsRequest, Reservation,
     ReviewMarkWrite, ReviewWrite, ReviseTaskEstimateRequest, SignalInsert, SnapshotFileWrite,
-    StageMove, StageMoved, StagesApplied, Store, StoreResult, StoredUsage, TaskFilter, TaskInsert,
-    TaskPush, TransitionRequest, Transitioned, UnblockRule, UsageBatch, UsageFilter, UsageGroup,
-    UsageRow, UsageWritten, WorkspaceWrite,
+    SourceDisable, StageMove, StageMoved, StagesApplied, Store, StoreResult, StoredUsage,
+    TaskFilter, TaskInsert, TaskPush, TransitionRequest, Transitioned, UnblockRule, UsageBatch,
+    UsageFilter, UsageGroup, UsageRow, UsageWritten, WorkspaceWrite,
 };
 use super::{AgentMatch, ForgeRepoSync, ForgeRepoSyncOutcome, OptionSearch, TaskMatch};
 use super::{ClaimReceiver, Cover, ReceiverClaim, ReceiverLease};
@@ -3411,6 +3411,19 @@ impl Store for PostgresStore {
     }
     async fn remove_source(&self, id: uuid::Uuid) -> StoreResult<()> {
         PostgresStore::remove_source(self, id).await
+    }
+    async fn set_source_disable(
+        &self,
+        project: uuid::Uuid,
+        kind: &str,
+        target: &str,
+        disabled: bool,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        PostgresStore::set_source_disable(self, project, kind, target, disabled, now).await
+    }
+    async fn source_disables(&self, project: uuid::Uuid) -> StoreResult<Vec<SourceDisable>> {
+        PostgresStore::source_disables(self, project).await
     }
     async fn put_extension_approval(&self, x: &ExtensionApprovalWrite) -> StoreResult<()> {
         PostgresStore::put_extension_approval(self, x).await

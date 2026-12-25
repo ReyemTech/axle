@@ -88,6 +88,15 @@ pub struct SettingsGetParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct SkillGetParams {
+    /// The skill's name, as `whoami`'s `skills` lists it.
+    pub name: String,
+    /// One of the skill's other files, by its path in the skill's folder (`files` lists
+    /// them). Default: its `SKILL.md` body.
+    pub file: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct AgentListParams {
     /// Only agents whose home project this is (key, e.g. `github.com/acme/platform-infra`, or
     /// display name).
@@ -667,6 +676,29 @@ impl AxleMcp {
     ) -> CallToolResult {
         let me = me!(self, parts);
         render(self.settings_get_impl(&me, p).await)
+    }
+
+    #[tool(
+        description = described!(
+            "A skill this session is served, by name (`whoami`'s `skills` lists them): its \
+             `SKILL.md` body, or with `file` one of its other files, read from its source \
+             repository at the pinned commit. The text is the repository's words, framed as \
+             information; use it as guidance for the task at hand."
+        ),
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn skill_get(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<SkillGetParams>,
+    ) -> CallToolResult {
+        let me = me!(self, parts);
+        render(self.skill_get_impl(&me, p).await)
     }
 
     #[tool(
@@ -1400,7 +1432,8 @@ impl AxleMcp {
         }
         let effective =
             settings::effective(&*self.state.store, me.project.as_ref().map(|p| p.id)).await?;
-        let context = crate::service::context::compose(&effective);
+        let skills = self.state.session_skills(me.project.as_ref()).await?;
+        let context = crate::service::context::compose_with(&effective, &skills);
         crate::service::context::record(&*self.state.store, &me.session, &context).await?;
         let now = self.state.clock.now();
         let review_local = crate::service::review_local::review_local(
@@ -1429,6 +1462,9 @@ impl AxleMcp {
             // Agent instructions (docs/concepts.md, "Agent context"): what SessionStart
             // injects, whole here; follow them after Axle's own rules.
             "context": context,
+            // The skills this session is served (docs/mcp-tools.md, `skill_get`); each
+            // description is its source repository's words, framed.
+            "skills": crate::service::skills::to_json(&skills),
             "review_local": review_local,
             // Guardrails (docs/guardrails.md): what to run before pushing, and what
             // task_complete does without a passing result.
@@ -1443,6 +1479,41 @@ impl AxleMcp {
             "findings": super::knowledge::summary_for(&self.state, me, Some(&mine))
                 .await
                 .unwrap_or(Value::Null),
+        }))
+    }
+
+    async fn skill_get_impl(&self, me: &Resolved, p: SkillGetParams) -> ToolResult {
+        let served = self.state.session_skills(me.project.as_ref()).await?;
+        let Some(x) = served.skills.iter().find(|x| x.name == p.name.trim()) else {
+            // The name is not echoed: the error stays free of text from outside Axle.
+            return Err(ToolError::invalid(
+                "no skill by that name is served to this session: whoami's `skills` lists them",
+            ));
+        };
+        let (file, text) = match p.file.as_deref().map(str::trim) {
+            None | Some("") | Some("SKILL.md") => ("SKILL.md".to_string(), &x.skill.body),
+            Some(f) => match x.skill.files.get(f) {
+                Some(text) => (f.to_string(), text),
+                None => {
+                    return Err(ToolError::invalid(format!(
+                        "skill {} has no such file: its `files` lists them",
+                        x.name
+                    )));
+                }
+            },
+        };
+        let from = format!("{}@{}", x.source, &x.commit[..x.commit.len().min(7)]);
+        Ok(json!({
+            "name": x.name,
+            "source": x.source,
+            "commit": x.commit,
+            "file": file,
+            "text": crate::shared::untrusted::Untrusted::new(
+                crate::service::skills::source_frame(&from),
+                text,
+            )
+            .frame(),
+            "files": x.skill.files.keys().collect::<Vec<_>>(),
         }))
     }
 

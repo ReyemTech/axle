@@ -31,3 +31,9 @@ approved: `pin` sources never move, `review` sources ask with a diff on **Needs 
 When the new commit does not contain the approved one (a force-push, or a repository deleted
 and re-created under the same name, possibly by someone else), the update is never applied
 automatically: its card says the history was rewritten, and the approved commit keeps serving.
+
+Sessions are served the skills of each source that applies to their project, at the source's
+pinned commit: `whoami` lists them (see [`skill_get`](mcp-tools.md#skill_get)) and the
+SessionStart text ends with the list. A project can turn a source or a skill off on its Agent
+context page, unless the workspace repo's `axle.toml` locks the source
+(`lock = ["source:<owner>/<repo>"]`).

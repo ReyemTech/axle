@@ -844,8 +844,8 @@ async fn store_calls_per_route() {
     budget("inbox summary", &inbox, 3);
     // whoami's findings summary: the session's reservations and two board reads. Held
     // tasks the human created add one read of their external refs (an imported task is
-    // framed as from its source).
-    budget("mcp whoami", &whoami, 11);
+    // framed as from its source). Its skill list reads the sources (no source: nothing more).
+    budget("mcp whoami", &whoami, 12);
     // `available_tasks` is ranked by fit: one read of the caller's capability profile.
     budget("mcp fetch_inbox", &fetch_inbox, 8);
     budget("mcp task_list", &task_list, 11);

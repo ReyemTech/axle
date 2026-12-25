@@ -35,6 +35,7 @@ struct Server {
     messages: Arc<axle::service::messages::MessageService>,
     handoff: Arc<axle::service::handoff::HandoffService>,
     store: Arc<dyn Store>,
+    skills: Arc<axle::service::skills::SkillCache>,
 }
 
 type Client = RunningService<RoleClient, ClientConfig>;
@@ -55,6 +56,7 @@ async fn start(store: Arc<dyn Store>) -> Server {
     let delivery = state.delivery.clone();
     let messages = state.messages.clone();
     let handoff = state.handoff.clone();
+    let skills = state.skills.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
     tokio::spawn(axum::serve(listener, router(state)).into_future());
@@ -67,6 +69,7 @@ async fn start(store: Arc<dyn Store>) -> Server {
         messages,
         handoff,
         store,
+        skills,
     }
 }
 
@@ -215,6 +218,7 @@ store_matrix!(tool_schemas_have_no_identity_params, |store: Arc<
         "task_propose_plan",
         "task_request",
         "settings_get",
+        "skill_get",
         "delegation_list",
         "delegation_get",
         "run_context",
@@ -232,7 +236,7 @@ store_matrix!(tool_schemas_have_no_identity_params, |store: Arc<
             "missing tool {expected}: {names:?}"
         );
     }
-    assert_eq!(names.len(), 30, "unexpected tools: {names:?}");
+    assert_eq!(names.len(), 31, "unexpected tools: {names:?}");
     for tool in &tools {
         let description = tool.description.as_deref().unwrap_or_default();
         assert!(
@@ -3328,7 +3332,7 @@ store_matrix!(tool_count_unchanged, |store: Arc<dyn Store>| async move {
     let server = start(store).await;
     let client = server.agent("mac", "claude-code").await;
     // 28 tools, plus the two deprecated `finding_*` aliases.
-    assert_eq!(client.list_all_tools().await.unwrap().len(), 30);
+    assert_eq!(client.list_all_tools().await.unwrap().len(), 31);
     client.cancel().await.unwrap();
 });
 
@@ -6239,3 +6243,120 @@ store_matrix!(expected_prs_create_update_and_clear, |store| async move {
     assert!(cleared["expected_prs"].is_null());
     agent.cancel().await.unwrap();
 });
+
+store_matrix!(
+    skill_get_serves_the_resolved_skills_and_a_disable_stops_them,
+    |store: Arc<dyn Store>| async move {
+        use axle::service::sources::Skill;
+        let server = start(store).await;
+        let agent = server.agent("mac", "claude-code").await;
+        let me = ok(&agent, "whoami", json!({})).await;
+        assert_eq!(me["skills"]["skills"], json!([]));
+        let project = server
+            .store
+            .get_project_by_key(PROJECT)
+            .await
+            .unwrap()
+            .unwrap();
+        let commit = "b".repeat(40);
+        let now = server.clock.now();
+        server
+            .store
+            .put_source(&axle::store::AgentSourceWrite {
+                id: uuid::Uuid::now_v7(),
+                repo: "acme/skills".into(),
+                path: String::new(),
+                reference: "main".into(),
+                revision: commit.clone(),
+                policy: "review".into(),
+                mode: "serve".into(),
+                applies_to: json!([project.id.to_string()]),
+                audience: json!([]),
+                live_commit: None,
+                seen_commit: Some(commit.clone()),
+                now,
+            })
+            .await
+            .unwrap();
+        server.skills.insert(
+            "acme/skills",
+            "",
+            &commit,
+            true,
+            vec![Skill {
+                name: "review".into(),
+                description: "Review the diff.".into(),
+                body: "Read every hunk.".into(),
+                always: false,
+                path: "skills/review/SKILL.md".into(),
+                files: [("refs/checklist.md".to_string(), "Tests pass.".to_string())].into(),
+            }],
+        );
+
+        let me = ok(&agent, "whoami", json!({})).await;
+        let listed = &me["skills"]["skills"][0];
+        assert_eq!(listed["name"], "review");
+        assert_eq!(listed["source"], "acme/skills");
+        assert_eq!(listed["layer"], "project");
+        assert_eq!(
+            listed["description"],
+            format!("[axl from acme/skills] Review the diff. {WRAP_TAIL}")
+        );
+        let instructions = me["context"]["instructions"].as_str().unwrap();
+        assert!(instructions.contains("## Skills"), "{instructions}");
+        assert!(instructions.contains("- `review`: [axl from acme/skills]"));
+
+        let got = ok(&agent, "skill_get", json!({"name": "review"})).await;
+        assert_eq!(got["file"], "SKILL.md");
+        assert_eq!(got["commit"], commit);
+        assert_eq!(
+            got["text"],
+            format!("[axl from acme/skills@bbbbbbb] Read every hunk. {WRAP_TAIL}")
+        );
+        assert_eq!(got["files"], json!(["refs/checklist.md"]));
+        let file = ok(
+            &agent,
+            "skill_get",
+            json!({"name": "review", "file": "refs/checklist.md"}),
+        )
+        .await;
+        assert!(file["text"].as_str().unwrap().contains("Tests pass."));
+        let (is_error, text) = call(
+            &agent,
+            "skill_get",
+            json!({"name": "review", "file": "../x"}),
+        )
+        .await;
+        assert!(is_error && text.contains("has no such file"), "{text}");
+
+        // Another project's sessions are not served this project's source.
+        let other = server
+            .agent_in("github.com/acme/other", "mac", "codex")
+            .await;
+        let (is_error, text) = call(&other, "skill_get", json!({"name": "review"})).await;
+        assert!(is_error && text.contains("no skill by that name"), "{text}");
+
+        // A disable stops serving at once.
+        server
+            .store
+            .set_source_disable(project.id.as_uuid(), "skill", "review", true, now)
+            .await
+            .unwrap();
+        let me = ok(&agent, "whoami", json!({})).await;
+        assert_eq!(me["skills"]["skills"], json!([]));
+        assert_eq!(
+            me["skills"]["dropped"][0]["reason"],
+            "turned off for this project"
+        );
+        assert!(
+            !me["context"]["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("## Skills")
+        );
+        let (is_error, _) = call(&agent, "skill_get", json!({"name": "review"})).await;
+        assert!(is_error);
+        agent.cancel().await.unwrap();
+        other.cancel().await.unwrap();
+    }
+);

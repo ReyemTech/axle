@@ -5,6 +5,43 @@ use sqlx::Row;
 use uuid::Uuid;
 
 impl SqliteStore {
+    pub(super) async fn set_source_disable(
+        &self,
+        project: Uuid,
+        kind: &str,
+        target: &str,
+        disabled: bool,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
+        if disabled {
+            sqlx::query("INSERT INTO source_disables(scope_id,project_id,kind,target,created_at) VALUES(?1,?2,?3,?4,?5) ON CONFLICT DO NOTHING")
+                .bind(self.db.scope()).bind(project.to_string()).bind(kind).bind(target).bind(ts::enc(now))
+                .execute(&mut *tx).await?;
+        } else {
+            sqlx::query("DELETE FROM source_disables WHERE scope_id=?1 AND project_id=?2 AND kind=?3 AND target=?4")
+                .bind(self.db.scope()).bind(project.to_string()).bind(kind).bind(target)
+                .execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+    pub(super) async fn source_disables(&self, project: Uuid) -> StoreResult<Vec<SourceDisable>> {
+        let mut conn = self.db.read().await?;
+        let rows = sqlx::query("SELECT project_id,kind,target,created_at FROM source_disables WHERE scope_id=?1 AND project_id=?2 ORDER BY kind,target")
+            .bind(self.db.scope()).bind(project.to_string()).fetch_all(&mut *conn).await?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(SourceDisable {
+                    project_id: Uuid::parse_str(&r.try_get::<String, _>("project_id")?)
+                        .map_err(|e| StoreError::Corrupt(e.to_string()))?,
+                    kind: r.try_get("kind")?,
+                    target: r.try_get("target")?,
+                    created_at: ts::dec(&r.try_get::<String, _>("created_at")?)?,
+                })
+            })
+            .collect()
+    }
     pub(super) async fn put_source(&self, x: &AgentSourceWrite) -> StoreResult<AgentSource> {
         let mut tx = self.db.write().await?;
         let now = ts::enc(x.now);

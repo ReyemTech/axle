@@ -115,3 +115,67 @@ store_matrix!(builtin_approval_is_deduped_after_decision, |store: Arc<
     assert_eq!(first.id, after_approval.id);
     assert_eq!(after_approval.state, "approved");
 });
+
+store_matrix!(
+    source_disables_are_per_project_and_idempotent,
+    |store: Arc<dyn Store>| async move {
+        use axle::service::identity::{IdentityInput, IdentityService};
+        let clock = axle::clock::TestClock::new(time::macros::datetime!(2026-12-24 9:00 UTC));
+        let mut projects = vec![];
+        for key in ["github.com/acme/web", "github.com/acme/api"] {
+            let resolved = IdentityService::resolve(
+                &*store,
+                &clock,
+                IdentityInput {
+                    project_key: Some(key.into()),
+                    folder: None,
+                    host: "mac".into(),
+                    harness: "claude-code".into(),
+                    session: axle::domain::SessionId::new(),
+                    token: crate::common::token(&*store).await,
+                },
+            )
+            .await
+            .unwrap();
+            projects.push(resolved.project.unwrap().id.as_uuid());
+        }
+        let (web, api) = (projects[0], projects[1]);
+        let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        store
+            .set_source_disable(web, "source", "acme/skills", true, now)
+            .await
+            .unwrap();
+        // A repeat changes nothing.
+        store
+            .set_source_disable(web, "source", "acme/skills", true, now)
+            .await
+            .unwrap();
+        store
+            .set_source_disable(web, "skill", "review", true, now)
+            .await
+            .unwrap();
+        let listed = store.source_disables(web).await.unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|d| (d.kind.as_str(), d.target.as_str()))
+                .collect::<Vec<_>>(),
+            [("skill", "review"), ("source", "acme/skills")]
+        );
+        assert_eq!(listed[0].project_id, web);
+        assert_eq!(listed[0].created_at, now);
+        assert!(store.source_disables(api).await.unwrap().is_empty());
+
+        store
+            .set_source_disable(web, "source", "acme/skills", false, now)
+            .await
+            .unwrap();
+        store
+            .set_source_disable(web, "source", "acme/skills", false, now)
+            .await
+            .unwrap();
+        let left = store.source_disables(web).await.unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].target, "review");
+    }
+);

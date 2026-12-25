@@ -457,6 +457,9 @@ store_matrix!(every_catalog_tool_frames_peer_text, |store: Arc<
         ("project_list", &s.reader, json!({})),
         ("agent_list", &s.reader, json!({})),
         ("settings_get", &s.reader, json!({})),
+        // No source is subscribed: a refusal (framing is pinned in
+        // `mcp_tools::skill_get_serves_the_resolved_skills_and_a_disable_stops_them`).
+        ("skill_get", &s.reader, json!({"name": "CANARY-skill"})),
         ("fetch_inbox", &s.reader, json!({})),
         ("search_messages", &s.reader, json!({"query": "CANARY"})),
         ("task_list", &s.reader, json!({})),

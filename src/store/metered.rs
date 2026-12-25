@@ -4794,6 +4794,25 @@ impl Store for MeteredStore {
         self.timed("remove_source", self.inner.remove_source(id))
             .await
     }
+    async fn set_source_disable(
+        &self,
+        project: uuid::Uuid,
+        kind: &str,
+        target: &str,
+        disabled: bool,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        self.timed(
+            "set_source_disable",
+            self.inner
+                .set_source_disable(project, kind, target, disabled, now),
+        )
+        .await
+    }
+    async fn source_disables(&self, project: uuid::Uuid) -> StoreResult<Vec<SourceDisable>> {
+        self.timed("source_disables", self.inner.source_disables(project))
+            .await
+    }
     async fn put_extension_approval(&self, x: &ExtensionApprovalWrite) -> StoreResult<()> {
         self.timed(
             "put_extension_approval",

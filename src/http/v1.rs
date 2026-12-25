@@ -1113,7 +1113,11 @@ async fn session_context(
     let effective = settings::effective(&*state.store, r.project.as_ref().map(|p| p.id))
         .await
         .map_err(ApiError::internal)?;
-    let c = context::compose(&effective);
+    let skills = state
+        .session_skills(r.project.as_ref())
+        .await
+        .map_err(ApiError::internal)?;
+    let c = context::compose_with(&effective, &skills);
     context::record(&*state.store, &r.session, &c)
         .await
         .map_err(ApiError::internal)?;

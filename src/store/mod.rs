@@ -3182,6 +3182,18 @@ pub trait Store: Send + Sync {
     async fn put_source(&self, source: &AgentSourceWrite) -> StoreResult<AgentSource>;
     async fn list_sources(&self) -> StoreResult<Vec<AgentSource>>;
     async fn remove_source(&self, id: uuid::Uuid) -> StoreResult<()>;
+    /// Turns `target` (a source's repo or a skill's name, by `kind`) off for `project`
+    /// (`disabled`), or back on; either is idempotent.
+    async fn set_source_disable(
+        &self,
+        project: uuid::Uuid,
+        kind: &str,
+        target: &str,
+        disabled: bool,
+        now: OffsetDateTime,
+    ) -> StoreResult<()>;
+    /// What `project` has turned off, by kind then target.
+    async fn source_disables(&self, project: uuid::Uuid) -> StoreResult<Vec<SourceDisable>>;
     async fn put_extension_approval(&self, approval: &ExtensionApprovalWrite) -> StoreResult<()>;
     async fn extension_approvals(
         &self,
