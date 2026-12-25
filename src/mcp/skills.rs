@@ -31,10 +31,11 @@ pub fn uri(name: &str, path: &str) -> String {
 /// Every file `x` serves as `(uri, text)`, its `SKILL.md` first: the frontmatter (name and
 /// the framed one-line description), then the framed body; then its other files, framed.
 pub fn files(x: &Served) -> Vec<(String, String)> {
+    // JSON strings are valid YAML, so names like `true` or `123` stay strings.
+    let name = serde_json::to_string(&x.name).unwrap_or_default();
     let description = serde_json::to_string(&framed_description(x)).unwrap_or_default();
     let skill_md = format!(
-        "---\nname: {}\ndescription: {description}\n---\n\n{}\n",
-        x.name,
+        "---\nname: {name}\ndescription: {description}\n---\n\n{}\n",
         framed_text(x, &x.skill.body)
     );
     let mut out = vec![(uri(&x.name, rmcp::model::SKILL_MD), skill_md)];
@@ -97,6 +98,14 @@ mod tests {
     }
 
     #[test]
+    fn skill_md_quotes_names_yaml_would_retype() {
+        for name in ["true", "null", "123"] {
+            let (_, md) = files(&served(name, &[])).remove(0);
+            assert!(md.contains(&format!("\nname: \"{name}\"\n")), "{md}");
+        }
+    }
+
+    #[test]
     fn manifest_digests_match_the_bytes_read_serves() {
         let x = served("review", &[("refs/check list.md", "Tests pass.")]);
         let skill = skill(&x).expect("servable");
@@ -110,7 +119,7 @@ mod tests {
             f.verify(text.as_bytes()).expect("digest matches");
         }
         let md = read([&x], "skill://review/SKILL.md").unwrap();
-        assert!(md.starts_with("---\nname: review\ndescription: \"[axl from acme/skills]"));
+        assert!(md.starts_with("---\nname: \"review\"\ndescription: \"[axl from acme/skills]"));
         assert!(md.contains("[axl from acme/skills@bbbbbbb] Read every hunk."));
         assert_eq!(read([&x], "skill://review/nope.md"), None);
     }
