@@ -338,9 +338,10 @@ impl ConfigSyncService {
                     presets.push((entry.path, text));
                 }
             }
-            Ok((config, manifest, presets))
+            let extras = read_extras(&self.forge, &repo, &b.repo, commit, true).await?;
+            Ok((config, manifest, presets, extras))
         };
-        let (config, manifest, presets) = match read.await {
+        let (config, manifest, presets, extras) = match read.await {
             Ok(x) => x,
             Err(ObserveError::NotFound) => {
                 // shortcut: a missing axle.toml keeps the last good layer; removing the
@@ -389,7 +390,11 @@ impl ConfigSyncService {
             errors: Vec::new(),
         };
         let now = self.clock.now();
-        let applied = match config_files::apply_with_presets(
+        let extras = match extras {
+            Ok(x) => x,
+            Err(errors) => return self.refused(b, commit, seen, errors).await,
+        };
+        let applied = match config_files::apply_with_extras(
             &*self.store,
             now,
             &FetchedFile {
@@ -401,6 +406,7 @@ impl ConfigSyncService {
                 fence,
             },
             &presets,
+            &extras,
         )
         .await
         {
@@ -448,6 +454,71 @@ impl ConfigSyncService {
             errors,
         })
     }
+}
+
+/// The largest `instructions.md` read; `agent.instructions` caps the text it takes.
+const MAX_INSTRUCTIONS_FILE: usize = 64 * 1024;
+/// The most entries a repo's own skills directory may list.
+const MAX_SKILL_DIRS: usize = 200;
+
+/// Reads what sits beside a config file at `commit`: in the workspace repo `instructions.md`
+/// and `skills/`, in a project's repo `.axle/skills/`. `Ok(Err(_))` refuses the commit as
+/// content (a non-UTF-8 `instructions.md`, an oversized skills directory); `Err` is a
+/// transient read failure, retried.
+pub async fn read_extras(
+    forge: &GithubForge,
+    repo: &RepoRef,
+    name: &str,
+    commit: &str,
+    workspace: bool,
+) -> Result<Result<config_files::Extras, Vec<String>>, ObserveError> {
+    let mut extras = config_files::Extras::default();
+    if workspace {
+        match forge
+            .read_file_at(repo, commit, "instructions.md", MAX_INSTRUCTIONS_FILE)
+            .await
+        {
+            Ok(f) => match String::from_utf8(f.bytes) {
+                Ok(text) => extras.instructions = Some(text),
+                Err(_) => return Ok(Err(vec!["instructions.md is not UTF-8".into()])),
+            },
+            Err(ObserveError::NotFound | ObserveError::NotDirectory) => {}
+            Err(ObserveError::Query { messages }) => {
+                return Ok(Err(messages
+                    .into_iter()
+                    .map(|m| format!("instructions.md: {m}"))
+                    .collect()));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let path = if workspace { "skills" } else { ".axle/skills" };
+    let entries = match forge
+        .list_directory_at(repo, commit, path, MAX_SKILL_DIRS)
+        .await
+    {
+        Ok(entries) => entries,
+        Err(ObserveError::NotFound | ObserveError::NotDirectory) => Vec::new(),
+        Err(ObserveError::Query { .. } | ObserveError::MissingPermission { .. }) => {
+            return Ok(Err(vec![format!(
+                "{path}/ lists more than {MAX_SKILL_DIRS} entries"
+            )]));
+        }
+        Err(e) => return Err(e),
+    };
+    if !entries.is_empty() {
+        let mut listing: Vec<String> = entries
+            .iter()
+            .map(|e| format!("{}\0{}\0{}", e.path, e.kind, e.sha))
+            .collect();
+        listing.sort();
+        extras.skills = Some(config_files::RepoSkills {
+            repo: name.to_string(),
+            path: path.to_string(),
+            digest: registry::sha256_hex(listing.join("\n").as_bytes()),
+        });
+    }
+    Ok(Ok(extras))
 }
 
 fn repo_of(b: &ConfigBinding) -> Result<RepoRef, ConfigSyncError> {

@@ -2721,6 +2721,14 @@ async fn config_needs(
                 "Locked settings".to_string(),
                 format!("{}#config-files", settings(project)),
             )
+        } else if c.kind == "sources" || c.kind == "context" {
+            let what = if c.kind == "sources" {
+                "Agent context sources"
+            } else {
+                "Agent context sources and skills turned off"
+            };
+            // Decided on the card itself, like a source install.
+            (what.to_string(), "/ui/".to_string())
         } else {
             (
                 key.to_string(),

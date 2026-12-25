@@ -45,6 +45,28 @@ pub struct FetchedFile<'a> {
     pub fence: Option<&'a str>,
 }
 
+/// What a config sync read beside the file, at the same commit.
+#[derive(Debug, Clone, Default)]
+pub struct Extras {
+    /// The workspace repo's `instructions.md`: becomes `agent.instructions` (gated).
+    pub instructions: Option<String>,
+    /// The repo's own skills directory (`skills/` in the workspace repo, `.axle/skills/` in
+    /// a project's): served as a source of that repo, changes gated like `[[sources]]`.
+    pub skills: Option<RepoSkills>,
+}
+
+/// A repo's own skills directory at the synced commit.
+#[derive(Debug, Clone)]
+pub struct RepoSkills {
+    /// `owner/repo`, as the binding or project link names it.
+    pub repo: String,
+    /// `skills` or `.axle/skills`.
+    pub path: String,
+    /// A digest of the directory's listing (entry names and git SHAs), so its content
+    /// changes the value and an unchanged directory keeps its approved commit.
+    pub digest: String,
+}
+
 /// What [`apply`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Applied {
@@ -118,7 +140,7 @@ pub async fn apply(
     now: OffsetDateTime,
     f: &FetchedFile<'_>,
 ) -> StoreResult<Applied> {
-    apply_with_presets(store, now, f, &[]).await
+    apply_with_extras(store, now, f, &[], &Extras::default()).await
 }
 
 /// Applies a repo config and its presets read from the same immutable commit.
@@ -128,8 +150,19 @@ pub async fn apply_with_presets(
     f: &FetchedFile<'_>,
     preset_files: &[(String, String)],
 ) -> StoreResult<Applied> {
+    apply_with_extras(store, now, f, preset_files, &Extras::default()).await
+}
+
+/// Applies a config file with its presets and the [`Extras`] read from the same commit.
+pub async fn apply_with_extras(
+    store: &dyn Store,
+    now: OffsetDateTime,
+    f: &FetchedFile<'_>,
+    preset_files: &[(String, String)],
+    extras: &Extras,
+) -> StoreResult<Applied> {
     for _ in 0..ATTEMPTS {
-        if let Some(out) = attempt(store, now, f, preset_files).await? {
+        if let Some(out) = attempt(store, now, f, preset_files, extras).await? {
             return Ok(out);
         }
     }
@@ -142,6 +175,7 @@ async fn attempt(
     now: OffsetDateTime,
     f: &FetchedFile<'_>,
     preset_files: &[(String, String)],
+    extras: &Extras,
 ) -> StoreResult<Option<Applied>> {
     let file = if f.project.is_some() {
         ConfigFile::Repo
@@ -156,10 +190,17 @@ async fn attempt(
     let preset_digest = {
         let mut files = preset_files.to_vec();
         files.sort_by(|a, b| a.0.cmp(&b.0));
-        let bytes = files
+        let mut bytes = files
             .iter()
             .map(|(path, text)| format!("{path}\0{text}\0"))
             .collect::<String>();
+        // Only present extras join, so a file without them keeps its stored digest.
+        if let Some(text) = &extras.instructions {
+            bytes.push_str(&format!("instructions.md\0{text}\0"));
+        }
+        if let Some(k) = &extras.skills {
+            bytes.push_str(&format!("{}\0{}\0{}\0", k.repo, k.path, k.digest));
+        }
         crate::service::registry::sha256_hex(bytes.as_bytes())
     };
     // The same blob under the same trust is a no-op; newly trusted, its held-back changes
@@ -233,6 +274,7 @@ async fn attempt(
         created_at: at,
     };
     let parsed = validate(store, f.project, file, f.text).await?;
+    let parsed = parsed.and_then(|p| with_extras(p, f.project, extras));
     let parsed = match parsed {
         Ok(p) => p,
         Err(errors) => {
@@ -290,6 +332,14 @@ async fn attempt(
         .and_then(|p| p.get("local_presets"))
         .cloned()
         .unwrap_or_else(|| json!({}));
+    let old_of = |key: &str| {
+        prev.and_then(|s| s.parsed_json.as_ref())
+            .and_then(|p| p.get(key))
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    let (old_sources, old_context) = (old_of("sources"), old_of("context"));
+    let sources = file_sources_value(&parsed, f.project, f.commit, extras, &old_sources);
     let replaces = prev.map(|s| s.id);
     let prev = prev.map(layer_of).unwrap_or_default();
     // (kind, key, from, to) of each change that waits for the owner.
@@ -359,9 +409,22 @@ async fn attempt(
     } else {
         local_presets
     };
+    // Sources and disables always wait for the owner, even from a trusted workspace repo: they
+    // decide what text every session is served.
+    let mut gate = |kind: &'static str, old: Value, new: Value| {
+        if (empty(&old) && empty(&new)) || old == new {
+            return new;
+        }
+        pending.push((kind, kind.to_string(), Some(old.clone()), Some(new)));
+        old
+    };
+    let applied_sources = gate("sources", old_sources, sources);
+    let applied_context = gate("context", old_context, parsed.context.clone());
     let s = snapshot(
         APPLIED,
         Some(json!({
+            "sources": applied_sources,
+            "context": applied_context,
             "settings": applied,
             "lock": lock,
             "trusted": trusted,
@@ -488,6 +551,8 @@ pub async fn decide(
             parsed["local_presets"] = to.unwrap_or_else(|| json!({}));
         } else if change.kind == "lock" {
             parsed["lock"] = to.unwrap_or_else(|| json!([]));
+        } else if change.kind == "sources" || change.kind == "context" {
+            parsed[change.kind.as_str()] = to.unwrap_or(Value::Null);
         } else {
             if !parsed["settings"].is_object() {
                 parsed["settings"] = json!({});
@@ -521,6 +586,98 @@ pub async fn decide(
         }
     }
     Err(StoreError::LockTimedOut)
+}
+
+/// Whether a stored sources list or `[context]` value says nothing (missing, `null`, `[]`, or
+/// only empty lists), so a file without them matches a snapshot stored before they existed.
+fn empty(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.values().all(empty),
+        _ => false,
+    }
+}
+
+/// Folds `instructions.md` into `agent.instructions`, refusing a file that sets both, and
+/// refuses a `[[sources]]` entry naming the repo whose own skills directory is read.
+fn with_extras(
+    mut parsed: ParsedConfig,
+    project: Option<ProjectId>,
+    extras: &Extras,
+) -> Result<ParsedConfig, Vec<String>> {
+    const KEY: &str = "agent.instructions";
+    if let Some(text) = &extras.instructions
+        && project.is_none()
+    {
+        if parsed.settings.contains_key(KEY) {
+            return Err(vec![format!(
+                "{KEY} is set in both axle.toml and instructions.md; keep one"
+            )]);
+        }
+        let value = spec(KEY)
+            .map(|s| s.validate(&json!(text)))
+            .transpose()
+            .map_err(|e| vec![format!("instructions.md: {e}")])?;
+        if let Some(v) = value {
+            parsed.settings.insert(KEY.to_string(), v);
+        }
+    }
+    if let Some(k) = &extras.skills
+        && parsed.sources.iter().any(|s| {
+            s["repo"]
+                .as_str()
+                .is_some_and(|r| r.eq_ignore_ascii_case(&k.repo))
+        })
+    {
+        return Err(vec![format!(
+            "sources lists {}, the repo this file is in: put its skills under {}/ instead",
+            k.repo, k.path
+        )]);
+    }
+    Ok(parsed)
+}
+
+/// The sources a file subscribes to, as its snapshot stores them: each `[[sources]]` entry
+/// (a repo file's applying to its own project) and the repo's own skills directory. That
+/// directory keeps the commit it was approved at while its listing is unchanged.
+fn file_sources_value(
+    parsed: &ParsedConfig,
+    project: Option<ProjectId>,
+    commit: &str,
+    extras: &Extras,
+    old: &Value,
+) -> Value {
+    let applies_to = project.map_or_else(|| json!("all"), |p| json!([p.to_string()]));
+    let mut out = parsed.sources.clone();
+    for s in &mut out {
+        if project.is_some() {
+            s["applies_to"] = applies_to.clone();
+        }
+    }
+    if let Some(k) = &extras.skills {
+        let rev = old
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|s| {
+                s["repo"] == k.repo.as_str()
+                    && s["path"] == k.path.as_str()
+                    && s["tree"] == k.digest.as_str()
+            })
+            .and_then(|s| s["rev"].as_str())
+            .unwrap_or(commit);
+        out.push(json!({
+            "repo": k.repo,
+            "path": k.path,
+            "ref": "",
+            "rev": rev,
+            "mode": "serve",
+            "tree": k.digest,
+            "applies_to": applies_to,
+        }));
+    }
+    json!(out)
 }
 
 /// The checks a value passes on the Settings page beyond its shape: `work.schedules` may
