@@ -446,6 +446,9 @@ pub fn file_sources(
                 audience: serde_json::json!([]),
                 live_commit: Some(rev.clone()),
                 seen_commit: Some(rev),
+                license: None,
+                behind_by: None,
+                behind_of: None,
                 created_at: snap.created_at,
                 updated_at: snap.created_at,
             });
