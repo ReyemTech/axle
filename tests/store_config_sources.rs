@@ -134,6 +134,34 @@ store_matrix!(
         assert_eq!(served(s, None).await.len(), 2);
         approve_all(s).await;
         assert_eq!(served(s, None).await.len(), 1);
+        // The skills directory deleted at an unchanged axle.toml blob is a removal too.
+        let none = Extras::default();
+        assert_eq!(
+            push(s, None, "c4", "version = 1\n", true, &none).await,
+            Applied::Applied { pending: 1 }
+        );
+        assert_eq!(served(s, None).await.len(), 1);
+        approve_all(s).await;
+        assert!(served(s, None).await.is_empty());
+    }
+);
+
+store_matrix!(
+    a_workspace_source_for_some_projects_skips_the_others,
+    |store: Arc<dyn Store>| async move {
+        use axle::service::skills::layer;
+        let s = store.as_ref();
+        let (site, other) = (project(s).await, project(s).await);
+        let file = format!(
+            "version = 1\n[[sources]]\nrepo = \"a/b\"\nrev = \"{REV}\"\napplies_to = [\"{}\"]\n",
+            site.key
+        );
+        push(s, None, "c1", &file, false, &Extras::default()).await;
+        approve_all(s).await;
+        let live = store.live_config_snapshots().await.unwrap();
+        let source = file_sources(&live, None).0.remove(0);
+        assert_eq!(layer(&source, Some(&site)), Some("project"));
+        assert_eq!(layer(&source, Some(&other)), None);
     }
 );
 
