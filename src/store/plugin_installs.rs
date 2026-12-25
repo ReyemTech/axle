@@ -35,3 +35,20 @@ pub struct PluginInstallReport {
     pub rows: Vec<PluginInstall>,
     pub now: OffsetDateTime,
 }
+
+/// One machine's answer to "install this expected plugin?" (`service::plugin_asks`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginAnswer {
+    pub host: String,
+    pub harness: String,
+    /// `None`: a source for every project, answered once per machine and harness.
+    pub project_id: Option<Uuid>,
+    pub repo: String,
+    /// The plugin's name (without `@marketplace`).
+    pub plugin: String,
+    /// `installed`, `later` or `never`.
+    pub answer: String,
+    /// The approved commit the question was asked at.
+    pub approved_commit: String,
+    pub answered_at: OffsetDateTime,
+}

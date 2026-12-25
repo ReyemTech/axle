@@ -77,6 +77,39 @@ records the expected ones in `plugin_installs`: whether each is installed, its i
 version and `gitCommitSha`. A `user`-scope install has no project (it covers every project on
 the machine). See [`POST /v1/plugin-installs`](http-api.md#post-v1plugin-installs).
 
+## Installing expected plugins
+
+When the owner approved a source's install card at the commit Axle serves, and the machine's
+last report says one of its plugins is missing, Claude Code sessions are asked to install it.
+The SessionStart text (a `## Plugins to install` section) and `whoami`'s `plugin_asks` carry,
+per plugin: its name, repo, approved commit, what the source runs (counted by kind, in Axle's
+words), the question and the exact command. At most three a session.
+
+| Source applies to | Question | Command |
+|---|---|---|
+| `all` | **Install for all your projects on this machine** / Not now / Never (it loads in every repository on the machine) | `claude plugin install <plugin> --marketplace <owner/repo> --scope user --json` |
+| A project list | **Install for this project** / Not now / Never | the same with `--scope local`, run from the project's folder |
+
+The command is built from the validated `owner/repo` and plugin name (ASCII letters, digits,
+`-`, `_`, `.`); a name with anything else is never asked about. Plugin names come from the
+manifests recorded on the install card, so a card approved before this release asks nothing
+until the source's next approved commit. After the install the agent tells the user to run
+`/reload-plugins` and records the answer with [`plugin_answer`](mcp-tools.md#plugin_answer):
+`installed`, `later` (asked again after 7 days or at a newly approved commit) or `never`. An
+answer to an `all` question is stored per host and harness; a project question's per host,
+harness and project.
+
+Axle refuses to ask about the plugins of a source whose contents list a marketplace entry
+fetched by a command (`"source": "command"`, or a `command` in the entry's `source`) or a
+`headersHelper` anywhere in a manifest; `whoami` lists them under `plugin_asks.refused`. Both
+show on the install card (**Command source**, **Headers helper**). The official
+marketplace (`axl install` sets up Axle's plugin), `serve` sources and sources the project
+turned off are not asked about.
+
+Each report also checks the installed `gitCommitSha` against the approved commit (or an
+external entry's pinned commit). A mismatch raises **Installed commit not approved** on
+*Needs you*, once per machine, plugin and installed commit, with **Mark resolved**.
+
 ## Sources from config files
 
 The workspace repo can declare agent context too, read with its `axle.toml` at the bound

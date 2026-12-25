@@ -531,6 +531,7 @@ fn fetch_layout_inner<'a>(
                             nested.contents.requires_install_approval;
                         result.contents.truncated |= nested.contents.truncated;
                         result.inventory.append(&mut nested.inventory);
+                        result.plugins.append(&mut nested.plugins);
                         result.external.append(&mut nested.external);
                     }
                     Err(_) => {
@@ -625,6 +626,7 @@ pub async fn request_install_approval(
                 "external": &contents.external,
                 "dropped": &contents.contents.dropped,
                 "inventory": &contents.inventory,
+                "plugins": &contents.plugins,
                 "changes": changes,
             })),
             snapshot_id: None,

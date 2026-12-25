@@ -69,6 +69,13 @@
       <button type="submit" class="secondary" formaction="/ui/sources/updates/{{ change }}/reject">{% if n.need.key() == "source-auto-updated" %}Revert{% else %}Reject{% endif %}</button>
     </form>
   {% endif %}
+  {% else if n.need.key() == "plugin-commit" %}{% if let Some(change) = n.task_id %}
+    <form method="post" action="/ui/sources/pending/{{ change }}/reject">
+      {% call ui::csrf(token) %}{% endcall %}
+      <input type="hidden" name="back" value="{{ back }}">
+      <button type="submit" class="secondary">Mark resolved</button>
+    </form>
+  {% endif %}
   {% else if let Some(tid) = n.task_id %}{% if let Some(pid) = n.plan_id %}
     {% if !n.options.is_empty() %}
     <form class="stack quick-form plan-quick" method="post" action="/ui/tasks/{{ tid }}/plan/approve">

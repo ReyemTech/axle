@@ -83,4 +83,69 @@ impl PostgresStore {
             })
             .collect()
     }
+
+    pub(super) async fn put_plugin_answer(&self, a: &PluginAnswer) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
+        sqlx::query(
+            "DELETE FROM plugin_answers WHERE scope_id = axl_current_scope() AND host = $1
+               AND harness = $2 AND project_id IS NOT DISTINCT FROM $3 AND repo = $4
+               AND plugin = $5",
+        )
+        .bind(&a.host)
+        .bind(&a.harness)
+        .bind(a.project_id)
+        .bind(&a.repo)
+        .bind(&a.plugin)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO plugin_answers(scope_id,id,host,harness,project_id,repo,plugin,answer,
+               approved_commit,answered_at)
+             VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$8,$9)",
+        )
+        .bind(uuid::Uuid::now_v7())
+        .bind(&a.host)
+        .bind(&a.harness)
+        .bind(a.project_id)
+        .bind(&a.repo)
+        .bind(&a.plugin)
+        .bind(&a.answer)
+        .bind(&a.approved_commit)
+        .bind(a.answered_at)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(super) async fn plugin_answers(
+        &self,
+        host: &str,
+        harness: &str,
+    ) -> StoreResult<Vec<PluginAnswer>> {
+        let rows = sqlx::query(
+            "SELECT host,harness,project_id,repo,plugin,answer,approved_commit,answered_at
+               FROM plugin_answers WHERE scope_id = axl_current_scope() AND host = $1
+                AND harness = $2
+              ORDER BY repo, plugin, (project_id IS NOT NULL), project_id",
+        )
+        .bind(host)
+        .bind(harness)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(PluginAnswer {
+                    host: r.try_get("host")?,
+                    harness: r.try_get("harness")?,
+                    project_id: r.try_get("project_id")?,
+                    repo: r.try_get("repo")?,
+                    plugin: r.try_get("plugin")?,
+                    answer: r.try_get("answer")?,
+                    approved_commit: r.try_get("approved_commit")?,
+                    answered_at: r.try_get("answered_at")?,
+                })
+            })
+            .collect()
+    }
 }

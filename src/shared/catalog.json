@@ -690,6 +690,55 @@
     }
   },
   {
+    "name": "plugin_answer",
+    "description": "Identity is automatic; never pass ids or tokens for yourself. Record the user's answer to a plugin question (`whoami`'s `plugin_asks`, also in the SessionStart text): `installed` after the install command ran, `later` for Not now (asked again after 7 days or at a newly approved commit), `never`. A question for all projects is answered for this machine and harness; a project question for this project only.",
+    "inputSchema": {
+      "$defs": {
+        "PluginAnswerKind": {
+          "oneOf": [
+            {
+              "const": "installed",
+              "description": "The user said yes and the command ran.",
+              "type": "string"
+            },
+            {
+              "const": "later",
+              "description": "Not now: asked again after 7 days or at the next approved commit.",
+              "type": "string"
+            },
+            {
+              "const": "never",
+              "description": "Never asked again on this machine (or, for a project question, in this project).",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "answer": {
+          "$ref": "#/$defs/PluginAnswerKind",
+          "description": "The user's answer."
+        },
+        "plugin": {
+          "description": "The plugin's name, as `whoami`'s `plugin_asks` lists it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "plugin",
+        "answer"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "pr_thread_reply",
     "description": "Identity is automatic; never pass ids or tokens for yourself. Identity is automatic; never pass ids or tokens for yourself. Reply to and optionally resolve a review thread on a PR linked to a task you actively own. The server checks ownership and thread-to-PR linkage. If reply_as is agent, or the App lacks write permission, it returns the GitHub CLI fallback.",
     "inputSchema": {

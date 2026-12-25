@@ -20,6 +20,9 @@ pub struct LayoutContents {
     pub incomplete: bool,
     /// Everything the plugin runs or pulls in, for the contents card (`inventory`).
     pub inventory: Vec<ContentEntry>,
+    /// The plugin names the manifests declare (`plugin.json`'s and each marketplace entry's
+    /// `name`), as written: `service::plugin_asks` validates one before building a command.
+    pub plugins: Vec<String>,
 }
 
 /// One thing a plugin runs or pulls in: a hook, MCP or LSP server, `bin/` file, monitor, mod,
@@ -87,6 +90,7 @@ pub fn inspect_layout(files: impl IntoIterator<Item = (String, Vec<u8>)>) -> Lay
         external: Vec::new(),
         incomplete: false,
         inventory: inventory(&files),
+        plugins: Vec::new(),
     };
     for (path, bytes) in &files {
         if (path.contains("/commands/") || path.starts_with("commands/"))
@@ -143,6 +147,8 @@ pub fn inspect_layout(files: impl IntoIterator<Item = (String, Vec<u8>)>) -> Lay
     result
         .external
         .sort_by(|a, b| a.repo.cmp(&b.repo).then(a.reference.cmp(&b.reference)));
+    result.plugins.sort();
+    result.plugins.dedup();
     result
 }
 
@@ -154,8 +160,13 @@ fn out_drop(result: &mut LayoutContents, path: &str, reason: &str) {
 }
 
 fn inventory_manifest(path: &str, value: &serde_json::Value, out: &mut LayoutContents) {
+    let name = |v: &serde_json::Value| v.get("name").and_then(|n| n.as_str()).map(str::to_owned);
+    if path.ends_with("plugin.json") {
+        out.plugins.extend(name(value));
+    }
     if let Some(plugins) = value.get("plugins").and_then(serde_json::Value::as_array) {
         for plugin in plugins {
+            out.plugins.extend(name(plugin));
             let src = plugin.get("source").unwrap_or(plugin);
             if src.get("source").and_then(serde_json::Value::as_str) == Some("github")
                 && let Some(repo) = src.get("repo").and_then(serde_json::Value::as_str)
@@ -222,6 +233,14 @@ fn inventory(files: &BTreeMap<String, Vec<u8>>) -> Vec<ContentEntry> {
         let Some(value) = serde_json::from_slice::<serde_json::Value>(bytes).ok() else {
             continue;
         };
+        if has_key(&value, "headersHelper", 0) {
+            out.push(ContentEntry::new(
+                "headers_helper",
+                "",
+                "runs a command for request headers".into(),
+                path,
+            ));
+        }
         if file == "hooks.json" && in_dir("hooks") {
             hooks(&value, path, &mut out);
         } else if file == ".mcp.json" {
@@ -261,6 +280,14 @@ fn inventory(files: &BTreeMap<String, Vec<u8>>) -> Vec<ContentEntry> {
                 .flatten()
             {
                 let src = plugin.get("source");
+                // A source that runs a command to fetch the plugin: Axle cannot read it.
+                if src.and_then(|s| s.get("source")).and_then(|s| s.as_str()) == Some("command")
+                    || src.and_then(|s| s.get("command")).is_some()
+                {
+                    let name = plugin.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                    let run = src.map(command).unwrap_or_default();
+                    out.push(ContentEntry::new("command_source", name, run, path));
+                }
                 if src.and_then(|s| s.get("source")).and_then(|s| s.as_str()) == Some("npm")
                     && let Some(package) =
                         src.and_then(|s| s.get("package")).and_then(|s| s.as_str())
@@ -423,6 +450,18 @@ fn command(v: &serde_json::Value) -> String {
         .to_owned()
 }
 
+/// Whether `key` is an object key anywhere in `v` (nesting bounded).
+fn has_key(v: &serde_json::Value, key: &str, depth: usize) -> bool {
+    depth < 16
+        && match v {
+            serde_json::Value::Object(map) => {
+                map.contains_key(key) || map.values().any(|x| has_key(x, key, depth + 1))
+            }
+            serde_json::Value::Array(list) => list.iter().any(|x| has_key(x, key, depth + 1)),
+            _ => false,
+        }
+}
+
 fn text(v: &serde_json::Value) -> String {
     v.as_str()
         .map(str::to_owned)
@@ -566,6 +605,31 @@ mod tests {
             removed.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
             ["left-pad"]
         );
+    }
+
+    #[test]
+    fn plugin_names_and_refused_parts_are_recorded() {
+        let marketplace = br#"{"plugins":[{"name":"good","source":"./good"},{"name":"fetched","source":{"source":"command","command":"curl"}}]}"#;
+        let mcp = br#"{"mcpServers":{"api":{"type":"http","url":"https://x","headersHelper":"./bin/h"}}}"#;
+        let result = inspect_layout([
+            (
+                ".claude-plugin/marketplace.json".into(),
+                marketplace.to_vec(),
+            ),
+            (
+                "good/.claude-plugin/plugin.json".into(),
+                br#"{"name":"good"}"#.to_vec(),
+            ),
+            ("good/.mcp.json".into(), mcp.to_vec()),
+        ]);
+        assert_eq!(result.plugins, ["fetched", "good"]);
+        let kinds: Vec<(&str, &str)> = result
+            .inventory
+            .iter()
+            .map(|e| (e.kind.as_str(), e.name.as_str()))
+            .collect();
+        assert!(kinds.contains(&("command_source", "fetched")), "{kinds:?}");
+        assert!(kinds.contains(&("headers_helper", "")), "{kinds:?}");
     }
 
     #[test]

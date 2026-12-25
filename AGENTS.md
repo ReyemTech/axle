@@ -87,7 +87,7 @@ per-test state next to the link (`$(dirname "$0")`), not in the body.
 `docs/architecture.md` maps the tree; the load-bearing ideas:
 
 - **Layers:** `src/http/` (axum router: probes, `/v1`, `/mcp`, `/ui`, bearer auth, rate
-  limits) → `src/mcp/` (the 28 MCP tools, plus two deprecated aliases, on rmcp) and `src/ui/` → `src/service/` (business
+  limits) → `src/mcp/` (the 29 MCP tools, plus two deprecated aliases, on rmcp) and `src/ui/` → `src/service/` (business
   rules shared by MCP, `/v1` and the UI) → `src/store/` (`Store` trait with `sqlite/` and
   `postgres/` backends). Rules live in services and in the store's guarded SQL, not in handlers.
 - **Files by area, so parallel work touches different files.** The store, its backends and

@@ -2085,6 +2085,11 @@ The official marketplace's card names it and its pinned commit; **Approve instal
 makes that commit live, which is what starts serving it (nothing from it is enabled before).
 Other repositories' cards say **Untrusted · from owner/repo**.
 
+**Installed commit not approved** appears when a machine reports an expected plugin installed
+at a commit other than the one you approved ([Installing expected plugins](sources.md#installing-expected-plugins)):
+it names the plugin, the machine and both commits. **Mark resolved** closes it; the same
+commit on the same machine does not raise it again.
+
 `/ui/settings` holds your preferences. **Your defaults** apply everywhere; each
 project can override them for that project. Settings follows the bar's [project scope](#the-top-bar):
 in **All** scope it edits **Your defaults**, and in a project scope it edits that project's

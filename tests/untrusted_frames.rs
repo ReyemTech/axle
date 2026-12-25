@@ -460,6 +460,12 @@ store_matrix!(every_catalog_tool_frames_peer_text, |store: Arc<
         // No source is subscribed: a refusal (framing is pinned in
         // `mcp_tools::skill_get_serves_the_resolved_skills_and_a_disable_stops_them`).
         ("skill_get", &s.reader, json!({"name": "CANARY-skill"})),
+        // No question is open: a refusal that does not echo the name.
+        (
+            "plugin_answer",
+            &s.reader,
+            json!({"plugin": "CANARY-plugin", "answer": "later"}),
+        ),
         ("fetch_inbox", &s.reader, json!({})),
         ("search_messages", &s.reader, json!({"query": "CANARY"})),
         ("task_list", &s.reader, json!({})),

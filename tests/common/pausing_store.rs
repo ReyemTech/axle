@@ -4002,6 +4002,14 @@ impl Store for PausingStore {
         self.before("list_plugin_installs").await;
         self.inner.list_plugin_installs().await
     }
+    async fn put_plugin_answer(&self, answer: &PluginAnswer) -> StoreResult<()> {
+        self.before("put_plugin_answer").await;
+        self.inner.put_plugin_answer(answer).await
+    }
+    async fn plugin_answers(&self, host: &str, harness: &str) -> StoreResult<Vec<PluginAnswer>> {
+        self.before("plugin_answers").await;
+        self.inner.plugin_answers(host, harness).await
+    }
     async fn put_extension_approval(&self, x: &ExtensionApprovalWrite) -> StoreResult<()> {
         self.before("put_extension_approval").await;
         self.inner.put_extension_approval(x).await

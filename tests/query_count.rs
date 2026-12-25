@@ -845,7 +845,8 @@ async fn store_calls_per_route() {
     // whoami's findings summary: the session's reservations and two board reads. Held
     // tasks the human created add one read of their external refs (an imported task is
     // framed as from its source). Its skill list reads the sources (no source: nothing more).
-    budget("mcp whoami", &whoami, 12);
+    // Its plugin questions read the machine's install report (none reported: nothing more).
+    budget("mcp whoami", &whoami, 13);
     // `available_tasks` is ranked by fit: one read of the caller's capability profile.
     budget("mcp fetch_inbox", &fetch_inbox, 8);
     budget("mcp task_list", &task_list, 11);

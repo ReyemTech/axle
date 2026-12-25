@@ -3217,6 +3217,11 @@ pub trait Store: Send + Sync {
     /// Replace one machine's plugin install rows for a project and its global rows.
     async fn replace_plugin_installs(&self, report: &PluginInstallReport) -> StoreResult<()>;
     async fn list_plugin_installs(&self) -> StoreResult<Vec<PluginInstall>>;
+    /// Record one machine's answer about a plugin, replacing its earlier answer for the same
+    /// host, harness, project (or none) and plugin.
+    async fn put_plugin_answer(&self, answer: &PluginAnswer) -> StoreResult<()>;
+    /// One machine's answers, for every project.
+    async fn plugin_answers(&self, host: &str, harness: &str) -> StoreResult<Vec<PluginAnswer>>;
     async fn put_extension_approval(&self, approval: &ExtensionApprovalWrite) -> StoreResult<()>;
     async fn extension_approvals(
         &self,

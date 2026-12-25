@@ -3,7 +3,8 @@
 //! marketplace repository; only those from an expected source are kept. An expected source
 //! is one whose mode may install (`auto` or `install`) and that applies to the session's
 //! project. A source with nothing installed gets one `installed = false` row, global when it
-//! applies to every project, else for the project.
+//! applies to every project, else for the project. An installed commit the owner did not
+//! approve raises a card on Needs you (`plugin_asks::check_commit`).
 use time::OffsetDateTime;
 
 use crate::domain::Project;
@@ -38,6 +39,8 @@ pub async fn record(
         .collect();
     let mut rows = Vec::new();
     let mut repos = Vec::new();
+    // Installed commits to check against the approved one, after the report is stored.
+    let mut checks = Vec::new();
     for source in store.list_sources().await? {
         let everywhere = source.applies_to == serde_json::json!("all");
         let applies = everywhere
@@ -77,7 +80,10 @@ pub async fn record(
                 ("user", _) => rows.push(row(&p.plugin, true, None, Some(p))),
                 (_, Some(id)) => rows.push(row(&p.plugin, true, Some(id), Some(p))),
                 // A project-scoped install the server cannot tie to a project.
-                (_, None) => {}
+                (_, None) => continue,
+            }
+            if let Some(sha) = &p.git_commit_sha {
+                checks.push((source.clone(), p.plugin.clone(), sha.clone()));
             }
         }
         if rows.len() == before {
@@ -96,5 +102,11 @@ pub async fn record(
             now,
         })
         .await?;
+    for (source, plugin, sha) in checks {
+        crate::service::plugin_asks::check_commit(
+            store, &source, host, harness, &plugin, &sha, now,
+        )
+        .await?;
+    }
     Ok(count)
 }

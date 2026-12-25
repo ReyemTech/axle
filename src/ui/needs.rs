@@ -115,6 +115,9 @@ pub enum Need {
     SourceUpdate,
     /// A source with the auto policy took an update without review; keep or revert it.
     SourceAutoUpdated,
+    /// A machine reports an installed plugin at a commit the owner did not approve
+    /// (`service::plugin_asks::check_commit`).
+    PluginCommit,
     /// The GitHub App lacks a permission, event or webhook setting Axle asks for, or an
     /// installation has not accepted one (`service::github_app_sync`).
     GithubApp,
@@ -154,6 +157,7 @@ impl Need {
             | Need::SourceInstall
             | Need::SourceUpdate
             | Need::SourceAutoUpdated
+            | Need::PluginCommit
             | Need::GithubApp
             | Need::WaitingOnAgents
             | Need::ReviewCap
@@ -204,6 +208,7 @@ impl Need {
             Need::SourceInstall => "source-install",
             Need::SourceUpdate => "source-update",
             Need::SourceAutoUpdated => "source-auto-updated",
+            Need::PluginCommit => "plugin-commit",
             Need::GithubApp => "github-app",
             Need::WaitingOnAgents => "waiting-on-agents",
             Need::RunFailed => "run-failed",
@@ -241,6 +246,7 @@ impl Need {
             Need::SourceInstall => "Approve plugin install",
             Need::SourceUpdate => "Review source update",
             Need::SourceAutoUpdated => "Changed without review",
+            Need::PluginCommit => "Installed commit not approved",
             Need::GithubApp => "GitHub App settings",
             Need::WaitingOnAgents => "Waiting on agents",
             Need::RunFailed => "Fleet run failed",
@@ -282,6 +288,10 @@ impl Need {
             Need::SourceAutoUpdated => (
                 "source changed without review",
                 "sources changed without review",
+            ),
+            Need::PluginCommit => (
+                "installed commit not approved",
+                "installed commits not approved",
             ),
             Need::GithubApp => ("GitHub App settings", "GitHub App settings"),
             Need::WaitingOnAgents => ("waiting on agents", "waiting on agents"),
@@ -680,6 +690,8 @@ impl PluginContents {
                         "agent" => "Agent",
                         "plugin_dependency" => "Dependency plugin",
                         "npm_package" => "npm package",
+                        "headers_helper" => "Headers helper",
+                        "command_source" => "Command source",
                         _ => "Other",
                     },
                     url: e.url(),
@@ -912,7 +924,10 @@ pub(super) async fn needs_you(
 /// that has meanwhile been archived hides nothing and is pruned on the next full read.
 pub(super) async fn card_by_key(state: &AppState, key: &str) -> StoreResult<Option<NeedCard>> {
     let (kind, subject) = key.split_once(':').unwrap_or((key, ""));
-    if kind == "source_install" || kind == crate::service::sources::updates::KIND {
+    if kind == "source_install"
+        || kind == crate::service::sources::updates::KIND
+        || kind == crate::service::plugin_asks::COMMIT_KIND
+    {
         return Ok(source_install_needs(
             state.store.open_pending_changes().await?,
             state.clock.now(),
@@ -1050,10 +1065,33 @@ fn source_install_needs(
     let mut cards = Vec::new();
     for change in pending
         .into_iter()
-        .filter(|c| c.kind == "source_install" || c.kind == crate::service::sources::updates::KIND)
+        .filter(|c| {
+            c.kind == "source_install"
+                || c.kind == crate::service::sources::updates::KIND
+                || c.kind == crate::service::plugin_asks::COMMIT_KIND
+        })
         .filter(|c| only.is_none_or(|id| c.id.to_string() == id))
     {
-        let (need, title, preview) = if change.kind == "source_install" {
+        let (need, title, preview) = if change.kind == crate::service::plugin_asks::COMMIT_KIND {
+            let v = change.to_value.clone().unwrap_or_default();
+            let at = |k: &str| v.get(k).and_then(|s| s.as_str()).unwrap_or("").to_owned();
+            (
+                Need::PluginCommit,
+                peer_line(&change.subject, TITLE_CUT),
+                Some(peer_line(
+                    &format!(
+                        "{} on {}/{} is installed at {}; the owner approved {}. Reinstall it \
+                         on that machine at the approved commit, or approve the new commit.",
+                        at("plugin"),
+                        at("host"),
+                        at("harness"),
+                        at("installed_commit"),
+                        at("approved_commit"),
+                    ),
+                    PREVIEW,
+                )),
+            )
+        } else if change.kind == "source_install" {
             (
                 Need::SourceInstall,
                 peer_line(&change.subject, TITLE_CUT),
@@ -1102,6 +1140,7 @@ fn source_install_needs(
             config: change
                 .to_value
                 .as_ref()
+                .filter(|_| need != Need::PluginCommit)
                 .map(|v| ConfigCard::Plugin(PluginContents::from_value(v))),
             priority: None,
             autonomy_project: None,

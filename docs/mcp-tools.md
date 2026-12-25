@@ -1,6 +1,6 @@
 # MCP tools
 
-Axle serves 28 tools over MCP, plus two [deprecated aliases](#deprecated-aliases), both through `axl bridge` (stdio) and directly at `/mcp`
+Axle serves 29 tools over MCP, plus two [deprecated aliases](#deprecated-aliases), both through `axl bridge` (stdio) and directly at `/mcp`
 (Streamable HTTP). This page is the reference: what each tool does, its parameters, its
 errors, and an example.
 
@@ -17,7 +17,7 @@ project, after the rest, with their descriptions and results framed as
 | Area | Tools |
 |---|---|
 | Identity and discovery | [`whoami`](#whoami), [`settings_get`](#settings_get), [`project_list`](#project_list), [`agent_list`](#agent_list) |
-| Skills | [`skill_get`](#skill_get) |
+| Skills and plugins | [`skill_get`](#skill_get), [`plugin_answer`](#plugin_answer) |
 | Messages | [`send_message`](#send_message), [`fetch_inbox`](#fetch_inbox), [`ack_messages`](#ack_messages), [`search_messages`](#search_messages) |
 | Tasks | [`task_create`](#task_create), [`task_request`](#task_request), [`task_list`](#task_list), [`task_get`](#task_get), [`task_claim`](#task_claim), [`task_post`](#task_post), [`pr_thread_reply`](#pr_thread_reply), [`task_update`](#task_update), [`task_propose_plan`](#task_propose_plan), [`task_renew`](#task_renew), [`task_release`](#task_release), [`task_complete`](#task_complete) |
 | Delegations | [`delegation_list`](#delegation_list), [`delegation_get`](#delegation_get) |
@@ -97,6 +97,7 @@ decide what to run without asking (for example, auto-approve read-only tools):
 | `whoami` | yes | no | yes | no |
 | `settings_get` | yes | no | yes | no |
 | `skill_get` | yes | no | yes | no |
+| `plugin_answer` | no | no | yes | no |
 | `project_list` | yes | no | yes | no |
 | `agent_list` | yes | no | yes | no |
 | `send_message` | no | no | no | no |
@@ -270,7 +271,8 @@ limit, `allowed` is false and `reason` names both. Give the reason in the PR bod
 skip the review.
 
 `context` is the [agent instructions](concepts.md#agent-context) for your project, whole:
-the owner's text, then the project's, then a `## Skills` list of the skills below (cut to
+the owner's text, then the project's, then a `## Plugins to install` section with the
+questions in `plugin_asks` (left out when it does not fit), then a `## Skills` list of the skills below (cut to
 the 8,192-byte cap with a pointer back here). Follow them with the Axle rules. `bundle_rev`
 names the text; the SessionStart hook shows the same rev, and cuts a long text to fit.
 
@@ -295,6 +297,18 @@ Sources in `install` mode, personal sources, and the
 [official marketplace](sources.md#the-official-marketplace) until its pinned commit is
 approved, are not served here. A project turns a source or a skill off on its
 [Agent context page](web-ui.md#settings); the next call sees it.
+
+`plugin_asks` lists the expected plugins missing on this machine that the owner approved
+([Installing expected plugins](sources.md#installing-expected-plugins)), at most three:
+each `asks` entry has `plugin`, `repo`, `commit` (the approved one), `scope` (`machine` for a
+source set for all projects, `project` for one that lists projects), `summary` (what the
+source runs, counted by kind, in Axle's words), `question`, `options` and `command`, the exact
+install command, built from the validated names only. Ask the user with your question tool;
+on the first option run `command` (a `project` install from the project's folder), tell the
+user to run `/reload-plugins`, and record the answer with [`plugin_answer`](#plugin_answer).
+`refused` names expected plugins Axle will not ask about, with `reason` (a marketplace entry
+fetched by a command, or a `headersHelper`). Only Claude Code sessions are asked, and only
+after the machine's SessionStart hook has reported its installed plugins.
 
 `guardrails` says how to run the repository's [guardrails](guardrails.md): `command` is the
 check to run (`axl check`) before you push, and `enforce` is your project's
@@ -372,6 +386,31 @@ it sends `X-Axl-Skills: mcp` on its requests to `/mcp`, and `whoami` leaves thos
 only for such a session (as it does for a 2026-07-28 client that declares the extension in a
 request's `_meta`). `/mcp` keeps no session, so a client that only declared it in
 `initialize` keeps the full list.
+
+### `plugin_answer`
+
+Records the user's answer to a plugin question from [`whoami`](#whoami)'s `plugin_asks`
+(the SessionStart text carries the same questions). A question for all projects is answered
+for this machine and harness; a project question for this project only. A new answer
+replaces the earlier one.
+
+| Parameter | Type | Notes |
+|---|---|---|
+| `plugin` | string | Required. The plugin's name, as `plugin_asks` lists it. |
+| `answer` | string | Required. `installed` (the user said yes and the command ran), `later` (Not now: asked again after 7 days or at a newly approved commit) or `never`. |
+
+```json
+{
+  "plugin": "impeccable",
+  "repo": "pbakaus/impeccable",
+  "answer": "later",
+  "scope": "machine",
+  "asked_again_after": "2027-01-01T12:00:00Z"
+}
+```
+
+`asked_again_after` is `null` for `never`. Error: `no plugin question by that name is open for
+this session` (it is not in `plugin_asks`).
 
 ### `settings_get`
 
