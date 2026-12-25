@@ -1,11 +1,10 @@
 # Build time and the workspace split (axl-22179111)
 
-**Status:** analysis and plan. No product code changes. Phase 1 is static analysis only:
-**no build was timed**, because three other builds were running on this machine. Each number
-below is marked **measured** (counted from the tree, `cargo tree` or git history) or
-**estimated**. Phase 2, the timings, is the
-[measurement plan](#measurement-plan-to-run-on-a-quiet-machine) at the end, with
-`scripts/dev/build-timings.sh`. It supersedes the crate sketch in
+**Status:** analysis and plan. No product code changes. Phase 1 (sections 1–7) is static
+analysis: each number there is marked **measured** (counted from the tree, `cargo tree` or
+git history) or **estimated**. Phase 2 timed the builds on a quiet machine with
+`scripts/dev/build-timings.sh`; see [Measured](#measured-phase-2-2026-12-25). **Its result:
+no-go on the split for now; turn incremental compilation back on for builder slots first.** It supersedes the crate sketch in
 `2026-12-10-local-build-speed-design.md`, which had no dependency graph behind it.
 
 ## Summary
@@ -33,7 +32,11 @@ below is marked **measured** (counted from the tree, `cargo tree` or git history
 - **Effort (estimated):** about 2 agent-days of small preparation PRs in today's single
   crate, about 2–3 agent-days for the split PR, and an optional 2 days to give each crate its
   own tests.
-- **Expected gain (estimated, to verify with Phase 2):** the split shortens the warm
+- **Measured (Phase 2):** with incremental on, every one-line edit costs about 13 s to a
+  binary whichever layer it is in, and 37 s to every test binary. With
+  `CARGO_INCREMENTAL=0` (builder briefs today) it is 96 s and 269 s. Cold build 157 s, cold
+  test build 222 s more. The split's upside is bounded by those 13 s.
+- **Expected gain (Phase 1 estimate):** the split shortens the warm
   edit-build loop, not cold builds. Over the last 30 days, **34 % of commits** touched only
   `axl-server`, only `axl-client`, or only tests. With the split, each of those skips at
   least the store and the engine (about 215k lines), or the whole server half. Commits that
@@ -244,7 +247,7 @@ private `mod`, macros (`macro_rules!` defined in one crate and used in another n
 | `Store` trait | **516 async methods** under `#[async_trait]` | Implemented by `SqliteStore`, `PostgresStore`, `MeteredStore` (4.9k lines) and the test `PausingStore` (4.0k lines). That is about 2,000 boxed futures, all in one crate today. |
 | `#[async_trait]` total | 121 uses | |
 | `sqlx::query*()` runtime calls | **2,175** | No `query!` macros and no `.sqlx/` cache, so builds need no database and no offline mode. |
-| `sqlx` macros feature | `migrate!` (2) + `derive(FromRow)` (5, `store/process_metrics.rs`) | `cargo tree -i libsqlite3-sys` shows that the `sqlx-macros` proc macro pulls **`sqlx-sqlite` with bundled SQLite (C), rustls-ring and tokio, built for the host**. These may compile twice in a cold build. Phase 2 confirms it in `--timings`. Fix if it does: a runtime `Migrator` built from `include_str!`, plus 5 hand-written `FromRow` impls, then drop `sqlx/macros`. |
+| `sqlx` macros feature | `migrate!` (2) + `derive(FromRow)` (5, `store/process_metrics.rs`) | `cargo tree -i libsqlite3-sys` shows that the `sqlx-macros` proc macro pulls **`sqlx-sqlite` with bundled SQLite (C), rustls-ring and tokio, built for the host**. Phase 2 confirmed they compile twice, but each copy takes about 1.3 s, so the fix is not worth it: a runtime `Migrator` built from `include_str!`, plus 5 hand-written `FromRow` impls, then drop `sqlx/macros`. |
 | askama | 75 `#[derive(Template)]`, 102 template files, 5,937 lines | All in `ui`. Any template edit recompiles the whole `axle-mcp` crate today. |
 | rmcp | 31 `#[tool]`, 2 `#[tool_router]`/`#[tool_handler]` | |
 | axum | 275 `.route(` calls | One large router type in `http/mod.rs`. |
@@ -253,7 +256,7 @@ private `mod`, macros (`macro_rules!` defined in one crate and used in another n
 | deps | 293 unique packages (normal + build) | |
 | `build.rs` | trivial: sets `AXL_TARGET`, reruns when `migrations/` changes | It never reruns on Rust edits. |
 | `include_str!`/`include_bytes!` | 55 | The static assets are 792 KB and the migrations 1.2 MB. |
-| Profiles | `dev`: `debug = "line-tables-only"`, deps `debug = false` | Already lean. Incremental is cargo's default (on). There is no `.cargo/config.toml`, linker override or `codegen-backend`. |
+| Profiles | `dev`: `debug = "line-tables-only"`, deps `debug = false` | Already lean. Incremental is cargo's default (on). The repo has no `.cargo/config.toml`, linker override or `codegen-backend`; this machine's user-level `~/.cargo/config.toml` sets `build.build-dir` on the external volume and `build.jobs = 4`. |
 | Tests | 11 area binaries (+1 thin) | Each links the whole `axle` library. 267k lines of test code rebuild after **any** library edit, because cargo does not skip dependents when a dependency changes only internally. |
 
 The prior spec (`2026-12-10-local-build-speed-design.md`) has **no valid timings**: both cold
@@ -327,6 +330,114 @@ installer cover every release target. (b) is also what makes the no-move split p
   and #748 (release).
 - **Step A PRs are ordinary small PRs.** They overlap only with work in the same files;
   declare `paths` on their tasks.
+
+## Measured (Phase 2, 2026-12-25)
+
+**Setup.** Apple M4, 10 cores, 24 GB RAM, macOS (Darwin 27.2). rustc 1.101.0 (2026-12-22),
+cargo 1.101.0, stable only. Measured on main at `0a97e2e` plus this branch's doc commit.
+Every target dir and build dir was on the external volume
+(`/Volumes/ReyemTech/cargo-build/timings/target-<config>`, build-dir pinned to the same
+place). The user-level `~/.cargo/config.toml` sets `build.jobs = 4`, so **every number is at
+`-j4`**, the way builders run. No other cargo or rustc ran during the timed steps (checked
+with `pgrep -x` before each stage and with a 20 s watcher during them). Wall-clock seconds.
+Warm steps are the **median of 3 runs**; cold steps say how many runs they are.
+
+**Probes.** The script's probe appends an unused `const` (the compiler must re-check the
+crate, but codegen is reused). A second probe, run by hand, puts
+`std::hint::black_box(N);` into a function body (`TaskService::create` in
+`src/service/tasks.rs`, `HomeView::of` in `src/ui/home.rs`), so the touched code is
+generated again. "→ all tests" is timed right after "→ build", so it is the extra cost on
+top of the build; edit → all tests from a fresh edit is the sum of the two columns.
+
+| Step | Incremental on | Incremental off |
+|---|---|---|
+| Cold `cargo build` | **157 s** (median of 3: 156, 157, 158) | 131 s (1 run) |
+| Cold `cargo test --no-run` (after the cold build) | **222 s** (median of 3: 220, 222, 228) | 180 s (1 run) |
+| Cold thin `cargo build -p axl` (after the two above, deps shared) | 18 s (median of 3) | 16 s (1 run) |
+| `axle-mcp` lib unit inside the cold build (`--timings`) | 120 s of 157 s; deps done at 35 s | – |
+| Target dir after build + all tests | 14 GB | 8.7 GB |
+
+Warm one-line edits, incremental on (median of 3, seconds):
+
+| Edit (layer) | → `cargo build` | → all tests, extra | → `--test ui` only |
+|---|---|---|---|
+| `src/domain.rs` (core) | 13.7 | 24.0 | 12.8 |
+| `src/store/sqlite/tasks.rs` (store) | 13.2 | 23.8 | 12.8 |
+| `src/service/tasks.rs` (engine) | 13.3 | 23.6 | 12.9 |
+| `src/ui/home.rs` (server) | 13.3 | 24.2 | 13.7 |
+| `templates/home.html` (askama) | 12.5 | 22.9 | 11.8 |
+| `src/cli/status.rs` (client) | 13.4 | 24.2 | 12.9 |
+| Function-body edit, `service/tasks.rs` | 17.1 | 28.7 | – |
+| Function-body edit, `ui/home.rs` | 17.1 | 29.4 | – |
+| `cargo test --no-run --lib` only, after a const edit + build | 9.1 (of the 24 s) | – | – |
+
+The first body-edit run of each file was slower (19.1/54.3 s and 32.9/73.2 s); the two
+runs after it agreed to 0.2 s, so the median is the steady state.
+
+Warm edits, **incremental off** (`CARGO_INCREMENTAL=0`, what builder briefs set today),
+median of 3:
+
+| Edit | → `cargo build` | → all tests, extra | → `--test ui` only |
+|---|---|---|---|
+| `src/store/sqlite/tasks.rs` | 95.9 | 172.9 | 103.2 |
+| `src/ui/home.rs` | 96.1 | 175.8 | 103.1 |
+
+Not measured (needs a nightly toolchain, none installed, and none was installed for this):
+M6 Cranelift, M7 `-Ztime-passes` (so **no direct front end / codegen / link split and no
+test-binary link time**), M8 `-Zmacro-stats`, M10 `-Zthreads`. M11 needs `cargo-llvm-lines`
+(not installed). M9 is Linux only.
+
+Other findings from the `--timings` HTML:
+
+- **The host-side sqlx copy is real but cheap.** `libsqlite3-sys` (build script) and
+  `sqlx-sqlite` each build twice; each copy takes about 1.3 s. Not worth the section 5 fix.
+- **`aws-lc-sys` is the largest dependency:** its build script runs 20.6 s in the cold build
+  (6.6 s → 27.2 s). It comes from `reqwest` 0.13's default rustls provider (`aws-lc-rs`),
+  while `ring` is also built. Whether it sits on the cold critical path was not checked.
+- **The cold test build is one long serial crate plus a tail.** The lib (141 s) and its
+  `cfg(test)` copy (114 s) build side by side from 8 s; then the 11 area binaries take
+  17–40 s each, four at a time, from 148 s to 222 s.
+
+### What this means
+
+- **Incremental compilation is the big lever, not the split.** With it on, any one-line
+  edit is about **13 s to a binary** and about **37 s to every test binary** (13 + 24). With
+  it off, as builders run today, the same edit is **96 s** and **269 s** (96 + 173): 7× slower.
+  It costs about 5 GB more per slot (14 vs 8.7 GB after build plus all tests). The 30–40 GB
+  per slot that led to `CARGO_INCREMENTAL=0` on 2026-12-02 was with about 200 test binaries;
+  there are 11 now, and the installer's stale-cache sweep (`docs/local-cargo-cache.md`)
+  exists.
+- **Where the edit lands does not matter today.** Core, store, engine, server, template and
+  client edits all cost the same 12.5–13.7 s. That is the fixed cost of re-checking one
+  343k-line crate and linking. A function-body edit adds about 4 s of codegen. So the split's
+  ceiling on the build loop is these ~13 s: an edit in `axl-server` would skip re-checking
+  store and engine, perhaps saving 5–8 s per edit (estimated; without `-Ztime-passes` we
+  cannot say how much of the 13 s is front end).
+- **The all-tests loop is mostly test code, not the library.** The extra 24 s after a build
+  is about 9 s for the `cfg(test)` lib copy (measured with `--lib`) and about 15 s for the
+  11 area binaries. The split alone (step B) does not shrink either; only step C (tests per
+  crate) would.
+- **Cold builds are short.** About 2.6 minutes for the binary and 3.7 more for every
+  test binary, against about 22 minutes to *run* the full nextest suite. Build time is not
+  where a full test run goes.
+- **Incremental off is faster cold** (131 vs 157 s build, 180 vs 222 s tests, single runs),
+  which fits CI, which builds from scratch.
+
+### Recommendation
+
+**No-go on the workspace split for now. Do the quick win first.**
+
+1. **Turn incremental back on for builder slots** (drop `CARGO_INCREMENTAL=0` from build
+   briefs; keep it in CI and for one-shot cold builds). Measured gain: edit → binary
+   96 → 13 s, edit → all tests 269 → 37 s. Watch per-slot disk for a week; the sweep and
+   the 11-binary layout should hold it near the measured 14 GB.
+2. Optional, small: switch `reqwest` to the `ring` rustls provider to drop `aws-lc-sys`
+   from cold builds (up to 20 s, unverified on the critical path).
+3. **Revisit the split only if** the incremental loop still hurts after (1). Its upside is
+   now bounded at roughly 5–8 s of a 13 s build loop for edits above `store` (estimated),
+   for 4–7 agent-days of work. Before deciding, run M7 (`-Ztime-passes`) with a nightly to
+   see how much of the 13 s is front end; if most of it is link or fixed overhead, the split
+   buys almost nothing.
 
 ## Measurement plan (to run on a quiet machine)
 
