@@ -3323,12 +3323,14 @@ impl Store for SqliteStore {
     ) -> StoreResult<Option<ConfigSnapshot>> {
         SqliteStore::latest_config_snapshot(self, source_id, commit_sha).await
     }
-    async fn config_snapshot_history(
+    async fn registry_entry_read(
         &self,
         source_id: uuid::Uuid,
-        limit: u32,
-    ) -> StoreResult<Vec<ConfigSnapshot>> {
-        SqliteStore::config_snapshot_history(self, source_id, limit).await
+        name: &str,
+        version: &str,
+        checksum: &str,
+    ) -> StoreResult<Option<ConfigSnapshot>> {
+        SqliteStore::registry_entry_read(self, source_id, name, version, checksum).await
     }
     async fn publish_registry_read(
         &self,

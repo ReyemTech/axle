@@ -622,20 +622,23 @@ impl SqliteStore {
             .map(|r| snapshot_of(&r))
             .transpose()
     }
-    pub(super) async fn config_snapshot_history(
+    pub(super) async fn registry_entry_read(
         &self,
         source_id: Uuid,
-        limit: u32,
-    ) -> StoreResult<Vec<ConfigSnapshot>> {
-        sqlx::query("SELECT id,project_id,source_id,commit_sha,path,blob_sha,parsed_json,errors,state,created_at FROM config_snapshots WHERE scope_id = ?1 AND source_id = ?2 AND state = 'valid' ORDER BY created_at DESC, id DESC LIMIT ?3")
+        name: &str,
+        version: &str,
+        checksum: &str,
+    ) -> StoreResult<Option<ConfigSnapshot>> {
+        sqlx::query("SELECT id,project_id,source_id,commit_sha,path,blob_sha,parsed_json,errors,state,created_at FROM config_snapshots c WHERE scope_id = ?1 AND source_id = ?2 AND state = 'valid' AND EXISTS (SELECT 1 FROM json_each(c.parsed_json, '$.entries') e WHERE json_extract(e.value, '$.name') = ?3 AND json_extract(e.value, '$.version') = ?4 AND json_extract(e.value, '$.checksum') = ?5) ORDER BY created_at DESC, id DESC LIMIT 1")
             .bind(self.db.scope())
             .bind(source_id.to_string())
-            .bind(i64::from(limit))
-            .fetch_all(&mut *self.db.read().await?)
+            .bind(name)
+            .bind(version)
+            .bind(checksum)
+            .fetch_optional(&mut *self.db.read().await?)
             .await?
-            .iter()
-            .map(snapshot_of)
-            .collect()
+            .map(|r| snapshot_of(&r))
+            .transpose()
     }
     pub(super) async fn publish_registry_read(
         &self,

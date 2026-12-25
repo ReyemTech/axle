@@ -3855,13 +3855,17 @@ impl Store for PausingStore {
         self.before("list_extension_registries").await;
         self.inner.list_extension_registries().await
     }
-    async fn config_snapshot_history(
+    async fn registry_entry_read(
         &self,
         source_id: uuid::Uuid,
-        limit: u32,
-    ) -> StoreResult<Vec<ConfigSnapshot>> {
-        self.before("config_snapshot_history").await;
-        self.inner.config_snapshot_history(source_id, limit).await
+        name: &str,
+        version: &str,
+        checksum: &str,
+    ) -> StoreResult<Option<ConfigSnapshot>> {
+        self.before("registry_entry_read").await;
+        self.inner
+            .registry_entry_read(source_id, name, version, checksum)
+            .await
     }
     async fn latest_config_snapshot(
         &self,

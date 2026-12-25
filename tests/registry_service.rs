@@ -1626,3 +1626,82 @@ store_matrix!(
         assert_eq!(sources[0].applies_to, json!([project_id.to_string()]));
     }
 );
+
+store_matrix!(
+    a_skill_source_kill_switch_finds_an_entry_older_than_any_read_window,
+    |store: Arc<dyn Store>| async move {
+        let project_id = project(&*store, "skills").await.as_uuid();
+        let repo: Shared = Arc::new(Mutex::new(Repo {
+            commit: sha('e'),
+            manifest: skill_source_manifest("acme/skills", "1", &sha('a')),
+            file: String::new(),
+        }));
+        let svc = service(store.clone(), repo.clone()).await;
+        let registry = svc.add("acme/registry", "owner").await.unwrap();
+        let entry = registry.entries[0].clone();
+        svc.approve(project_id, registry.id, &entry, "live", "owner")
+            .await
+            .unwrap();
+        // More later reads without the entry than the registry's history window holds.
+        repo.lock().unwrap().manifest = "version = 1\n".into();
+        for i in 0..=axle::service::registry::HISTORY_READS {
+            repo.lock().unwrap().commit = format!("{i:040x}");
+            svc.refresh("acme/registry", "owner").await.unwrap();
+        }
+        svc.set_extension_state(
+            project_id,
+            registry.id,
+            &entry.name,
+            "1",
+            "disabled",
+            "owner",
+        )
+        .await
+        .unwrap();
+        assert!(switched_off(&*store, project_id, "acme/skills").await);
+    }
+);
+
+store_matrix!(
+    a_kill_switch_that_cannot_resolve_its_entry_fails_and_records_nothing,
+    |store: Arc<dyn Store>| async move {
+        let project_id = project(&*store, "skills").await.as_uuid();
+        let repo: Shared = Arc::new(Mutex::new(Repo {
+            commit: sha('e'),
+            manifest: "version = 1\n".into(),
+            file: String::new(),
+        }));
+        let svc = service(store.clone(), repo).await;
+        let registry = svc.add("acme/registry", "owner").await.unwrap();
+        // An approval of an entry no read of the registry holds.
+        store
+            .put_extension_approval(&axle::store::ExtensionApprovalWrite {
+                project_id,
+                registry_id: registry.id,
+                name: "acme.gone".into(),
+                version: "1".into(),
+                checksum: "sha256:0".into(),
+                permissions: json!([]),
+                mode: "live".into(),
+                state: "enabled".into(),
+                now: datetime!(2026-12-21 9:00 UTC),
+                clears_pin: true,
+            })
+            .await
+            .unwrap();
+        assert!(
+            svc.set_extension_state(
+                project_id,
+                registry.id,
+                "acme.gone",
+                "1",
+                "disabled",
+                "owner"
+            )
+            .await
+            .is_err()
+        );
+        let approvals = store.extension_approvals(project_id).await.unwrap();
+        assert_eq!(approvals[0].state, "enabled");
+    }
+);

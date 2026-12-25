@@ -982,15 +982,21 @@ async fn apply_extension_config_change_atomic(
     // approved entry, so a refreshed or dropped entry is still switched.
     let mut switches = Vec::<(Uuid, String, bool)>::new();
     for a in &approval_writes {
-        if let Some(repo) = crate::service::registry::skill_source_repo(
+        // An approval whose entry no read holds switches only the approval: a file can always
+        // turn off an extension it can no longer resolve.
+        let entry = crate::service::registry::approved_entry(
             &*state.store,
             a.registry_id,
             &a.name,
             &a.version,
             &a.checksum,
         )
-        .await?
-        {
+        .await?;
+        let repo = match &entry {
+            Some(e) => crate::service::registry::skill_source_repo(&*state.store, e).await?,
+            None => None,
+        };
+        if let Some(repo) = repo {
             switches.push((a.project_id, repo, a.state == "enabled"));
         }
     }

@@ -156,42 +156,39 @@ impl Entry {
     }
 }
 
-/// The repository a project's approved `skill-source` entry subscribed: read from the approved
-/// entry itself, found by name, version and checksum among the registry's reads (so an entry a
-/// refresh changed or dropped still resolves), and spelled as the matching subscription
-/// stores it (case-insensitively; the entry's own spelling when none is subscribed). `None`:
-/// no read holds such a `skill-source` entry.
-pub async fn skill_source_repo(
+/// The approved entry itself, found by name, version and checksum in any read of registry
+/// `registry_id` (so an entry a refresh changed or dropped still resolves, however long ago).
+/// `None`: no read holds it.
+pub async fn approved_entry(
     store: &dyn Store,
     registry_id: Uuid,
     name: &str,
     version: &str,
     checksum: &str,
-) -> Result<Option<String>, StoreError> {
-    let mut repo = None;
-    for snapshot in store
-        .config_snapshot_history(registry_id, HISTORY_READS)
+) -> Result<Option<Entry>, StoreError> {
+    Ok(store
+        .registry_entry_read(registry_id, name, version, checksum)
         .await?
-    {
-        let Some(parsed) = snapshot
-            .parsed_json
-            .and_then(|v| serde_json::from_value::<Parsed>(v).ok())
-        else {
-            continue;
-        };
-        if let Some(e) = parsed.entries.iter().find(|e| {
-            e.kind == "skill-source"
-                && e.name == name
-                && e.version == version
-                && e.checksum == checksum
-        }) {
-            repo = Some(e.text("repo").to_owned());
-            break;
-        }
-    }
-    let Some(repo) = repo else {
+        .and_then(|s| s.parsed_json)
+        .and_then(|v| serde_json::from_value::<Parsed>(v).ok())
+        .and_then(|p| {
+            p.entries
+                .into_iter()
+                .find(|e| e.name == name && e.version == version && e.checksum == checksum)
+        }))
+}
+
+/// The repository an approved `skill-source` entry subscribed, spelled as the matching
+/// subscription stores it (case-insensitively; the entry's own spelling when none is
+/// subscribed). `None` for any other kind.
+pub async fn skill_source_repo(
+    store: &dyn Store,
+    entry: &Entry,
+) -> Result<Option<String>, StoreError> {
+    if entry.kind != "skill-source" {
         return Ok(None);
-    };
+    }
+    let repo = entry.text("repo").to_owned();
     Ok(Some(
         store
             .list_sources()
@@ -856,9 +853,17 @@ impl RegistryService {
             if entry.kind == "skill-source" {
                 self.subscribe_skill_source(project_id, entry).await?;
             }
-        } else if let Some(repo) =
-            skill_source_repo(&*self.store, registry_id, name, version, &old.checksum).await?
-        {
+        } else if let Some(repo) = {
+            // A kill switch must not report success without knowing what it switches off.
+            let entry = approved_entry(&*self.store, registry_id, name, version, &old.checksum)
+                .await?
+                .ok_or_else(|| {
+                    RegistryError::BadSpec(format!(
+                        "{name} {version}: no read of its registry holds the approved entry, so what it switches off is unknown"
+                    ))
+                })?;
+            skill_source_repo(&*self.store, &entry).await?
+        } {
             // The kill switch turns the subscription off for this project, as the Agent
             // context page's switch does, for the repo the approved entry names.
             self.store

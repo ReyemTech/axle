@@ -536,19 +536,22 @@ impl PostgresStore {
             .map(|r| snapshot_of(&r))
             .transpose()
     }
-    pub(super) async fn config_snapshot_history(
+    pub(super) async fn registry_entry_read(
         &self,
         source_id: Uuid,
-        limit: u32,
-    ) -> StoreResult<Vec<ConfigSnapshot>> {
-        sqlx::query("SELECT id,project_id,source_id,commit_sha,path,blob_sha,parsed_json,errors,state,created_at FROM config_snapshots WHERE scope_id = axl_current_scope() AND source_id = $1 AND state = 'valid' ORDER BY created_at DESC, id DESC LIMIT $2")
+        name: &str,
+        version: &str,
+        checksum: &str,
+    ) -> StoreResult<Option<ConfigSnapshot>> {
+        sqlx::query("SELECT id,project_id,source_id,commit_sha,path,blob_sha,parsed_json,errors,state,created_at FROM config_snapshots WHERE scope_id = axl_current_scope() AND source_id = $1 AND state = 'valid' AND parsed_json->'entries' @> jsonb_build_array(jsonb_build_object('name', $2::text, 'version', $3::text, 'checksum', $4::text)) ORDER BY created_at DESC, id DESC LIMIT 1")
             .bind(source_id)
-            .bind(i64::from(limit))
-            .fetch_all(&mut *self.db.read().await?)
+            .bind(name)
+            .bind(version)
+            .bind(checksum)
+            .fetch_optional(&mut *self.db.read().await?)
             .await?
-            .iter()
-            .map(snapshot_of)
-            .collect()
+            .map(|r| snapshot_of(&r))
+            .transpose()
     }
     pub(super) async fn publish_registry_read(
         &self,
