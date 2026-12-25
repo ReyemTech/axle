@@ -49,6 +49,7 @@ name = "macmini"                 # each run's agent is <name>.f<slot>, e.g. macm
 capacity = 1                     # runs at once
 work_root = "~/.axl/runs"        # one directory per run
 labels = ["arm64"]
+executor = "local"               # or "docker", or a [recipe.<name>] (see Executors)
 permission_profile = "sandboxed" # or "full"
 allow = ["Bash(cargo:*)"]        # Claude Code's extra tools under acceptEdits
 
@@ -119,6 +120,118 @@ network access. Interactive Codex sessions never load it. `axl uninstall` remove
 node's (`run_lost`) is stopped with `SIGTERM` to its whole process group, then `SIGKILL`
 after 10 seconds. When the daemon itself stops, its runs stop with it; Axle then retries
 them once their lease lapses.
+
+## Executors: local, Docker or a recipe
+
+`executor` in `node.toml` says where a node runs each run:
+
+| `executor` | Where a run runs |
+|---|---|
+| `local` (default) | A child process on the node, as above. |
+| `docker` | A disposable container per run, from the `[docker]` image. |
+| any other name | The owner's own scripts in `[recipe.<name>]` make and remove an environment per run. |
+
+Only whoever can write `node.toml` defines an executor: a project, a run or a repository
+file can only select a node (by [name or labels](#placement-which-node-takes-a-run)). A node
+reports the label `executor:<name>` for any executor but `local`, and the Fleet page warns
+that its scripts run with the rights of the user who runs `axl node`. Restart the node
+service after changing it.
+
+### Docker
+
+```toml
+executor = "docker"
+
+[docker]
+image = "axl-fleet:latest"
+server_url = "http://host.docker.internal:7420"  # the server as a container reaches it; default server_url
+network = "axl-egress"                           # optional; default Docker's bridge network
+memory = "8g"                                    # optional
+cpus = "4"                                       # optional
+
+[docker.login]
+claude_token = "~/.axl/logins/claude-oauth-token"
+codex_auth = "~/.codex/auth.json"
+```
+
+**Before the first run**, sign in once for the containers:
+
+1. Run `claude setup-token` on the node and save the token it prints in a file only you can
+   read:
+
+   ```sh
+   mkdir -p ~/.axl/logins
+   (umask 077; pbpaste > ~/.axl/logins/claude-oauth-token)   # or paste it with an editor
+   ```
+
+   The token is long-lived and inference-only. A container cannot read the macOS Keychain,
+   where Claude Code keeps its usual login.
+2. For Codex, sign in on the node with `codex login`; `codex_auth` names its `auth.json`.
+3. Build the image with [`examples/fleet-image/Dockerfile`](../examples/fleet-image/Dockerfile).
+   It needs the harness CLIs, `git`, `ca-certificates` (Codex cannot reach OpenAI without
+   them) and the **same `axl` version as the node**: a node whose image has another `axl`
+   offers nothing. Rebuild it after every `axl` upgrade.
+
+Each run is `docker run --rm -i --init`, named `axl-run-<run>` and labelled
+`axl.run=<run>` and `axl.node=<node>`:
+
+- **Locked down:** your uid and gid (not root), `--cap-drop ALL`,
+  `--security-opt no-new-privileges`, `--pids-limit 4096`, a tmpfs home. Never
+  `--privileged`, never the Docker socket.
+- **Mounts:** the run directory (read-write, at the same path) and the two login files,
+  each **read-only**. A login file that does not exist is not mounted. axl passes the paths
+  to Docker and never opens the files; whole login folders are never mounted.
+- **Logins inside:** the container reads the Claude token from its file into
+  `CLAUDE_CODE_OAUTH_TOKEN` (never `docker run -e`, which `docker inspect` would show), and
+  copies `auth.json` into a tmpfs `CODEX_HOME`. A login refreshed inside a container is
+  never written back to the node.
+- **The container is the sandbox:** the run inside is `full` (no prompts), so a
+  `sandboxed` Docker node offers Codex too. The claim, with the run's token, goes in on the
+  container's standard input.
+- **Stopping:** `SIGTERM` to the `docker run` client, which passes it to the container
+  (`--init` makes Codex honour it), then `docker rm -f` after 10 seconds. After every run
+  the node runs `docker rm -f` too.
+- **8-hour limit:** the node stops a container run 8 hours after it started and fails it, so
+  no run outlives the mounted logins' access tokens.
+- **After a crash:** at start-up the node removes every container labelled with its name.
+- **Egress:** without `network` a container reaches the internet and your LAN. Create a
+  Docker network with the egress you want and name it in `network`.
+
+A run in a container clones with its GitHub App token only: without one, it has no git
+credentials and can clone public repositories only. The node probes the image (its
+harnesses' `--version`) every 5 minutes; pull or build the image before you start the node.
+
+### Recipes
+
+```toml
+executor = "vm"
+
+[recipe.vm]
+create = "my-vm create --name axl-$AXL_FLEET_RUN"   # its first output line is the target
+start = 'ssh "$AXL_RECIPE_TARGET" axl node exec-run --run "$AXL_FLEET_RUN"'
+destroy = 'my-vm delete "$AXL_RECIPE_TARGET"'
+create_timeout_secs = 600                            # default 600
+destroy_timeout_secs = 600                           # default 600
+max_session_minutes = 480                            # optional: the node stops a run after this
+```
+
+Each script runs with `sh -c` as the node's user, with `AXL_FLEET_RUN`, `AXL_RUN_DIR`,
+`AXL_RECIPE_TARGET` (empty before `create`) and `AXL` (this `axl`) in its environment;
+axl never splices a value into the script text. Only `start` is required.
+
+1. Before `create`, the node writes `<work_root>/.journal/<run>.json` (0600: the run, the
+   recipe, the target and the process group; no token, no script text).
+2. `create` runs in its own process group; past `create_timeout_secs` the group is killed
+   and the run fails with the reason.
+3. `start` gets the claim, with the run's token, on its standard input: pass it through to
+   `axl node exec-run` in the environment (`ssh` does), never into a file or argv. The
+   environment needs `axl`, `git` and the harness, signed in. A recipe node offers the
+   harnesses installed on the node itself, so install the same ones in the environment.
+4. `destroy` runs on every path: after a finish, a failed or timed-out `create`, a cancel,
+   the run limit, and the daemon stopping. If the node itself died, the next start stops
+   the leftover process group and runs `destroy` with the journaled target. A failed
+   `destroy` keeps the journal entry (`axl node status` lists it) and is tried again at the
+   next start; make `destroy` safe to run twice.
 
 ## Run a task on the fleet
 
@@ -226,4 +339,9 @@ server.
 - **`run_lost`.** The node stopped reporting (asleep, offline) long enough for the lease to
   lapse, or the run was cancelled. The node stops the run when it hears this; Axle retries
   it as the project's `fleet.max_retries` allows.
+- **A Docker node offers nothing.** Its log says why: the image's `axl` differs from the
+  node's (rebuild the image), or `docker` is not on the service's `PATH`. A harness shows
+  "needs sign-in" when its `[docker.login]` file is missing.
+- **"stopped at this node's run limit".** A container run reached 8 hours, or a recipe run
+  its `max_session_minutes`.
 - **The daemon's log.** `axl service logs --node`, or `~/.axl/logs/node.log`.

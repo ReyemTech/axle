@@ -4,9 +4,11 @@
 
 pub mod api;
 pub mod config;
+pub mod docker;
 pub mod exec;
 pub mod git_credential;
 pub mod harness;
+pub mod recipe;
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -40,6 +42,24 @@ fn tick() -> Duration {
         .map_or(TICK, Duration::from_millis)
 }
 
+/// How long a run may go before the node stops it: 8 h in a container, a recipe's
+/// `max_session_minutes`, none for a local run. `AXL_NODE_RUN_LIMIT_MS` overrides it (tests).
+fn run_limit(cfg: &NodeConfig) -> Option<Duration> {
+    if let Some(ms) = std::env::var("AXL_NODE_RUN_LIMIT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        return Some(Duration::from_millis(ms));
+    }
+    match cfg.executor() {
+        config::DOCKER => Some(docker::MAX_RUN),
+        _ => cfg
+            .recipe()
+            .and_then(|(_, r)| r.max_session_minutes)
+            .map(|m| Duration::from_secs(m * 60)),
+    }
+}
+
 fn now_rfc3339() -> String {
     time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
@@ -66,6 +86,9 @@ struct Child {
     pid: u32,
     /// When it was told to stop (`SIGTERM`); `SIGKILL` follows after `KILL_GRACE`.
     stopping: Option<Instant>,
+    started: Instant,
+    /// Stopped by the node's run limit: the node reports how it ended.
+    limit_hit: bool,
 }
 
 struct Daemon {
@@ -110,12 +133,18 @@ impl Daemon {
 
     async fn probe(&mut self) {
         let mut offers = Vec::new();
-        for h in wire::HARNESSES {
-            if let Some(o) = harness::probe(&self.cfg, h).await {
-                if o.signed_in() {
-                    self.needs_login.remove(h);
+        if let (config::DOCKER, Some(d)) = (self.cfg.executor(), &self.cfg.docker) {
+            offers = docker::probe(&self.cfg, d, &self.home).await;
+        } else {
+            for h in wire::HARNESSES {
+                if let Some(o) = harness::probe(&self.cfg, h).await {
+                    offers.push(o);
                 }
-                offers.push(o);
+            }
+        }
+        for o in &offers {
+            if o.signed_in() {
+                self.needs_login.remove(&o.name);
             }
         }
         if offers != self.offers {
@@ -134,7 +163,7 @@ impl Daemon {
         }
         self.offers = offers;
         self.probed_at = Instant::now();
-        if self.offers.iter().any(|o| o.name == "codex") {
+        if self.cfg.executor() != config::DOCKER && self.offers.iter().any(|o| o.name == "codex") {
             self.write_codex_profile();
         }
     }
@@ -159,7 +188,7 @@ impl Daemon {
             harnesses: self.harnesses(),
             capacity: self.cfg.capacity,
             free: self.free(),
-            labels: self.cfg.labels.clone(),
+            labels: self.cfg.reported_labels(),
             active: self
                 .children
                 .values()
@@ -242,12 +271,43 @@ impl Daemon {
         }
     }
 
-    /// Starts `axl node exec-run` for `claim` in its own session; the claim goes on its stdin.
+    /// Starts `claim` in its own session, its claim on stdin: `axl node exec-run` (local), a
+    /// `docker run` of it, or `axl node exec-recipe`.
     async fn start(&mut self, claim: ClaimedRun) {
         let run = claim.run;
-        let mut cmd = tokio::process::Command::new(&self.exe);
-        cmd.args(["node", "exec-run", "--run", &run.to_string()])
-            .stdin(std::process::Stdio::piped())
+        let run_arg = run.to_string();
+        let mut input = exec::ExecInput { claim, node: None };
+        let mut cmd = match (self.cfg.executor(), &self.cfg.docker) {
+            (config::LOCAL, _) => {
+                let mut c = tokio::process::Command::new(&self.exe);
+                c.args(["node", "exec-run", "--run", &run_arg]);
+                c
+            }
+            (config::DOCKER, Some(d)) => {
+                // Made here, as this user: Docker would create a missing bind source as root.
+                let _ = exec::make_private_dir(&RunDirs::new(&self.work_root, run).root);
+                // SAFETY: getuid and getgid cannot fail.
+                let ids = unsafe { (libc::getuid(), libc::getgid()) };
+                let args = docker::run_args(&self.cfg, d, &self.home, &self.work_root, run, ids);
+                input.node = Some(docker::inner_config(&self.cfg, d, &self.work_root));
+                let mut c = tokio::process::Command::new("docker");
+                c.args(args);
+                c
+            }
+            _ => {
+                // The environment has no `node.toml`: `start` passes these settings on.
+                let mut inner = NodeConfig::new(&self.cfg.server_url, &self.cfg.name);
+                inner.capacity = self.cfg.capacity;
+                inner.permission_profile = self.cfg.permission_profile.clone();
+                inner.allow = self.cfg.allow.clone();
+                input.node = Some(inner);
+                let mut c = tokio::process::Command::new(&self.exe);
+                c.args(["node", "exec-recipe", "--run", &run_arg]);
+                c
+            }
+        };
+        let claim = input.claim.clone();
+        cmd.stdin(std::process::Stdio::piped())
             .env_remove(crate::session_mode::SESSION_ENV)
             .kill_on_drop(false);
         // SAFETY: setsid is async-signal-safe and touches no memory of this process.
@@ -275,7 +335,7 @@ impl Daemon {
         };
         let pid = proc.id().unwrap_or(0);
         if let Some(mut stdin) = proc.stdin.take() {
-            let json = serde_json::to_vec(&claim).unwrap_or_default();
+            let json = serde_json::to_vec(&input).unwrap_or_default();
             let _ = stdin.write_all(&json).await;
         }
         eprintln!(
@@ -289,6 +349,8 @@ impl Daemon {
                 proc,
                 pid,
                 stopping: None,
+                started: Instant::now(),
+                limit_hit: false,
             },
         );
     }
@@ -313,12 +375,31 @@ impl Daemon {
             }
             !due
         });
+        let docker = self.cfg.executor() == config::DOCKER;
+        if let Some(limit) = run_limit(&self.cfg) {
+            let over: Vec<Uuid> = self
+                .children
+                .iter()
+                .filter(|(_, c)| c.stopping.is_none() && c.started.elapsed() >= limit)
+                .map(|(r, _)| *r)
+                .collect();
+            for run in over {
+                self.stop(run, "it reached this node's run limit");
+                if let Some(c) = self.children.get_mut(&run) {
+                    c.limit_hit = true;
+                }
+            }
+        }
         let mut ended = Vec::new();
         for (run, c) in self.children.iter_mut() {
             if let Some(at) = c.stopping
                 && at.elapsed() >= KILL_GRACE
             {
                 kill_group(c.pid, libc::SIGKILL);
+                if docker {
+                    // Killing the `docker run` client does not stop its container.
+                    tokio::spawn(docker::remove(*run));
+                }
             }
             if let Ok(Some(status)) = c.proc.try_wait() {
                 ended.push((*run, status));
@@ -341,10 +422,27 @@ impl Daemon {
             }
             let finished = dirs.root.join(exec::FINISHED_MARK).exists();
             eprintln!("axl node: run {run} ended ({status})");
-            if !finished && c.stopping.is_none() {
+            if docker {
+                docker::remove(run).await;
+            }
+            // `exec-recipe` died before its `destroy` finished.
+            if let Some(entry) = recipe::Journal::load(&self.work_root, run) {
+                tokio::spawn(recipe::destroy_orphan(
+                    self.cfg.clone(),
+                    self.work_root.clone(),
+                    entry,
+                ));
+            }
+            if !finished && (c.stopping.is_none() || c.limit_hit) {
+                let error = if c.limit_hit {
+                    let mins = run_limit(&self.cfg).map_or(0, |d| d.as_secs() / 60);
+                    format!("stopped at this node's run limit ({mins} min)")
+                } else {
+                    "executor crashed".into()
+                };
                 let report = wire::FinishReport {
                     exit_code: -1,
-                    error: Some("executor crashed".into()),
+                    error: Some(error),
                     ..wire::FinishReport::default()
                 };
                 match self
@@ -445,6 +543,8 @@ pub async fn run(home: &Path) -> i32 {
         eprintln!("axl node: cannot create {}: {e}", work_root.display());
         return 1;
     }
+    // Absolute: a container mounts the run directory at the same path.
+    let work_root = std::fs::canonicalize(&work_root).unwrap_or(work_root);
     // One daemon per work root, held until it exits: a second one would wipe the scratch of
     // the first one's live runs.
     let lock_path = work_root.join(".node.lock");
@@ -470,13 +570,19 @@ pub async fn run(home: &Path) -> i32 {
         }
     };
     wipe_scratch(&work_root);
+    // What a crashed daemon's runs left: containers by label, recipe runs by journal.
+    if cfg.executor() == config::DOCKER {
+        docker::sweep(&cfg).await;
+    }
+    recipe::sweep(&cfg, &work_root).await;
     let api = NodeApi::new(&cfg.server_url);
     eprintln!(
-        "axl node {}: {} on {} ({}, capacity {})",
+        "axl node {}: {} on {} ({}, {} executor, capacity {})",
         crate::version::VERSION,
         cfg.name,
         cfg.server_url,
         cfg.permission_profile,
+        cfg.executor(),
         cfg.capacity
     );
     let mut d = Daemon {
@@ -561,6 +667,7 @@ pub async fn run(home: &Path) -> i32 {
 impl Daemon {
     /// Stops every run's group: `SIGTERM`, then `SIGKILL` for what is left after the grace.
     async fn shutdown(&mut self) {
+        let runs: Vec<Uuid> = self.children.keys().copied().collect();
         let mut groups: Vec<u32> = self.stragglers.iter().map(|(p, _)| *p).collect();
         for c in self.children.values() {
             kill_group(c.pid, libc::SIGTERM);
@@ -577,6 +684,11 @@ impl Daemon {
         }
         for g in groups {
             kill_group(g, libc::SIGKILL);
+        }
+        if self.cfg.executor() == config::DOCKER {
+            for run in runs {
+                docker::remove(run).await;
+            }
         }
     }
 }
@@ -669,7 +781,17 @@ pub fn status(home: &Path, out: &mut dyn Write) -> Result<(), String> {
             "sandboxed: edits and listed commands only"
         }
     );
+    let _ = writeln!(out, "executor:    {}", cfg.executor());
     let _ = writeln!(out, "work root:   {}", cfg.work_root(home).display());
+    if let Ok(entries) = std::fs::read_dir(recipe::Journal::dir(&cfg.work_root(home))) {
+        for e in entries.flatten() {
+            let _ = writeln!(
+                out,
+                "journal:     {} (a recipe run not yet destroyed)",
+                e.path().display()
+            );
+        }
+    }
     let Some(state) = NodeState::load(home) else {
         let _ = writeln!(
             out,
@@ -756,4 +878,27 @@ pub async fn uninstall(
         Err(e) => return Err(format!("cannot remove {}: {e}", profile.display())),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn container_runs_stop_at_8_hours_recipes_at_their_own_limit_local_never() {
+        let mut cfg = NodeConfig::new("https://axle.example", "mini");
+        assert_eq!(run_limit(&cfg), None);
+        cfg.executor = Some("docker".into());
+        assert_eq!(run_limit(&cfg), Some(Duration::from_secs(8 * 3600)));
+        cfg.executor = Some("vm".into());
+        cfg.recipe.insert(
+            "vm".into(),
+            config::RecipeConfig {
+                start: "x".into(),
+                max_session_minutes: Some(90),
+                ..Default::default()
+            },
+        );
+        assert_eq!(run_limit(&cfg), Some(Duration::from_secs(90 * 60)));
+    }
 }

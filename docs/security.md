@@ -72,6 +72,16 @@ Fleet nodes (`axl node`) run tasks headless with the node machine's own harness 
   machine's harness configs (`install --refresh`). `sandboxed` Claude Code runs write only in
   the run's directory and reach only GitHub, the Axle server and the package registries;
   `full` is opt-in per node.
+- **Executors.** Only `node.toml` defines a Docker image or a recipe; a server, a claim or
+  a repository file can only select a node. Recipe scripts run as the node's user, outside
+  any sandbox, and the Fleet page says so; the run token reaches `start` on stdin only and
+  the journal holds no token or script text. A Docker run is `--init`, runs as the node's
+  uid with `--cap-drop ALL`, `no-new-privileges` and a pid limit, never `--privileged` or
+  the Docker socket; it mounts the run directory and two single login files read-only
+  (`claude setup-token`'s token, Codex's `auth.json`), which axl never opens. The Claude
+  token reaches the harness's environment from its file inside the container, never
+  through `docker run -e`. A container run is stopped after 8 hours, so it never refreshes
+  the mounted logins.
 - **The human wins.** Cancelling, marking done or force-releasing a task cancels its live run
   in the same transaction; a lost or timed-out run's token is revoked by the scheduler.
 - **Audit.** Run events (queued, claimed, preparing, session bound, log capped, finished,
