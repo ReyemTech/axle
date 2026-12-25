@@ -340,6 +340,26 @@ at most one live run.
 A deployment that embeds Axle can cap concurrent runs per scope through a fleet policy
 ([Fleet policy](embedding.md#fleet-policy)); a self-hosted server has no limit.
 
+## Provider credentials and subscription sign-in
+
+Provider API keys can be stored in the server-side Fleet vault. Axle seals each key with
+`AXL_SECRET_KEY`; the key value is write-only in the UI and is delivered to a matching
+run only after the run has been claimed. The node receives it for that run and passes it
+only to the selected harness. Provider, model and endpoint settings are configuration, not
+secret values. A missing `AXL_SECRET_KEY` disables API-key vault storage and delivery.
+
+Subscription sign-in stays on the tenant's own node and inside the unmodified harness.
+Axle does not read, copy, store, refresh, relay or proxy Claude.ai subscription tokens or
+session credentials. It does not collect browser/device login output. To sign in again,
+use the harness's native login command on that node, then check `axl node status`; Axle can
+show the node and harness status and instructions without receiving credential contents.
+The same local-login boundary applies to other consumer subscription credentials.
+
+The API-key vault does not manage subscription sign-in. A harness may already be signed in
+locally on a tenant node; that account state stays in the harness and is not copied into a
+run or sent to the server. A login failure can mark the node and harness as needing sign-in;
+Axle does not attempt an account refresh or transfer a sign-in between nodes.
+
 ## Run detail page
 
 A run page (`/ui/runs/{id}`) shows the run state and outcome, task, node, harness, attempt,

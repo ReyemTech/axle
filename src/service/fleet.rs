@@ -54,12 +54,12 @@ pub enum FleetError {
 
 #[derive(Clone)]
 pub struct FleetService {
-    store: Arc<dyn Store>,
-    clock: Arc<dyn Clock>,
+    pub(super) store: Arc<dyn Store>,
+    pub(super) clock: Arc<dyn Clock>,
     bus: EventBus,
     tasks: Arc<TaskService>,
     credentials: Option<Arc<CredentialResolver>>,
-    secret_key: Option<SecretKey>,
+    pub(super) secret_key: Option<SecretKey>,
     /// The fleet policy's limits (`FleetPolicy`); no limits by default.
     lifecycle: Arc<crate::service::lifecycle::Lifecycle>,
 }

@@ -69,6 +69,7 @@ pub fn routes() -> Router<AppState> {
         .route("/fleet/runs/{id}/finish", post(finish))
         .route("/fleet/runs/{id}/git-token", post(git_token))
         .route("/fleet/runs/{id}/bundle", post(bundle))
+        .route("/fleet/runs/{id}/credential", post(run_credential))
 }
 
 fn error(e: FleetError) -> Response {
@@ -345,6 +346,46 @@ async fn bundle(
     };
     match built.await {
         Ok(b) => Json(b).into_response(),
+        Err(e) => ApiError::internal(e).into_response(),
+    }
+}
+
+async fn run_credential(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    Path(id): Path<FleetRunId>,
+    headers: HeaderMap,
+) -> Response {
+    let (r, epoch) = match run(&state, token, id, &headers).await {
+        Ok(r) => r,
+        Err(res) => return *res,
+    };
+    let Some(node) = r.node_id else {
+        return ApiError::new(StatusCode::CONFLICT, "run_lost").into_response();
+    };
+    match service(&state).fetch_run_api_key(&r, node, epoch).await {
+        Ok(Some(credential)) => {
+            let mut response = Json(wire::RunCredential {
+                provider: credential.provider.clone(),
+                env: credential.env.clone(),
+                files: credential
+                    .files
+                    .iter()
+                    .map(|file| wire::RunCredentialFile {
+                        env_name: file.env_name.clone(),
+                        file_name: file.file_name.clone(),
+                        contents: file.contents.clone(),
+                    })
+                    .collect(),
+            })
+            .into_response();
+            response.headers_mut().insert(
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),
+            );
+            response
+        }
+        Ok(None) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => ApiError::internal(e).into_response(),
     }
 }

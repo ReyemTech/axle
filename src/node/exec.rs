@@ -110,6 +110,15 @@ impl Masks {
         }
         out
     }
+
+    fn clear(&self) {
+        use secrecy::zeroize::Zeroize;
+        let mut secrets = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        for secret in secrets.iter_mut() {
+            secret.zeroize();
+        }
+        secrets.clear();
+    }
 }
 
 /// Lines not yet accepted by the server. A failed upload keeps them for the next try.
@@ -519,6 +528,64 @@ async fn install_plugin(
     Ok(PathBuf::from(dir))
 }
 
+/// Validates, masks and materializes the one-run provider credential. The server can name
+/// only a filename under this run's private config directory, never an absolute path.
+fn prepare_provider_credential(
+    credential: &wire::RunCredential,
+    dirs: &RunDirs,
+    masks: &Masks,
+) -> Result<(Vec<(String, String)>, Vec<String>), String> {
+    let allowed = [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_FOUNDRY",
+        "CLAUDE_CODE_USE_VERTEX",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "AWS_REGION",
+        "AZURE_RESOURCE_NAME",
+        "AZURE_API_KEY",
+        "AZURE_OPENAI_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "ANTHROPIC_VERTEX_PROJECT_ID",
+        "CLOUD_ML_REGION",
+    ];
+    let mut names = std::collections::HashSet::new();
+    let mut env = Vec::with_capacity(credential.env.len() + credential.files.len());
+    let mut secret_names = Vec::with_capacity(credential.env.len());
+    for (name, value) in &credential.env {
+        if !allowed.contains(&name.as_str()) || value.contains('\0') || !names.insert(name) {
+            return Err("server returned invalid provider environment settings".into());
+        }
+        masks.add(value);
+        env.push((name.clone(), value.clone()));
+        secret_names.push(name.clone());
+    }
+    for file in &credential.files {
+        if !allowed.contains(&file.env_name.as_str())
+            || !names.insert(&file.env_name)
+            || file.file_name.is_empty()
+            || Path::new(&file.file_name).components().count() != 1
+            || !matches!(
+                Path::new(&file.file_name).components().next(),
+                Some(std::path::Component::Normal(_))
+            )
+            || file.contents.contains('\0')
+        {
+            return Err("server returned an invalid provider credential file".into());
+        }
+        masks.add(&file.contents);
+        let path = dirs.cfg.join(&file.file_name);
+        crate::client::config::write_private(&path, file.contents.as_bytes())
+            .map_err(|_| "cannot write the provider credential file".to_string())?;
+        env.push((file.env_name.clone(), path.display().to_string()));
+    }
+    Ok((env, secret_names))
+}
+
 /// Runs `git` with `env`, its output into the log; its exit code.
 async fn git_logged(args: &[&str], cwd: &Path, env: &[(String, String)], log: &Logger) -> i32 {
     let out = tokio::process::Command::new("git")
@@ -789,6 +856,7 @@ pub async fn exec_run(home: &Path, run: uuid::Uuid) -> i32 {
     } else {
         log.close().await;
     }
+    masks.clear();
     for d in [&dirs.tmp, &dirs.cfg, &dirs.axle] {
         let _ = std::fs::remove_dir_all(d);
     }
@@ -850,7 +918,7 @@ async fn execute(
         }),
         None => None,
     };
-    let env = run_env(claim, cfg, &axl, github.as_deref(), shim.as_deref());
+    let git_env = run_env(claim, cfg, &axl, github.as_deref(), shim.as_deref());
 
     // The clone, over HTTPS (the sandbox blocks SSH keys).
     let clone = dirs.clone.display().to_string();
@@ -859,7 +927,7 @@ async fn execute(
         args.extend(["--branch", b]);
     }
     args.extend([claim.repo_url.as_str(), clone.as_str()]);
-    let code = git_logged(&args, &dirs.root, &env, log).await;
+    let code = git_logged(&args, &dirs.root, &git_env, log).await;
     if code != 0 {
         return fail(format!("git clone failed (exit {code})"));
     }
@@ -924,16 +992,44 @@ async fn execute(
             return fail(format!("cannot write {}: {e}", path.display()));
         }
     }
-    let mut child = match tokio::process::Command::new(&launch.program)
+    let provider_env = match api
+        .run_credential(claim.run, &claim.token, claim.epoch)
+        .await
+    {
+        Ok(Some(credential)) => match prepare_provider_credential(&credential, &dirs, masks) {
+            Ok(env) => Some(env),
+            Err(why) => return fail(why),
+        },
+        Ok(None) => None,
+        Err(ApiError::Lost) => return None,
+        Err(e) => return fail(format!("could not get the run's provider credential: {e}")),
+    };
+    let mut harness_env = git_env;
+    let secret_names = provider_env
+        .as_ref()
+        .map(|(_, names)| names.clone())
+        .unwrap_or_default();
+    if let Some((provider_env, _)) = provider_env {
+        harness_env.extend(provider_env);
+    }
+    let spawned = tokio::process::Command::new(&launch.program)
         .args(&launch.args)
         .current_dir(&dirs.clone)
         .env_remove(crate::session_mode::SESSION_ENV)
-        .envs(env.iter().map(|(k, v)| (k, v)))
+        .envs(harness_env.iter().map(|(k, v)| (k, v)))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .spawn()
-    {
+        .spawn();
+    if !secret_names.is_empty() {
+        use secrecy::zeroize::Zeroize;
+        for name in secret_names {
+            for (_key, value) in harness_env.iter_mut().filter(|(key, _)| key == &name) {
+                value.zeroize();
+            }
+        }
+    }
+    let mut child = match spawned {
         Ok(c) => c,
         Err(e) => return fail(format!("cannot start {}: {e}", launch.program)),
     };

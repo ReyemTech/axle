@@ -31,6 +31,8 @@ mod engine_observe;
 mod engine_project;
 #[path = "../engine_runner.rs"]
 mod engine_runner;
+#[path = "../fleet_credentials.rs"]
+mod fleet_credentials;
 #[path = "../forge_credentials_service.rs"]
 mod forge_credentials_service;
 #[path = "../forge_projects_service.rs"]

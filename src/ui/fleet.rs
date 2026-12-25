@@ -13,6 +13,7 @@ use axum::extract::{Form, Path, State};
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
+use serde_json::Value;
 use time::OffsetDateTime;
 
 use super::SessionCtx;
@@ -344,6 +345,46 @@ struct FleetPage {
     connect: ConnectNode,
     /// `NODE_CLI_AVAILABLE`: offer Connect a node.
     node_cli: bool,
+    vault_ready: bool,
+    credentials: Vec<VaultCredentialRow>,
+    bindings: Vec<VaultBindingRow>,
+}
+
+struct VaultCredentialRow {
+    id: String,
+    provider: String,
+    version: i64,
+    status: String,
+    created: String,
+}
+
+struct VaultBindingRow {
+    credential_id: String,
+    provider: String,
+    harness: String,
+    node: String,
+    node_id: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct FleetCredentialForm {
+    credential_id: Option<String>,
+    provider: String,
+    api_key: String,
+    config: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct FleetBindingForm {
+    binding: String,
+    node_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct FleetUnbindForm {
+    credential_id: String,
+    harness: String,
+    node_id: Option<String>,
 }
 
 fn host_header(headers: &HeaderMap) -> Option<&str> {
@@ -381,6 +422,23 @@ async fn render_fleet(
             ..RunFilter::default()
         })
         .await?;
+    let vault_ready = state.config.secret_key.is_some();
+    let listing = if vault_ready {
+        crate::http::fleet::service(state)
+            .credential_listing()
+            .await
+            .map_err(|_| UiError::Internal("fleet credential listing failed".into()))?
+    } else {
+        crate::service::fleet_credentials::FleetCredentialListing {
+            credentials: Vec::new(),
+            bindings: Vec::new(),
+        }
+    };
+    let provider_by_id: std::collections::HashMap<_, _> = listing
+        .credentials
+        .iter()
+        .map(|c| (c.id.clone(), c.provider.clone()))
+        .collect();
     let busy = |id: FleetNodeId| {
         live.iter()
             .filter(|r| r.node_id == Some(id) && r.status != RunStatus::Queued)
@@ -407,6 +465,39 @@ async fn render_fleet(
         recent: run_rows(&mut labels, now, &recent).await?,
         connect,
         node_cli: NODE_CLI_AVAILABLE,
+        vault_ready,
+        credentials: listing
+            .credentials
+            .into_iter()
+            .map(|c| VaultCredentialRow {
+                id: c.id,
+                provider: c.provider,
+                version: c.config_version,
+                status: c.status,
+                created: c.created_at.to_string(),
+            })
+            .collect(),
+        bindings: listing
+            .bindings
+            .into_iter()
+            .map(|b| {
+                let provider = provider_by_id
+                    .get(&b.credential_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let node = b
+                    .node_id
+                    .and_then(|id| nodes.iter().find(|n| n.id == id).map(|n| n.name.clone()))
+                    .unwrap_or_else(|| "Any enrolled node".into());
+                VaultBindingRow {
+                    credential_id: b.credential_id,
+                    provider,
+                    harness: b.harness,
+                    node,
+                    node_id: b.node_id.map(|id| id.to_string()).unwrap_or_default(),
+                }
+            })
+            .collect(),
     })
 }
 
@@ -556,6 +647,82 @@ pub(super) async fn node_action(
             .await;
     }
     Ok(see_other("/ui/fleet"))
+}
+
+pub(super) async fn put_fleet_credential(
+    State(state): State<AppState>,
+    Form(mut form): Form<FleetCredentialForm>,
+) -> UiResult<Response> {
+    let config: Value = serde_json::from_str(&form.config).map_err(|_| {
+        use secrecy::zeroize::Zeroize;
+        form.api_key.zeroize();
+        UiError::Invalid("Configuration must be valid JSON.".into())
+    })?;
+    let secrets = Value::Object(serde_json::Map::from_iter([(
+        "api_key".into(),
+        Value::String(std::mem::take(&mut form.api_key)),
+    )]));
+    crate::http::fleet::service(&state)
+        .put_api_key(
+            form.credential_id.as_deref().filter(|id| !id.is_empty()),
+            &form.provider,
+            secrets,
+            config,
+            state.clock.now(),
+        )
+        .await
+        .map_err(|_| UiError::Conflict("Could not save this Fleet credential.".into()))?;
+    Ok(see_other("/ui/fleet#fleet-credentials"))
+}
+
+pub(super) async fn bind_fleet_credential(
+    State(state): State<AppState>,
+    Form(form): Form<FleetBindingForm>,
+) -> UiResult<Response> {
+    let (credential_id, harness) = form
+        .binding
+        .split_once('|')
+        .ok_or_else(|| UiError::BadRequest("Choose a supported credential binding."))?;
+    let node_id = form
+        .node_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .map(|id| id.parse::<FleetNodeId>())
+        .transpose()
+        .map_err(|_| UiError::Invalid("Choose an enrolled node.".into()))?;
+    if !crate::http::fleet::service(&state)
+        .bind_api_key(credential_id, harness, node_id)
+        .await
+        .map_err(|_| UiError::Conflict("That credential cannot be bound to this harness.".into()))?
+    {
+        return Err(UiError::Conflict(
+            "That credential is no longer available.".into(),
+        ));
+    }
+    Ok(see_other("/ui/fleet#fleet-credentials"))
+}
+
+pub(super) async fn unbind_fleet_credential(
+    State(state): State<AppState>,
+    Form(form): Form<FleetUnbindForm>,
+) -> UiResult<Response> {
+    let node_id = form
+        .node_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .map(|id| id.parse::<FleetNodeId>())
+        .transpose()
+        .map_err(|_| UiError::Invalid("Choose an enrolled node.".into()))?;
+    if !crate::http::fleet::service(&state)
+        .unbind_api_key(&form.credential_id, &form.harness, node_id)
+        .await
+        .map_err(|_| UiError::Conflict("That credential binding could not be removed.".into()))?
+    {
+        return Err(UiError::Conflict(
+            "That credential binding no longer exists.".into(),
+        ));
+    }
+    Ok(see_other("/ui/fleet#fleet-credentials"))
 }
 
 fn see_other(to: &str) -> Response {

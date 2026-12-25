@@ -1,0 +1,270 @@
+//! Store contract for the sealed Fleet credential vault.
+
+use crate::common;
+use std::sync::Arc;
+
+use axle::clock::{Clock, TestClock};
+use axle::domain::{
+    EnrollmentId, EnrollmentKind, EnrollmentPurpose, FleetNodeId, FleetRunId, Priority, SessionId,
+    TokenId,
+};
+use axle::service::identity::{IdentityInput, IdentityService};
+use axle::service::tasks::{Caller, NewTask, TaskService};
+use axle::store::{
+    ClaimOffer, FleetCredentialBinding, FleetCredentialFetch, FleetCredentialWrite, FleetNode,
+    HarnessOffer, HeartbeatReport, NewEnrollment, NewRun, NewToken, RunPurpose, Store,
+};
+use serde_json::json;
+use time::macros::datetime;
+use time::{Duration, OffsetDateTime};
+
+const T0: OffsetDateTime = datetime!(2026-12-24 12:00 UTC);
+const PROJECT: &str = "github.com/acme/fleet-credentials";
+
+struct Env {
+    store: Arc<dyn Store>,
+    clock: Arc<TestClock>,
+    tasks: TaskService,
+}
+
+impl Env {
+    fn new(store: Arc<dyn Store>) -> Self {
+        let clock = Arc::new(TestClock::new(T0));
+        let tasks = TaskService::new(
+            store.clone(),
+            clock.clone(),
+            Duration::minutes(15),
+            Duration::hours(2),
+            Duration::seconds(90),
+        );
+        Self {
+            store,
+            clock,
+            tasks,
+        }
+    }
+
+    async fn setup_run(&self) -> (FleetNode, axle::store::FleetRun) {
+        let token = common::token(&*self.store).await;
+        let resolved = IdentityService::resolve(
+            &*self.store,
+            &*self.clock,
+            IdentityInput {
+                project_key: Some(PROJECT.into()),
+                folder: None,
+                host: "owner".into(),
+                harness: "claude-code".into(),
+                session: SessionId::new(),
+                token,
+            },
+        )
+        .await
+        .unwrap();
+        let task = self
+            .tasks
+            .create(
+                Caller::Agent(&resolved),
+                NewTask {
+                    project_id: resolved.agent.project_id.unwrap(),
+                    title: "run with vault credential".into(),
+                    priority: Some(Priority::Normal),
+                    requires_plan: Some(false),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        let run = self
+            .store
+            .fleet_queue_run(&NewRun {
+                id: FleetRunId::new(),
+                task: task.id,
+                harness: "claude-code".into(),
+                purpose: RunPurpose::Work,
+                requested_by: "human".into(),
+                reason: "test".into(),
+                max_runtime_minutes: 10,
+                max_retries: 0,
+                now: self.clock.now(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+
+        let secret = format!("enroll-{}", uuid::Uuid::now_v7());
+        self.store
+            .insert_enrollment(&NewEnrollment {
+                id: EnrollmentId::new(),
+                kind: EnrollmentKind::Code,
+                purpose: EnrollmentPurpose::Node,
+                secret_hash: &secret,
+                user_code_hash: None,
+                label: "test node",
+                host: "",
+                requester_ip: None,
+                now: self.clock.now(),
+                expires_at: self.clock.now() + Duration::minutes(15),
+            })
+            .await
+            .unwrap();
+        let node_token = TokenId::new();
+        self.store
+            .consume_code(
+                &secret,
+                "node-one",
+                self.clock.now(),
+                &NewToken {
+                    id: node_token,
+                    hash: "node-token-hash",
+                    purpose: EnrollmentPurpose::Node,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let node = self
+            .store
+            .fleet_node_by_token(node_token)
+            .await
+            .unwrap()
+            .unwrap();
+        self.store
+            .fleet_heartbeat(
+                node.id,
+                &HeartbeatReport {
+                    harnesses: vec![HarnessOffer {
+                        name: "claude-code".into(),
+                        version: "1".into(),
+                        login: "ok".into(),
+                    }],
+                    capacity: 1,
+                    labels: vec![],
+                    active: vec![],
+                    version: "1".into(),
+                    os: "linux".into(),
+                    arch: "x86_64".into(),
+                    permission_profile: "test".into(),
+                    drain: None,
+                    now: self.clock.now(),
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let claimed = self
+            .store
+            .fleet_claim(
+                node.id,
+                &ClaimOffer {
+                    harnesses: vec!["claude-code".into()],
+                    token_id: TokenId::new(),
+                    token_hash: "run-token-hash".into(),
+                    now: self.clock.now(),
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.id, run.id);
+        (node, claimed)
+    }
+
+    async fn write(&self, id: &str, version: i64, sealed: &[u8]) -> bool {
+        self.store
+            .fleet_put_credential(&FleetCredentialWrite {
+                id: id.into(),
+                provider: "anthropic".into(),
+                config_version: version,
+                status: "active".into(),
+                config: json!({}),
+                sealed: sealed.into(),
+                key_id: "test-key".into(),
+                created_at: self.clock.now(),
+                expires_at: None,
+            })
+            .await
+            .unwrap()
+    }
+}
+
+store_matrix!(
+    credential_versions_bindings_and_one_live_run_fetch,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        assert!(env.write("anthropic-primary", 1, b"sealed-v1").await);
+        assert!(!env.write("anthropic-primary", 3, b"skips-version").await);
+        assert_eq!(
+            env.store.fleet_credentials().await.unwrap()[0].config_version,
+            1
+        );
+        assert!(env.write("anthropic-primary", 2, b"sealed-v2").await);
+        let metadata = env.store.fleet_credentials().await.unwrap();
+        assert_eq!(metadata.len(), 1);
+        assert_eq!(metadata[0].config_version, 2);
+        assert_eq!(metadata[0].config, json!({}));
+        assert!(!format!("{metadata:?}").contains("sealed-v2"));
+
+        let binding = FleetCredentialBinding {
+            credential_id: "anthropic-primary".into(),
+            harness: "claude-code".into(),
+            node_id: None,
+        };
+        assert!(env.store.fleet_bind_credential(&binding).await.unwrap());
+        assert_eq!(
+            env.store
+                .fleet_credential_bindings("anthropic-primary")
+                .await
+                .unwrap(),
+            vec![binding.clone()]
+        );
+        assert!(env.store.fleet_bind_credential(&binding).await.unwrap());
+        assert!(env.store.fleet_unbind_credential(&binding).await.unwrap());
+        assert!(!env.store.fleet_unbind_credential(&binding).await.unwrap());
+
+        let (node, run) = env.setup_run().await;
+        env.store.fleet_bind_credential(&binding).await.unwrap();
+        let fetch = |epoch, now| FleetCredentialFetch {
+            run: run.id,
+            node: node.id,
+            epoch,
+            now,
+        };
+        assert!(
+            env.store
+                .fleet_fetch_run_credential(fetch(run.lease_epoch + 1, env.clock.now()))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let opened = env
+            .store
+            .fleet_fetch_run_credential(fetch(run.lease_epoch, env.clock.now()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(opened.credential_id, "anthropic-primary");
+        assert_eq!(opened.config_version, 2);
+        assert_eq!(opened.sealed, b"sealed-v2");
+        assert!(
+            env.store
+                .fleet_fetch_run_credential(fetch(run.lease_epoch, env.clock.now()))
+                .await
+                .unwrap()
+                .is_none(),
+            "a run fetch is one-shot"
+        );
+        let wrong_node = FleetCredentialFetch {
+            run: run.id,
+            node: FleetNodeId::new(),
+            epoch: run.lease_epoch,
+            now: env.clock.now(),
+        };
+        assert!(
+            env.store
+                .fleet_fetch_run_credential(wrong_node)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+);

@@ -3106,6 +3106,61 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn fleet_credentials(&self) -> StoreResult<Vec<crate::store::FleetCredentialMetadata>> {
+        self.timed("fleet_credentials", self.inner.fleet_credentials())
+            .await
+    }
+    async fn fleet_credential_bindings(
+        &self,
+        credential: &str,
+    ) -> StoreResult<Vec<crate::store::FleetCredentialBinding>> {
+        self.timed(
+            "fleet_credential_bindings",
+            self.inner.fleet_credential_bindings(credential),
+        )
+        .await
+    }
+    async fn fleet_put_credential(
+        &self,
+        credential: &crate::store::FleetCredentialWrite,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "fleet_put_credential",
+            self.inner.fleet_put_credential(credential),
+        )
+        .await
+    }
+    async fn fleet_bind_credential(
+        &self,
+        binding: &crate::store::FleetCredentialBinding,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "fleet_bind_credential",
+            self.inner.fleet_bind_credential(binding),
+        )
+        .await
+    }
+    async fn fleet_unbind_credential(
+        &self,
+        binding: &crate::store::FleetCredentialBinding,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "fleet_unbind_credential",
+            self.inner.fleet_unbind_credential(binding),
+        )
+        .await
+    }
+    async fn fleet_fetch_run_credential(
+        &self,
+        fetch: crate::store::FleetCredentialFetch,
+    ) -> StoreResult<Option<crate::store::SealedFleetCredential>> {
+        self.timed(
+            "fleet_fetch_run_credential",
+            self.inner.fleet_fetch_run_credential(fetch),
+        )
+        .await
+    }
+
     async fn fleet_run_by_short(
         &self,
         short: &str,

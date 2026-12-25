@@ -2105,6 +2105,40 @@ impl Store for PostgresStore {
         PostgresStore::fleet_run_by_short(self, short).await
     }
 
+    async fn fleet_credentials(&self) -> StoreResult<Vec<crate::store::FleetCredentialMetadata>> {
+        PostgresStore::fleet_credentials(self).await
+    }
+    async fn fleet_credential_bindings(
+        &self,
+        credential: &str,
+    ) -> StoreResult<Vec<crate::store::FleetCredentialBinding>> {
+        PostgresStore::fleet_credential_bindings(self, credential).await
+    }
+    async fn fleet_put_credential(
+        &self,
+        credential: &crate::store::FleetCredentialWrite,
+    ) -> StoreResult<bool> {
+        PostgresStore::fleet_put_credential(self, credential).await
+    }
+    async fn fleet_bind_credential(
+        &self,
+        binding: &crate::store::FleetCredentialBinding,
+    ) -> StoreResult<bool> {
+        PostgresStore::fleet_bind_credential(self, binding).await
+    }
+    async fn fleet_unbind_credential(
+        &self,
+        binding: &crate::store::FleetCredentialBinding,
+    ) -> StoreResult<bool> {
+        PostgresStore::fleet_unbind_credential(self, binding).await
+    }
+    async fn fleet_fetch_run_credential(
+        &self,
+        fetch: crate::store::FleetCredentialFetch,
+    ) -> StoreResult<Option<crate::store::SealedFleetCredential>> {
+        PostgresStore::fleet_fetch_run_credential(self, fetch).await
+    }
+
     async fn fleet_put_github_token(
         &self,
         token: &crate::store::RunGithubToken,

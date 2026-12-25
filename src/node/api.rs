@@ -274,4 +274,44 @@ impl NodeApi {
             Err(e) => Err(e),
         }
     }
+
+    /// Fetches the bound provider API key once for this live run. `None` means it has no
+    /// API-key binding (including `local`, whose login never leaves the node).
+    pub async fn run_credential(
+        &self,
+        run: Uuid,
+        token: &str,
+        epoch: i64,
+    ) -> Result<Option<wire::RunCredential>, ApiError> {
+        let secure_or_loopback = reqwest::Url::parse(&self.base).is_ok_and(|url| {
+            if url.scheme() == "https" {
+                return true;
+            }
+            if url.scheme() != "http" {
+                return false;
+            }
+            match url.host_str() {
+                Some("localhost") => true,
+                Some(host) => host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback()),
+                None => false,
+            }
+        });
+        if !secure_or_loopback {
+            return Err(ApiError::Failed(
+                "provider credential delivery requires HTTPS (except on loopback)".into(),
+            ));
+        }
+        let res = self
+            .send(
+                self.run_req(run, "credential", token, epoch)
+                    .json(&json!({})),
+            )
+            .await?;
+        if res.status() == StatusCode::NO_CONTENT {
+            return Ok(None);
+        }
+        Self::json(res, "run credential").await.map(Some)
+    }
 }
