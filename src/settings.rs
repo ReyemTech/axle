@@ -2953,12 +2953,16 @@ impl Effective {
         }
         let repo = self.value("registry.official_repo");
         let repo = repo.as_str()?.trim();
-        let mut parts = repo.split('/');
-        let ok = parts.next().is_some_and(|s| !s.is_empty())
-            && parts.next().is_some_and(|s| !s.is_empty())
-            && parts.next().is_none()
-            && !repo.contains(char::is_whitespace);
-        ok.then(|| repo.to_owned())
+        // A GitHub owner and name: letters, digits, `-`, `_` and `.`, never `.` or `..`.
+        let part = |p: &str| {
+            !p.is_empty()
+                && p != "."
+                && p != ".."
+                && p.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        };
+        let (owner, name) = repo.split_once('/')?;
+        (part(owner) && part(name)).then(|| repo.to_owned())
     }
 
     /// `fleet.auto_dispatch`.
@@ -5267,6 +5271,23 @@ mod tests {
     /// Changing a count here means a new key was classified: gated (a file change waits for
     /// the owner), never from a file, or applied as soon as it merges. Decide it on purpose
     /// and update `docs/configuration.md`.
+    #[test]
+    fn the_official_marketplace_needs_a_valid_repo() {
+        let with = |repo: &str| {
+            let rows = [StoredSetting {
+                key: "registry.official_repo".into(),
+                value: json!(repo),
+                updated_at: OffsetDateTime::UNIX_EPOCH,
+                updated_by: "human".into(),
+            }];
+            Effective::resolve(&rows, None).official_marketplace()
+        };
+        assert_eq!(with("acme/market.v2").as_deref(), Some("acme/market.v2"));
+        for bad in ["../x", "acme/..", "acme", "acme/x/y", "acme/a b", "/x"] {
+            assert_eq!(with(bad), None, "{bad}");
+        }
+    }
+
     #[test]
     fn every_key_is_classified_for_files() {
         let gated = KEYS.iter().filter(|s| s.gated).count();
