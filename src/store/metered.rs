@@ -4795,13 +4795,14 @@ impl Store for MeteredStore {
         &self,
         projects: &[ProjectId],
         limit: u32,
+        stale_before: OffsetDateTime,
         until: OffsetDateTime,
         now: OffsetDateTime,
     ) -> StoreResult<Vec<QueuedEffect>> {
         self.timed(
             "claim_project_config_syncs",
             self.inner
-                .claim_project_config_syncs(projects, limit, until, now),
+                .claim_project_config_syncs(projects, limit, stale_before, until, now),
         )
         .await
     }

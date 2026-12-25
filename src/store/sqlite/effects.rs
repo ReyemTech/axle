@@ -138,6 +138,7 @@ impl SqliteStore {
         &self,
         projects: &[crate::domain::ProjectId],
         limit: u32,
+        stale_before: time::OffsetDateTime,
         until: time::OffsetDateTime,
         now: time::OffsetDateTime,
     ) -> StoreResult<Vec<QueuedEffect>> {
@@ -150,8 +151,8 @@ impl SqliteStore {
         }
         sqlx::query("UPDATE effects_queue SET state='dead',lease_token=NULL,lease_until=NULL,updated_at=?3 WHERE scope_id = ?1 AND kind=?2 AND state='leased' AND lease_until<=?3 AND attempts>=max_attempts")
             .bind(self.db.scope()).bind(PROJECT_CONFIG_SYNC).bind(ts::enc(now)).execute(&mut *tx).await?;
-        let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM effects_queue WHERE scope_id = ?1 AND kind=?2 AND state IN ('pending','leased') AND next_attempt_at<=?3 AND (lease_until IS NULL OR lease_until<=?3) AND attempts<max_attempts ORDER BY next_attempt_at,id LIMIT ?4")
-            .bind(self.db.scope()).bind(PROJECT_CONFIG_SYNC).bind(ts::enc(now)).bind(i64::from(limit))
+        let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM effects_queue WHERE scope_id = ?1 AND kind=?2 AND state IN ('pending','leased') AND (next_attempt_at<=?3 OR (state='pending' AND last_error_class IS NULL AND updated_at<=?5)) AND (lease_until IS NULL OR lease_until<=?3) AND attempts<max_attempts ORDER BY next_attempt_at,id LIMIT ?4")
+            .bind(self.db.scope()).bind(PROJECT_CONFIG_SYNC).bind(ts::enc(now)).bind(i64::from(limit)).bind(ts::enc(stale_before))
             .fetch_all(&mut *tx).await?;
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {

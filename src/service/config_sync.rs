@@ -249,14 +249,16 @@ impl ConfigSyncService {
             .collect();
         let ids: Vec<ProjectId> = projects.iter().map(|(id, _)| *id).collect();
         let now = self.clock.now();
+        // The interval that applies now, so rows scheduled while webhooks were healthy come
+        // due on the shorter one once they are not.
+        let every = self.every(unhealthy_every, now).await;
         let claimed = self
             .store
-            .claim_project_config_syncs(&ids, PROJECT_BATCH, now + LEASE, now)
+            .claim_project_config_syncs(&ids, PROJECT_BATCH, now - every, now + LEASE, now)
             .await?;
         if claimed.is_empty() {
             return Ok(Vec::new());
         }
-        let every = self.every(unhealthy_every, now).await;
         let mut out = Vec::new();
         for item in claimed {
             let Some(token) = item.lease_token else {
@@ -680,6 +682,18 @@ pub async fn queue_project_pushes(
     Ok(queued)
 }
 
+/// The git blob SHA of an empty file: what a config file that could not be read is stored as.
+const EMPTY_BLOB: &str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+
+/// A read whose config file is refused as content: an empty file and the reasons.
+fn refused_read(errors: Vec<String>) -> ReadFiles {
+    let empty = crate::delivery::github::registry::ForgeFile {
+        blob_sha: EMPTY_BLOB.to_string(),
+        bytes: Vec::new(),
+    };
+    (empty, None, Vec::new(), Err(errors))
+}
+
 /// What [`read_files`] returns: the config file, the registry index, the presets and the extras.
 type ReadFiles = (
     crate::delivery::github::registry::ForgeFile,
@@ -703,9 +717,27 @@ async fn read_files(
     } else {
         ConfigFile::Repo
     };
-    let config = forge
+    let config = match forge
         .read_file_at(repo, commit, file.path(), MAX_CONFIG_FILE)
-        .await?;
+        .await
+    {
+        Ok(f) => f,
+        // Over the size limit or not decodable: the content is refused, not retried.
+        Err(ObserveError::Query { messages }) => {
+            let errors = messages
+                .into_iter()
+                .map(|m| format!("{}: {m}", file.path()))
+                .collect();
+            return Ok(refused_read(errors));
+        }
+        Err(ObserveError::Decode) => {
+            return Ok(refused_read(vec![format!(
+                "{}: the file could not be decoded",
+                file.path()
+            )]));
+        }
+        Err(e) => return Err(e),
+    };
     let manifest = if !workspace {
         None
     } else {

@@ -279,7 +279,12 @@ async fn attempt(
         state: state.to_string(),
         created_at: at,
     };
-    let parsed = validate(store, f.project, file, f.text).await?;
+    // A refusal found while reading (the file unreadable) is the reason, not the empty text.
+    let parsed = if extras.refusals.is_empty() {
+        validate(store, f.project, file, f.text).await?
+    } else {
+        Err(extras.refusals.clone())
+    };
     let parsed = parsed.and_then(|p| with_extras(p, f.project, extras));
     let parsed = match parsed {
         Ok(p) => p,
@@ -613,9 +618,6 @@ fn with_extras(
     extras: &Extras,
 ) -> Result<ParsedConfig, Vec<String>> {
     const KEY: &str = "agent.instructions";
-    if !extras.refusals.is_empty() {
-        return Err(extras.refusals.clone());
-    }
     if let Some(text) = &extras.instructions
         && project.is_none()
     {

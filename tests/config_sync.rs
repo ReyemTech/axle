@@ -851,6 +851,8 @@ async fn tick_one(svc: &ConfigSyncService) -> Option<SyncOutcome> {
 }
 
 const STALL: &str = "work.stall_minutes";
+/// A `stale_before` no read is older than: rows come due only at their `next_attempt_at`.
+const FAR: time::OffsetDateTime = datetime!(2000-01-01 0:00 UTC);
 
 fn stall(minutes: u32) -> String {
     format!("version = 1\n[settings]\nwork.stall_minutes = {minutes}\n")
@@ -1026,7 +1028,7 @@ store_matrix!(
             .id;
         let until = NOW + Duration::minutes(2);
         let claimed = store
-            .claim_project_config_syncs(&[p], 10, until, NOW)
+            .claim_project_config_syncs(&[p], 10, FAR, until, NOW)
             .await
             .unwrap();
         assert_eq!(claimed.len(), 1);
@@ -1035,7 +1037,7 @@ store_matrix!(
         // Held: not claimed twice.
         assert!(
             store
-                .claim_project_config_syncs(&[p], 10, until, NOW)
+                .claim_project_config_syncs(&[p], 10, FAR, until, NOW)
                 .await
                 .unwrap()
                 .is_empty()
@@ -1061,7 +1063,7 @@ store_matrix!(
                 .unwrap()
         );
         let again = store
-            .claim_project_config_syncs(&[p], 10, until, NOW)
+            .claim_project_config_syncs(&[p], 10, FAR, until, NOW)
             .await
             .unwrap();
         assert_eq!(again.len(), 1);
@@ -1104,7 +1106,7 @@ store_matrix!(
         );
         let at = NOW + Duration::minutes(5);
         let retry = store
-            .claim_project_config_syncs(&[p], 10, at + Duration::minutes(2), at)
+            .claim_project_config_syncs(&[p], 10, FAR, at + Duration::minutes(2), at)
             .await
             .unwrap();
         assert_eq!(retry.len(), 1);
@@ -1114,18 +1116,118 @@ store_matrix!(
         assert!(store.finish_project_config_sync(&ok).await.unwrap());
         assert!(
             store
-                .claim_project_config_syncs(&[p], 10, hour, hour - Duration::seconds(1))
+                .claim_project_config_syncs(&[p], 10, FAR, hour, hour - Duration::seconds(1))
                 .await
                 .unwrap()
                 .is_empty()
         );
         assert_eq!(
             store
-                .claim_project_config_syncs(&[p], 10, hour + Duration::minutes(2), hour)
+                .claim_project_config_syncs(&[p], 10, FAR, hour + Duration::minutes(2), hour)
                 .await
                 .unwrap()
                 .len(),
             1
+        );
+    }
+);
+
+store_matrix!(
+    a_shorter_interval_makes_a_scheduled_project_sync_due,
+    |store: Arc<dyn Store>| async move {
+        let p = store
+            .upsert_project("github.com/acme/web", "web", NOW)
+            .await
+            .unwrap()
+            .id;
+        let claim = |stale_before, now: time::OffsetDateTime| {
+            let store = store.clone();
+            async move {
+                store
+                    .claim_project_config_syncs(
+                        &[p],
+                        10,
+                        stale_before,
+                        now + Duration::minutes(2),
+                        now,
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let row = claim(FAR, NOW).await.pop().unwrap();
+        // Read while webhooks were healthy: next read in an hour.
+        let finish = |row: &axle::store::QueuedEffect, failed, now: time::OffsetDateTime| {
+            ProjectConfigSyncFinish {
+                id: row.id,
+                token: row.lease_token.unwrap(),
+                seen: row.payload_ref.clone(),
+                failed,
+                next: now + Duration::hours(1),
+                now,
+            }
+        };
+        assert!(
+            store
+                .finish_project_config_sync(&finish(&row, false, NOW))
+                .await
+                .unwrap()
+        );
+        // Webhooks turn unhealthy (a 5-minute interval): due once the last read is that old.
+        let later = NOW + Duration::minutes(4);
+        assert!(claim(later - Duration::minutes(5), later).await.is_empty());
+        let later = NOW + Duration::minutes(6);
+        let row = claim(later - Duration::minutes(5), later)
+            .await
+            .pop()
+            .unwrap();
+        // A failed read waits for its backoff, however stale.
+        assert!(
+            store
+                .finish_project_config_sync(&finish(&row, true, later))
+                .await
+                .unwrap()
+        );
+        let much_later = later + Duration::minutes(30);
+        assert!(
+            claim(much_later, later + Duration::minutes(1))
+                .await
+                .is_empty()
+        );
+    }
+);
+
+store_matrix!(
+    an_oversized_project_file_is_refused_not_retried,
+    |store: Arc<dyn Store>| async move {
+        let (p, repo, clock, svc) = project_setup(&store).await;
+        let big = format!("version = 1\n# {}\n", "x".repeat(130 * 1024));
+        push_repo_file(&repo, &sha('a'), Some(&big));
+        for _ in 0..12 {
+            let out = tick_one(&svc).await.unwrap();
+            assert_eq!(out.outcome, "refused", "{out:?}");
+            assert!(out.errors[0].contains(".axle/config.toml"), "{out:?}");
+            clock.advance(EVERY.try_into().unwrap());
+        }
+        let refused = store.refused_config_snapshots().await.unwrap();
+        assert!(refused.iter().any(|s| s.project_id == Some(p.as_uuid())));
+        let stuck = store
+            .list_stuck_effects(StuckEffectsQuery {
+                now: clock.now(),
+                limit: 50,
+            })
+            .await
+            .unwrap();
+        assert!(stuck.iter().all(|e| e.state != "dead"), "{stuck:?}");
+        // A fixed file applies.
+        push_repo_file(&repo, &sha('b'), Some(&stall(30)));
+        queue_project_pushes(&*store, "acme/web", &sha('b'), clock.now())
+            .await
+            .unwrap();
+        assert_eq!(tick_one(&svc).await.unwrap().outcome, "applied");
+        assert_eq!(
+            project_value(&*store, p, STALL).await,
+            (json!(30), Source::RepoFile)
         );
     }
 );

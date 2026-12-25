@@ -3412,10 +3412,12 @@ impl Store for PostgresStore {
         &self,
         projects: &[ProjectId],
         limit: u32,
+        stale_before: OffsetDateTime,
         until: OffsetDateTime,
         now: OffsetDateTime,
     ) -> StoreResult<Vec<super::QueuedEffect>> {
-        PostgresStore::claim_project_config_syncs(self, projects, limit, until, now).await
+        PostgresStore::claim_project_config_syncs(self, projects, limit, stale_before, until, now)
+            .await
     }
     async fn finish_project_config_sync(
         &self,
