@@ -43,8 +43,10 @@ trap 'if [[ -n $PROBED ]]; then git checkout -- "$PROBED"; fi' EXIT
 
 # use_target <tag>: one target dir per configuration. build-dir too, or a global
 # `build.build-dir` (e.g. ~/.cargo/config.toml) keeps the intermediates and "cold" is warm.
+# Incremental follows the tag, never the caller's env (builder shells export CARGO_INCREMENTAL=0).
 use_target() {
   export CARGO_TARGET_DIR=$OUT/target-$1 CARGO_BUILD_BUILD_DIR=$OUT/target-$1/build
+  if [[ $1 == incr-off* ]]; then export CARGO_INCREMENTAL=0; else export CARGO_INCREMENTAL=1; fi
 }
 
 note_env() {
@@ -110,8 +112,8 @@ edits() {
 }
 
 incr_off() {
-  CARGO_INCREMENTAL=0 cold incr-off
-  CARGO_INCREMENTAL=0 edits incr-off ui store
+  cold incr-off
+  edits incr-off ui store
   du -sh "$OUT"/target-incr-* | sed 's/^/# du /' | tee -a "$RESULTS"
 }
 
