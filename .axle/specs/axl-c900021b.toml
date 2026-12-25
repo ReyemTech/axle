@@ -1,0 +1,6 @@
+# .axle/specs/axl-c900021b.toml: a source scoped to another project no longer hides a config-file source
+
+[[spec]]
+name = "ui-source-for-other-project-keeps-file-source"
+run = "cargo nextest run --no-tests=fail --features pg-tests -E 'test(/^store_config_sources::a_ui_source_for_another_project_does_not_shadow_a_file_source/)'"
+expect = "fail"
