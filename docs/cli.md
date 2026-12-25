@@ -1370,10 +1370,15 @@ login.
 | `status` | The node's settings and what the daemon last reported: harnesses and their sign-in, runs at work, draining. |
 | `drain`, `undrain` | Stop taking new runs (running ones finish), or take them again. The same as **Drain** and **Undrain** on the Fleet page. |
 
-The daemon runs two hidden subcommands of its own: `axl node exec-run --run R` (one run; the
-claim, with the run's token, arrives on its standard input) and `axl node git-credential`
-(the run's git credential helper, and `--print-token` for its `gh` wrapper). See
-[Fleets](fleets.md) for `node.toml`, the permission profiles and what a run does.
+The daemon runs hidden subcommands of its own: `axl node exec-run --run R` (one run; the
+claim, with the run's token, arrives on its standard input; inside a container or a recipe's
+environment the node settings come with it), `axl node exec-recipe --run R` (one run with
+the node's recipe: create, start, destroy) and `axl node git-credential` (the run's git
+credential helper, and `--print-token` for its `gh` wrapper). `status` also shows the
+node's executor and any recipe run whose `destroy` has not succeeded yet. See
+[Fleets](fleets.md) for `node.toml`, the [executors](fleets.md#executors-local-docker-or-a-recipe)
+(a Docker node needs `claude setup-token` run once before its first run), the permission
+profiles and what a run does.
 
 ## `axl engine`
 

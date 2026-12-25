@@ -36,7 +36,7 @@ impl RunDirs {
 
 /// Runs `bin args…` with stdin closed; `(exit success, stdout)`, `None` when it could not
 /// start or ran out of time.
-async fn probe_cmd(bin: &str, args: &[&str]) -> Option<(bool, String)> {
+pub(super) async fn probe_cmd(bin: &str, args: &[&str]) -> Option<(bool, String)> {
     let mut cmd = tokio::process::Command::new(bin);
     cmd.args(args)
         .stdin(std::process::Stdio::null())

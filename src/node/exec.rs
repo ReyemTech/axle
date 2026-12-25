@@ -19,6 +19,9 @@ use crate::shared::fleet::{self as wire, ClaimedRun, LogChunk, LogUpload};
 /// Marker files the executor leaves in the run directory for the daemon.
 pub const FINISHED_MARK: &str = "finished";
 pub const AUTH_FAILED_MARK: &str = "auth_failed";
+/// `exec-run`'s exit code when it could not report how the run ended: whoever started it
+/// (the daemon, a recipe's `start`) must report it instead.
+pub const UNREPORTED: i32 = 3;
 
 /// Log batches go up at least this often.
 const FLUSH_EVERY: Duration = Duration::from_secs(2);
@@ -40,6 +43,16 @@ const LOG_QUEUE: usize = 1024;
 /// After the harness exits, how long its output may still drain (a background process can
 /// hold the pipes open forever); the daemon stops what is left of the group.
 const DRAIN_GRACE: Duration = Duration::from_secs(3);
+
+/// What an executor reads on stdin: the claim, and, where no `node.toml` is at hand (inside a
+/// container or a recipe's environment), the node settings to run it with.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct ExecInput {
+    #[serde(flatten)]
+    pub claim: ClaimedRun,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<NodeConfig>,
+}
 
 /// This process's own binary, canonical: the run's `mcp.json`, the credential helper and the
 /// `gh` shim name it, never another `axl` found on `PATH` (plan §1.4).
@@ -364,7 +377,7 @@ fn write_gh_shim(dirs: &RunDirs, axl: &Path) -> std::io::Result<Option<PathBuf>>
     Ok(Some(bin))
 }
 
-fn make_private_dir(dir: &Path) -> std::io::Result<()> {
+pub(super) fn make_private_dir(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(dir)?;
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
@@ -562,7 +575,7 @@ pub async fn exec_run(home: &Path, run: uuid::Uuid) -> i32 {
         eprintln!("axl node exec-run: could not read the claim on stdin");
         return 2;
     }
-    let claim: ClaimedRun = match serde_json::from_str(&input) {
+    let ExecInput { claim, node } = match serde_json::from_str(&input) {
         Ok(c) => c,
         Err(_) => {
             eprintln!("axl node exec-run: stdin is not a claimed run");
@@ -577,19 +590,36 @@ pub async fn exec_run(home: &Path, run: uuid::Uuid) -> i32 {
         );
         return 2;
     }
-    let cfg = match NodeConfig::load(home) {
+    let given = node.is_some();
+    let cfg = match node.map_or_else(|| NodeConfig::load(home), Ok) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("axl node exec-run: {e}");
             return 2;
         }
     };
+    // No daemon wrote the Codex fleet profile here (a container's fresh home): write it.
+    if given && claim.harness == "codex" {
+        let dir = harness::codex_home(home, &|k| std::env::var(k).ok());
+        let written = self_exe().and_then(|axl| {
+            std::fs::create_dir_all(&dir)?;
+            crate::client::config::write_private(
+                &harness::codex_profile_path(&dir),
+                harness::codex_profile(&axl).as_bytes(),
+            )
+        });
+        if let Err(e) = written {
+            eprintln!("axl node exec-run: cannot write the Codex fleet profile: {e}");
+        }
+    }
     let api = NodeApi::new(&cfg.server_url);
     let masks = Masks::default();
     masks.add(&claim.token);
     let mut log = Logger::start(api.clone(), &claim, masks.clone());
     let report = execute(home, &cfg, &api, &claim, &masks, &mut log).await;
     let dirs = RunDirs::new(&cfg.work_root(home), claim.run);
+    // A lost run has nothing to report.
+    let mut code = 0;
     if let Some(mut report) = report {
         log.close().await;
         report.log_tail = Some(log.tail(FINISH_TAIL_BYTES));
@@ -617,6 +647,8 @@ pub async fn exec_run(home: &Path, run: uuid::Uuid) -> i32 {
         // Unreported, the daemon ends the run itself (as an executor that crashed).
         if reported {
             let _ = std::fs::write(dirs.root.join(FINISHED_MARK), b"");
+        } else {
+            code = UNREPORTED;
         }
     } else {
         log.close().await;
@@ -624,7 +656,7 @@ pub async fn exec_run(home: &Path, run: uuid::Uuid) -> i32 {
     for d in [&dirs.tmp, &dirs.cfg] {
         let _ = std::fs::remove_dir_all(d);
     }
-    0
+    code
 }
 
 /// Everything up to `finish`; `None` when the run was lost (nothing to report).

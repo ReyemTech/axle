@@ -64,6 +64,11 @@ case "$mode" in
   sleep)
     echo $$ > "$d/claude.pid"
     exec sleep 60 ;;
+  trap)
+    echo $$ > "$d/claude.pid"
+    trap 'touch "$d/got-term"; exit 143' TERM
+    sleep 60 &
+    wait ;;
   crash)
     kill -9 $PPID
     exit 0 ;;
@@ -86,6 +91,35 @@ if [ "$1" = clone ]; then
 fi
 exec /usr/bin/git "$@"
 "#;
+
+/// The fake `docker`: logs each call; `ps` prints the `docker.ps` file; `run` runs the
+/// entrypoint on this machine with the arguments after the image (so the real `axl node
+/// exec-run` and the fake harnesses run as if inside the container).
+const DOCKER: &str = r#"#!/bin/sh
+d="$(dirname "$0")"
+printf '%s\n' "$*" >> "$d/docker.calls"
+case "$1" in
+  ps) cat "$d/docker.ps" 2>/dev/null; exit 0 ;;
+  rm) exit 0 ;;
+  run) shift ;;
+  *) exit 1 ;;
+esac
+ep=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --entrypoint) ep="$2"; shift 2 ;;
+    axl-fleet:test) shift; break ;;
+    *) shift ;;
+  esac
+done
+[ "$ep" = sh ] && env > "$d/docker.env"
+exec "$ep" "$@"
+"#;
+
+/// The fake `codex`: only its version.
+const CODEX: &str = "#!/bin/sh\necho 'codex-cli 0.180.0'\n";
+
+const CLAUDE_SECRET: &str = "sk-ant-oat01-test-secret-value";
 
 struct Node {
     state: AppState,
@@ -222,6 +256,45 @@ impl Node {
             .spawn()
             .unwrap();
         self.daemon = Some(child);
+    }
+
+    /// Adds top-level keys and tables to `node.toml`.
+    fn configure(&self, top: &str, tables: &str) {
+        let path = self.home.0.join(".axl/node.toml");
+        let old = std::fs::read_to_string(&path).unwrap();
+        let text =
+            format!("{top}\n{old}\n{tables}\n").replace("{bin}", &self.bin.display().to_string());
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// `executor = "docker"` with the fake `docker`, the real `axl` "in the image" and a Claude
+    /// token file.
+    fn docker(&self) {
+        common::fake_bin::fake_bin(&self.bin, "docker", DOCKER);
+        let _ = std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_axl"), self.bin.join("axl"));
+        std::fs::write(self.bin.join("claude-token"), CLAUDE_SECRET).unwrap();
+        self.configure(
+            "executor = \"docker\"",
+            "[docker]\nimage = \"axl-fleet:test\"\n[docker.login]\nclaude_token = \"{bin}/claude-token\"\ncodex_auth = \"{bin}/auth.json\"",
+        );
+    }
+
+    /// `executor = "vm"`: a recipe whose scripts are fakes, `create_timeout_secs` as given.
+    fn recipe(&self, create_timeout: u64) {
+        self.configure(
+            "executor = \"vm\"",
+            &format!(
+                r#"[recipe.vm]
+create = "echo $$ > '{{bin}}/create.pid'; if [ -f '{{bin}}/create-fails' ]; then echo boom >&2; exit 3; fi; echo target-1; if [ -f '{{bin}}/create-sleeps' ]; then exec sleep 30; fi"
+start = 'if [ -f "{{bin}}/unreported" ]; then exit 3; fi; exec "$AXL" node exec-run --run "$AXL_FLEET_RUN"'
+destroy = "if kill -0 \"$(cat '{{bin}}/create.pid' 2>/dev/null)\" 2>/dev/null; then echo create-still-running >> '{{bin}}/destroyed'; fi; echo \"$AXL_FLEET_RUN $AXL_RECIPE_TARGET\" >> '{{bin}}/destroyed'"
+create_timeout_secs = {create_timeout}"#
+            ),
+        );
+    }
+
+    fn calls(&self) -> String {
+        self.file("docker.calls")
     }
 
     fn mode(&self, mode: &str) {
@@ -458,4 +531,329 @@ async fn a_second_daemon_refuses_to_start_and_leaves_the_runs_alone() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("another axl node is already running"), "{err}");
     assert!(tmp.exists(), "the second daemon wiped a live run's scratch");
+}
+
+fn journal(node: &Node, run: FleetRunId) -> PathBuf {
+    node.home
+        .0
+        .join(".axl/runs/.journal")
+        .join(format!("{}.json", run.as_uuid()))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_docker_run_gets_the_claim_on_stdin_in_a_locked_down_container() {
+    let mut node = Node::new().await;
+    node.docker();
+    node.mode("ok");
+    let run = node.queue().await;
+    node.start();
+    let ended = node.wait_ended(run).await;
+    assert_eq!(ended.status, RunStatus::Finished, "{ended:?}");
+    assert_eq!(ended.summary.as_deref(), Some("did the work"));
+
+    let token = node
+        .file("claude.env")
+        .lines()
+        .find_map(|l| l.strip_prefix("AXL_TOKEN=").map(str::to_string))
+        .unwrap();
+    assert!(token.len() > 20);
+    let name = format!("axl-run-{}", run.as_uuid());
+    let calls = node.calls();
+    let run_call = calls
+        .split("\nrun ")
+        .find(|c| c.contains("--entrypoint sh"))
+        .unwrap_or_else(|| panic!("no docker run: {calls}"));
+    for want in [
+        format!(
+            "--rm -i --init --name {name} --label axl.run={}",
+            run.as_uuid()
+        ),
+        "--label axl.node=mini".into(),
+        "--cap-drop ALL --security-opt no-new-privileges".into(),
+        "--user ".into(),
+        format!(
+            "{}/claude-token:/mnt/login/claude-oauth-token:ro",
+            node.bin.display()
+        ),
+    ] {
+        assert!(run_call.contains(&want), "{want}: {run_call}");
+    }
+    // No Codex login file: not mounted.
+    assert!(!run_call.contains("auth.json:ro"), "{run_call}");
+    assert!(!run_call.contains("--privileged") && !run_call.contains("docker.sock"));
+    // Neither the run token nor the Claude token is in docker's argv or env.
+    let env = node.file("docker.env");
+    for secret in [token.as_str(), CLAUDE_SECRET] {
+        assert!(!calls.contains(secret), "argv: {calls}");
+        assert!(!env.contains(secret), "env: {env}");
+    }
+    // The container is the sandbox: the harness runs `full` though the node is sandboxed.
+    let argv = node.file("claude.argv");
+    assert!(argv.contains("--dangerously-skip-permissions"), "{argv}");
+    wait_for("docker rm -f", || {
+        node.calls().contains(&format!("rm -f {name}"))
+    })
+    .await;
+    let nodes = node.state.store.fleet_nodes().await.unwrap();
+    assert!(
+        nodes[0].labels.contains(&"executor:docker".to_string()),
+        "{nodes:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_a_docker_run_sends_sigterm_then_removes_the_container() {
+    let mut node = Node::new().await;
+    node.docker();
+    node.mode("trap");
+    let run = node.queue().await;
+    node.start();
+    let pid_file = node.bin.join("claude.pid");
+    wait_for("the harness to start", || pid_file.exists()).await;
+    let pid: i32 = node.file("claude.pid").trim().parse().unwrap();
+    axle::http::fleet::service(&node.state)
+        .cancel_run(run, "human")
+        .await
+        .unwrap()
+        .unwrap();
+    wait_for("the harness to get SIGTERM", || {
+        node.bin.join("got-term").exists()
+    })
+    .await;
+    wait_for("the harness to stop", || !alive(pid)).await;
+    let name = format!("axl-run-{}", run.as_uuid());
+    wait_for("docker rm -f", || {
+        node.calls().contains(&format!("rm -f {name}"))
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_docker_run_past_the_run_limit_is_stopped_and_failed() {
+    let mut node = Node::new().await;
+    node.docker();
+    node.mode("sleep");
+    let run = node.queue().await;
+    let log = std::fs::File::create(node.home.0.join("node.log")).unwrap();
+    node.daemon = Some(
+        node.cmd(&["node", "run"])
+            .env("AXL_NODE_RUN_LIMIT_MS", "1500")
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap(),
+    );
+    let ended = node.wait_ended(run).await;
+    assert_eq!(ended.exit_code, Some(-1), "{ended:?}");
+    assert!(
+        ended
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("run limit"),
+        "{ended:?}"
+    );
+    let pid: i32 = node.file("claude.pid").trim().parse().unwrap();
+    wait_for("the harness to stop", || !alive(pid)).await;
+    let name = format!("axl-run-{}", run.as_uuid());
+    wait_for("docker rm -f", || {
+        node.calls().contains(&format!("rm -f {name}"))
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_docker_node_sweeps_leftover_containers_and_offers_codex_while_sandboxed() {
+    let mut node = Node::new().await;
+    node.docker();
+    common::fake_bin::fake_bin(&node.bin, "codex", CODEX);
+    std::fs::write(node.bin.join("auth.json"), "{}").unwrap();
+    std::fs::write(node.bin.join("docker.ps"), "axl-run-leftover\n").unwrap();
+    node.start();
+    wait_for("the leftover to be removed", || {
+        node.calls().contains("rm -f axl-run-leftover")
+    })
+    .await;
+    assert!(
+        node.calls()
+            .contains("ps -a --filter label=axl.run --filter label=axl.node=mini"),
+        "{}",
+        node.calls()
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let nodes = node.state.store.fleet_nodes().await.unwrap();
+        let codex = nodes
+            .first()
+            .and_then(|n| n.harnesses.iter().find(|h| h.name == "codex"));
+        if let Some(codex) = codex {
+            assert_eq!(codex.login, "ok");
+            assert_eq!(nodes[0].permission_profile, "sandboxed");
+            assert!(nodes[0].labels.contains(&"executor:docker".to_string()));
+            break;
+        }
+        assert!(Instant::now() < deadline, "{nodes:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn destroy_runs_after_a_finish_a_cancel_and_a_failed_create() {
+    let mut node = Node::new().await;
+    node.recipe(600);
+    node.mode("ok");
+    let done = node.queue().await;
+    node.start();
+    let ended = node.wait_ended(done).await;
+    assert_eq!(ended.status, RunStatus::Finished, "{ended:?}");
+    let destroyed = |run: FleetRunId| format!("{} target-1", run.as_uuid());
+    wait_for("destroy after a finish", || {
+        node.file("destroyed").contains(&destroyed(done))
+    })
+    .await;
+
+    node.mode("sleep");
+    let pid_file = node.bin.join("claude.pid");
+    let cancelled = node.queue().await;
+    wait_for("the harness to start", || pid_file.exists()).await;
+    let pid: i32 = node.file("claude.pid").trim().parse().unwrap();
+    axle::http::fleet::service(&node.state)
+        .cancel_run(cancelled, "human")
+        .await
+        .unwrap()
+        .unwrap();
+    wait_for("the harness to stop", || !alive(pid)).await;
+    wait_for("destroy after a cancel", || {
+        node.file("destroyed").contains(&destroyed(cancelled))
+    })
+    .await;
+
+    std::fs::write(node.bin.join("create-fails"), "").unwrap();
+    let failed = node.queue().await;
+    let ended = node.wait_ended(failed).await;
+    assert_eq!(ended.exit_code, Some(-1), "{ended:?}");
+    assert_eq!(
+        ended.error.as_deref(),
+        Some("recipe vm: create exited with 3"),
+        "{ended:?}"
+    );
+    wait_for("destroy after a failed create", || {
+        node.file("destroyed")
+            .contains(&format!("{} ", failed.as_uuid()))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let all = node.file("destroyed");
+    for run in [done, cancelled, failed] {
+        let n = all.matches(&run.as_uuid().to_string()).count();
+        assert_eq!(n, 1, "destroy ran {n} times for {run:?}: {all}");
+        assert!(!journal(&node, run).exists());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_script_past_its_timeout_is_killed_and_destroy_still_runs() {
+    let mut node = Node::new().await;
+    node.recipe(1);
+    std::fs::write(node.bin.join("create-sleeps"), "").unwrap();
+    let run = node.queue().await;
+    node.start();
+    let ended = node.wait_ended(run).await;
+    assert_eq!(
+        ended.error.as_deref(),
+        Some("recipe vm: create timed out after 1 s"),
+        "{ended:?}"
+    );
+    let pid: i32 = node.file("create.pid").trim().parse().unwrap();
+    wait_for("the create group to be killed", || !alive(pid)).await;
+    // `create` printed its target before it hung: `destroy` gets it.
+    wait_for("destroy with the target", || {
+        node.file("destroyed")
+            .contains(&format!("{} target-1", run.as_uuid()))
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_daemon_restart_mid_create_kills_the_script_group() {
+    let mut node = Node::new().await;
+    node.recipe(600);
+    std::fs::write(node.bin.join("create-sleeps"), "").unwrap();
+    let run = node.queue().await;
+    node.start();
+    wait_for("create to print its target", || {
+        std::fs::read_to_string(journal(&node, run))
+            .is_ok_and(|j| j.contains("target-1") && j.contains("script_started"))
+    })
+    .await;
+    let pid: i32 = node.file("create.pid").trim().parse().unwrap();
+    let mut daemon = node.daemon.take().unwrap();
+    daemon.kill().unwrap();
+    let _ = daemon.wait();
+    assert!(alive(pid));
+    node.start();
+    wait_for("the create group to be stopped", || !alive(pid)).await;
+    wait_for("destroy with the target", || {
+        node.file("destroyed")
+            .contains(&format!("{} target-1", run.as_uuid()))
+    })
+    .await;
+    wait_for("the journal entry to go", || !journal(&node, run).exists()).await;
+    // `create` exec'd `sleep` (no `axl-recipe` in its argv any more): it was still stopped,
+    // and before `destroy` ran.
+    assert!(
+        !node.file("destroyed").contains("create-still-running"),
+        "{}",
+        node.file("destroyed")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreported_finish_leaves_no_marker_and_the_daemon_reports_it() {
+    let mut node = Node::new().await;
+    node.recipe(600);
+    // `start` exits as `exec-run` does when it could not report the run.
+    std::fs::write(node.bin.join("unreported"), "").unwrap();
+    let run = node.queue().await;
+    node.start();
+    let ended = node.wait_ended(run).await;
+    assert_eq!(ended.exit_code, Some(-1), "{ended:?}");
+    assert_eq!(
+        ended.error.as_deref(),
+        Some("executor crashed"),
+        "{ended:?}"
+    );
+    assert!(!node.run_dir(run).join("finished").exists());
+    wait_for("destroy", || {
+        node.file("destroyed")
+            .contains(&format!("{} target-1", run.as_uuid()))
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_daemon_destroys_what_the_last_one_left() {
+    let mut node = Node::new().await;
+    node.recipe(600);
+    node.mode("sleep");
+    let run = node.queue().await;
+    node.start();
+    let pid_file = node.bin.join("claude.pid");
+    wait_for("the harness to start", || pid_file.exists()).await;
+    let pid: i32 = node.file("claude.pid").trim().parse().unwrap();
+    assert!(journal(&node, run).exists());
+    // SIGKILL: the daemon cleans nothing up; its run's group lives on.
+    let mut daemon = node.daemon.take().unwrap();
+    daemon.kill().unwrap();
+    let _ = daemon.wait();
+    assert!(alive(pid));
+    assert!(!node.file("destroyed").contains(&run.as_uuid().to_string()));
+    node.start();
+    wait_for("the orphan group to be stopped", || !alive(pid)).await;
+    wait_for("destroy with the journaled target", || {
+        node.file("destroyed")
+            .contains(&format!("{} target-1", run.as_uuid()))
+    })
+    .await;
+    wait_for("the journal entry to go", || !journal(&node, run).exists()).await;
 }

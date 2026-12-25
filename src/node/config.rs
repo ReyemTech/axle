@@ -54,7 +54,73 @@ pub struct NodeConfig {
     pub allow: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub harness: BTreeMap<String, HarnessConfig>,
+    /// `local` (the default: a child process), `docker`, or the name of a `[recipe.<name>]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docker: Option<DockerConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub recipe: BTreeMap<String, RecipeConfig>,
 }
+
+/// `[docker]`: each run in a disposable container of `image`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DockerConfig {
+    /// Has the harness CLIs, `git`, `ca-certificates` and the same `axl` as the node.
+    pub image: String,
+    /// The server as the container reaches it; default the node's `server_url`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_url: Option<String>,
+    /// A Docker network to run in (`--network`); default Docker's bridge (open egress).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<String>,
+    #[serde(default)]
+    pub login: DockerLogin,
+}
+
+/// `[docker.login]`: credential files mounted read-only into each container. axl passes the
+/// paths to `docker run` and never opens the files.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DockerLogin {
+    /// A 0600 file holding the token `claude setup-token` printed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_token: Option<String>,
+    /// Codex's `auth.json` (copied into the container's tmpfs `CODEX_HOME`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_auth: Option<String>,
+}
+
+/// `[recipe.<name>]`: the owner's own scripts, run with `sh -c` as the node's user.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecipeConfig {
+    /// Provisions the environment; the first line it prints is the target (`AXL_RECIPE_TARGET`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create: Option<String>,
+    /// Runs `axl node exec-run --run "$AXL_FLEET_RUN"` in the environment, its standard input
+    /// passed through (the claim, with the run token).
+    pub start: String,
+    /// Removes the environment; runs on every path once `create` started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destroy: Option<String>,
+    #[serde(default = "default_script_timeout")]
+    pub create_timeout_secs: u64,
+    #[serde(default = "default_script_timeout")]
+    pub destroy_timeout_secs: u64,
+    /// The node stops a run this long after it started; none by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_session_minutes: Option<u64>,
+}
+
+fn default_script_timeout() -> u64 {
+    600
+}
+
+pub const LOCAL: &str = "local";
+pub const DOCKER: &str = "docker";
 
 fn default_capacity() -> u32 {
     1
@@ -76,6 +142,9 @@ impl NodeConfig {
             permission_profile: default_profile(),
             allow: Vec::new(),
             harness: BTreeMap::new(),
+            executor: None,
+            docker: None,
+            recipe: BTreeMap::new(),
         }
     }
 
@@ -101,7 +170,75 @@ impl NodeConfig {
                 cfg.permission_profile
             ));
         }
+        cfg.check_executor()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(cfg)
+    }
+
+    /// Refuses an executor that names nothing, an empty `start`, a zero timeout, and a Docker
+    /// value that `docker run` would read as an option.
+    fn check_executor(&self) -> Result<(), String> {
+        match self.executor() {
+            LOCAL => {}
+            DOCKER => {
+                let d = self
+                    .docker
+                    .as_ref()
+                    .ok_or("executor = \"docker\" needs a [docker] table with an image")?;
+                if d.image.trim().is_empty() {
+                    return Err("[docker] image is empty".into());
+                }
+                for v in [
+                    Some(&d.image),
+                    d.network.as_ref(),
+                    d.memory.as_ref(),
+                    d.cpus.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if v.starts_with('-') {
+                        return Err(format!("[docker] value `{v}` may not start with -"));
+                    }
+                }
+            }
+            name => {
+                let r = self.recipe.get(name).ok_or_else(|| {
+                    format!("executor `{name}` is not local, docker or a [recipe.{name}]")
+                })?;
+                if r.start.trim().is_empty() {
+                    return Err(format!("[recipe.{name}] start is empty"));
+                }
+                if r.create_timeout_secs == 0 || r.destroy_timeout_secs == 0 {
+                    return Err(format!("[recipe.{name}] timeouts must be above 0"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `local`, `docker` or a recipe's name.
+    pub fn executor(&self) -> &str {
+        self.executor
+            .as_deref()
+            .filter(|e| !e.trim().is_empty())
+            .unwrap_or(LOCAL)
+    }
+
+    /// The recipe this node runs with, if its executor is one.
+    pub fn recipe(&self) -> Option<(&str, &RecipeConfig)> {
+        let name = self.executor();
+        self.recipe.get(name).map(|r| (name, r))
+    }
+
+    /// The labels the node reports: its own, plus `executor:<name>` for any executor but local.
+    pub fn reported_labels(&self) -> Vec<String> {
+        let mut labels = self.labels.clone();
+        let tag = format!("executor:{}", self.executor());
+        if self.executor() != LOCAL && !labels.contains(&tag) {
+            labels.push(tag);
+        }
+        labels
     }
 
     pub fn save(&self, home: &Path) -> Result<(), String> {
@@ -120,10 +257,7 @@ impl NodeConfig {
     pub fn work_root(&self, home: &Path) -> PathBuf {
         match self.work_root.as_deref() {
             None => AxlDir::new(home).root.join("runs"),
-            Some(r) => match r.strip_prefix("~/") {
-                Some(rest) => home.join(rest),
-                None => PathBuf::from(r),
-            },
+            Some(r) => expand(home, r),
         }
     }
 
@@ -133,10 +267,25 @@ impl NodeConfig {
 
     /// The program for `harness` (`bin`, else its own name).
     pub fn bin(&self, harness: &str) -> String {
-        self.harness(harness).bin.unwrap_or_else(|| match harness {
-            "claude-code" => "claude".to_string(),
-            other => other.to_string(),
-        })
+        self.harness(harness)
+            .bin
+            .unwrap_or_else(|| default_bin(harness))
+    }
+}
+
+/// A harness's program on `PATH`.
+pub fn default_bin(harness: &str) -> String {
+    match harness {
+        "claude-code" => "claude".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// `p` with a leading `~/` made `home`.
+pub fn expand(home: &Path, p: &str) -> PathBuf {
+    match p.strip_prefix("~/") {
+        Some(rest) => home.join(rest),
+        None => PathBuf::from(p),
     }
 }
 
@@ -212,6 +361,38 @@ mod tests {
         )
         .unwrap();
         assert!(NodeConfig::load(&home).unwrap_err().contains("yolo"));
+        for (extra, want) in [
+            ("executor = \"docker\"\n", "needs a [docker] table"),
+            (
+                "executor = \"docker\"\n[docker]\nimage = \"--privileged\"\n",
+                "may not start with -",
+            ),
+            ("executor = \"vm\"\n", "is not local, docker"),
+            (
+                "executor = \"vm\"\n[recipe.vm]\nstart = \" \"\n",
+                "start is empty",
+            ),
+            (
+                "executor = \"vm\"\n[recipe.vm]\nstart = \"x\"\ncreate_timeout_secs = 0\n",
+                "above 0",
+            ),
+        ] {
+            std::fs::write(
+                NodeConfig::path(&home),
+                format!("server_url = \"x\"\nname = \"n\"\n{extra}"),
+            )
+            .unwrap();
+            let err = NodeConfig::load(&home).unwrap_err();
+            assert!(err.contains(want), "{extra}: {err}");
+        }
+        std::fs::write(
+            NodeConfig::path(&home),
+            "server_url = \"x\"\nname = \"n\"\nlabels = [\"arm64\"]\nexecutor = \"vm\"\n[recipe.vm]\nstart = \"x\"\n",
+        )
+        .unwrap();
+        let cfg = NodeConfig::load(&home).unwrap();
+        assert_eq!(cfg.recipe().unwrap().1.create_timeout_secs, 600);
+        assert_eq!(cfg.reported_labels(), ["arm64", "executor:vm"]);
         let _ = std::fs::remove_dir_all(&home);
     }
 

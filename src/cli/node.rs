@@ -1,5 +1,5 @@
 //! `axl node …`: enroll this machine as a fleet node, run the node daemon, see and drain it
-//! (`crate::node`). `exec-run` and `git-credential` are the daemon's own children.
+//! (`crate::node`). `exec-run`, `exec-recipe` and `git-credential` are the daemon's own children.
 
 use std::path::Path;
 
@@ -31,6 +31,13 @@ pub enum NodeCommand {
     /// Run one claimed run (the daemon's child; the claim arrives on stdin)
     #[command(hide = true)]
     ExecRun {
+        #[arg(long)]
+        run: uuid::Uuid,
+    },
+    /// Run one claimed run with this node's recipe: create, start, destroy (the daemon's
+    /// child; the claim arrives on stdin)
+    #[command(hide = true)]
+    ExecRecipe {
         #[arg(long)]
         run: uuid::Uuid,
     },
@@ -72,6 +79,7 @@ pub async fn run(home: &Path, command: NodeCommand) -> i32 {
         NodeCommand::Drain => done(crate::node::drain(home, true, &mut out).await),
         NodeCommand::Undrain => done(crate::node::drain(home, false, &mut out).await),
         NodeCommand::ExecRun { run } => crate::node::exec::exec_run(home, run).await,
+        NodeCommand::ExecRecipe { run } => crate::node::recipe::exec_recipe(home, run).await,
         NodeCommand::GitCredential { args } => {
             crate::node::git_credential::run(
                 &args,
