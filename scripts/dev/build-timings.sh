@@ -33,14 +33,13 @@ if [[ ${FORCE:-0} != 1 ]] && pgrep -x cargo >/dev/null; then
   echo "another cargo is running; timings would be noise (FORCE=1 to run anyway)" >&2
   exit 1
 fi
-EDIT_FILES=()
 for e in "${EDITS[@]}"; do
   f=${e#*:}
-  git diff --quiet -- "$f" || { echo "$f has local changes; refusing to edit it" >&2; exit 1; }
-  EDIT_FILES+=("$f")
+  [[ -z $(git status --porcelain -- "$f") ]] || { echo "$f has local changes; refusing to edit it" >&2; exit 1; }
 done
-# An interrupted run must not leave a probe behind.
-trap 'git checkout -- "${EDIT_FILES[@]}"' EXIT
+# An interrupted run must not leave a probe behind; only the file probed right now is restored.
+PROBED=
+trap 'if [[ -n $PROBED ]]; then git checkout -- "$PROBED"; fi' EXIT
 
 # use_target <tag>: one target dir per configuration. build-dir too, or a global
 # `build.build-dir` (e.g. ~/.cargo/config.toml) keeps the intermediates and "cold" is warm.
@@ -70,11 +69,12 @@ time_it() {
 # whitespace change in a template; restore puts the file back from git.
 probe() {
   local f=$1 n=$2
+  PROBED=$f
   if [[ $f == *.html ]]; then printf '\n' >>"$f"; else
     printf '\n#[allow(dead_code)]\nconst _BUILD_TIMING_PROBE_%s: u32 = %s;\n' "$n" "$n" >>"$f"
   fi
 }
-restore() { git checkout -- "$1"; }
+restore() { git checkout -- "$1"; PROBED=; }
 
 cold() {
   local tag=${1:-incr-on}
@@ -89,7 +89,9 @@ cold() {
 edits() {
   local tag=${1:-incr-on}; shift || true
   use_target "$tag"
-  cargo build >/dev/null 2>&1 && cargo test --no-run >/dev/null 2>&1  # warm
+  # warm; a failure here would make every edit timing a cold build
+  cargo build >/dev/null 2>&1 || { echo "warm-up build failed" >&2; return 1; }
+  cargo test --no-run >/dev/null 2>&1 || { echo "warm-up test build failed" >&2; return 1; }
   local e area f i
   for e in "${EDITS[@]}"; do
     area=${e%%:*} f=${e#*:}
