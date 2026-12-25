@@ -1118,6 +1118,8 @@ axl sources list [--json] [--no-browser]
 axl sources refresh <owner/repo> [--json] [--no-browser]
 axl sources remove <owner/repo> [--json] [--no-browser]
 axl sources validate <owner/repo[@ref][:path]> [--json] [--no-browser]
+axl sources disable <owner/repo> [--skill <name>] [--project <key>] [--json] [--no-browser]
+axl sources enable <owner/repo> [--skill <name>] [--project <key>] [--json] [--no-browser]
 ```
 
 Subscribes the current server to [agent context sources](sources.md): GitHub repositories of
@@ -1145,8 +1147,14 @@ approve in the browser.
 - **`validate`** reads `owner/repo[@ref][:path]` as `add` would and saves nothing: push a
   skill or plugin layout to a branch and check what Axle keeps and drops before you add it.
 
-`--json` prints the server's answer (`/v1/admin/sources`). Turning a source off for one
-project comes with per-project disables.
+- **`disable`** turns a subscribed source off for one project, as its Agent context page
+  does; with `--skill <name>`, only that skill. `--project <key>` names the project (default:
+  the project of the current directory). A source the workspace repo's `axle.toml` locks
+  (`lock = ["source:<owner>/<repo>"]`) keeps serving; the page and `whoami` say the disable
+  is ignored.
+- **`enable`** turns it back on.
+
+`--json` prints the server's answer (`/v1/admin/sources`).
 
 ## `axl registry`
 

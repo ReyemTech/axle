@@ -7,7 +7,10 @@
 //!   "applies_to": "all" | ["<project key>", …]}`: subscribe, or move and widen a subscribed one;
 //! - `POST /v1/admin/sources/refresh|remove` `{"repo": "owner/repo"}`;
 //! - `POST /v1/admin/sources/validate` `{"repo": "owner/repo[@ref][:path]"}`: read the layout
-//!   at the resolved commit and save nothing.
+//!   at the resolved commit and save nothing;
+//! - `POST /v1/admin/sources/disable|enable` `{"project": "<key>", "repo": "owner/repo",
+//!   "skill": "<name>"}`: turn a source (or, with `skill`, one skill) off or back on for one
+//!   project, as its Agent context page does.
 
 use std::collections::HashMap;
 
@@ -29,12 +32,21 @@ pub fn routes() -> Router<AppState> {
         .route("/admin/sources/refresh", post(refresh))
         .route("/admin/sources/remove", post(remove))
         .route("/admin/sources/validate", post(validate))
+        .route("/admin/sources/disable", post(disable))
+        .route("/admin/sources/enable", post(enable))
         .layer(DefaultBodyLimit::max(16 * 1024))
 }
 
 #[derive(Deserialize)]
 struct RepoBody {
     repo: String,
+}
+
+#[derive(Deserialize)]
+struct SwitchBody {
+    project: String,
+    repo: String,
+    skill: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -224,6 +236,59 @@ async fn validate(State(state): State<AppState>, Json(b): Json<RepoBody>) -> Res
     let forge = super::registry_admin::read_forge(&state);
     match sources::check(forge.transport(), &b.repo).await {
         Ok(c) => Json(checked_json(&c)).into_response(),
+        Err(e) => error(e),
+    }
+}
+
+async fn disable(State(state): State<AppState>, Json(b): Json<SwitchBody>) -> Response {
+    switch(&state, b, true).await
+}
+
+async fn enable(State(state): State<AppState>, Json(b): Json<SwitchBody>) -> Response {
+    switch(&state, b, false).await
+}
+
+/// Stores the project's disable of the source or skill, or clears it. A disable needs a
+/// subscribed source, so a typo is an error rather than a switch that does nothing.
+async fn switch(state: &AppState, b: SwitchBody, off: bool) -> Response {
+    use crate::service::skills::{KIND_SKILL, KIND_SOURCE};
+    let r = async {
+        let project = state
+            .store
+            .get_project_by_key(&b.project)
+            .await?
+            .ok_or_else(|| StoreError::Invalid(format!("no project {:?}", b.project)))?;
+        // The stored spelling, so the disable matches what serving compares.
+        let subscribed = state
+            .store
+            .list_sources()
+            .await?
+            .into_iter()
+            .find(|s| s.repo.eq_ignore_ascii_case(b.repo.trim()));
+        let repo = match subscribed {
+            Some(s) => s.repo,
+            None if off => return Err(StoreError::NotFound("source")),
+            None => b.repo.trim().to_string(),
+        };
+        let repo = repo.as_str();
+        let (kind, target) = match b.skill.as_deref().map(str::trim) {
+            Some(skill) => (KIND_SKILL, skill),
+            None => (KIND_SOURCE, repo),
+        };
+        if target.is_empty() || target.len() > 200 {
+            return Err(StoreError::Invalid(
+                "name a source repository or a skill".into(),
+            ));
+        }
+        state
+            .store
+            .set_source_disable(project.id.as_uuid(), kind, target, off, state.clock.now())
+            .await?;
+        Ok(json!({ "project": project.key, "kind": kind, "target": target, "disabled": off }))
+    }
+    .await;
+    match r {
+        Ok(v) => Json(v).into_response(),
         Err(e) => error(e),
     }
 }

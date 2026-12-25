@@ -731,6 +731,23 @@ enum SourcesCommand {
     /// Read owner/repo[@ref][:path] as a source would, and save nothing: the skills found and
     /// what was dropped, to check a layout after pushing it to a branch
     Validate { spec: String },
+    /// Turn owner/repo, or with --skill one skill, off for one project. A source the
+    /// workspace repo's axle.toml locks keeps serving
+    Disable(SwitchArgs),
+    /// Turn owner/repo, or with --skill one skill, back on for one project
+    Enable(SwitchArgs),
+}
+
+#[derive(clap::Args)]
+struct SwitchArgs {
+    /// owner/repo of a subscribed source
+    repo: String,
+    /// Only this skill (its name), not the whole source
+    #[arg(long, value_name = "NAME")]
+    skill: Option<String>,
+    /// The project's key (default: the project of the current directory)
+    #[arg(long, value_name = "KEY")]
+    project: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -1680,9 +1697,33 @@ async fn sources(command: SourcesCommand, json: bool, no_browser: bool) -> CliRe
         SourcesCommand::Refresh { repo } => Cmd::Refresh(repo),
         SourcesCommand::Remove { repo } => Cmd::Remove(repo),
         SourcesCommand::Validate { spec } => Cmd::Validate(spec),
+        SourcesCommand::Disable(a) => switch(a, true)?,
+        SourcesCommand::Enable(a) => switch(a, false)?,
     };
     axle::cli::sources::run(&mut env, command, json, no_browser).await?;
     Ok(())
+}
+
+/// `axl sources disable|enable`, with the current directory's project when --project is unset.
+fn switch(
+    a: SwitchArgs,
+    off: bool,
+) -> Result<axle::cli::sources::SourcesCommand, Box<dyn std::error::Error>> {
+    let project = match a.project {
+        Some(p) => p,
+        None => axle::bridge::project::resolve_project(
+            &std::env::current_dir()?,
+            &axle::bridge::project::Env::from_process(),
+            &axle::client::host_from_process(),
+        )
+        .ok_or("cannot tell the project here; pass --project <key>")?,
+    };
+    Ok(axle::cli::sources::SourcesCommand::Switch {
+        repo: a.repo,
+        skill: a.skill,
+        project,
+        off,
+    })
 }
 
 async fn effects(command: EffectsCommand, json: bool, no_browser: bool) -> CliResult {

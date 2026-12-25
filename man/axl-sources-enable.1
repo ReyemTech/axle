@@ -1,0 +1,34 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-sources-enable 1  axl 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-sources\-enable \- Turn owner/repo, or with \-\-skill one skill, back on for one project
+.SH SYNOPSIS
+\fBaxl sources enable\fR \fIREPO\fR [\fB\-\-skill\fR \fINAME\fR] [\fB\-\-project\fR \fIKEY\fR] [\fB\-\-json\fR] [\fB\-\-no\-browser\fR]
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Turn owner/repo, or with \-\-skill one skill, back on for one project
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-skill\fR \fI<NAME>\fR
+Only this skill (its name), not the whole source
+.TP
+\fB\-\-project\fR \fI<KEY>\fR
+The project\*(Aqs key (default: the project of the current directory)
+.TP
+\fB\-\-json\fR
+Print the server\*(Aqs answer as JSON
+.TP
+\fB\-\-no\-browser\fR
+Print the owner\-approval URL instead of opening a browser
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIREPO\fR>
+owner/repo of a subscribed source

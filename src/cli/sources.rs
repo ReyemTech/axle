@@ -1,4 +1,4 @@
-//! `axl sources add|list|refresh|remove|validate` (`docs/sources.md`): the owner's agent
+//! `axl sources add|list|refresh|remove|validate|disable|enable` (`docs/sources.md`): the owner's agent
 //! context sources, on the server's `/v1/admin/sources*` routes. Like `axl registry`, every
 //! command acts as the owner: with `AXL_ADMIN_SECRET`, else a `github` owner grant approved in
 //! the browser.
@@ -22,6 +22,13 @@ pub enum SourcesCommand {
     Remove(String),
     /// `owner/repo[@ref][:path]`, read and not saved.
     Validate(String),
+    /// Turn a source, or with `skill` one of its skills, off (`off`) or back on for a project.
+    Switch {
+        repo: String,
+        skill: Option<String>,
+        project: String,
+        off: bool,
+    },
 }
 
 /// Runs one command and prints its answer (the server's JSON with `json`).
@@ -55,6 +62,20 @@ pub async fn run(
         SourcesCommand::Refresh(repo) => post(&client, "refresh", repo).await?,
         SourcesCommand::Remove(repo) => post(&client, "remove", repo).await?,
         SourcesCommand::Validate(spec) => post(&client, "validate", spec).await?,
+        SourcesCommand::Switch {
+            repo,
+            skill,
+            project,
+            off,
+        } => {
+            let verb = if *off { "disable" } else { "enable" };
+            client
+                .post(
+                    &format!("/v1/admin/sources/{verb}"),
+                    &json!({ "project": project, "repo": repo, "skill": skill }),
+                )
+                .await?
+        }
     };
     let text = if json_out {
         format!(
@@ -67,6 +88,13 @@ pub async fn run(
             (_, Value::Array(list)) => list.iter().map(render).collect(),
             (SourcesCommand::Validate(_), checked) => render_check(checked),
             (SourcesCommand::Remove(_), one) => format!("Removed {}\n", s(one, "repo")),
+            (SourcesCommand::Switch { off, .. }, one) => format!(
+                "{} {} {} for {}\n",
+                if *off { "Disabled" } else { "Enabled" },
+                s(one, "kind"),
+                s(one, "target"),
+                s(one, "project")
+            ),
             (_, one) => format!("{}{}", render(one), render_check(&one["check"])),
         }
     };
