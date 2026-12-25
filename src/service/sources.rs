@@ -75,7 +75,10 @@ pub async fn subscribe_builtins(
     };
     // Once subscribed, the poll (`updates`) moves its commit under its policy; a restart
     // must not pin the branch head without review.
-    if let Some(source) = existing.into_iter().find(|s| is_official(&s.repo, Some(&official))) {
+    if let Some(source) = existing
+        .into_iter()
+        .find(|s| is_official(&s.repo, Some(&official)))
+    {
         return Ok(Some(source));
     }
     let repo = crate::delivery::links::RepoRef::parse(&official)
@@ -1295,8 +1298,14 @@ mod tests {
         assert_eq!(OFFICIAL_MARKETPLACE_REPO, "ReyemTech/axle-plugins");
         assert_eq!(OFFICIAL_POLICY, Policy::Review);
         assert_eq!(OFFICIAL_MODE, Mode::Auto);
-        assert!(is_official("reyemtech/AXLE-plugins", Some(OFFICIAL_MARKETPLACE_REPO)));
-        assert!(!is_official("acme/plugins", Some(OFFICIAL_MARKETPLACE_REPO)));
+        assert!(is_official(
+            "reyemtech/AXLE-plugins",
+            Some(OFFICIAL_MARKETPLACE_REPO)
+        ));
+        assert!(!is_official(
+            "acme/plugins",
+            Some(OFFICIAL_MARKETPLACE_REPO)
+        ));
         assert!(!is_official(OFFICIAL_MARKETPLACE_REPO, None));
     }
 

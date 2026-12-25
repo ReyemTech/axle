@@ -1341,7 +1341,13 @@ mode = "serve"
             .await
             .unwrap_err();
         assert!(refused.to_string().contains("review policy"), "{refused}");
-        assert!(store.extension_approvals(project_id).await.unwrap().is_empty());
+        assert!(
+            store
+                .extension_approvals(project_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         let id = store.list_sources().await.unwrap()[0].id;
         store.remove_source(id).await.unwrap();
         svc.approve(project_id, registry.id, &entry, "live", "owner")
@@ -1364,13 +1370,27 @@ mode = "serve"
                 .iter()
                 .any(|d| d.kind == "source" && d.target == "acme/skills")
         };
-        svc.set_extension_state(project_id, registry.id, &entry.name, "1", "disabled", "owner")
-            .await
-            .unwrap();
+        svc.set_extension_state(
+            project_id,
+            registry.id,
+            &entry.name,
+            "1",
+            "disabled",
+            "owner",
+        )
+        .await
+        .unwrap();
         assert!(off(store.clone()).await);
-        svc.set_extension_state(project_id, registry.id, &entry.name, "1", "enabled", "owner")
-            .await
-            .unwrap();
+        svc.set_extension_state(
+            project_id,
+            registry.id,
+            &entry.name,
+            "1",
+            "enabled",
+            "owner",
+        )
+        .await
+        .unwrap();
         assert!(!off(store.clone()).await);
     }
 );
@@ -1385,7 +1405,10 @@ fn a_skill_source_needs_a_repo_and_a_full_commit() {
     let rev = sha('a');
     assert!(
         axle::service::registry::parse_index(
-            index(&format!("repo = \"acme/skills\"\nrev = \"{rev}\"\npath = \"plugins/x\"\n")).as_bytes()
+            index(&format!(
+                "repo = \"acme/skills\"\nrev = \"{rev}\"\npath = \"plugins/x\"\n"
+            ))
+            .as_bytes()
         )
         .is_ok()
     );

@@ -488,7 +488,10 @@ store_matrix!(
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].repo, OFFICIAL);
         assert_eq!(sources[0].policy, "review");
-        assert_eq!(sources[0].live_commit, None, "nothing is enabled by default");
+        assert_eq!(
+            sources[0].live_commit, None,
+            "nothing is enabled by default"
+        );
         let cards: Vec<_> = store
             .open_pending_changes()
             .await

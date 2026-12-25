@@ -757,11 +757,7 @@ mod tests {
         let has = Some(read(vec![skill("x")]));
         let s = resolve(
             None,
-            &[
-                (install, has.clone()),
-                (personal, has),
-                (unread, None),
-            ],
+            &[(install, has.clone()), (personal, has), (unread, None)],
             &[],
             &[],
         );
