@@ -43,6 +43,14 @@ pub async fn official_repo(store: &dyn Store) -> Option<String> {
         .official_marketplace()
 }
 
+/// [`AgentSource::origin`] of the subscription Axle makes to the official marketplace.
+pub const ORIGIN_OFFICIAL: &str = "official";
+
+/// [`AgentSource::origin`] of a subscription a registry `skill-source` entry made.
+pub fn registry_origin(registry_id: Uuid, name: &str) -> String {
+    format!("registry:{registry_id}:{name}")
+}
+
 /// Whether `repo` is the official marketplace (`official`, from [`official_repo`]).
 pub fn is_official(repo: &str, official: Option<&str>) -> bool {
     official.is_some_and(|o| o.eq_ignore_ascii_case(repo))
@@ -50,9 +58,9 @@ pub fn is_official(repo: &str, official: Option<&str>) -> bool {
 
 /// Reconciles the official marketplace subscription with the workspace settings: subscribes
 /// `registry.official_repo` at its default branch's head when `registry.official` is on and
-/// it is not subscribed yet, and removes a subscription to the default or configured
-/// repository that is no longer the official one and was never approved (no live commit), so
-/// a marketplace nobody approved is never served as an ordinary source. Returns the official
+/// it is not subscribed yet (marked [`ORIGIN_OFFICIAL`]), and removes a subscription so
+/// marked that is no longer the official one and was never approved (no live commit), so a
+/// marketplace nobody approved is never served as an ordinary source. Returns the official
 /// subscription, if any.
 pub async fn subscribe_builtins(
     store: &dyn Store,
@@ -61,12 +69,14 @@ pub async fn subscribe_builtins(
     now: OffsetDateTime,
 ) -> Result<Option<AgentSource>, Box<dyn std::error::Error + Send + Sync>> {
     let official = settings.official_marketplace();
-    let configured = settings.official_marketplace_repo();
     let existing = store.list_sources().await?;
     for s in &existing {
-        let candidate = s.repo.eq_ignore_ascii_case(OFFICIAL_MARKETPLACE_REPO)
-            || is_official(&s.repo, configured.as_deref());
-        if candidate && s.live_commit.is_none() && !is_official(&s.repo, official.as_deref()) {
+        // By the stored marker, not the setting: a repo named official earlier and never
+        // approved goes, whatever the setting says now.
+        if s.origin.as_deref() == Some(ORIGIN_OFFICIAL)
+            && s.live_commit.is_none()
+            && !is_official(&s.repo, official.as_deref())
+        {
             store.remove_source(s.id).await?;
         }
     }
@@ -99,6 +109,7 @@ pub async fn subscribe_builtins(
             OFFICIAL_MODE,
             serde_json::json!("all"),
             serde_json::json!([]),
+            Some(ORIGIN_OFFICIAL),
             now,
         )
         .await?,
@@ -183,6 +194,7 @@ pub async fn subscribe(
     mode: Mode,
     applies_to: serde_json::Value,
     audience: serde_json::Value,
+    origin: Option<&str>,
     now: OffsetDateTime,
 ) -> StoreResult<AgentSource> {
     if !valid_repo(repo)
@@ -235,6 +247,7 @@ pub async fn subscribe(
             audience,
             live_commit: None,
             seen_commit: Some(revision.into()),
+            origin: origin.map(str::to_owned),
             now,
         })
         .await
@@ -678,8 +691,8 @@ pub async fn decide_install(
     let mut apply = None;
     if approve
         && let Some((repo, commit)) = change.subject.split_once(" @ ")
-        && is_official(repo, official_repo(store).await.as_deref())
         && let Some(source) = find_source(store.list_sources().await?, repo)
+        && source.origin.as_deref() == Some(ORIGIN_OFFICIAL)
     {
         apply = Some(crate::store::SourceMove {
             source_id: source.id,
@@ -710,6 +723,7 @@ pub async fn subscribe_pinned(
     commit: &str,
     mode: Mode,
     project: Uuid,
+    origin: &str,
     now: OffsetDateTime,
 ) -> StoreResult<AgentSource> {
     let existing = find_source(store.list_sources().await?, repo);
@@ -751,6 +765,7 @@ pub async fn subscribe_pinned(
         mode,
         serde_json::json!([project.to_string()]),
         audience,
+        Some(origin),
         now,
     )
     .await?;
@@ -870,6 +885,7 @@ async fn save_checked(
         mode,
         applies_to,
         audience,
+        None,
         now,
     )
     .await?;

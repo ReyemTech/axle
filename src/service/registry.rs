@@ -156,6 +156,23 @@ impl Entry {
     }
 }
 
+/// The repository (as the subscription stores it) that registry `registry_id`'s
+/// `skill-source` entry `name` subscribed, found by the subscription's origin: `None` when
+/// none is subscribed any more.
+pub async fn skill_source_repo(
+    store: &dyn Store,
+    registry_id: Uuid,
+    name: &str,
+) -> Result<Option<String>, StoreError> {
+    let origin = crate::service::sources::registry_origin(registry_id, name);
+    Ok(store
+        .list_sources()
+        .await?
+        .into_iter()
+        .find(|s| s.origin.as_deref() == Some(origin.as_str()))
+        .map(|s| s.repo))
+}
+
 /// A registry as the routes and the CLI show it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RegistryView {
@@ -747,7 +764,8 @@ impl RegistryService {
             }
         }
         if entry.kind == "skill-source" {
-            self.subscribe_skill_source(project_id, entry).await?;
+            self.subscribe_skill_source(project_id, registry_id, entry)
+                .await?;
         }
         self.store
             .put_extension_approval(&ExtensionApprovalWrite {
@@ -808,23 +826,18 @@ impl RegistryService {
                 self.propose_rules(project_id.into(), &r, entry).await?;
             }
             if entry.kind == "skill-source" {
-                self.subscribe_skill_source(project_id, entry).await?;
+                self.subscribe_skill_source(project_id, registry_id, entry)
+                    .await?;
             }
-        } else if let Some(entry) = self
-            .list()
-            .await?
-            .iter()
-            .filter(|r| r.id == registry_id)
-            .flat_map(|r| r.entries.iter())
-            .find(|e| e.name == name && e.version == version && e.kind == "skill-source")
-        {
+        } else if let Some(repo) = skill_source_repo(&*self.store, registry_id, name).await? {
             // The kill switch turns the subscription off for this project, as the Agent
-            // context page's switch does.
+            // context page's switch does. Found by the subscription's origin, so an entry a
+            // refresh changed or dropped is still switched off.
             self.store
                 .set_source_disable(
                     project_id,
                     crate::service::skills::KIND_SOURCE,
-                    entry.text("repo"),
+                    &repo,
                     true,
                     self.clock.now(),
                 )
@@ -867,6 +880,7 @@ impl RegistryService {
     async fn subscribe_skill_source(
         &self,
         project_id: Uuid,
+        registry_id: Uuid,
         entry: &Entry,
     ) -> Result<(), RegistryError> {
         use crate::service::sources::Mode;
@@ -885,6 +899,7 @@ impl RegistryService {
             entry.text("rev"),
             mode,
             project_id,
+            &crate::service::sources::registry_origin(registry_id, &entry.name),
             now,
         )
         .await?;

@@ -108,6 +108,7 @@ async fn subscribe(store: &dyn Store, repo: &str, policy: &str) -> AgentSource {
             audience: json!([]),
             live_commit: None,
             seen_commit: Some(A.into()),
+            origin: None,
             now: now(),
         })
         .await
@@ -527,10 +528,8 @@ store_matrix!(
         );
         let source = store.list_sources().await.unwrap().remove(0);
         assert_eq!(source.live_commit.as_deref(), Some(A));
-        assert!(!axle::service::skills::official_pending(
-            &source,
-            Some(OFFICIAL)
-        ));
+        assert_eq!(source.origin.as_deref(), Some("official"));
+        assert!(!axle::service::skills::official_pending(&source));
     }
 );
 
@@ -578,5 +577,88 @@ store_matrix!(
             .unwrap();
         bootstrap_builtin_sources(&*store, &t, now()).await.unwrap();
         assert!(store.list_sources().await.unwrap().is_empty());
+    }
+);
+
+store_matrix!(
+    an_unapproved_official_source_never_goes_live_automatically,
+    |store: Arc<dyn Store>| async move {
+        let stub = GithubStub::start().await;
+        let t = transport(&stub);
+        let repo = "reyemtech/axle-plugins"; // The forge path is lower case.
+        let (old, new) = (skill("old"), skill("new"));
+        commit_files(&stub, repo, A, &[(SKILL, "1", &old)]);
+        commit_files(&stub, repo, B, &[(SKILL, "2", &new)]);
+        head(&stub, repo, B);
+        // Trusted and markdown-only: everything but the approval allows an automatic update.
+        let s = store
+            .put_source(&AgentSourceWrite {
+                id: uuid::Uuid::now_v7(),
+                repo: OFFICIAL.into(),
+                path: String::new(),
+                reference: "main".into(),
+                revision: A.into(),
+                policy: "auto".into(),
+                mode: "serve".into(),
+                applies_to: json!("all"),
+                audience: json!([]),
+                live_commit: None,
+                seen_commit: Some(A.into()),
+                origin: Some("official".into()),
+                now: now(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            poll_source(&*store, &t, &s, &[OFFICIAL.to_string()], now())
+                .await
+                .unwrap(),
+            PollOutcome::Review
+        );
+        let after = source(&*store, OFFICIAL).await;
+        assert_eq!(after.revision, A);
+        assert_eq!(after.live_commit, None, "still not live");
+        let card = store.open_pending_changes().await.unwrap().remove(0);
+        assert_eq!(card.to_value.as_ref().unwrap()["kind"], "update");
+        assert_eq!(
+            card.to_value.as_ref().unwrap()["reasons"],
+            json!(["the install decision for the served commit is not approved"])
+        );
+    }
+);
+
+store_matrix!(
+    a_custom_official_repo_named_away_before_approval_is_removed,
+    |store: Arc<dyn Store>| async move {
+        use axle::service::sources::bootstrap_builtin_sources;
+        use axle::settings::SettingScope;
+        let stub = GithubStub::start().await;
+        let t = transport(&stub);
+        stub.skills_repo("acme/market", A);
+        stub.skills_repo("acme/other", B);
+        let set = |repo: &'static str| {
+            let store = store.clone();
+            async move {
+                store
+                    .put_setting(
+                        SettingScope::User,
+                        "registry.official_repo",
+                        Some(&json!(repo)),
+                        "human",
+                        now(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        set("acme/market").await;
+        bootstrap_builtin_sources(&*store, &t, now()).await.unwrap();
+        // Neither the default nor the configured repo any more: the marker still finds it.
+        set("acme/other").await;
+        bootstrap_builtin_sources(&*store, &t, now()).await.unwrap();
+        let sources = store.list_sources().await.unwrap();
+        let repos: Vec<_> = sources.iter().map(|s| s.repo.as_str()).collect();
+        assert_eq!(repos, vec!["acme/other"]);
+        assert!(axle::service::skills::official_pending(&sources[0]));
     }
 );

@@ -322,6 +322,7 @@ async fn agent_context_lists_served_skills_and_turns_them_off_per_project() {
         audience: json!([]),
         live_commit: None,
         seen_commit: None,
+        origin: None,
         now: axle::clock::Clock::now(&*app.clock),
     };
     for (repo, name) in [("acme/skills", "review"), ("acme/tools", "deploy")] {
@@ -3516,6 +3517,7 @@ async fn agent_context_shows_source_diffs_and_decides_them() {
                 audience: json!([]),
                 live_commit: None,
                 seen_commit: None,
+                origin: None,
                 now,
             })
             .await
@@ -3632,6 +3634,7 @@ async fn agent_context_labels_the_official_marketplace_and_holds_it_until_approv
                 audience: json!([]),
                 live_commit: None,
                 seen_commit: None,
+                origin: (repo == "ReyemTech/axle-plugins").then(|| "official".into()),
                 now: axle::clock::Clock::now(&*app.clock),
             })
             .await

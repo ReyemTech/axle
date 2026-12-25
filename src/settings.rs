@@ -2951,12 +2951,6 @@ impl Effective {
         if self.value("registry.official").as_str() == Some("off") {
             return None;
         }
-        self.official_marketplace_repo()
-    }
-
-    /// `registry.official_repo` when it is `owner/repo`, whether or not `registry.official`
-    /// is on.
-    pub fn official_marketplace_repo(&self) -> Option<String> {
         let repo = self.value("registry.official_repo");
         let repo = repo.as_str()?.trim();
         let mut parts = repo.split('/');

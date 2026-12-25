@@ -37,6 +37,9 @@ pub const KIND: &str = "source_update";
 pub const POLL_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// Why an update whose head does not contain the served commit needs review.
 const REWRITTEN: &str = "the history was rewritten or the repository re-created";
+/// Why an automatic update waits: the owner has not approved the served commit's install card
+/// (or, for the official marketplace, not approved it at all), so nothing may go live yet.
+const UNAPPROVED: &str = "the install decision for the served commit is not approved";
 /// The most changed files one card reads and diffs.
 const MAX_DIFF_FILES: usize = 50;
 /// The most bytes of one file's diff a card keeps.
@@ -146,6 +149,9 @@ pub async fn poll_source(
     if rewritten {
         reasons.push(REWRITTEN);
     }
+    if source.policy == "auto" && reasons.is_empty() && !install_approved(store, source).await? {
+        reasons.push(UNAPPROVED);
+    }
     let auto = source.policy == "auto" && reasons.is_empty();
     let change = PendingChangeWrite {
         id: Uuid::now_v7(),
@@ -187,6 +193,20 @@ pub async fn poll_source(
         (true, true) => PollOutcome::AutoApplied,
         (true, false) => PollOutcome::Review,
     })
+}
+
+/// Whether an automatic update may make a new commit live: no install card for the served
+/// commit is waiting or refused, and the official marketplace was approved (has a live commit).
+async fn install_approved(store: &dyn Store, source: &AgentSource) -> StoreResult<bool> {
+    let subject = format!("{} @ {}", source.repo, source.revision);
+    if store
+        .find_pending_change("source_install", &subject)
+        .await?
+        .is_some_and(|c| c.state != "approved")
+    {
+        return Ok(false);
+    }
+    Ok(!crate::service::skills::official_pending(source))
 }
 
 /// Reads both sides of one changed file as text, as far as its status has them.
@@ -514,6 +534,7 @@ mod tests {
             license: None,
             behind_by: None,
             behind_of: None,
+            origin: None,
             created_at: t,
             updated_at: t,
         }

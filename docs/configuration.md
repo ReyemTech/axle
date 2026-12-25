@@ -530,8 +530,9 @@ does; the commit a source serves changes only as below.
 - `auto`: the update serves at once and **Needs you** shows **Changed without review**, with
   **Keep update** and **Revert**. It falls back to `review` when the owner is not trusted, the
   source is in `install` mode, the update adds a skill, changes anything but markdown (a
-  script, a manifest, `marketplace.json`), touches an `always` skill, or has files that could
-  not be read. The card lists the reason.
+  script, a manifest, `marketplace.json`), touches an `always` skill, has files that could
+  not be read, or the served commit's install card is waiting or was rejected (the official
+  marketplace also waits until its pinned commit is approved). The card lists the reason.
 - A repository that answers 404, 410 or a redirect (deleted, renamed or transferred) keeps
   its snapshot: the source is set to `pin`, and a card asks to follow it again (**Approve**
   restores its policy; **Reject** leaves it pinned).

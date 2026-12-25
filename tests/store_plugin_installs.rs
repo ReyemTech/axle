@@ -19,6 +19,7 @@ fn source(repo: &str, mode: &str, applies_to: serde_json::Value) -> AgentSourceW
         audience: json!([]),
         live_commit: None,
         seen_commit: None,
+        origin: None,
         now: time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap(),
     }
 }

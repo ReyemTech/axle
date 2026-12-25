@@ -15,6 +15,8 @@ pub struct AgentSourceWrite {
     pub audience: serde_json::Value,
     pub live_commit: Option<String>,
     pub seen_commit: Option<String>,
+    /// [`AgentSource::origin`]; `None` keeps a stored one on a re-subscribe.
+    pub origin: Option<String>,
     pub now: OffsetDateTime,
 }
 
@@ -36,6 +38,10 @@ pub struct AgentSource {
     /// How many commits the ref was ahead of `behind_of` at the last add or refresh.
     pub behind_by: Option<i64>,
     pub behind_of: Option<String>,
+    /// Where the subscription came from: `official` (the official marketplace Axle subscribes
+    /// by default) or `registry:<registry id>:<entry name>`; `None` for one added on the
+    /// Agent context page or with `axl sources`. A re-subscribe without one keeps it.
+    pub origin: Option<String>,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
 }

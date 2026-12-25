@@ -18,10 +18,12 @@ Later commits follow the `review` policy.
 
 Two [settings](configuration.md#agent-context-source-updates), both lockable from
 `axle.toml`, control it: `registry.official` (`on` or `off`) and `registry.official_repo`
-(another `owner/repo` to treat as official). The server reconciles them at start and hourly:
-a subscription to the default or configured repository that is no longer the official one
-and was never approved is removed, so it never turns into an ordinary served source. An
-approved one stays as an ordinary source. The Agent context page and the Registry tab label
+(another `owner/repo` to treat as official). The server reconciles them at start and hourly.
+The subscription it makes is marked as the official one (its `origin`); a marked
+subscription whose repository is no longer the official one and was never approved is
+removed, so it never turns into an ordinary served source. An approved one stays as an
+ordinary source. A repository you subscribed yourself is never marked, even when the setting
+names it. The Agent context page and the Registry tab label
 the official repository **official** and every other one **untrusted**.
 
 Repository reads use the GitHub tree and contents endpoints at that exact commit. Tree size,

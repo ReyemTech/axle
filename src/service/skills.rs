@@ -13,7 +13,7 @@ use serde::Serialize;
 
 use crate::delivery::engine::github::GithubForge;
 use crate::domain::Project;
-use crate::service::sources::{Skill, is_official};
+use crate::service::sources::Skill;
 use crate::shared::untrusted::{Source, Untrusted};
 use crate::store::{AgentSource, ConfigSnapshot, SourceDisable, Store, StoreError};
 
@@ -223,16 +223,17 @@ pub fn servable(source: &AgentSource) -> bool {
     source.mode != "install" && source.audience.as_array().is_none_or(Vec::is_empty)
 }
 
-/// Whether `source` is the official marketplace (`official`, from
-/// `sources::official_repo`) and its pinned commit is not approved yet: nothing from it is
-/// enabled by default, and approving its install card makes the commit live.
-pub fn official_pending(source: &AgentSource, official: Option<&str>) -> bool {
-    is_official(&source.repo, official) && source.live_commit.is_none()
+/// Whether `source` is Axle's official marketplace subscription (its stored origin) and its
+/// pinned commit is not approved yet: nothing from it is enabled by default, and approving
+/// its install card makes the commit live.
+pub fn official_pending(source: &AgentSource) -> bool {
+    source.origin.as_deref() == Some(crate::service::sources::ORIGIN_OFFICIAL)
+        && source.live_commit.is_none()
 }
 
 /// Why `source` is or is not served, in words, for its mode column on the Agent context page.
-pub fn mode_why(source: &AgentSource, official: Option<&str>) -> &'static str {
-    if official_pending(source, official) {
+pub fn mode_why(source: &AgentSource) -> &'static str {
+    if official_pending(source) {
         "Official marketplace: nothing is served until you approve its pinned commit on Needs you"
     } else if source.audience.as_array().is_some_and(|a| !a.is_empty()) {
         "Personal source: not served until the workspace has members"
@@ -444,6 +445,7 @@ pub fn file_sources(
                 license: None,
                 behind_by: None,
                 behind_of: None,
+                origin: None,
                 created_at: snap.created_at,
                 updated_at: snap.created_at,
             };
@@ -492,9 +494,8 @@ pub async fn for_project(
 ) -> Result<SessionSkills, StoreError> {
     let live = store.live_config_snapshots().await?;
     let (from_files, file_disables) = file_sources(&live, project);
-    let official = crate::service::sources::official_repo(store).await;
     let mut sources = store.list_sources().await?;
-    sources.retain(|s| !official_pending(s, official.as_deref()));
+    sources.retain(|s| !official_pending(s));
     for s in from_files {
         // One source per repo: one added in the UI or CLI keeps its subscription.
         if !sources.iter().any(|x| x.repo.eq_ignore_ascii_case(&s.repo)) {
@@ -620,6 +621,7 @@ mod tests {
             license: None,
             behind_by: None,
             behind_of: None,
+            origin: None,
             created_at: OffsetDateTime::UNIX_EPOCH,
             updated_at: OffsetDateTime::UNIX_EPOCH,
         }
@@ -768,15 +770,14 @@ mod tests {
 
     #[test]
     fn the_official_marketplace_waits_for_its_approved_commit() {
-        let official = Some("ReyemTech/axle-plugins");
         let mut market = source("reyemtech/axle-plugins", json!("all"));
-        assert!(official_pending(&market, official));
-        assert!(mode_why(&market, official).starts_with("Official marketplace"));
-        // Turned off, or another repository named: an ordinary source.
-        assert!(!official_pending(&market, None));
-        assert!(!official_pending(&market, Some("acme/market")));
+        // Not marked: an ordinary source, whatever the setting names.
+        assert!(!official_pending(&market));
+        market.origin = Some("official".into());
+        assert!(official_pending(&market));
+        assert!(mode_why(&market).starts_with("Official marketplace"));
         market.live_commit = Some("a".repeat(40));
-        assert!(!official_pending(&market, official));
+        assert!(!official_pending(&market));
     }
 
     #[test]

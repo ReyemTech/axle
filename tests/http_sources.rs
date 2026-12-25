@@ -213,6 +213,7 @@ async fn add_refresh_and_remove_a_project_source() {
             audience: s.audience,
             live_commit: s.live_commit,
             seen_commit: s.seen_commit,
+            origin: None,
             now: time::OffsetDateTime::now_utc(),
         })
         .await

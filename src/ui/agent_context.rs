@@ -231,8 +231,7 @@ pub async fn page(
         .await?
         .into_iter()
         .map(|s| {
-            let servable =
-                skills::servable(&s) && !skills::official_pending(&s, official.as_deref());
+            let servable = skills::servable(&s) && !skills::official_pending(&s);
             let layer = skills::layer(&s, project.as_ref());
             let disabled = disables
                 .iter()
@@ -259,7 +258,7 @@ pub async fn page(
                         .join(", "),
                 },
                 mode: s.mode.clone(),
-                why: skills::mode_why(&s, official.as_deref()),
+                why: skills::mode_why(&s),
                 trust: if crate::service::sources::is_official(&s.repo, official.as_deref()) {
                     "official"
                 } else {

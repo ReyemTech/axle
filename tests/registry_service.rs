@@ -1332,6 +1332,7 @@ mode = "serve"
                 audience: json!([]),
                 live_commit: None,
                 seen_commit: None,
+                origin: None,
                 now: datetime!(2026-12-21 9:00 UTC),
             })
             .await
@@ -1424,3 +1425,112 @@ fn a_skill_source_needs_a_repo_and_a_full_commit() {
         );
     }
 }
+
+fn skill_source_manifest(repo: &str, version: &str, rev: &str) -> String {
+    format!(
+        r#"version = 1
+
+[[extension]]
+name = "acme.review-skills"
+version = "{version}"
+kind = "skill-source"
+repo = "{repo}"
+rev = "{rev}"
+"#
+    )
+}
+
+async fn switched_off(store: &dyn Store, project_id: uuid::Uuid, repo: &str) -> bool {
+    store
+        .source_disables(project_id)
+        .await
+        .unwrap()
+        .iter()
+        .any(|d| d.kind == "source" && d.target == repo)
+}
+
+store_matrix!(
+    a_skill_source_kill_switch_finds_its_subscription_after_a_refresh,
+    |store: Arc<dyn Store>| async move {
+        let project_id = project(&*store, "skills").await.as_uuid();
+        let repo: Shared = Arc::new(Mutex::new(Repo {
+            commit: sha('e'),
+            manifest: skill_source_manifest("acme/skills", "1", &sha('a')),
+            file: String::new(),
+        }));
+        let svc = service(store.clone(), repo.clone()).await;
+        let registry = svc.add("acme/registry", "owner").await.unwrap();
+        let entry = registry.entries[0].clone();
+        svc.approve(project_id, registry.id, &entry, "live", "owner")
+            .await
+            .unwrap();
+        // A refresh drops the entry: the approval's kill switch still reaches the source.
+        {
+            let mut r = repo.lock().unwrap();
+            r.commit = sha('f');
+            r.manifest = "version = 1\n".into();
+        }
+        svc.refresh("acme/registry", "owner").await.unwrap();
+        svc.set_extension_state(
+            project_id,
+            registry.id,
+            &entry.name,
+            "1",
+            "disabled",
+            "owner",
+        )
+        .await
+        .unwrap();
+        assert!(switched_off(&*store, project_id, "acme/skills").await);
+    }
+);
+
+store_matrix!(
+    a_skill_source_kill_switch_uses_the_stored_spelling,
+    |store: Arc<dyn Store>| async move {
+        let project_id = project(&*store, "skills").await.as_uuid();
+        let rev = sha('a');
+        // Subscribed already, pinned at the entry's commit, spelled in lower case.
+        store
+            .put_source(&axle::store::AgentSourceWrite {
+                id: uuid::Uuid::now_v7(),
+                repo: "acme/skills".into(),
+                path: String::new(),
+                reference: "main".into(),
+                revision: rev.clone(),
+                policy: "pin".into(),
+                mode: "auto".into(),
+                applies_to: json!([]),
+                audience: json!([]),
+                live_commit: None,
+                seen_commit: None,
+                origin: None,
+                now: datetime!(2026-12-21 9:00 UTC),
+            })
+            .await
+            .unwrap();
+        let repo: Shared = Arc::new(Mutex::new(Repo {
+            commit: sha('e'),
+            manifest: skill_source_manifest("Acme/Skills", "1", &rev),
+            file: String::new(),
+        }));
+        let svc = service(store.clone(), repo).await;
+        let registry = svc.add("acme/registry", "owner").await.unwrap();
+        let entry = registry.entries[0].clone();
+        svc.approve(project_id, registry.id, &entry, "live", "owner")
+            .await
+            .unwrap();
+        svc.set_extension_state(
+            project_id,
+            registry.id,
+            &entry.name,
+            "1",
+            "disabled",
+            "owner",
+        )
+        .await
+        .unwrap();
+        assert!(switched_off(&*store, project_id, "acme/skills").await);
+        assert!(!switched_off(&*store, project_id, "Acme/Skills").await);
+    }
+);
