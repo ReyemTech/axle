@@ -87,14 +87,20 @@ words), the question and the exact command. At most three a session.
 
 | Source applies to | Question | Command |
 |---|---|---|
-| `all` | **Install for all your projects on this machine** / Not now / Never (it loads in every repository on the machine) | `claude plugin install <plugin> --marketplace <owner/repo> --scope user --json` |
+| `all` | **Install for all your projects on this machine** / Not now / Never (it loads in every repository on the machine) | `claude plugin install <plugin> --marketplace '<owner/repo>#<commit>' --scope user --json` |
 | A project list | **Install for this project** / Not now / Never | the same with `--scope local`, run from the project's folder |
 
 The command is built from the validated `owner/repo` and plugin name (ASCII letters, digits,
-`-`, `_`, `.`); a name with anything else is never asked about. Plugin names come from the
+`-`, `_`, `.`) and the approved commit: `owner/repo#<commit>` is Claude Code's GitHub
+marketplace source pinned to a ref, so the install reads the commit the owner reviewed, not
+the default branch. A name with anything else, or a commit that is not a full SHA, is never
+asked about. The source is quoted because `#` is a glob operator under zsh's `extendedglob`.
+The marketplace pin cannot hold a plugin that lives in another repository, or a marketplace
+already added from the same repository unpinned; the commit check below catches both. Plugin names come from the
 manifests recorded on the install card, so a card approved before this release asks nothing
 until the source's next approved commit. After the install the agent tells the user to run
-`/reload-plugins` and records the answer with [`plugin_answer`](mcp-tools.md#plugin_answer):
+`/reload-plugins` and records the answer with [`plugin_answer`](mcp-tools.md#plugin_answer)
+and the question's `id` (`<plugin>@<owner/repo>`):
 `installed`, `later` (asked again after 7 days or at a newly approved commit) or `never`. An
 answer to an `all` question is stored per host and harness; a project question's per host,
 harness and project.

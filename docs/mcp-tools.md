@@ -300,10 +300,13 @@ approved, are not served here. A project turns a source or a skill off on its
 
 `plugin_asks` lists the expected plugins missing on this machine that the owner approved
 ([Installing expected plugins](sources.md#installing-expected-plugins)), at most three:
-each `asks` entry has `plugin`, `repo`, `commit` (the approved one), `scope` (`machine` for a
+each `asks` entry has `id` (`<plugin>@<owner/repo>`, which [`plugin_answer`](#plugin_answer)
+takes, so two sources offering the same plugin name stay apart), `plugin`, `repo`, `commit` (the approved one), `scope` (`machine` for a
 source set for all projects, `project` for one that lists projects), `summary` (what the
 source runs, counted by kind, in Axle's words), `question`, `options` and `command`, the exact
-install command, built from the validated names only. Ask the user with your question tool;
+install command, built from the validated names only, with the marketplace pinned to the
+approved commit (`--marketplace '<owner/repo>#<commit>'`). Axle then checks the installed
+commit at the next session start. Ask the user with your question tool;
 on the first option run `command` (a `project` install from the project's folder), tell the
 user to run `/reload-plugins`, and record the answer with [`plugin_answer`](#plugin_answer).
 `refused` names expected plugins Axle will not ask about, with `reason` (a marketplace entry
@@ -389,18 +392,19 @@ request's `_meta`). `/mcp` keeps no session, so a client that only declared it i
 
 ### `plugin_answer`
 
-Records the user's answer to a plugin question from [`whoami`](#whoami)'s `plugin_asks`
+Records the user's answer to a plugin question, by its `id`, from [`whoami`](#whoami)'s `plugin_asks`
 (the SessionStart text carries the same questions). A question for all projects is answered
 for this machine and harness; a project question for this project only. A new answer
 replaces the earlier one.
 
 | Parameter | Type | Notes |
 |---|---|---|
-| `plugin` | string | Required. The plugin's name, as `plugin_asks` lists it. |
+| `id` | string | Required. The question's `id`, `<plugin>@<owner/repo>`, as `plugin_asks` lists it. |
 | `answer` | string | Required. `installed` (the user said yes and the command ran), `later` (Not now: asked again after 7 days or at a newly approved commit) or `never`. |
 
 ```json
 {
+  "id": "impeccable@pbakaus/impeccable",
   "plugin": "impeccable",
   "repo": "pbakaus/impeccable",
   "answer": "later",
@@ -409,7 +413,7 @@ replaces the earlier one.
 }
 ```
 
-`asked_again_after` is `null` for `never`. Error: `no plugin question by that name is open for
+`asked_again_after` is `null` for `never`. Error: `no plugin question with that id is open for
 this session` (it is not in `plugin_asks`).
 
 ### `settings_get`

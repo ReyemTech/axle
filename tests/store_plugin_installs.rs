@@ -324,9 +324,17 @@ store_matrix!(
             .map(|a| (a.plugin.as_str(), a.scope))
             .collect();
         assert_eq!(view, [("other", "machine"), ("near", "project")]);
+        assert_eq!(got.asks[0].id, "other@acme/market");
+        assert!(
+            got.asks[0]
+                .question
+                .contains("Axle checks the installed commit")
+        );
         assert_eq!(
             got.asks[0].command,
-            "claude plugin install other --marketplace acme/market --scope user --json"
+            format!(
+                "claude plugin install other --marketplace 'acme/market#{LIVE}' --scope user --json"
+            )
         );
         assert_eq!(
             got.asks[0].options[0],
@@ -424,3 +432,42 @@ store_matrix!(
         assert_eq!(cards[0].to_value.as_ref().unwrap()["approved_commit"], LIVE);
     }
 );
+
+store_matrix!(concurrent_plugin_answers_leave_one_row, |store: Arc<
+    dyn Store,
+>| async move {
+    let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+    let project = uuid::Uuid::now_v7();
+    let answer = |project_id, answer: &str, at: i64| axle::store::PluginAnswer {
+        host: "mac".into(),
+        harness: "claude-code".into(),
+        project_id,
+        repo: "acme/market".into(),
+        plugin: "tool".into(),
+        answer: answer.into(),
+        approved_commit: LIVE.into(),
+        answered_at: now + time::Duration::seconds(at),
+    };
+    let mut writes = Vec::new();
+    for i in 0..8 {
+        let store = store.clone();
+        let a = answer(if i % 2 == 0 { None } else { Some(project) }, "later", i);
+        writes.push(tokio::spawn(
+            async move { store.put_plugin_answer(&a).await },
+        ));
+    }
+    for w in writes {
+        w.await.unwrap().unwrap();
+    }
+    let got = store.plugin_answers("mac", "claude-code").await.unwrap();
+    assert_eq!(got.len(), 2, "{got:?}");
+    // An upsert replaces the answer and its time; reads are newest first.
+    store
+        .put_plugin_answer(&answer(None, "never", 100))
+        .await
+        .unwrap();
+    let got = store.plugin_answers("mac", "claude-code").await.unwrap();
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0], answer(None, "never", 100));
+    assert_eq!(got[1].project_id, Some(project));
+});

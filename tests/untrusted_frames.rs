@@ -464,7 +464,7 @@ store_matrix!(every_catalog_tool_frames_peer_text, |store: Arc<
         (
             "plugin_answer",
             &s.reader,
-            json!({"plugin": "CANARY-plugin", "answer": "later"}),
+            json!({"id": "CANARY-plugin@acme/x", "answer": "later"}),
         ),
         ("fetch_inbox", &s.reader, json!({})),
         ("search_messages", &s.reader, json!({"query": "CANARY"})),

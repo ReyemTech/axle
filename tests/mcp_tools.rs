@@ -6477,7 +6477,7 @@ store_matrix!(
 );
 
 store_matrix!(
-    plugin_answer_records_the_answer_to_an_open_question,
+    plugin_answer_records_the_answer_to_an_open_question_by_id,
     |store: Arc<dyn Store>| async move {
         let server = start(store).await;
         let agent = server.agent("mac", "claude-code").await;
@@ -6485,43 +6485,46 @@ store_matrix!(
         assert_eq!(me["plugin_asks"]["asks"], json!([]));
         let commit = "c".repeat(40);
         let now = server.clock.now();
-        server
-            .store
-            .put_source(&axle::store::AgentSourceWrite {
-                id: uuid::Uuid::now_v7(),
-                repo: "acme/market".into(),
-                path: String::new(),
-                reference: "main".into(),
-                revision: commit.clone(),
-                policy: "review".into(),
-                mode: "install".into(),
-                applies_to: json!("all"),
-                audience: json!([]),
-                live_commit: Some(commit.clone()),
-                seen_commit: Some(commit.clone()),
-                origin: None,
-                now,
-            })
-            .await
-            .unwrap();
-        let change = server
-            .store
-            .create_pending_change(&axle::store::PendingChangeWrite {
-                id: uuid::Uuid::now_v7(),
-                kind: "source_install".into(),
-                subject: format!("acme/market @ {commit}"),
-                from_value: None,
-                to_value: Some(json!({"plugins": ["tool"], "inventory": []})),
-                snapshot_id: None,
-                created_at: now,
-            })
-            .await
-            .unwrap();
-        server
-            .store
-            .decide_pending_change(change.id, "approved", "owner", now)
-            .await
-            .unwrap();
+        // Two sources offer a plugin of the same name.
+        for repo in ["acme/market", "other/market"] {
+            server
+                .store
+                .put_source(&axle::store::AgentSourceWrite {
+                    id: uuid::Uuid::now_v7(),
+                    repo: repo.into(),
+                    path: String::new(),
+                    reference: "main".into(),
+                    revision: commit.clone(),
+                    policy: "review".into(),
+                    mode: "install".into(),
+                    applies_to: json!("all"),
+                    audience: json!([]),
+                    live_commit: Some(commit.clone()),
+                    seen_commit: Some(commit.clone()),
+                    origin: None,
+                    now,
+                })
+                .await
+                .unwrap();
+            let change = server
+                .store
+                .create_pending_change(&axle::store::PendingChangeWrite {
+                    id: uuid::Uuid::now_v7(),
+                    kind: "source_install".into(),
+                    subject: format!("{repo} @ {commit}"),
+                    from_value: None,
+                    to_value: Some(json!({"plugins": ["tool"], "inventory": []})),
+                    snapshot_id: None,
+                    created_at: now,
+                })
+                .await
+                .unwrap();
+            server
+                .store
+                .decide_pending_change(change.id, "approved", "owner", now)
+                .await
+                .unwrap();
+        }
         axle::service::plugin_installs::record(
             &*server.store,
             "mac",
@@ -6534,36 +6537,50 @@ store_matrix!(
         .unwrap();
 
         let me = ok(&agent, "whoami", json!({})).await;
-        let ask = &me["plugin_asks"]["asks"][0];
-        assert_eq!(ask["plugin"], "tool");
-        assert_eq!(ask["scope"], "machine");
+        let asks = me["plugin_asks"]["asks"].as_array().unwrap().clone();
+        let ids: Vec<&str> = asks.iter().map(|a| a["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["tool@acme/market", "tool@other/market"]);
+        assert_eq!(asks[0]["scope"], "machine");
         assert_eq!(
-            ask["command"],
-            "claude plugin install tool --marketplace acme/market --scope user --json"
+            asks[0]["command"],
+            format!(
+                "claude plugin install tool --marketplace 'acme/market#{commit}' --scope user --json"
+            )
         );
         let instructions = me["context"]["instructions"].as_str().unwrap();
         assert!(
-            instructions.contains("## Plugins to install"),
+            instructions.contains("## Plugins to install")
+                && instructions.contains("id: `tool@other/market`"),
             "{instructions}"
         );
 
         let (is_error, text) = call(
             &agent,
             "plugin_answer",
-            json!({"plugin": "nope", "answer": "later"}),
+            json!({"id": "tool@nobody/market", "answer": "later"}),
         )
         .await;
         assert!(is_error && text.contains("no plugin question"), "{text}");
         let got = ok(
             &agent,
             "plugin_answer",
-            json!({"plugin": "tool", "answer": "later"}),
+            json!({"id": "tool@other/market", "answer": "later"}),
         )
         .await;
-        assert_eq!(got["scope"], "machine");
+        assert_eq!(
+            (got["repo"].as_str(), got["scope"].as_str()),
+            (Some("other/market"), Some("machine"))
+        );
         assert!(got["asked_again_after"].is_string());
+        // Only the answered source's question goes away.
         let me = ok(&agent, "whoami", json!({})).await;
-        assert_eq!(me["plugin_asks"]["asks"], json!([]));
+        let left: Vec<&str> = me["plugin_asks"]["asks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(left, ["tool@acme/market"]);
         let answers = server
             .store
             .plugin_answers("mac", "claude-code")
@@ -6571,8 +6588,12 @@ store_matrix!(
             .unwrap();
         assert_eq!(answers.len(), 1);
         assert_eq!(
-            (answers[0].answer.as_str(), answers[0].project_id),
-            ("later", None)
+            (
+                answers[0].repo.as_str(),
+                answers[0].answer.as_str(),
+                answers[0].project_id
+            ),
+            ("other/market", "later", None)
         );
         agent.cancel().await.unwrap();
     }

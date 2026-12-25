@@ -82,31 +82,21 @@ impl SqliteStore {
     }
 
     pub(super) async fn put_plugin_answer(&self, a: &PluginAnswer) -> StoreResult<()> {
-        let in_scope = self.db.scope();
-        let project = a.project_id.map(|p| p.to_string());
         let mut tx = self.db.write().await?;
-        sqlx::query(
-            "DELETE FROM plugin_answers WHERE scope_id = ?1 AND host = ?2 AND harness = ?3
-               AND project_id IS ?4 AND repo = ?5 AND plugin = ?6",
-        )
-        .bind(in_scope)
-        .bind(&a.host)
-        .bind(&a.harness)
-        .bind(&project)
-        .bind(&a.repo)
-        .bind(&a.plugin)
-        .execute(&mut *tx)
-        .await?;
+        // One statement on the `plugin_answers_key` unique index, as on Postgres.
         sqlx::query(
             "INSERT INTO plugin_answers(scope_id,id,host,harness,project_id,repo,plugin,answer,
                approved_commit,answered_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+             ON CONFLICT (scope_id, host, harness, repo, plugin, COALESCE(project_id, ''))
+             DO UPDATE SET answer = excluded.answer, approved_commit = excluded.approved_commit,
+                           answered_at = excluded.answered_at",
         )
-        .bind(in_scope)
+        .bind(self.db.scope())
         .bind(uuid::Uuid::now_v7().to_string())
         .bind(&a.host)
         .bind(&a.harness)
-        .bind(&project)
+        .bind(a.project_id.map(|p| p.to_string()))
         .bind(&a.repo)
         .bind(&a.plugin)
         .bind(&a.answer)
@@ -126,7 +116,7 @@ impl SqliteStore {
         let rows = sqlx::query(
             "SELECT host,harness,project_id,repo,plugin,answer,approved_commit,answered_at
                FROM plugin_answers WHERE scope_id = ?1 AND host = ?2 AND harness = ?3
-              ORDER BY repo, plugin, (project_id IS NOT NULL), project_id",
+              ORDER BY answered_at DESC, repo, plugin, (project_id IS NOT NULL), project_id",
         )
         .bind(self.db.scope())
         .bind(host)

@@ -691,7 +691,7 @@
   },
   {
     "name": "plugin_answer",
-    "description": "Identity is automatic; never pass ids or tokens for yourself. Record the user's answer to a plugin question (`whoami`'s `plugin_asks`, also in the SessionStart text): `installed` after the install command ran, `later` for Not now (asked again after 7 days or at a newly approved commit), `never`. A question for all projects is answered for this machine and harness; a project question for this project only.",
+    "description": "Identity is automatic; never pass ids or tokens for yourself. Record the user's answer to a plugin question by its `id` (`whoami`'s `plugin_asks`, also in the SessionStart text): `installed` after the install command ran, `later` for Not now (asked again after 7 days or at a newly approved commit), `never`. A question for all projects is answered for this machine and harness; a project question for this project only.",
     "inputSchema": {
       "$defs": {
         "PluginAnswerKind": {
@@ -720,13 +720,13 @@
           "$ref": "#/$defs/PluginAnswerKind",
           "description": "The user's answer."
         },
-        "plugin": {
-          "description": "The plugin's name, as `whoami`'s `plugin_asks` lists it.",
+        "id": {
+          "description": "The question's `id` (`<plugin>@<owner/repo>`), as `whoami`'s `plugin_asks` lists it.",
           "type": "string"
         }
       },
       "required": [
-        "plugin",
+        "id",
         "answer"
       ],
       "type": "object"

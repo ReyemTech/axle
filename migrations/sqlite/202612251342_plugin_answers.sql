@@ -15,5 +15,7 @@ CREATE TABLE plugin_answers (
     PRIMARY KEY (scope_id, id)
 );
 CREATE INDEX plugin_answers_machine ON plugin_answers(scope_id, host, harness);
+CREATE UNIQUE INDEX plugin_answers_key ON plugin_answers
+    (scope_id, host, harness, repo, plugin, COALESCE(project_id, ''));
 CREATE TRIGGER plugin_answers_scope_required BEFORE INSERT ON plugin_answers WHEN NEW.scope_id = '' BEGIN SELECT RAISE(ABORT, 'scope_id is required'); END;
 CREATE TRIGGER plugin_answers_scope_fixed BEFORE UPDATE OF scope_id ON plugin_answers WHEN NEW.scope_id <> OLD.scope_id BEGIN SELECT RAISE(ABORT, 'scope_id never changes'); END;

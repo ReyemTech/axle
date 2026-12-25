@@ -27,6 +27,9 @@ const HARNESS: &str = "claude-code";
 /// One question for the user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Ask {
+    /// The question's identity, `<plugin>@<owner/repo>`: what `plugin_answer` takes, so two
+    /// sources offering the same plugin name stay apart.
+    pub id: String,
     pub plugin: String,
     pub repo: String,
     /// The commit the owner approved, which Axle serves.
@@ -73,11 +76,21 @@ pub fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-/// The install command, from validated names only; `None` when either fails validation.
-pub fn command(plugin: &str, repo: &str, everywhere: bool) -> Option<String> {
-    (valid_name(plugin) && valid_repo(repo)).then(|| {
+/// A full 40-hex commit SHA.
+pub fn valid_commit(commit: &str) -> bool {
+    commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The install command, from validated names only, with the marketplace pinned to the
+/// approved commit (`owner/repo#<sha>`, the CLI's GitHub source with a ref); `None` when any
+/// part fails validation, so an unpinned command is never built. The source is quoted: `#`
+/// is a glob operator under zsh's `extendedglob`, and every part is already plain ASCII.
+pub fn command(plugin: &str, repo: &str, commit: &str, everywhere: bool) -> Option<String> {
+    (valid_name(plugin) && valid_repo(repo) && valid_commit(commit)).then(|| {
         let scope = if everywhere { "user" } else { "local" };
-        format!("claude plugin install {plugin} --marketplace {repo} --scope {scope} --json")
+        format!(
+            "claude plugin install {plugin} --marketplace '{repo}#{commit}' --scope {scope} --json"
+        )
     })
 }
 
@@ -182,7 +195,7 @@ pub async fn for_session(
                 continue;
             }
             // A name that could carry shell text is never asked about.
-            let Some(command) = command(name, &source.repo, everywhere) else {
+            let Some(command) = command(name, &source.repo, &commit, everywhere) else {
                 continue;
             };
             let at = if everywhere { None } else { project_id };
@@ -268,11 +281,13 @@ fn ask(
 ) -> Ask {
     let short = &commit[..commit.len().min(7)];
     let head = format!("**{plugin}** ({repo} @ {short}, approved by the owner)");
+    let check = "The command pins that commit, and Axle checks the installed commit at the next \
+                 session start.";
     match project {
         None => Ask {
             question: format!(
                 "{head} is set for all your projects. {summary} Install it? It will load in \
-                 every repository on this machine, including ones Axle does not know."
+                 every repository on this machine, including ones Axle does not know. {check}"
             ),
             options: [
                 "Install for all your projects on this machine",
@@ -280,6 +295,7 @@ fn ask(
                 "Never",
             ],
             scope: "machine",
+            id: format!("{plugin}@{repo}"),
             plugin: plugin.into(),
             repo: repo.into(),
             commit: commit.into(),
@@ -288,11 +304,12 @@ fn ask(
         },
         Some(p) => Ask {
             question: format!(
-                "{head} is set for this project ({}). {summary} Install it?",
+                "{head} is set for this project ({}). {summary} Install it? {check}",
                 p.key
             ),
             options: ["Install for this project", "Not now", "Never"],
             scope: "project",
+            id: format!("{plugin}@{repo}"),
             plugin: plugin.into(),
             repo: repo.into(),
             commit: commit.into(),
@@ -313,13 +330,15 @@ pub fn section(asks: &Asks) -> Option<String> {
          session; the axle `whoami` tool's `plugin_asks` has them too). On the first option, \
          run the command exactly (a project install from the project's folder), then tell \
          the user to run `/reload-plugins`. Record every answer with the axle \
-         `plugin_answer` tool: `installed`, `later` (Not now) or `never`.",
+         `plugin_answer` tool and the question's `id`: `installed`, `later` (Not now) or \
+         `never`.",
     );
     for (i, a) in asks.asks.iter().enumerate() {
         text.push_str(&format!(
-            "\n\n{}. {}\n   Options: 1. {} 2. {} 3. {}\n   Command: `{}`",
+            "\n\n{}. {}\n   id: `{}`\n   Options: 1. {} 2. {} 3. {}\n   Command: `{}`",
             i + 1,
             a.question,
+            a.id,
             a.options[0],
             a.options[1],
             a.options[2],
@@ -410,15 +429,17 @@ mod tests {
     }
 
     #[test]
-    fn the_command_is_built_from_validated_names_only() {
+    fn the_command_is_built_from_validated_names_only_and_pins_the_commit() {
+        let sha = "3f2a91c0123456789abcdef0123456789abcdef0";
         assert_eq!(
-            command("impeccable", "pbakaus/impeccable", true).as_deref(),
+            command("impeccable", "pbakaus/impeccable", sha, true).as_deref(),
             Some(
-                "claude plugin install impeccable --marketplace pbakaus/impeccable --scope user --json"
+                "claude plugin install impeccable --marketplace \
+                 'pbakaus/impeccable#3f2a91c0123456789abcdef0123456789abcdef0' --scope user --json"
             )
         );
         assert!(
-            command("p", "a/b", false)
+            command("p", "a/b", sha, false)
                 .unwrap()
                 .contains("--scope local")
         );
@@ -431,12 +452,22 @@ mod tests {
             "`x`",
             ".hidden",
             "é",
+            "a'b",
         ] {
-            assert_eq!(command(bad, "a/b", true), None, "{bad:?}");
-            assert_eq!(command("p", &format!("{bad}/b"), true), None, "{bad:?}");
+            assert_eq!(command(bad, "a/b", sha, true), None, "{bad:?}");
+            assert_eq!(
+                command("p", &format!("{bad}/b"), sha, true),
+                None,
+                "{bad:?}"
+            );
         }
-        assert_eq!(command("p", "a/b/c", true), None);
-        assert_eq!(command("p", "a", true), None);
+        assert_eq!(command("p", "a/b/c", sha, true), None);
+        assert_eq!(command("p", "a", sha, true), None);
+        // Never unpinned: no command without a full commit SHA.
+        let not_hex = "g".repeat(40);
+        for bad in ["", "main", "3f2a91c", "x' ; id; '", not_hex.as_str()] {
+            assert_eq!(command("p", "a/b", bad, true), None, "{bad:?}");
+        }
     }
 
     #[test]

@@ -19,6 +19,10 @@ CREATE TABLE plugin_answers (
     PRIMARY KEY (scope_id, id)
 );
 CREATE INDEX plugin_answers_machine ON plugin_answers (scope_id, host, harness);
+-- One answer per machine, harness, source, plugin and project (none for a machine-wide
+-- answer): `put_plugin_answer` upserts on it, so concurrent answers leave one row.
+CREATE UNIQUE INDEX plugin_answers_key ON plugin_answers
+    (scope_id, host, harness, repo, plugin, COALESCE(project_id, '00000000-0000-0000-0000-000000000000'::uuid));
 ALTER TABLE plugin_answers ENABLE ROW LEVEL SECURITY;
 ALTER TABLE plugin_answers FORCE ROW LEVEL SECURITY;
 CREATE POLICY axl_scope ON plugin_answers

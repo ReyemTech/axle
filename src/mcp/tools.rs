@@ -109,8 +109,8 @@ pub enum PluginAnswerKind {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PluginAnswerParams {
-    /// The plugin's name, as `whoami`'s `plugin_asks` lists it.
-    pub plugin: String,
+    /// The question's `id` (`<plugin>@<owner/repo>`), as `whoami`'s `plugin_asks` lists it.
+    pub id: String,
     /// The user's answer.
     pub answer: PluginAnswerKind,
 }
@@ -731,8 +731,8 @@ impl AxleMcp {
 
     #[tool(
         description = described!(
-            "Record the user's answer to a plugin question (`whoami`'s `plugin_asks`, also in \
-             the SessionStart text): `installed` after the install command ran, `later` for \
+            "Record the user's answer to a plugin question by its `id` (`whoami`'s \
+             `plugin_asks`, also in the SessionStart text): `installed` after the install command ran, `later` for \
              Not now (asked again after 7 days or at a newly approved commit), `never`. A \
              question for all projects is answered for this machine and harness; a project \
              question for this project only."
@@ -1592,12 +1592,11 @@ impl AxleMcp {
             now,
         )
         .await?;
-        let name = p.plugin.trim();
-        let name = name.split_once('@').map_or(name, |(n, _)| n);
-        let Some(ask) = asks.asks.into_iter().find(|a| a.plugin == name) else {
-            // The name is not echoed: it may be text from outside Axle.
+        let id = p.id.trim();
+        let Some(ask) = asks.asks.into_iter().find(|a| a.id == id) else {
+            // The id is not echoed: it may be text from outside Axle.
             return Err(ToolError::invalid(
-                "no plugin question by that name is open for this session: whoami's \
+                "no plugin question with that id is open for this session: whoami's \
                  `plugin_asks` lists them",
             ));
         };
@@ -1624,6 +1623,7 @@ impl AxleMcp {
             })
             .await?;
         Ok(json!({
+            "id": ask.id,
             "plugin": ask.plugin,
             "repo": ask.repo,
             "answer": answer,
