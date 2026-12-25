@@ -19,6 +19,9 @@ use crate::shared::fleet::{self as wire, ClaimedRun, LogChunk, LogUpload};
 /// Marker files the executor leaves in the run directory for the daemon.
 pub const FINISHED_MARK: &str = "finished";
 pub const AUTH_FAILED_MARK: &str = "auth_failed";
+/// `exec-run`'s exit code when it could not report how the run ended: whoever started it
+/// (the daemon, a recipe's `start`) must report it instead.
+pub const UNREPORTED: i32 = 3;
 
 /// Log batches go up at least this often.
 const FLUSH_EVERY: Duration = Duration::from_secs(2);
@@ -615,6 +618,8 @@ pub async fn exec_run(home: &Path, run: uuid::Uuid) -> i32 {
     let mut log = Logger::start(api.clone(), &claim, masks.clone());
     let report = execute(home, &cfg, &api, &claim, &masks, &mut log).await;
     let dirs = RunDirs::new(&cfg.work_root(home), claim.run);
+    // A lost run has nothing to report.
+    let mut code = 0;
     if let Some(mut report) = report {
         log.close().await;
         report.log_tail = Some(log.tail(FINISH_TAIL_BYTES));
@@ -642,6 +647,8 @@ pub async fn exec_run(home: &Path, run: uuid::Uuid) -> i32 {
         // Unreported, the daemon ends the run itself (as an executor that crashed).
         if reported {
             let _ = std::fs::write(dirs.root.join(FINISHED_MARK), b"");
+        } else {
+            code = UNREPORTED;
         }
     } else {
         log.close().await;
@@ -649,7 +656,7 @@ pub async fn exec_run(home: &Path, run: uuid::Uuid) -> i32 {
     for d in [&dirs.tmp, &dirs.cfg] {
         let _ = std::fs::remove_dir_all(d);
     }
-    0
+    code
 }
 
 /// Everything up to `finish`; `None` when the run was lost (nothing to report).

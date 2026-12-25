@@ -220,16 +220,22 @@ Each script runs with `sh -c` as the node's user, with `AXL_FLEET_RUN`, `AXL_RUN
 axl never splices a value into the script text. Only `start` is required.
 
 1. Before `create`, the node writes `<work_root>/.journal/<run>.json` (0600: the run, the
-   recipe, the target and the process group; no token, no script text).
-2. `create` runs in its own process group; past `create_timeout_secs` the group is killed
-   and the run fails with the reason.
+   recipe, the target and the process groups; no token, no script text).
+2. `create` runs in its own process group, journaled before the script starts. The first
+   line it prints is journaled as the target at once, so `destroy` gets it even when
+   `create` then fails, times out or is stopped. Past `create_timeout_secs` the group is
+   killed and the run fails with the reason.
 3. `start` gets the claim, with the run's token, on its standard input: pass it through to
    `axl node exec-run` in the environment (`ssh` does), never into a file or argv. The
    environment needs `axl`, `git` and the harness, signed in. A recipe node offers the
    harnesses installed on the node itself, so install the same ones in the environment.
+   `start` must exit with `exec-run`'s status (`exec` and `ssh` do): `exec-run` exits 0
+   only once it reported how the run ended, and 3 when it could not, in which case the
+   node reports the run as crashed.
 4. `destroy` runs on every path: after a finish, a failed or timed-out `create`, a cancel,
    the run limit, and the daemon stopping. If the node itself died, the next start stops
-   the leftover process group and runs `destroy` with the journaled target. A failed
+   the leftover process groups (a running `create` gets `SIGTERM`, then `SIGKILL` after
+   10 seconds) and runs `destroy` with the journaled target. A failed
    `destroy` keeps the journal entry (`axl node status` lists it) and is tried again at the
    next start; make `destroy` safe to run twice.
 

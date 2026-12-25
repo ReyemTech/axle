@@ -33,6 +33,9 @@ pub struct Journal {
     pub target: Option<String>,
     /// The process group of `exec-recipe` (its pid: it leads its session).
     pub pgid: u32,
+    /// The process group of the script running now (`create`), journaled before it starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_pgid: Option<u32>,
 }
 
 impl Journal {
@@ -55,29 +58,60 @@ impl Journal {
     }
 }
 
-/// Runs `text` with `sh -c` in its own process group, stdout captured (stderr goes to the
-/// node log); the whole group is killed past `timeout` or on `term`.
+/// Runs `text` with `sh -c` in its own process group (stderr goes to the node log); the whole
+/// group is killed past `timeout` or on `term`. With a journal `entry`, the group is journaled
+/// before the script starts (it waits on its stdin until then), and the first line it prints
+/// becomes the entry's target as soon as it is printed, whatever happens after.
 async fn script(
     text: &str,
     env: &[(&str, String)],
     timeout: Duration,
     term: Option<&mut Signal>,
-) -> Result<String, String> {
+    mut entry: Option<(&mut Journal, &Path)>,
+) -> Result<(), String> {
+    use tokio::io::AsyncBufReadExt;
     let mut child = tokio::process::Command::new("sh")
-        .args(["-c", text, "axl-recipe"])
+        // The gate: `exec` keeps the pid, so the journaled group is the script's.
+        .args([
+            "-c",
+            "read -r _ || exit 1; exec sh -c \"$1\" axl-recipe",
+            "axl-recipe",
+            text,
+        ])
         .envs(env.iter().map(|(k, v)| (*k, v)))
         .env_remove(crate::session_mode::SESSION_ENV)
-        .stdin(std::process::Stdio::null())
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .process_group(0)
         .spawn()
         .map_err(|e| format!("could not start: {e}"))?;
     let pgid = child.id().unwrap_or(0);
-    let mut stdout = child.stdout.take().expect("piped");
+    if let Some((e, root)) = entry.as_mut() {
+        e.script_pgid = Some(pgid);
+        if let Err(err) = e.save(root) {
+            super::kill_group(pgid, libc::SIGKILL);
+            return Err(format!("could not be journaled: {err}"));
+        }
+    }
+    if let Some(mut gate) = child.stdin.take() {
+        let _ = gate.write_all(b"\n").await;
+    }
+    let mut lines = tokio::io::BufReader::new(child.stdout.take().expect("piped")).lines();
     let read = async {
-        let mut out = Vec::new();
-        let _ = tokio::io::AsyncReadExt::read_to_end(&mut stdout, &mut out).await;
-        (child.wait().await, out)
+        let mut target = None;
+        while let Ok(Some(line)) = lines.next_line().await {
+            let line = line.trim();
+            if target.is_none() && !line.is_empty() {
+                target = Some(line.to_string());
+                if let Some((e, root)) = entry.as_mut() {
+                    e.target = target.clone();
+                    let _ = e.save(root);
+                }
+            } else if !line.is_empty() {
+                eprintln!("{line}");
+            }
+        }
+        child.wait().await
     };
     let stopped = async {
         match term {
@@ -89,15 +123,43 @@ async fn script(
         super::kill_group(pgid, libc::SIGKILL);
         Err(why)
     };
-    tokio::select! {
-        (status, out) = read => match status {
-            Ok(s) if s.success() => Ok(String::from_utf8_lossy(&out).into_owned()),
+    let result = tokio::select! {
+        status = read => match status {
+            Ok(s) if s.success() => Ok(()),
             Ok(s) => Err(format!("exited with {}", s.code().unwrap_or(-1))),
             Err(e) => Err(e.to_string()),
         },
         _ = tokio::time::sleep(timeout) => killed(format!("timed out after {} s", timeout.as_secs())),
         _ = stopped => killed("was stopped".into()),
+    };
+    if let Some((e, root)) = entry {
+        e.script_pgid = None;
+        let _ = e.save(root);
     }
+    result
+}
+
+/// Stops a journaled script's group left running: `SIGTERM`, then `SIGKILL` after the grace.
+async fn stop_script(entry: &Journal) {
+    let Some(pgid) = entry.script_pgid.filter(|&p| p > 1) else {
+        return;
+    };
+    // SAFETY: signal 0 to a group only checks that it exists.
+    let exists = || unsafe { libc::kill(-(pgid as i32), 0) } == 0;
+    // A live leader must still be our script: its pid may have been reused.
+    if !exists() || (super::pid_alive(pgid) && !process_args(pgid).contains("axl-recipe")) {
+        return;
+    }
+    eprintln!(
+        "axl node: stopping the leftover script of run {}",
+        entry.run
+    );
+    super::kill_group(pgid, libc::SIGTERM);
+    let deadline = std::time::Instant::now() + super::KILL_GRACE;
+    while exists() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    super::kill_group(pgid, libc::SIGKILL);
 }
 
 /// The scripts' environment.
@@ -119,7 +181,7 @@ async fn destroy(recipe: &RecipeConfig, work_root: &Path, entry: &Journal) {
     if let Some(text) = recipe.destroy.as_deref() {
         let env = script_env(entry.run, &dirs, entry.target.as_deref());
         let timeout = Duration::from_secs(recipe.destroy_timeout_secs);
-        if let Err(e) = script(text, &env, timeout, None).await {
+        if let Err(e) = script(text, &env, timeout, None, None).await {
             eprintln!(
                 "axl node: destroy of run {} failed ({e}); kept in {} for the next start",
                 entry.run,
@@ -143,6 +205,7 @@ pub async fn destroy_orphan(cfg: NodeConfig, work_root: PathBuf, entry: Journal)
         );
         return;
     };
+    stop_script(&entry).await;
     destroy(recipe, &work_root, &entry).await;
 }
 
@@ -172,12 +235,16 @@ pub async fn sweep(cfg: &NodeConfig, work_root: &Path) {
 }
 
 fn is_recipe_process(pid: u32, run: Uuid) -> bool {
+    let a = process_args(pid);
+    a.contains("exec-recipe") && a.contains(&run.to_string())
+}
+
+fn process_args(pid: u32) -> String {
     std::process::Command::new("ps")
         .args(["-o", "args=", "-p", &pid.to_string()])
         .output()
-        .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .is_some_and(|a| a.contains("exec-recipe") && a.contains(&run.to_string()))
+        .unwrap_or_default()
 }
 
 /// `axl node exec-recipe --run R`; the process exit code.
@@ -216,6 +283,7 @@ pub async fn exec_recipe(home: &Path, run: Uuid) -> i32 {
         executor: name.to_string(),
         target: None,
         pgid: std::process::id(),
+        script_pgid: None,
     };
     // Before `create`, so a crash at any later point leaves what `destroy` needs.
     if let Err(e) = std::fs::create_dir_all(&dirs.root).and_then(|()| entry.save(&work_root)) {
@@ -223,18 +291,12 @@ pub async fn exec_recipe(home: &Path, run: Uuid) -> i32 {
         return 2;
     }
     let created = match recipe.create.as_deref() {
-        None => Ok(None),
+        None => Ok(()),
         Some(text) => {
             let env = script_env(run, &dirs, None);
             let timeout = Duration::from_secs(recipe.create_timeout_secs);
-            script(text, &env, timeout, Some(&mut term))
-                .await
-                .map(|out| {
-                    out.lines()
-                        .map(str::trim)
-                        .find(|l| !l.is_empty())
-                        .map(str::to_string)
-                })
+            let journal = Some((&mut entry, work_root.as_path()));
+            script(text, &env, timeout, Some(&mut term), journal).await
         }
     };
     match created {
@@ -253,9 +315,8 @@ pub async fn exec_recipe(home: &Path, run: Uuid) -> i32 {
                 let _ = std::fs::write(dirs.root.join(FINISHED_MARK), b"");
             }
         }
-        Ok(target) => {
-            entry.target = target;
-            let _ = entry.save(&work_root);
+        Ok(()) => {
+            // `start` exits 0 only when `exec-run` reported the run (`exec::UNREPORTED`).
             if start(recipe, &dirs, &entry, &input, &mut term).await {
                 let _ = std::fs::write(dirs.root.join(FINISHED_MARK), b"");
             }

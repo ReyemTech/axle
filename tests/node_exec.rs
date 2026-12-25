@@ -285,8 +285,8 @@ impl Node {
             "executor = \"vm\"",
             &format!(
                 r#"[recipe.vm]
-create = "echo $$ > '{{bin}}/create.pid'; if [ -f '{{bin}}/create-fails' ]; then echo boom >&2; exit 3; fi; if [ -f '{{bin}}/create-sleeps' ]; then sleep 30; fi; echo target-1"
-start = 'exec "$AXL" node exec-run --run "$AXL_FLEET_RUN"'
+create = "echo $$ > '{{bin}}/create.pid'; if [ -f '{{bin}}/create-fails' ]; then echo boom >&2; exit 3; fi; echo target-1; if [ -f '{{bin}}/create-sleeps' ]; then sleep 30; fi"
+start = 'if [ -f "{{bin}}/unreported" ]; then exit 3; fi; exec "$AXL" node exec-run --run "$AXL_FLEET_RUN"'
 destroy = "echo \"$AXL_FLEET_RUN $AXL_RECIPE_TARGET\" >> '{{bin}}/destroyed'"
 create_timeout_secs = {create_timeout}"#
             ),
@@ -766,9 +766,60 @@ async fn a_script_past_its_timeout_is_killed_and_destroy_still_runs() {
     );
     let pid: i32 = node.file("create.pid").trim().parse().unwrap();
     wait_for("the create group to be killed", || !alive(pid)).await;
+    // `create` printed its target before it hung: `destroy` gets it.
+    wait_for("destroy with the target", || {
+        node.file("destroyed")
+            .contains(&format!("{} target-1", run.as_uuid()))
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_daemon_restart_mid_create_kills_the_script_group() {
+    let mut node = Node::new().await;
+    node.recipe(600);
+    std::fs::write(node.bin.join("create-sleeps"), "").unwrap();
+    let run = node.queue().await;
+    node.start();
+    wait_for("create to print its target", || {
+        std::fs::read_to_string(journal(&node, run))
+            .is_ok_and(|j| j.contains("target-1") && j.contains("script_pgid"))
+    })
+    .await;
+    let pid: i32 = node.file("create.pid").trim().parse().unwrap();
+    let mut daemon = node.daemon.take().unwrap();
+    daemon.kill().unwrap();
+    let _ = daemon.wait();
+    assert!(alive(pid));
+    node.start();
+    wait_for("the create group to be stopped", || !alive(pid)).await;
+    wait_for("destroy with the target", || {
+        node.file("destroyed")
+            .contains(&format!("{} target-1", run.as_uuid()))
+    })
+    .await;
+    wait_for("the journal entry to go", || !journal(&node, run).exists()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreported_finish_leaves_no_marker_and_the_daemon_reports_it() {
+    let mut node = Node::new().await;
+    node.recipe(600);
+    // `start` exits as `exec-run` does when it could not report the run.
+    std::fs::write(node.bin.join("unreported"), "").unwrap();
+    let run = node.queue().await;
+    node.start();
+    let ended = node.wait_ended(run).await;
+    assert_eq!(ended.exit_code, Some(-1), "{ended:?}");
+    assert_eq!(
+        ended.error.as_deref(),
+        Some("executor crashed"),
+        "{ended:?}"
+    );
+    assert!(!node.run_dir(run).join("finished").exists());
     wait_for("destroy", || {
         node.file("destroyed")
-            .contains(&format!("{} ", run.as_uuid()))
+            .contains(&format!("{} target-1", run.as_uuid()))
     })
     .await;
 }
