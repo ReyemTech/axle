@@ -33,10 +33,20 @@ if [[ ${FORCE:-0} != 1 ]] && pgrep -x cargo >/dev/null; then
   echo "another cargo is running; timings would be noise (FORCE=1 to run anyway)" >&2
   exit 1
 fi
+EDIT_FILES=()
 for e in "${EDITS[@]}"; do
   f=${e#*:}
   git diff --quiet -- "$f" || { echo "$f has local changes; refusing to edit it" >&2; exit 1; }
+  EDIT_FILES+=("$f")
 done
+# An interrupted run must not leave a probe behind.
+trap 'git checkout -- "${EDIT_FILES[@]}"' EXIT
+
+# use_target <tag>: one target dir per configuration. build-dir too, or a global
+# `build.build-dir` (e.g. ~/.cargo/config.toml) keeps the intermediates and "cold" is warm.
+use_target() {
+  export CARGO_TARGET_DIR=$OUT/target-$1 CARGO_BUILD_BUILD_DIR=$OUT/target-$1/build
+}
 
 note_env() {
   {
@@ -68,7 +78,7 @@ restore() { git checkout -- "$1"; }
 
 cold() {
   local tag=${1:-incr-on}
-  export CARGO_TARGET_DIR=$OUT/target-$tag
+  use_target "$tag"
   rm -rf "$CARGO_TARGET_DIR"
   time_it cold-build "$tag" cargo build --timings
   time_it cold-test-build "$tag" cargo test --no-run --timings
@@ -78,7 +88,7 @@ cold() {
 # edits [tag] [areas...]: each edit, RUNS times: build, all test binaries, the ui test binary.
 edits() {
   local tag=${1:-incr-on}; shift || true
-  export CARGO_TARGET_DIR=$OUT/target-$tag
+  use_target "$tag"
   cargo build >/dev/null 2>&1 && cargo test --no-run >/dev/null 2>&1  # warm
   local e area f i
   for e in "${EDITS[@]}"; do
@@ -100,6 +110,7 @@ edits() {
 incr_off() {
   CARGO_INCREMENTAL=0 cold incr-off
   CARGO_INCREMENTAL=0 edits incr-off ui store
+  du -sh "$OUT"/target-incr-* | sed 's/^/# du /' | tee -a "$RESULTS"
 }
 
 cranelift() {
@@ -112,7 +123,8 @@ cranelift() {
 
 # Where the time goes inside the axle-mcp crate and in the ui test binary's link.
 passes() {
-  export RUSTUP_TOOLCHAIN=nightly CARGO_TARGET_DIR=$OUT/target-passes
+  export RUSTUP_TOOLCHAIN=nightly
+  use_target passes
   cargo build >/dev/null 2>&1
   touch src/lib.rs
   cargo rustc --lib -- -Ztime-passes >"$OUT/passes-lib.txt" 2>&1
@@ -132,7 +144,14 @@ case ${1:-all} in
   incr-off) incr_off ;;
   cranelift) cranelift ;;
   passes) passes ;;
-  all) cold && edits && incr_off && passes && cranelift ;;
+  # One stage per line: `set -e` is off inside functions called from an && list.
+  all)
+    cold
+    edits
+    incr_off
+    passes
+    cranelift
+    ;;
   *) sed -n '2,13p' "$0"; exit 2 ;;
 esac
 echo "results: $RESULTS"
