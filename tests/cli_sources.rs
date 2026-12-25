@@ -1,4 +1,4 @@
-//! `axl sources …` end to end: the CLI against an in-process server whose GitHub is a stub.
+//! `axl sources …` end to end (add, list, validate, disable, enable, remove): the CLI against an in-process server whose GitHub is a stub.
 
 use crate::common;
 
@@ -106,6 +106,49 @@ async fn add_list_validate_and_remove() {
         go(SourcesCommand::List).await,
         "acme/skills@main  mode auto  policy review  commit aaaaaaaaaaaa  applies to all\n"
     );
+    let project = store
+        .upsert_project(
+            "github.com/acme/web",
+            "acme/web",
+            time::OffsetDateTime::now_utc(),
+        )
+        .await
+        .unwrap();
+    let switch = |skill: Option<&str>, off| SourcesCommand::Switch {
+        repo: "Acme/Skills".into(),
+        skill: skill.map(Into::into),
+        project: "github.com/acme/web".into(),
+        off,
+    };
+    assert_eq!(
+        go(switch(None, true)).await,
+        "Disabled source acme/skills for github.com/acme/web\n"
+    );
+    assert_eq!(
+        go(switch(Some("review"), true)).await,
+        "Disabled skill review for github.com/acme/web\n"
+    );
+    let off = |d: Vec<axle::store::SourceDisable>| {
+        d.into_iter()
+            .map(|d| (d.kind, d.target))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        off(store.source_disables(project.id.as_uuid()).await.unwrap()),
+        [
+            ("skill".to_string(), "review".to_string()),
+            ("source".to_string(), "acme/skills".to_string())
+        ]
+    );
+    assert_eq!(
+        go(switch(None, false)).await,
+        "Enabled source acme/skills for github.com/acme/web\n"
+    );
+    assert_eq!(
+        off(store.source_disables(project.id.as_uuid()).await.unwrap()),
+        [("skill".to_string(), "review".to_string())]
+    );
+
     assert_eq!(
         go(SourcesCommand::Remove("acme/skills".into())).await,
         "Removed acme/skills\n"

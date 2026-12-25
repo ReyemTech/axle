@@ -40,5 +40,5 @@ automatically: its card says the history was rewritten, and the approved commit 
 Sessions are served the skills of each source that applies to their project, at the source's
 pinned commit: `whoami` lists them (see [`skill_get`](mcp-tools.md#skill_get)) and the
 SessionStart text ends with the list. A project can turn a source or a skill off on its Agent
-context page, unless the workspace repo's `axle.toml` locks the source
+context page (or with [`axl sources disable`](cli.md#axl-sources)), unless the workspace repo's `axle.toml` locks the source
 (`lock = ["source:<owner>/<repo>"]`).
