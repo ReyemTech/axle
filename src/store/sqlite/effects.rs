@@ -156,7 +156,7 @@ impl SqliteStore {
             .fetch_all(&mut *tx).await?;
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
-            let row = sqlx::query("UPDATE effects_queue SET state='leased',attempts=attempts+1,lease_token=?3,lease_until=?4,updated_at=?5 WHERE scope_id = ?1 AND id=?2 RETURNING id,kind,effect_key,payload_ref,state,attempts,max_attempts,next_attempt_at,lease_token,lease_until,last_error_class,created_at,updated_at")
+            let row = sqlx::query("UPDATE effects_queue SET state='leased',attempts=attempts+1,lease_token=?3,lease_until=?4,next_attempt_at=?5,updated_at=?5 WHERE scope_id = ?1 AND id=?2 RETURNING id,kind,effect_key,payload_ref,state,attempts,max_attempts,next_attempt_at,lease_token,lease_until,last_error_class,created_at,updated_at")
                 .bind(self.db.scope()).bind(&id).bind(uuid::Uuid::new_v4().to_string()).bind(ts::enc(until)).bind(ts::enc(now))
                 .fetch_one(&mut *tx).await?;
             out.push(effect_of(&row)?);

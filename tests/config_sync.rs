@@ -1231,3 +1231,64 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(
+    an_early_claimed_project_sync_is_reclaimable_after_its_lease,
+    |store: Arc<dyn Store>| async move {
+        let p = store
+            .upsert_project("github.com/acme/web", "web", NOW)
+            .await
+            .unwrap()
+            .id;
+        let lease = Duration::minutes(2);
+        let row = store
+            .claim_project_config_syncs(&[p], 10, FAR, NOW + lease, NOW)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let hour = NOW + Duration::hours(1);
+        assert!(
+            store
+                .finish_project_config_sync(&ProjectConfigSyncFinish {
+                    id: row.id,
+                    token: row.lease_token.unwrap(),
+                    seen: row.payload_ref.clone(),
+                    failed: false,
+                    next: hour,
+                    now: NOW,
+                })
+                .await
+                .unwrap()
+        );
+        // Claimed early (stale under a shorter interval), then the sync dies without a finish.
+        let early = NOW + Duration::minutes(6);
+        let stale = early - Duration::minutes(5);
+        assert_eq!(
+            store
+                .claim_project_config_syncs(&[p], 10, stale, early + lease, early)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        let held = early + Duration::minutes(1);
+        assert!(
+            store
+                .claim_project_config_syncs(&[p], 10, FAR, held + lease, held)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Right after the lease expires it is claimable again, long before the hour.
+        let expired = early + lease;
+        assert_eq!(
+            store
+                .claim_project_config_syncs(&[p], 10, FAR, expired + lease, expired)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+);
