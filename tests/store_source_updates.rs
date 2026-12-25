@@ -473,3 +473,107 @@ store_matrix!(a_poll_read_before_a_pin_writes_nothing, |store: Arc<
         ("pin", A, Some(A))
     );
 });
+
+const OFFICIAL: &str = "ReyemTech/axle-plugins";
+
+store_matrix!(
+    the_official_marketplace_is_subscribed_and_served_after_one_click,
+    |store: Arc<dyn Store>| async move {
+        use axle::service::sources::{bootstrap_builtin_sources, decide_install};
+        let stub = GithubStub::start().await;
+        let t = transport(&stub);
+        stub.skills_repo("reyemtech/axle-plugins", A); // The forge path is lower case.
+        bootstrap_builtin_sources(&*store, &t, now()).await.unwrap();
+        let sources = store.list_sources().await.unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].repo, OFFICIAL);
+        assert_eq!(sources[0].policy, "review");
+        assert_eq!(sources[0].live_commit, None, "nothing is enabled by default");
+        let cards: Vec<_> = store
+            .open_pending_changes()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.kind == "source_install")
+            .collect();
+        assert_eq!(cards.len(), 1, "the contents card shows");
+        let v = cards[0].to_value.clone().unwrap();
+        assert_eq!(v["trust"], "official");
+        assert!(
+            v["warning"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("Official marketplace {OFFICIAL}"))
+        );
+        assert!(v["warning"].as_str().unwrap().contains(A));
+        // A second reconcile asks nothing new and reads no tree.
+        let trees = || {
+            stub.paths()
+                .iter()
+                .filter(|p| p.contains("/git/trees/"))
+                .count()
+        };
+        let before = trees();
+        bootstrap_builtin_sources(&*store, &t, now()).await.unwrap();
+        assert_eq!(trees(), before);
+        // One click: the card is approved and the commit goes live.
+        assert!(
+            decide_install(&*store, cards[0].id, true, "owner", now())
+                .await
+                .unwrap()
+        );
+        let source = store.list_sources().await.unwrap().remove(0);
+        assert_eq!(source.live_commit.as_deref(), Some(A));
+        assert!(!axle::service::skills::official_pending(
+            &source,
+            Some(OFFICIAL)
+        ));
+    }
+);
+
+store_matrix!(
+    turning_the_official_marketplace_off_drops_it_until_approved,
+    |store: Arc<dyn Store>| async move {
+        use axle::service::sources::bootstrap_builtin_sources;
+        use axle::settings::SettingScope;
+        let stub = GithubStub::start().await;
+        let t = transport(&stub);
+        stub.skills_repo("reyemtech/axle-plugins", A); // The forge path is lower case.
+        stub.skills_repo("acme/market", B);
+        bootstrap_builtin_sources(&*store, &t, now()).await.unwrap();
+        assert_eq!(store.list_sources().await.unwrap().len(), 1);
+        // Another official repository: the unapproved default one goes, the new one comes.
+        store
+            .put_setting(
+                SettingScope::User,
+                "registry.official_repo",
+                Some(&json!("acme/market")),
+                "human",
+                now(),
+            )
+            .await
+            .unwrap();
+        bootstrap_builtin_sources(&*store, &t, now()).await.unwrap();
+        let repos: Vec<_> = store
+            .list_sources()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.repo)
+            .collect();
+        assert_eq!(repos, vec!["acme/market".to_string()]);
+        // Off: nothing official is subscribed.
+        store
+            .put_setting(
+                SettingScope::User,
+                "registry.official",
+                Some(&json!("off")),
+                "human",
+                now(),
+            )
+            .await
+            .unwrap();
+        bootstrap_builtin_sources(&*store, &t, now()).await.unwrap();
+        assert!(store.list_sources().await.unwrap().is_empty());
+    }
+);

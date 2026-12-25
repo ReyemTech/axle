@@ -410,7 +410,7 @@ delivery.auto_merge_tiers = { high = ["migrations/**"], low = [], default = "low
   the workspace repo's binding trusts merges (then its gated keys apply at once as well; a
   repo file's never do).
 
-**Gated** (35): `delivery.auto_merge`, `delivery.auto_merge_tiers`,
+**Gated** (37): `delivery.auto_merge`, `delivery.auto_merge_tiers`,
 `delivery.auto_merge_presets`, `delivery.auto_merge_release_prs`, `delivery.auto_merge_guard`,
 `delivery.auto_merge_guard_rate`, `delivery.auto_merge_guard_min_merges`,
 `delivery.approval_max_growth`, `delivery.allow_ui_merge`, `delivery.auto_complete`,
@@ -418,8 +418,8 @@ delivery.auto_merge_tiers = { high = ["migrations/**"], low = [], default = "low
 `review.*` keys, `guardrails.enforce`, `work.autonomy`, `work.autonomy_idle_minutes`,
 `work.autonomy_max_nudges`, `work.autonomy_limit_percent`, `work.autonomy_daily_budget`,
 `work.autonomy_daily_budget_all`, `work.require_plan_default`,
-`work.auto_start_peer_requests`, `fleet.auto_dispatch`, `agent.instructions` and
-`sources.trusted_owners`.
+`work.auto_start_peer_requests`, `fleet.auto_dispatch`, `agent.instructions`,
+`sources.trusted_owners`, `registry.official` and `registry.official_repo`.
 
 **Never from a file** (8; a file naming one is refused): `delivery.auto_merge_paused`, the
 four `knowledge.embeddings_*` keys, `harness.codex.opening_prompt`, `ui.theme` and
@@ -518,7 +518,9 @@ does; the commit a source serves changes only as below.
 
 | Key | Values | What it does |
 |---|---|---|
-| `sources.trusted_owners` | A list of GitHub owners, default `[]`, your defaults only, gated | Sources owned by one of these (and the official marketplace, `ReyemTech/axle-plugins`) may use the `auto` policy. |
+| `sources.trusted_owners` | A list of GitHub owners, default `[]`, your defaults only, gated | Sources owned by one of these (and the official marketplace) may use the `auto` policy. |
+| `registry.official` | `on` (default) or `off`, your defaults only, gated, lockable | `on`: every workspace subscribes to the official marketplace; nothing from it is served or installed until you approve its pinned commit. `off`: it is not subscribed, and an unapproved subscription to it is removed. See [The official marketplace](sources.md#the-official-marketplace). |
+| `registry.official_repo` | `owner/repo`, default `ReyemTech/axle-plugins`, your defaults only, gated, lockable | The repository treated as the official marketplace, labelled **official**; every other source and registry is labelled **untrusted**. |
 
 - `pin`: not polled; nothing changes.
 - `review`: when files under the source's path changed, **Needs you** shows one

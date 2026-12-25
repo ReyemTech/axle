@@ -30,6 +30,8 @@ pub(super) struct PermissionDiff {
 pub(super) struct ExtensionRow {
     pub name: String,
     pub kind: String,
+    /// A `skill-source` entry's `repo @ rev` (and path), what enabling subscribes to.
+    pub skill_source: Option<String>,
     pub checksum: String,
     pub content: Option<String>,
     pub pack_review: Option<crate::service::registry::packs::PackReview>,
@@ -60,6 +62,8 @@ pub(super) struct RegistryRow {
     pub id: String,
     pub repo: String,
     pub origin: String,
+    /// `official` (the official marketplace's repository) or `untrusted`.
+    pub trust: &'static str,
     pub state: String,
     pub commit: String,
     pub entries: Vec<ExtensionRow>,
@@ -185,6 +189,7 @@ pub(super) async fn section(state: &AppState, session: &SessionCtx, q: Filter) -
             .collect(),
         None => vec![],
     };
+    let official = crate::service::sources::official_repo(&*state.store).await;
     let filter = q.from.unwrap_or_default();
     let mut rows = vec![];
     let mut settings = None;
@@ -279,6 +284,7 @@ pub(super) async fn section(state: &AppState, session: &SessionCtx, q: Filter) -
                     && current_approval.is_some_and(|a| a.state == "enabled"))
                 .then(|| sink_status(sink_row)),
                 content: e.pack_text().map(str::to_owned),
+                skill_source: e.skill_source_line(),
                 kind: e.kind,
                 checksum: e.checksum.clone(),
                 pack_review,
@@ -305,6 +311,11 @@ pub(super) async fn section(state: &AppState, session: &SessionCtx, q: Filter) -
         }
         rows.push(RegistryRow {
             id: r.id.to_string(),
+            trust: if crate::service::sources::is_official(&r.repo, official.as_deref()) {
+                "official"
+            } else {
+                "untrusted"
+            },
             repo: r.repo,
             origin,
             state: r.state,
@@ -889,6 +900,11 @@ async fn apply_extension_config_change_atomic(
                     "Approve {name} for the project in Registry first to create a check-rule proposal."
                 )));
             }
+            if entry.kind == "skill-source" && old.is_none() {
+                return Err(UiError::Invalid(format!(
+                    "Approve {name} for the project in Registry first: approving reads the repository and subscribes to it."
+                )));
+            }
             approval_writes.push(ExtensionApprovalWrite {
                 project_id,
                 registry_id: registry.id,
@@ -961,6 +977,23 @@ async fn apply_extension_config_change_atomic(
         // After the snapshot it replaces, so it is the newest: the live one.
         created_at: now.max(snapshot.created_at + time::Duration::microseconds(1)),
     };
+    // A skill source's switch is its project's source switch (as the Registry tab's kill
+    // switch sets it), applied once the approvals are written.
+    let switches: Vec<(Uuid, String, bool)> = approval_writes
+        .iter()
+        .filter_map(|a| {
+            let entry = registries
+                .iter()
+                .filter(|r| r.id == a.registry_id)
+                .flat_map(|r| r.entries.iter())
+                .find(|e| e.name == a.name && e.version == a.version && e.kind == "skill-source")?;
+            Some((
+                a.project_id,
+                entry.text("repo").to_owned(),
+                a.state == "enabled",
+            ))
+        })
+        .collect();
     state
         .store
         .approve_extension_config_change(
@@ -975,6 +1008,18 @@ async fn apply_extension_config_change_atomic(
             snapshot.id,
         )
         .await?;
+    for (project_id, repo, enabled) in switches {
+        state
+            .store
+            .set_source_disable(
+                project_id,
+                crate::service::skills::KIND_SOURCE,
+                &repo,
+                !enabled,
+                now,
+            )
+            .await?;
+    }
     Ok(())
 }
 

@@ -49,7 +49,7 @@ const KINDS: &[&str] = &[
     "event-sink",
     "task-source",
     "link",
-    "source",
+    "skill-source",
 ];
 /// Tier 3 kinds: the server calls their `source`, so it must pass the egress guard's
 /// static checks (https, port 443, a `net:` permission for its host).
@@ -131,6 +131,29 @@ pub async fn approved_links(store: &dyn Store, project_id: Uuid) -> Result<Vec<E
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.version.cmp(&b.version)));
     Ok(entries)
+}
+
+impl Entry {
+    /// A `skill-source` entry's field `key`, as written (empty when absent).
+    pub(crate) fn text(&self, key: &str) -> &str {
+        self.fields
+            .get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+    }
+
+    /// A `skill-source` entry's `repo @ rev`, with its path when it names one.
+    pub fn skill_source_line(&self) -> Option<String> {
+        (self.kind == "skill-source").then(|| {
+            let path = self.text("path").trim_matches('/');
+            let at = format!("{} @ {}", self.text("repo"), self.text("rev"));
+            if path.is_empty() {
+                at
+            } else {
+                format!("{at} ({path})")
+            }
+        })
+    }
 }
 
 /// A registry as the routes and the CLI show it.
@@ -340,6 +363,32 @@ pub fn parse_index(bytes: &[u8]) -> Result<Vec<Entry>, RegistryError> {
                 parse_rule(fields).and_then(|(_, action)| check_permission(&action, &words))
             {
                 fail(&why);
+            }
+        }
+        // A skill source names exactly what enabling it subscribes to: the commit is part of
+        // its checksum, so an approval pins that commit.
+        if kind == "skill-source" {
+            if !s("repo").is_some_and(|r| RepoRef::parse(&r).is_some()) {
+                fail("a skill-source needs repo = \"owner/repo\"");
+            }
+            if !s("rev").is_some_and(|r| r.len() == 40 && r.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                fail("a skill-source needs rev, a full 40-character commit SHA");
+            }
+            for key in ["path", "ref"] {
+                match json.get(key) {
+                    None => {}
+                    Some(serde_json::Value::String(v))
+                        if key == "ref"
+                            || crate::service::sources::safe_source_path(v.trim_matches('/')) => {}
+                    Some(_) => fail(&format!("{key} must be a relative path in the repository")),
+                }
+            }
+            if !matches!(
+                json.get("mode").map(|m| m.as_str()),
+                None | Some(Some("auto" | "serve" | "install"))
+            ) {
+                fail("mode must be auto, serve or install");
             }
         }
         // A sink's events are part of its checksum, so the approved set cannot change unseen.
@@ -697,6 +746,9 @@ impl RegistryService {
                 self.propose_rules(project_id.into(), &r, entry).await?;
             }
         }
+        if entry.kind == "skill-source" {
+            self.subscribe_skill_source(project_id, entry).await?;
+        }
         self.store
             .put_extension_approval(&ExtensionApprovalWrite {
                 project_id,
@@ -755,6 +807,28 @@ impl RegistryService {
                 let r = self.current_pack(registry_id, entry).await?;
                 self.propose_rules(project_id.into(), &r, entry).await?;
             }
+            if entry.kind == "skill-source" {
+                self.subscribe_skill_source(project_id, entry).await?;
+            }
+        } else if let Some(entry) = self
+            .list()
+            .await?
+            .iter()
+            .filter(|r| r.id == registry_id)
+            .flat_map(|r| r.entries.iter())
+            .find(|e| e.name == name && e.version == version && e.kind == "skill-source")
+        {
+            // The kill switch turns the subscription off for this project, as the Agent
+            // context page's switch does.
+            self.store
+                .set_source_disable(
+                    project_id,
+                    crate::service::skills::KIND_SOURCE,
+                    entry.text("repo"),
+                    true,
+                    self.clock.now(),
+                )
+                .await?;
         }
         self.store
             .put_extension_approval(&ExtensionApprovalWrite {
@@ -783,6 +857,46 @@ impl RegistryService {
             actor,
         )
         .await?;
+        Ok(())
+    }
+
+    /// Enabling a `skill-source` entry: the same subscription as a source added on the Agent
+    /// context page, for this project, at the entry's commit (the approval pins its
+    /// checksum), with its install card when the contents need one. A switch-off left from
+    /// an earlier kill switch is lifted.
+    async fn subscribe_skill_source(
+        &self,
+        project_id: Uuid,
+        entry: &Entry,
+    ) -> Result<(), RegistryError> {
+        use crate::service::sources::Mode;
+        let mode = match entry.text("mode") {
+            "serve" => Mode::Serve,
+            "install" => Mode::Install,
+            _ => Mode::Auto,
+        };
+        let now = self.clock.now();
+        let source = crate::service::sources::subscribe_pinned(
+            &*self.store,
+            self.forge.transport(),
+            entry.text("repo"),
+            entry.text("path").trim_matches('/'),
+            entry.text("ref"),
+            entry.text("rev"),
+            mode,
+            project_id,
+            now,
+        )
+        .await?;
+        self.store
+            .set_source_disable(
+                project_id,
+                crate::service::skills::KIND_SOURCE,
+                &source.repo,
+                false,
+                now,
+            )
+            .await?;
         Ok(())
     }
 

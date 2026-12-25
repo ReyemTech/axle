@@ -3611,3 +3611,44 @@ async fn agent_context_shows_source_diffs_and_decides_them() {
         .await;
     assert!(page.body.contains("No source update waits for you."));
 }
+
+#[tokio::test]
+async fn agent_context_labels_the_official_marketplace_and_holds_it_until_approved() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let commit = "c".repeat(40);
+    for repo in ["ReyemTech/axle-plugins", "acme/skills"] {
+        app.state
+            .store
+            .put_source(&axle::store::AgentSourceWrite {
+                id: uuid::Uuid::now_v7(),
+                repo: repo.into(),
+                path: String::new(),
+                reference: "main".into(),
+                revision: commit.clone(),
+                policy: "review".into(),
+                mode: "auto".into(),
+                applies_to: json!("all"),
+                audience: json!([]),
+                live_commit: None,
+                seen_commit: None,
+                now: axle::clock::Clock::now(&*app.clock),
+            })
+            .await
+            .unwrap();
+    }
+    let page = app.get("/ui/settings/context", Some(&cookie)).await;
+    let rows = select_texts(&page, "tbody tr");
+    let row = |repo: &str| {
+        rows.iter()
+            .find(|r| r.contains(repo))
+            .unwrap_or_else(|| panic!("no row for {repo}"))
+            .clone()
+    };
+    let official = row("ReyemTech/axle-plugins");
+    assert!(official.contains("official"), "{official}");
+    assert!(official.contains("nothing is served until you approve"));
+    assert!(official.contains("Not served"));
+    let other = row("acme/skills");
+    assert!(other.contains("untrusted"), "{other}");
+}

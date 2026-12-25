@@ -26,6 +26,8 @@ struct Repo {
 
 type Shared = Arc<Mutex<Repo>>;
 
+const SKILL_SOURCE_SKILL: &str = "---\nname: review\ndescription: Review code\n---\nReview.";
+
 /// A stub GitHub serving one repo's commit list and `axle-registry.toml`.
 async fn stub(repo: Shared) -> String {
     async fn commits(State(r): State<Shared>) -> Json<Value> {
@@ -33,8 +35,11 @@ async fn stub(repo: Shared) -> String {
     }
     async fn contents(State(r): State<Shared>, uri: axum::http::Uri) -> Json<Value> {
         let repo = r.lock().unwrap();
+        let skill = SKILL_SOURCE_SKILL.to_string();
         let m = if uri.path().ends_with("/axle-registry.toml") {
             &repo.manifest
+        } else if uri.path().ends_with("/SKILL.md") {
+            &skill
         } else {
             assert!(uri.path().ends_with("/packs/data.toml"));
             assert_eq!(uri.query().unwrap(), format!("ref={}", repo.commit));
@@ -47,8 +52,16 @@ async fn stub(repo: Shared) -> String {
             "content": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, m),
         }))
     }
+    // A skills repository: one skill, for `skill-source` entries.
+    async fn tree() -> Json<Value> {
+        Json(json!({"truncated": false, "tree": [{
+            "path": "skills/review/SKILL.md", "type": "blob", "sha": "b1",
+            "size": SKILL_SOURCE_SKILL.len(),
+        }]}))
+    }
     let app = Router::new()
         .route("/repos/{o}/{r}/commits", get(commits))
+        .route("/repos/{o}/{r}/git/trees/{sha}", get(tree))
         .route("/repos/{o}/{r}/contents/{*path}", get(contents))
         .with_state(repo);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1275,4 +1288,90 @@ fn event_sink_needs_known_events() {
     // The list is in the checksum: another set is another approval.
     let other = parse_index(index("events = [\"task.changed\"]\n").as_bytes()).unwrap();
     assert_ne!(ok[0].checksum, other[0].checksum);
+}
+
+store_matrix!(
+    a_skill_source_entry_subscribes_its_project_at_the_pinned_commit,
+    |store: Arc<dyn Store>| async move {
+        let project_id = project(&*store, "skills").await.as_uuid();
+        let rev = sha('a');
+        let repo: Shared = Arc::new(Mutex::new(Repo {
+            commit: sha('e'),
+            manifest: format!(
+                r#"version = 1
+
+[[extension]]
+name = "acme.review-skills"
+version = "1"
+kind = "skill-source"
+repo = "acme/skills"
+rev = "{rev}"
+mode = "serve"
+"#
+            ),
+            file: String::new(),
+        }));
+        let svc = service(store.clone(), repo).await;
+        let registry = svc.add("acme/registry", "owner").await.unwrap();
+        let entry = registry.entries[0].clone();
+        assert_eq!(
+            entry.skill_source_line().as_deref(),
+            Some(format!("acme/skills @ {rev}").as_str())
+        );
+        svc.approve(project_id, registry.id, &entry, "live", "owner")
+            .await
+            .unwrap();
+        let sources = store.list_sources().await.unwrap();
+        assert_eq!(sources.len(), 1);
+        let s = &sources[0];
+        assert_eq!(s.repo, "acme/skills");
+        assert_eq!(s.revision, rev);
+        assert_eq!(s.policy, "pin");
+        assert_eq!(s.mode, "serve");
+        assert_eq!(s.applies_to, json!([project_id.to_string()]));
+        // The kill switch is the project's source switch.
+        let off = |store: Arc<dyn Store>| async move {
+            store
+                .source_disables(project_id)
+                .await
+                .unwrap()
+                .iter()
+                .any(|d| d.kind == "source" && d.target == "acme/skills")
+        };
+        svc.set_extension_state(project_id, registry.id, &entry.name, "1", "disabled", "owner")
+            .await
+            .unwrap();
+        assert!(off(store.clone()).await);
+        svc.set_extension_state(project_id, registry.id, &entry.name, "1", "enabled", "owner")
+            .await
+            .unwrap();
+        assert!(!off(store.clone()).await);
+    }
+);
+
+#[test]
+fn a_skill_source_needs_a_repo_and_a_full_commit() {
+    let index = |extra: &str| {
+        format!(
+            "version = 1\n[[extension]]\nname = \"acme.s\"\nversion = \"1\"\nkind = \"skill-source\"\n{extra}"
+        )
+    };
+    let rev = sha('a');
+    assert!(
+        axle::service::registry::parse_index(
+            index(&format!("repo = \"acme/skills\"\nrev = \"{rev}\"\npath = \"plugins/x\"\n")).as_bytes()
+        )
+        .is_ok()
+    );
+    for bad in [
+        format!("rev = \"{rev}\"\n"),
+        "repo = \"acme/skills\"\nrev = \"main\"\n".to_string(),
+        format!("repo = \"acme/skills\"\nrev = \"{rev}\"\nmode = \"run\"\n"),
+        format!("repo = \"acme/skills\"\nrev = \"{rev}\"\npath = \"../x\"\n"),
+    ] {
+        assert!(
+            axle::service::registry::parse_index(index(&bad).as_bytes()).is_err(),
+            "{bad}"
+        );
+    }
 }

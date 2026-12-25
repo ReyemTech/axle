@@ -60,6 +60,8 @@ struct SourceRow {
     applies: String,
     mode: String,
     why: &'static str,
+    /// `official` (the official marketplace) or `untrusted`.
+    trust: &'static str,
     policy: String,
     updates: String,
     license: String,
@@ -222,13 +224,15 @@ pub async fn page(
             ]
         })
         .collect();
+    let official = crate::service::sources::official_repo(&*state.store).await;
     let sources = state
         .store
         .list_sources()
         .await?
         .into_iter()
         .map(|s| {
-            let servable = skills::servable(&s);
+            let servable =
+                skills::servable(&s) && !skills::official_pending(&s, official.as_deref());
             let layer = skills::layer(&s, project.as_ref());
             let disabled = disables
                 .iter()
@@ -255,7 +259,12 @@ pub async fn page(
                         .join(", "),
                 },
                 mode: s.mode.clone(),
-                why: skills::mode_why(&s),
+                why: skills::mode_why(&s, official.as_deref()),
+                trust: if crate::service::sources::is_official(&s.repo, official.as_deref()) {
+                    "official"
+                } else {
+                    "untrusted"
+                },
                 policy: s.policy.clone(),
                 updates: updates_line(&s),
                 license: s.license.clone().unwrap_or_else(|| "Not reported".into()),

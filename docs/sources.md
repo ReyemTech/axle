@@ -6,8 +6,23 @@ mode (`auto`, `serve`, or `install`), project applicability, audience, and the l
 commits. Subscription requests must provide a full resolved commit SHA. Adding the same repo
 again updates its settings and widens a project list; `all` covers every project.
 
-The official `ReyemTech/axle-plugins` marketplace is available as a built-in source using
-review policy and automatic mode.
+## The official marketplace
+
+Every workspace subscribes to the official marketplace, `ReyemTech/axle-plugins`, as a source
+for all projects, at its default branch's head, with the `review` policy and `auto` mode.
+Nothing from it is enabled by default: it serves no skill and installs nothing until you
+approve its pinned commit. Its install card on **Needs you** names the official marketplace
+and the commit, and lists its contents whatever they are; **Approve install** is the one
+click that makes that commit live, and plugins install from this marketplace at that commit.
+Later commits follow the `review` policy.
+
+Two [settings](configuration.md#agent-context-source-updates), both lockable from
+`axle.toml`, control it: `registry.official` (`on` or `off`) and `registry.official_repo`
+(another `owner/repo` to treat as official). The server reconciles them at start and hourly:
+a subscription to the default or configured repository that is no longer the official one
+and was never approved is removed, so it never turns into an ordinary served source. An
+approved one stays as an ordinary source. The Agent context page and the Registry tab label
+the official repository **official** and every other one **untrusted**.
 
 Repository reads use the GitHub tree and contents endpoints at that exact commit. Tree size,
 file count, individual files, and total downloaded bytes are bounded. Axle recognizes standalone
@@ -103,3 +118,13 @@ binding trusts merges). A file source is pinned at its `rev`; a repo added with 
 subscription when a file names the same repo. Sources from files are served to sessions
 (`whoami`, `skill_get`); the Agent context page and `axl sources list` show only sources added
 there.
+
+## Sources from registries
+
+A [registry](extensions.md#skill-sources) may list `skill-source` entries. Approving one for a
+project in the Registry tab reads the repository at the entry's `rev` and subscribes that
+project to it, pinned, exactly as a source added on the Agent context page would be, with its
+install card when the contents need one. The approval pins the entry's checksum, which covers
+the commit, so a new commit is a new entry version and needs a new approval. The entry's kill
+switch turns the source off for that project. A repository already subscribed at another
+commit or path is refused; remove it on the Agent context page first.

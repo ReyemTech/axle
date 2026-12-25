@@ -13,7 +13,7 @@ use serde::Serialize;
 
 use crate::delivery::engine::github::GithubForge;
 use crate::domain::Project;
-use crate::service::sources::{BUILT_IN_SOURCES, Skill};
+use crate::service::sources::{Skill, is_official};
 use crate::shared::untrusted::{Source, Untrusted};
 use crate::store::{AgentSource, ConfigSnapshot, SourceDisable, Store, StoreError};
 
@@ -217,23 +217,23 @@ pub fn layer(source: &AgentSource, project: Option<&Project>) -> Option<&'static
 }
 
 /// Whether Axle serves `source`'s skills at all: not an `install` source (the harness
-/// installs it), not a personal one (no session has a member yet), and not a built-in
-/// marketplace (the owner turns those on per workspace, a later step).
+/// installs it) and not a personal one (no session has a member yet). The official
+/// marketplace is also held back until it is approved: see [`official_pending`].
 pub fn servable(source: &AgentSource) -> bool {
-    source.mode != "install"
-        && source.audience.as_array().is_none_or(Vec::is_empty)
-        && !BUILT_IN_SOURCES
-            .iter()
-            .any(|b| b.repo.eq_ignore_ascii_case(&source.repo))
+    source.mode != "install" && source.audience.as_array().is_none_or(Vec::is_empty)
+}
+
+/// Whether `source` is the official marketplace (`official`, from
+/// `sources::official_repo`) and its pinned commit is not approved yet: nothing from it is
+/// enabled by default, and approving its install card makes the commit live.
+pub fn official_pending(source: &AgentSource, official: Option<&str>) -> bool {
+    is_official(&source.repo, official) && source.live_commit.is_none()
 }
 
 /// Why `source` is or is not served, in words, for its mode column on the Agent context page.
-pub fn mode_why(source: &AgentSource) -> &'static str {
-    if BUILT_IN_SOURCES
-        .iter()
-        .any(|b| b.repo.eq_ignore_ascii_case(&source.repo))
-    {
-        "Built-in marketplace: nothing is served until a plugin is enabled from it"
+pub fn mode_why(source: &AgentSource, official: Option<&str>) -> &'static str {
+    if official_pending(source, official) {
+        "Official marketplace: nothing is served until you approve its pinned commit on Needs you"
     } else if source.audience.as_array().is_some_and(|a| !a.is_empty()) {
         "Personal source: not served until the workspace has members"
     } else {
@@ -492,7 +492,9 @@ pub async fn for_project(
 ) -> Result<SessionSkills, StoreError> {
     let live = store.live_config_snapshots().await?;
     let (from_files, file_disables) = file_sources(&live, project);
+    let official = crate::service::sources::official_repo(store).await;
     let mut sources = store.list_sources().await?;
+    sources.retain(|s| !official_pending(s, official.as_deref()));
     for s in from_files {
         // One source per repo: one added in the UI or CLI keeps its subscription.
         if !sources.iter().any(|x| x.repo.eq_ignore_ascii_case(&s.repo)) {
@@ -746,20 +748,18 @@ mod tests {
     }
 
     #[test]
-    fn install_personal_builtin_and_unread_sources_are_not_served() {
+    fn install_personal_and_unread_sources_are_not_served() {
         let mut install = source("acme/install", json!("all"));
         install.mode = "install".into();
         let mut personal = source("acme/personal", json!("all"));
         personal.audience = json!(["someone"]);
-        let builtin = source("reyemtech/axle-plugins", json!("all"));
         let unread = source("acme/unread", json!("all"));
         let has = Some(read(vec![skill("x")]));
         let s = resolve(
             None,
             &[
                 (install, has.clone()),
-                (personal, has.clone()),
-                (builtin, has),
+                (personal, has),
                 (unread, None),
             ],
             &[],
@@ -768,6 +768,19 @@ mod tests {
         assert!(s.skills.is_empty());
         assert_eq!(s.dropped.len(), 1);
         assert_eq!(s.dropped[0].name, "acme/unread");
+    }
+
+    #[test]
+    fn the_official_marketplace_waits_for_its_approved_commit() {
+        let official = Some("ReyemTech/axle-plugins");
+        let mut market = source("reyemtech/axle-plugins", json!("all"));
+        assert!(official_pending(&market, official));
+        assert!(mode_why(&market, official).starts_with("Official marketplace"));
+        // Turned off, or another repository named: an ordinary source.
+        assert!(!official_pending(&market, None));
+        assert!(!official_pending(&market, Some("acme/market")));
+        market.live_commit = Some("a".repeat(40));
+        assert!(!official_pending(&market, official));
     }
 
     #[test]

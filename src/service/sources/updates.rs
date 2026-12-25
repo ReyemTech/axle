@@ -70,9 +70,10 @@ pub async fn poll_sources(store: &dyn Store, transport: &Transport, now: OffsetD
             return;
         }
     };
-    let trusted = crate::service::settings::effective_or_defaults(store, None)
-        .await
-        .sources_trusted_owners();
+    let settings = crate::service::settings::effective_or_defaults(store, None).await;
+    // The official marketplace is trusted as a whole `owner/repo` entry.
+    let mut trusted = settings.sources_trusted_owners();
+    trusted.extend(settings.official_marketplace());
     for source in sources {
         if let Err(error) = poll_source(store, transport, &source, &trusted, now).await {
             eprintln!("axl: source poll {}: {error}", source.repo);
@@ -471,12 +472,13 @@ fn adds_skill_name(files: &[FileChange]) -> bool {
         .any(|name| !before.contains(name))
 }
 
-/// The official marketplace, or a repository whose owner is in `sources.trusted_owners`.
+/// A repository whose owner is in `sources.trusted_owners`, or that the list names as
+/// `owner/repo` (the official marketplace, added by `poll_sources`).
 fn trusted(repo: &str, trusted_owners: &[String]) -> bool {
-    repo.eq_ignore_ascii_case(super::OFFICIAL_MARKETPLACE_REPO)
-        || repo
-            .split_once('/')
-            .is_some_and(|(owner, _)| trusted_owners.iter().any(|t| t.eq_ignore_ascii_case(owner)))
+    let owner = repo.split_once('/').map_or(repo, |(owner, _)| owner);
+    trusted_owners
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case(owner) || t.eq_ignore_ascii_case(repo))
 }
 
 fn cut(mut text: String, max: usize) -> String {
@@ -543,7 +545,13 @@ mod tests {
         let owners = ["Acme".to_string()];
         assert!(auto_refusals(&source("acme/skills", "serve"), &owners, &edit, false).is_empty());
         assert!(
-            auto_refusals(&source("ReyemTech/axle-plugins", "auto"), &[], &edit, false).is_empty()
+            auto_refusals(
+                &source("ReyemTech/axle-plugins", "auto"),
+                &["reyemtech/axle-plugins".into()],
+                &edit,
+                false
+            )
+            .is_empty()
         );
         assert_eq!(
             auto_refusals(&source("other/skills", "serve"), &owners, &edit, false),
