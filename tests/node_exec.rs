@@ -285,9 +285,9 @@ impl Node {
             "executor = \"vm\"",
             &format!(
                 r#"[recipe.vm]
-create = "echo $$ > '{{bin}}/create.pid'; if [ -f '{{bin}}/create-fails' ]; then echo boom >&2; exit 3; fi; echo target-1; if [ -f '{{bin}}/create-sleeps' ]; then sleep 30; fi"
+create = "echo $$ > '{{bin}}/create.pid'; if [ -f '{{bin}}/create-fails' ]; then echo boom >&2; exit 3; fi; echo target-1; if [ -f '{{bin}}/create-sleeps' ]; then exec sleep 30; fi"
 start = 'if [ -f "{{bin}}/unreported" ]; then exit 3; fi; exec "$AXL" node exec-run --run "$AXL_FLEET_RUN"'
-destroy = "echo \"$AXL_FLEET_RUN $AXL_RECIPE_TARGET\" >> '{{bin}}/destroyed'"
+destroy = "if kill -0 \"$(cat '{{bin}}/create.pid' 2>/dev/null)\" 2>/dev/null; then echo create-still-running >> '{{bin}}/destroyed'; fi; echo \"$AXL_FLEET_RUN $AXL_RECIPE_TARGET\" >> '{{bin}}/destroyed'"
 create_timeout_secs = {create_timeout}"#
             ),
         );
@@ -783,7 +783,7 @@ async fn a_daemon_restart_mid_create_kills_the_script_group() {
     node.start();
     wait_for("create to print its target", || {
         std::fs::read_to_string(journal(&node, run))
-            .is_ok_and(|j| j.contains("target-1") && j.contains("script_pgid"))
+            .is_ok_and(|j| j.contains("target-1") && j.contains("script_started"))
     })
     .await;
     let pid: i32 = node.file("create.pid").trim().parse().unwrap();
@@ -799,6 +799,13 @@ async fn a_daemon_restart_mid_create_kills_the_script_group() {
     })
     .await;
     wait_for("the journal entry to go", || !journal(&node, run).exists()).await;
+    // `create` exec'd `sleep` (no `axl-recipe` in its argv any more): it was still stopped,
+    // and before `destroy` ran.
+    assert!(
+        !node.file("destroyed").contains("create-still-running"),
+        "{}",
+        node.file("destroyed")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

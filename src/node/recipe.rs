@@ -36,6 +36,10 @@ pub struct Journal {
     /// The process group of the script running now (`create`), journaled before it starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script_pgid: Option<u32>,
+    /// That group leader's start time (`ps -o lstart=`): an `exec` keeps it, a reused pid
+    /// does not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_started: Option<String>,
 }
 
 impl Journal {
@@ -88,6 +92,7 @@ async fn script(
     let pgid = child.id().unwrap_or(0);
     if let Some((e, root)) = entry.as_mut() {
         e.script_pgid = Some(pgid);
+        e.script_started = start_time(pgid);
         if let Err(err) = e.save(root) {
             super::kill_group(pgid, libc::SIGKILL);
             return Err(format!("could not be journaled: {err}"));
@@ -134,6 +139,7 @@ async fn script(
     };
     if let Some((e, root)) = entry {
         e.script_pgid = None;
+        e.script_started = None;
         let _ = e.save(root);
     }
     result
@@ -146,8 +152,10 @@ async fn stop_script(entry: &Journal) {
     };
     // SAFETY: signal 0 to a group only checks that it exists.
     let exists = || unsafe { libc::kill(-(pgid as i32), 0) } == 0;
-    // A live leader must still be our script: its pid may have been reused.
-    if !exists() || (super::pid_alive(pgid) && !process_args(pgid).contains("axl-recipe")) {
+    // A live leader must be the one journaled (same start time, whatever it exec'd since):
+    // its pid may have been reused. With the leader gone, a group that still has members
+    // is ours: a pgid is not reused while any member lives.
+    if !exists() || (super::pid_alive(pgid) && start_time(pgid) != entry.script_started) {
         return;
     }
     eprintln!(
@@ -239,6 +247,16 @@ fn is_recipe_process(pid: u32, run: Uuid) -> bool {
     a.contains("exec-recipe") && a.contains(&run.to_string())
 }
 
+/// When `pid` started, as `ps` prints it; `None` when it is gone.
+fn start_time(pid: u32) -> Option<String> {
+    let t = std::process::Command::new("ps")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    let t = String::from_utf8_lossy(&t.stdout).trim().to_string();
+    (!t.is_empty()).then_some(t)
+}
+
 fn process_args(pid: u32) -> String {
     std::process::Command::new("ps")
         .args(["-o", "args=", "-p", &pid.to_string()])
@@ -284,6 +302,7 @@ pub async fn exec_recipe(home: &Path, run: Uuid) -> i32 {
         target: None,
         pgid: std::process::id(),
         script_pgid: None,
+        script_started: None,
     };
     // Before `create`, so a crash at any later point leaves what `destroy` needs.
     if let Err(e) = std::fs::create_dir_all(&dirs.root).and_then(|()| entry.save(&work_root)) {
