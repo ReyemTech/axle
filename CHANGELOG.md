@@ -7,6 +7,37 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.3.7](https://github.com/ReyemTech/axle/compare/v0.3.6...v0.3.7) - 2026-12-26
+
+### Added
+
+- plugin asks on Codex and OpenCode, and offer to switch off a plugin a project disables
+- skills and auto-installed plugins on fleet runs
+- *(skills)* ask to update installed plugins and list plugin installs by machine
+- *(config)* sync each project's .axle/config.toml from its repo
+- *(skills)* ask the user to install an expected plugin
+
+### Fixed
+
+- pin OpenCode installs only to a complete semantic version
+- guard plugin specs against non-ASCII, skip disabled Codex plugins, validate reported names
+- file disables on store-source rows; config-file sources in axl sources list
+- record every review wake outcome and open the review follow-up when the grace ends
+- wait for cold skill reads before returning a run's bundle
+- tighten fleet bundle fallback and skill writing
+- *(skills)* pin plugin updates to the approved commit and compare external plugins with their entry commit
+- *(skills)* ask to update only to a newer version and keep install and update answers apart
+- a personal UI source no longer hides a config-file source; list file sources on Agent context
+- a source scoped to another project no longer hides a config-file source
+- *(config)* make an early-claimed project sync reclaimable after its lease
+- *(config)* refuse unreadable config files and re-read projects on the current interval
+- *(skills)* pin plugin installs to the approved commit and answer by id
+
+### Other
+
+- Merge pull request #776 from ReyemTech/feat/axl-8f80d537-plugin-updates
+- Merge pull request #769 from ReyemTech/feat/axl-1b5ad39b-project-repo-sync
+
 ## [0.3.6](https://github.com/ReyemTech/axle/compare/v0.3.5...v0.3.6) - 2026-12-25
 
 ### Added
