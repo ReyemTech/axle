@@ -116,13 +116,25 @@ turned off are not asked about.
 
 At session start an installed expected plugin is compared with the approved one: by the
 manifest `version` when the approved install card recorded one (its `plugin.json` or
-marketplace entry sets it, and the harness reports one), otherwise by the commit. When they
-differ, the session is asked (an update question in the same section and `plugin_asks`, with
-`kind` `update`, `installed` and `version`): **Update** / Not now / Skip this version. The
-command refreshes the marketplace, then updates the plugin at the scope it is installed at:
+marketplace entry sets it, and the harness reports one), otherwise by the commit. A plugin
+that lives in another repository is compared with its marketplace entry's approved commit.
+A manifest version is behind only when it is numerically older, so a newer install is not
+asked to go back. When it is behind, the session is asked (an update question in the same
+section and `plugin_asks`, with `kind` `update`, `installed` and `version`): **Update** /
+Not now / Skip this version.
+
+The update pins the marketplace at the approved commit, as the install does, whether the
+marketplace was pinned or tracks a branch: a plain `claude plugin marketplace update` keeps a
+pinned marketplace at its old commit, and moves a branch-tracking one to the branch head,
+past the approval. Claude Code refuses to add a marketplace again from another source while
+its `extraKnownMarketplaces` entry in user settings names the old one, and
+`claude plugin marketplace remove` uninstalls its plugins and deletes their options. So the
+question names one settings change, made first with the agent's file edit tool: in
+`~/.claude/settings.json` (`$CLAUDE_CONFIG_DIR/settings.json` when set), set
+`extraKnownMarketplaces.<marketplace>.source.ref` to the approved commit. Then:
 
 ```sh
-claude plugin marketplace update <marketplace> --json && claude plugin update <plugin>@<marketplace> --scope <user|project|local> --json
+claude plugin marketplace add '<owner/repo>#<commit>' --json && claude plugin update <plugin>@<marketplace> --scope <user|project|local> --json
 ```
 
 A project or local install is updated from the project's folder. The agent records the answer
@@ -132,11 +144,10 @@ remembered per machine, project, plugin and version, so a newer approved version
 again). When the marketplace auto-updates (`autoUpdate` on in `known_marketplaces.json`)
 nothing is asked: the section and `plugin_asks.updating` only report the update. Install
 cards approved before this release recorded no versions, so their plugins compare by commit.
-A marketplace pinned at install (`owner/repo#<commit>`) stays at that commit when refreshed;
-the commit check below then raises a card.
 
 Each report also checks the installed `gitCommitSha` against the approved commit (or an
-external entry's pinned commit). A mismatch raises **Installed commit not approved** on
+external entry's pinned commit). An installed commit the owner approved earlier is only
+behind (the update question covers it); any other mismatch raises **Installed commit not approved** on
 *Needs you*, once per machine, plugin and installed commit, with **Mark resolved**.
 
 The [Agent context page](web-ui.md#settings) lists every machine's plugins from expected

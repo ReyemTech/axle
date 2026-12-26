@@ -312,8 +312,10 @@ user to run `/reload-plugins`, and record the answer with [`plugin_answer`](#plu
 Each entry's `kind` is `install`, or `update` for an installed plugin behind the approved
 version ([Updating installed plugins](sources.md#updating-installed-plugins)): then
 `installed` and `version` are the installed and approved versions (manifest version, else
-commit), `options` are Update / Not now / Skip this version, and `command` refreshes the
-marketplace and updates the plugin at its installed scope. `updating` lists approved updates
+commit), `options` are Update / Not now / Skip this version, the `question` names a settings
+change to make first (the marketplace's declared source pinned at the approved commit), and
+`command` adds the marketplace again at the approved commit and updates the plugin at its
+installed scope. `updating` lists approved updates
 the harness installs on its own (`id`, `plugin`, `repo`, `installed`, `version`): tell the
 user, ask nothing.
 `refused` names expected plugins Axle will not ask about, with `reason` (a marketplace entry

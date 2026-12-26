@@ -9,6 +9,9 @@ pub struct ExternalGitEntry {
     pub path: Option<String>,
     pub reference: Option<String>,
     pub resolved_sha: Option<String>,
+    /// The marketplace entry's plugin name: its approved commit is this entry's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -26,6 +29,9 @@ pub struct LayoutContents {
     /// Each plugin's manifest `version`, where its manifest sets one: what an update is
     /// compared by (`service::plugin_asks`), before the commit.
     pub versions: BTreeMap<String, String>,
+    /// The approved commit of each plugin that lives in another repository (its marketplace
+    /// entry's resolved SHA): what its installed `gitCommitSha` is compared with.
+    pub commits: BTreeMap<String, String>,
 }
 
 /// One thing a plugin runs or pulls in: a hook, MCP or LSP server, `bin/` file, monitor, mod,
@@ -95,6 +101,7 @@ pub fn inspect_layout(files: impl IntoIterator<Item = (String, Vec<u8>)>) -> Lay
         inventory: inventory(&files),
         plugins: Vec::new(),
         versions: BTreeMap::new(),
+        commits: BTreeMap::new(),
     };
     for (path, bytes) in &files {
         if (path.contains("/commands/") || path.starts_with("commands/"))
@@ -185,6 +192,7 @@ fn inventory_manifest(path: &str, value: &serde_json::Value, out: &mut LayoutCon
                 && let Some(repo) = src.get("repo").and_then(serde_json::Value::as_str)
             {
                 out.external.push(ExternalGitEntry {
+                    plugin: name(plugin),
                     repo: repo.to_owned(),
                     path: src
                         .get("path")
@@ -516,6 +524,7 @@ mod tests {
             result.external[0].resolved_sha.as_deref(),
             Some("0123456789012345678901234567890123456789")
         );
+        assert_eq!(result.external[0].plugin.as_deref(), Some("extra"));
     }
 
     #[test]

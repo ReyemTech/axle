@@ -120,16 +120,40 @@ pub fn command(plugin: &str, repo: &str, commit: &str, everywhere: bool) -> Opti
     })
 }
 
-/// The update commands: refresh the marketplace, then update the plugin at the scope it is
-/// installed at; `None` when any part fails validation.
-pub fn update_command(plugin: &str, market: &str, scope: &str) -> Option<String> {
-    (valid_name(plugin) && valid_name(market) && ["user", "project", "local"].contains(&scope))
-        .then(|| {
-            format!(
-                "claude plugin marketplace update {market} --json && \
-                 claude plugin update {plugin}@{market} --scope {scope} --json"
-            )
-        })
+/// The update commands: add the marketplace again pinned at the approved commit (as the
+/// install does), then update the plugin at the scope it is installed at; `None` when any
+/// part fails validation. A plain `marketplace update` would keep a pinned marketplace at its
+/// old commit and move a branch-tracking one to the branch head, past the approval. Claude
+/// Code refuses the add while the marketplace's `extraKnownMarketplaces` entry in user
+/// settings names another source, so [`settings_edit`] comes first.
+pub fn update_command(
+    plugin: &str,
+    market: &str,
+    repo: &str,
+    commit: &str,
+    scope: &str,
+) -> Option<String> {
+    (valid_name(plugin)
+        && valid_name(market)
+        && valid_repo(repo)
+        && valid_commit(commit)
+        && ["user", "project", "local"].contains(&scope))
+    .then(|| {
+        format!(
+            "claude plugin marketplace add '{repo}#{commit}' --json && \
+             claude plugin update {plugin}@{market} --scope {scope} --json"
+        )
+    })
+}
+
+/// The settings change an update needs before its command: the marketplace's declared source
+/// pinned at the approved commit (`market` is validated by [`update_command`]).
+pub fn settings_edit(market: &str, commit: &str) -> String {
+    format!(
+        "in `~/.claude/settings.json` (`$CLAUDE_CONFIG_DIR/settings.json` when that is set), set \
+         `extraKnownMarketplaces.{market}.source.ref` to `{commit}` (add `ref` when it is \
+         missing; change nothing else)"
+    )
 }
 
 /// Whether two commits are the same, either one possibly abbreviated (7 or more digits).
@@ -255,6 +279,7 @@ pub async fn for_session(
         names.sort_unstable();
         names.dedup();
         let versions = value.get("versions");
+        let commits = value.get("commits");
         let refused = refusal(&inventory);
         let summary = summary(&inventory);
         for name in names {
@@ -265,7 +290,12 @@ pub async fn for_session(
                 .max_by_key(|r| r.project_id.is_some());
             if let Some(row) = installed {
                 let want = versions.and_then(|v| v.get(name)).and_then(|v| v.as_str());
-                let Some((have, want)) = outdated(row, want, &commit) else {
+                // A plugin from another repository is approved at its entry's commit.
+                let approved = commits
+                    .and_then(|c| c.get(name))
+                    .and_then(|c| c.as_str())
+                    .unwrap_or(&commit);
+                let Some((have, want)) = outdated(row, want, approved) else {
                     continue;
                 };
                 let id = format!("{name}@{}", source.repo);
@@ -289,7 +319,8 @@ pub async fn for_session(
                 }
                 let market = row.plugin.split_once('@').map_or("", |(_, m)| m);
                 let scope = row.install_scope.as_deref().unwrap_or_default();
-                let Some(command) = update_command(name, market, scope) else {
+                let Some(command) = update_command(name, market, &source.repo, &commit, scope)
+                else {
                     continue;
                 };
                 let answered = answers.iter().find(|a| {
@@ -303,7 +334,8 @@ pub async fn for_session(
                 if out.asks.len() < MAX_ASKS {
                     let question = format!(
                         "**{name}** ({}) has an update the owner approved: from {} to {}. \
-                         {summary} Update it? It updates the {} install.",
+                         {summary} Update it? It updates the {} install. Before the command, \
+                         {}.",
                         source.repo,
                         label(&have),
                         label(&want),
@@ -312,6 +344,7 @@ pub async fn for_session(
                         } else {
                             "machine-wide"
                         },
+                        settings_edit(market, &commit),
                     );
                     out.asks.push(Ask {
                         id,
@@ -518,7 +551,8 @@ pub fn section(asks: &Asks) -> Option<String> {
          each is missing or has an approved update. Ask the user each question with your \
          question tool (at most three this session; the axle `whoami` tool's `plugin_asks` has \
          them too). On the first option, run the command exactly (a project install or update \
-         from the project's folder), then tell the user to run `/reload-plugins`. Record every \
+         from the project's folder; an update question names a settings change to make first, \
+         with your file edit tool), then tell the user to run `/reload-plugins`. Record every \
          answer with the axle `plugin_answer` tool and the question's `id`: for an install \
          `installed`, `later` (Not now) or `never`; for an update `updated`, `later` (Not \
          now) or `skip` (Skip this version).",
@@ -581,6 +615,14 @@ pub async fn check_commit(
         .iter()
         .filter_map(|e| e.get("resolved_sha").and_then(|s| s.as_str()));
     if same(commit) || pinned.into_iter().any(same) {
+        return Ok(());
+    }
+    // A commit the owner approved earlier is only behind: the update question covers it.
+    if valid_commit(installed)
+        && approved_install(store, source, &installed.to_ascii_lowercase())
+            .await?
+            .is_some()
+    {
         return Ok(());
     }
     let subject = format!(

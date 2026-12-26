@@ -565,8 +565,17 @@ store_matrix!(
         assert_eq!(ask.scope, "project");
         assert_eq!(
             ask.command,
-            "claude plugin marketplace update bycommit --json && \
-             claude plugin update tool@bycommit --scope local --json"
+            format!(
+                "claude plugin marketplace add 'acme/bycommit#{LIVE}' --json && \
+                 claude plugin update tool@bycommit --scope local --json"
+            )
+        );
+        assert!(
+            ask.question.contains(&format!(
+                "`extraKnownMarketplaces.bycommit.source.ref` to `{LIVE}`"
+            )),
+            "{}",
+            ask.question
         );
         assert!(
             ask.question.contains("from fedcba987654 to 0123456"),
@@ -763,34 +772,129 @@ store_matrix!(
 );
 
 /// The update commands, run by a shell as the agent runs them, reach `claude` with exactly
-/// these arguments, in order.
+/// these arguments, in order: the marketplace added again pinned at the approved commit (one
+/// argument, `#` and all), then the update. A refused add (the harness's settings still name
+/// the old source) stops the update.
 #[test]
-fn the_update_commands_run_in_order_with_these_arguments() {
+fn the_update_commands_repin_the_marketplace_then_update() {
     let dir = std::env::temp_dir().join(format!("axl-plugin-update-{}", uuid::Uuid::now_v7()));
     crate::common::fake_bin::fake_bin(
         &dir,
         "claude",
-        "#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/calls\"\n",
+        "#!/bin/sh\nd=\"$(dirname \"$0\")\"\nfor a in \"$@\"; do printf '[%s]' \"$a\" >> \"$d/calls\"; done\necho >> \"$d/calls\"\n[ \"$3\" = add ] && [ -e \"$d/refuse\" ] && exit 1\nexit 0\n",
     );
-    let command = axle::service::plugin_asks::update_command("tool", "market", "project").unwrap();
-    let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
-    let status = std::process::Command::new("/bin/sh")
-        .args(["-c", &command])
-        .env("PATH", path)
-        .status()
-        .unwrap();
-    assert!(status.success());
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let command =
+        axle::service::plugin_asks::update_command("tool", "market", "acme/market", sha, "project")
+            .unwrap();
+    let run = || {
+        let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+        std::process::Command::new("/bin/sh")
+            .args(["-c", &command])
+            .env("PATH", path)
+            .status()
+            .unwrap()
+    };
+    assert!(run().success());
     assert_eq!(
         std::fs::read_to_string(dir.join("calls")).unwrap(),
-        "plugin marketplace update market --json\n\
-         plugin update tool@market --scope project --json\n"
+        format!(
+            "[plugin][marketplace][add][acme/market#{sha}][--json]\n\
+             [plugin][update][tool@market][--scope][project][--json]\n"
+        )
     );
-    for (p, m, s) in [
-        ("t;id", "m", "user"),
-        ("t", "$(id)", "user"),
-        ("t", "m", "managed"),
+    std::fs::remove_file(dir.join("calls")).unwrap();
+    std::fs::write(dir.join("refuse"), "").unwrap();
+    assert!(!run().success());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("calls")).unwrap(),
+        format!("[plugin][marketplace][add][acme/market#{sha}][--json]\n")
+    );
+    for (p, m, r, c, s) in [
+        ("t;id", "m", "a/b", sha, "user"),
+        ("t", "$(id)", "a/b", sha, "user"),
+        ("t", "m", "a/b';id", sha, "user"),
+        ("t", "m", "a/b", "main", "user"),
+        ("t", "m", "a/b", sha, "managed"),
     ] {
-        assert_eq!(axle::service::plugin_asks::update_command(p, m, s), None);
+        assert_eq!(
+            axle::service::plugin_asks::update_command(p, m, r, c, s),
+            None
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+store_matrix!(
+    external_plugins_compare_with_their_entry_commit_and_older_approvals_raise_no_card,
+    |store: Arc<dyn Store>| async move {
+        use axle::service::plugin_asks::for_session;
+        let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let ext = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let earlier = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        store
+            .put_source(&source("acme/market", "install", json!("all")))
+            .await
+            .unwrap();
+        for (commit, value) in [
+            // An earlier approval of the same source.
+            (
+                earlier,
+                json!({"plugins": ["tool"], "inventory": [], "external": []}),
+            ),
+            (
+                LIVE,
+                json!({"plugins": ["ext", "tool"], "inventory": [], "commits": {"ext": ext},
+                    "external": [{"repo": "other/ext", "resolved_sha": ext, "plugin": "ext"}]}),
+            ),
+        ] {
+            let change = store
+                .create_pending_change(&axle::store::PendingChangeWrite {
+                    id: uuid::Uuid::now_v7(),
+                    kind: "source_install".into(),
+                    subject: format!("acme/market @ {commit}"),
+                    from_value: None,
+                    to_value: Some(value),
+                    snapshot_id: None,
+                    created_at: now,
+                })
+                .await
+                .unwrap();
+            store
+                .decide_pending_change(change.id, "approved", "owner", now)
+                .await
+                .unwrap();
+        }
+        let plugin = |name: &str, sha: &str| {
+            let mut p = installed(&format!("{name}@market"), "acme/market", "user");
+            p.version = None;
+            p.git_commit_sha = Some(sha.into());
+            p
+        };
+        record(
+            &*store,
+            "mac",
+            "claude-code",
+            None,
+            &[plugin("ext", ext), plugin("tool", earlier)],
+            now,
+        )
+        .await
+        .unwrap();
+        let got = for_session(&*store, "mac", "claude-code", None, None, now)
+            .await
+            .unwrap();
+        // The external plugin is current at its entry's commit; `tool` is behind.
+        let ids: Vec<_> = got.asks.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["tool@acme/market"]);
+        // An install at a commit the owner approved earlier is behind, not unapproved.
+        let cards = store
+            .open_pending_changes()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.kind == "plugin_commit")
+            .count();
+        assert_eq!(cards, 0);
+    }
+);
