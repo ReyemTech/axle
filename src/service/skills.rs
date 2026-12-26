@@ -220,7 +220,19 @@ pub fn layer(source: &AgentSource, project: Option<&Project>) -> Option<&'static
 /// installs it) and not a personal one (no session has a member yet). The official
 /// marketplace is also held back until it is approved: see [`official_pending`].
 pub fn servable(source: &AgentSource) -> bool {
-    source.mode != "install" && source.audience.as_array().is_none_or(Vec::is_empty)
+    source.mode != "install" && !personal(source)
+}
+
+/// Whether `source` is for named members only (a non-empty audience).
+pub fn personal(source: &AgentSource) -> bool {
+    source.audience.as_array().is_some_and(|a| !a.is_empty())
+}
+
+/// Whether `source`, added in the UI or CLI, takes the place of a config-file source for the
+/// same repo in `project`: it applies there and is not personal. An `install` one still
+/// shadows, so the harness installs it and Axle does not also serve the file's copy.
+pub fn shadows(source: &AgentSource, project: Option<&Project>) -> bool {
+    layer(source, project).is_some() && !personal(source)
 }
 
 /// Whether `source` is Axle's official marketplace subscription (its stored origin) and its
@@ -235,7 +247,7 @@ pub fn official_pending(source: &AgentSource) -> bool {
 pub fn mode_why(source: &AgentSource) -> &'static str {
     if official_pending(source) {
         "Official marketplace: nothing is served until you approve its pinned commit on Needs you"
-    } else if source.audience.as_array().is_some_and(|a| !a.is_empty()) {
+    } else if personal(source) {
         "Personal source: not served until the workspace has members"
     } else {
         match source.mode.as_str() {
@@ -445,7 +457,8 @@ pub fn file_sources(
                 license: None,
                 behind_by: None,
                 behind_of: None,
-                origin: None,
+                // The file it comes from (`axle.toml` or `.axle/config.toml`), for the page.
+                origin: Some(snap.path.clone()),
                 created_at: snap.created_at,
                 updated_at: snap.created_at,
             };
@@ -498,10 +511,10 @@ pub async fn for_project(
     sources.retain(|s| !official_pending(s));
     for s in from_files {
         // One source per repo: one added in the UI or CLI keeps its subscription, where it
-        // applies to this project.
+        // applies to this project and is not personal.
         if !sources
             .iter()
-            .any(|x| x.repo.eq_ignore_ascii_case(&s.repo) && layer(x, project).is_some())
+            .any(|x| x.repo.eq_ignore_ascii_case(&s.repo) && shadows(x, project))
         {
             sources.push(s);
         }

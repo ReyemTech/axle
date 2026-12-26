@@ -2057,7 +2057,12 @@ token and calls the same service as [`axl sources`](cli.md#axl-sources).
   (`owner/repo[@ref][:path]`) with a mode: **Add for this project** on a project's page, and
   **Add for all projects** (the server has one owner, so all of your projects are the whole
   workspace). **Refresh** reads the source again, **Pin** stops polling it at the live commit
-  (**Unpin** follows its ref again, with review), and **Remove** unsubscribes it.
+  (**Unpin** follows its ref again, with review), and **Remove** unsubscribes it. A source
+  from a config file is listed too, read-only, with the file it comes from (**From this
+  project's .axle/config.toml** or **From the workspace repo's axle.toml**) and **Change it
+  in its file** in place of the actions; its state reads **Not served: the source added here
+  takes its place** when a source added here for the same repo applies to the project and is
+  not personal.
 - **Skills** lists the skills a session here is served: the source, the commit, a digest (the
   first 12 hex digits of the SHA-256 of the skill's text) and its state, with each description
   as its source wrote it.

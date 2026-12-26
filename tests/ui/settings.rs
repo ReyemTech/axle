@@ -3311,6 +3311,45 @@ async fn sources_app(stub: &crate::github_stub::GithubStub) -> (App, String, Str
 }
 
 #[tokio::test]
+async fn agent_context_lists_config_file_sources() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let now = app.state.clock.now();
+    let p = app
+        .state
+        .store
+        .upsert_project("github.com/acme/web", "web", now)
+        .await
+        .unwrap()
+        .id;
+    let rev = "0123456789abcdef0123456789abcdef01234567";
+    let file =
+        format!("version = 1\n[[sources]]\nrepo = \"pbakaus/impeccable\"\nrev = \"{rev}\"\n");
+    config_file(&app, Some(p), "r1bbbbbbbb", &file, false).await;
+    for c in app.state.store.open_pending_changes().await.unwrap() {
+        axle::service::config_files::decide(&*app.state.store, now, c.id, true, "owner")
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let page = app
+        .get(&format!("/ui/settings/context?scope={p}"), Some(&cookie))
+        .await;
+    assert!(page.body.contains("pbakaus/impeccable"), "{}", page.body);
+    assert!(page.body.contains(".axle/config.toml"));
+    assert!(page.body.contains("From this project"));
+    assert!(page.body.contains("Change it in its file"));
+    assert!(page.body.contains("<td>Served</td>"));
+    // Read-only: no store-source form names its repo.
+    assert!(
+        !page
+            .body
+            .contains("name=\"repo\" value=\"pbakaus/impeccable\"")
+    );
+    assert!(!page.body.contains("/ui/settings/context/sources/remove"));
+}
+
+#[tokio::test]
 async fn agent_context_adds_refreshes_pins_and_removes_sources() {
     use crate::github_stub::{GithubStub, StubResponse};
     let stub = GithubStub::start().await;

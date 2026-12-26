@@ -284,7 +284,8 @@ Each entry has `name`, `description` (one line, framed as the source repository'
 one that applies to all) and `locked`. The project's own sources come first: on a name clash
 they win, and the cap of 50 skills keeps them first. A source the workspace repo's
 `axle.toml` locks (`lock = ["source:<owner>/<repo>"]`) comes before both, and a project
-cannot turn it off. `dropped` names what is not served and why (turned off for this project,
+cannot turn it off. A source from a config file is left out where a source added in the UI
+or CLI for the same repo applies to your project and is not personal. `dropped` names what is not served and why (turned off for this project,
 shadowed by another source, over the cap, not read yet, or a marketplace entry without a
 pinned `sha` in a `pin` or `review` source). `whoami` and the SessionStart text never wait on
 GitHub: a source commit not read yet is read in the background and served from the next
