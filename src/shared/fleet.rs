@@ -273,6 +273,10 @@ pub struct RunBundle {
     /// Approved plugins of workspace sources with `auto_install` on (Claude Code runs).
     #[serde(default)]
     pub plugins: Vec<AutoPlugin>,
+    /// Sources whose commit was still being read when the wait ran out: their skills are
+    /// missing from this bundle (`skill_get` serves them once read).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending: Vec<String>,
 }
 
 /// One served skill as files: `SKILL.md` first, each path relative to the skill's folder,

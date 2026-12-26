@@ -123,9 +123,10 @@ project is given.
   `<work_root>/<run>/axle/.claude/skills/<name>/` (its `SKILL.md` and other files, each
   framed as its source's words, as `skill_get` serves them), and that folder is added with
   `--add-dir`. A skill whose name the MCP Skills extension refuses (it must be lowercase)
-  is left out of the folder; `skill_get` still serves it. Codex loads skills with the axle `skill_get` tool. A source whose commit Axle
-  has not read yet is missing from the first run after a restart; `skill_get` serves it once
-  the background read is done.
+  is left out of the folder; `skill_get` still serves it. Codex loads skills with the axle `skill_get` tool. When a source's commit is
+  not read yet (after a server restart), Axle waits up to 12 seconds for the read; past that
+  the run starts without that source's skills, its log says which, and `skill_get` serves
+  them once the read is done.
 - **Plugins.** For each workspace source the owner set to **Install on fleet runs**
   (`auto_install`, [sources](sources.md#installing-expected-plugins)), a Claude Code run first
   runs `claude plugin install <plugin> --marketplace <owner/repo>#<commit> --scope user --json`

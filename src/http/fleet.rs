@@ -276,6 +276,10 @@ async fn git_token(
     }
 }
 
+/// How long the bundle waits for sources still being read (the node's requests time out at
+/// 20 s).
+const BUNDLE_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(12);
+
 /// `POST /v1/fleet/runs/{id}/bundle`: the run project's composed instructions, its served
 /// skills as files and the plugins it installs itself (docs/fleets.md, "Skills and plugins on
 /// a run").
@@ -297,7 +301,26 @@ async fn bundle(
         let effective =
             crate::service::settings::effective(&*state.store, project.as_ref().map(|p| p.id))
                 .await?;
-        let served = state.session_skills(project.as_ref()).await?;
+        // A source whose commit is not cached yet (after a restart) is read in the background:
+        // wait for it, bounded below the node's request timeout, as the run asks only once.
+        let deadline = tokio::time::Instant::now() + BUNDLE_READ_WAIT;
+        let served = loop {
+            let s = state.session_skills(project.as_ref()).await?;
+            let cold = s
+                .dropped
+                .iter()
+                .any(|d| d.reason.starts_with(crate::service::skills::NOT_READ_YET));
+            if !cold || tokio::time::Instant::now() >= deadline {
+                break s;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        };
+        let pending = served
+            .dropped
+            .iter()
+            .filter(|d| d.reason.starts_with(crate::service::skills::NOT_READ_YET))
+            .map(|d| d.source.clone())
+            .collect();
         let c = crate::service::context::compose_with(&effective, &served, None);
         let skills = served
             .skills
@@ -317,6 +340,7 @@ async fn bundle(
             bundle_rev: c.bundle_rev,
             skills,
             plugins,
+            pending,
         })
     };
     match built.await {

@@ -26,6 +26,10 @@ const PARTIAL_TTL: Duration = Duration::from_secs(60);
 /// Source commits kept in memory per process.
 const CACHE_ENTRIES: usize = 64;
 
+/// The start of the reason a source not read yet is dropped with (its read runs in the
+/// background).
+pub const NOT_READ_YET: &str = "not read yet";
+
 /// What a project switches off: a whole source, or one skill by name.
 pub const KIND_SOURCE: &str = "source";
 pub const KIND_SKILL: &str = "skill";
@@ -345,7 +349,7 @@ pub fn resolve(
             out.dropped.push(Dropped {
                 name: source.repo.clone(),
                 source: source.repo.clone(),
-                reason: "not read yet: its commit is being read in the background".into(),
+                reason: format!("{NOT_READ_YET}: its commit is being read in the background"),
             });
             continue;
         };

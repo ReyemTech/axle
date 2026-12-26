@@ -877,6 +877,11 @@ async fn execute(
             ));
         }
     };
+    for repo in &bundle.pending {
+        log.node(&format!(
+            "the skills of {repo} were still being read: this run starts without them (skill_get serves them once read)"
+        ));
+    }
     // Codex gets skills through `skill_get` only, and installs no plugins.
     let claude = claim.harness == "claude-code";
     let mut skills = false;

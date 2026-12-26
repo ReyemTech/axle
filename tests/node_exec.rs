@@ -169,8 +169,14 @@ impl Node {
             .await
             .unwrap();
         let store = Arc::new(SqliteStore::from_pool(pool).await.unwrap());
+        // A GitHub that takes connections and never answers: a source read never finishes
+        // (or leaves this machine) unless a test fills the skill cache itself.
+        let github = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let github_url = format!("http://{}", github.local_addr().unwrap());
+        std::mem::forget(github);
         let config = ServerConfig::from_lookup(|k| match k {
             "DATABASE_URL" => Some("sqlite::memory:".into()),
+            "AXL_GITHUB_API_URL" => Some(github_url.clone()),
             _ => None,
         })
         .unwrap();
@@ -371,6 +377,23 @@ const MARKET_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 /// Owner instructions, one served skill and a workspace source set to `auto_install` with an
 /// approved install of plugin `tool`: what a run's bundle carries.
 async fn seed_bundle(node: &Node) {
+    seed(node, true).await;
+}
+
+/// The served skill `review` of `acme/skills` at [`MARKET_SHA`].
+fn review_skill() -> Vec<axle::service::sources::Skill> {
+    vec![axle::service::sources::Skill {
+        name: "review".into(),
+        description: "Review the diff.".into(),
+        body: "Read every hunk.".into(),
+        always: false,
+        path: "skills/review/SKILL.md".into(),
+        files: [("refs/list.md".to_string(), "Tests pass.".to_string())].into(),
+    }]
+}
+
+/// [`seed_bundle`], with the skill cache filled (`warm`) or left cold.
+async fn seed(node: &Node, warm: bool) {
     let store = &node.state.store;
     let now = time::OffsetDateTime::now_utc();
     store
@@ -402,20 +425,11 @@ async fn seed_bundle(node: &Node) {
         .put_source(&source("acme/skills", "serve"))
         .await
         .unwrap();
-    node.state.skills.insert(
-        "acme/skills",
-        "",
-        MARKET_SHA,
-        true,
-        vec![axle::service::sources::Skill {
-            name: "review".into(),
-            description: "Review the diff.".into(),
-            body: "Read every hunk.".into(),
-            always: false,
-            path: "skills/review/SKILL.md".into(),
-            files: [("refs/list.md".to_string(), "Tests pass.".to_string())].into(),
-        }],
-    );
+    if warm {
+        node.state
+            .skills
+            .insert("acme/skills", "", MARKET_SHA, true, review_skill());
+    }
     let market = store
         .put_source(&source("acme/market", "install"))
         .await
@@ -503,6 +517,30 @@ async fn a_run_gets_its_instructions_skills_and_auto_installed_plugins() {
     );
     // The run's own files are wiped with its scratch.
     assert!(!dir.join("axle").exists() && !tmp.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_bundle_waits_for_a_skill_source_still_being_read() {
+    let mut node = Node::new().await;
+    seed(&node, false).await;
+    node.mode("ok");
+    let run = node.queue().await;
+    node.start();
+    // The source's read finishes a moment after the run asked for its bundle.
+    let skills = node.state.skills.clone();
+    let clone = node.run_dir(run).join("clone");
+    tokio::spawn(async move {
+        let cloned = Instant::now() + Duration::from_secs(20);
+        while !clone.exists() && Instant::now() < cloned {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        skills.insert("acme/skills", "", MARKET_SHA, true, review_skill());
+    });
+    let ended = node.wait_ended(run).await;
+    assert_eq!(ended.status, RunStatus::Finished, "{ended:?}");
+    let seen = node.file("skills.seen");
+    assert!(seen.contains("./review/SKILL.md"), "{seen}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
