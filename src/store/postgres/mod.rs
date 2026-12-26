@@ -3400,6 +3400,31 @@ impl Store for PostgresStore {
     ) -> StoreResult<bool> {
         PostgresStore::finish_config_sync(self, token, seen, synced, error, now).await
     }
+    async fn queue_project_config_sync(
+        &self,
+        project: ProjectId,
+        commit: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        PostgresStore::queue_project_config_sync(self, project, commit, now).await
+    }
+    async fn claim_project_config_syncs(
+        &self,
+        projects: &[ProjectId],
+        limit: u32,
+        stale_before: OffsetDateTime,
+        until: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<super::QueuedEffect>> {
+        PostgresStore::claim_project_config_syncs(self, projects, limit, stale_before, until, now)
+            .await
+    }
+    async fn finish_project_config_sync(
+        &self,
+        finish: &super::ProjectConfigSyncFinish,
+    ) -> StoreResult<bool> {
+        PostgresStore::finish_project_config_sync(self, finish).await
+    }
     async fn record_source_poll(&self, poll: &crate::store::SourcePollWrite) -> StoreResult<bool> {
         PostgresStore::record_source_poll(self, poll).await
     }

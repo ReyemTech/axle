@@ -3176,6 +3176,33 @@ pub trait Store: Send + Sync {
         error: Option<&str>,
         now: OffsetDateTime,
     ) -> StoreResult<bool>;
+    /// A push of `commit` to the default branch of `project`'s repo: its config sync row
+    /// (`PROJECT_CONFIG_SYNC`) is due now, with `commit` as its pending push.
+    async fn queue_project_config_sync(
+        &self,
+        project: ProjectId,
+        commit: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<()>;
+    /// Adds a config sync row, due now, for each of `projects` that has none, then leases up
+    /// to `limit` due rows until `until` (attempts counted, as `claim_effects` does). A row is
+    /// due at its `next_attempt_at`, or once its last good read (`updated_at`, no error since)
+    /// is at or before `stale_before`, so a shorter interval applies to rows scheduled under
+    /// a longer one. A lease token is the `fence` of the project's `apply_config_snapshot`.
+    async fn claim_project_config_syncs(
+        &self,
+        projects: &[ProjectId],
+        limit: u32,
+        stale_before: OffsetDateTime,
+        until: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<QueuedEffect>>;
+    /// Releases a claimed project config sync and schedules its next read
+    /// (`ProjectConfigSyncFinish`). `false`: the lease was lost and nothing was written.
+    async fn finish_project_config_sync(
+        &self,
+        finish: &ProjectConfigSyncFinish,
+    ) -> StoreResult<bool>;
     /// In one transaction, only while the source still serves `poll.expect_rev`: the seen
     /// commit, `apply`, and `change` (superseding every open change of its kind and subject).
     /// `false`: the source moved or is gone and nothing was written.

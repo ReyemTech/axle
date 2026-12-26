@@ -3939,6 +3939,37 @@ impl Store for PausingStore {
             .finish_config_sync(token, seen, synced, error, now)
             .await
     }
+    async fn queue_project_config_sync(
+        &self,
+        project: ProjectId,
+        commit: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        self.before("queue_project_config_sync").await;
+        self.inner
+            .queue_project_config_sync(project, commit, now)
+            .await
+    }
+    async fn claim_project_config_syncs(
+        &self,
+        projects: &[ProjectId],
+        limit: u32,
+        stale_before: OffsetDateTime,
+        until: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<QueuedEffect>> {
+        self.before("claim_project_config_syncs").await;
+        self.inner
+            .claim_project_config_syncs(projects, limit, stale_before, until, now)
+            .await
+    }
+    async fn finish_project_config_sync(
+        &self,
+        finish: &ProjectConfigSyncFinish,
+    ) -> StoreResult<bool> {
+        self.before("finish_project_config_sync").await;
+        self.inner.finish_project_config_sync(finish).await
+    }
     async fn record_source_poll(&self, poll: &SourcePollWrite) -> StoreResult<bool> {
         self.before("record_source_poll").await;
         self.inner.record_source_poll(poll).await

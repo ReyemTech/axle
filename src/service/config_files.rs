@@ -53,6 +53,9 @@ pub struct Extras {
     /// The repo's own skills directory (`skills/` in the workspace repo, `.axle/skills/` in
     /// a project's): served as a source of that repo, changes gated like `[[sources]]`.
     pub skills: Option<RepoSkills>,
+    /// Why what was read beside the file refuses it whole (a project sync's non-UTF-8 file or
+    /// oversized skills directory), so the refusal is stored like a parse error's.
+    pub refusals: Vec<String>,
 }
 
 /// A repo's own skills directory at the synced commit.
@@ -201,6 +204,9 @@ async fn attempt(
         if let Some(k) = &extras.skills {
             bytes.push_str(&format!("{}\0{}\0{}\0", k.repo, k.path, k.digest));
         }
+        for r in &extras.refusals {
+            bytes.push_str(&format!("refused\0{r}\0"));
+        }
         crate::service::registry::sha256_hex(bytes.as_bytes())
     };
     // The same blob under the same trust is a no-op; newly trusted, its held-back changes
@@ -273,7 +279,12 @@ async fn attempt(
         state: state.to_string(),
         created_at: at,
     };
-    let parsed = validate(store, f.project, file, f.text).await?;
+    // A refusal found while reading (the file unreadable) is the reason, not the empty text.
+    let parsed = if extras.refusals.is_empty() {
+        validate(store, f.project, file, f.text).await?
+    } else {
+        Err(extras.refusals.clone())
+    };
     let parsed = parsed.and_then(|p| with_extras(p, f.project, extras));
     let parsed = match parsed {
         Ok(p) => p,

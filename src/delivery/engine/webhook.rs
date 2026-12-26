@@ -59,6 +59,8 @@ pub struct WebhookDelivery {
     /// What the payload states about change requests of the `Hints` repository, for
     /// `patch::apply_fact` (empty for events the engine does not patch from).
     pub facts: Vec<Fact>,
+    /// The repository's default branch, when the payload names it (a push's does).
+    pub default_branch: Option<String>,
 }
 
 /// A change request's fields as a webhook payload states them, as of the forge's

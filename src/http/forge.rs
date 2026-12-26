@@ -418,7 +418,8 @@ async fn apply_in_scope(
                     0
                 };
                 // A push to the bound config repo's branch queues its sync (the binding row
-                // is the queue; the leader's config sync reads it).
+                // is the queue; the workers' config sync reads it), and a push to a project
+                // repo's default branch its `.axle/config.toml` sync.
                 let mut config_queued = false;
                 if delivery.event == "push"
                     && let Some(branch) = hints.iter().find_map(|h| match h {
@@ -434,6 +435,13 @@ async fn apply_in_scope(
                         .store
                         .queue_config_sync(&repo.path, branch, after, now)
                         .await?;
+                    // A push to the default branch queues the repo's projects' file syncs.
+                    if delivery.default_branch.as_deref() == Some(branch.as_str()) {
+                        config_queued |= crate::service::config_sync::queue_project_pushes(
+                            &*t.store, &repo.path, after, now,
+                        )
+                        .await?;
+                    }
                 }
                 if !r.tracked && patched.patched == 0 && source_count == 0 && !config_queued {
                     break 'decide (WebhookOutcome::Ignored, 0);

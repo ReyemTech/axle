@@ -17,12 +17,15 @@ use serde::Serialize;
 use crate::clock::Clock;
 use crate::delivery::engine::ObserveError;
 use crate::delivery::engine::github::GithubForge;
+use crate::domain::ProjectId;
 use crate::events::{Event, EventBus};
 use crate::service::config_files::{self, Applied, FetchedFile};
 use crate::service::registry::{self, MANIFEST, MAX_MANIFEST_BYTES};
 use crate::settings::{ConfigFile, MAX_CONFIG_FILE, SettingScope};
 use crate::shared::links::RepoRef;
-use crate::store::{ConfigBinding, ConfigBindingWrite, LEASE_LOST, Store, StoreError};
+use crate::store::{
+    ConfigBinding, ConfigBindingWrite, LEASE_LOST, ProjectConfigSyncFinish, Store, StoreError,
+};
 
 /// How long one sync may hold the binding before another may take over.
 pub const LEASE: time::Duration = time::Duration::minutes(2);
@@ -59,8 +62,9 @@ impl ConfigSyncError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SyncOutcome {
     pub commit: String,
-    /// `unchanged`, `applied`, `refused`, `superseded` (rebound while it read) or `busy`
-    /// (another sync holds the binding; `commit` is empty).
+    /// `unchanged`, `applied`, `refused`, `superseded` (rebound while it read), `busy`
+    /// (another sync holds the binding; `commit` is empty) or, for a project, `unreadable`
+    /// (the server cannot see its repo; `commit` is empty).
     pub outcome: &'static str,
     /// Changes the sync left waiting for the owner.
     pub pending: usize,
@@ -209,19 +213,219 @@ impl ConfigSyncService {
             return Ok(None);
         };
         let now = self.clock.now();
-        let healthy = crate::service::forge_webhooks::summary(&*self.store, "github", now)
-            .await
-            .is_ok_and(|s| s.healthy);
-        let every = crate::service::forge_webhooks::reconcile_interval(
-            FULL_EVERY,
-            unhealthy_every,
-            healthy,
-        );
+        let every = self.every(unhealthy_every, now).await;
         let due = b.synced_at.is_none_or(|t| now - t >= every);
         if b.pending_commit.is_none() && !due {
             return Ok(None);
         }
         self.sync().await.map(Some)
+    }
+
+    /// How often a repo is read: [`FULL_EVERY`], or `unhealthy_every` while webhooks are
+    /// unhealthy.
+    async fn every(&self, unhealthy_every: Duration, now: time::OffsetDateTime) -> Duration {
+        let healthy = crate::service::forge_webhooks::summary(&*self.store, "github", now)
+            .await
+            .is_ok_and(|s| s.healthy);
+        crate::service::forge_webhooks::reconcile_interval(FULL_EVERY, unhealthy_every, healthy)
+    }
+
+    /// One pass over the projects' own repos (every [`POLL`], beside [`Self::tick`]): reads
+    /// `.axle/config.toml` at the default branch's head of each GitHub project whose sync is
+    /// due: a push to that branch queued it, or the last read is [`Self::every`] old. Each
+    /// project's sync is a row of the effects queue (`PROJECT_CONFIG_SYNC`), leased for
+    /// [`LEASE`] and fencing the snapshot it writes; a failed read is retried with the
+    /// queue's backoff. What each sync did, per project.
+    pub async fn tick_projects(
+        &self,
+        unhealthy_every: Duration,
+    ) -> Result<Vec<(ProjectId, SyncOutcome)>, ConfigSyncError> {
+        let projects: Vec<(ProjectId, RepoRef)> = self
+            .store
+            .list_projects()
+            .await?
+            .into_iter()
+            .filter_map(|p| project_repo(&p.key).map(|r| (p.id, r)))
+            .collect();
+        let ids: Vec<ProjectId> = projects.iter().map(|(id, _)| *id).collect();
+        let now = self.clock.now();
+        // The interval that applies now, so rows scheduled while webhooks were healthy come
+        // due on the shorter one once they are not.
+        let every = self.every(unhealthy_every, now).await;
+        let claimed = self
+            .store
+            .claim_project_config_syncs(&ids, PROJECT_BATCH, now - every, now + LEASE, now)
+            .await?;
+        if claimed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for item in claimed {
+            let Some(token) = item.lease_token else {
+                continue;
+            };
+            let target = projects
+                .iter()
+                .find(|(id, _)| id.as_uuid().to_string() == item.effect_key);
+            // A project that is gone or no longer on GitHub has nothing to read.
+            let result = match target {
+                Some((project, repo)) => self
+                    .sync_project(*project, repo, &token.to_string())
+                    .await
+                    .map(|o| Some((*project, o))),
+                None => Ok(None),
+            };
+            let now = self.clock.now();
+            let failed = result.is_err();
+            let next = if failed {
+                now + crate::service::effects::EffectsService::backoff(item.attempts)
+            } else {
+                now + every
+            };
+            self.store
+                .finish_project_config_sync(&ProjectConfigSyncFinish {
+                    id: item.id,
+                    token,
+                    seen: item.payload_ref.clone(),
+                    failed,
+                    next,
+                    now,
+                })
+                .await?;
+            match result {
+                Ok(Some(o)) => out.push(o),
+                Ok(None) => {}
+                Err(e) => eprintln!("axl: config sync: project {}: {e}", item.effect_key),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Reads `project`'s `.axle/config.toml` (its presets and `.axle/skills/`) at the head
+    /// of `repo`'s default branch and applies it as the project's layer, through the same
+    /// checks and gates as the workspace file. A missing file clears the layer; a file that
+    /// fails a check is refused whole and the last good layer stays.
+    async fn sync_project(
+        &self,
+        project: ProjectId,
+        repo: &RepoRef,
+        fence: &str,
+    ) -> Result<SyncOutcome, ConfigSyncError> {
+        let commit = match crate::delivery::github::registry::resolve_commit(
+            self.forge.transport(),
+            repo,
+            None,
+        )
+        .await
+        {
+            Ok(c) => c,
+            // A repo the server cannot see (no App installation on it): nothing to read, and
+            // not an error to retry, so most projects without one stay quiet.
+            Err(ObserveError::NotFound | ObserveError::MissingPermission { .. }) => {
+                return Ok(outcome(String::new(), "unreadable", 0, Vec::new()));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let name = repo.to_string();
+        let (config, _, presets, extras) =
+            match read_files(&self.forge, repo, &name, &commit, false).await {
+                Ok(x) => x,
+                Err(ObserveError::NotFound) => {
+                    return self.clear_project(project, &commit, fence).await;
+                }
+                Err(e) => return Err(e.into()),
+            };
+        let mut extras = extras.unwrap_or_else(|refusals| config_files::Extras {
+            refusals,
+            ..Default::default()
+        });
+        let text = std::str::from_utf8(&config.bytes).unwrap_or_else(|_| {
+            extras
+                .refusals
+                .push(format!("{} is not UTF-8", ConfigFile::Repo.path()));
+            ""
+        });
+        let file = FetchedFile {
+            project: Some(project),
+            commit: &commit,
+            blob_sha: &config.blob_sha,
+            text,
+            trusted: false,
+            fence: Some(fence),
+        };
+        self.apply_project(&file, &presets, &extras).await
+    }
+
+    /// A project repo without `.axle/config.toml`: its file layer becomes an empty file, so
+    /// every value it set clears (a gated one through a pending change, as any edit). A
+    /// project that never had a file stores nothing.
+    async fn clear_project(
+        &self,
+        project: ProjectId,
+        commit: &str,
+        fence: &str,
+    ) -> Result<SyncOutcome, ConfigSyncError> {
+        let path = ConfigFile::Repo.path();
+        let mine = |s: &crate::store::ConfigSnapshot| {
+            s.project_id == Some(project.as_uuid()) && s.path == path
+        };
+        let had = self.store.live_config_snapshots().await?.iter().any(mine)
+            || self
+                .store
+                .refused_config_snapshots()
+                .await?
+                .iter()
+                .any(mine);
+        if !had {
+            return Ok(outcome(commit.to_string(), "unchanged", 0, Vec::new()));
+        }
+        let file = FetchedFile {
+            project: Some(project),
+            commit,
+            blob_sha: EMPTY_REPO_FILE_BLOB,
+            text: EMPTY_REPO_FILE,
+            trusted: false,
+            fence: Some(fence),
+        };
+        self.apply_project(&file, &[], &config_files::Extras::default())
+            .await
+    }
+
+    async fn apply_project(
+        &self,
+        f: &FetchedFile<'_>,
+        presets: &[(String, String)],
+        extras: &config_files::Extras,
+    ) -> Result<SyncOutcome, ConfigSyncError> {
+        let applied = match config_files::apply_with_extras(
+            &*self.store,
+            self.clock.now(),
+            f,
+            presets,
+            extras,
+        )
+        .await
+        {
+            Err(StoreError::NotFound(LEASE_LOST)) => {
+                return Ok(outcome(f.commit.to_string(), "superseded", 0, Vec::new()));
+            }
+            r => r?,
+        };
+        if matches!(applied, Applied::Applied { .. })
+            && let (Some(bus), Some(project)) = (&self.bus, f.project)
+        {
+            bus.emit(Event::settings_changed(
+                SettingScope::Project(project),
+                ConfigFile::Repo.path(),
+            ))
+            .await;
+        }
+        let commit = f.commit.to_string();
+        Ok(match applied {
+            Applied::Unchanged => outcome(commit, "unchanged", 0, Vec::new()),
+            Applied::Applied { pending } => outcome(commit, "applied", pending, Vec::new()),
+            Applied::Refused(errors) => outcome(commit, "refused", 0, errors),
+        })
     }
 
     async fn finish(
@@ -252,95 +456,7 @@ impl ConfigSyncService {
         seen: Option<&str>,
     ) -> Result<SyncOutcome, ConfigSyncError> {
         let repo = repo_of(b)?;
-        let read = async {
-            let config = self
-                .forge
-                .read_file_at(&repo, commit, ConfigFile::Workspace.path(), MAX_CONFIG_FILE)
-                .await?;
-            let manifest = match self
-                .forge
-                .read_file_at(&repo, commit, MANIFEST, MAX_MANIFEST_BYTES)
-                .await
-            {
-                Ok(f) => Some(f),
-                Err(ObserveError::NotFound) => None,
-                Err(e) => return Err(e),
-            };
-            let tree = match self
-                .forge
-                .list_directory_at(&repo, commit, ".axle/presets", 1000)
-                .await
-            {
-                Ok(entries) => entries,
-                Err(ObserveError::NotFound) => Vec::new(),
-                Err(ObserveError::Query { messages })
-                    if messages
-                        .iter()
-                        .any(|m| m.contains("directory exceeds the entry limit")) =>
-                {
-                    vec![crate::delivery::github::registry::TreeEntry {
-                        path: ".axle/presets/_invalid.toml".into(),
-                        kind: "file".into(),
-                        sha: String::new(),
-                        size: None,
-                    }]
-                }
-                // GitHub rejects Contents API directory reads above its own entry limit
-                // (as a permission-shaped response). The config file itself was already
-                // read successfully, so refuse this oversized preset directory as content.
-                Err(ObserveError::MissingPermission { .. }) => {
-                    vec![crate::delivery::github::registry::TreeEntry {
-                        path: ".axle/presets/_invalid.toml".into(),
-                        kind: "file".into(),
-                        sha: String::new(),
-                        size: None,
-                    }]
-                }
-                // A regular file at `.axle/presets` is returned as a Contents object rather
-                // than a directory array. Refuse that path shape as preset content.
-                Err(ObserveError::NotDirectory) => {
-                    vec![crate::delivery::github::registry::TreeEntry {
-                        path: ".axle/presets/_invalid.toml".into(),
-                        kind: "file".into(),
-                        sha: String::new(),
-                        size: None,
-                    }]
-                }
-                Err(e) => return Err(e),
-            };
-            let mut presets = Vec::new();
-            let entries: Vec<_> = tree
-                .into_iter()
-                .filter(|e| {
-                    e.kind == "file"
-                        && e.path.starts_with(".axle/presets/")
-                        && e.path.ends_with(".toml")
-                })
-                .collect();
-            if entries.len() > crate::settings::MAX_LOCAL_PRESETS {
-                presets.push((".axle/presets/_invalid.toml".into(), "invalid = [".into()));
-            } else {
-                for entry in entries {
-                    let text = match self
-                        .forge
-                        .read_file_at(&repo, commit, &entry.path, 16 * 1024)
-                        .await
-                    {
-                        Ok(file) => match std::str::from_utf8(&file.bytes) {
-                            Ok(text) => text.to_string(),
-                            Err(_) => "invalid = [".into(),
-                        },
-                        Err(ObserveError::NotFound | ObserveError::Query { .. }) => {
-                            "invalid = [".into()
-                        }
-                        Err(e) => return Err(e),
-                    };
-                    presets.push((entry.path, text));
-                }
-            }
-            let extras = read_extras(&self.forge, &repo, &b.repo, commit, true).await?;
-            Ok((config, manifest, presets, extras))
-        };
+        let read = read_files(&self.forge, &repo, &b.repo, commit, true);
         let (config, manifest, presets, extras) = match read.await {
             Ok(x) => x,
             Err(ObserveError::NotFound) => {
@@ -519,6 +635,189 @@ pub async fn read_extras(
         });
     }
     Ok(Ok(extras))
+}
+
+/// The most project syncs one pass takes; the rest wait for the next pass.
+const PROJECT_BATCH: u32 = 10;
+/// What a project repo without `.axle/config.toml` is read as, and its git blob SHA.
+const EMPTY_REPO_FILE: &str = "version = 1\n";
+const EMPTY_REPO_FILE_BLOB: &str = "d9914dfa61771d8523ac1bb864d520ea0f33303a";
+
+fn outcome(
+    commit: String,
+    outcome: &'static str,
+    pending: usize,
+    errors: Vec<String>,
+) -> SyncOutcome {
+    SyncOutcome {
+        commit,
+        outcome,
+        pending,
+        errors,
+    }
+}
+
+/// A project's GitHub repo, from its key (`github.com/<owner>/<name>[/...]`).
+fn project_repo(key: &str) -> Option<RepoRef> {
+    crate::shared::links::is_github_key(key)
+        .then(|| crate::shared::links::repo_of_key(key))
+        .flatten()
+}
+
+/// A push of `commit` to the default branch of `repo` (`owner/name`, any case): queues the
+/// config sync of every project in that repo. Whether one was queued.
+pub async fn queue_project_pushes(
+    store: &dyn Store,
+    repo: &str,
+    commit: &str,
+    now: time::OffsetDateTime,
+) -> Result<bool, StoreError> {
+    let mut queued = false;
+    for p in store.list_projects().await? {
+        if project_repo(&p.key).is_some_and(|r| r.to_string().eq_ignore_ascii_case(repo)) {
+            store.queue_project_config_sync(p.id, commit, now).await?;
+            queued = true;
+        }
+    }
+    Ok(queued)
+}
+
+/// The git blob SHA of an empty file: what a config file that could not be read is stored as.
+const EMPTY_BLOB: &str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+
+/// A read whose config file is refused as content: an empty file and the reasons.
+fn refused_read(errors: Vec<String>) -> ReadFiles {
+    let empty = crate::delivery::github::registry::ForgeFile {
+        blob_sha: EMPTY_BLOB.to_string(),
+        bytes: Vec::new(),
+    };
+    (empty, None, Vec::new(), Err(errors))
+}
+
+/// What [`read_files`] returns: the config file, the registry index, the presets and the extras.
+type ReadFiles = (
+    crate::delivery::github::registry::ForgeFile,
+    Option<crate::delivery::github::registry::ForgeFile>,
+    Vec<(String, String)>,
+    Result<config_files::Extras, Vec<String>>,
+);
+
+/// The files one sync reads at `commit`: the config file (`axle.toml`, or a project repo's
+/// `.axle/config.toml`), the workspace repo's `axle-registry.toml`, the presets under
+/// `.axle/presets/` and the [`read_extras`]. `NotFound`: the config file is missing.
+async fn read_files(
+    forge: &GithubForge,
+    repo: &RepoRef,
+    name: &str,
+    commit: &str,
+    workspace: bool,
+) -> Result<ReadFiles, ObserveError> {
+    let file = if workspace {
+        ConfigFile::Workspace
+    } else {
+        ConfigFile::Repo
+    };
+    let config = match forge
+        .read_file_at(repo, commit, file.path(), MAX_CONFIG_FILE)
+        .await
+    {
+        Ok(f) => f,
+        // Over the size limit or not decodable: the content is refused, not retried.
+        Err(ObserveError::Query { messages }) => {
+            let errors = messages
+                .into_iter()
+                .map(|m| format!("{}: {m}", file.path()))
+                .collect();
+            return Ok(refused_read(errors));
+        }
+        Err(ObserveError::Decode) => {
+            return Ok(refused_read(vec![format!(
+                "{}: the file could not be decoded",
+                file.path()
+            )]));
+        }
+        Err(e) => return Err(e),
+    };
+    let manifest = if !workspace {
+        None
+    } else {
+        match forge
+            .read_file_at(repo, commit, MANIFEST, MAX_MANIFEST_BYTES)
+            .await
+        {
+            Ok(f) => Some(f),
+            Err(ObserveError::NotFound) => None,
+            Err(e) => return Err(e),
+        }
+    };
+    let tree = match forge
+        .list_directory_at(repo, commit, ".axle/presets", 1000)
+        .await
+    {
+        Ok(entries) => entries,
+        Err(ObserveError::NotFound) => Vec::new(),
+        Err(ObserveError::Query { messages })
+            if messages
+                .iter()
+                .any(|m| m.contains("directory exceeds the entry limit")) =>
+        {
+            vec![crate::delivery::github::registry::TreeEntry {
+                path: ".axle/presets/_invalid.toml".into(),
+                kind: "file".into(),
+                sha: String::new(),
+                size: None,
+            }]
+        }
+        // GitHub rejects Contents API directory reads above its own entry limit
+        // (as a permission-shaped response). The config file itself was already
+        // read successfully, so refuse this oversized preset directory as content.
+        Err(ObserveError::MissingPermission { .. }) => {
+            vec![crate::delivery::github::registry::TreeEntry {
+                path: ".axle/presets/_invalid.toml".into(),
+                kind: "file".into(),
+                sha: String::new(),
+                size: None,
+            }]
+        }
+        // A regular file at `.axle/presets` is returned as a Contents object rather
+        // than a directory array. Refuse that path shape as preset content.
+        Err(ObserveError::NotDirectory) => {
+            vec![crate::delivery::github::registry::TreeEntry {
+                path: ".axle/presets/_invalid.toml".into(),
+                kind: "file".into(),
+                sha: String::new(),
+                size: None,
+            }]
+        }
+        Err(e) => return Err(e),
+    };
+    let mut presets = Vec::new();
+    let entries: Vec<_> = tree
+        .into_iter()
+        .filter(|e| {
+            e.kind == "file" && e.path.starts_with(".axle/presets/") && e.path.ends_with(".toml")
+        })
+        .collect();
+    if entries.len() > crate::settings::MAX_LOCAL_PRESETS {
+        presets.push((".axle/presets/_invalid.toml".into(), "invalid = [".into()));
+    } else {
+        for entry in entries {
+            let text = match forge
+                .read_file_at(repo, commit, &entry.path, 16 * 1024)
+                .await
+            {
+                Ok(file) => match std::str::from_utf8(&file.bytes) {
+                    Ok(text) => text.to_string(),
+                    Err(_) => "invalid = [".into(),
+                },
+                Err(ObserveError::NotFound | ObserveError::Query { .. }) => "invalid = [".into(),
+                Err(e) => return Err(e),
+            };
+            presets.push((entry.path, text));
+        }
+    }
+    let extras = read_extras(forge, repo, name, commit, workspace).await?;
+    Ok((config, manifest, presets, extras))
 }
 
 fn repo_of(b: &ConfigBinding) -> Result<RepoRef, ConfigSyncError> {

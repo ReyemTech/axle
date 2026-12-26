@@ -55,6 +55,7 @@ struct Installation {
 #[derive(Deserialize)]
 struct Repository {
     full_name: String,
+    default_branch: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -447,6 +448,7 @@ pub fn parse(event: &str, bytes: &[u8], host: &str) -> Result<WebhookDelivery, W
             installation: installation.clone(),
             kind,
             facts: Vec::new(),
+            default_branch: None,
         })
     };
     let mut facts = Vec::new();
@@ -606,6 +608,7 @@ pub fn parse(event: &str, bytes: &[u8], host: &str) -> Result<WebhookDelivery, W
         hints,
     })?;
     d.facts = facts;
+    d.default_branch = repo.default_branch;
     Ok(d)
 }
 
@@ -886,6 +889,23 @@ mod tests {
             hints("status", json!({ "sha": "abc", "repository": repo() })),
             vec![WebhookHint::Head("abc".into())]
         );
+    }
+
+    #[test]
+    fn a_push_names_the_default_branch() {
+        let repo = json!({ "full_name": "Acme/Web", "default_branch": "main" });
+        let d = p(
+            "push",
+            json!({ "ref": "refs/heads/main", "after": "abc", "repository": repo }),
+        )
+        .unwrap();
+        assert_eq!(d.default_branch.as_deref(), Some("main"));
+        let d = p(
+            "push",
+            json!({ "ref": "refs/heads/main", "after": "abc", "repository": super::tests::repo() }),
+        )
+        .unwrap();
+        assert_eq!(d.default_branch, None);
     }
 
     #[test]

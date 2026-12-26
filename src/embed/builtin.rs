@@ -208,7 +208,8 @@ impl PruneClock {
     }
 }
 
-/// Per scope, on workers: a queued push, else the hourly re-read (`ConfigSyncService::tick`).
+/// Per scope, on workers: a queued push, else the hourly re-read, of the workspace repo
+/// (`ConfigSyncService::tick`) and of each project's repo (`tick_projects`).
 struct ConfigSync;
 
 #[async_trait::async_trait]
@@ -225,11 +226,13 @@ impl Job for ConfigSync {
         )
         .with_events(s.bus.clone());
         // A failed read is recorded on the binding; the next run tries again.
-        if let Err(e) = service
-            .tick(s.config.engine_reconcile.min(s.config.github.poll))
-            .await
-        {
+        let unhealthy_every = s.config.engine_reconcile.min(s.config.github.poll);
+        if let Err(e) = service.tick(unhealthy_every).await {
             eprintln!("axl: config sync: {}: {e}", e.class());
+        }
+        // Each project's own `.axle/config.toml`: a queued push, else the hourly re-read.
+        if let Err(e) = service.tick_projects(unhealthy_every).await {
+            eprintln!("axl: config sync: projects: {}: {e}", e.class());
         }
         Ok(())
     }

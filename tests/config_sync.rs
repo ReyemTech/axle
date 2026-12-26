@@ -5,13 +5,14 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use axle::clock::TestClock;
+use axle::clock::{Clock, TestClock};
 use axle::delivery::engine::github::{GithubForge, GithubForgeOptions};
 use axle::delivery::github::credentials::StaticToken;
-use axle::service::config_sync::ConfigSyncService;
+use axle::domain::ProjectId;
+use axle::service::config_sync::{ConfigSyncService, SyncOutcome, queue_project_pushes};
 use axle::service::settings;
 use axle::settings::Source;
-use axle::store::{ConfigBindingWrite, Store, StuckEffectsQuery};
+use axle::store::{ConfigBindingWrite, ProjectConfigSyncFinish, Store, StuckEffectsQuery};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -806,5 +807,488 @@ store_matrix!(
         assert_eq!(to[0]["rev"], sha('a'));
         // The same head again is a no-op.
         assert_eq!(svc.sync().await.unwrap().outcome, "unchanged");
+    }
+);
+
+// ---- a project's own `.axle/config.toml` ----
+
+/// Makes `commit` the head, holding `.axle/config.toml` when `toml` is given.
+fn push_repo_file(repo: &Shared, commit: &str, toml: Option<&str>) {
+    let mut r = repo.lock().unwrap();
+    r.head = commit.to_string();
+    if let Some(toml) = toml {
+        r.files
+            .insert((commit.into(), ".axle/config.toml".into()), toml.into());
+    }
+}
+
+/// A project on `github.com/acme/web`, a stub repo and the service, at [`NOW`].
+async fn project_setup(
+    store: &Arc<dyn Store>,
+) -> (ProjectId, Shared, Arc<TestClock>, ConfigSyncService) {
+    let p = store
+        .upsert_project("github.com/acme/web", "web", NOW)
+        .await
+        .unwrap()
+        .id;
+    let repo: Shared = Arc::default();
+    let clock = Arc::new(TestClock::new(NOW));
+    let svc = service_with_clock(store.clone(), repo.clone(), clock.clone()).await;
+    (p, repo, clock, svc)
+}
+
+async fn project_value(store: &dyn Store, p: ProjectId, key: &str) -> (Value, Source) {
+    let e = settings::effective(store, Some(p)).await.unwrap();
+    let e = e.get(key).unwrap();
+    (e.value.clone(), e.source)
+}
+
+/// The outcome of the one project sync a pass ran (`None`: none was due).
+async fn tick_one(svc: &ConfigSyncService) -> Option<SyncOutcome> {
+    let mut out = svc.tick_projects(EVERY).await.unwrap();
+    assert!(out.len() <= 1, "{out:?}");
+    out.pop().map(|(_, o)| o)
+}
+
+const STALL: &str = "work.stall_minutes";
+/// A `stale_before` no read is older than: rows come due only at their `next_attempt_at`.
+const FAR: time::OffsetDateTime = datetime!(2000-01-01 0:00 UTC);
+
+fn stall(minutes: u32) -> String {
+    format!("version = 1\n[settings]\nwork.stall_minutes = {minutes}\n")
+}
+
+store_matrix!(a_project_file_is_read_on_push_and_hourly, |store: Arc<
+    dyn Store,
+>| async move {
+    let (p, repo, clock, svc) = project_setup(&store).await;
+    push_repo_file(&repo, &sha('a'), Some(&stall(30)));
+    // The first pass reads every project once.
+    let out = tick_one(&svc).await.unwrap();
+    assert_eq!(
+        (out.outcome, out.commit.as_str()),
+        ("applied", sha('a').as_str())
+    );
+    assert_eq!(
+        project_value(&*store, p, STALL).await,
+        (json!(30), Source::RepoFile)
+    );
+    // A new head is not read before a push or the next hourly read.
+    push_repo_file(&repo, &sha('b'), Some(&stall(40)));
+    clock.advance(Duration::minutes(1));
+    assert_eq!(tick_one(&svc).await, None);
+    // A push to another repo queues nothing; one to the project's repo is read at once.
+    let now = clock.now();
+    assert!(
+        !queue_project_pushes(&*store, "acme/other", &sha('b'), now)
+            .await
+            .unwrap()
+    );
+    assert!(
+        queue_project_pushes(&*store, "Acme/Web", &sha('b'), now)
+            .await
+            .unwrap()
+    );
+    assert_eq!(tick_one(&svc).await.unwrap().outcome, "applied");
+    assert_eq!(project_value(&*store, p, STALL).await.0, json!(40));
+    assert_eq!(tick_one(&svc).await, None);
+    // The periodic re-read (hourly; `EVERY` here, as no webhook is healthy) picks up a
+    // head no push announced.
+    push_repo_file(&repo, &sha('c'), Some(&stall(50)));
+    clock.advance(Duration::minutes(2));
+    assert_eq!(tick_one(&svc).await, None);
+    clock.advance(EVERY.try_into().unwrap());
+    assert_eq!(tick_one(&svc).await.unwrap().outcome, "applied");
+    assert_eq!(project_value(&*store, p, STALL).await.0, json!(50));
+    // Unchanged on the next hourly read.
+    clock.advance(EVERY.try_into().unwrap());
+    assert_eq!(tick_one(&svc).await.unwrap().outcome, "unchanged");
+});
+
+store_matrix!(
+    a_missing_project_file_clears_and_a_bad_one_keeps_the_last_good,
+    |store: Arc<dyn Store>| async move {
+        let (p, repo, clock, svc) = project_setup(&store).await;
+        // A project that never had a file stores nothing.
+        push_repo_file(&repo, &sha('a'), None);
+        assert_eq!(tick_one(&svc).await.unwrap().outcome, "unchanged");
+        assert!(store.live_config_snapshots().await.unwrap().is_empty());
+        push_repo_file(&repo, &sha('b'), Some(&stall(30)));
+        queue_project_pushes(&*store, "acme/web", &sha('b'), clock.now())
+            .await
+            .unwrap();
+        assert_eq!(tick_one(&svc).await.unwrap().outcome, "applied");
+        // A file that does not parse is refused whole: the last good one stays, and the
+        // refusal is what the Settings page shows.
+        push_repo_file(&repo, &sha('c'), Some("version = 1\n[settings\n"));
+        queue_project_pushes(&*store, "acme/web", &sha('c'), clock.now())
+            .await
+            .unwrap();
+        let out = tick_one(&svc).await.unwrap();
+        assert_eq!(out.outcome, "refused", "{out:?}");
+        assert!(!out.errors.is_empty());
+        assert_eq!(
+            project_value(&*store, p, STALL).await,
+            (json!(30), Source::RepoFile)
+        );
+        let refused = store.refused_config_snapshots().await.unwrap();
+        assert!(
+            refused
+                .iter()
+                .any(|s| s.project_id == Some(p.as_uuid()) && s.commit_sha == sha('c'))
+        );
+        // The file removed: its values clear.
+        push_repo_file(&repo, &sha('d'), None);
+        queue_project_pushes(&*store, "acme/web", &sha('d'), clock.now())
+            .await
+            .unwrap();
+        assert_eq!(tick_one(&svc).await.unwrap().outcome, "applied");
+        assert_eq!(project_value(&*store, p, STALL).await.1, Source::Default);
+        assert!(
+            store
+                .refused_config_snapshots()
+                .await
+                .unwrap()
+                .iter()
+                .all(|s| s.project_id != Some(p.as_uuid()))
+        );
+        // Still missing: a no-op.
+        clock.advance(EVERY.try_into().unwrap());
+        assert_eq!(tick_one(&svc).await.unwrap().outcome, "unchanged");
+    }
+);
+
+store_matrix!(
+    the_workspace_lock_beats_a_synced_project_file,
+    |store: Arc<dyn Store>| async move {
+        let (p, repo, _clock, svc) = project_setup(&store).await;
+        let ws =
+            "version = 1\nlock = [\"work.stall_minutes\"]\n[settings]\nwork.stall_minutes = 10\n";
+        axle::service::config_files::apply(
+            &*store,
+            NOW,
+            &axle::service::config_files::FetchedFile {
+                project: None,
+                commit: "w1",
+                blob_sha: "w1",
+                text: ws,
+                trusted: true,
+                fence: None,
+            },
+        )
+        .await
+        .unwrap();
+        push_repo_file(&repo, &sha('a'), Some(&stall(30)));
+        assert_eq!(tick_one(&svc).await.unwrap().outcome, "applied");
+        assert_eq!(
+            project_value(&*store, p, STALL).await,
+            (json!(10), Source::WorkspaceRepo)
+        );
+    }
+);
+
+store_matrix!(
+    a_project_file_sources_apply_to_that_project_only,
+    |store: Arc<dyn Store>| async move {
+        let (p, repo, clock, svc) = project_setup(&store).await;
+        let source = |extra: &str| {
+            format!(
+                "version = 1\n[[sources]]\nrepo = \"acme/skills\"\nrev = \"{}\"\n{extra}",
+                sha('9')
+            )
+        };
+        // Naming other projects is refused whole.
+        push_repo_file(&repo, &sha('a'), Some(&source("applies_to = \"all\"\n")));
+        let out = tick_one(&svc).await.unwrap();
+        assert_eq!(out.outcome, "refused", "{out:?}");
+        assert!(store.open_pending_changes().await.unwrap().is_empty());
+        // Without it, the source waits for the owner and applies to this project alone.
+        push_repo_file(&repo, &sha('b'), Some(&source("")));
+        queue_project_pushes(&*store, "acme/web", &sha('b'), clock.now())
+            .await
+            .unwrap();
+        let out = tick_one(&svc).await.unwrap();
+        assert_eq!((out.outcome, out.pending), ("applied", 1), "{out:?}");
+        let changes = store.open_pending_changes().await.unwrap();
+        let c = changes.iter().find(|c| c.kind == "sources").unwrap();
+        assert_eq!(c.subject, format!("{p}/sources"));
+        let to = c.to_value.as_ref().unwrap();
+        assert_eq!(to[0]["repo"], "acme/skills");
+        assert_eq!(to[0]["applies_to"], json!([p.to_string()]));
+    }
+);
+
+store_matrix!(
+    a_project_sync_row_queues_retries_and_fences,
+    |store: Arc<dyn Store>| async move {
+        let p = store
+            .upsert_project("github.com/acme/web", "web", NOW)
+            .await
+            .unwrap()
+            .id;
+        let until = NOW + Duration::minutes(2);
+        let claimed = store
+            .claim_project_config_syncs(&[p], 10, FAR, until, NOW)
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 1);
+        let row = &claimed[0];
+        assert_eq!(row.effect_key, p.as_uuid().to_string());
+        // Held: not claimed twice.
+        assert!(
+            store
+                .claim_project_config_syncs(&[p], 10, FAR, until, NOW)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // A push during the sync is read right after it.
+        store
+            .queue_project_config_sync(p, &sha('b'), NOW)
+            .await
+            .unwrap();
+        let finish = |row: &axle::store::QueuedEffect, failed, next| ProjectConfigSyncFinish {
+            id: row.id,
+            token: row.lease_token.unwrap(),
+            seen: row.payload_ref.clone(),
+            failed,
+            next,
+            now: NOW,
+        };
+        let hour = NOW + Duration::hours(1);
+        assert!(
+            store
+                .finish_project_config_sync(&finish(row, false, hour))
+                .await
+                .unwrap()
+        );
+        let again = store
+            .claim_project_config_syncs(&[p], 10, FAR, until, NOW)
+            .await
+            .unwrap();
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].payload_ref, sha('b'));
+        // A lost lease writes nothing: neither the finish nor the snapshot it fences.
+        let stale = row.lease_token.unwrap().to_string();
+        let write = axle::service::config_files::apply(
+            &*store,
+            NOW,
+            &axle::service::config_files::FetchedFile {
+                project: Some(p),
+                commit: "r1",
+                blob_sha: "r1",
+                text: "version = 1\n",
+                trusted: false,
+                fence: Some(&stale),
+            },
+        )
+        .await;
+        assert!(
+            matches!(
+                write,
+                Err(axle::store::StoreError::NotFound(axle::store::LEASE_LOST))
+            ),
+            "{write:?}"
+        );
+        assert!(store.live_config_snapshots().await.unwrap().is_empty());
+        assert!(
+            !store
+                .finish_project_config_sync(&finish(row, false, hour))
+                .await
+                .unwrap()
+        );
+        // A failure retries at `next`; a success waits for the hourly read.
+        assert!(
+            store
+                .finish_project_config_sync(&finish(&again[0], true, NOW + Duration::minutes(5)))
+                .await
+                .unwrap()
+        );
+        let at = NOW + Duration::minutes(5);
+        let retry = store
+            .claim_project_config_syncs(&[p], 10, FAR, at + Duration::minutes(2), at)
+            .await
+            .unwrap();
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].payload_ref, "");
+        let mut ok = finish(&retry[0], false, hour);
+        ok.now = at;
+        assert!(store.finish_project_config_sync(&ok).await.unwrap());
+        assert!(
+            store
+                .claim_project_config_syncs(&[p], 10, FAR, hour, hour - Duration::seconds(1))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .claim_project_config_syncs(&[p], 10, FAR, hour + Duration::minutes(2), hour)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+);
+
+store_matrix!(
+    a_shorter_interval_makes_a_scheduled_project_sync_due,
+    |store: Arc<dyn Store>| async move {
+        let p = store
+            .upsert_project("github.com/acme/web", "web", NOW)
+            .await
+            .unwrap()
+            .id;
+        let claim = |stale_before, now: time::OffsetDateTime| {
+            let store = store.clone();
+            async move {
+                store
+                    .claim_project_config_syncs(
+                        &[p],
+                        10,
+                        stale_before,
+                        now + Duration::minutes(2),
+                        now,
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let row = claim(FAR, NOW).await.pop().unwrap();
+        // Read while webhooks were healthy: next read in an hour.
+        let finish = |row: &axle::store::QueuedEffect, failed, now: time::OffsetDateTime| {
+            ProjectConfigSyncFinish {
+                id: row.id,
+                token: row.lease_token.unwrap(),
+                seen: row.payload_ref.clone(),
+                failed,
+                next: now + Duration::hours(1),
+                now,
+            }
+        };
+        assert!(
+            store
+                .finish_project_config_sync(&finish(&row, false, NOW))
+                .await
+                .unwrap()
+        );
+        // Webhooks turn unhealthy (a 5-minute interval): due once the last read is that old.
+        let later = NOW + Duration::minutes(4);
+        assert!(claim(later - Duration::minutes(5), later).await.is_empty());
+        let later = NOW + Duration::minutes(6);
+        let row = claim(later - Duration::minutes(5), later)
+            .await
+            .pop()
+            .unwrap();
+        // A failed read waits for its backoff, however stale.
+        assert!(
+            store
+                .finish_project_config_sync(&finish(&row, true, later))
+                .await
+                .unwrap()
+        );
+        let much_later = later + Duration::minutes(30);
+        assert!(
+            claim(much_later, later + Duration::minutes(1))
+                .await
+                .is_empty()
+        );
+    }
+);
+
+store_matrix!(
+    an_oversized_project_file_is_refused_not_retried,
+    |store: Arc<dyn Store>| async move {
+        let (p, repo, clock, svc) = project_setup(&store).await;
+        let big = format!("version = 1\n# {}\n", "x".repeat(130 * 1024));
+        push_repo_file(&repo, &sha('a'), Some(&big));
+        for _ in 0..12 {
+            let out = tick_one(&svc).await.unwrap();
+            assert_eq!(out.outcome, "refused", "{out:?}");
+            assert!(out.errors[0].contains(".axle/config.toml"), "{out:?}");
+            clock.advance(EVERY.try_into().unwrap());
+        }
+        let refused = store.refused_config_snapshots().await.unwrap();
+        assert!(refused.iter().any(|s| s.project_id == Some(p.as_uuid())));
+        let stuck = store
+            .list_stuck_effects(StuckEffectsQuery {
+                now: clock.now(),
+                limit: 50,
+            })
+            .await
+            .unwrap();
+        assert!(stuck.iter().all(|e| e.state != "dead"), "{stuck:?}");
+        // A fixed file applies.
+        push_repo_file(&repo, &sha('b'), Some(&stall(30)));
+        queue_project_pushes(&*store, "acme/web", &sha('b'), clock.now())
+            .await
+            .unwrap();
+        assert_eq!(tick_one(&svc).await.unwrap().outcome, "applied");
+        assert_eq!(
+            project_value(&*store, p, STALL).await,
+            (json!(30), Source::RepoFile)
+        );
+    }
+);
+
+store_matrix!(
+    an_early_claimed_project_sync_is_reclaimable_after_its_lease,
+    |store: Arc<dyn Store>| async move {
+        let p = store
+            .upsert_project("github.com/acme/web", "web", NOW)
+            .await
+            .unwrap()
+            .id;
+        let lease = Duration::minutes(2);
+        let row = store
+            .claim_project_config_syncs(&[p], 10, FAR, NOW + lease, NOW)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let hour = NOW + Duration::hours(1);
+        assert!(
+            store
+                .finish_project_config_sync(&ProjectConfigSyncFinish {
+                    id: row.id,
+                    token: row.lease_token.unwrap(),
+                    seen: row.payload_ref.clone(),
+                    failed: false,
+                    next: hour,
+                    now: NOW,
+                })
+                .await
+                .unwrap()
+        );
+        // Claimed early (stale under a shorter interval), then the sync dies without a finish.
+        let early = NOW + Duration::minutes(6);
+        let stale = early - Duration::minutes(5);
+        assert_eq!(
+            store
+                .claim_project_config_syncs(&[p], 10, stale, early + lease, early)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        let held = early + Duration::minutes(1);
+        assert!(
+            store
+                .claim_project_config_syncs(&[p], 10, FAR, held + lease, held)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Right after the lease expires it is claimable again, long before the hour.
+        let expired = early + lease;
+        assert_eq!(
+            store
+                .claim_project_config_syncs(&[p], 10, FAR, expired + lease, expired)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
     }
 );
