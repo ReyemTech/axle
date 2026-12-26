@@ -672,7 +672,24 @@ pub(super) async fn put_fleet_credential(
     State(state): State<AppState>,
     Form(mut form): Form<FleetCredentialForm>,
 ) -> UiResult<Response> {
-    let (secret_name, secret) = match form.provider.as_str() {
+    let credential_id = form.credential_id.as_deref().filter(|id| !id.is_empty());
+    let service = crate::http::fleet::service(&state);
+    let provider = if let Some(id) = credential_id {
+        service
+            .credential_listing()
+            .await
+            .map_err(|_| UiError::Conflict("Could not load this Fleet credential.".into()))?
+            .credentials
+            .into_iter()
+            .find(|credential| credential.id == id)
+            .map(|credential| credential.provider)
+            .ok_or_else(|| {
+                UiError::Conflict("That Fleet credential is no longer available.".into())
+            })?
+    } else {
+        form.provider.clone()
+    };
+    let (secret_name, secret) = match provider.as_str() {
         "amazon-bedrock" => ("bearer_token", std::mem::take(&mut form.bearer_token)),
         "google-vertex" => (
             "service_account_json",
@@ -684,7 +701,7 @@ pub(super) async fn put_fleet_credential(
         secret_name.into(),
         Value::String(secret),
     )]));
-    let config = match form.provider.as_str() {
+    let config = match provider.as_str() {
         "amazon-bedrock" => serde_json::json!({ "region": form.region }),
         "azure" => serde_json::json!({ "resource": form.resource }),
         "google-vertex" => {
@@ -692,14 +709,8 @@ pub(super) async fn put_fleet_credential(
         }
         _ => serde_json::json!({}),
     };
-    crate::http::fleet::service(&state)
-        .put_api_key(
-            form.credential_id.as_deref().filter(|id| !id.is_empty()),
-            &form.provider,
-            secrets,
-            config,
-            state.clock.now(),
-        )
+    service
+        .put_api_key(credential_id, &provider, secrets, config, state.clock.now())
         .await
         .map_err(|_| UiError::Conflict("Could not save this Fleet credential.".into()))?;
     Ok(see_other("/ui/fleet#fleet-credentials"))

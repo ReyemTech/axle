@@ -170,6 +170,48 @@ async fn fleet_credential_form_saves_bedrock_azure_and_vertex_with_bindings() {
     assert!(text.contains("Amazon Bedrock → Claude Code"), "{text}");
     assert!(text.contains("Azure Foundry → Claude Code"), "{text}");
     assert!(text.contains("Google Vertex AI → Claude Code"), "{text}");
+
+    let azure_id = app
+        .state
+        .store
+        .fleet_credentials()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|credential| credential.provider == "azure")
+        .unwrap()
+        .id;
+    let rotated = app
+        .post_form(
+            "/ui/fleet/credentials",
+            Some(&cookie),
+            &form(
+                &csrf,
+                &[
+                    ("credential_id", &azure_id),
+                    ("provider", "anthropic"),
+                    ("api_key", "replacement-foundry-key"),
+                    ("resource", "my-resource-v2"),
+                ],
+            ),
+        )
+        .await;
+    assert_eq!(rotated.status, StatusCode::SEE_OTHER, "{}", rotated.body);
+    let azure = app
+        .state
+        .store
+        .fleet_credentials()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|credential| credential.id == azure_id)
+        .unwrap();
+    assert_eq!(azure.provider, "azure");
+    assert_eq!(azure.config_version, 2);
+    assert_eq!(
+        azure.config,
+        serde_json::json!({ "resource": "my-resource-v2" })
+    );
 }
 
 #[tokio::test]
