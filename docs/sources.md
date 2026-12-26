@@ -195,7 +195,9 @@ machine-wide, the project's sessions are asked once: **Switch off here** / Leave
 
 The agent records `switched_off` or `left_on` with [`plugin_answer`](mcp-tools.md#plugin_answer);
 either is kept per machine, harness, project and plugin, so the question is not asked again
-(**Ask again** on the Agent context page clears it).
+(**Ask again** on the Agent context page clears it). It shares the row an install or update answer for the
+same machine, project and plugin uses, so a project that turns the source back on and off
+again may be asked again.
 
 ## Sources from config files
 

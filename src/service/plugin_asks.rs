@@ -632,11 +632,13 @@ fn switch_off(
 ) {
     let at = Some(project.id.as_uuid());
     let mut seen = Vec::new();
-    for row in installs.iter().filter(|r| {
-        r.installed && r.project_id.is_none() && r.repo.eq_ignore_ascii_case(repo)
-    }) {
+    for row in installs
+        .iter()
+        .filter(|r| r.installed && r.project_id.is_none() && r.repo.eq_ignore_ascii_case(repo))
+    {
         let (name, market) = row.plugin.split_once('@').unwrap_or((&row.plugin, ""));
-        if seen.contains(&name) {
+        // A name that could carry text other than a name never reaches the session.
+        if seen.contains(&name) || !valid_name(name) {
             continue;
         }
         seen.push(name);
@@ -735,7 +737,11 @@ fn ask(
                  repository on this machine, including ones Axle does not know. {pin}"
             ),
             options: vec!["Install on this machine (all projects)", "Not now", "Never"],
-            scope: if project.is_some() { "project" } else { "machine" },
+            scope: if project.is_some() {
+                "project"
+            } else {
+                "machine"
+            },
             kind: "install",
             installed: None,
             version: None,
@@ -1012,7 +1018,14 @@ mod tests {
         }
         assert_eq!(codex_command("t", "m", "a/b", "main"), None);
         // An OpenCode install is never unpinned or built from a path, URL or range.
-        for bad in ["@acme/js", "js@^1.2", "js@latest", "./x@1.0.0", "git+https://x@1.0.0", "js@"] {
+        for bad in [
+            "@acme/js",
+            "js@^1.2",
+            "js@latest",
+            "./x@1.0.0",
+            "git+https://x@1.0.0",
+            "js@",
+        ] {
             assert_eq!(opencode_command(bad), None, "{bad:?}");
         }
     }

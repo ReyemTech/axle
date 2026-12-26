@@ -81,6 +81,10 @@ pub fn valid_version(version: &str) -> bool {
 /// An npm package spec (`pkg`, `pkg@1.2.3`, `@scope/pkg@1.2.3`) as its package and version;
 /// `None` for anything else (a path, a URL, a git spec).
 pub fn split_package(spec: &str) -> Option<(&str, Option<&str>)> {
+    // Byte slicing below needs ASCII; a package name is ASCII anyway.
+    if !spec.is_ascii() {
+        return None;
+    }
     let (package, version) = match spec[1.min(spec.len())..].rfind('@') {
         Some(i) => (&spec[..i + 1], Some(&spec[i + 2..])),
         None => (spec, None),
@@ -101,7 +105,19 @@ mod tests {
             split_package("@s/pkg@1.0.0-beta"),
             Some(("@s/pkg", Some("1.0.0-beta")))
         );
-        for bad in ["", "@", "./x", "file:../x", "git+https://x/y", "Pkg", "a b", "@s", "x;id"] {
+        for bad in [
+            "",
+            "@",
+            "./x",
+            "file:../x",
+            "git+https://x/y",
+            "Pkg",
+            "a b",
+            "@s",
+            "x;id",
+            "é",
+            "ñx@1.0.0",
+        ] {
             assert_eq!(split_package(bad), None, "{bad:?}");
         }
         assert!(valid_version("1.2.3") && valid_version("0.1.0-rc.1+b2"));

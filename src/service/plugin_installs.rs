@@ -89,6 +89,9 @@ pub async fn record(
                     .as_str()
                     .and_then(crate::shared::plugin_installs::split_package)
                     .map(|(package, _)| package);
+                if !crate::shared::plugin_installs::valid_name(name) {
+                    continue;
+                }
                 if let Some(p) = installed
                     .iter()
                     .find(|p| want.is_some() && p.package.as_deref() == want)

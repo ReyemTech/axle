@@ -69,7 +69,9 @@ pub fn github_repo(source: &str) -> Option<String> {
     let rest = source
         .strip_prefix("https://github.com/")
         .or_else(|| source.strip_prefix("git@github.com:"))
-        .or_else(|| (!source.contains(':') && !source.starts_with(['/', '.', '~'])).then_some(source))?;
+        .or_else(|| {
+            (!source.contains(':') && !source.starts_with(['/', '.', '~'])).then_some(source)
+        })?;
     let rest = rest.split(['@', '#']).next()?;
     let rest = rest.trim_end_matches('/');
     let rest = rest.strip_suffix(".git").unwrap_or(rest);
@@ -85,7 +87,11 @@ pub fn parse_codex(json: &[u8]) -> Option<Vec<InstalledPlugin>> {
         .get("installed")?
         .as_array()?
         .iter()
-        .filter(|p| p.get("installed").and_then(Value::as_bool) != Some(false))
+        // A plugin installed but switched off machine-wide does not count as installed.
+        .filter(|p| {
+            p.get("installed").and_then(Value::as_bool) != Some(false)
+                && p.get("enabled").and_then(Value::as_bool) != Some(false)
+        })
         .filter_map(|p| {
             let source = p.get("marketplaceSource");
             let repo = source
@@ -187,7 +193,8 @@ mod tests {
              "marketplaceSource":{"sourceType":"git","source":"https://github.com/Acme/tail.git"}},
             {"pluginId":"pdf@bundled","name":"pdf","version":"26.1","installed":true,
              "marketplaceSource":{"sourceType":"local","source":"/Users/x/.codex/bundled"}},
-            {"pluginId":"gone@tail","installed":false}],"available":[]}"#;
+            {"pluginId":"gone@tail","installed":false},
+            {"pluginId":"off@tail","installed":true,"enabled":false}],"available":[]}"#;
         let got = parse_codex(json).unwrap();
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].plugin, "tail@tail");

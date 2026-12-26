@@ -6779,7 +6779,10 @@ store_matrix!(
 
         let me = ok(&codex, "whoami", json!({})).await;
         let asks = me["plugin_asks"]["asks"].as_array().unwrap().clone();
-        let commands: Vec<&str> = asks.iter().map(|a| a["command"].as_str().unwrap()).collect();
+        let commands: Vec<&str> = asks
+            .iter()
+            .map(|a| a["command"].as_str().unwrap())
+            .collect();
         assert_eq!(
             commands,
             [
@@ -6793,7 +6796,10 @@ store_matrix!(
                 ),
             ]
         );
-        assert_eq!(asks[0]["options"][0], "Install on this machine (all projects)");
+        assert_eq!(
+            asks[0]["options"][0],
+            "Install on this machine (all projects)"
+        );
 
         // OpenCode: only the plugin whose entry names a package.
         let me = ok(&opencode, "whoami", json!({})).await;
@@ -6817,15 +6823,17 @@ store_matrix!(
             auto_update: None,
             package: Some("@acme/js".into()),
         };
-        server.store.delete_plugin_answer(&axle::store::PluginAnswerKey {
-            host: "mac".into(),
-            harness: "opencode".into(),
-            project_id: None,
-            repo: "acme/market".into(),
-            plugin: "js".into(),
-        })
-        .await
-        .unwrap();
+        server
+            .store
+            .delete_plugin_answer(&axle::store::PluginAnswerKey {
+                host: "mac".into(),
+                harness: "opencode".into(),
+                project_id: None,
+                repo: "acme/market".into(),
+                plugin: "js".into(),
+            })
+            .await
+            .unwrap();
         axle::service::plugin_installs::record(
             &*server.store,
             "mac",
@@ -6864,9 +6872,19 @@ store_matrix!(
         let codex = server.agent("mac", "codex").await;
         let opencode = server.agent("mac", "opencode").await;
         ok(&claude, "whoami", json!({})).await;
-        let project = server.store.get_project_by_key(PROJECT).await.unwrap().unwrap();
+        let project = server
+            .store
+            .get_project_by_key(PROJECT)
+            .await
+            .unwrap()
+            .unwrap();
         let tool = |harness: &str| axle::service::plugin_installs::InstalledPlugin {
-            plugin: if harness == "opencode" { "@acme/tool" } else { "tool@market" }.into(),
+            plugin: if harness == "opencode" {
+                "@acme/tool"
+            } else {
+                "tool@market"
+            }
+            .into(),
             marketplace_repo: (harness != "opencode").then(|| "acme/market".into()),
             scope: "user".into(),
             version: Some("1.0.0".into()),
@@ -6923,7 +6941,11 @@ store_matrix!(
         let me = ok(&claude, "whoami", json!({})).await;
         let ask = me["plugin_asks"]["asks"][0].clone();
         assert_eq!(
-            (ask["kind"].as_str(), ask["id"].as_str(), ask["command"].as_str()),
+            (
+                ask["kind"].as_str(),
+                ask["id"].as_str(),
+                ask["command"].as_str()
+            ),
             (
                 Some("switch_off"),
                 Some("tool@acme/market"),
@@ -6932,14 +6954,20 @@ store_matrix!(
         );
         assert_eq!(ask["options"], json!(["Switch off here", "Leave on"]));
         let instructions = me["context"]["instructions"].as_str().unwrap();
-        assert!(instructions.contains("1. Switch off here 2. Leave on"), "{instructions}");
+        assert!(
+            instructions.contains("1. Switch off here 2. Leave on"),
+            "{instructions}"
+        );
         let (is_error, text) = call(
             &claude,
             "plugin_answer",
             json!({"id": "tool@acme/market", "answer": "never"}),
         )
         .await;
-        assert!(is_error && text.contains("another kind of question"), "{text}");
+        assert!(
+            is_error && text.contains("another kind of question"),
+            "{text}"
+        );
         let got = ok(
             &claude,
             "plugin_answer",
@@ -6951,7 +6979,11 @@ store_matrix!(
         let again = server.agent("mac", "claude-code").await;
         let me = ok(&again, "whoami", json!({})).await;
         assert_eq!(me["plugin_asks"]["asks"], json!([]));
-        let answers = server.store.plugin_answers("mac", "claude-code").await.unwrap();
+        let answers = server
+            .store
+            .plugin_answers("mac", "claude-code")
+            .await
+            .unwrap();
         assert_eq!(
             (answers[0].answer.as_str(), answers[0].project_id),
             ("switched_off", Some(project.id.as_uuid()))

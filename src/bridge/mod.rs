@@ -1222,7 +1222,12 @@ impl Bridge {
                     .config
                     .home
                     .as_deref()
-                    .and_then(crate::hook::plugins::read_opencode)
+                    // A panic on an odd config entry must not end the presence loop.
+                    .and_then(|home| {
+                        std::panic::catch_unwind(|| crate::hook::plugins::read_opencode(home))
+                            .ok()
+                            .flatten()
+                    })
                 {
                     let body = json!({ "session_id": process, "plugins": plugins });
                     let _ = self.post(&http, "plugin-installs", body).await;
