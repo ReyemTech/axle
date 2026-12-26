@@ -528,13 +528,16 @@ async fn install_plugin(
     Ok(PathBuf::from(dir))
 }
 
+/// The environment pairs to set and the variable names to remove for a run's credential.
+type CredentialEnv = (Vec<(String, String)>, Vec<String>);
+
 /// Validates, masks and materializes the one-run provider credential. The server can name
 /// only a filename under this run's private config directory, never an absolute path.
 fn prepare_provider_credential(
     credential: &wire::RunCredential,
     dirs: &RunDirs,
     masks: &Masks,
-) -> Result<(Vec<(String, String)>, Vec<String>), String> {
+) -> Result<CredentialEnv, String> {
     let allowed = [
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
