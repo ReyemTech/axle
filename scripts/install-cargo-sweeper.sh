@@ -21,6 +21,18 @@ xml_escape() {
   printf '%s' "$value"
 }
 
+# --volume-sweep: only refresh the scripts a hand-made volume sweep job runs
+# (~/.local/bin/axl-disk-sweep.sh and axl-sweep-target.sh) from this checkout. It leaves
+# Cargo config, launchd/systemd units and schedules alone.
+if [ "${1:-}" = --volume-sweep ]; then
+  bin_dir="$HOME/.local/bin"
+  install -d "$bin_dir"
+  install -m 0755 "$repo_root/scripts/sweep-target.sh" "$bin_dir/axl-sweep-target.sh"
+  install -m 0755 "$repo_root/scripts/sweep-volume.sh" "$bin_dir/axl-disk-sweep.sh"
+  echo "Installed $bin_dir/axl-disk-sweep.sh and $bin_dir/axl-sweep-target.sh. Preview: $bin_dir/axl-disk-sweep.sh --dry-run"
+  exit 0
+fi
+
 case "$(uname -s)" in
   Darwin)
     platform=launchd
