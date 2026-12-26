@@ -122,7 +122,8 @@ project is given.
 - **Skills.** For Claude Code each served skill is written as files under
   `<work_root>/<run>/axle/.claude/skills/<name>/` (its `SKILL.md` and other files, each
   framed as its source's words, as `skill_get` serves them), and that folder is added with
-  `--add-dir`. Codex loads skills with the axle `skill_get` tool. A source whose commit Axle
+  `--add-dir`. A skill whose name the MCP Skills extension refuses (it must be lowercase)
+  is left out of the folder; `skill_get` still serves it. Codex loads skills with the axle `skill_get` tool. A source whose commit Axle
   has not read yet is missing from the first run after a restart; `skill_get` serves it once
   the background read is done.
 - **Plugins.** For each workspace source the owner set to **Install on fleet runs**

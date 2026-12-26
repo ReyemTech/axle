@@ -395,8 +395,17 @@ fn write_skills(axle: &Path, skills: &[wire::BundleSkill]) -> std::io::Result<us
     let root = axle.join(".claude/skills");
     make_private_dir(axle)?;
     let mut n = 0;
-    for s in skills.iter().filter(|s| plain_part(&s.name)) {
+    let mut seen = std::collections::HashSet::new();
+    // The server sends each name once; a repeat never overwrites the first.
+    for s in skills
+        .iter()
+        .filter(|s| plain_part(&s.name) && seen.insert(s.name.as_str()))
+    {
         let dir = root.join(&s.name);
+        // Only a skill with its SKILL.md counts; the rest are skipped.
+        if !s.files.iter().any(|(p, _)| p == "SKILL.md") {
+            continue;
+        }
         for (path, text) in &s.files {
             if !path.split('/').all(plain_part) {
                 continue;

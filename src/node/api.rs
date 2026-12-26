@@ -269,9 +269,8 @@ impl NodeApi {
             .await
         {
             Ok(res) => Self::json(res, "bundle").await.map(Some),
-            Err(ApiError::Failed(why)) if why.ends_with("HTTP 404)") || why == "HTTP 404" => {
-                Ok(None)
-            }
+            // Only a bare 404 (no route); a known run route answers with an `error` body.
+            Err(ApiError::Failed(why)) if why == "HTTP 404" => Ok(None),
             Err(e) => Err(e),
         }
     }
