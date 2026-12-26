@@ -102,8 +102,8 @@ pub(super) async fn resolve(
     let path = cache_path(home, info.project_key.as_deref());
     let cached = path.as_deref().and_then(read_cache);
     // This harness's last bridge saw it declare the MCP Skills extension.
-    let skills_mcp = session_file::skills_marker_path(home, &info.harness)
-        .is_some_and(|p| p.exists());
+    let skills_mcp =
+        session_file::skills_marker_path(home, &info.harness).is_some_and(|p| p.exists());
     match fetch(client, info, token, cached.as_ref(), skills_mcp).await {
         Ok(Some(c)) => {
             if let Some(path) = path.filter(|_| cached.as_ref() != Some(&c)) {

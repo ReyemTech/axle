@@ -1895,9 +1895,13 @@ impl Bridge {
         {
             return;
         }
-        let Some(path) = self.inner.config.home.as_deref().and_then(|h| {
-            session_file::skills_marker_path(h, &self.inner.config.harness)
-        }) else {
+        let Some(path) = self
+            .inner
+            .config
+            .home
+            .as_deref()
+            .and_then(|h| session_file::skills_marker_path(h, &self.inner.config.harness))
+        else {
             return;
         };
         if declared {
