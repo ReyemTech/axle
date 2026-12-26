@@ -112,6 +112,7 @@ impl Env {
             .await
             .unwrap();
         let node_token = TokenId::new();
+        let node_token_hash = format!("node-token-{}", uuid::Uuid::now_v7());
         self.store
             .consume_code(
                 &secret,
@@ -119,7 +120,7 @@ impl Env {
                 self.clock.now(),
                 &NewToken {
                     id: node_token,
-                    hash: "node-token-hash",
+                    hash: &node_token_hash,
                     purpose: EnrollmentPurpose::Node,
                 },
             )
@@ -162,7 +163,7 @@ impl Env {
                 &ClaimOffer {
                     harnesses: vec!["claude-code".into()],
                     token_id: TokenId::new(),
-                    token_hash: "run-token-hash".into(),
+                    token_hash: format!("run-token-{}", uuid::Uuid::now_v7()),
                     now: self.clock.now(),
                     max_running: None,
                     held_autonomy: Vec::new(),
