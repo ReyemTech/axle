@@ -175,6 +175,41 @@
   {% endcall %}
   {% endif %}
 {% endcall %}
+{% call layout::settings_section("context-plugins", "Plugin installs", plugins.len()) %}
+  <p>Plugins from expected sources on each machine, as its SessionStart hook last reported them, with the answer its user gave to Axle's install or update question. {% if project_id.is_some() %}Showing this project and machine-wide installs. <a href="/ui/settings/context?scope=user#context-plugins">Show all projects</a>{% else %}Showing all projects. Open a project's Agent context page to see only that project.{% endif %} Ask again forgets the answer, so the question comes back at that machine's next session start.</p>
+  {% if plugins.is_empty() %}
+  {% call ui::empty("No machine has reported a plugin from an expected source yet.") %}{% endcall %}
+  {% else %}
+  {% call layout::table("Plugin installs by machine", "", true) %}
+    <thead><tr><th scope="col">Machine</th><th scope="col">Plugin</th><th scope="col">Source</th><th scope="col">Project</th><th scope="col">Installed</th><th scope="col">Scope</th><th scope="col">Answer</th><th scope="col">Action</th></tr></thead>
+    <tbody>
+    {% for r in plugins %}
+      <tr>
+        <td>{{ r.host }} ({{ r.harness }})</td>
+        <td>{% if r.plugin.is_empty() %}Nothing from this source{% else %}<code>{{ r.plugin }}</code>{% endif %}</td>
+        <td>{{ r.repo }}</td>
+        <td>{{ r.project }}</td>
+        <td>{{ r.installed }}</td>
+        <td>{{ r.scope }}</td>
+        <td>{% if let Some(a) = r.answer %}{{ a }}{% else %}No answer{% endif %}</td>
+        <td>{% if r.answer.is_some() %}
+          <form method="post" action="/ui/settings/context/plugin-answers/clear">
+            {% call ui::csrf(csrf) %}{% endcall %}
+            <input type="hidden" name="host" value="{{ r.host }}">
+            <input type="hidden" name="harness" value="{{ r.harness }}">
+            <input type="hidden" name="repo" value="{{ r.repo }}">
+            <input type="hidden" name="plugin" value="{{ r.plugin }}">
+            <input type="hidden" name="project" value="{{ r.project_id }}">
+            <input type="hidden" name="scope" value="{{ scope }}">
+            <button type="submit">Ask again</button>
+          </form>
+        {% else %}None{% endif %}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  {% endcall %}
+  {% endif %}
+{% endcall %}
 {% call layout::settings_section("context-hook", "What a fresh SessionStart receives", 2) %}
   <p>The hook builder composes the compiled rules, instruction bundle, and configured opening prompt for both hook harnesses. This baseline leaves out session-specific handoffs, held tasks, notices, and mail, which may use more of the runtime budget. Runtime caps the serialized hook output at 8,000 bytes; the 10,000-character figure is a display reference.</p>
   <h3>Claude Code · additionalContext</h3>

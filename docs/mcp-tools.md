@@ -271,7 +271,7 @@ limit, `allowed` is false and `reason` names both. Give the reason in the PR bod
 skip the review.
 
 `context` is the [agent instructions](concepts.md#agent-context) for your project, whole:
-the owner's text, then the project's, then a `## Plugins to install` section with the
+the owner's text, then the project's, then a `## Plugins to install or update` section with the
 questions in `plugin_asks` (left out when it does not fit), then a `## Skills` list of the skills below (cut to
 the 8,192-byte cap with a pointer back here). Follow them with the Axle rules. `bundle_rev`
 names the text; the SessionStart hook shows the same rev, and cuts a long text to fit.
@@ -309,6 +309,13 @@ approved commit (`--marketplace '<owner/repo>#<commit>'`). Axle then checks the 
 commit at the next session start. Ask the user with your question tool;
 on the first option run `command` (a `project` install from the project's folder), tell the
 user to run `/reload-plugins`, and record the answer with [`plugin_answer`](#plugin_answer).
+Each entry's `kind` is `install`, or `update` for an installed plugin behind the approved
+version ([Updating installed plugins](sources.md#updating-installed-plugins)): then
+`installed` and `version` are the installed and approved versions (manifest version, else
+commit), `options` are Update / Not now / Skip this version, and `command` refreshes the
+marketplace and updates the plugin at its installed scope. `updating` lists approved updates
+the harness installs on its own (`id`, `plugin`, `repo`, `installed`, `version`): tell the
+user, ask nothing.
 `refused` names expected plugins Axle will not ask about, with `reason` (a marketplace entry
 fetched by a command, or a `headersHelper`). Only Claude Code sessions are asked, and only
 after the machine's SessionStart hook has reported its installed plugins.
@@ -394,13 +401,14 @@ request's `_meta`). `/mcp` keeps no session, so a client that only declared it i
 
 Records the user's answer to a plugin question, by its `id`, from [`whoami`](#whoami)'s `plugin_asks`
 (the SessionStart text carries the same questions). A question for all projects is answered
-for this machine and harness; a project question for this project only. A new answer
-replaces the earlier one.
+for this machine and harness; a project question for this project only; an update question
+for this machine and project. A new answer replaces the earlier one. An install question
+takes `installed`, `later` or `never`; an update question `updated`, `later` or `skip`.
 
 | Parameter | Type | Notes |
 |---|---|---|
 | `id` | string | Required. The question's `id`, `<plugin>@<owner/repo>`, as `plugin_asks` lists it. |
-| `answer` | string | Required. `installed` (the user said yes and the command ran), `later` (Not now: asked again after 7 days or at a newly approved commit) or `never`. |
+| `answer` | string | Required. Install: `installed` (the user said yes and the command ran), `later` (Not now: asked again after 7 days or at a newly approved commit) or `never`. Update: `updated` (the commands ran), `later` (Not now: asked again next session) or `skip` (Skip this version: asked again at a newer approved version). |
 
 ```json
 {
@@ -408,10 +416,13 @@ replaces the earlier one.
   "plugin": "impeccable",
   "repo": "pbakaus/impeccable",
   "answer": "later",
+  "kind": "install",
   "scope": "machine",
   "asked_again_after": "2027-01-01T12:00:00Z"
 }
 ```
+
+`asked_again_after` is `null` for `never`, `skip`, and `later` to an update (next session).
 
 `asked_again_after` is `null` for `never`. Error: `no plugin question with that id is open for
 this session` (it is not in `plugin_asks`).

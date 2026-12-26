@@ -52,6 +52,23 @@ struct Page {
     disabled_skills: Vec<String>,
     dropped: Vec<Dropped>,
     skill_errors: Vec<String>,
+    plugins: Vec<PluginRow>,
+}
+
+/// One machine's plugin from an expected source, with the answer it gave (Skills 18).
+struct PluginRow {
+    host: String,
+    harness: String,
+    repo: String,
+    /// The plugin's name; empty on the row that says nothing from the source is installed.
+    plugin: String,
+    project: String,
+    /// The project id the answer is stored for; empty for a machine-wide one.
+    project_id: String,
+    installed: String,
+    scope: String,
+    /// The answer in the question's words; `None`: not answered.
+    answer: Option<String>,
 }
 
 struct SourceRow {
@@ -324,6 +341,7 @@ pub async fn page(
         crate::hook::preview_session_start(&context, crate::hook::Harness::Codex, codex_prompt);
     let codex_system_message = codex_system_message.unwrap_or_default();
     let server_instructions = crate::mcp::INSTRUCTIONS;
+    let plugins = plugin_rows(&state, project.as_ref().map(|p| p.id.as_uuid()), &names).await?;
     let name = project
         .as_ref()
         .map(|p| p.display_name.clone())
@@ -352,9 +370,158 @@ pub async fn page(
         disabled_skills,
         dropped: served.dropped,
         skill_errors: served.errors,
+        plugins,
         scope,
     };
     html(&page)
+}
+
+/// Each machine's plugins from expected sources with their answers: every project's, or one
+/// project's and the machine-wide ones. A row per machine, harness, source, plugin and
+/// project; an answer for a project whose install is machine-wide shows that install.
+async fn plugin_rows(
+    state: &AppState,
+    only: Option<uuid::Uuid>,
+    names: &std::collections::HashMap<String, String>,
+) -> UiResult<Vec<PluginRow>> {
+    use crate::store::{PluginAnswer, PluginInstall};
+    type Key = (String, String, String, String, Option<uuid::Uuid>);
+    let installs = state.store.list_plugin_installs().await?;
+    let answers = state.store.list_plugin_answers().await?;
+    let key = |host: &str, harness: &str, repo: &str, plugin: &str, at| -> Key {
+        let name = plugin.split('@').next().unwrap_or_default();
+        (
+            host.into(),
+            harness.into(),
+            repo.to_ascii_lowercase(),
+            name.into(),
+            at,
+        )
+    };
+    let mut rows: std::collections::BTreeMap<Key, (Option<&PluginInstall>, Option<&PluginAnswer>)> =
+        Default::default();
+    for i in &installs {
+        rows.entry(key(&i.host, &i.harness, &i.repo, &i.plugin, i.project_id))
+            .or_default()
+            .0 = Some(i);
+    }
+    for a in &answers {
+        rows.entry(key(&a.host, &a.harness, &a.repo, &a.plugin, a.project_id))
+            .or_default()
+            .1 = Some(a);
+    }
+    let machine_wide = |k: &Key| {
+        let wide = (k.0.clone(), k.1.clone(), k.2.clone(), k.3.clone(), None);
+        rows.get(&wide).and_then(|r| r.0)
+    };
+    Ok(rows
+        .iter()
+        .filter(|(k, _)| only.is_none() || k.4.is_none() || k.4 == only)
+        .map(|(k, (install, answer))| {
+            let install = install.or_else(|| k.4.and(machine_wide(k)));
+            let installed = install.filter(|i| i.installed);
+            PluginRow {
+                host: k.0.clone(),
+                harness: k.1.clone(),
+                // The answer's spelling first: Ask again deletes by it.
+                repo: answer
+                    .map(|a| a.repo.clone())
+                    .or_else(|| install.map(|i| i.repo.clone()))
+                    .unwrap_or_default(),
+                plugin: k.3.clone(),
+                project: match k.4 {
+                    None => "All projects (machine-wide)".into(),
+                    Some(id) => names
+                        .get(&id.to_string())
+                        .cloned()
+                        .unwrap_or_else(|| id.to_string()),
+                },
+                project_id: k.4.map(|id| id.to_string()).unwrap_or_default(),
+                installed: match installed {
+                    None => "Not installed".into(),
+                    Some(i) => match (&i.version, &i.git_commit_sha) {
+                        (Some(v), Some(c)) => format!("{v}, commit {}", short(c)),
+                        (Some(v), None) => v.clone(),
+                        (None, Some(c)) => format!("Commit {}", short(c)),
+                        (None, None) => "Installed, version not reported".into(),
+                    },
+                },
+                scope: match installed {
+                    None => "None".into(),
+                    Some(i) => format!(
+                        "{}{}",
+                        i.install_scope.as_deref().unwrap_or("Not reported"),
+                        if i.auto_update == Some(true) {
+                            ", auto-update on"
+                        } else {
+                            ""
+                        }
+                    ),
+                },
+                answer: answer.map(|a| match a.answer.as_str() {
+                    "installed" => "Installed".to_string(),
+                    "later" => "Not now".into(),
+                    "never" => "Never".into(),
+                    "updated" => "Updated".into(),
+                    "skip" => format!(
+                        "Skip this version ({})",
+                        a.version
+                            .as_deref()
+                            .map_or("unknown", crate::service::plugin_asks::label)
+                    ),
+                    other => other.into(),
+                }),
+            }
+        })
+        .collect())
+}
+
+#[derive(Deserialize)]
+pub struct AskAgainForm {
+    pub host: String,
+    pub harness: String,
+    pub repo: String,
+    pub plugin: String,
+    /// A project id; empty for a machine-wide answer.
+    #[serde(default)]
+    pub project: String,
+    /// The page to return to: `user` or a project id.
+    #[serde(default)]
+    pub scope: String,
+}
+
+/// "Ask again": forgets one machine's answer, so the question comes back at its next
+/// session start.
+pub async fn ask_again(
+    State(state): State<AppState>,
+    Form(form): Form<AskAgainForm>,
+) -> UiResult<Response> {
+    let project_id = match form.project.as_str() {
+        "" => None,
+        raw => Some(
+            raw.parse::<uuid::Uuid>()
+                .map_err(|_| super::views::UiError::NotFound("No such project."))?,
+        ),
+    };
+    let found = state
+        .store
+        .delete_plugin_answer(&crate::store::PluginAnswerKey {
+            host: form.host,
+            harness: form.harness,
+            project_id,
+            repo: form.repo,
+            plugin: form.plugin,
+        })
+        .await?;
+    if !found {
+        return Err(super::views::UiError::NotFound("No such answer."));
+    }
+    let scope = form_scope(&state, &form.scope).await?;
+    Ok(Redirect::to(&format!(
+        "/ui/settings/context?scope={}#context-plugins",
+        scope_word(scope.as_ref())
+    ))
+    .into_response())
 }
 
 #[derive(Deserialize)]

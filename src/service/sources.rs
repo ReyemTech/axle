@@ -627,6 +627,7 @@ pub async fn request_install_approval(
                 "dropped": &contents.contents.dropped,
                 "inventory": &contents.inventory,
                 "plugins": &contents.plugins,
+                "versions": &contents.versions,
                 "changes": changes,
             })),
             snapshot_id: None,

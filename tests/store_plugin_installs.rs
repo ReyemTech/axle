@@ -31,6 +31,7 @@ fn installed(plugin: &str, repo: &str, scope: &str) -> InstalledPlugin {
         scope: scope.into(),
         version: Some("1.2.0".into()),
         git_commit_sha: Some("abc123".into()),
+        auto_update: None,
     }
 }
 
@@ -240,6 +241,7 @@ store_matrix!(
             plugin: "tool".into(),
             answer: answer.into(),
             approved_commit: LIVE.into(),
+            version: None,
             answered_at: now,
         };
         store
@@ -305,7 +307,7 @@ store_matrix!(
         approve(&*store, "acme/helper", &["auth"], helper).await;
 
         // Nothing reported from this machine yet: nothing is known to be missing.
-        let none = for_session(&*store, "mac", "claude-code", Some(&web), now)
+        let none = for_session(&*store, "mac", "claude-code", Some(&web), None, now)
             .await
             .unwrap();
         assert!(none.asks.is_empty());
@@ -315,7 +317,7 @@ store_matrix!(
         record(&*store, "mac", "claude-code", Some(&web), &[tool], now)
             .await
             .unwrap();
-        let got = for_session(&*store, "mac", "claude-code", Some(&web), now)
+        let got = for_session(&*store, "mac", "claude-code", Some(&web), None, now)
             .await
             .unwrap();
         let view: Vec<_> = got
@@ -360,7 +362,7 @@ store_matrix!(
         );
 
         // Other harnesses are not asked (their detection is a later step).
-        let codex = for_session(&*store, "mac", "codex", Some(&web), now)
+        let codex = for_session(&*store, "mac", "codex", Some(&web), None, now)
             .await
             .unwrap();
         assert!(codex.asks.is_empty());
@@ -379,6 +381,7 @@ store_matrix!(
             plugin: plugin.into(),
             answer: answer.into(),
             approved_commit: LIVE.into(),
+            version: None,
             answered_at: at,
         };
         store
@@ -389,12 +392,12 @@ store_matrix!(
             .put_plugin_answer(&answer("near", Some(web.id.as_uuid()), "never", now))
             .await
             .unwrap();
-        let quiet = for_session(&*store, "mac", "claude-code", Some(&web), now)
+        let quiet = for_session(&*store, "mac", "claude-code", Some(&web), None, now)
             .await
             .unwrap();
         assert!(quiet.asks.is_empty(), "{:?}", quiet.asks);
         let week = now + time::Duration::days(8);
-        let again = for_session(&*store, "mac", "claude-code", Some(&web), week)
+        let again = for_session(&*store, "mac", "claude-code", Some(&web), None, week)
             .await
             .unwrap();
         let names: Vec<_> = again.asks.iter().map(|a| a.plugin.as_str()).collect();
@@ -446,6 +449,7 @@ store_matrix!(concurrent_plugin_answers_leave_one_row, |store: Arc<
         plugin: "tool".into(),
         answer: answer.into(),
         approved_commit: LIVE.into(),
+        version: None,
         answered_at: now + time::Duration::seconds(at),
     };
     let mut writes = Vec::new();
@@ -471,3 +475,322 @@ store_matrix!(concurrent_plugin_answers_leave_one_row, |store: Arc<
     assert_eq!(got[0], answer(None, "never", 100));
     assert_eq!(got[1].project_id, Some(project));
 });
+
+/// The owner's approved install decision for `repo` at `commit`, with manifest versions.
+async fn approve_at(store: &dyn Store, repo: &str, commit: &str, versions: serde_json::Value) {
+    let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+    let change = store
+        .create_pending_change(&axle::store::PendingChangeWrite {
+            id: uuid::Uuid::now_v7(),
+            kind: "source_install".into(),
+            subject: format!("{repo} @ {commit}"),
+            from_value: None,
+            to_value: Some(json!({"repo": repo, "commit": commit, "plugins": ["tool"],
+                "versions": versions, "inventory": [], "external": []})),
+            snapshot_id: None,
+            created_at: now,
+        })
+        .await
+        .unwrap();
+    store
+        .decide_pending_change(change.id, "approved", "owner", now)
+        .await
+        .unwrap();
+}
+
+store_matrix!(
+    installed_plugins_behind_the_approved_version_are_asked_to_update,
+    |store: Arc<dyn Store>| async move {
+        use axle::service::plugin_asks::for_session;
+        let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let web = store
+            .upsert_project("github.com/acme/web", "web", now)
+            .await
+            .unwrap();
+        // `bymanifest` sets a manifest version; `bycommit` does not.
+        store
+            .put_source(&source("acme/bymanifest", "install", json!("all")))
+            .await
+            .unwrap();
+        store
+            .put_source(&source("acme/bycommit", "install", json!("all")))
+            .await
+            .unwrap();
+        approve_at(&*store, "acme/bymanifest", LIVE, json!({"tool": "1.3.0"})).await;
+        approve_at(&*store, "acme/bycommit", LIVE, json!({})).await;
+        let old = "fedcba9876543210fedcba9876543210fedcba98";
+        let report = |manifest_version: &str, auto: Option<bool>| {
+            let mut a = installed("tool@bymanifest", "acme/bymanifest", "user");
+            a.version = Some(manifest_version.into());
+            // A different commit, but the manifest version decides.
+            a.git_commit_sha = Some(old.into());
+            a.auto_update = auto;
+            let mut b = installed("tool@bycommit", "acme/bycommit", "local");
+            b.version = Some("1.3.0".into());
+            b.git_commit_sha = Some(old[..12].into());
+            [a, b]
+        };
+        record(
+            &*store,
+            "mac",
+            "claude-code",
+            Some(&web),
+            &report("1.3.0", None),
+            now,
+        )
+        .await
+        .unwrap();
+        let got = for_session(&*store, "mac", "claude-code", Some(&web), None, now)
+            .await
+            .unwrap();
+        // Same manifest version: current. No manifest version: the commit decides.
+        let view: Vec<_> = got
+            .asks
+            .iter()
+            .map(|a| {
+                (
+                    a.id.as_str(),
+                    a.kind,
+                    a.installed.as_deref(),
+                    a.version.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            view,
+            [("tool@acme/bycommit", "update", Some(&old[..12]), Some(LIVE))]
+        );
+        let ask = &got.asks[0];
+        assert_eq!(ask.options, ["Update", "Not now", "Skip this version"]);
+        assert_eq!(ask.scope, "project");
+        assert_eq!(
+            ask.command,
+            "claude plugin marketplace update bycommit --json && \
+             claude plugin update tool@bycommit --scope local --json"
+        );
+        assert!(
+            ask.question.contains("from fedcba987654 to 0123456"),
+            "{}",
+            ask.question
+        );
+
+        // A manifest version behind the approved one is asked about; with the marketplace's
+        // auto-update on it is only reported.
+        record(
+            &*store,
+            "mac",
+            "claude-code",
+            Some(&web),
+            &report("1.2.0", None),
+            now,
+        )
+        .await
+        .unwrap();
+        let got = for_session(&*store, "mac", "claude-code", Some(&web), None, now)
+            .await
+            .unwrap();
+        let ids: Vec<_> = got.asks.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["tool@acme/bycommit", "tool@acme/bymanifest"]);
+        assert_eq!(got.asks[1].version.as_deref(), Some("1.3.0"));
+        assert!(got.asks[1].command.ends_with("--scope user --json"));
+        record(
+            &*store,
+            "mac",
+            "claude-code",
+            Some(&web),
+            &report("1.2.0", Some(true)),
+            now,
+        )
+        .await
+        .unwrap();
+        let got = for_session(&*store, "mac", "claude-code", Some(&web), None, now)
+            .await
+            .unwrap();
+        let ids: Vec<_> = got.asks.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["tool@acme/bycommit"]);
+        assert_eq!(got.updating.len(), 1);
+        assert_eq!(
+            (
+                got.updating[0].installed.as_str(),
+                got.updating[0].version.as_str()
+            ),
+            ("1.2.0", "1.3.0")
+        );
+        let text = axle::service::plugin_asks::section(&got).unwrap();
+        assert!(text.contains("install on their own") && text.contains("from 1.2.0 to 1.3.0"));
+        record(
+            &*store,
+            "mac",
+            "claude-code",
+            Some(&web),
+            &report("1.2.0", None),
+            now,
+        )
+        .await
+        .unwrap();
+
+        let answer = |repo: &str, answer: &str, version: &str, at| axle::store::PluginAnswer {
+            host: "mac".into(),
+            harness: "claude-code".into(),
+            project_id: Some(web.id.as_uuid()),
+            repo: repo.into(),
+            plugin: "tool".into(),
+            answer: answer.into(),
+            approved_commit: LIVE.into(),
+            version: Some(version.into()),
+            answered_at: at,
+        };
+        // "Not now" holds for the session it was given in, not the next one.
+        let session = now - time::Duration::minutes(5);
+        store
+            .put_plugin_answer(&answer("acme/bymanifest", "later", "1.3.0", now))
+            .await
+            .unwrap();
+        // "Skip this version" holds across sessions, for that version only.
+        store
+            .put_plugin_answer(&answer("acme/bycommit", "skip", LIVE, now))
+            .await
+            .unwrap();
+        let same = for_session(
+            &*store,
+            "mac",
+            "claude-code",
+            Some(&web),
+            Some(session),
+            now,
+        )
+        .await
+        .unwrap();
+        assert!(same.asks.is_empty(), "{:?}", same.asks);
+        let next = now + time::Duration::hours(1);
+        let later = for_session(&*store, "mac", "claude-code", Some(&web), Some(next), next)
+            .await
+            .unwrap();
+        let ids: Vec<_> = later.asks.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["tool@acme/bymanifest"]);
+        // Another project on the same machine has its own answers.
+        let api = store
+            .upsert_project("github.com/acme/api", "api", now)
+            .await
+            .unwrap();
+        record(
+            &*store,
+            "mac",
+            "claude-code",
+            Some(&api),
+            &report("1.2.0", None)[..1],
+            now,
+        )
+        .await
+        .unwrap();
+        let other = for_session(&*store, "mac", "claude-code", Some(&api), Some(next), next)
+            .await
+            .unwrap();
+        // (`bycommit` is installed for `web` only, so `api` is asked to install it.)
+        let updates: Vec<_> = other.asks.iter().filter(|a| a.kind == "update").collect();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].at, Some(api.id.as_uuid()));
+        // A newly approved version is asked about again despite the skip.
+        let newer = "1111111111111111111111111111111111111111";
+        let mut src = source("acme/bycommit", "install", json!("all"));
+        src.revision = newer.into();
+        store.put_source(&src).await.unwrap();
+        approve_at(&*store, "acme/bycommit", newer, json!({})).await;
+        let again = for_session(&*store, "mac", "claude-code", Some(&web), Some(next), next)
+            .await
+            .unwrap();
+        let bycommit: Vec<_> = again
+            .asks
+            .iter()
+            .filter(|a| a.repo == "acme/bycommit")
+            .map(|a| a.version.as_deref())
+            .collect();
+        assert_eq!(bycommit, [Some(newer)]);
+    }
+);
+
+store_matrix!(
+    every_machines_answers_list_and_one_can_be_forgotten,
+    |store: Arc<dyn Store>| async move {
+        let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let project = uuid::Uuid::now_v7();
+        let answer = |host: &str, project_id| axle::store::PluginAnswer {
+            host: host.into(),
+            harness: "claude-code".into(),
+            project_id,
+            repo: "acme/market".into(),
+            plugin: "tool".into(),
+            answer: "skip".into(),
+            approved_commit: LIVE.into(),
+            version: Some("1.3.0".into()),
+            answered_at: now,
+        };
+        for a in [
+            answer("mac", None),
+            answer("mac", Some(project)),
+            answer("linux", None),
+        ] {
+            store.put_plugin_answer(&a).await.unwrap();
+        }
+        let all = store.list_plugin_answers().await.unwrap();
+        assert_eq!(
+            all,
+            [
+                answer("linux", None),
+                answer("mac", None),
+                answer("mac", Some(project))
+            ]
+        );
+        let key = |project_id| axle::store::PluginAnswerKey {
+            host: "mac".into(),
+            harness: "claude-code".into(),
+            project_id,
+            repo: "acme/market".into(),
+            plugin: "tool".into(),
+        };
+        assert!(store.delete_plugin_answer(&key(None)).await.unwrap());
+        assert!(!store.delete_plugin_answer(&key(None)).await.unwrap());
+        let left = store.list_plugin_answers().await.unwrap();
+        assert_eq!(left, [answer("linux", None), answer("mac", Some(project))]);
+        assert!(
+            store
+                .delete_plugin_answer(&key(Some(project)))
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.list_plugin_answers().await.unwrap().len(), 1);
+    }
+);
+
+/// The update commands, run by a shell as the agent runs them, reach `claude` with exactly
+/// these arguments, in order.
+#[test]
+fn the_update_commands_run_in_order_with_these_arguments() {
+    let dir = std::env::temp_dir().join(format!("axl-plugin-update-{}", uuid::Uuid::now_v7()));
+    crate::common::fake_bin::fake_bin(
+        &dir,
+        "claude",
+        "#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/calls\"\n",
+    );
+    let command = axle::service::plugin_asks::update_command("tool", "market", "project").unwrap();
+    let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+    let status = std::process::Command::new("/bin/sh")
+        .args(["-c", &command])
+        .env("PATH", path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("calls")).unwrap(),
+        "plugin marketplace update market --json\n\
+         plugin update tool@market --scope project --json\n"
+    );
+    for (p, m, s) in [
+        ("t;id", "m", "user"),
+        ("t", "$(id)", "user"),
+        ("t", "m", "managed"),
+    ] {
+        assert_eq!(axle::service::plugin_asks::update_command(p, m, s), None);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

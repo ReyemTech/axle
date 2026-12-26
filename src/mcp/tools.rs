@@ -105,6 +105,10 @@ pub enum PluginAnswerKind {
     Later,
     /// Never asked again on this machine (or, for a project question, in this project).
     Never,
+    /// An update question: the user said Update and the commands ran.
+    Updated,
+    /// An update question: Skip this version (asked again at the next approved version).
+    Skip,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -732,10 +736,13 @@ impl AxleMcp {
     #[tool(
         description = described!(
             "Record the user's answer to a plugin question by its `id` (`whoami`'s \
-             `plugin_asks`, also in the SessionStart text): `installed` after the install command ran, `later` for \
-             Not now (asked again after 7 days or at a newly approved commit), `never`. A \
-             question for all projects is answered for this machine and harness; a project \
-             question for this project only."
+             `plugin_asks`, also in the SessionStart text). An install question (`kind` \
+             `install`): `installed` after the install command ran, `later` for Not now \
+             (asked again after 7 days or at a newly approved commit), `never`. A question for \
+             all projects is answered for this machine and harness; a project question for \
+             this project only. An update question (`kind` `update`), answered for this \
+             machine and project: `updated` after the update commands ran, `later` for Not \
+             now (asked again next session), `skip` for Skip this version."
         ),
         annotations(
             read_only_hint = false,
@@ -1495,6 +1502,7 @@ impl AxleMcp {
             &me.agent.host,
             &me.agent.harness,
             me.project.as_ref(),
+            Some(me.session.started_at),
             now,
         )
         .await?;
@@ -1589,6 +1597,7 @@ impl AxleMcp {
             &me.agent.host,
             &me.agent.harness,
             me.project.as_ref(),
+            Some(me.session.started_at),
             now,
         )
         .await?;
@@ -1604,21 +1613,32 @@ impl AxleMcp {
             PluginAnswerKind::Installed => "installed",
             PluginAnswerKind::Later => "later",
             PluginAnswerKind::Never => "never",
+            PluginAnswerKind::Updated => "updated",
+            PluginAnswerKind::Skip => "skip",
         };
-        let project_id = match ask.scope {
-            "project" => me.project.as_ref().map(|p| p.id.as_uuid()),
-            _ => None,
+        let update = ask.kind == "update";
+        let fits = if update {
+            ["updated", "later", "skip"]
+        } else {
+            ["installed", "later", "never"]
         };
+        if !fits.contains(&answer) {
+            return Err(ToolError::invalid(
+                "that answer is for the other kind of question: an install takes installed, \
+                 later or never; an update takes updated, later or skip",
+            ));
+        }
         self.state
             .store
             .put_plugin_answer(&crate::store::PluginAnswer {
                 host: me.agent.host.clone(),
                 harness: me.agent.harness.clone(),
-                project_id,
+                project_id: ask.at,
                 repo: ask.repo.clone(),
                 plugin: ask.plugin.clone(),
                 answer: answer.into(),
                 approved_commit: ask.commit.clone(),
+                version: ask.version.clone(),
                 answered_at: now,
             })
             .await?;
@@ -1627,8 +1647,11 @@ impl AxleMcp {
             "plugin": ask.plugin,
             "repo": ask.repo,
             "answer": answer,
+            "kind": ask.kind,
             "scope": ask.scope,
-            "asked_again_after": (answer != "never")
+            // `null`: not again (`never`; `skip` until a newer version) or next session
+            // (`later` to an update).
+            "asked_again_after": (!matches!(answer, "never" | "skip") && !(update && answer == "later"))
                 .then(|| timestamp(now + plugin_asks::ASK_AGAIN)),
         }))
     }

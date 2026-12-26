@@ -1100,6 +1100,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/settings/context", get(agent_context::page))
         .route("/ui/settings/context/switch", post(agent_context::switch))
         .route(
+            "/ui/settings/context/plugin-answers/clear",
+            post(agent_context::ask_again),
+        )
+        .route(
             "/ui/settings/context/sources",
             post(agent_context::add_source),
         )

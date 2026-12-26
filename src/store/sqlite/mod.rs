@@ -3470,6 +3470,12 @@ impl Store for SqliteStore {
     ) -> StoreResult<Vec<crate::store::PluginAnswer>> {
         SqliteStore::plugin_answers(self, host, harness).await
     }
+    async fn list_plugin_answers(&self) -> StoreResult<Vec<crate::store::PluginAnswer>> {
+        SqliteStore::list_plugin_answers(self).await
+    }
+    async fn delete_plugin_answer(&self, key: &crate::store::PluginAnswerKey) -> StoreResult<bool> {
+        SqliteStore::delete_plugin_answer(self, key).await
+    }
     async fn put_extension_approval(&self, x: &ExtensionApprovalWrite) -> StoreResult<()> {
         SqliteStore::put_extension_approval(self, x).await
     }

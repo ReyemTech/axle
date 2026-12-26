@@ -3249,6 +3249,10 @@ pub trait Store: Send + Sync {
     async fn put_plugin_answer(&self, answer: &PluginAnswer) -> StoreResult<()>;
     /// One machine's answers, for every project, newest first.
     async fn plugin_answers(&self, host: &str, harness: &str) -> StoreResult<Vec<PluginAnswer>>;
+    /// Every machine's answers, by host, harness, repo and plugin.
+    async fn list_plugin_answers(&self) -> StoreResult<Vec<PluginAnswer>>;
+    /// Forget one answer ("Ask again"); `false` when there was none.
+    async fn delete_plugin_answer(&self, key: &PluginAnswerKey) -> StoreResult<bool>;
     async fn put_extension_approval(&self, approval: &ExtensionApprovalWrite) -> StoreResult<()>;
     async fn extension_approvals(
         &self,

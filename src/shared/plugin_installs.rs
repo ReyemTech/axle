@@ -19,4 +19,7 @@ pub struct InstalledPlugin {
     pub version: Option<String>,
     #[serde(default)]
     pub git_commit_sha: Option<String>,
+    /// The marketplace's `autoUpdate` switch: the harness updates it on its own.
+    #[serde(default)]
+    pub auto_update: Option<bool>,
 }
