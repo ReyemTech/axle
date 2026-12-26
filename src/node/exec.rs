@@ -94,13 +94,31 @@ fn sh_quote(s: &str) -> String {
 struct Masks(Arc<Mutex<Vec<String>>>);
 
 impl Masks {
+    /// Registers `secret`, and for text that spans lines or is JSON (a credential file) also
+    /// each line and each JSON string in it: log lines are masked one at a time. Each part is
+    /// masked as written and as it reads inside a JSON string (a harness's JSON output).
     fn add(&self, secret: &str) {
-        if secret.len() >= 8 {
-            self.0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(secret.to_string());
+        let mut parts = vec![secret.to_string()];
+        parts.extend(secret.lines().map(|l| l.trim().to_string()));
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(secret) {
+            json_strings(&value, &mut parts);
         }
+        let mut masks = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        for part in parts {
+            // Always `"…"`: the escaped text between the quotes.
+            let quoted = serde_json::to_string(&part).unwrap_or_default();
+            let escaped = quoted
+                .get(1..quoted.len().saturating_sub(1))
+                .unwrap_or_default()
+                .to_string();
+            for s in [part, escaped] {
+                if s.len() >= 8 && !masks.contains(&s) {
+                    masks.push(s);
+                }
+            }
+        }
+        // Longest first, so a whole value is masked before a part of it.
+        masks.sort_by_key(|s| std::cmp::Reverse(s.len()));
     }
 
     fn apply(&self, line: &str) -> String {
@@ -109,6 +127,28 @@ impl Masks {
             out = out.replace(s.as_str(), "<redacted>");
         }
         out
+    }
+
+    fn clear(&self) {
+        use secrecy::zeroize::Zeroize;
+        let mut secrets = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        for secret in secrets.iter_mut() {
+            secret.zeroize();
+        }
+        secrets.clear();
+    }
+}
+
+/// Every string in `value`, each also split into its lines.
+fn json_strings(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(s) => {
+            out.push(s.clone());
+            out.extend(s.lines().map(|l| l.trim().to_string()));
+        }
+        serde_json::Value::Array(a) => a.iter().for_each(|v| json_strings(v, out)),
+        serde_json::Value::Object(o) => o.values().for_each(|v| json_strings(v, out)),
+        _ => {}
     }
 }
 
@@ -519,6 +559,69 @@ async fn install_plugin(
     Ok(PathBuf::from(dir))
 }
 
+/// The environment pairs to set and the variable names to remove for a run's credential.
+type CredentialEnv = (Vec<(String, String)>, Vec<String>);
+
+/// Validates, masks and materializes the one-run provider credential. The server can name
+/// only a filename under this run's private config directory, never an absolute path.
+fn prepare_provider_credential(
+    credential: &wire::RunCredential,
+    dirs: &RunDirs,
+    masks: &Masks,
+) -> Result<CredentialEnv, String> {
+    let allowed = [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_FOUNDRY_RESOURCE",
+        "ANTHROPIC_FOUNDRY_API_KEY",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_FOUNDRY",
+        "CLAUDE_CODE_USE_VERTEX",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "AWS_REGION",
+        "AZURE_RESOURCE_NAME",
+        "AZURE_API_KEY",
+        "AZURE_OPENAI_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "ANTHROPIC_VERTEX_PROJECT_ID",
+        "CLOUD_ML_REGION",
+    ];
+    let mut names = std::collections::HashSet::new();
+    let mut env = Vec::with_capacity(credential.env.len() + credential.files.len());
+    let mut secret_names = Vec::with_capacity(credential.env.len());
+    for (name, value) in &credential.env {
+        if !allowed.contains(&name.as_str()) || value.contains('\0') || !names.insert(name) {
+            return Err("server returned invalid provider environment settings".into());
+        }
+        masks.add(value);
+        env.push((name.clone(), value.clone()));
+        secret_names.push(name.clone());
+    }
+    for file in &credential.files {
+        if !allowed.contains(&file.env_name.as_str())
+            || !names.insert(&file.env_name)
+            || file.file_name.is_empty()
+            || Path::new(&file.file_name).components().count() != 1
+            || !matches!(
+                Path::new(&file.file_name).components().next(),
+                Some(std::path::Component::Normal(_))
+            )
+            || file.contents.contains('\0')
+        {
+            return Err("server returned an invalid provider credential file".into());
+        }
+        masks.add(&file.contents);
+        let path = dirs.cfg.join(&file.file_name);
+        crate::client::config::write_private(&path, file.contents.as_bytes())
+            .map_err(|_| "cannot write the provider credential file".to_string())?;
+        env.push((file.env_name.clone(), path.display().to_string()));
+    }
+    Ok((env, secret_names))
+}
+
 /// Runs `git` with `env`, its output into the log; its exit code.
 async fn git_logged(args: &[&str], cwd: &Path, env: &[(String, String)], log: &Logger) -> i32 {
     let out = tokio::process::Command::new("git")
@@ -789,6 +892,7 @@ pub async fn exec_run(home: &Path, run: uuid::Uuid) -> i32 {
     } else {
         log.close().await;
     }
+    masks.clear();
     for d in [&dirs.tmp, &dirs.cfg, &dirs.axle] {
         let _ = std::fs::remove_dir_all(d);
     }
@@ -850,7 +954,7 @@ async fn execute(
         }),
         None => None,
     };
-    let env = run_env(claim, cfg, &axl, github.as_deref(), shim.as_deref());
+    let git_env = run_env(claim, cfg, &axl, github.as_deref(), shim.as_deref());
 
     // The clone, over HTTPS (the sandbox blocks SSH keys).
     let clone = dirs.clone.display().to_string();
@@ -859,7 +963,7 @@ async fn execute(
         args.extend(["--branch", b]);
     }
     args.extend([claim.repo_url.as_str(), clone.as_str()]);
-    let code = git_logged(&args, &dirs.root, &env, log).await;
+    let code = git_logged(&args, &dirs.root, &git_env, log).await;
     if code != 0 {
         return fail(format!("git clone failed (exit {code})"));
     }
@@ -896,7 +1000,7 @@ async fn execute(
     }
     let mut plugin_dirs = Vec::new();
     for p in bundle.plugins.iter().filter(|_| claude) {
-        match install_plugin(cfg, &dirs, &env, p, log).await {
+        match install_plugin(cfg, &dirs, &git_env, p, log).await {
             Ok(dir) => plugin_dirs.push(dir),
             Err(why) => return fail(why),
         }
@@ -924,16 +1028,45 @@ async fn execute(
             return fail(format!("cannot write {}: {e}", path.display()));
         }
     }
-    let mut child = match tokio::process::Command::new(&launch.program)
+    let provider_env = match api
+        .run_credential(claim.run, &claim.token, claim.epoch)
+        .await
+    {
+        Ok(Some(credential)) => match prepare_provider_credential(&credential, &dirs, masks) {
+            Ok(env) => Some(env),
+            Err(why) => return fail(why),
+        },
+        Ok(None) => None,
+        Err(ApiError::Lost) => return None,
+        Err(e) => return fail(format!("could not get the run's provider credential: {e}")),
+    };
+    let vault_backed = provider_env.is_some();
+    let mut harness_env = git_env;
+    let secret_names = provider_env
+        .as_ref()
+        .map(|(_, names)| names.clone())
+        .unwrap_or_default();
+    if let Some((provider_env, _)) = provider_env {
+        harness_env.extend(provider_env);
+    }
+    let spawned = tokio::process::Command::new(&launch.program)
         .args(&launch.args)
         .current_dir(&dirs.clone)
         .env_remove(crate::session_mode::SESSION_ENV)
-        .envs(env.iter().map(|(k, v)| (k, v)))
+        .envs(harness_env.iter().map(|(k, v)| (k, v)))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .spawn()
-    {
+        .spawn();
+    if !secret_names.is_empty() {
+        use secrecy::zeroize::Zeroize;
+        for name in secret_names {
+            for (_key, value) in harness_env.iter_mut().filter(|(key, _)| key == &name) {
+                value.zeroize();
+            }
+        }
+    }
+    let mut child = match spawned {
         Ok(c) => c,
         Err(e) => return fail(format!("cannot start {}: {e}", launch.program)),
     };
@@ -1035,11 +1168,17 @@ async fn execute(
         result.as_ref().map(|(text, _)| text.clone())
     };
     // Re-probe first (exit 1 means signed out); the patterns catch a login that only looks
-    // valid locally (plan §9.5).
+    // valid locally (plan §9.5). A vault-backed run needs no local login, so only the
+    // patterns count for it.
     let auth_failed = exit_code != 0
-        && (!harness::signed_in(&claim.harness, &cfg.bin(&claim.harness)).await
+        && ((!vault_backed && !harness::signed_in(&claim.harness, &cfg.bin(&claim.harness)).await)
             || wire::auth_failed_in(&claim.harness, &log.tail(TAIL_BYTES)));
-    let error = if auth_failed {
+    let error = if auth_failed && vault_backed {
+        Some(format!(
+            "{} rejected the vault credential bound to it: update the credential and retry",
+            claim.harness
+        ))
+    } else if auth_failed {
         Some(format!(
             "{} is signed out on {}: sign in there and retry",
             claim.harness, cfg.name
@@ -1076,6 +1215,77 @@ mod tests {
         m.add("short");
         assert_eq!(m.apply("t=axl_secret_token short"), "t=<redacted> short");
         assert_eq!(sh_quote("/a b/it's"), "'/a b/it'\\''s'");
+    }
+
+    #[test]
+    fn masks_each_line_and_the_json_escaped_form_of_a_multiline_secret() {
+        let m = Masks::default();
+        m.add("-----BEGIN KEY-----\nline-one-secret\nline-two-secret\n-----END KEY-----");
+        assert_eq!(m.apply("got line-one-secret"), "got <redacted>");
+        assert_eq!(m.apply("  line-two-secret  "), "  <redacted>  ");
+        // Claude's stream JSON escapes newlines inside a tool result.
+        let json = serde_json::to_string(
+            "x -----BEGIN KEY-----\nline-one-secret\nline-two-secret\n-----END KEY----- y",
+        )
+        .unwrap();
+        let masked = m.apply(&json);
+        assert!(!masked.contains("line-one-secret") && !masked.contains("line-two-secret"));
+    }
+
+    #[test]
+    fn masks_the_private_key_of_a_service_account_file_however_it_is_printed() {
+        let file = "{\n  \"type\": \"service_account\",\n  \"private_key\": \"-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\\nkqhkiG9w0BAQEFAASCBKcwggSjAgEAAo\\n-----END PRIVATE KEY-----\\n\"\n}\n";
+        let m = Masks::default();
+        m.add(file);
+        let secrets = [
+            "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC",
+            "kqhkiG9w0BAQEFAASCBKcwggSjAgEAAo",
+        ];
+        // The file as cat prints it, line by line.
+        for line in file.lines() {
+            let masked = m.apply(line);
+            assert!(secrets.iter().all(|s| !masked.contains(s)), "{masked}");
+        }
+        // The file inside a JSON string (a tool result in stream JSON), and the parsed key.
+        let key: serde_json::Value = serde_json::from_str(file).unwrap();
+        let key = key["private_key"].as_str().unwrap();
+        for text in [serde_json::to_string(file).unwrap(), key.to_string()] {
+            for line in text.lines() {
+                let masked = m.apply(line);
+                assert!(secrets.iter().all(|s| !masked.contains(s)), "{masked}");
+            }
+        }
+    }
+
+    #[test]
+    fn accepts_azure_foundry_credential_environment() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = RunDirs::new(root.path(), uuid::Uuid::new_v4());
+        let masks = Masks::default();
+        let credential = wire::RunCredential {
+            provider: "azure".into(),
+            env: vec![
+                ("CLAUDE_CODE_USE_FOUNDRY".into(), "1".into()),
+                ("ANTHROPIC_FOUNDRY_RESOURCE".into(), "acme-foundry".into()),
+                (
+                    "ANTHROPIC_FOUNDRY_API_KEY".into(),
+                    "foundry-secret-token".into(),
+                ),
+            ],
+            files: Vec::new(),
+        };
+
+        let (env, secret_names) = prepare_provider_credential(&credential, &dirs, &masks).unwrap();
+        assert_eq!(env, credential.env);
+        assert_eq!(
+            secret_names,
+            [
+                "CLAUDE_CODE_USE_FOUNDRY",
+                "ANTHROPIC_FOUNDRY_RESOURCE",
+                "ANTHROPIC_FOUNDRY_API_KEY",
+            ]
+        );
+        assert_eq!(masks.apply("api=foundry-secret-token"), "api=<redacted>");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -31,6 +31,7 @@ mod effects;
 mod engine;
 mod events;
 mod fleet;
+mod fleet_credentials;
 mod forge;
 mod github;
 mod handoffs;
@@ -82,6 +83,7 @@ pub use effects::*;
 pub use engine::*;
 pub use events::*;
 pub use fleet::*;
+pub use fleet_credentials::*;
 pub use forge::*;
 pub use github::*;
 pub use handoffs::*;
@@ -1963,6 +1965,44 @@ pub trait Store: Send + Sync {
     /// The run whose id ends in the 8 hex digits of `short` (`run-xxxxxxxx`, any case);
     /// `None` when none or several do.
     async fn fleet_run_by_short(&self, short: &str) -> StoreResult<Option<FleetRunId>>;
+    /// Lists credential metadata only; sealed bytes are never returned by this operation.
+    async fn fleet_credentials(&self) -> StoreResult<Vec<FleetCredentialMetadata>>;
+    /// Lists harness and optional node bindings; never includes sealed bytes.
+    async fn fleet_credential_bindings(
+        &self,
+        credential: &str,
+    ) -> StoreResult<Vec<FleetCredentialBinding>>;
+    /// Lists append-only, secret-free credential changes in time order.
+    async fn fleet_credential_audit(&self) -> StoreResult<Vec<FleetCredentialAuditRecord>>;
+    /// Creates or replaces a server-sealed provider API key record.
+    /// The credential write and its audit row are atomic.
+    async fn fleet_put_credential(
+        &self,
+        credential: &FleetCredentialWrite,
+        actor: &str,
+        at: time::OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// Adds or replaces a credential's binding for one harness and optional node.
+    /// The binding write and its audit row are atomic.
+    async fn fleet_bind_credential(
+        &self,
+        binding: &FleetCredentialBinding,
+        actor: &str,
+        at: time::OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// Removes one binding.
+    /// The binding removal and its audit row are atomic.
+    async fn fleet_unbind_credential(
+        &self,
+        binding: &FleetCredentialBinding,
+        actor: &str,
+        at: time::OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// Atomically consumes one credential for a live run owned by `node` at `epoch`.
+    async fn fleet_fetch_run_credential(
+        &self,
+        fetch: FleetCredentialFetch,
+    ) -> StoreResult<Option<SealedFleetCredential>>;
     /// Stores a sealed per-run GitHub token while its run is live at `epoch`; `false` (and
     /// nothing stored) once the run ended or moved on, so the caller revokes the token.
     async fn fleet_put_github_token(

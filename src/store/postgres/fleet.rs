@@ -10,10 +10,11 @@ use uuid::Uuid;
 use crate::domain::{FleetNodeId, FleetRunId, SessionId, TaskId, TokenId};
 use crate::shared::fleet::LOG_LINE_MAX;
 use crate::store::{
-    ClaimOffer, ExpiredRun, FleetNode, FleetRun, HarnessOffer, HeartbeatOutcome, HeartbeatReport,
+    ClaimOffer, ExpiredRun, FleetCredentialBinding, FleetCredentialFetch, FleetCredentialMetadata,
+    FleetCredentialWrite, FleetNode, FleetRun, HarnessOffer, HeartbeatOutcome, HeartbeatReport,
     LogAppend, LogChunk, NewRun, NodeStatus, QueueRefusal, RUN_LEASE, RUN_TOKEN_GRACE, RunEvent,
     RunFilter, RunFinish, RunGithubToken, RunLogLine, RunOutcome, RunStatus, ScopeKeyKind,
-    StoreError, StoreResult, run_short_tail, run_token_label,
+    SealedFleetCredential, StoreError, StoreResult, run_short_tail, run_token_label,
 };
 use crate::store::{LOG_TAIL_MAX, labels_json, tail_of};
 
@@ -1110,6 +1111,170 @@ impl PostgresStore {
             [only] => Ok(Some(FleetRunId::from(*only))),
             _ => Ok(None),
         }
+    }
+
+    pub(super) async fn fleet_credentials(&self) -> StoreResult<Vec<FleetCredentialMetadata>> {
+        sqlx::query("SELECT id,provider,config_version,status,config_json,created_at,expires_at FROM fleet_credentials ORDER BY provider,id")
+            .fetch_all(&mut *self.db.read().await?).await?.iter().map(|r| Ok(FleetCredentialMetadata { id:r.try_get("id")?, provider:r.try_get("provider")?, config_version:r.try_get("config_version")?, status:r.try_get("status")?, config:r.try_get("config_json")?, created_at:r.try_get("created_at")?, expires_at:r.try_get("expires_at")? })).collect()
+    }
+
+    pub(super) async fn fleet_credential_bindings(
+        &self,
+        credential: &str,
+    ) -> StoreResult<Vec<FleetCredentialBinding>> {
+        sqlx::query("SELECT credential_id,harness,node_id FROM fleet_credential_bindings WHERE credential_id=$1 ORDER BY harness,node_key")
+            .bind(credential).fetch_all(&mut *self.db.read().await?).await?.iter().map(|r| Ok(FleetCredentialBinding { credential_id:r.try_get("credential_id")?, harness:r.try_get("harness")?, node_id:opt_id(r,"node_id")? })).collect()
+    }
+
+    pub(super) async fn fleet_credential_audit(
+        &self,
+    ) -> StoreResult<Vec<crate::store::FleetCredentialAuditRecord>> {
+        sqlx::query("SELECT id,action,actor,credential_id,provider,config_version,harness,node_id,at FROM fleet_credential_audit ORDER BY at,id")
+            .fetch_all(&mut *self.db.read().await?).await?.iter().map(|r| Ok(crate::store::FleetCredentialAuditRecord {
+                id: r.try_get::<Uuid, _>("id")?.to_string(), action: r.try_get("action")?, actor: r.try_get("actor")?,
+                credential_id: r.try_get("credential_id")?, provider: r.try_get("provider")?,
+                config_version: r.try_get("config_version")?, harness: r.try_get("harness")?,
+                node_id: opt_id(r, "node_id")?, at: r.try_get("at")?,
+            })).collect()
+    }
+
+    pub(super) async fn fleet_put_credential(
+        &self,
+        c: &FleetCredentialWrite,
+        actor: &str,
+        at: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let mut tx = begin(&self.db).await?;
+        let r=sqlx::query("INSERT INTO fleet_credentials(id,provider,config_version,config_json,status,sealed,key_id,created_at,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(scope_id,id) DO UPDATE SET provider=excluded.provider,config_version=excluded.config_version,config_json=excluded.config_json,status=excluded.status,sealed=excluded.sealed,key_id=excluded.key_id,created_at=excluded.created_at,expires_at=excluded.expires_at WHERE fleet_credentials.config_version + 1 = excluded.config_version")
+            .bind(&c.id).bind(&c.provider).bind(c.config_version).bind(&c.config).bind(&c.status).bind(&c.sealed).bind(&c.key_id).bind(c.created_at).bind(c.expires_at).execute(&mut *tx).await?;
+        if r.rows_affected() > 0 {
+            sqlx::query("INSERT INTO fleet_credential_audit(id,action,actor,credential_id,provider,config_version,at) VALUES($1,$2,$3,$4,$5,$6,$7)")
+                .bind(Uuid::now_v7()).bind(if c.config_version == 1 { "create" } else { "rotate" })
+                .bind(actor).bind(&c.id).bind(&c.provider).bind(c.config_version).bind(at)
+                .execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(r.rows_affected() > 0)
+    }
+
+    pub(super) async fn fleet_bind_credential(
+        &self,
+        b: &FleetCredentialBinding,
+        actor: &str,
+        at: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let key = b.node_id.map(|n| n.as_uuid()).unwrap_or_else(Uuid::nil);
+        let mut tx = begin(&self.db).await?;
+        let r=sqlx::query("INSERT INTO fleet_credential_bindings(credential_id,harness,node_id,node_key) VALUES($1,$2,$3,$4) ON CONFLICT(scope_id,credential_id,harness,node_key) DO UPDATE SET node_id=excluded.node_id")
+            .bind(&b.credential_id).bind(&b.harness).bind(b.node_id.map(|n|n.as_uuid())).bind(key).execute(&mut *tx).await?;
+        if r.rows_affected() > 0 {
+            let metadata =
+                sqlx::query("SELECT provider,config_version FROM fleet_credentials WHERE id=$1")
+                    .bind(&b.credential_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            sqlx::query("INSERT INTO fleet_credential_audit(id,action,actor,credential_id,provider,config_version,harness,node_id,at) VALUES($1,'bind',$2,$3,$4,$5,$6,$7,$8)")
+                .bind(Uuid::now_v7()).bind(actor).bind(&b.credential_id)
+                .bind(metadata.try_get::<String, _>("provider")?).bind(metadata.try_get::<i64, _>("config_version")?)
+                .bind(&b.harness).bind(b.node_id.map(|node| node.as_uuid())).bind(at).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(r.rows_affected() > 0)
+    }
+
+    pub(super) async fn fleet_unbind_credential(
+        &self,
+        b: &FleetCredentialBinding,
+        actor: &str,
+        at: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let key = b.node_id.map(|n| n.as_uuid()).unwrap_or_else(Uuid::nil);
+        let mut tx = begin(&self.db).await?;
+        let metadata = sqlx::query("SELECT c.provider,c.config_version FROM fleet_credential_bindings b JOIN fleet_credentials c ON c.scope_id=b.scope_id AND c.id=b.credential_id WHERE b.credential_id=$1 AND b.harness=$2 AND b.node_key=$3 FOR UPDATE OF b,c")
+            .bind(&b.credential_id).bind(&b.harness).bind(key).fetch_optional(&mut *tx).await?;
+        let r=sqlx::query("DELETE FROM fleet_credential_bindings WHERE credential_id=$1 AND harness=$2 AND node_key=$3")
+            .bind(&b.credential_id).bind(&b.harness).bind(key).execute(&mut *tx).await?;
+        if r.rows_affected() > 0 {
+            let metadata = metadata.ok_or(StoreError::Corrupt(
+                "fleet credential binding has no credential".into(),
+            ))?;
+            sqlx::query("INSERT INTO fleet_credential_audit(id,action,actor,credential_id,provider,config_version,harness,node_id,at) VALUES($1,'unbind',$2,$3,$4,$5,$6,$7,$8)")
+                .bind(Uuid::now_v7()).bind(actor).bind(&b.credential_id)
+                .bind(metadata.try_get::<String, _>("provider")?).bind(metadata.try_get::<i64, _>("config_version")?)
+                .bind(&b.harness).bind(b.node_id.map(|node| node.as_uuid())).bind(at).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(r.rows_affected() > 0)
+    }
+
+    pub(super) async fn fleet_fetch_run_credential(
+        &self,
+        f: FleetCredentialFetch,
+    ) -> StoreResult<Option<SealedFleetCredential>> {
+        let mut tx = begin(&self.db).await?;
+        let run=sqlx::query("SELECT r.harness FROM fleet_runs r JOIN fleet_nodes n ON n.id=r.node_id WHERE r.id=$1 AND r.node_id=$2 AND r.lease_epoch=$3 AND r.status IN ('claimed','preparing','running') AND r.lease_expires_at>$4 AND n.status='active' FOR UPDATE OF r")
+            .bind(f.run.as_uuid()).bind(f.node.as_uuid()).bind(f.epoch).bind(f.now).fetch_optional(&mut *tx).await?;
+        let Some(run) = run else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        let harness: String = run.try_get("harness")?;
+        if let Some(row) = sqlx::query("SELECT node_id,lease_epoch,credential_id,provider,config_version,config_json,sealed,key_id,harness,binding_node_id FROM fleet_credential_fetches WHERE run_id=$1")
+            .bind(f.run.as_uuid()).fetch_optional(&mut *tx).await?
+        {
+            if row.try_get::<Uuid, _>("node_id")? != f.node.as_uuid()
+                || row.try_get::<i64, _>("lease_epoch")? != f.epoch
+            {
+                tx.rollback().await?;
+                return Ok(None);
+            }
+            let credential_id: String = row.try_get("credential_id")?;
+            let result = SealedFleetCredential {
+                credential_id: credential_id.clone(),
+                provider: row.try_get("provider")?,
+                config_version: row.try_get("config_version")?,
+                config: row.try_get("config_json")?,
+                sealed: row.try_get("sealed")?,
+                key_id: row.try_get("key_id")?,
+                binding: FleetCredentialBinding {
+                    credential_id,
+                    harness: row.try_get("harness")?,
+                    node_id: opt_id(&row, "binding_node_id")?,
+                },
+            };
+            tx.commit().await?;
+            return Ok(Some(result));
+        }
+        let row=sqlx::query("SELECT c.id,c.provider,c.config_version,c.config_json,c.sealed,c.key_id,b.node_id FROM fleet_credential_bindings b JOIN fleet_credentials c ON c.scope_id=b.scope_id AND c.id=b.credential_id WHERE b.harness=$1 AND (b.node_id=$2 OR b.node_id IS NULL) AND c.status='active' AND (c.expires_at IS NULL OR c.expires_at>$3) ORDER BY CASE WHEN b.node_id=$2 THEN 0 ELSE 1 END, c.id ASC LIMIT 1")
+            .bind(&harness).bind(f.node.as_uuid()).bind(f.now).fetch_optional(&mut *tx).await?;
+        let Some(row) = row else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        let id: String = row.try_get("id")?;
+        let provider: String = row.try_get("provider")?;
+        let config_version: i64 = row.try_get("config_version")?;
+        let config: serde_json::Value = row.try_get("config_json")?;
+        let sealed: Vec<u8> = row.try_get("sealed")?;
+        let key_id: String = row.try_get("key_id")?;
+        let binding_node_id: Option<FleetNodeId> = opt_id(&row, "node_id")?;
+        sqlx::query("INSERT INTO fleet_credential_fetches(run_id,node_id,lease_epoch,credential_id,provider,config_version,config_json,sealed,key_id,harness,binding_node_id,fetched_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)")
+            .bind(f.run.as_uuid()).bind(f.node.as_uuid()).bind(f.epoch).bind(&id).bind(&provider).bind(config_version).bind(&config).bind(&sealed).bind(&key_id).bind(&harness).bind(binding_node_id.map(|id| id.as_uuid())).bind(f.now).execute(&mut *tx).await?;
+        let result = SealedFleetCredential {
+            credential_id: id.clone(),
+            provider,
+            config_version,
+            config,
+            sealed,
+            key_id,
+            binding: FleetCredentialBinding {
+                credential_id: id,
+                harness,
+                node_id: binding_node_id,
+            },
+        };
+        tx.commit().await?;
+        Ok(Some(result))
     }
 
     pub(super) async fn fleet_put_github_token(

@@ -269,6 +269,7 @@ dependencies = [
  "sha2",
  "similar",
  "sqlx",
+ "tempfile",
  "thiserror",
  "time",
  "tokio",

@@ -248,11 +248,9 @@ impl Daemon {
 
     async fn claim(&mut self) {
         while !self.drain && self.free() > 0 {
-            let harnesses: Vec<HarnessOffer> = self
-                .harnesses()
-                .into_iter()
-                .filter(HarnessOffer::signed_in)
-                .collect();
+            // Signed-out harnesses are offered too: the server admits one only with a vault
+            // API key bound to it, as only the server knows the bindings.
+            let harnesses: Vec<HarnessOffer> = self.harnesses();
             if harnesses.is_empty() {
                 return;
             }

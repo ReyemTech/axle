@@ -106,6 +106,122 @@ async fn fleet_page_lists_nodes_runs_and_the_no_key_banner() {
 }
 
 #[tokio::test]
+async fn fleet_credential_form_saves_bedrock_azure_and_vertex_with_bindings() {
+    let app = app_with(|config| {
+        config.secret_key = Some(
+            axle::delivery::seal::SecretKey::from_base64(
+                "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=",
+            )
+            .unwrap(),
+        );
+    })
+    .await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+
+    for (provider, provider_fields) in [
+        (
+            "amazon-bedrock",
+            vec![("bearer_token", "bedrock-token"), ("region", "us-east-1")],
+        ),
+        (
+            "azure",
+            vec![("api_key", "foundry-key"), ("resource", "my-resource")],
+        ),
+        (
+            "google-vertex",
+            vec![
+                (
+                    "service_account_json",
+                    r#"{"type":"service_account","project_id":"my-project"}"#,
+                ),
+                ("project", "my-project"),
+                ("region", "us-central1"),
+            ],
+        ),
+    ] {
+        let mut fields = vec![("provider", provider)];
+        fields.extend(provider_fields);
+        let saved = app
+            .post_form(
+                "/ui/fleet/credentials",
+                Some(&cookie),
+                &form(&csrf, &fields),
+            )
+            .await;
+        assert_eq!(saved.status, StatusCode::SEE_OTHER, "{}", saved.body);
+    }
+
+    let page = app.get("/ui/fleet", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let text = page.text();
+    for provider in ["amazon-bedrock", "azure", "google-vertex"] {
+        assert!(text.contains(provider), "{provider} missing: {text}");
+    }
+    for field in [
+        "bearer_token",
+        "service_account_json",
+        "region",
+        "resource",
+        "project",
+    ] {
+        assert_eq!(
+            page.attrs(
+                &format!("form[action='/ui/fleet/credentials'] [name='{field}']"),
+                "name"
+            )
+            .len(),
+            1
+        );
+    }
+    assert!(text.contains("Amazon Bedrock → Claude Code"), "{text}");
+    assert!(text.contains("Azure Foundry → Claude Code"), "{text}");
+    assert!(text.contains("Google Vertex AI → Claude Code"), "{text}");
+
+    let azure_id = app
+        .state
+        .store
+        .fleet_credentials()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|credential| credential.provider == "azure")
+        .unwrap()
+        .id;
+    let rotated = app
+        .post_form(
+            "/ui/fleet/credentials",
+            Some(&cookie),
+            &form(
+                &csrf,
+                &[
+                    ("credential_id", &azure_id),
+                    ("provider", "anthropic"),
+                    ("api_key", "replacement-foundry-key"),
+                    ("resource", "my-resource-v2"),
+                ],
+            ),
+        )
+        .await;
+    assert_eq!(rotated.status, StatusCode::SEE_OTHER, "{}", rotated.body);
+    let azure = app
+        .state
+        .store
+        .fleet_credentials()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|credential| credential.id == azure_id)
+        .unwrap();
+    assert_eq!(azure.provider, "azure");
+    assert_eq!(azure.config_version, 2);
+    assert_eq!(
+        azure.config,
+        serde_json::json!({ "resource": "my-resource-v2" })
+    );
+}
+
+#[tokio::test]
 async fn connect_a_node_shows_the_enroll_and_service_commands_once() {
     const { assert!(axle::ui::fleet::NODE_CLI_AVAILABLE) };
     let app = app().await;

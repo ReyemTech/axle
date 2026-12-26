@@ -1093,7 +1093,8 @@ async fn check_backfill(raw: &RawDb) {
          'snapshot_files', 'pending_changes', 'extension_registries', 'extension_approvals', \
          'extension_audit', 'fleet_nodes', 'fleet_runs', 'fleet_run_events', 'fleet_run_logs', \
          'fleet_run_github_tokens', 'config_bindings', 'event_sinks', 'sources', \
-         'source_disables', 'plugin_installs', 'plugin_answers'";
+         'source_disables', 'plugin_installs', 'plugin_answers', 'fleet_credentials', \
+         'fleet_credential_bindings', 'fleet_credential_fetches', 'fleet_credential_audit'";
     let scope = raw
         .text("SELECT CAST(id AS TEXT) FROM scopes WHERE name = 'default'")
         .await;

@@ -230,6 +230,13 @@ impl ScopeBackend for PostgresStore {
                 return Err(StoreError::ScopeActive);
             }
         }
+        // Credential audit history is immutable during ordinary use, but a full scope purge
+        // must remove it with the rest of that scope. The trigger accepts DELETE only when
+        // this transaction-local scope marker matches the audit row's scope.
+        sqlx::query("SELECT set_config('axl.purge_scope', $1, true)")
+            .bind(scope.to_string())
+            .execute(&mut *tx)
+            .await?;
         let batch = u64::from(batch.max(1));
         let mut left = batch;
         for table in PURGE_ORDER {
