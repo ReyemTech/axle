@@ -383,6 +383,142 @@ pub(super) fn make_private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
 }
 
+/// A skill name or one part of a file path a run writes: no separators, not `.` or `..`.
+fn plain_part(s: &str) -> bool {
+    !s.is_empty() && s != "." && s != ".." && !s.contains(['/', '\\', '\0']) && s.len() <= 255
+}
+
+/// Writes each skill's files under `<axle>/.claude/skills/<name>/`; how many skills were
+/// written. The server checked names and paths; a part that would leave the folder is
+/// skipped here too, as the text comes from third-party repositories.
+fn write_skills(axle: &Path, skills: &[wire::BundleSkill]) -> std::io::Result<usize> {
+    let root = axle.join(".claude/skills");
+    make_private_dir(axle)?;
+    let mut n = 0;
+    let mut seen = std::collections::HashSet::new();
+    // The server sends each name once; a repeat never overwrites the first.
+    for s in skills
+        .iter()
+        .filter(|s| plain_part(&s.name) && seen.insert(s.name.as_str()))
+    {
+        let dir = root.join(&s.name);
+        // Only a skill with its SKILL.md counts; the rest are skipped.
+        if !s.files.iter().any(|(p, _)| p == "SKILL.md") {
+            continue;
+        }
+        for (path, text) in &s.files {
+            if !path.split('/').all(plain_part) {
+                continue;
+            }
+            let file = dir.join(path);
+            if let Some(parent) = file.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            crate::client::config::write_private(&file, text.as_bytes())?;
+        }
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// How long one `claude plugin install` may take.
+const PLUGIN_INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Installs `p` for this run only and checks the installed commit; the installed plugin's
+/// folder, for `--plugin-dir`. The install runs with the run's own plugin directory
+/// (`CLAUDE_CODE_PLUGIN_CACHE_DIR`) and a private `HOME` and `CLAUDE_CONFIG_DIR` under
+/// `tmp/`, so it changes nothing in the machine's own Claude Code settings.
+async fn install_plugin(
+    cfg: &NodeConfig,
+    dirs: &RunDirs,
+    env: &[(String, String)],
+    p: &wire::AutoPlugin,
+    log: &Logger,
+) -> Result<PathBuf, String> {
+    use crate::shared::plugin_installs::{valid_commit, valid_name, valid_repo};
+    let name = format!("{}@{}", p.plugin, p.repo);
+    // Server text that reaches argv: an option-like or unpinned value is never passed.
+    if !(valid_name(&p.plugin) && valid_repo(&p.repo) && valid_commit(&p.commit)) {
+        return Err(format!("plugin {name}: not a valid pinned plugin"));
+    }
+    let cache = dirs.tmp.join("plugins");
+    let home = dirs.tmp.join("plugin-home");
+    for d in [&cache, &home.join(".claude")] {
+        make_private_dir(d).map_err(|e| format!("cannot create {}: {e}", d.display()))?;
+    }
+    let marketplace = format!("{}#{}", p.repo, p.commit);
+    log.node(&format!(
+        "installing plugin {} from {marketplace}",
+        p.plugin
+    ));
+    let run = tokio::process::Command::new(cfg.bin("claude-code"))
+        .args([
+            "plugin",
+            "install",
+            &p.plugin,
+            "--marketplace",
+            &marketplace,
+        ])
+        .args(["--scope", "user", "--json"])
+        .current_dir(&dirs.tmp)
+        .env_remove(crate::session_mode::SESSION_ENV)
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .env("HOME", &home)
+        .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+        .env("CLAUDE_CODE_PLUGIN_CACHE_DIR", &cache)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let out = match tokio::time::timeout(PLUGIN_INSTALL_TIMEOUT, run).await {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => return Err(format!("plugin {name}: cannot run claude: {e}")),
+        Err(_) => return Err(format!("plugin {name}: the install timed out")),
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for l in stdout
+        .lines()
+        .chain(String::from_utf8_lossy(&out.stderr).lines())
+    {
+        log.node(l);
+    }
+    let reply: serde_json::Value = stdout
+        .lines()
+        .rev()
+        .find_map(|l| serde_json::from_str(l.trim()).ok())
+        .unwrap_or_default();
+    let Some(id) = reply["pluginId"]
+        .as_str()
+        .filter(|_| out.status.success() && reply["outcome"] == "ok")
+    else {
+        let why = reply["message"].as_str().unwrap_or("no result");
+        return Err(format!("plugin {name}: the install failed: {why}"));
+    };
+    let installed: serde_json::Value = std::fs::read(cache.join("installed_plugins.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let entry = &installed["plugins"][id][0];
+    let (Some(sha), Some(dir)) = (
+        entry["gitCommitSha"].as_str(),
+        entry["installPath"].as_str(),
+    ) else {
+        return Err(format!("plugin {name}: no installed commit to check"));
+    };
+    // A short SHA matches its full one, as the session-start check reads them.
+    let same = |c: &str| {
+        let (a, b) = (c.to_ascii_lowercase(), sha.to_ascii_lowercase());
+        b.len() >= 7 && (a.starts_with(&b) || b.starts_with(&a))
+    };
+    if !p.allowed.iter().any(|c| same(c)) {
+        return Err(format!(
+            "plugin {name}: installed commit {sha} is not the approved {}",
+            p.commit
+        ));
+    }
+    log.node(&format!("plugin {id} installed at {sha}"));
+    Ok(PathBuf::from(dir))
+}
+
 /// Runs `git` with `env`, its output into the log; its exit code.
 async fn git_logged(args: &[&str], cwd: &Path, env: &[(String, String)], log: &Logger) -> i32 {
     let out = tokio::process::Command::new("git")
@@ -653,7 +789,7 @@ pub async fn exec_run(home: &Path, run: uuid::Uuid) -> i32 {
     } else {
         log.close().await;
     }
-    for d in [&dirs.tmp, &dirs.cfg] {
+    for d in [&dirs.tmp, &dirs.cfg, &dirs.axle] {
         let _ = std::fs::remove_dir_all(d);
     }
     code
@@ -728,6 +864,44 @@ async fn execute(
         return fail(format!("git clone failed (exit {code})"));
     }
 
+    let bundle = match api.bundle(claim.run, &claim.token, claim.epoch).await {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            log.node("the server sends runs no instructions or skills (an older release)");
+            wire::RunBundle::default()
+        }
+        Err(ApiError::Lost) => return None,
+        Err(e) => {
+            return fail(format!(
+                "could not get the run's instructions and skills: {e}"
+            ));
+        }
+    };
+    for repo in &bundle.pending {
+        log.node(&format!(
+            "the skills of {repo} were still being read: this run starts without them (skill_get serves them once read)"
+        ));
+    }
+    // Codex gets skills through `skill_get` only, and installs no plugins.
+    let claude = claim.harness == "claude-code";
+    let mut skills = false;
+    if claude && !bundle.skills.is_empty() {
+        match write_skills(&dirs.axle, &bundle.skills) {
+            Ok(n) => {
+                log.node(&format!("{n} skills for this run"));
+                skills = n > 0;
+            }
+            Err(e) => return fail(format!("cannot write the run's skills: {e}")),
+        }
+    }
+    let mut plugin_dirs = Vec::new();
+    for p in bundle.plugins.iter().filter(|_| claude) {
+        match install_plugin(cfg, &dirs, &env, p, log).await {
+            Ok(dir) => plugin_dirs.push(dir),
+            Err(why) => return fail(why),
+        }
+    }
+
     let launch_env = LaunchEnv {
         axl: &axl,
         server_url: &cfg.server_url,
@@ -740,6 +914,9 @@ async fn execute(
                     .then(|| home.join(".cargo")),
             )
             .collect(),
+        instructions: Some(bundle.instructions).filter(|t| !t.trim().is_empty()),
+        skills,
+        plugin_dirs,
     };
     let launch = harness::launch(cfg, claim, &dirs, &launch_env);
     for (path, text) in &launch.files {

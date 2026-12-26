@@ -45,7 +45,24 @@ d="$(dirname "$0")"
 case "$1" in
   --version) echo "2.1.351 (Claude Code)"; exit 0 ;;
   auth) [ -f "$d/signed-out" ] && exit 1; exit 0 ;;
+  plugin)
+    printf '%s\n' "$@" > "$d/plugin.argv"
+    { echo "CACHE=$CLAUDE_CODE_PLUGIN_CACHE_DIR"; echo "HOME=$HOME"; echo "CONFIG=$CLAUDE_CONFIG_DIR"; } > "$d/plugin.env"
+    sha="$(cat "$d/plugin-sha" 2>/dev/null)"
+    [ -n "$sha" ] || sha="${5#*#}"
+    mkdir -p "$CLAUDE_CODE_PLUGIN_CACHE_DIR/cache/p"
+    printf '{"version":2,"plugins":{"%s@m":[{"scope":"user","installPath":"%s","gitCommitSha":"%s"}]}}' "$3" "$CLAUDE_CODE_PLUGIN_CACHE_DIR/cache/p" "$sha" > "$CLAUDE_CODE_PLUGIN_CACHE_DIR/installed_plugins.json"
+    echo "{\"outcome\":\"ok\",\"pluginId\":\"$3@m\"}"
+    exit 0 ;;
 esac
+prev=""
+for a; do
+  case "$prev" in
+    --add-dir) [ -d "$a/.claude/skills" ] && (cd "$a/.claude/skills" && find . -type f | sort && cat ./*/SKILL.md) > "$d/skills.seen" ;;
+    --append-system-prompt-file) cp "$a" "$d/instructions.seen" ;;
+  esac
+  prev="$a"
+done
 {
   echo "AXL_TOKEN=$AXL_TOKEN"
   echo "AXL_HOST=$AXL_HOST"
@@ -152,8 +169,14 @@ impl Node {
             .await
             .unwrap();
         let store = Arc::new(SqliteStore::from_pool(pool).await.unwrap());
+        // A GitHub that takes connections and never answers: a source read never finishes
+        // (or leaves this machine) unless a test fills the skill cache itself.
+        let github = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let github_url = format!("http://{}", github.local_addr().unwrap());
+        std::mem::forget(github);
         let config = ServerConfig::from_lookup(|k| match k {
             "DATABASE_URL" => Some("sqlite::memory:".into()),
+            "AXL_GITHUB_API_URL" => Some(github_url.clone()),
             _ => None,
         })
         .unwrap();
@@ -347,6 +370,196 @@ create_timeout_secs = {create_timeout}"#
             .join(".axl/runs")
             .join(run.as_uuid().to_string())
     }
+}
+
+const MARKET_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+/// Owner instructions, one served skill and a workspace source set to `auto_install` with an
+/// approved install of plugin `tool`: what a run's bundle carries.
+async fn seed_bundle(node: &Node) {
+    seed(node, true).await;
+}
+
+/// The served skill `review` of `acme/skills` at [`MARKET_SHA`].
+fn review_skill() -> Vec<axle::service::sources::Skill> {
+    vec![axle::service::sources::Skill {
+        name: "review".into(),
+        description: "Review the diff.".into(),
+        body: "Read every hunk.".into(),
+        always: false,
+        path: "skills/review/SKILL.md".into(),
+        files: [("refs/list.md".to_string(), "Tests pass.".to_string())].into(),
+    }]
+}
+
+/// [`seed_bundle`], with the skill cache filled (`warm`) or left cold.
+async fn seed(node: &Node, warm: bool) {
+    let store = &node.state.store;
+    let now = time::OffsetDateTime::now_utc();
+    store
+        .put_setting(
+            axle::settings::SettingScope::User,
+            "agent.instructions",
+            Some(&serde_json::json!("Use conventional commits.")),
+            "human",
+            now,
+        )
+        .await
+        .unwrap();
+    let source = |repo: &str, mode: &str| axle::store::AgentSourceWrite {
+        id: uuid::Uuid::now_v7(),
+        repo: repo.into(),
+        path: String::new(),
+        reference: "main".into(),
+        revision: MARKET_SHA.into(),
+        policy: "review".into(),
+        mode: mode.into(),
+        applies_to: serde_json::json!("all"),
+        audience: serde_json::json!([]),
+        live_commit: None,
+        seen_commit: None,
+        origin: None,
+        now,
+    };
+    store
+        .put_source(&source("acme/skills", "serve"))
+        .await
+        .unwrap();
+    if warm {
+        node.state
+            .skills
+            .insert("acme/skills", "", MARKET_SHA, true, review_skill());
+    }
+    let market = store
+        .put_source(&source("acme/market", "install"))
+        .await
+        .unwrap();
+    assert!(
+        store
+            .set_source_auto_install(market.id, true)
+            .await
+            .unwrap()
+    );
+    let change = store
+        .create_pending_change(&axle::store::PendingChangeWrite {
+            id: uuid::Uuid::now_v7(),
+            kind: "source_install".into(),
+            subject: format!("acme/market @ {MARKET_SHA}"),
+            from_value: None,
+            to_value: Some(
+                serde_json::json!({"plugins": ["tool"], "inventory": [], "external": []}),
+            ),
+            snapshot_id: None,
+            created_at: now,
+        })
+        .await
+        .unwrap();
+    store
+        .decide_pending_change(change.id, "approved", "owner", now)
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_gets_its_instructions_skills_and_auto_installed_plugins() {
+    let mut node = Node::new().await;
+    seed_bundle(&node).await;
+    node.mode("ok");
+    let run = node.queue().await;
+    node.start();
+    let ended = node.wait_ended(run).await;
+    assert_eq!(ended.status, RunStatus::Finished, "{ended:?}");
+    let dir = node.run_dir(run);
+
+    // The skill as files under `axle/.claude/skills`, added with `--add-dir`.
+    let argv = node.file("claude.argv");
+    assert!(
+        argv.contains(&format!("--add-dir\n{}\n", dir.join("axle").display())),
+        "{argv}"
+    );
+    let seen = node.file("skills.seen");
+    assert!(seen.contains("./review/SKILL.md"), "{seen}");
+    assert!(seen.contains("./review/refs/list.md"), "{seen}");
+    assert!(seen.contains("name: \"review\""), "{seen}");
+    assert!(seen.contains("Read every hunk."), "{seen}");
+    // The composed instructions, appended to the system prompt.
+    let instructions = node.file("instructions.seen");
+    assert!(
+        instructions.contains("Use conventional commits."),
+        "{instructions}"
+    );
+    assert!(instructions.contains("`review`"), "{instructions}");
+
+    // The plugin, pinned, into the run's own plugin directory and a private config.
+    let plugin = node.file("plugin.argv");
+    assert_eq!(
+        plugin,
+        format!(
+            "plugin\ninstall\ntool\n--marketplace\nacme/market#{MARKET_SHA}\n--scope\nuser\n--json\n"
+        )
+    );
+    let env = node.file("plugin.env");
+    let tmp = dir.join("tmp");
+    assert!(
+        env.contains(&format!("CACHE={}", tmp.join("plugins").display())),
+        "{env}"
+    );
+    assert!(
+        env.contains(&format!("HOME={}", tmp.join("plugin-home").display())),
+        "{env}"
+    );
+    assert!(
+        argv.contains(&format!(
+            "--plugin-dir\n{}\n",
+            tmp.join("plugins/cache/p").display()
+        )),
+        "{argv}"
+    );
+    // The run's own files are wiped with its scratch.
+    assert!(!dir.join("axle").exists() && !tmp.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_bundle_waits_for_a_skill_source_still_being_read() {
+    let mut node = Node::new().await;
+    seed(&node, false).await;
+    node.mode("ok");
+    let run = node.queue().await;
+    node.start();
+    // The source's read finishes a moment after the run asked for its bundle.
+    let skills = node.state.skills.clone();
+    let clone = node.run_dir(run).join("clone");
+    tokio::spawn(async move {
+        let cloned = Instant::now() + Duration::from_secs(20);
+        while !clone.exists() && Instant::now() < cloned {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        skills.insert("acme/skills", "", MARKET_SHA, true, review_skill());
+    });
+    let ended = node.wait_ended(run).await;
+    assert_eq!(ended.status, RunStatus::Finished, "{ended:?}");
+    let seen = node.file("skills.seen");
+    assert!(seen.contains("./review/SKILL.md"), "{seen}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_auto_installed_plugin_at_another_commit_fails_the_run() {
+    let mut node = Node::new().await;
+    seed_bundle(&node).await;
+    std::fs::write(node.bin.join("plugin-sha"), "f".repeat(40)).unwrap();
+    node.mode("ok");
+    let run = node.queue().await;
+    node.start();
+    let ended = node.wait_ended(run).await;
+    assert_eq!(ended.status, RunStatus::Failed, "{ended:?}");
+    let error = ended.error.unwrap_or_default();
+    assert!(
+        error.contains(&format!("is not the approved {MARKET_SHA}")),
+        "{error}"
+    );
+    // The harness never started.
+    assert!(node.file("claude.argv").is_empty());
 }
 
 async fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {

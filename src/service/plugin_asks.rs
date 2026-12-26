@@ -85,27 +85,7 @@ pub struct Asks {
     pub updating: Vec<Updating>,
 }
 
-/// A GitHub `owner/repo`: each part ASCII letters, digits, `-`, `_` and `.`, not starting
-/// with `-` or `.`. Nothing else ever reaches a command line.
-pub fn valid_repo(repo: &str) -> bool {
-    let mut parts = repo.split('/');
-    let ok = |p: Option<&str>| p.is_some_and(|p| valid_name(p) && p.len() <= 100);
-    ok(parts.next()) && ok(parts.next()) && parts.next().is_none()
-}
-
-/// A plugin name: 1–64 ASCII letters, digits, `-`, `_` and `.`, not starting with `-` or `.`.
-pub fn valid_name(name: &str) -> bool {
-    (1..=64).contains(&name.len())
-        && !name.starts_with(['-', '.'])
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
-
-/// A full 40-hex commit SHA.
-pub fn valid_commit(commit: &str) -> bool {
-    commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit())
-}
+pub use crate::shared::plugin_installs::{valid_commit, valid_name, valid_repo};
 
 /// The install command, from validated names only, with the marketplace pinned to the
 /// approved commit (`owner/repo#<sha>`, the CLI's GitHub source with a ref); `None` when any
@@ -396,6 +376,73 @@ pub async fn for_session(
                     summary.clone(),
                     command,
                 ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The plugins a fleet run in `project` installs itself: those of workspace sources the owner
+/// set to `auto_install`, approved at the commit Axle serves, with names that validate and no
+/// refusal. A source the project turned off is left out.
+pub async fn auto_installs(
+    store: &dyn Store,
+    project: Option<&Project>,
+) -> StoreResult<Vec<crate::shared::fleet::AutoPlugin>> {
+    let disables = match project {
+        Some(p) => store.source_disables(p.id.as_uuid()).await?,
+        None => Vec::new(),
+    };
+    let mut out = Vec::new();
+    for source in store.list_sources().await? {
+        let disabled = disables
+            .iter()
+            .any(|d| d.kind == skills::KIND_SOURCE && d.target.eq_ignore_ascii_case(&source.repo));
+        if !source.auto_install
+            || source.applies_to != serde_json::json!("all")
+            || source.mode == "serve"
+            || disabled
+        {
+            continue;
+        }
+        let commit = skills::commit_of(&source).to_owned();
+        let Some(change) = approved_install(store, &source, &commit).await? else {
+            continue;
+        };
+        let value = change.to_value.unwrap_or_default();
+        let inventory: Vec<ContentEntry> = value
+            .get("inventory")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        if refusal(&inventory).is_some() {
+            continue;
+        }
+        let mut allowed = vec![commit.clone()];
+        allowed.extend(
+            value["external"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e["resolved_sha"].as_str())
+                .filter(|s| valid_commit(s))
+                .map(str::to_string),
+        );
+        let mut names: Vec<&str> = value["plugins"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        for name in names {
+            if command(name, &source.repo, &commit, true).is_some() {
+                out.push(crate::shared::fleet::AutoPlugin {
+                    plugin: name.into(),
+                    repo: source.repo.clone(),
+                    commit: commit.clone(),
+                    allowed: allowed.clone(),
+                });
             }
         }
     }

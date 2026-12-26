@@ -1068,6 +1068,20 @@ pub async fn remove_repo(store: &dyn Store, repo: &str) -> StoreResult<AgentSour
     Ok(s)
 }
 
+/// Turns a source's `auto_install` on or off (the owner, from the Agent context page only):
+/// fleet runs then install its approved plugins themselves. Only a workspace source (one for
+/// all projects) takes it on.
+pub async fn set_auto_install(store: &dyn Store, repo: &str, on: bool) -> StoreResult<()> {
+    let s = find_source(store.list_sources().await?, repo).ok_or(StoreError::NotFound("source"))?;
+    if !store.set_source_auto_install(s.id, on).await? {
+        return Err(StoreError::Invalid(format!(
+            "{} is not a source for all projects: only a workspace source installs on fleet runs",
+            s.repo
+        )));
+    }
+    Ok(())
+}
+
 fn valid_repo(repo: &str) -> bool {
     let mut p = repo.split('/');
     p.next().is_some_and(|s| !s.is_empty())

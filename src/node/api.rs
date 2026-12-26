@@ -255,4 +255,23 @@ impl NodeApi {
             Err(e) => Err(e),
         }
     }
+
+    /// `bundle`: the run's instructions, skills and auto-installed plugins; `None` from a
+    /// server older than this route (404), which the run goes on without.
+    pub async fn bundle(
+        &self,
+        run: Uuid,
+        token: &str,
+        epoch: i64,
+    ) -> Result<Option<wire::RunBundle>, ApiError> {
+        match self
+            .send(self.run_req(run, "bundle", token, epoch).json(&json!({})))
+            .await
+        {
+            Ok(res) => Self::json(res, "bundle").await.map(Some),
+            // Only a bare 404 (no route); a known run route answers with an `error` body.
+            Err(ApiError::Failed(why)) if why == "HTTP 404" => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
 }

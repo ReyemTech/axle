@@ -13,13 +13,15 @@ use crate::shared::fleet::{self as wire, HarnessOffer};
 /// A probe (`--version`, the login check) gets this long.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// The run's directories: `<work_root>/<run>/{clone,tmp,cfg}`.
+/// The run's directories: `<work_root>/<run>/{clone,tmp,cfg,axle}`. `axle` holds the run's
+/// skills (`axle/.claude/skills/`), added to Claude Code with `--add-dir`.
 #[derive(Debug, Clone)]
 pub struct RunDirs {
     pub root: PathBuf,
     pub clone: PathBuf,
     pub tmp: PathBuf,
     pub cfg: PathBuf,
+    pub axle: PathBuf,
 }
 
 impl RunDirs {
@@ -29,6 +31,7 @@ impl RunDirs {
             clone: root.join("clone"),
             tmp: root.join("tmp"),
             cfg: root.join("cfg"),
+            axle: root.join("axle"),
             root,
         }
     }
@@ -117,6 +120,13 @@ pub struct LaunchEnv<'a> {
     pub server_url: &'a str,
     /// `CARGO_HOME`, `CARGO_TARGET_DIR`: also writable under the sandbox.
     pub cargo_dirs: Vec<PathBuf>,
+    /// The composed instructions: Claude Code gets them appended to its system prompt (from
+    /// `cfg/instructions.md`), Codex ahead of its prompt.
+    pub instructions: Option<String>,
+    /// Skills were written under `dirs.axle`: Claude Code adds it with `--add-dir`.
+    pub skills: bool,
+    /// Installed plugins Claude Code loads for this run only (`--plugin-dir`).
+    pub plugin_dirs: Vec<PathBuf>,
 }
 
 /// The command line and files for `claim` (plan §9.3).
@@ -128,8 +138,14 @@ pub fn launch(
 ) -> Launch {
     let bin = cfg.bin(&claim.harness);
     let run_dir = dirs.root.display().to_string();
+    let instructions = env.instructions.as_deref().filter(|t| !t.trim().is_empty());
     if claim.harness == "codex" {
         let last = dirs.tmp.join("last.txt").display().to_string();
+        // Codex has no system prompt flag: the instructions go ahead of the task's prompt.
+        let prompt = match instructions {
+            Some(t) => format!("{t}\n\n---\n\n{}", claim.prompt),
+            None => claim.prompt.clone(),
+        };
         return Launch {
             program: bin,
             args: vec![
@@ -144,7 +160,7 @@ pub fn launch(
                 wire::CODEX_PROFILE.into(),
                 "-o".into(),
                 last,
-                claim.prompt.clone(),
+                prompt,
             ],
             files: Vec::new(),
         };
@@ -188,12 +204,22 @@ pub fn launch(
             settings.display().to_string(),
         ]);
     }
-    args.extend([
-        "--add-dir".into(),
-        run_dir,
-        "-n".into(),
-        format!("run-{}", claim.short),
-    ]);
+    args.extend(["--add-dir".into(), run_dir]);
+    if env.skills {
+        args.extend(["--add-dir".into(), dirs.axle.display().to_string()]);
+    }
+    if let Some(text) = instructions {
+        let file = dirs.cfg.join("instructions.md");
+        args.extend([
+            "--append-system-prompt-file".into(),
+            file.display().to_string(),
+        ]);
+        files.push((file, text.to_string()));
+    }
+    for dir in &env.plugin_dirs {
+        args.extend(["--plugin-dir".into(), dir.display().to_string()]);
+    }
+    args.extend(["-n".into(), format!("run-{}", claim.short)]);
     Launch {
         program: bin,
         args,
@@ -300,6 +326,9 @@ mod tests {
             axl: Path::new("/opt/homebrew/bin/axl"),
             server_url: "https://axle.example:7420",
             cargo_dirs: vec![PathBuf::from("/Users/n/.cargo")],
+            instructions: None,
+            skills: false,
+            plugin_dirs: vec![],
         }
     }
 
@@ -359,6 +388,39 @@ mod tests {
         );
         assert!(!joined.contains("--settings"), "{joined}");
         assert_eq!(l.files.len(), 1);
+    }
+
+    #[test]
+    fn instructions_skills_and_plugins_reach_each_harness() {
+        let dirs = RunDirs::new(Path::new("/w"), uuid::Uuid::nil());
+        let cfg = NodeConfig::new("https://axle.example", "mini");
+        let mut e = env();
+        e.instructions = Some("## Owner instructions\n\nBe brief.".into());
+        e.skills = true;
+        e.plugin_dirs = vec![PathBuf::from("/w/p/impeccable")];
+        let l = launch(&cfg, &claim("claude-code"), &dirs, &e);
+        let joined = l.args.join(" ");
+        let run = "/w/00000000-0000-0000-0000-000000000000";
+        for want in [
+            format!("--add-dir {run}/axle"),
+            format!("--append-system-prompt-file {run}/cfg/instructions.md"),
+            "--plugin-dir /w/p/impeccable".to_string(),
+        ] {
+            assert!(joined.contains(&want), "{want}: {joined}");
+        }
+        let (_, text) = l
+            .files
+            .iter()
+            .find(|(p, _)| p.ends_with("instructions.md"))
+            .unwrap();
+        assert!(text.contains("Be brief."));
+
+        // Codex: the instructions ahead of the prompt; no skills folder, no plugins.
+        let l = launch(&cfg, &claim("codex"), &dirs, &e);
+        let prompt = l.args.last().unwrap();
+        assert!(prompt.starts_with("## Owner instructions"), "{prompt}");
+        assert!(prompt.ends_with("[axl fleet] work it"), "{prompt}");
+        assert!(!l.args.join(" ").contains("--plugin-dir"));
     }
 
     #[test]
