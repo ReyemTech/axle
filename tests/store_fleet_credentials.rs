@@ -309,12 +309,14 @@ store_matrix!(
         assert_eq!(selected_again.credential_id, opened.credential_id);
         assert_eq!(selected_again.sealed, opened.sealed);
         assert!(env.write("anthropic-primary", 3, b"sealed-v3").await);
-        assert!(
-            env.store
-                .fleet_fetch_run_credential(fetch(run.lease_epoch, env.clock.now()))
-                .await
-                .unwrap()
-                .is_some_and(|retry| retry == opened),
+        let retry = env
+            .store
+            .fleet_fetch_run_credential(fetch(run.lease_epoch, env.clock.now()))
+            .await
+            .unwrap();
+        assert_eq!(
+            retry,
+            Some(opened.clone()),
             "the same run, node and epoch retry returns the original credential snapshot"
         );
         assert!(

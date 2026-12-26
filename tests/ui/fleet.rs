@@ -165,7 +165,14 @@ async fn fleet_credential_form_saves_bedrock_azure_and_vertex_with_bindings() {
         "resource",
         "project",
     ] {
-        assert_eq!(page.attrs(&format!("[name='{field}']"), "name").len(), 1);
+        assert_eq!(
+            page.attrs(
+                &format!("form[action='/ui/fleet/credentials'] [name='{field}']"),
+                "name"
+            )
+            .len(),
+            1
+        );
     }
     assert!(text.contains("Amazon Bedrock → Claude Code"), "{text}");
     assert!(text.contains("Azure Foundry → Claude Code"), "{text}");
