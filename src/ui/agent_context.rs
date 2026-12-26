@@ -272,15 +272,14 @@ pub async fn page(
         .map(|(s, file)| {
             let servable = skills::servable(&s) && !skills::official_pending(&s);
             let layer = skills::layer(&s, project.as_ref());
-            let disabled = disables
+            // Serving applies the project file's `[context] disable` to every source.
+            let by_file = file_disables
                 .iter()
-                .chain(
-                    file.is_some()
-                        .then_some(&file_disables)
-                        .into_iter()
-                        .flatten(),
-                )
                 .any(|d| d.kind == KIND_SOURCE && d.target == s.repo);
+            let disabled = by_file
+                || disables
+                    .iter()
+                    .any(|d| d.kind == KIND_SOURCE && d.target == s.repo);
             let locked = skills::locked(&locks, &s.repo);
             let state = match () {
                 _ if file.is_some_and(|(_, shadowed)| shadowed) => {
@@ -291,6 +290,7 @@ pub async fn page(
                 _ if project.is_none() && layer.is_none() => "Served to its projects",
                 _ if locked && disabled => "Locked by axle.toml: the disable is ignored",
                 _ if locked => "Locked by axle.toml",
+                _ if by_file => "Off for this project (by .axle/config.toml)",
                 _ if disabled => "Off for this project",
                 _ => "Served",
             };
@@ -328,7 +328,11 @@ pub async fn page(
                     .map(|d| format!("{}: {}", d.name, d.reason))
                     .collect(),
                 state,
-                switch: file.is_none() && project.is_some() && servable && layer.is_some(),
+                switch: file.is_none()
+                    && project.is_some()
+                    && servable
+                    && layer.is_some()
+                    && !by_file,
                 disabled,
                 locked,
                 from: file.map(|(from, _)| from),

@@ -144,8 +144,15 @@ pub fn render(v: &Value) -> String {
             .join(", "),
         other => other.as_str().unwrap_or_default().to_string(),
     };
+    let from = match v["from"].as_str() {
+        Some(".axle/config.toml") => {
+            "  From the project's .axle/config.toml (read-only: change it in its file)"
+        }
+        Some(_) => "  From the workspace repo's axle.toml (read-only: change it in its file)",
+        None => "",
+    };
     format!(
-        "{}  mode {}  policy {}  commit {}  applies to {}\n",
+        "{}  mode {}  policy {}  commit {}  applies to {}{from}\n",
         spec(v),
         s(v, "mode"),
         s(v, "policy"),
@@ -207,6 +214,21 @@ mod tests {
             render_check(&check),
             "acme/skills@main at commit abc\n  skill review  skills/review/SKILL.md\n  dropped hooks/hooks.json: runs code\n  runs code: the owner approves its install in Needs you\n"
         );
+    }
+
+    #[test]
+    fn names_the_file_a_read_only_source_comes_from() {
+        let row = |from: &str| {
+            json!({
+                "repo": "acme/tools", "ref": "", "path": "", "mode": "serve", "policy": "pin",
+                "revision": "abc", "applies_to": "all", "from": from,
+            })
+        };
+        assert_eq!(
+            render(&row(".axle/config.toml")),
+            "acme/tools@  mode serve  policy pin  commit abc  applies to all  From the project's .axle/config.toml (read-only: change it in its file)\n"
+        );
+        assert!(render(&row("axle.toml")).contains("From the workspace repo's axle.toml"));
     }
 
     #[test]

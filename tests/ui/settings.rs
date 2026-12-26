@@ -3350,6 +3350,79 @@ async fn agent_context_lists_config_file_sources() {
 }
 
 #[tokio::test]
+async fn agent_context_applies_the_project_files_disables_to_store_sources() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let now = app.state.clock.now();
+    let p = app
+        .state
+        .store
+        .upsert_project("github.com/acme/web", "web", now)
+        .await
+        .unwrap()
+        .id;
+    for repo in ["acme/tools", "acme/locked"] {
+        app.state
+            .store
+            .put_source(&axle::store::AgentSourceWrite {
+                id: uuid::Uuid::now_v7(),
+                repo: repo.into(),
+                path: String::new(),
+                reference: "main".into(),
+                revision: "c".repeat(40),
+                policy: "pin".into(),
+                mode: "serve".into(),
+                applies_to: json!([p.to_string()]),
+                audience: json!([]),
+                live_commit: None,
+                seen_commit: None,
+                origin: None,
+                now,
+            })
+            .await
+            .unwrap();
+    }
+    config_file(
+        &app,
+        None,
+        "w1aaaaaaaa",
+        "version = 1\nlock = [\"source:acme/locked\"]\n",
+        false,
+    )
+    .await;
+    config_file(
+        &app,
+        Some(p),
+        "r1bbbbbbbb",
+        "version = 1\n[context]\ndisable = [\"acme/tools\", \"acme/locked\"]\n",
+        false,
+    )
+    .await;
+    for c in app.state.store.open_pending_changes().await.unwrap() {
+        axle::service::config_files::decide(&*app.state.store, now, c.id, true, "owner")
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let page = app
+        .get(&format!("/ui/settings/context?scope={p}"), Some(&cookie))
+        .await;
+    assert!(
+        page.body
+            .contains("<td>Off for this project (by .axle/config.toml)</td>"),
+        "{}",
+        page.body
+    );
+    // The file decides: no switch for the repo it turns off.
+    assert!(!page.body.contains("name=\"target\" value=\"acme/tools\""));
+    // A lock still wins over the file's disable.
+    assert!(
+        page.body
+            .contains("<td>Locked by axle.toml: the disable is ignored</td>")
+    );
+}
+
+#[tokio::test]
 async fn agent_context_adds_refreshes_pins_and_removes_sources() {
     use crate::github_stub::{GithubStub, StubResponse};
     let stub = GithubStub::start().await;

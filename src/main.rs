@@ -721,7 +721,7 @@ enum SourcesCommand {
         #[arg(long, value_name = "KEY")]
         project: Vec<String>,
     },
-    /// The subscribed sources: ref, commit, mode, policy and where each applies
+    /// The sources, with config files' read-only ones: ref, commit, mode, policy and where each applies
     List,
     /// Read a source again: an auto source at its ref's head, a pin or review source at its
     /// commit (a review source says when a newer commit waits for review)

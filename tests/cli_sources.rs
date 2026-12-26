@@ -60,6 +60,7 @@ async fn add_list_validate_and_remove() {
         Arc::new(SystemClock),
         config,
     );
+    let served = state.store.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(axle::http::serve(listener, state, std::future::pending()));
@@ -106,7 +107,8 @@ async fn add_list_validate_and_remove() {
         go(SourcesCommand::List).await,
         "acme/skills@main  mode auto  policy review  commit aaaaaaaaaaaa  applies to all\n"
     );
-    let project = store
+    // Through the server's store, so its cached project list sees it.
+    let project = served
         .upsert_project(
             "github.com/acme/web",
             "acme/web",
@@ -148,6 +150,37 @@ async fn add_list_validate_and_remove() {
         off(store.source_disables(project.id.as_uuid()).await.unwrap()),
         [("skill".to_string(), "review".to_string())]
     );
+
+    // A source the project's .axle/config.toml names is listed after it, read-only.
+    let now = time::OffsetDateTime::now_utc();
+    let file = format!("version = 1\n[[sources]]\nrepo = \"acme/tools\"\nrev = \"{A}\"\n");
+    axle::service::config_files::apply(
+        &*served,
+        now,
+        &axle::service::config_files::FetchedFile {
+            project: Some(project.id),
+            commit: "r1bbbbbbbb",
+            blob_sha: "r1bbbbbbbb",
+            text: &file,
+            trusted: false,
+            fence: None,
+        },
+    )
+    .await
+    .unwrap();
+    for c in served.open_pending_changes().await.unwrap() {
+        axle::service::config_files::decide(&*served, now, c.id, true, "owner")
+            .await
+            .unwrap();
+    }
+    let list = go(SourcesCommand::List).await;
+    assert!(
+        list.ends_with(
+            "  From the project's .axle/config.toml (read-only: change it in its file)\n"
+        ),
+        "{list}"
+    );
+    assert!(list.contains("acme/tools@"), "{list}");
 
     assert_eq!(
         go(SourcesCommand::Remove("acme/skills".into())).await,

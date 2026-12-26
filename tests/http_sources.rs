@@ -243,3 +243,85 @@ async fn add_refresh_and_remove_a_project_source() {
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn list_shows_config_file_sources_read_only() {
+    let a = app().await;
+    let now = time::OffsetDateTime::now_utc();
+    a.store
+        .put_source(&axle::store::AgentSourceWrite {
+            id: uuid::Uuid::now_v7(),
+            repo: "acme/skills".into(),
+            path: String::new(),
+            reference: "main".into(),
+            revision: A.into(),
+            policy: "review".into(),
+            mode: "serve".into(),
+            applies_to: json!("all"),
+            audience: json!([]),
+            live_commit: None,
+            seen_commit: Some(A.into()),
+            origin: None,
+            now,
+        })
+        .await
+        .unwrap();
+    let project = a
+        .store
+        .get_project_by_key("github.com/acme/web")
+        .await
+        .unwrap()
+        .unwrap();
+    let text = format!("version = 1\n[[sources]]\nrepo = \"acme/tools\"\nrev = \"{B}\"\n");
+    axle::service::config_files::apply(
+        &*a.store,
+        now,
+        &axle::service::config_files::FetchedFile {
+            project: Some(project.id),
+            commit: "r1bbbbbbbb",
+            blob_sha: "r1bbbbbbbb",
+            text: &text,
+            trusted: false,
+            fence: None,
+        },
+    )
+    .await
+    .unwrap();
+    for c in a.store.open_pending_changes().await.unwrap() {
+        axle::service::config_files::decide(&*a.store, now, c.id, true, "owner")
+            .await
+            .unwrap();
+    }
+
+    let (status, list) = a.call("GET", "/v1/admin/sources", None, true).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let list = list.as_array().unwrap();
+    assert_eq!(list.len(), 2, "{list:?}");
+    assert_eq!(list[0]["repo"], "acme/skills");
+    assert_eq!(list[0]["from"], Value::Null);
+    assert_eq!(list[1]["repo"], "acme/tools");
+    assert_eq!(list[1]["from"], ".axle/config.toml");
+    assert_eq!(list[1]["policy"], "pin");
+    assert_eq!(list[1]["revision"], B);
+    assert_eq!(list[1]["id"], uuid::Uuid::nil().to_string());
+    assert_eq!(list[1]["applies_to"], json!(["github.com/acme/web"]));
+
+    // A repo only a file names is read-only here, not missing.
+    for verb in ["remove", "refresh"] {
+        let (status, v) = a
+            .call(
+                "POST",
+                &format!("/v1/admin/sources/{verb}"),
+                Some(json!({"repo": "acme/tools"})),
+                true,
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{verb}: {v}");
+        assert!(
+            v["detail"].as_str().unwrap().contains(
+                "acme/tools comes from .axle/config.toml: it is read-only here; change it in its file"
+            ),
+            "{v}"
+        );
+    }
+}
