@@ -113,6 +113,8 @@ fn source_json(s: &AgentSource, keys: &HashMap<String, String>) -> Value {
         // The config file a read-only row comes from (`skills::file_sources` gives it the nil
         // id); `null` for a source added with the CLI or on the page.
         "from": if s.id.is_nil() { s.origin.clone() } else { None },
+        // Set on a read-only row by `list` (`shadowed_in`); always `null` on a stored one.
+        "shadowed_in": null,
     })
 }
 
@@ -163,20 +165,15 @@ async fn list(State(state): State<AppState>) -> Response {
             .iter()
             .map(|p| (p.id.to_string(), p.key.clone()))
             .collect();
-        let mut list: Vec<Value> = state
-            .store
-            .list_sources()
-            .await?
-            .iter()
-            .map(|s| source_json(s, &keys))
-            .collect();
-        // Then the config files' sources, read-only.
-        list.extend(
-            file_rows(&state, &projects)
-                .await?
-                .iter()
-                .map(|s| source_json(s, &keys)),
-        );
+        let stored = state.store.list_sources().await?;
+        let mut list: Vec<Value> = stored.iter().map(|s| source_json(s, &keys)).collect();
+        // Then the config files' sources, read-only, each saying where an added source for
+        // the same repo takes its place.
+        list.extend(file_rows(&state, &projects).await?.iter().map(|s| {
+            let mut v = source_json(s, &keys);
+            v["shadowed_in"] = shadowed_in(s, &stored, &projects);
+            v
+        }));
         Ok::<_, StoreError>(list)
     }
     .await;
@@ -186,7 +183,40 @@ async fn list(State(state): State<AppState>) -> Response {
     }
 }
 
-/// The config files' sources: the workspace's, then each project's, once each.
+/// Where an added source for `file_row`'s repo takes its place, so the file's copy is not
+/// served there (`skills::shadows`, as on the Agent context page): `null` nowhere, `"all"`
+/// everywhere the row applies, else the project keys.
+fn shadowed_in(
+    file_row: &AgentSource,
+    stored: &[AgentSource],
+    projects: &[crate::domain::Project],
+) -> Value {
+    let shadowed = |p: Option<&crate::domain::Project>| {
+        stored.iter().any(|x| {
+            x.repo.eq_ignore_ascii_case(&file_row.repo)
+                && !crate::service::skills::official_pending(x)
+                && crate::service::skills::shadows(x, p)
+        })
+    };
+    if shadowed(None) {
+        return json!("all");
+    }
+    let keys: Vec<&str> = projects
+        .iter()
+        .filter(|p| crate::service::skills::layer(file_row, Some(p)).is_some() && shadowed(Some(p)))
+        .map(|p| p.key.as_str())
+        .collect();
+    let named = file_row.applies_to.as_array().map(Vec::len);
+    match keys.len() {
+        0 => Value::Null,
+        // Every project the row names is registered and shadowed.
+        n if named == Some(n) => json!("all"),
+        _ => json!(keys),
+    }
+}
+
+/// The config files' sources: the workspace file's entries as written (also those for
+/// projects not registered yet), then each project's, once each.
 async fn file_rows(
     state: &AppState,
     projects: &[crate::domain::Project],
@@ -194,17 +224,19 @@ async fn file_rows(
     let live = state.store.live_config_snapshots().await?;
     let mut seen = std::collections::HashSet::new();
     let mut rows = Vec::new();
-    for p in std::iter::once(None).chain(projects.iter().map(Some)) {
-        for s in crate::service::skills::file_sources(&live, p).0 {
-            let key = (
-                s.origin.clone(),
-                s.repo.clone(),
-                s.path.clone(),
-                s.applies_to.to_string(),
-            );
-            if seen.insert(key) {
-                rows.push(s);
-            }
+    let workspace = crate::service::skills::file_entries(&live, None);
+    let per_project = projects
+        .iter()
+        .flat_map(|p| crate::service::skills::file_sources(&live, Some(p)).0);
+    for s in workspace.into_iter().chain(per_project) {
+        let key = (
+            s.origin.clone(),
+            s.repo.clone(),
+            s.path.clone(),
+            s.applies_to.to_string(),
+        );
+        if seen.insert(key) {
+            rows.push(s);
         }
     }
     Ok(rows)

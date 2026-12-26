@@ -151,8 +151,20 @@ pub fn render(v: &Value) -> String {
         Some(_) => "  From the workspace repo's axle.toml (read-only: change it in its file)",
         None => "",
     };
+    // A file's copy an added source for the same repo takes the place of (`shadowed_in`).
+    let shadowed = match &v["shadowed_in"] {
+        Value::Array(keys) => format!(
+            " (not served in {}: the added source takes its place)",
+            keys.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Value::String(_) => " (not served: the added source takes its place)".into(),
+        _ => String::new(),
+    };
     format!(
-        "{}  mode {}  policy {}  commit {}  applies to {}{from}\n",
+        "{}  mode {}  policy {}  commit {}  applies to {}{from}{shadowed}\n",
         spec(v),
         s(v, "mode"),
         s(v, "policy"),
@@ -229,6 +241,26 @@ mod tests {
             "acme/tools@  mode serve  policy pin  commit abc  applies to all  From the project's .axle/config.toml (read-only: change it in its file)\n"
         );
         assert!(render(&row("axle.toml")).contains("From the workspace repo's axle.toml"));
+    }
+
+    #[test]
+    fn says_where_an_added_source_takes_a_file_rows_place() {
+        let row = |shadowed_in: Value| {
+            json!({
+                "repo": "acme/tools", "ref": "", "path": "", "mode": "serve", "policy": "pin",
+                "revision": "abc", "applies_to": "all", "from": "axle.toml",
+                "shadowed_in": shadowed_in,
+            })
+        };
+        assert!(!render(&row(Value::Null)).contains("not served"));
+        assert!(render(&row(json!("all"))).ends_with(
+            "(read-only: change it in its file) (not served: the added source takes its place)\n"
+        ));
+        assert!(
+            render(&row(json!(["github.com/a", "github.com/b"]))).ends_with(
+                " (not served in github.com/a, github.com/b: the added source takes its place)\n"
+            )
+        );
     }
 
     #[test]

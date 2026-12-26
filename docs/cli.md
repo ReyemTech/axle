@@ -1140,7 +1140,11 @@ approve in the browser.
   where it applies; its policy stays.
 - **`list`** shows each source with its ref, path, commit, mode, policy and where it applies,
   then the sources config files name, read-only, each with the file it comes from (`from` in
-  `--json`: `axle.toml` or `.axle/config.toml`; `null` for one added here).
+  `--json`: `axle.toml` or `.axle/config.toml`; `null` for one added here). Every entry of
+  the workspace repo's `axle.toml` is listed, also one whose `applies_to` names only projects
+  not registered yet. A file's source that a source added here takes the place of ends in
+  `(not served: …)`, or `(not served in <projects>: …)` when it is shadowed in some of the
+  projects it applies to only (`shadowed_in` in `--json`: `null`, `"all"` or the project keys).
 - **`refresh`** reads a source again. Only an `auto` source moves to its ref's current head;
   a `pin` or `review` source is read again at its commit, so new content never lands
   without you. For a `review` source it says when the ref has a newer commit, which waits
