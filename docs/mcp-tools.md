@@ -413,7 +413,9 @@ disk: at its first request it creates `~/.axl/skills-mcp/<harness>` when the har
 the extension, and removes it when not. While that file exists, the hook asks
 `GET /v1/context` with `X-Axl-Skills: mcp`, and the SessionStart text lists only the skills
 the extension cannot serve. The first session of a harness on a machine, before any bridge
-of it has run, still gets the full list in both places.
+of it has run, still gets the full list in both places. The file holds the last bridge's
+answer for that harness on the machine: after a switch to a client without the extension,
+the next SessionStart text can miss those skills once, and `whoami` still lists them.
 
 ### `plugin_answer`
 
