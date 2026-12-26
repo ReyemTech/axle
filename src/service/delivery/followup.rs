@@ -31,7 +31,8 @@ use crate::domain::{
 use crate::mcp::defuse;
 use crate::service::tasks::{Caller, DoneScope, NewTask, TaskService};
 use crate::store::{
-    EngineMark, EngineMarkWrite, PrKey, Store, StoreResult, cap_chars, handoff_ready,
+    ActionOutcome, EngineActionFilter, EngineMark, EngineMarkWrite, NewEngineWork, PrKey, Store,
+    StoreResult, WorkOrigin, WorkReason, cap_chars, handoff_ready,
 };
 
 /// The engine mark rule prefix of a follow-up (`pr_followup:<kind>`).
@@ -155,13 +156,16 @@ impl FollowupKind {
 
 /// Whether the owner of a handoff-ready PR counts as away: no session, a session with no
 /// heartbeat for `presence_stale` (offline since the last one), busy since its turn started,
-/// or with no turn reports and no tool call (quiet), for at least `grace`. An idle, live
-/// session is never away: it is woken as before.
+/// or with no turn reports and no tool call (quiet), for at least `grace`. A live session
+/// that is not idle also counts as away once `need` (when the fix was first asked for: its
+/// note, or its round) is `grace` old, so new turns do not keep resetting the grace. An
+/// idle, live session is never away: it is woken as before.
 pub fn owner_away(
     session: Option<&Session>,
     now: OffsetDateTime,
     presence_stale: Duration,
     grace: Duration,
+    need: Option<OffsetDateTime>,
 ) -> bool {
     let Some(s) = session else {
         return true;
@@ -169,11 +173,12 @@ pub fn owner_away(
     let since = if now - s.last_heartbeat_at > presence_stale {
         s.last_heartbeat_at
     } else {
-        match s.turn_state {
+        let since = match s.turn_state {
             TurnState::Idle => return false,
             TurnState::Busy => s.turn_state_at.unwrap_or(s.started_at),
             TurnState::Unknown => s.last_tool_call_at,
-        }
+        };
+        need.map_or(since, |n| since.min(n))
     };
     now - since >= grace
 }
@@ -688,17 +693,29 @@ impl DeliveryService {
             &extra,
         )
         .await?;
-        if (wanted.is_empty() && pending.is_empty())
-            || !self
-                .may_share(task, pr, snap.change.cross_repository)
-                .await?
-        {
+        if wanted.is_empty() && pending.is_empty() {
             return Ok(());
         }
+        let Some(grace) = self
+            .share_grace(task, pr, snap.change.cross_repository)
+            .await?
+        else {
+            return Ok(());
+        };
+        // A fix held only by the owner's grace is read again when the grace ends, so the
+        // follow-up opens then even if nothing else happens on the PR.
+        let mut held = false;
         for mark in pending {
             let Some(kind) = FollowupKind::from_rule(&mark.rule) else {
                 continue;
             };
+            if !self
+                .owner_is_away(task, grace, Some(mark.created_at))
+                .await?
+            {
+                held = true;
+                continue;
+            }
             let facts = match mark.detail[MARK_FACTS].as_str() {
                 Some(f) => f.to_string(),
                 None => facts(kind, snap, &marks),
@@ -707,6 +724,11 @@ impl DeliveryService {
                 .await?;
         }
         for kind in wanted {
+            let need = self.need_since(task, &key, kind).await?;
+            if !self.owner_is_away(task, grace, need).await? {
+                held = true;
+                continue;
+            }
             let facts = facts(kind, snap, &marks);
             let extra = extra(kind, &facts);
             if let Some(mark) = self.claim_round(&key, &marks, kind, pr, extra).await? {
@@ -714,6 +736,69 @@ impl DeliveryService {
                     .await?;
             }
         }
+        if held {
+            self.recheck_after(task, &key, grace).await?;
+        }
+        Ok(())
+    }
+
+    /// When the fix of `kind` on `task`'s PR `key` was asked for: its newest note sent
+    /// (`findings_note`, `ci_note`). `None` for other kinds, or before the note goes out.
+    async fn need_since(
+        &self,
+        task: &Task,
+        key: &PrKey,
+        kind: FollowupKind,
+    ) -> Result<Option<OffsetDateTime>, DeliveryError> {
+        let rule = match kind {
+            FollowupKind::Review => "findings_note",
+            FollowupKind::Ci => "ci_note",
+            _ => return Ok(None),
+        };
+        let notes = self
+            .store
+            .list_engine_actions(&EngineActionFilter {
+                repo_path: Some(key.repo_path.clone()),
+                number: Some(key.number),
+                rule: Some(rule.into()),
+                outcome: Some(ActionOutcome::Done),
+                task_id: Some(task.id.as_uuid()),
+                limit: 1,
+                ..EngineActionFilter::default()
+            })
+            .await?;
+        Ok(notes
+            .first()
+            .map(|a| a.finished_at.unwrap_or(a.first_seen_at)))
+    }
+
+    /// Queues PR `key` to be read again once `grace` has passed, unless `task`'s owner is
+    /// idle and live (it is woken instead, and never away while idle). A nudge only lowers
+    /// a queued read's time, and the PR's next read queues this again while it is held.
+    async fn recheck_after(
+        &self,
+        task: &Task,
+        key: &PrKey,
+        grace: Duration,
+    ) -> Result<(), DeliveryError> {
+        let now = self.clock.now();
+        if let Some(id) = task.owner_session_id
+            && let Some(s) = self.store.get_session(id).await?
+            && s.turn_state == TurnState::Idle
+            && now - s.last_heartbeat_at <= self.presence_stale
+        {
+            return Ok(());
+        }
+        self.store
+            .enqueue_engine_work(&NewEngineWork {
+                key,
+                reason: WorkReason::Nudge,
+                origin: WorkOrigin::Rule,
+                origin_detail: Some("follow-up owner grace"),
+                not_before: now + grace,
+                now,
+            })
+            .await?;
         Ok(())
     }
 
@@ -1009,27 +1094,60 @@ impl DeliveryService {
         pr: &TaskPr,
         fork: Option<bool>,
     ) -> Result<bool, DeliveryError> {
-        if fork == Some(true) {
-            return Ok(false);
+        match self.share_grace(task, pr, fork).await? {
+            Some(grace) => self.owner_is_away(task, grace, None).await,
+            None => Ok(false),
+        }
+    }
+
+    /// [`Self::may_share`] but for the owner: `work.followup_owner_grace` when the fixes may
+    /// go to another agent once the owner is away, else `None`.
+    async fn share_grace(
+        &self,
+        task: &Task,
+        pr: &TaskPr,
+        fork: Option<bool>,
+    ) -> Result<Option<Duration>, DeliveryError> {
+        if fork == Some(true) || task.owner_session_id.is_none() {
+            return Ok(None);
         }
         let settings =
             crate::service::settings::effective(&*self.store, Some(task.project_id)).await?;
         if !settings.share_followups() {
-            return Ok(false);
+            return Ok(None);
         }
         let push = self.store.task_push(task.id).await?;
         if !handoff_ready(task, push.as_ref(), pr) {
-            return Ok(false);
+            return Ok(None);
         }
+        Ok(Some(Duration::minutes(settings.followup_owner_grace())))
+    }
+
+    /// Whether `task`'s owner is away for `grace` ([`owner_away`]). `need` (when the fix was
+    /// asked for) counts only while the owner has not pushed since: a push is progress.
+    async fn owner_is_away(
+        &self,
+        task: &Task,
+        grace: Duration,
+        need: Option<OffsetDateTime>,
+    ) -> Result<bool, DeliveryError> {
         let Some(session) = task.owner_session_id else {
             return Ok(false);
+        };
+        let need = match need {
+            Some(n) => {
+                let push = self.store.task_push(task.id).await?;
+                push.is_none_or(|p| p.at <= n).then_some(n)
+            }
+            None => None,
         };
         let session = self.store.get_session(session).await?;
         Ok(owner_away(
             session.as_ref(),
             self.clock.now(),
             self.presence_stale,
-            Duration::minutes(settings.followup_owner_grace()),
+            grace,
+            need,
         ))
     }
 
@@ -1436,7 +1554,7 @@ mod tests {
     #[test]
     fn owner_away_after_the_grace_unless_idle() {
         let (stale, grace) = (Duration::seconds(90), Duration::minutes(5));
-        let away = |s: Option<&Session>| owner_away(s, NOW, stale, grace);
+        let away = |s: Option<&Session>| owner_away(s, NOW, stale, grace, None);
         assert!(away(None), "no session");
         let long = NOW - Duration::minutes(6);
         let short = NOW - Duration::minutes(2);
@@ -1453,6 +1571,18 @@ mod tests {
         // Offline: counted from the last heartbeat, even when the last report was idle.
         assert!(away(Some(&session(TurnState::Idle, long, long))));
         assert!(!away(Some(&session(TurnState::Idle, long, short))));
+        // A need older than the grace: a busy owner whose turn just started is away, an
+        // idle one is not.
+        let need = |s: &Session| owner_away(Some(s), NOW, stale, grace, Some(long));
+        assert!(need(&session(TurnState::Busy, short, NOW)));
+        assert!(!need(&session(TurnState::Idle, short, NOW)));
+        assert!(!owner_away(
+            Some(&session(TurnState::Busy, short, NOW)),
+            NOW,
+            stale,
+            grace,
+            Some(short)
+        ));
     }
 
     #[test]

@@ -893,7 +893,7 @@ task, so a new parent was put above it; the payload has `parent`, `previous_pare
 `subtask`), `workspace`, `pr_linked`, `pr_relinked`, `pr_unlinked`, `ci_changed` (the PR's CI
 word changed; GitHub source), `stage_reached`, `delivered`, the work-request events
 `request_created`, `request_approved`, `request_declined`, and Axle's wake-up notes `queued`,
-`routed`, `wake_sent`, `wake_failed`, and `autonomy_nudged` (autonomy woke the owner to carry
+`routed`, `wake_deferred`, `wake_sent`, `wake_failed`, and `autonomy_nudged` (autonomy woke the owner to carry
 on; payload `session_id`, `nudge`, `of`).
 A `done` event Axle's [auto-complete](delivery.md#auto-complete) wrote has `auto` in its
 payload: `clean_pr`, `merged`, or `released` (a live task whose delivery finished; with

@@ -1770,17 +1770,24 @@ impl WakeService {
         if self
             .paused(trigger, Some(task.id), Some(session), from, now)
             .await?
-            || self
-                .quiet(
-                    Some(task.project_id),
-                    trigger,
-                    Some(task.id),
-                    Some(session),
-                    from,
-                    now,
-                )
-                .await?
         {
+            self.note_owner_skip(task, session, trigger, "wake-ups paused", now)
+                .await?;
+            return Ok(None);
+        }
+        if self
+            .quiet(
+                Some(task.project_id),
+                trigger,
+                Some(task.id),
+                Some(session),
+                from,
+                now,
+            )
+            .await?
+        {
+            self.note_owner_skip(task, session, trigger, "quiet hours", now)
+                .await?;
             return Ok(None);
         }
         // Busy first: a steer-eligible wake may steer the running turn; anything else is
@@ -1931,7 +1938,9 @@ impl WakeService {
         })
     }
 
-    /// Logs a wake of the owner `session` about `task` that cannot be sent `skipped`, with why.
+    /// Logs a wake of the owner `session` about `task` that cannot be sent `skipped`, with why
+    /// (and, for a fix the owner owes, a `wake_failed` history event: see
+    /// [`Self::note_owner_skip`]).
     async fn skip_owner(
         &self,
         task: &Task,
@@ -1950,13 +1959,39 @@ impl WakeService {
             detail: Some(why.into()),
             at: now,
         })
+        .await?;
+        self.note_owner_skip(task, session, trigger, why, now).await
+    }
+
+    /// A `wake_failed` history event, with why, for an owner wake about a fix on its own PR
+    /// (review, CI, a conflict: [`orphans::droppable`]) that was not sent and not deferred,
+    /// so the task's history shows the owner was not told.
+    async fn note_owner_skip(
+        &self,
+        task: &Task,
+        session: SessionId,
+        trigger: WakeTrigger,
+        why: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        if !orphans::droppable(trigger) {
+            return Ok(());
+        }
+        self.note(
+            task.id,
+            TaskEventKind::WakeFailed,
+            Some(why.into()),
+            Some(json!({ "session_id": session.to_string(), "trigger": trigger.as_str() })),
+            now,
+        )
         .await
     }
 
     /// Defers a wake of `session` about `task` for `why` (busy, or a cap): one `pending_wakes`
     /// row per session and task (a later trigger replaces it, unless the row's own reason must
-    /// stay: see `orphans::keeps`), a `deferred` attempt, and, when the row is new, a
-    /// `wake_deferred` history event; both carry `why`.
+    /// stay: see `orphans::keeps`), a `deferred` attempt, and, when the row is new or the wake
+    /// is about a fix on the owner's own PR ([`orphans::droppable`]: review, CI, a conflict,
+    /// folded into a row already pending), a `wake_deferred` history event; both carry `why`.
     async fn defer(
         &self,
         task: &Task,
@@ -1998,12 +2033,12 @@ impl WakeService {
             at: now,
         })
         .await?;
-        if new {
+        if new || orphans::droppable(trigger) {
             self.note(
                 task.id,
                 TaskEventKind::WakeDeferred,
                 Some(why.into()),
-                Some(json!({ "session_id": session.to_string() })),
+                Some(json!({ "session_id": session.to_string(), "trigger": trigger.as_str() })),
                 now,
             )
             .await?;

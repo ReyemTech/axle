@@ -157,7 +157,8 @@ impl SqliteStore {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         // One upsert: the `CASE`s are the dedupe rules. A queued row keeps its backoff unless
-        // a nudge lowers it; a leased row only records that it must run again. A queued row
+        // a nudge lowers it; a leased row records that it must run again, at the time the first
+        // request since the claim asked for (a later nudge lowers it). A queued row
         // keeps the highest priority (and its origin) asked for. A leased row keeps the
         // running attempt's (a lease that runs out is claimed again at it) and gathers the
         // highest asked for since the claim in `next_*`, which the finish applies.
@@ -191,7 +192,9 @@ impl SqliteStore {
                                                     >= COALESCE(engine_work.next_priority, -1)
                                            THEN excluded.origin_detail
                                            ELSE engine_work.next_origin_detail END,
-                 not_before = CASE WHEN excluded.reason = 'nudge'
+                 not_before = CASE WHEN engine_work.state = 'leased' AND NOT engine_work.requeue
+                                   THEN excluded.not_before
+                                   WHEN excluded.reason = 'nudge'
                                    THEN MIN(engine_work.not_before, excluded.not_before)
                                    ELSE engine_work.not_before END,
                  requeue = CASE WHEN engine_work.state = 'leased' THEN 1

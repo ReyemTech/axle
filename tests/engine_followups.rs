@@ -1376,3 +1376,150 @@ store_matrix!(
         );
     }
 );
+
+/// A forge that reads PR #9 as `0` again: nothing new on the PR.
+struct Unchanged(PrSnapshot);
+
+#[async_trait::async_trait]
+impl Forge for Unchanged {
+    fn kind(&self) -> ForgeKind {
+        ForgeKind::Github
+    }
+    fn host(&self) -> &str {
+        "github.com"
+    }
+    fn capabilities(&self) -> Capabilities {
+        Ancestry.capabilities()
+    }
+    async fn observe_repo(
+        &self,
+        _repo: &ForgeRepo,
+        _known: &KnownHeads,
+    ) -> Result<RepoObservation, ObserveError> {
+        Ok(RepoObservation {
+            snapshots: Vec::new(),
+            truncated: false,
+            stopped: None,
+        })
+    }
+    async fn observe_one(
+        &self,
+        _repo: &ForgeRepo,
+        _number: i64,
+        _known: Option<&KnownHead>,
+    ) -> Result<Option<PrSnapshot>, ObserveError> {
+        Ok(Some(self.0.clone()))
+    }
+    async fn contains(
+        &self,
+        _repo: &ForgeRepo,
+        _commit: &str,
+        _target: &str,
+    ) -> Result<Option<bool>, ObserveError> {
+        Ok(None)
+    }
+}
+
+impl Fx {
+    /// The findings note on PR #9 went out now.
+    async fn findings_noted(&self) {
+        let key = snap(HEAD).key();
+        self.store
+            .record_engine_action(&axle::store::EngineActionWrite {
+                key: &key,
+                head_sha: HEAD,
+                rule: "findings_note",
+                task_id: Some(self.task.as_uuid()),
+                decision: axle::store::DecisionKind::Action,
+                action_kind: Some("note_findings"),
+                idempotency_key: Some("findings_note:github.com/acme/web#9:n1"),
+                reason: "review feedback",
+                mode: axle::store::ActionMode::Live,
+                outcome: axle::store::ActionOutcome::Done,
+                error_class: None,
+                credential: None,
+                detail: &serde_json::json!({}),
+                source: None,
+                now: self.clock.now(),
+            })
+            .await
+            .unwrap();
+    }
+
+    /// Runs every engine queue item due now, reading PR #9 as `s`. (finished, failed).
+    async fn drain(&self, s: &PrSnapshot) -> (usize, usize) {
+        axle::delivery::engine::observe::Observer::new(
+            self.store.clone(),
+            self.clock.clone(),
+            Arc::new(Unchanged(s.clone())),
+            Arc::new(|_| {}),
+        )
+        .with_projector(Arc::new(self.projector()))
+        .drain(1, Duration::minutes(10))
+        .await
+    }
+}
+
+/// PR #9 with an open review thread.
+fn reviewed() -> PrSnapshot {
+    let mut s = snap(HEAD);
+    s.threads.items = vec![thread(1)];
+    s
+}
+
+store_matrix!(
+    a_review_followup_opens_when_the_grace_ends,
+    |store| async move {
+        let f = fx(store).await;
+        f.project(&snap(HEAD)).await;
+        f.push(HEAD, false).await;
+        f.turn(TurnState::Busy).await;
+        f.advance(Duration::minutes(1)).await;
+        f.findings_noted().await;
+        f.advance(Duration::minutes(1)).await;
+        f.project(&reviewed()).await;
+        assert!(f.followups().await.is_empty(), "within the grace");
+        // The owner keeps taking new turns: each one used to restart the grace.
+        f.advance(Duration::minutes(2)).await;
+        f.turn(TurnState::Idle).await;
+        f.turn(TurnState::Busy).await;
+        // Nothing new on the PR: only the re-check queued at the grace's end reads it.
+        f.advance(Duration::minutes(2)).await;
+        assert_eq!(f.drain(&reviewed()).await, (0, 0), "not due yet");
+        f.advance(Duration::minutes(1)).await;
+        assert_eq!(f.drain(&reviewed()).await, (1, 0));
+        let subs = f.followups().await;
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0].title, "Fix review on PR #9");
+        // Opened once: no further re-check, and another read opens no second one.
+        assert_eq!(f.drain(&reviewed()).await, (0, 0));
+        f.project(&reviewed()).await;
+        assert_eq!(f.followups().await.len(), 1);
+    }
+);
+
+store_matrix!(
+    an_owner_who_pushed_within_the_grace_gets_no_review_followup,
+    |store| async move {
+        let f = fx(store).await;
+        f.project(&snap(HEAD)).await;
+        f.push(HEAD, false).await;
+        f.turn(TurnState::Busy).await;
+        f.advance(Duration::minutes(1)).await;
+        f.findings_noted().await;
+        f.advance(Duration::minutes(1)).await;
+        f.project(&reviewed()).await;
+        // The owner pushes a fix attempt in a new turn.
+        f.advance(Duration::minutes(2)).await;
+        f.turn(TurnState::Idle).await;
+        f.turn(TurnState::Busy).await;
+        f.push(HEAD, false).await;
+        f.advance(Duration::minutes(3)).await;
+        assert_eq!(f.drain(&reviewed()).await, (1, 0));
+        assert!(f.followups().await.is_empty(), "the owner is at it");
+        // Read while held, under its lease: the next re-check waits for the grace again.
+        assert_eq!(f.drain(&reviewed()).await, (0, 0));
+        f.advance(Duration::minutes(5)).await;
+        assert_eq!(f.drain(&reviewed()).await, (1, 0));
+    }
+);
