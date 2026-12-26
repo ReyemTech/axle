@@ -116,7 +116,8 @@ impl Env {
         self.store
             .consume_code(
                 &secret,
-                "node-one",
+                // A distinct host per call: enrolling the same host again removes its old node.
+                &format!("node-{}", uuid::Uuid::now_v7()),
                 self.clock.now(),
                 &NewToken {
                     id: node_token,
