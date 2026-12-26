@@ -85,7 +85,11 @@ impl Env {
                 reason: "test".into(),
                 max_runtime_minutes: 10,
                 max_retries: 0,
+                require_node: None,
+                require_labels: Vec::new(),
                 now: self.clock.now(),
+                max_live: None,
+                unreserved_only: false,
             })
             .await
             .unwrap()
@@ -160,6 +164,8 @@ impl Env {
                     token_id: TokenId::new(),
                     token_hash: "run-token-hash".into(),
                     now: self.clock.now(),
+                    max_running: None,
+                    held_autonomy: Vec::new(),
                 },
             )
             .await
