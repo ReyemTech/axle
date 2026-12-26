@@ -45,6 +45,29 @@ impl Env {
     }
 
     async fn setup_run(&self) -> (FleetNode, axle::store::FleetRun) {
+        let (node, run) = self.setup_queued("ok").await;
+        let claimed = self
+            .store
+            .fleet_claim(
+                node.id,
+                &ClaimOffer {
+                    harnesses: vec!["claude-code".into()],
+                    token_id: TokenId::new(),
+                    token_hash: format!("run-token-{}", uuid::Uuid::now_v7()),
+                    now: self.clock.now(),
+                    max_running: None,
+                    held_autonomy: Vec::new(),
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.id, run.id);
+        (node, claimed)
+    }
+
+    /// A queued run and an enrolled node offering Claude Code with `login`.
+    async fn setup_queued(&self, login: &str) -> (FleetNode, axle::store::FleetRun) {
         let token = common::token(&*self.store).await;
         let resolved = IdentityService::resolve(
             &*self.store,
@@ -141,7 +164,7 @@ impl Env {
                     harnesses: vec![HarnessOffer {
                         name: "claude-code".into(),
                         version: "1".into(),
-                        login: "ok".into(),
+                        login: login.into(),
                     }],
                     capacity: 1,
                     labels: vec![],
@@ -157,24 +180,7 @@ impl Env {
             .await
             .unwrap()
             .unwrap();
-        let claimed = self
-            .store
-            .fleet_claim(
-                node.id,
-                &ClaimOffer {
-                    harnesses: vec!["claude-code".into()],
-                    token_id: TokenId::new(),
-                    token_hash: format!("run-token-{}", uuid::Uuid::now_v7()),
-                    now: self.clock.now(),
-                    max_running: None,
-                    held_autonomy: Vec::new(),
-                },
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(claimed.id, run.id);
-        (node, claimed)
+        (node, run)
     }
 
     async fn write(&self, id: &str, version: i64, sealed: &[u8]) -> bool {
@@ -396,5 +402,71 @@ store_matrix!(
             1
         );
         assert!(!format!("{audit:?}").contains("sealed-v"));
+    }
+);
+
+store_matrix!(
+    a_signed_out_harness_claims_only_with_a_bound_vault_credential,
+    |store: Arc<dyn Store>| async move {
+        use axle::shared::fleet::{ClaimRequest, MIN_VERSIONS};
+        let env = Env::new(store.clone());
+        let (node, run) = env.setup_queued("needs_login").await;
+        let tasks = Arc::new(TaskService::new(
+            store.clone(),
+            env.clock.clone(),
+            Duration::minutes(15),
+            Duration::hours(2),
+            Duration::seconds(90),
+        ));
+        let svc = axle::service::fleet::FleetService::new(
+            store.clone(),
+            env.clock.clone(),
+            axle::events::EventBus::new(store.clone(), env.clock.clone()),
+            tasks,
+            None,
+            None,
+        );
+        let req = ClaimRequest {
+            free: 1,
+            harnesses: vec![HarnessOffer {
+                name: "claude-code".into(),
+                version: MIN_VERSIONS[0].1.into(),
+                login: "needs_login".into(),
+            }],
+        };
+        assert!(svc.claim(&node, &req).await.unwrap().is_none());
+
+        // A key bound to another node does not count for this one.
+        assert!(env.write("anthropic-vault", 1, b"sealed").await);
+        let (other, _) = env.setup_queued("ok").await;
+        let elsewhere = FleetCredentialBinding {
+            credential_id: "anthropic-vault".into(),
+            harness: "claude-code".into(),
+            node_id: Some(other.id),
+        };
+        assert!(
+            store
+                .fleet_bind_credential(&elsewhere, "owner", env.clock.now())
+                .await
+                .unwrap()
+        );
+        assert!(svc.claim(&node, &req).await.unwrap().is_none());
+
+        let here = FleetCredentialBinding {
+            node_id: Some(node.id),
+            ..elsewhere
+        };
+        assert!(
+            store
+                .fleet_bind_credential(&here, "owner", env.clock.now())
+                .await
+                .unwrap()
+        );
+        let claimed = svc
+            .claim(&node, &req)
+            .await
+            .unwrap()
+            .expect("vault-backed claim");
+        assert_eq!(claimed.run, run.id.as_uuid());
     }
 );

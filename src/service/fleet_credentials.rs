@@ -226,6 +226,37 @@ impl FleetService {
             .await?)
     }
 
+    /// The harnesses `node` can run on a vault credential: an active, unexpired API key bound
+    /// to the harness for this node or any node, with a compatible provider. Metadata only, so
+    /// it needs no `AXL_SECRET_KEY`. Subscription sign-ins stay on the node and never count.
+    pub async fn vault_harnesses(&self, node: FleetNodeId) -> Result<Vec<String>, StoreError> {
+        let now = self.clock.now();
+        let mut out = Vec::new();
+        for credential in self
+            .store
+            .fleet_credentials()
+            .await?
+            .into_iter()
+            .filter(|c| {
+                c.status == "active" && c.expires_at.is_none_or(|expires_at| expires_at > now)
+            })
+        {
+            for b in self.store.fleet_credential_bindings(&credential.id).await? {
+                if (b.node_id.is_none() || b.node_id == Some(node))
+                    && validate_provider_binding(
+                        &credential.provider,
+                        &b.harness,
+                        &credential.config,
+                    )
+                    && !out.contains(&b.harness)
+                {
+                    out.push(b.harness);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Whether this run has a compatible credential binding. This reveals metadata only and
     /// does not require `AXL_SECRET_KEY`, so nodes can skip the vault request on ordinary runs.
     pub async fn run_api_key_available(
@@ -233,25 +264,7 @@ impl FleetService {
         run: &FleetRun,
         node: FleetNodeId,
     ) -> Result<bool, FleetCredentialError> {
-        let metadata = self.store.fleet_credentials().await?;
-        let now = self.clock.now();
-        for credential in metadata.into_iter().filter(|c| {
-            c.status == "active" && c.expires_at.is_none_or(|expires_at| expires_at > now)
-        }) {
-            if validate_provider_binding(&credential.provider, &run.harness, &credential.config)
-                && self
-                    .store
-                    .fleet_credential_bindings(&credential.id)
-                    .await?
-                    .iter()
-                    .any(|b| {
-                        b.harness == run.harness && (b.node_id.is_none() || b.node_id == Some(node))
-                    })
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(self.vault_harnesses(node).await?.contains(&run.harness))
     }
 
     /// Atomically consumes a live run's binding, then opens the value server-side. The HTTP

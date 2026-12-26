@@ -347,6 +347,10 @@ Provider API keys can be stored in the server-side Fleet vault. Axle seals each 
 run only after the run has been claimed. The node receives it for that run and passes it
 only to the selected harness. Provider, model and endpoint settings are configuration, not
 secret values. A missing `AXL_SECRET_KEY` disables API-key vault storage and delivery.
+A harness with an active API key bound to it (for that node or any node) takes runs on that
+node even when it is not signed in there: the key is its sign-in for the run. Masking covers
+a credential file line by line and as the harness's JSON output escapes it, so a run that
+prints the file does not log its secrets.
 
 Subscription sign-in stays on the tenant's own node and inside the unmodified harness.
 Axle does not read, copy, store, refresh, relay or proxy Claude.ai subscription tokens or

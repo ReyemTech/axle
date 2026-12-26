@@ -503,11 +503,17 @@ impl FleetService {
         node: &FleetNode,
         req: &wire::ClaimRequest,
     ) -> Result<Option<wire::ClaimedRun>, FleetError> {
+        // A harness signed out on the node still runs on a vault API key bound to it.
+        let vault = if req.harnesses.iter().all(|h| h.signed_in()) {
+            Vec::new()
+        } else {
+            self.vault_harnesses(node.id).await?
+        };
         let offered: Vec<String> = req
             .harnesses
             .iter()
             .filter(|h| {
-                h.signed_in()
+                (h.signed_in() || vault.contains(&h.name))
                     && wire::HARNESSES.contains(&h.name.as_str())
                     && wire::version_accepted(&h.name, &h.version)
             })
