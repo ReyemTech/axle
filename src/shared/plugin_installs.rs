@@ -22,6 +22,10 @@ pub struct InstalledPlugin {
     /// The marketplace's `autoUpdate` switch: the harness updates it on its own.
     #[serde(default)]
     pub auto_update: Option<bool>,
+    /// The npm package an OpenCode plugin entry names (without its version); `None` for
+    /// Claude Code and Codex installs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
 }
 
 /// A GitHub `owner/repo`: each part ASCII letters, digits, `-`, `_` and `.`, not starting
@@ -44,4 +48,65 @@ pub fn valid_name(name: &str) -> bool {
 /// A full 40-hex commit SHA.
 pub fn valid_commit(commit: &str) -> bool {
     commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// An npm package name: `name` or `@scope/name`, each part 1–100 lowercase ASCII letters,
+/// digits, `-`, `_` and `.`, not starting with `-`, `_` or `.`.
+pub fn valid_package(package: &str) -> bool {
+    let part = |p: &str| {
+        (1..=100).contains(&p.len())
+            && !p.starts_with(['-', '_', '.'])
+            && p.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+            })
+    };
+    match package.strip_prefix('@') {
+        Some(scoped) => scoped
+            .split_once('/')
+            .is_some_and(|(scope, name)| part(scope) && part(name)),
+        None => part(package),
+    }
+}
+
+/// An exact package version: 1–64 ASCII letters, digits, `.`, `-` and `+`, starting with a
+/// digit (no ranges, tags or URLs).
+pub fn valid_version(version: &str) -> bool {
+    (1..=64).contains(&version.len())
+        && version.starts_with(|c: char| c.is_ascii_digit())
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+}
+
+/// An npm package spec (`pkg`, `pkg@1.2.3`, `@scope/pkg@1.2.3`) as its package and version;
+/// `None` for anything else (a path, a URL, a git spec).
+pub fn split_package(spec: &str) -> Option<(&str, Option<&str>)> {
+    let (package, version) = match spec[1.min(spec.len())..].rfind('@') {
+        Some(i) => (&spec[..i + 1], Some(&spec[i + 2..])),
+        None => (spec, None),
+    };
+    valid_package(package).then_some((package, version))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn package_specs_split_into_package_and_version() {
+        assert_eq!(split_package("pkg"), Some(("pkg", None)));
+        assert_eq!(split_package("pkg@1.2.3"), Some(("pkg", Some("1.2.3"))));
+        assert_eq!(split_package("@s/pkg"), Some(("@s/pkg", None)));
+        assert_eq!(
+            split_package("@s/pkg@1.0.0-beta"),
+            Some(("@s/pkg", Some("1.0.0-beta")))
+        );
+        for bad in ["", "@", "./x", "file:../x", "git+https://x/y", "Pkg", "a b", "@s", "x;id"] {
+            assert_eq!(split_package(bad), None, "{bad:?}");
+        }
+        assert!(valid_version("1.2.3") && valid_version("0.1.0-rc.1+b2"));
+        for bad in ["", "^1.2", "latest", "1.2 x", "1;id"] {
+            assert!(!valid_version(bad), "{bad:?}");
+        }
+    }
 }

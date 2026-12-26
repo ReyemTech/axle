@@ -32,6 +32,12 @@ pub struct LayoutContents {
     /// The approved commit of each plugin that lives in another repository (its marketplace
     /// entry's resolved SHA): what its installed `gitCommitSha` is compared with.
     pub commits: BTreeMap<String, String>,
+    /// The npm package spec (`package@version`, or `package`) of each plugin whose
+    /// marketplace entry fetches it from npm: what an OpenCode install adds.
+    pub packages: BTreeMap<String, String>,
+    /// The marketplace's `name`, as Codex names it once added: `.agents/plugins/
+    /// marketplace.json`'s when the tree has one, else the first `marketplace.json`'s.
+    pub marketplace: Option<String>,
 }
 
 /// One thing a plugin runs or pulls in: a hook, MCP or LSP server, `bin/` file, monitor, mod,
@@ -102,6 +108,8 @@ pub fn inspect_layout(files: impl IntoIterator<Item = (String, Vec<u8>)>) -> Lay
         plugins: Vec::new(),
         versions: BTreeMap::new(),
         commits: BTreeMap::new(),
+        packages: BTreeMap::new(),
+        marketplace: None,
     };
     for (path, bytes) in &files {
         if (path.contains("/commands/") || path.starts_with("commands/"))
@@ -183,11 +191,27 @@ fn inventory_manifest(path: &str, value: &serde_json::Value, out: &mut LayoutCon
         out.plugins.extend(name(value));
         version(value, out);
     }
+    if path.ends_with("marketplace.json")
+        && (out.marketplace.is_none() || path.ends_with(".agents/plugins/marketplace.json"))
+        && let Some(n) = name(value)
+    {
+        out.marketplace = Some(n);
+    }
     if let Some(plugins) = value.get("plugins").and_then(serde_json::Value::as_array) {
         for plugin in plugins {
             out.plugins.extend(name(plugin));
             version(plugin, out);
             let src = plugin.get("source").unwrap_or(plugin);
+            if src.get("source").and_then(serde_json::Value::as_str) == Some("npm")
+                && let (Some(n), Some(package)) =
+                    (name(plugin), src.get("package").and_then(|p| p.as_str()))
+            {
+                let spec = match src.get("version").and_then(|v| v.as_str()) {
+                    Some(v) => format!("{package}@{v}"),
+                    None => package.to_owned(),
+                };
+                out.packages.insert(n, spec);
+            }
             if src.get("source").and_then(serde_json::Value::as_str) == Some("github")
                 && let Some(repo) = src.get("repo").and_then(serde_json::Value::as_str)
             {
@@ -627,6 +651,25 @@ mod tests {
             removed.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
             ["left-pad"]
         );
+    }
+
+    #[test]
+    fn npm_packages_and_the_codex_marketplace_name_are_recorded() {
+        let claude = br#"{"name":"claude-name","plugins":[{"name":"js","source":{"source":"npm","package":"@acme/js","version":"1.2.0"}},{"name":"bare","source":{"source":"npm","package":"bare"}},{"name":"local","source":"./local"}]}"#;
+        let codex = br#"{"name":"codex-name","plugins":[]}"#;
+        let result = inspect_layout([
+            (".agents/plugins/marketplace.json".into(), codex.to_vec()),
+            (".claude-plugin/marketplace.json".into(), claude.to_vec()),
+        ]);
+        let packages: Vec<_> = result
+            .packages
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(packages, [("bare", "bare"), ("js", "@acme/js@1.2.0")]);
+        assert_eq!(result.marketplace.as_deref(), Some("codex-name"));
+        let only = inspect_layout([(".claude-plugin/marketplace.json".into(), claude.to_vec())]);
+        assert_eq!(only.marketplace.as_deref(), Some("claude-name"));
     }
 
     #[test]

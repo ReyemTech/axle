@@ -1207,11 +1207,27 @@ impl Bridge {
         // A resumed bridge's session is registered already: heartbeat it (a server that
         // forgot it answers 404, and it registers again).
         let mut registered = self.inner.config.resumed;
+        // OpenCode has no SessionStart hook: its bridge reports the installed plugins once,
+        // when the session is registered (`hook::plugins::read_opencode`).
+        let mut plugins_due = self.inner.config.harness == "opencode";
         let mut tick = tokio::time::interval(self.inner.config.heartbeat);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
             registered = self.guarded_round(&http, process, registered).await;
+            if registered && plugins_due {
+                plugins_due = false;
+                if let Some(plugins) = self
+                    .inner
+                    .config
+                    .home
+                    .as_deref()
+                    .and_then(crate::hook::plugins::read_opencode)
+                {
+                    let body = json!({ "session_id": process, "plugins": plugins });
+                    let _ = self.post(&http, "plugin-installs", body).await;
+                }
+            }
             let (due, idle) = due_natives(
                 &self.inner.native_seen.lock().expect("seen lock"),
                 Instant::now(),

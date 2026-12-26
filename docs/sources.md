@@ -75,7 +75,9 @@ On a fresh start, the Claude Code SessionStart hook reports the installed plugin
 `~/.claude/plugins/installed_plugins.json` and `known_marketplaces.json`, and the server
 records the expected ones in `plugin_installs`: whether each is installed, its install scope,
 version, `gitCommitSha` and whether its marketplace auto-updates (`autoUpdate`). A `user`-scope install has no project (it covers every project on
-the machine). See [`POST /v1/plugin-installs`](http-api.md#post-v1plugin-installs).
+the machine). The Codex SessionStart hook reports `codex plugin list --json` (Codex
+installs are machine-wide), and the OpenCode bridge reports the npm packages in OpenCode's
+global `plugin` list, once a session. See [`POST /v1/plugin-installs`](http-api.md#post-v1plugin-installs).
 
 ## Installing expected plugins
 
@@ -104,6 +106,24 @@ and the question's `id` (`<plugin>@<owner/repo>`):
 `installed`, `later` (asked again after 7 days or at a newly approved commit) or `never`. An
 answer to an `all` question is stored per host and harness; a project question's per host,
 harness and project.
+
+**Codex and OpenCode** install plugins for the whole machine, so their question's first
+option is **Install on this machine (all projects)**, for a source set for all projects or
+for a project list alike (a project question's answer is still stored for the project):
+
+| Harness | Command |
+|---|---|
+| Codex | `codex plugin marketplace add <owner/repo> --ref <commit> && codex plugin add <plugin>@<marketplace>` |
+| OpenCode | `opencode plugin add <package>@<version>` |
+
+The Codex marketplace is pinned to the approved commit with `--ref`, and installed by the
+marketplace's `name` (from `.agents/plugins/marketplace.json`, else the first
+`marketplace.json`, as the install card recorded it). OpenCode is asked only about a plugin
+whose marketplace entry fetches it from npm (`"source": {"source": "npm", "package": …,
+"version": …}`), with an exact version; an entry without one is not asked about. Install
+cards approved before this release recorded neither the marketplace name nor the packages,
+so Codex and OpenCode are asked nothing until the source's next approved commit. Only
+Claude Code installs are compared for updates and checked for their commit.
 
 Axle refuses to ask about the plugins of a source whose contents list a marketplace entry
 fetched by a command (`"source": "command"`, or a `command` in the entry's `source`) or a
@@ -160,6 +180,22 @@ A Claude Code fleet run then installs each approved plugin of that source itself
 the approved commit, and fails if the installed commit is not the approved one (or an
 approved external entry's). Refused sources and sources the run's project turned off are left
 out. See [Skills and plugins on a run](fleets.md#skills-and-plugins-on-a-run).
+
+## Switching off a plugin a project turned off
+
+When a project turns a source off and this machine reports one of its plugins installed
+machine-wide, the project's sessions are asked once: **Switch off here** / Leave on (a
+`switch_off` question in the same section and `plugin_asks`, counted in the three a session).
+
+| Harness | Switch off here |
+|---|---|
+| Claude Code | `claude plugin disable <plugin>@<marketplace> --scope local`, run from the project's folder |
+| Codex | no per-project disable command: the question names the edit, `[plugins."<plugin>@<marketplace>"]` with `enabled = false` in the project's `.codex/config.toml` |
+| OpenCode | no per-project switch: nothing is asked, the section and `plugin_asks.stays_on` only tell the user |
+
+The agent records `switched_off` or `left_on` with [`plugin_answer`](mcp-tools.md#plugin_answer);
+either is kept per machine, harness, project and plugin, so the question is not asked again
+(**Ask again** on the Agent context page clears it).
 
 ## Sources from config files
 

@@ -97,7 +97,7 @@ pub struct SkillGetParams {
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum PluginAnswerKind {
     /// The user said yes and the command ran.
     Installed,
@@ -109,6 +109,10 @@ pub enum PluginAnswerKind {
     Updated,
     /// An update question: Skip this version (asked again at the next approved version).
     Skip,
+    /// A switch-off question: Switch off here, and the command or edit was made.
+    SwitchedOff,
+    /// A switch-off question: Leave on.
+    LeftOn,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -742,7 +746,9 @@ impl AxleMcp {
              all projects is answered for this machine and harness; a project question for \
              this project only. An update question (`kind` `update`), answered for this \
              machine and project: `updated` after the update commands ran, `later` for Not \
-             now (asked again next session), `skip` for Skip this version."
+             now (asked again next session), `skip` for Skip this version. A switch-off \
+             question (`kind` `switch_off`), answered once for this machine and project: \
+             `switched_off` after the command or edit was made, `left_on` for Leave on."
         ),
         annotations(
             read_only_hint = false,
@@ -1615,17 +1621,20 @@ impl AxleMcp {
             PluginAnswerKind::Never => "never",
             PluginAnswerKind::Updated => "updated",
             PluginAnswerKind::Skip => "skip",
+            PluginAnswerKind::SwitchedOff => "switched_off",
+            PluginAnswerKind::LeftOn => "left_on",
         };
         let update = ask.kind == "update";
-        let fits = if update {
-            ["updated", "later", "skip"]
-        } else {
-            ["installed", "later", "never"]
+        let fits: &[&str] = match ask.kind {
+            "update" => &["updated", "later", "skip"],
+            "switch_off" => &["switched_off", "left_on"],
+            _ => &["installed", "later", "never"],
         };
         if !fits.contains(&answer) {
             return Err(ToolError::invalid(
-                "that answer is for the other kind of question: an install takes installed, \
-                 later or never; an update takes updated, later or skip",
+                "that answer is for another kind of question: an install takes installed, \
+                 later or never; an update takes updated, later or skip; a switch-off takes \
+                 switched_off or left_on",
             ));
         }
         self.state
@@ -1651,7 +1660,8 @@ impl AxleMcp {
             "scope": ask.scope,
             // `null`: not again (`never`; `skip` until a newer version) or next session
             // (`later` to an update).
-            "asked_again_after": (!matches!(answer, "never" | "skip") && !(update && answer == "later"))
+            "asked_again_after": (!matches!(answer, "never" | "skip" | "switched_off" | "left_on")
+                && !(update && answer == "later"))
                 .then(|| timestamp(now + plugin_asks::ASK_AGAIN)),
         }))
     }

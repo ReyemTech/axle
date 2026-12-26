@@ -1124,7 +1124,13 @@ change appends a `workspace` event to the task's history. A workspace set explic
 
 The Claude Code SessionStart hook's report of the harness's installed plugins, read from
 `~/.claude/plugins/installed_plugins.json` and `known_marketplaces.json` on a fresh start
-(no process is started; any failure sends nothing). A `project` or `local` install is sent
+(no process is started; any failure sends nothing). The Codex SessionStart hook sends the
+output of `codex plugin list --json` (every install is `user` scope, with its version and its
+GitHub marketplace as `marketplace_repo`; killed at the hook's network budget). The OpenCode
+bridge sends the npm entries of OpenCode's global config `plugin` list once its session is
+registered, each with `package` (and its version when the entry pins one) instead of a
+marketplace; the server matches a package to the plugin whose approved marketplace entry
+fetches it from npm. A `project` or `local` install is sent
 only when the session runs in its folder, and the folder itself is not sent. `204` with no
 body.
 

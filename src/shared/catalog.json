@@ -691,7 +691,7 @@
   },
   {
     "name": "plugin_answer",
-    "description": "Identity is automatic; never pass ids or tokens for yourself. Record the user's answer to a plugin question by its `id` (`whoami`'s `plugin_asks`, also in the SessionStart text). An install question (`kind` `install`): `installed` after the install command ran, `later` for Not now (asked again after 7 days or at a newly approved commit), `never`. A question for all projects is answered for this machine and harness; a project question for this project only. An update question (`kind` `update`), answered for this machine and project: `updated` after the update commands ran, `later` for Not now (asked again next session), `skip` for Skip this version.",
+    "description": "Identity is automatic; never pass ids or tokens for yourself. Record the user's answer to a plugin question by its `id` (`whoami`'s `plugin_asks`, also in the SessionStart text). An install question (`kind` `install`): `installed` after the install command ran, `later` for Not now (asked again after 7 days or at a newly approved commit), `never`. A question for all projects is answered for this machine and harness; a project question for this project only. An update question (`kind` `update`), answered for this machine and project: `updated` after the update commands ran, `later` for Not now (asked again next session), `skip` for Skip this version. A switch-off question (`kind` `switch_off`), answered once for this machine and project: `switched_off` after the command or edit was made, `left_on` for Leave on.",
     "inputSchema": {
       "$defs": {
         "PluginAnswerKind": {
@@ -719,6 +719,16 @@
             {
               "const": "skip",
               "description": "An update question: Skip this version (asked again at the next approved version).",
+              "type": "string"
+            },
+            {
+              "const": "switched_off",
+              "description": "A switch-off question: Switch off here, and the command or edit was made.",
+              "type": "string"
+            },
+            {
+              "const": "left_on",
+              "description": "A switch-off question: Leave on.",
               "type": "string"
             }
           ]

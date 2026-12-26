@@ -10,6 +10,13 @@
 //! (asked again next session) or Skip this version (remembered per machine, project, plugin
 //! and version). When the harness updates the plugin's marketplace on its own, nothing is
 //! asked: the update is only reported.
+//!
+//! Claude Code, Codex and OpenCode are asked to install (Codex and OpenCode install for the
+//! whole machine; OpenCode only plugins whose marketplace entry names an npm package); only
+//! Claude Code is asked to update. When a project turned a source off and this machine has
+//! one of its plugins installed machine-wide, the session is asked once per machine and
+//! project whether to switch it off there (Claude Code runs a command, Codex gets a config
+//! edit, OpenCode has no per-project switch and is only told).
 use serde::Serialize;
 use time::{Duration, OffsetDateTime};
 
@@ -23,12 +30,23 @@ pub const MAX_ASKS: usize = 3;
 /// A `later` or `installed` answer is asked again after this long (or at a new commit).
 pub const ASK_AGAIN: Duration = Duration::days(7);
 /// The answers `plugin_answer` takes: an install question's, then an update question's.
-pub const ANSWERS: [&str; 5] = ["installed", "later", "never", "updated", "skip"];
+pub const ANSWERS: [&str; 7] = [
+    "installed",
+    "later",
+    "never",
+    "updated",
+    "skip",
+    "switched_off",
+    "left_on",
+];
+/// A switch-off question's answers: either one holds for good.
+const SWITCH_ANSWERS: [&str; 2] = ["switched_off", "left_on"];
 /// The pending-change kind of the "installed commit not approved" card on Needs you.
 pub const COMMIT_KIND: &str = "plugin_commit";
-/// The only harness whose installs are detected and whose command Axle builds (Codex and
-/// OpenCode are a later step).
+/// The harness whose installs are updated and whose commits are checked.
 const HARNESS: &str = "claude-code";
+/// The harnesses whose installs are detected and asked about.
+const HARNESSES: [&str; 3] = [HARNESS, "codex", "opencode"];
 
 /// One question for the user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -40,7 +58,8 @@ pub struct Ask {
     pub repo: String,
     /// The commit the owner approved, which Axle serves.
     pub commit: String,
-    /// `install` (the plugin is missing) or `update` (an approved update is not installed).
+    /// `install` (the plugin is missing), `update` (an approved update is not installed) or
+    /// `switch_off` (the project turned the source off, the plugin is on machine-wide).
     pub kind: &'static str,
     /// For an update: the installed version (manifest version or commit) and the approved
     /// one, which "Skip this version" remembers.
@@ -52,9 +71,12 @@ pub struct Ask {
     /// What the source runs, counted by kind, in Axle's words.
     pub summary: String,
     pub question: String,
-    pub options: [&'static str; 3],
-    /// The exact command to run on the first option.
+    pub options: Vec<&'static str>,
+    /// The exact command to run on the first option; empty when it is a file edit instead.
     pub command: String,
+    /// The file edit to make on the first option, where the harness has no command for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edit: Option<String>,
     /// The project the answer is stored for (`None`: the whole machine).
     #[serde(skip)]
     pub at: Option<uuid::Uuid>,
@@ -83,6 +105,9 @@ pub struct Asks {
     pub asks: Vec<Ask>,
     pub refused: Vec<Refused>,
     pub updating: Vec<Updating>,
+    /// Plugins on machine-wide in a harness with no per-project switch, though the project
+    /// turned their source off: reported, not asked about.
+    pub stays_on: Vec<Refused>,
 }
 
 pub use crate::shared::plugin_installs::{valid_commit, valid_name, valid_repo};
@@ -96,6 +121,44 @@ pub fn command(plugin: &str, repo: &str, commit: &str, everywhere: bool) -> Opti
         let scope = if everywhere { "user" } else { "local" };
         format!(
             "claude plugin install {plugin} --marketplace '{repo}#{commit}' --scope {scope} --json"
+        )
+    })
+}
+
+/// The Codex install commands, from validated names only: add the marketplace pinned to the
+/// approved commit (`--ref`), then install the plugin from it by the marketplace's name.
+pub fn codex_command(plugin: &str, market: &str, repo: &str, commit: &str) -> Option<String> {
+    (valid_name(plugin) && valid_name(market) && valid_repo(repo) && valid_commit(commit)).then(
+        || {
+            format!(
+                "codex plugin marketplace add {repo} --ref {commit} && \
+                 codex plugin add {plugin}@{market}"
+            )
+        },
+    )
+}
+
+/// The OpenCode install command for an npm spec, only with an exact version, so it never
+/// installs whatever the registry serves next.
+pub fn opencode_command(spec: &str) -> Option<String> {
+    let (package, version) = crate::shared::plugin_installs::split_package(spec)?;
+    let version = version.filter(|v| crate::shared::plugin_installs::valid_version(v))?;
+    Some(format!("opencode plugin add {package}@{version}"))
+}
+
+/// Claude Code's switch-off command for one project, run from its folder.
+pub fn disable_command(plugin: &str, market: &str) -> Option<String> {
+    (valid_name(plugin) && valid_name(market))
+        .then(|| format!("claude plugin disable {plugin}@{market} --scope local"))
+}
+
+/// The Codex config edit that switches a plugin off for one project (Codex has no
+/// per-project disable command).
+pub fn codex_disable_edit(plugin: &str, market: &str) -> Option<String> {
+    (valid_name(plugin) && valid_name(market)).then(|| {
+        format!(
+            "in the project's `.codex/config.toml` (create it if missing), add \
+             `[plugins.\"{plugin}@{market}\"]` with `enabled = false`"
         )
     })
 }
@@ -197,7 +260,7 @@ pub async fn for_session(
     now: OffsetDateTime,
 ) -> StoreResult<Asks> {
     let mut out = Asks::default();
-    if harness != HARNESS {
+    if !HARNESSES.contains(&harness) {
         return Ok(out);
     }
     let installs: Vec<_> = store
@@ -225,7 +288,13 @@ pub async fn for_session(
         let disabled = disables
             .iter()
             .any(|d| d.kind == skills::KIND_SOURCE && d.target.eq_ignore_ascii_case(&source.repo));
-        if source.mode == "serve" || built_in || disabled {
+        if source.mode == "serve" || built_in {
+            continue;
+        }
+        if disabled {
+            if let Some(p) = project {
+                switch_off(&mut out, &source.repo, &installs, &answers, harness, p);
+            }
             continue;
         }
         let everywhere = layer == "workspace";
@@ -269,6 +338,10 @@ pub async fn for_session(
                 .filter(|r| r.installed && r.plugin.split('@').next() == Some(name))
                 .max_by_key(|r| r.project_id.is_some());
             if let Some(row) = installed {
+                // Only Claude Code installs are compared and updated.
+                if harness != HARNESS {
+                    continue;
+                }
                 let want = versions.and_then(|v| v.get(name)).and_then(|v| v.as_str());
                 // A plugin from another repository is approved at its entry's commit.
                 let approved = commits
@@ -341,8 +414,9 @@ pub async fn for_session(
                         },
                         summary: summary.clone(),
                         question,
-                        options: ["Update", "Not now", "Skip this version"],
+                        options: vec!["Update", "Not now", "Skip this version"],
                         command,
+                        edit: None,
                         at: project_id,
                     });
                 }
@@ -357,7 +431,19 @@ pub async fn for_session(
                 continue;
             }
             // A name that could carry shell text is never asked about.
-            let Some(command) = command(name, &source.repo, &commit, everywhere) else {
+            let command = match harness {
+                "codex" => value
+                    .get("marketplace")
+                    .and_then(|m| m.as_str())
+                    .and_then(|m| codex_command(name, m, &source.repo, &commit)),
+                "opencode" => value
+                    .get("packages")
+                    .and_then(|p| p.get(name))
+                    .and_then(|p| p.as_str())
+                    .and_then(opencode_command),
+                _ => command(name, &source.repo, &commit, everywhere),
+            };
+            let Some(command) = command else {
                 continue;
             };
             let at = if everywhere { None } else { project_id };
@@ -375,6 +461,7 @@ pub async fn for_session(
                     project.filter(|_| !everywhere),
                     summary.clone(),
                     command,
+                    harness,
                 ));
             }
         }
@@ -454,6 +541,7 @@ pub async fn auto_installs(
 fn quiet(a: &PluginAnswer, commit: &str, now: OffsetDateTime) -> bool {
     // An update answer (it names a version) says nothing about installing.
     a.version.is_none()
+        && !SWITCH_ANSWERS.contains(&a.answer.as_str())
         && (a.answer == "never"
             || (["later", "installed"].contains(&a.answer.as_str())
                 && a.approved_commit == commit
@@ -532,6 +620,86 @@ pub fn summary(inventory: &[ContentEntry]) -> String {
     }
 }
 
+/// The switch-off questions for a source `project` turned off: one per plugin of it this
+/// machine has on machine-wide, unless this machine already answered for this project.
+fn switch_off(
+    out: &mut Asks,
+    repo: &str,
+    installs: &[PluginInstall],
+    answers: &[PluginAnswer],
+    harness: &str,
+    project: &Project,
+) {
+    let at = Some(project.id.as_uuid());
+    let mut seen = Vec::new();
+    for row in installs.iter().filter(|r| {
+        r.installed && r.project_id.is_none() && r.repo.eq_ignore_ascii_case(repo)
+    }) {
+        let (name, market) = row.plugin.split_once('@').unwrap_or((&row.plugin, ""));
+        if seen.contains(&name) {
+            continue;
+        }
+        seen.push(name);
+        let answered = answers.iter().any(|a| {
+            a.project_id == at
+                && a.plugin == name
+                && a.repo.eq_ignore_ascii_case(repo)
+                && SWITCH_ANSWERS.contains(&a.answer.as_str())
+        });
+        if answered {
+            continue;
+        }
+        let (command, edit) = match harness {
+            "opencode" => {
+                out.stays_on.push(Refused {
+                    plugin: name.into(),
+                    repo: repo.into(),
+                    reason: "this project turned its source off, but OpenCode has no \
+                             per-project switch: it stays on here",
+                });
+                continue;
+            }
+            // A name that could carry shell text is never asked about.
+            "codex" => match codex_disable_edit(name, market) {
+                Some(e) => (String::new(), Some(e)),
+                None => continue,
+            },
+            _ => match disable_command(name, market) {
+                Some(c) => (c, None),
+                None => continue,
+            },
+        };
+        if out.asks.len() >= MAX_ASKS {
+            return;
+        }
+        let how = match &edit {
+            Some(e) => format!("Switching it off here means one file edit: {e}."),
+            None => "Switching it off here runs the command from the project's folder.".into(),
+        };
+        out.asks.push(Ask {
+            id: format!("{name}@{repo}"),
+            plugin: name.into(),
+            repo: repo.into(),
+            commit: String::new(),
+            kind: "switch_off",
+            installed: None,
+            version: None,
+            scope: "project",
+            summary: String::new(),
+            question: format!(
+                "**{name}** ({repo}) is installed for all projects on this machine, but this \
+                 project ({}) turned its source off. Switch it off here? {how} Other projects \
+                 keep it.",
+                project.key
+            ),
+            options: vec!["Switch off here", "Leave on"],
+            command,
+            edit,
+            at,
+        });
+    }
+}
+
 fn ask(
     plugin: &str,
     repo: &str,
@@ -539,18 +707,55 @@ fn ask(
     project: Option<&Project>,
     summary: String,
     command: String,
+    harness: &str,
 ) -> Ask {
     let short = &commit[..commit.len().min(7)];
     let head = format!("**{plugin}** ({repo} @ {short}, approved by the owner)");
     let check = "The command pins that commit, and Axle checks the installed commit at the next \
                  session start.";
+    if harness != HARNESS {
+        let (whole, pin) = if harness == "codex" {
+            (
+                "Codex installs plugins for the whole machine",
+                "The command pins the marketplace at that commit.",
+            )
+        } else {
+            (
+                "OpenCode adds it to its global configuration",
+                "The command pins the package version the approved marketplace entry names.",
+            )
+        };
+        let set = match project {
+            None => "all your projects".to_string(),
+            Some(p) => format!("this project ({})", p.key),
+        };
+        return Ask {
+            question: format!(
+                "{head} is set for {set}. {summary} Install it? {whole}: it will load in every \
+                 repository on this machine, including ones Axle does not know. {pin}"
+            ),
+            options: vec!["Install on this machine (all projects)", "Not now", "Never"],
+            scope: if project.is_some() { "project" } else { "machine" },
+            kind: "install",
+            installed: None,
+            version: None,
+            at: project.map(|p| p.id.as_uuid()),
+            id: format!("{plugin}@{repo}"),
+            plugin: plugin.into(),
+            repo: repo.into(),
+            commit: commit.into(),
+            summary,
+            command,
+            edit: None,
+        };
+    }
     match project {
         None => Ask {
             question: format!(
                 "{head} is set for all your projects. {summary} Install it? It will load in \
                  every repository on this machine, including ones Axle does not know. {check}"
             ),
-            options: [
+            options: vec![
                 "Install for all your projects on this machine",
                 "Not now",
                 "Never",
@@ -566,13 +771,14 @@ fn ask(
             commit: commit.into(),
             summary,
             command,
+            edit: None,
         },
         Some(p) => Ask {
             question: format!(
                 "{head} is set for this project ({}). {summary} Install it? {check}",
                 p.key
             ),
-            options: ["Install for this project", "Not now", "Never"],
+            options: vec!["Install for this project", "Not now", "Never"],
             scope: "project",
             kind: "install",
             installed: None,
@@ -584,37 +790,48 @@ fn ask(
             commit: commit.into(),
             summary,
             command,
+            edit: None,
         },
     }
 }
 
 /// The section the SessionStart text carries; `None` with nothing to ask or report.
 pub fn section(asks: &Asks) -> Option<String> {
-    if asks.asks.is_empty() && asks.updating.is_empty() {
+    if asks.asks.is_empty() && asks.updating.is_empty() && asks.stays_on.is_empty() {
         return None;
     }
     let mut text = String::from(
         "## Plugins to install or update\n\nThe owner approved these plugins for this machine: \
-         each is missing or has an approved update. Ask the user each question with your \
-         question tool (at most three this session; the axle `whoami` tool's `plugin_asks` has \
-         them too). On the first option, run the command exactly (a project install or update \
-         from the project's folder; an update question names a settings change to make first, \
-         with your file edit tool), then tell the user to run `/reload-plugins`. Record every \
-         answer with the axle `plugin_answer` tool and the question's `id`: for an install \
-         `installed`, `later` (Not now) or `never`; for an update `updated`, `later` (Not \
-         now) or `skip` (Skip this version).",
+         each is missing, has an approved update, or is on here though this project turned its \
+         source off. Ask the user each question with your question tool (at most three this \
+         session; the axle `whoami` tool's `plugin_asks` has them too). On the first option, \
+         run the command exactly (a project install, update or switch-off from the project's \
+         folder; an update question names a settings change to make first, and a question \
+         with an Edit instead of a command names a file edit, both with your file edit tool), \
+         then tell the user to reload plugins (`/reload-plugins` in Claude Code; restart Codex \
+         or OpenCode). Record every answer with the axle `plugin_answer` tool and the \
+         question's `id`: for an install `installed`, `later` (Not now) or `never`; for an \
+         update `updated`, `later` (Not now) or `skip` (Skip this version); for a switch-off \
+         `switched_off` or `left_on`.",
     );
     for (i, a) in asks.asks.iter().enumerate() {
+        let options: Vec<String> = a
+            .options
+            .iter()
+            .enumerate()
+            .map(|(n, o)| format!("{}. {o}", n + 1))
+            .collect();
         text.push_str(&format!(
-            "\n\n{}. {}\n   id: `{}`\n   Options: 1. {} 2. {} 3. {}\n   Command: `{}`",
+            "\n\n{}. {}\n   id: `{}`\n   Options: {}",
             i + 1,
             a.question,
             a.id,
-            a.options[0],
-            a.options[1],
-            a.options[2],
-            a.command
+            options.join(" "),
         ));
+        match &a.edit {
+            Some(edit) => text.push_str(&format!("\n   Edit: {edit}")),
+            None => text.push_str(&format!("\n   Command: `{}`", a.command)),
+        }
     }
     if !asks.updating.is_empty() {
         text.push_str(
@@ -629,6 +846,12 @@ pub fn section(asks: &Asks) -> Option<String> {
                 label(&u.installed),
                 label(&u.version)
             ));
+        }
+    }
+    if !asks.stays_on.is_empty() {
+        text.push_str("\n\nTell the user; ask nothing:");
+        for r in &asks.stays_on {
+            text.push_str(&format!("\n- **{}** ({}): {}", r.plugin, r.repo, r.reason));
         }
     }
     Some(text)
@@ -758,6 +981,39 @@ mod tests {
         let not_hex = "g".repeat(40);
         for bad in ["", "main", "3f2a91c", "x' ; id; '", not_hex.as_str()] {
             assert_eq!(command("p", "a/b", bad, true), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn codex_opencode_and_switch_off_commands_take_validated_names_only() {
+        let sha = "3f2a91c0123456789abcdef0123456789abcdef0";
+        assert_eq!(
+            codex_command("tool", "acme", "acme/market", sha).as_deref(),
+            Some(
+                "codex plugin marketplace add acme/market --ref \
+                 3f2a91c0123456789abcdef0123456789abcdef0 && codex plugin add tool@acme"
+            )
+        );
+        assert_eq!(
+            opencode_command("@acme/js@1.2.0").as_deref(),
+            Some("opencode plugin add @acme/js@1.2.0")
+        );
+        assert_eq!(
+            disable_command("tool", "market").as_deref(),
+            Some("claude plugin disable tool@market --scope local")
+        );
+        assert!(codex_disable_edit("tool", "market").is_some());
+        for bad in ["x; id", "$(id)", "-f", "a b", "", "a'b"] {
+            assert_eq!(codex_command(bad, "acme", "a/b", sha), None, "{bad:?}");
+            assert_eq!(codex_command("t", bad, "a/b", sha), None, "{bad:?}");
+            assert_eq!(disable_command(bad, "m"), None, "{bad:?}");
+            assert_eq!(disable_command("p", bad), None, "{bad:?}");
+            assert_eq!(codex_disable_edit(bad, "m"), None, "{bad:?}");
+        }
+        assert_eq!(codex_command("t", "m", "a/b", "main"), None);
+        // An OpenCode install is never unpinned or built from a path, URL or range.
+        for bad in ["@acme/js", "js@^1.2", "js@latest", "./x@1.0.0", "git+https://x@1.0.0", "js@"] {
+            assert_eq!(opencode_command(bad), None, "{bad:?}");
         }
     }
 
