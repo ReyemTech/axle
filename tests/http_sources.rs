@@ -325,3 +325,106 @@ async fn list_shows_config_file_sources_read_only() {
         );
     }
 }
+
+#[tokio::test]
+async fn list_shows_every_workspace_entry_and_where_an_added_source_shadows_it() {
+    let a = app().await;
+    let now = time::OffsetDateTime::now_utc();
+    let web = a
+        .store
+        .get_project_by_key("github.com/acme/web")
+        .await
+        .unwrap()
+        .unwrap();
+    let add = |repo: &str, applies_to: Value| axle::store::AgentSourceWrite {
+        id: uuid::Uuid::now_v7(),
+        repo: repo.into(),
+        path: String::new(),
+        reference: "main".into(),
+        revision: A.into(),
+        policy: "review".into(),
+        mode: "serve".into(),
+        applies_to,
+        audience: json!([]),
+        live_commit: None,
+        seen_commit: Some(A.into()),
+        origin: None,
+        now,
+    };
+    let only_web = json!([web.id.to_string()]);
+    for s in [
+        add("acme/everywhere", json!("all")),
+        add("ACME/one", only_web.clone()),
+        add("acme/two", only_web),
+    ] {
+        a.store.put_source(&s).await.unwrap();
+    }
+    let entry = |repo: &str, applies_to: &str| {
+        format!("[[sources]]\nrepo = \"{repo}\"\nrev = \"{B}\"\napplies_to = {applies_to}\n")
+    };
+    let text = [
+        "version = 1\n".to_string(),
+        entry("acme/later", r#"["github.com/acme/later"]"#),
+        entry("acme/everywhere", r#""all""#),
+        entry("acme/one", r#"["github.com/acme/web"]"#),
+        entry(
+            "acme/two",
+            r#"["github.com/acme/web", "github.com/acme/api"]"#,
+        ),
+    ]
+    .concat();
+    axle::service::config_files::apply(
+        &*a.store,
+        now,
+        &axle::service::config_files::FetchedFile {
+            project: None,
+            commit: "w1bbbbbbbb",
+            blob_sha: "w1bbbbbbbb",
+            text: &text,
+            trusted: true,
+            fence: None,
+        },
+    )
+    .await
+    .unwrap();
+    for c in a.store.open_pending_changes().await.unwrap() {
+        axle::service::config_files::decide(&*a.store, now, c.id, true, "owner")
+            .await
+            .unwrap();
+    }
+
+    let (status, list) = a.call("GET", "/v1/admin/sources", None, true).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let files: Vec<&Value> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| !v["from"].is_null())
+        .collect();
+    let row = |repo: &str| {
+        let rows: Vec<_> = files.iter().filter(|v| v["repo"] == repo).collect();
+        assert_eq!(rows.len(), 1, "{repo}: {list}");
+        *rows[0]
+    };
+    // An entry for a project not registered yet is listed once, as written.
+    assert_eq!(
+        row("acme/later")["applies_to"],
+        json!(["github.com/acme/later"])
+    );
+    assert_eq!(row("acme/later")["shadowed_in"], Value::Null);
+    assert_eq!(row("acme/everywhere")["shadowed_in"], "all");
+    assert_eq!(row("acme/one")["shadowed_in"], "all");
+    assert_eq!(
+        row("acme/two")["shadowed_in"],
+        json!(["github.com/acme/web"])
+    );
+    // A stored source is never shadowed.
+    for v in list
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| v["from"].is_null())
+    {
+        assert_eq!(v["shadowed_in"], Value::Null, "{v}");
+    }
+}

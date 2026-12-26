@@ -515,8 +515,11 @@ async fn a_run_gets_its_instructions_skills_and_auto_installed_plugins() {
         )),
         "{argv}"
     );
-    // The run's own files are wiped with its scratch.
-    assert!(!dir.join("axle").exists() && !tmp.exists());
+    // The run's own files are wiped with its scratch, just after the run reports its end.
+    wait_for("the run's files to be wiped", || {
+        !dir.join("axle").exists() && !tmp.exists()
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -619,7 +622,11 @@ async fn a_run_gets_its_env_reports_its_summary_and_masks_the_token() {
     let dir = node.run_dir(run);
     let git_config = std::fs::read_to_string(dir.join("clone/.git/config")).unwrap();
     assert!(!git_config.contains(&token), "{git_config}");
-    assert!(!dir.join("tmp").exists() && !dir.join("cfg").exists());
+    // The executor wipes the scratch just after it reports the run's end.
+    wait_for("the scratch to be wiped", || {
+        !dir.join("tmp").exists() && !dir.join("cfg").exists()
+    })
+    .await;
 
     // Status and drain from the CLI.
     let out = node.axl(&["node", "status"]);

@@ -420,32 +420,44 @@ pub async fn workspace_locks(store: &dyn Store) -> Result<Vec<String>, StoreErro
         .unwrap_or_default())
 }
 
-/// The sources the applied config files subscribe to (the workspace repo's `axle.toml`, then
-/// `project`'s `.axle/config.toml`, each with its repo's own skills directory), and what the
-/// project's file turns off. Each is pinned at the commit its file names, as approved. Only
-/// sources that apply to `project` are returned (with `None`, only workspace-wide ones).
-pub fn file_sources(
-    live: &[ConfigSnapshot],
+/// The applied config file of `project` (`None`: the workspace repo's `axle.toml`).
+fn applied_file<'a>(
+    live: &'a [ConfigSnapshot],
     project: Option<&Project>,
-) -> (Vec<AgentSource>, Vec<SourceDisable>) {
-    use crate::service::config_files::APPLIED;
+) -> Option<&'a ConfigSnapshot> {
     use crate::settings::ConfigFile;
-    let file_at = |p: Option<uuid::Uuid>, file: ConfigFile| {
-        live.iter()
-            .find(|s| s.state == APPLIED && s.project_id == p && s.path == file.path())
+    let file = if project.is_some() {
+        ConfigFile::Repo
+    } else {
+        ConfigFile::Workspace
     };
-    let workspace = file_at(None, ConfigFile::Workspace);
-    let repo = project.and_then(|p| file_at(Some(p.id.as_uuid()), ConfigFile::Repo));
-    let mut sources = Vec::new();
-    for snap in workspace.into_iter().chain(repo) {
-        let entries = snap
-            .parsed_json
-            .as_ref()
-            .and_then(|p| p["sources"].as_array());
-        for e in entries.into_iter().flatten() {
+    let id = project.map(|p| p.id.as_uuid());
+    live.iter().find(|s| {
+        s.state == crate::service::config_files::APPLIED
+            && s.project_id == id
+            && s.path == file.path()
+    })
+}
+
+/// Every source one applied config file subscribes to (the workspace repo's `axle.toml` with
+/// `None`, else `project`'s `.axle/config.toml`), as written: no applicability filter, so a
+/// workspace entry for projects not registered yet is listed too. Each is pinned at the
+/// commit its file names, as approved.
+pub fn file_entries(live: &[ConfigSnapshot], project: Option<&Project>) -> Vec<AgentSource> {
+    let Some(snap) = applied_file(live, project) else {
+        return Vec::new();
+    };
+    let entries = snap
+        .parsed_json
+        .as_ref()
+        .and_then(|p| p["sources"].as_array());
+    entries
+        .into_iter()
+        .flatten()
+        .map(|e| {
             let text = |k: &str| e[k].as_str().unwrap_or_default().to_string();
             let rev = text("rev");
-            let source = AgentSource {
+            AgentSource {
                 id: uuid::Uuid::nil(),
                 repo: text("repo"),
                 path: text("path"),
@@ -466,18 +478,35 @@ pub fn file_sources(
                 auto_install: false,
                 created_at: snap.created_at,
                 updated_at: snap.created_at,
-            };
-            // Applicability first: a workspace entry for other projects must not shadow
-            // this project's own entry for the same repo.
-            if layer(&source, project).is_none()
-                || sources
-                    .iter()
-                    .any(|s: &AgentSource| s.repo.eq_ignore_ascii_case(&source.repo))
-            {
-                continue;
             }
-            sources.push(source);
+        })
+        .collect()
+}
+
+/// The sources the applied config files subscribe to (the workspace repo's `axle.toml`, then
+/// `project`'s `.axle/config.toml`, each with its repo's own skills directory), and what the
+/// project's file turns off. Only sources that apply to `project` are returned (with `None`,
+/// only workspace-wide ones).
+pub fn file_sources(
+    live: &[ConfigSnapshot],
+    project: Option<&Project>,
+) -> (Vec<AgentSource>, Vec<SourceDisable>) {
+    let repo = project.and_then(|p| applied_file(live, Some(p)));
+    let mut sources: Vec<AgentSource> = Vec::new();
+    let own = project
+        .map(|p| file_entries(live, Some(p)))
+        .unwrap_or_default();
+    for source in file_entries(live, None).into_iter().chain(own) {
+        // Applicability first: a workspace entry for other projects must not shadow
+        // this project's own entry for the same repo.
+        if layer(&source, project).is_none()
+            || sources
+                .iter()
+                .any(|s| s.repo.eq_ignore_ascii_case(&source.repo))
+        {
+            continue;
         }
+        sources.push(source);
     }
     let mut disables = Vec::new();
     if let (Some(p), Some(snap)) = (project, repo) {
