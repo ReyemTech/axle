@@ -147,10 +147,26 @@ pub fn outdated(
     commit: &str,
 ) -> Option<(String, String)> {
     if let (Some(want), Some(have)) = (approved_version, row.version.as_deref()) {
-        return (want != have).then(|| (have.to_owned(), want.to_owned()));
+        return older(have, want).then(|| (have.to_owned(), want.to_owned()));
     }
     let have = row.git_commit_sha.as_deref()?;
     (!same_commit(commit, have)).then(|| (have.to_owned(), commit.to_owned()))
+}
+
+/// Whether version `have` is behind `want`: by numeric dot-separated parts when both parse
+/// (`1.10.0` is after `1.9.2`, and a newer install is not asked to go back), else whenever
+/// they differ.
+fn older(have: &str, want: &str) -> bool {
+    let parts = |v: &str| -> Option<Vec<u64>> {
+        v.trim_start_matches('v')
+            .split('.')
+            .map(|p| p.parse().ok())
+            .collect()
+    };
+    match (parts(have), parts(want)) {
+        (Some(h), Some(w)) => h < w,
+        _ => have != want,
+    }
 }
 
 /// The source's approved install decision at `commit`, when the owner approved one.
@@ -356,10 +372,12 @@ pub async fn for_session(
 /// Whether an earlier answer still holds: `never` always; `later` and `installed` for
 /// [`ASK_AGAIN`] at the same approved commit.
 fn quiet(a: &PluginAnswer, commit: &str, now: OffsetDateTime) -> bool {
-    a.answer == "never"
-        || (["later", "installed"].contains(&a.answer.as_str())
-            && a.approved_commit == commit
-            && now < a.answered_at + ASK_AGAIN)
+    // An update answer (it names a version) says nothing about installing.
+    a.version.is_none()
+        && (a.answer == "never"
+            || (["later", "installed"].contains(&a.answer.as_str())
+                && a.approved_commit == commit
+                && now < a.answered_at + ASK_AGAIN))
 }
 
 /// Whether an earlier answer to an update question still holds: `skip` for that approved
@@ -372,6 +390,10 @@ fn quiet_update(
     now: OffsetDateTime,
 ) -> bool {
     let same = a.version.as_deref() == Some(version);
+    if a.version.is_none() {
+        // An install answer says nothing about updating.
+        return false;
+    }
     match a.answer.as_str() {
         "skip" => same,
         "updated" => same && now < a.answered_at + ASK_AGAIN,
@@ -648,6 +670,15 @@ mod tests {
         for bad in ["", "main", "3f2a91c", "x' ; id; '", not_hex.as_str()] {
             assert_eq!(command("p", "a/b", bad, true), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_version_is_older_by_its_numeric_parts() {
+        assert!(older("1.9.2", "1.10.0"));
+        assert!(!older("1.10.0", "1.9.2"));
+        assert!(!older("2.0.0", "2.0.0"));
+        assert!(older("v1.2", "1.3"));
+        assert!(older("1.2.0-beta", "1.2.0"));
     }
 
     #[test]

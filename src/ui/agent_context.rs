@@ -503,6 +503,7 @@ pub async fn ask_again(
                 .map_err(|_| super::views::UiError::NotFound("No such project."))?,
         ),
     };
+    let scope = form_scope(&state, &form.scope).await?;
     let found = state
         .store
         .delete_plugin_answer(&crate::store::PluginAnswerKey {
@@ -516,7 +517,6 @@ pub async fn ask_again(
     if !found {
         return Err(super::views::UiError::NotFound("No such answer."));
     }
-    let scope = form_scope(&state, &form.scope).await?;
     Ok(Redirect::to(&format!(
         "/ui/settings/context?scope={}#context-plugins",
         scope_word(scope.as_ref())

@@ -422,9 +422,8 @@ takes `installed`, `later` or `never`; an update question `updated`, `later` or 
 }
 ```
 
-`asked_again_after` is `null` for `never`, `skip`, and `later` to an update (next session).
 
-`asked_again_after` is `null` for `never`. Error: `no plugin question with that id is open for
+`asked_again_after` is `null` for `never`, `skip`, and `later` to an update (next session). Error: `no plugin question with that id is open for
 this session` (it is not in `plugin_asks`).
 
 ### `settings_get`
