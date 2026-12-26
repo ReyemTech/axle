@@ -207,8 +207,11 @@ when it applies to that project and is not personal (its audience is empty); an 
 one still takes its place, so the harness installs it and Axle does not serve the file's
 copy. A personal source, which is not served yet, leaves the file's source served. Sources
 from files are served to sessions (`whoami`, `skill_get`) and listed, read-only, on the Agent
-context page with the file they come from; `axl sources list` shows only sources added with
-the CLI or on the page.
+context page and by `axl sources list` with the file they come from (`from` in its `--json`
+answer, `null` for a source added with the CLI or on the page). `axl sources remove` and
+`refresh` refuse a repo only a file names. A project file's `[context] disable` turns off any
+source for that project, one added with the CLI or on the page too, unless the workspace
+repo's `axle.toml` locks it.
 
 ## Sources from registries
 

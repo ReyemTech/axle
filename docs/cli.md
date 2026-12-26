@@ -1138,7 +1138,9 @@ approve in the browser.
   skills, ask before installing anything that runs code), `serve` or `install`. Run on a
   repository you already have, it moves it to the new ref and path, sets its mode and widens
   where it applies; its policy stays.
-- **`list`** shows each source with its ref, path, commit, mode, policy and where it applies.
+- **`list`** shows each source with its ref, path, commit, mode, policy and where it applies,
+  then the sources config files name, read-only, each with the file it comes from (`from` in
+  `--json`: `axle.toml` or `.axle/config.toml`; `null` for one added here).
 - **`refresh`** reads a source again. Only an `auto` source moves to its ref's current head;
   a `pin` or `review` source is read again at its commit, so new content never lands
   without you. For a `review` source it says when the ref has a newer commit, which waits

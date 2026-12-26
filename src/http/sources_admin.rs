@@ -2,7 +2,8 @@
 //! behind `admin::require_github_owner`, beside the registry routes: a source is a GitHub
 //! repository the server reads.
 //!
-//! - `GET /v1/admin/sources`: the subscribed sources;
+//! - `GET /v1/admin/sources`: the subscribed sources, then the config files' read-only ones
+//!   (`from` names the file);
 //! - `POST /v1/admin/sources` `{"repo": "owner/repo[@ref][:path]", "mode": "auto",
 //!   "applies_to": "all" | ["<project key>", …]}`: subscribe, or move and widen a subscribed one;
 //! - `POST /v1/admin/sources/refresh|remove` `{"repo": "owner/repo"}`;
@@ -109,6 +110,9 @@ fn source_json(s: &AgentSource, keys: &HashMap<String, String>) -> Value {
         "license": s.license,
         "behind_by": s.behind_by,
         "behind_of": s.behind_of,
+        // The config file a read-only row comes from (`skills::file_sources` gives it the nil
+        // id); `null` for a source added with the CLI or on the page.
+        "from": if s.id.is_nil() { s.origin.clone() } else { None },
     })
 }
 
@@ -154,18 +158,76 @@ async fn with_check(state: &AppState, r: Result<(AgentSource, Checked), StoreErr
 
 async fn list(State(state): State<AppState>) -> Response {
     let r = async {
-        let keys = project_keys(&state).await?;
-        let list = state.store.list_sources().await?;
-        Ok::<_, StoreError>(
-            list.iter()
-                .map(|s| source_json(s, &keys))
-                .collect::<Vec<_>>(),
-        )
+        let projects = state.store.list_projects().await?;
+        let keys = projects
+            .iter()
+            .map(|p| (p.id.to_string(), p.key.clone()))
+            .collect();
+        let mut list: Vec<Value> = state
+            .store
+            .list_sources()
+            .await?
+            .iter()
+            .map(|s| source_json(s, &keys))
+            .collect();
+        // Then the config files' sources, read-only.
+        list.extend(
+            file_rows(&state, &projects)
+                .await?
+                .iter()
+                .map(|s| source_json(s, &keys)),
+        );
+        Ok::<_, StoreError>(list)
     }
     .await;
     match r {
         Ok(v) => Json(v).into_response(),
         Err(e) => error(e),
+    }
+}
+
+/// The config files' sources: the workspace's, then each project's, once each.
+async fn file_rows(
+    state: &AppState,
+    projects: &[crate::domain::Project],
+) -> Result<Vec<AgentSource>, StoreError> {
+    let live = state.store.live_config_snapshots().await?;
+    let mut seen = std::collections::HashSet::new();
+    let mut rows = Vec::new();
+    for p in std::iter::once(None).chain(projects.iter().map(Some)) {
+        for s in crate::service::skills::file_sources(&live, p).0 {
+            let key = (
+                s.origin.clone(),
+                s.repo.clone(),
+                s.path.clone(),
+                s.applies_to.to_string(),
+            );
+            if seen.insert(key) {
+                rows.push(s);
+            }
+        }
+    }
+    Ok(rows)
+}
+
+/// A repo not subscribed here but named in a config file: say it is read-only, not missing.
+async fn read_only(state: &AppState, repo: &str, e: StoreError) -> StoreError {
+    if !matches!(e, StoreError::NotFound(_)) {
+        return e;
+    }
+    let Ok(projects) = state.store.list_projects().await else {
+        return e;
+    };
+    let Ok(rows) = file_rows(state, &projects).await else {
+        return e;
+    };
+    match rows.iter().find(|s| s.repo.eq_ignore_ascii_case(repo)) {
+        Some(s) => StoreError::Invalid(format!(
+            "{} comes from {}: it is read-only here; change it in its file",
+            s.repo,
+            s.origin.as_deref().unwrap_or("a config file")
+        )),
+        None => e,
     }
 }
 
@@ -215,14 +277,22 @@ async fn add(State(state): State<AppState>, Json(b): Json<AddBody>) -> Response 
 
 async fn refresh(State(state): State<AppState>, Json(b): Json<RepoBody>) -> Response {
     let forge = super::registry_admin::read_forge(&state);
-    let r = sources::refresh(&*state.store, forge.transport(), &b.repo, state.clock.now()).await;
+    let r = match sources::refresh(&*state.store, forge.transport(), &b.repo, state.clock.now())
+        .await
+    {
+        Err(e) => Err(read_only(&state, &b.repo, e).await),
+        ok => ok,
+    };
     with_check(&state, r).await
 }
 
 async fn remove(State(state): State<AppState>, Json(b): Json<RepoBody>) -> Response {
     let r = async {
         let keys = project_keys(&state).await?;
-        let s = sources::remove_repo(&*state.store, &b.repo).await?;
+        let s = match sources::remove_repo(&*state.store, &b.repo).await {
+            Err(e) => return Err(read_only(&state, &b.repo, e).await),
+            Ok(s) => s,
+        };
         Ok::<_, StoreError>(source_json(&s, &keys))
     }
     .await;

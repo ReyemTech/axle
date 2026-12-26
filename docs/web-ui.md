@@ -2084,7 +2084,9 @@ On a project's page, **Turn off here** stops serving a source or a single skill 
 project's sessions at once (the next `whoami` or SessionStart sees it); **Turn on here** undoes
 it. A source the workspace repo's `axle.toml` locks (`lock = ["source:<owner>/<repo>"]`)
 cannot be turned off: its button is disabled, and a disable stored before the lock shows as an
-error and is ignored. **Not served** lists skills dropped by a disable, a name clash, the
+error and is ignored. A source the project's `.axle/config.toml` turns off (`[context] disable`)
+reads **Off for this project (by .axle/config.toml)** and has no switch: change it in the file.
+**Not served** lists skills dropped by a disable, a name clash, the
 50-skill cap, a first read still running in the background, or an unpinned marketplace entry
 in a `pin` or `review` source. On the workspace defaults the lists show what applies to every
 project, without the switches.
