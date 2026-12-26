@@ -4895,6 +4895,14 @@ impl Store for MeteredStore {
         self.timed("plugin_answers", self.inner.plugin_answers(host, harness))
             .await
     }
+    async fn list_plugin_answers(&self) -> StoreResult<Vec<PluginAnswer>> {
+        self.timed("list_plugin_answers", self.inner.list_plugin_answers())
+            .await
+    }
+    async fn delete_plugin_answer(&self, key: &PluginAnswerKey) -> StoreResult<bool> {
+        self.timed("delete_plugin_answer", self.inner.delete_plugin_answer(key))
+            .await
+    }
     async fn put_extension_approval(&self, x: &ExtensionApprovalWrite) -> StoreResult<()> {
         self.timed(
             "put_extension_approval",

@@ -6598,3 +6598,116 @@ store_matrix!(
         agent.cancel().await.unwrap();
     }
 );
+
+store_matrix!(
+    plugin_answer_takes_the_update_answers_for_an_update_question,
+    |store: Arc<dyn Store>| async move {
+        let server = start(store).await;
+        let agent = server.agent("mac", "claude-code").await;
+        let commit = "c".repeat(40);
+        let now = server.clock.now();
+        server
+            .store
+            .put_source(&axle::store::AgentSourceWrite {
+                id: uuid::Uuid::now_v7(),
+                repo: "acme/market".into(),
+                path: String::new(),
+                reference: "main".into(),
+                revision: commit.clone(),
+                policy: "review".into(),
+                mode: "install".into(),
+                applies_to: json!("all"),
+                audience: json!([]),
+                live_commit: Some(commit.clone()),
+                seen_commit: Some(commit.clone()),
+                origin: None,
+                now,
+            })
+            .await
+            .unwrap();
+        let change = server
+            .store
+            .create_pending_change(&axle::store::PendingChangeWrite {
+                id: uuid::Uuid::now_v7(),
+                kind: "source_install".into(),
+                subject: format!("acme/market @ {commit}"),
+                from_value: None,
+                to_value: Some(json!({"plugins": ["tool"], "versions": {"tool": "2.0.0"},
+                    "inventory": []})),
+                snapshot_id: None,
+                created_at: now,
+            })
+            .await
+            .unwrap();
+        server
+            .store
+            .decide_pending_change(change.id, "approved", "owner", now)
+            .await
+            .unwrap();
+        let installed = axle::service::plugin_installs::InstalledPlugin {
+            plugin: "tool@market".into(),
+            marketplace_repo: Some("acme/market".into()),
+            scope: "user".into(),
+            version: Some("1.0.0".into()),
+            git_commit_sha: Some(commit.clone()),
+            auto_update: None,
+        };
+        axle::service::plugin_installs::record(
+            &*server.store,
+            "mac",
+            "claude-code",
+            None,
+            &[installed],
+            now,
+        )
+        .await
+        .unwrap();
+
+        let me = ok(&agent, "whoami", json!({})).await;
+        let ask = &me["plugin_asks"]["asks"][0];
+        assert_eq!(
+            (
+                ask["kind"].as_str(),
+                ask["installed"].as_str(),
+                ask["version"].as_str()
+            ),
+            (Some("update"), Some("1.0.0"), Some("2.0.0"))
+        );
+        assert!(ask.get("at").is_none());
+        let instructions = me["context"]["instructions"].as_str().unwrap();
+        assert!(instructions.contains("Skip this version"), "{instructions}");
+
+        // An install answer does not fit an update question.
+        let (is_error, text) = call(
+            &agent,
+            "plugin_answer",
+            json!({"id": "tool@acme/market", "answer": "never"}),
+        )
+        .await;
+        assert!(
+            is_error && text.contains("other kind of question"),
+            "{text}"
+        );
+        // Not now: gone for the rest of this session.
+        let got = ok(
+            &agent,
+            "plugin_answer",
+            json!({"id": "tool@acme/market", "answer": "later"}),
+        )
+        .await;
+        assert_eq!(got["kind"], "update");
+        assert!(got["asked_again_after"].is_null());
+        let me = ok(&agent, "whoami", json!({})).await;
+        assert_eq!(me["plugin_asks"]["asks"], json!([]));
+        let answers = server
+            .store
+            .plugin_answers("mac", "claude-code")
+            .await
+            .unwrap();
+        assert_eq!(
+            (answers[0].answer.as_str(), answers[0].version.as_deref()),
+            ("later", Some("2.0.0"))
+        );
+        agent.cancel().await.unwrap();
+    }
+);

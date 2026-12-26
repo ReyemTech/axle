@@ -512,6 +512,11 @@ fn fetch_layout_inner<'a>(
                 }) {
                     recorded.resolved_sha = Some(external_commit.clone());
                 }
+                if let Some(plugin) = &entry.plugin {
+                    result
+                        .commits
+                        .insert(plugin.clone(), external_commit.clone());
+                }
                 match fetch_layout_inner(
                     transport,
                     external_repo,
@@ -532,6 +537,10 @@ fn fetch_layout_inner<'a>(
                         result.contents.truncated |= nested.contents.truncated;
                         result.inventory.append(&mut nested.inventory);
                         result.plugins.append(&mut nested.plugins);
+                        // The external repository's own manifest version wins, as it is
+                        // read after the marketplace entry.
+                        result.versions.append(&mut nested.versions);
+                        result.commits.append(&mut nested.commits);
                         result.external.append(&mut nested.external);
                     }
                     Err(_) => {
@@ -627,6 +636,8 @@ pub async fn request_install_approval(
                 "dropped": &contents.contents.dropped,
                 "inventory": &contents.inventory,
                 "plugins": &contents.plugins,
+                "versions": &contents.versions,
+                "commits": &contents.commits,
                 "changes": changes,
             })),
             snapshot_id: None,

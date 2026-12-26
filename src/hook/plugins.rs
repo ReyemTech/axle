@@ -28,6 +28,10 @@ pub fn read(home: &Path, folder: Option<&Path>) -> Option<Vec<InstalledPlugin>> 
     for (plugin, entries) in installed.get("plugins")?.as_object()? {
         let market = plugin.rsplit_once('@').map(|(_, m)| m).unwrap_or("");
         let source = markets.get(market).and_then(|m| m.get("source"));
+        let auto_update = markets
+            .get(market)
+            .and_then(|m| m.get("autoUpdate"))
+            .and_then(Value::as_bool);
         let repo = source
             .filter(|s| s.get("source").and_then(Value::as_str) == Some("github"))
             .and_then(|s| text(s, "repo"));
@@ -47,6 +51,7 @@ pub fn read(home: &Path, folder: Option<&Path>) -> Option<Vec<InstalledPlugin>> 
                     scope,
                     version: text(e, "version"),
                     git_commit_sha: text(e, "gitCommitSha"),
+                    auto_update,
                 });
             }
         }
@@ -90,7 +95,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             dir.join("known_marketplaces.json"),
-            r#"{"market":{"source":{"source":"github","repo":"Acme/market"}}}"#,
+            r#"{"market":{"source":{"source":"github","repo":"Acme/market"},"autoUpdate":true}}"#,
         )
         .unwrap();
         let mut got = read(home.as_path(), Some(Path::new("/work/app/sub"))).unwrap();
@@ -99,6 +104,8 @@ mod tests {
         assert_eq!(names, ["near@market", "odd@nowhere", "tool@market"]);
         assert_eq!(got[2].marketplace_repo.as_deref(), Some("Acme/market"));
         assert_eq!(got[2].git_commit_sha.as_deref(), Some("abc"));
+        assert_eq!(got[2].auto_update, Some(true));
+        assert_eq!(got[1].auto_update, None);
         assert_eq!(got[1].marketplace_repo, None);
         // `Path::starts_with` compares whole components: a sibling folder is not inside.
         let sibling = read(home.as_path(), Some(Path::new("/work/application"))).unwrap();

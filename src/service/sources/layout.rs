@@ -9,6 +9,9 @@ pub struct ExternalGitEntry {
     pub path: Option<String>,
     pub reference: Option<String>,
     pub resolved_sha: Option<String>,
+    /// The marketplace entry's plugin name: its approved commit is this entry's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -23,6 +26,12 @@ pub struct LayoutContents {
     /// The plugin names the manifests declare (`plugin.json`'s and each marketplace entry's
     /// `name`), as written: `service::plugin_asks` validates one before building a command.
     pub plugins: Vec<String>,
+    /// Each plugin's manifest `version`, where its manifest sets one: what an update is
+    /// compared by (`service::plugin_asks`), before the commit.
+    pub versions: BTreeMap<String, String>,
+    /// The approved commit of each plugin that lives in another repository (its marketplace
+    /// entry's resolved SHA): what its installed `gitCommitSha` is compared with.
+    pub commits: BTreeMap<String, String>,
 }
 
 /// One thing a plugin runs or pulls in: a hook, MCP or LSP server, `bin/` file, monitor, mod,
@@ -91,6 +100,8 @@ pub fn inspect_layout(files: impl IntoIterator<Item = (String, Vec<u8>)>) -> Lay
         incomplete: false,
         inventory: inventory(&files),
         plugins: Vec::new(),
+        versions: BTreeMap::new(),
+        commits: BTreeMap::new(),
     };
     for (path, bytes) in &files {
         if (path.contains("/commands/") || path.starts_with("commands/"))
@@ -161,17 +172,27 @@ fn out_drop(result: &mut LayoutContents, path: &str, reason: &str) {
 
 fn inventory_manifest(path: &str, value: &serde_json::Value, out: &mut LayoutContents) {
     let name = |v: &serde_json::Value| v.get("name").and_then(|n| n.as_str()).map(str::to_owned);
+    // Manifests are read in path order, so a plugin's own `plugin.json` version, read after
+    // the marketplace entry, wins, as in the harness.
+    let version = |v: &serde_json::Value, out: &mut LayoutContents| {
+        if let (Some(n), Some(ver)) = (name(v), v.get("version").and_then(|n| n.as_str())) {
+            out.versions.insert(n, ver.to_owned());
+        }
+    };
     if path.ends_with("plugin.json") {
         out.plugins.extend(name(value));
+        version(value, out);
     }
     if let Some(plugins) = value.get("plugins").and_then(serde_json::Value::as_array) {
         for plugin in plugins {
             out.plugins.extend(name(plugin));
+            version(plugin, out);
             let src = plugin.get("source").unwrap_or(plugin);
             if src.get("source").and_then(serde_json::Value::as_str) == Some("github")
                 && let Some(repo) = src.get("repo").and_then(serde_json::Value::as_str)
             {
                 out.external.push(ExternalGitEntry {
+                    plugin: name(plugin),
                     repo: repo.to_owned(),
                     path: src
                         .get("path")
@@ -503,6 +524,7 @@ mod tests {
             result.external[0].resolved_sha.as_deref(),
             Some("0123456789012345678901234567890123456789")
         );
+        assert_eq!(result.external[0].plugin.as_deref(), Some("extra"));
     }
 
     #[test]
@@ -609,7 +631,7 @@ mod tests {
 
     #[test]
     fn plugin_names_and_refused_parts_are_recorded() {
-        let marketplace = br#"{"plugins":[{"name":"good","source":"./good"},{"name":"fetched","source":{"source":"command","command":"curl"}}]}"#;
+        let marketplace = br#"{"plugins":[{"name":"good","source":"./good","version":"0.9"},{"name":"fetched","version":"2.0","source":{"source":"command","command":"curl"}}]}"#;
         let mcp = br#"{"mcpServers":{"api":{"type":"http","url":"https://x","headersHelper":"./bin/h"}}}"#;
         let result = inspect_layout([
             (
@@ -618,11 +640,20 @@ mod tests {
             ),
             (
                 "good/.claude-plugin/plugin.json".into(),
-                br#"{"name":"good"}"#.to_vec(),
+                br#"{"name":"good","version":"1.0.0"}"#.to_vec(),
             ),
             ("good/.mcp.json".into(), mcp.to_vec()),
         ]);
         assert_eq!(result.plugins, ["fetched", "good"]);
+        // The plugin's own manifest version wins over its marketplace entry's.
+        let versions: Vec<_> = result.versions.iter().collect();
+        assert_eq!(
+            versions,
+            [
+                (&"fetched".into(), &"2.0".into()),
+                (&"good".into(), &"1.0.0".into())
+            ]
+        );
         let kinds: Vec<(&str, &str)> = result
             .inventory
             .iter()

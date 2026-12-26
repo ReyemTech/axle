@@ -4041,6 +4041,14 @@ impl Store for PausingStore {
         self.before("plugin_answers").await;
         self.inner.plugin_answers(host, harness).await
     }
+    async fn list_plugin_answers(&self) -> StoreResult<Vec<PluginAnswer>> {
+        self.before("list_plugin_answers").await;
+        self.inner.list_plugin_answers().await
+    }
+    async fn delete_plugin_answer(&self, key: &PluginAnswerKey) -> StoreResult<bool> {
+        self.before("delete_plugin_answer").await;
+        self.inner.delete_plugin_answer(key).await
+    }
     async fn put_extension_approval(&self, x: &ExtensionApprovalWrite) -> StoreResult<()> {
         self.before("put_extension_approval").await;
         self.inner.put_extension_approval(x).await

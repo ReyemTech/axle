@@ -28,8 +28,8 @@ impl SqliteStore {
         for r in &report.rows {
             sqlx::query(
                 "INSERT INTO plugin_installs(scope_id,id,host,harness,project_id,repo,plugin,installed,
-                   install_scope,version,git_commit_sha,reported_at)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                   install_scope,version,git_commit_sha,auto_update,reported_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
             )
             .bind(in_scope)
             .bind(uuid::Uuid::now_v7().to_string())
@@ -42,6 +42,7 @@ impl SqliteStore {
             .bind(&r.install_scope)
             .bind(&r.version)
             .bind(&r.git_commit_sha)
+            .bind(r.auto_update)
             .bind(&now)
             .execute(&mut *tx)
             .await?;
@@ -53,7 +54,7 @@ impl SqliteStore {
     pub(super) async fn list_plugin_installs(&self) -> StoreResult<Vec<PluginInstall>> {
         let rows = sqlx::query(
             "SELECT host,harness,project_id,repo,plugin,installed,install_scope,version,
-                    git_commit_sha,reported_at
+                    git_commit_sha,auto_update,reported_at
                FROM plugin_installs WHERE scope_id = ?1
               ORDER BY host, harness, repo, plugin, (project_id IS NOT NULL), project_id",
         )
@@ -75,6 +76,7 @@ impl SqliteStore {
                     install_scope: r.try_get("install_scope")?,
                     version: r.try_get("version")?,
                     git_commit_sha: r.try_get("git_commit_sha")?,
+                    auto_update: r.try_get("auto_update")?,
                     reported_at: ts::dec(r.try_get("reported_at")?)?,
                 })
             })
@@ -86,11 +88,11 @@ impl SqliteStore {
         // One statement on the `plugin_answers_key` unique index, as on Postgres.
         sqlx::query(
             "INSERT INTO plugin_answers(scope_id,id,host,harness,project_id,repo,plugin,answer,
-               approved_commit,answered_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+               approved_commit,version,answered_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
              ON CONFLICT (scope_id, host, harness, repo, plugin, COALESCE(project_id, ''))
              DO UPDATE SET answer = excluded.answer, approved_commit = excluded.approved_commit,
-                           answered_at = excluded.answered_at",
+                           version = excluded.version, answered_at = excluded.answered_at",
         )
         .bind(self.db.scope())
         .bind(uuid::Uuid::now_v7().to_string())
@@ -101,6 +103,7 @@ impl SqliteStore {
         .bind(&a.plugin)
         .bind(&a.answer)
         .bind(&a.approved_commit)
+        .bind(&a.version)
         .bind(ts::enc(a.answered_at))
         .execute(&mut *tx)
         .await?;
@@ -114,7 +117,7 @@ impl SqliteStore {
         harness: &str,
     ) -> StoreResult<Vec<PluginAnswer>> {
         let rows = sqlx::query(
-            "SELECT host,harness,project_id,repo,plugin,answer,approved_commit,answered_at
+            "SELECT host,harness,project_id,repo,plugin,answer,approved_commit,version,answered_at
                FROM plugin_answers WHERE scope_id = ?1 AND host = ?2 AND harness = ?3
               ORDER BY answered_at DESC, repo, plugin, (project_id IS NOT NULL), project_id",
         )
@@ -123,22 +126,53 @@ impl SqliteStore {
         .bind(harness)
         .fetch_all(&mut *self.db.read().await?)
         .await?;
-        rows.iter()
-            .map(|r| {
-                Ok(PluginAnswer {
-                    host: r.try_get("host")?,
-                    harness: r.try_get("harness")?,
-                    project_id: r
-                        .try_get::<Option<&str>, _>("project_id")?
-                        .map(super::common::uuid_of)
-                        .transpose()?,
-                    repo: r.try_get("repo")?,
-                    plugin: r.try_get("plugin")?,
-                    answer: r.try_get("answer")?,
-                    approved_commit: r.try_get("approved_commit")?,
-                    answered_at: ts::dec(r.try_get("answered_at")?)?,
-                })
-            })
-            .collect()
+        rows.iter().map(answer_row).collect()
     }
+
+    pub(super) async fn list_plugin_answers(&self) -> StoreResult<Vec<PluginAnswer>> {
+        let rows = sqlx::query(
+            "SELECT host,harness,project_id,repo,plugin,answer,approved_commit,version,answered_at
+               FROM plugin_answers WHERE scope_id = ?1
+              ORDER BY host, harness, repo, plugin, (project_id IS NOT NULL), project_id",
+        )
+        .bind(self.db.scope())
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter().map(answer_row).collect()
+    }
+
+    pub(super) async fn delete_plugin_answer(&self, k: &PluginAnswerKey) -> StoreResult<bool> {
+        let mut tx = self.db.write().await?;
+        let done = sqlx::query(
+            "DELETE FROM plugin_answers WHERE scope_id = ?1 AND host = ?2 AND harness = ?3
+               AND repo = ?4 AND plugin = ?5 AND COALESCE(project_id, '') = COALESCE(?6, '')",
+        )
+        .bind(self.db.scope())
+        .bind(&k.host)
+        .bind(&k.harness)
+        .bind(&k.repo)
+        .bind(&k.plugin)
+        .bind(k.project_id.map(|p| p.to_string()))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(done.rows_affected() > 0)
+    }
+}
+
+fn answer_row(r: &sqlx::sqlite::SqliteRow) -> StoreResult<PluginAnswer> {
+    Ok(PluginAnswer {
+        host: r.try_get("host")?,
+        harness: r.try_get("harness")?,
+        project_id: r
+            .try_get::<Option<&str>, _>("project_id")?
+            .map(super::common::uuid_of)
+            .transpose()?,
+        repo: r.try_get("repo")?,
+        plugin: r.try_get("plugin")?,
+        answer: r.try_get("answer")?,
+        approved_commit: r.try_get("approved_commit")?,
+        version: r.try_get("version")?,
+        answered_at: ts::dec(r.try_get("answered_at")?)?,
+    })
 }

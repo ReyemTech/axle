@@ -74,14 +74,14 @@ whose file scan was cut short. `install` asks for any plugin manifest or executa
 On a fresh start, the Claude Code SessionStart hook reports the installed plugins from
 `~/.claude/plugins/installed_plugins.json` and `known_marketplaces.json`, and the server
 records the expected ones in `plugin_installs`: whether each is installed, its install scope,
-version and `gitCommitSha`. A `user`-scope install has no project (it covers every project on
+version, `gitCommitSha` and whether its marketplace auto-updates (`autoUpdate`). A `user`-scope install has no project (it covers every project on
 the machine). See [`POST /v1/plugin-installs`](http-api.md#post-v1plugin-installs).
 
 ## Installing expected plugins
 
 When the owner approved a source's install card at the commit Axle serves, and the machine's
 last report says one of its plugins is missing, Claude Code sessions are asked to install it.
-The SessionStart text (a `## Plugins to install` section) and `whoami`'s `plugin_asks` carry,
+The SessionStart text (a `## Plugins to install or update` section) and `whoami`'s `plugin_asks` carry,
 per plugin: its name, repo, approved commit, what the source runs (counted by kind, in Axle's
 words), the question and the exact command. At most three a session.
 
@@ -112,9 +112,46 @@ show on the install card (**Command source**, **Headers helper**). The official
 marketplace (`axl install` sets up Axle's plugin), `serve` sources and sources the project
 turned off are not asked about.
 
+## Updating installed plugins
+
+At session start an installed expected plugin is compared with the approved one: by the
+manifest `version` when the approved install card recorded one (its `plugin.json` or
+marketplace entry sets it, and the harness reports one), otherwise by the commit. A plugin
+that lives in another repository is compared with its marketplace entry's approved commit.
+A manifest version is behind only when it is numerically older, so a newer install is not
+asked to go back. When it is behind, the session is asked (an update question in the same
+section and `plugin_asks`, with `kind` `update`, `installed` and `version`): **Update** /
+Not now / Skip this version.
+
+The update pins the marketplace at the approved commit, as the install does, whether the
+marketplace was pinned or tracks a branch: a plain `claude plugin marketplace update` keeps a
+pinned marketplace at its old commit, and moves a branch-tracking one to the branch head,
+past the approval. Claude Code refuses to add a marketplace again from another source while
+its `extraKnownMarketplaces` entry in user settings names the old one, and
+`claude plugin marketplace remove` uninstalls its plugins and deletes their options. So the
+question names one settings change, made first with the agent's file edit tool: in
+`~/.claude/settings.json` (`$CLAUDE_CONFIG_DIR/settings.json` when set), set
+`extraKnownMarketplaces.<marketplace>.source.ref` to the approved commit. Then:
+
+```sh
+claude plugin marketplace add '<owner/repo>#<commit>' --json && claude plugin update <plugin>@<marketplace> --scope <user|project|local> --json
+```
+
+A project or local install is updated from the project's folder. The agent records the answer
+with [`plugin_answer`](mcp-tools.md#plugin_answer): `updated` (not asked again for 7 days at
+that version), `later` (Not now: asked again next session) or `skip` (Skip this version:
+remembered per machine, project, plugin and version, so a newer approved version asks
+again). When the marketplace auto-updates (`autoUpdate` on in `known_marketplaces.json`)
+nothing is asked: the section and `plugin_asks.updating` only report the update. Install
+cards approved before this release recorded no versions, so their plugins compare by commit.
+
 Each report also checks the installed `gitCommitSha` against the approved commit (or an
-external entry's pinned commit). A mismatch raises **Installed commit not approved** on
+external entry's pinned commit). An installed commit the owner approved earlier is only
+behind (the update question covers it); any other mismatch raises **Installed commit not approved** on
 *Needs you*, once per machine, plugin and installed commit, with **Mark resolved**.
+
+The [Agent context page](web-ui.md#settings) lists every machine's plugins from expected
+sources (**Plugin installs**), with the answer each gave and **Ask again**.
 
 ## Sources from config files
 

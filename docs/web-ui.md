@@ -2042,7 +2042,7 @@ string, as do Claude Code and Codex at MCP initialization. The page shows that s
 its 4,096-character display budget separately. It is independent of workspace and project
 instructions. The display budgets do not change runtime limits.
 
-Three sections manage skills and sources. Every action is a form with the session's CSRF
+Four sections manage skills, sources and plugins. Every action is a form with the session's CSRF
 token and calls the same service as [`axl sources`](cli.md#axl-sources).
 
 - **Needs you** shows each open source update (a review, an automatic update, or a repository
@@ -2066,6 +2066,14 @@ token and calls the same service as [`axl sources`](cli.md#axl-sources).
 - **Skills** lists the skills a session here is served: the source, the commit, a digest (the
   first 12 hex digits of the SHA-256 of the skill's text) and its state, with each description
   as its source wrote it.
+- **Plugin installs** is a table of each machine (host and harness) and plugin from an expected
+  source, as its SessionStart hook last reported: the project (or all projects for a
+  machine-wide install), the installed version and commit, the install scope (and whether the
+  marketplace auto-updates), and the answer the machine gave to Axle's install or update
+  question. On the workspace defaults it shows every project; on a project's page that project
+  and the machine-wide rows, with **Show all projects**. **Ask again** forgets the answer, so
+  the question comes back at that machine's next session start (see
+  [Updating installed plugins](sources.md#updating-installed-plugins)).
 
 On a project's page, **Turn off here** stops serving a source or a single skill to that
 project's sessions at once (the next `whoami` or SessionStart sees it); **Turn on here** undoes

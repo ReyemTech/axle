@@ -36,8 +36,8 @@ impl PostgresStore {
         for r in &report.rows {
             sqlx::query(
                 "INSERT INTO plugin_installs(scope_id,id,host,harness,project_id,repo,plugin,installed,
-                   install_scope,version,git_commit_sha,reported_at)
-                 VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+                   install_scope,version,git_commit_sha,auto_update,reported_at)
+                 VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
             )
             .bind(uuid::Uuid::now_v7())
             .bind(&report.host)
@@ -49,6 +49,7 @@ impl PostgresStore {
             .bind(&r.install_scope)
             .bind(&r.version)
             .bind(&r.git_commit_sha)
+            .bind(r.auto_update)
             .bind(report.now)
             .execute(&mut *tx)
             .await?;
@@ -60,7 +61,7 @@ impl PostgresStore {
     pub(super) async fn list_plugin_installs(&self) -> StoreResult<Vec<PluginInstall>> {
         let rows = sqlx::query(
             "SELECT host,harness,project_id,repo,plugin,installed,install_scope,version,
-                    git_commit_sha,reported_at
+                    git_commit_sha,auto_update,reported_at
                FROM plugin_installs WHERE scope_id = axl_current_scope()
               ORDER BY host, harness, repo, plugin, (project_id IS NOT NULL), project_id",
         )
@@ -78,6 +79,7 @@ impl PostgresStore {
                     install_scope: r.try_get("install_scope")?,
                     version: r.try_get("version")?,
                     git_commit_sha: r.try_get("git_commit_sha")?,
+                    auto_update: r.try_get("auto_update")?,
                     reported_at: r.try_get("reported_at")?,
                 })
             })
@@ -90,12 +92,12 @@ impl PostgresStore {
         // the same plugin leave one row, the last one written.
         sqlx::query(
             "INSERT INTO plugin_answers(scope_id,id,host,harness,project_id,repo,plugin,answer,
-               approved_commit,answered_at)
-             VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$8,$9)
+               approved_commit,version,answered_at)
+             VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
              ON CONFLICT (scope_id, host, harness, repo, plugin,
                           COALESCE(project_id, '00000000-0000-0000-0000-000000000000'::uuid))
              DO UPDATE SET answer = EXCLUDED.answer, approved_commit = EXCLUDED.approved_commit,
-                           answered_at = EXCLUDED.answered_at",
+                           version = EXCLUDED.version, answered_at = EXCLUDED.answered_at",
         )
         .bind(uuid::Uuid::now_v7())
         .bind(&a.host)
@@ -105,6 +107,7 @@ impl PostgresStore {
         .bind(&a.plugin)
         .bind(&a.answer)
         .bind(&a.approved_commit)
+        .bind(&a.version)
         .bind(a.answered_at)
         .execute(&mut *tx)
         .await?;
@@ -118,7 +121,7 @@ impl PostgresStore {
         harness: &str,
     ) -> StoreResult<Vec<PluginAnswer>> {
         let rows = sqlx::query(
-            "SELECT host,harness,project_id,repo,plugin,answer,approved_commit,answered_at
+            "SELECT host,harness,project_id,repo,plugin,answer,approved_commit,version,answered_at
                FROM plugin_answers WHERE scope_id = axl_current_scope() AND host = $1
                 AND harness = $2
               ORDER BY answered_at DESC, repo, plugin, (project_id IS NOT NULL), project_id",
@@ -127,19 +130,49 @@ impl PostgresStore {
         .bind(harness)
         .fetch_all(&mut *self.db.read().await?)
         .await?;
-        rows.iter()
-            .map(|r| {
-                Ok(PluginAnswer {
-                    host: r.try_get("host")?,
-                    harness: r.try_get("harness")?,
-                    project_id: r.try_get("project_id")?,
-                    repo: r.try_get("repo")?,
-                    plugin: r.try_get("plugin")?,
-                    answer: r.try_get("answer")?,
-                    approved_commit: r.try_get("approved_commit")?,
-                    answered_at: r.try_get("answered_at")?,
-                })
-            })
-            .collect()
+        rows.iter().map(answer_row).collect()
     }
+
+    pub(super) async fn list_plugin_answers(&self) -> StoreResult<Vec<PluginAnswer>> {
+        let rows = sqlx::query(
+            "SELECT host,harness,project_id,repo,plugin,answer,approved_commit,version,answered_at
+               FROM plugin_answers WHERE scope_id = axl_current_scope()
+              ORDER BY host, harness, repo, plugin, (project_id IS NOT NULL), project_id",
+        )
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter().map(answer_row).collect()
+    }
+
+    pub(super) async fn delete_plugin_answer(&self, k: &PluginAnswerKey) -> StoreResult<bool> {
+        let mut tx = self.db.write().await?;
+        let done = sqlx::query(
+            "DELETE FROM plugin_answers WHERE scope_id = axl_current_scope() AND host = $1
+               AND harness = $2 AND repo = $3 AND plugin = $4
+               AND project_id IS NOT DISTINCT FROM $5",
+        )
+        .bind(&k.host)
+        .bind(&k.harness)
+        .bind(&k.repo)
+        .bind(&k.plugin)
+        .bind(k.project_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(done.rows_affected() > 0)
+    }
+}
+
+fn answer_row(r: &sqlx::postgres::PgRow) -> StoreResult<PluginAnswer> {
+    Ok(PluginAnswer {
+        host: r.try_get("host")?,
+        harness: r.try_get("harness")?,
+        project_id: r.try_get("project_id")?,
+        repo: r.try_get("repo")?,
+        plugin: r.try_get("plugin")?,
+        answer: r.try_get("answer")?,
+        approved_commit: r.try_get("approved_commit")?,
+        version: r.try_get("version")?,
+        answered_at: r.try_get("answered_at")?,
+    })
 }

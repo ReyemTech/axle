@@ -1134,10 +1134,13 @@ body.
   "plugins": [
     {"plugin": "superpowers@axle-plugins", "marketplace_repo": "ReyemTech/axle-plugins",
      "scope": "user", "version": "7.0.2",
-     "git_commit_sha": "22f0b463e7a5e579904dd6211a520321035526f7"}
+     "git_commit_sha": "22f0b463e7a5e579904dd6211a520321035526f7", "auto_update": true}
   ]
 }
 ```
+
+`auto_update` is the marketplace's `autoUpdate` switch from `known_marketplaces.json`
+(`null` when it is not set); with it on, an approved update is reported, not asked about.
 
 The server keeps only plugins from an expected [source](sources.md): one in `auto` or
 `install` mode that applies to the session's project, matched by its marketplace repository.

@@ -18,6 +18,8 @@ pub struct PluginInstall {
     pub install_scope: Option<String>,
     pub version: Option<String>,
     pub git_commit_sha: Option<String>,
+    /// Whether the harness updates the plugin's marketplace on its own; `None`: not reported.
+    pub auto_update: Option<bool>,
     pub reported_at: OffsetDateTime,
 }
 
@@ -46,9 +48,22 @@ pub struct PluginAnswer {
     pub repo: String,
     /// The plugin's name (without `@marketplace`).
     pub plugin: String,
-    /// `installed`, `later` or `never`.
+    /// `installed`, `later` or `never` (install questions); `updated`, `later` or `skip`
+    /// (update questions).
     pub answer: String,
     /// The approved commit the question was asked at.
     pub approved_commit: String,
+    /// The approved version (manifest version, else commit) an update question named.
+    pub version: Option<String>,
     pub answered_at: OffsetDateTime,
+}
+
+/// Which answer: one per machine, harness, project (or none), source and plugin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginAnswerKey {
+    pub host: String,
+    pub harness: String,
+    pub project_id: Option<Uuid>,
+    pub repo: String,
+    pub plugin: String,
 }

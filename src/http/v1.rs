@@ -1123,6 +1123,7 @@ async fn session_context(
         &r.agent.host,
         &r.agent.harness,
         r.project.as_ref(),
+        Some(r.session.started_at),
         state.clock.now(),
     )
     .await

@@ -691,7 +691,7 @@
   },
   {
     "name": "plugin_answer",
-    "description": "Identity is automatic; never pass ids or tokens for yourself. Record the user's answer to a plugin question by its `id` (`whoami`'s `plugin_asks`, also in the SessionStart text): `installed` after the install command ran, `later` for Not now (asked again after 7 days or at a newly approved commit), `never`. A question for all projects is answered for this machine and harness; a project question for this project only.",
+    "description": "Identity is automatic; never pass ids or tokens for yourself. Record the user's answer to a plugin question by its `id` (`whoami`'s `plugin_asks`, also in the SessionStart text). An install question (`kind` `install`): `installed` after the install command ran, `later` for Not now (asked again after 7 days or at a newly approved commit), `never`. A question for all projects is answered for this machine and harness; a project question for this project only. An update question (`kind` `update`), answered for this machine and project: `updated` after the update commands ran, `later` for Not now (asked again next session), `skip` for Skip this version.",
     "inputSchema": {
       "$defs": {
         "PluginAnswerKind": {
@@ -709,6 +709,16 @@
             {
               "const": "never",
               "description": "Never asked again on this machine (or, for a project question, in this project).",
+              "type": "string"
+            },
+            {
+              "const": "updated",
+              "description": "An update question: the user said Update and the commands ran.",
+              "type": "string"
+            },
+            {
+              "const": "skip",
+              "description": "An update question: Skip this version (asked again at the next approved version).",
               "type": "string"
             }
           ]

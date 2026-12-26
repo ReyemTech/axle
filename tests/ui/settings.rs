@@ -3694,3 +3694,137 @@ async fn agent_context_labels_the_official_marketplace_and_holds_it_until_approv
     let other = row("acme/skills");
     assert!(other.contains("untrusted"), "{other}");
 }
+
+#[tokio::test]
+async fn agent_context_lists_plugin_installs_by_machine_and_asks_again() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let id = infra.agent.project_id.unwrap();
+    let now = axle::clock::Clock::now(&*app.clock);
+    let other = app
+        .state
+        .store
+        .upsert_project("github.com/acme/other", "other", now)
+        .await
+        .unwrap();
+    let store = &app.state.store;
+    let report = |project_id, host: &str| axle::store::PluginInstallReport {
+        host: host.into(),
+        harness: "claude-code".into(),
+        project_id,
+        repos: vec!["acme/market".into()],
+        rows: vec![axle::store::PluginInstall {
+            host: host.into(),
+            harness: "claude-code".into(),
+            project_id,
+            repo: "acme/market".into(),
+            plugin: "tool@market".into(),
+            installed: true,
+            install_scope: Some(
+                if project_id.is_some() {
+                    "local"
+                } else {
+                    "user"
+                }
+                .into(),
+            ),
+            version: Some("1.2.0".into()),
+            git_commit_sha: Some("abcdef0123456789".into()),
+            auto_update: Some(true),
+            reported_at: now,
+        }],
+        now,
+    };
+    store
+        .replace_plugin_installs(&report(None, "mac"))
+        .await
+        .unwrap();
+    store
+        .replace_plugin_installs(&report(Some(other.id.as_uuid()), "linux"))
+        .await
+        .unwrap();
+    store
+        .put_plugin_answer(&axle::store::PluginAnswer {
+            host: "mac".into(),
+            harness: "claude-code".into(),
+            project_id: Some(id.as_uuid()),
+            repo: "acme/market".into(),
+            plugin: "tool".into(),
+            answer: "skip".into(),
+            approved_commit: "c".repeat(40),
+            version: Some("1.3.0".into()),
+            answered_at: now,
+        })
+        .await
+        .unwrap();
+
+    // All projects: the machine-wide install, the other project's, and this project's answer
+    // (shown with the machine-wide install it is about).
+    let page = app
+        .get("/ui/settings/context?scope=user", Some(&cookie))
+        .await;
+    let rows = select_texts(&page, "#context-plugins tbody tr");
+    let rows: Vec<String> = rows
+        .iter()
+        .map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(rows[0].starts_with("linux (claude-code) tool acme/market other 1.2.0, commit abcdef0 local, auto-update on No answer None"), "{rows:?}");
+    assert!(
+        rows[1].contains("All projects (machine-wide)") && rows[1].contains("No answer"),
+        "{rows:?}"
+    );
+    assert!(
+        rows[2].contains("Skip this version (1.3.0) Ask again"),
+        "{rows:?}"
+    );
+
+    // One project: its rows and the machine-wide ones only.
+    let path = format!("/ui/settings/context?scope={id}");
+    let page = app.get(&path, Some(&cookie)).await;
+    let rows = select_texts(&page, "#context-plugins tbody tr");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(page.body.contains("Show all projects"));
+
+    let done = app
+        .post_form(
+            "/ui/settings/context/plugin-answers/clear",
+            Some(&cookie),
+            &form(
+                &csrf,
+                &[
+                    ("host", "mac"),
+                    ("harness", "claude-code"),
+                    ("repo", "acme/market"),
+                    ("plugin", "tool"),
+                    ("project", &id.to_string()),
+                    ("scope", &id.to_string()),
+                ],
+            ),
+        )
+        .await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    assert!(store.list_plugin_answers().await.unwrap().is_empty());
+    let page = app.get(&path, Some(&cookie)).await;
+    assert!(!page.body.contains("Ask again</button>"));
+    // Nothing left to forget.
+    let again = app
+        .post_form(
+            "/ui/settings/context/plugin-answers/clear",
+            Some(&cookie),
+            &form(
+                &csrf,
+                &[
+                    ("host", "mac"),
+                    ("harness", "claude-code"),
+                    ("repo", "acme/market"),
+                    ("plugin", "tool"),
+                    ("project", &id.to_string()),
+                ],
+            ),
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND);
+}

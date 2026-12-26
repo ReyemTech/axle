@@ -67,6 +67,7 @@ pub async fn record(
                 install_scope: p.map(|p| p.scope.clone()),
                 version: p.and_then(|p| p.version.clone()),
                 git_commit_sha: p.and_then(|p| p.git_commit_sha.clone()),
+                auto_update: p.and_then(|p| p.auto_update),
                 reported_at: now,
             }
         };
