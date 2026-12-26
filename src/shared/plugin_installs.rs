@@ -68,14 +68,32 @@ pub fn valid_package(package: &str) -> bool {
     }
 }
 
-/// An exact package version: 1–64 ASCII letters, digits, `.`, `-` and `+`, starting with a
-/// digit (no ranges, tags or URLs).
+/// An exact package version: a complete semantic version, `MAJOR.MINOR.PATCH` with an
+/// optional `-prerelease` and `+build` in the strict semver grammar, at most 64 bytes. npm
+/// reads partials (`1`, `1.2`) and `x`, `X` or `*` as ranges, so they are refused.
 pub fn valid_version(version: &str) -> bool {
-    (1..=64).contains(&version.len())
-        && version.starts_with(|c: char| c.is_ascii_digit())
-        && version
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+    let ident =
+        |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let number = |p: &str| {
+        !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && (p == "0" || !p.starts_with('0'))
+    };
+    let (rest, build) = match version.split_once('+') {
+        Some((r, b)) => (r, Some(b)),
+        None => (version, None),
+    };
+    let (core, pre) = match rest.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (rest, None),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    version.len() <= 64
+        && parts.len() == 3
+        && parts.iter().all(|p| number(p))
+        && pre.is_none_or(|p| {
+            p.split('.')
+                .all(|i| ident(i) && (!i.bytes().all(|b| b.is_ascii_digit()) || number(i)))
+        })
+        && build.is_none_or(|b| b.split('.').all(ident))
 }
 
 /// An npm package spec (`pkg`, `pkg@1.2.3`, `@scope/pkg@1.2.3`) as its package and version;
@@ -120,8 +138,38 @@ mod tests {
         ] {
             assert_eq!(split_package(bad), None, "{bad:?}");
         }
-        assert!(valid_version("1.2.3") && valid_version("0.1.0-rc.1+b2"));
-        for bad in ["", "^1.2", "latest", "1.2 x", "1;id"] {
+        for good in [
+            "1.2.3",
+            "0.1.0-rc.1+b2",
+            "10.0.0-alpha-1",
+            "1.0.0+20130313.sha-5",
+        ] {
+            assert!(valid_version(good), "{good:?}");
+        }
+        for bad in [
+            "",
+            "^1.2",
+            "latest",
+            "1.2 x",
+            "1;id",
+            "1",
+            "1.2",
+            "1.x",
+            "1.2.x",
+            "1.2.X",
+            "1.2.*",
+            "*",
+            "x",
+            "01.2.3",
+            "1.02.3",
+            "1.2.3-",
+            "1.2.3-01",
+            "1.2.3-a..b",
+            "1.2.3+",
+            "1.2.3.4",
+            "1.2.3 || 2.0.0",
+            ">=1.2.3",
+        ] {
             assert!(!valid_version(bad), "{bad:?}");
         }
     }

@@ -6764,8 +6764,8 @@ store_matrix!(
         let commit = approved_source(
             &server,
             "acme/market",
-            json!({"plugins": ["tool", "js"], "inventory": [], "marketplace": "acme",
-                   "packages": {"js": "@acme/js@1.2.0"}}),
+            json!({"plugins": ["tool", "js", "ranged"], "inventory": [], "marketplace": "acme",
+                   "packages": {"js": "@acme/js@1.2.0", "ranged": "ranged@1.x"}}),
         )
         .await;
         let now = server.clock.now();
@@ -6792,6 +6792,10 @@ store_matrix!(
                 ),
                 format!(
                     "codex plugin marketplace add acme/market --ref {commit} && \
+                     codex plugin add ranged@acme"
+                ),
+                format!(
+                    "codex plugin marketplace add acme/market --ref {commit} && \
                      codex plugin add tool@acme"
                 ),
             ]
@@ -6801,7 +6805,8 @@ store_matrix!(
             "Install on this machine (all projects)"
         );
 
-        // OpenCode: only the plugin whose entry names a package.
+        // OpenCode: only the plugin whose entry names a package at an exact version (npm
+        // reads `1.x` as a range, so `ranged` is not asked about).
         let me = ok(&opencode, "whoami", json!({})).await;
         let asks = me["plugin_asks"]["asks"].as_array().unwrap().clone();
         assert_eq!(asks.len(), 1, "{asks:?}");
