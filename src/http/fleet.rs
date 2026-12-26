@@ -68,6 +68,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/fleet/runs/{id}/finish", post(finish))
         .route("/fleet/runs/{id}/git-token", post(git_token))
+        .route("/fleet/runs/{id}/bundle", post(bundle))
 }
 
 fn error(e: FleetError) -> Response {
@@ -272,6 +273,55 @@ async fn git_token(
     match service(&state).git_token(&r).await {
         Ok(t) => Json(t).into_response(),
         Err(e) => error(e),
+    }
+}
+
+/// `POST /v1/fleet/runs/{id}/bundle`: the run project's composed instructions, its served
+/// skills as files and the plugins it installs itself (docs/fleets.md, "Skills and plugins on
+/// a run").
+async fn bundle(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    Path(id): Path<FleetRunId>,
+    headers: HeaderMap,
+) -> Response {
+    let (r, epoch) = match run(&state, token, id, &headers).await {
+        Ok(r) => r,
+        Err(res) => return *res,
+    };
+    if r.lease_epoch != epoch || !r.status.is_live() {
+        return error(FleetError::RunLost);
+    }
+    let built = async {
+        let project = state.store.get_project(r.project_id).await?;
+        let effective =
+            crate::service::settings::effective(&*state.store, project.as_ref().map(|p| p.id))
+                .await?;
+        let served = state.session_skills(project.as_ref()).await?;
+        let c = crate::service::context::compose_with(&effective, &served, None);
+        let skills = served
+            .skills
+            .iter()
+            // The same check the MCP Skills extension makes: a lowercase name, no path that
+            // leaves the skill's folder.
+            .filter(|x| crate::mcp::skills::skill(x).is_some())
+            .map(|x| wire::BundleSkill {
+                name: x.name.clone(),
+                files: crate::mcp::skills::local_files(x),
+            })
+            .collect();
+        let plugins =
+            crate::service::plugin_asks::auto_installs(&*state.store, project.as_ref()).await?;
+        Ok::<_, crate::store::StoreError>(wire::RunBundle {
+            instructions: c.instructions,
+            bundle_rev: c.bundle_rev,
+            skills,
+            plugins,
+        })
+    };
+    match built.await {
+        Ok(b) => Json(b).into_response(),
+        Err(e) => ApiError::internal(e).into_response(),
     }
 }
 

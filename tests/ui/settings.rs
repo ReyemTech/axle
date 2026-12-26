@@ -3828,3 +3828,94 @@ async fn agent_context_lists_plugin_installs_by_machine_and_asks_again() {
         .await;
     assert_eq!(again.status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn the_owner_turns_auto_install_on_for_workspace_sources_only() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let id = infra.agent.project_id.unwrap();
+    let source = |repo: &str, applies_to: serde_json::Value| axle::store::AgentSourceWrite {
+        id: uuid::Uuid::now_v7(),
+        repo: repo.into(),
+        path: String::new(),
+        reference: "main".into(),
+        revision: "c".repeat(40),
+        policy: "review".into(),
+        mode: "install".into(),
+        applies_to,
+        audience: json!([]),
+        live_commit: None,
+        seen_commit: None,
+        origin: None,
+        now: axle::clock::Clock::now(&*app.clock),
+    };
+    let store = &app.state.store;
+    store
+        .put_source(&source("acme/market", json!("all")))
+        .await
+        .unwrap();
+    store
+        .put_source(&source("acme/mine", json!([id.to_string()])))
+        .await
+        .unwrap();
+    let page = app.get("/ui/settings/context", Some(&cookie)).await;
+    assert_eq!(
+        page.body.matches("Install on fleet runs</button>").count(),
+        1
+    );
+    assert!(page.body.contains("Fleet runs do not install its plugins."));
+
+    let set = |repo: &str, state: &str| {
+        form(
+            &csrf,
+            &[("scope", "user"), ("repo", repo), ("state", state)],
+        )
+    };
+    let path = "/ui/settings/context/sources/auto-install";
+    // Signed out: sent to sign in, and nothing changes.
+    app.post_form(path, None, &set("acme/market", "on")).await;
+    let on = |repo: &str| {
+        let store = store.clone();
+        let repo = repo.to_string();
+        async move {
+            store
+                .list_sources()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|s| s.repo == repo)
+                .unwrap()
+                .auto_install
+        }
+    };
+    assert!(!on("acme/market").await);
+
+    let done = app
+        .post_form(path, Some(&cookie), &set("acme/market", "on"))
+        .await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    assert!(on("acme/market").await);
+    let page = app.get("/ui/settings/context", Some(&cookie)).await;
+    assert!(
+        page.body
+            .contains("Fleet runs install its approved plugins themselves.")
+    );
+    assert!(page.body.contains("Stop installing on fleet runs</button>"));
+
+    // A project's source never takes it.
+    let bad = app
+        .post_form(path, Some(&cookie), &set("acme/mine", "on"))
+        .await;
+    assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", bad.body);
+    assert!(
+        bad.body
+            .contains("only a workspace source installs on fleet runs")
+    );
+    assert!(!on("acme/mine").await);
+
+    app.post_form(path, Some(&cookie), &set("acme/market", "off"))
+        .await;
+    assert!(!on("acme/market").await);
+}

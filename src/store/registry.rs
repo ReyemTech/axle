@@ -43,6 +43,9 @@ pub struct AgentSource {
     /// otherwise. It decides withholding and reconcile, and is set only when the row is
     /// created.
     pub origin: Option<String>,
+    /// Fleet runs install this workspace source's approved plugins themselves (the owner
+    /// sets it in the UI only, for an `applies_to = "all"` source only).
+    pub auto_install: bool,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
 }

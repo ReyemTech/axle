@@ -3455,6 +3455,9 @@ impl Store for PostgresStore {
     async fn remove_source(&self, id: uuid::Uuid) -> StoreResult<()> {
         PostgresStore::remove_source(self, id).await
     }
+    async fn set_source_auto_install(&self, id: uuid::Uuid, on: bool) -> StoreResult<bool> {
+        PostgresStore::set_source_auto_install(self, id, on).await
+    }
     async fn set_source_disable(
         &self,
         project: uuid::Uuid,

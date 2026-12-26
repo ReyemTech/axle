@@ -23,3 +23,25 @@ pub struct InstalledPlugin {
     #[serde(default)]
     pub auto_update: Option<bool>,
 }
+
+/// A GitHub `owner/repo`: each part ASCII letters, digits, `-`, `_` and `.`, not starting
+/// with `-` or `.`. Nothing else ever reaches a command line.
+pub fn valid_repo(repo: &str) -> bool {
+    let mut parts = repo.split('/');
+    let ok = |p: Option<&str>| p.is_some_and(|p| valid_name(p) && p.len() <= 100);
+    ok(parts.next()) && ok(parts.next()) && parts.next().is_none()
+}
+
+/// A plugin name: 1–64 ASCII letters, digits, `-`, `_` and `.`, not starting with `-` or `.`.
+pub fn valid_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && !name.starts_with(['-', '.'])
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// A full 40-hex commit SHA.
+pub fn valid_commit(commit: &str) -> bool {
+    commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit())
+}

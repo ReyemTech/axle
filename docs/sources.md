@@ -153,6 +153,14 @@ behind (the update question covers it); any other mismatch raises **Installed co
 The [Agent context page](web-ui.md#settings) lists every machine's plugins from expected
 sources (**Plugin installs**), with the answer each gave and **Ask again**.
 
+**Fleet runs** have no one to ask. For a source that applies to all projects, the owner can
+turn on **Install on fleet runs** (`auto_install`) on the Agent context page; it is set
+there only, never by an MCP tool or the CLI, and a source for a project list never takes it.
+A Claude Code fleet run then installs each approved plugin of that source itself, pinned to
+the approved commit, and fails if the installed commit is not the approved one (or an
+approved external entry's). Refused sources and sources the run's project turned off are left
+out. See [Skills and plugins on a run](fleets.md#skills-and-plugins-on-a-run).
+
 ## Sources from config files
 
 The workspace repo can declare agent context too, read with its `axle.toml` at the bound

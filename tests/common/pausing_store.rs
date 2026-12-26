@@ -4008,6 +4008,10 @@ impl Store for PausingStore {
         self.before("remove_source").await;
         self.inner.remove_source(id).await
     }
+    async fn set_source_auto_install(&self, id: uuid::Uuid, on: bool) -> StoreResult<bool> {
+        self.before("set_source_auto_install").await;
+        self.inner.set_source_auto_install(id, on).await
+    }
     async fn set_source_disable(
         &self,
         project: uuid::Uuid,

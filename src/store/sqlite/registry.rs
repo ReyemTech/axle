@@ -45,7 +45,7 @@ impl SqliteStore {
     pub(super) async fn put_source(&self, x: &AgentSourceWrite) -> StoreResult<AgentSource> {
         let mut tx = self.db.write().await?;
         let now = ts::enc(x.now);
-        let row = sqlx::query("INSERT INTO sources(scope_id,id,repo,path,ref,rev,policy,mode,applies_to,audience,live_commit,seen_commit,created_at,updated_at,origin) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15) ON CONFLICT(scope_id,repo) DO UPDATE SET path=excluded.path,ref=excluded.ref,rev=excluded.rev,policy=excluded.policy,mode=excluded.mode,applies_to=CASE WHEN sources.applies_to='\"all\"' OR excluded.applies_to='\"all\"' THEN '\"all\"' ELSE (SELECT json_group_array(value) FROM (SELECT value,MIN(ord) AS ord FROM (SELECT value,CAST(key AS INTEGER) AS ord FROM json_each(sources.applies_to) UNION ALL SELECT value,1000000+CAST(key AS INTEGER) AS ord FROM json_each(excluded.applies_to)) GROUP BY value ORDER BY ord)) END,audience=excluded.audience,seen_commit=excluded.seen_commit,updated_at=excluded.updated_at RETURNING id,created_at,applies_to,license,behind_by,behind_of,origin")
+        let row = sqlx::query("INSERT INTO sources(scope_id,id,repo,path,ref,rev,policy,mode,applies_to,audience,live_commit,seen_commit,created_at,updated_at,origin) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15) ON CONFLICT(scope_id,repo) DO UPDATE SET path=excluded.path,ref=excluded.ref,rev=excluded.rev,policy=excluded.policy,mode=excluded.mode,applies_to=CASE WHEN sources.applies_to='\"all\"' OR excluded.applies_to='\"all\"' THEN '\"all\"' ELSE (SELECT json_group_array(value) FROM (SELECT value,MIN(ord) AS ord FROM (SELECT value,CAST(key AS INTEGER) AS ord FROM json_each(sources.applies_to) UNION ALL SELECT value,1000000+CAST(key AS INTEGER) AS ord FROM json_each(excluded.applies_to)) GROUP BY value ORDER BY ord)) END,audience=excluded.audience,seen_commit=excluded.seen_commit,updated_at=excluded.updated_at RETURNING id,created_at,applies_to,license,behind_by,behind_of,origin,auto_install")
             .bind(self.db.scope()).bind(x.id.to_string()).bind(&x.repo).bind(&x.path).bind(&x.reference).bind(&x.revision).bind(&x.policy).bind(&x.mode)
             .bind(x.applies_to.to_string()).bind(x.audience.to_string()).bind(&x.live_commit).bind(&x.seen_commit).bind(&now).bind(&now).bind(&x.origin).fetch_one(&mut *tx).await?;
         tx.commit().await?;
@@ -68,6 +68,7 @@ impl SqliteStore {
             behind_by: row.try_get("behind_by")?,
             behind_of: row.try_get("behind_of")?,
             origin: row.try_get("origin")?,
+            auto_install: row.try_get("auto_install")?,
             created_at: ts::dec(row.try_get("created_at")?)?,
             updated_at: x.now,
         })
@@ -75,7 +76,7 @@ impl SqliteStore {
     pub(super) async fn list_sources(&self) -> StoreResult<Vec<AgentSource>> {
         use sqlx::Row;
         let mut conn = self.db.read().await?;
-        let rows = sqlx::query("SELECT id,repo,path,ref,rev,policy,mode,applies_to,audience,live_commit,seen_commit,license,behind_by,behind_of,origin,created_at,updated_at FROM sources WHERE scope_id=?1 ORDER BY repo").bind(self.db.scope()).fetch_all(&mut *conn).await?;
+        let rows = sqlx::query("SELECT id,repo,path,ref,rev,policy,mode,applies_to,audience,live_commit,seen_commit,license,behind_by,behind_of,origin,auto_install,created_at,updated_at FROM sources WHERE scope_id=?1 ORDER BY repo").bind(self.db.scope()).fetch_all(&mut *conn).await?;
         rows.into_iter()
             .map(|r| {
                 Ok(AgentSource {
@@ -97,6 +98,7 @@ impl SqliteStore {
                     behind_by: r.try_get("behind_by")?,
                     behind_of: r.try_get("behind_of")?,
                     origin: r.try_get("origin")?,
+                    auto_install: r.try_get("auto_install")?,
                     created_at: ts::dec(&r.try_get::<String, _>("created_at")?)?,
                     updated_at: ts::dec(&r.try_get::<String, _>("updated_at")?)?,
                 })
@@ -122,6 +124,15 @@ impl SqliteStore {
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+    pub(super) async fn set_source_auto_install(&self, id: Uuid, on: bool) -> StoreResult<bool> {
+        let mut tx = self.db.write().await?;
+        // Turning it off needs no check; on only for a workspace source.
+        let done = sqlx::query("UPDATE sources SET auto_install=?3 WHERE scope_id=?1 AND id=?2 AND (?3=0 OR applies_to='\"all\"')")
+            .bind(self.db.scope()).bind(id.to_string()).bind(on)
+            .execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(done.rows_affected() == 1)
     }
     pub(super) async fn remove_source(&self, id: Uuid) -> StoreResult<()> {
         let mut tx = self.db.write().await?;

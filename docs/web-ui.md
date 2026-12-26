@@ -2063,6 +2063,11 @@ token and calls the same service as [`axl sources`](cli.md#axl-sources).
   in its file** in place of the actions; its state reads **Not served: the source added here
   takes its place** when a source added here for the same repo applies to the project and is
   not personal.
+  On a source for all projects that is not `serve`, **Install on fleet runs** turns on
+  `auto_install`: [fleet runs](fleets.md#skills-and-plugins-on-a-run) install its approved
+  plugins themselves (**Stop installing on fleet runs** turns it off). This page is the only
+  place it is set: no MCP tool or CLI command changes it, and neither a source for a project
+  list nor a config-file source takes it.
 - **Skills** lists the skills a session here is served: the source, the commit, a digest (the
   first 12 hex digits of the SHA-256 of the skill's text) and its state, with each description
   as its source wrote it.

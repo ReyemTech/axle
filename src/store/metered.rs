@@ -4857,6 +4857,13 @@ impl Store for MeteredStore {
         self.timed("remove_source", self.inner.remove_source(id))
             .await
     }
+    async fn set_source_auto_install(&self, id: uuid::Uuid, on: bool) -> StoreResult<bool> {
+        self.timed(
+            "set_source_auto_install",
+            self.inner.set_source_auto_install(id, on),
+        )
+        .await
+    }
     async fn set_source_disable(
         &self,
         project: uuid::Uuid,

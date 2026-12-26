@@ -3229,6 +3229,9 @@ pub trait Store: Send + Sync {
         license: Option<&str>,
         behind: Option<(i64, &str)>,
     ) -> StoreResult<()>;
+    /// Sets a source's `auto_install`; only a workspace source (`applies_to = "all"`) takes
+    /// it on. `false` when no such source, or the source is not a workspace one.
+    async fn set_source_auto_install(&self, id: uuid::Uuid, on: bool) -> StoreResult<bool>;
     /// Turns `target` (a source's repo or a skill's name, by `kind`) off for `project`
     /// (`disabled`), or back on; either is idempotent.
     async fn set_source_disable(

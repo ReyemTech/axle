@@ -100,13 +100,43 @@ line. The executor then:
    masked, and keeps the last 16 KiB for the run page;
 5. when the harness exits, reports the exit code, the summary (Claude Code's final result,
    Codex's last message), the branch and commit it left, and whether its login failed;
-6. removes `tmp/` and `cfg/`. The clone is kept for the
+6. removes `tmp/`, `cfg/` and `axle/` (the run's [skills](#skills-and-plugins-on-a-run)).
+   The clone is kept for the
    `fleet.keep_workdir_hours` setting, then removed.
 
 Claude Code starts with `--mcp-config <cfg>/mcp.json --strict-mcp-config`: only the Axle
 server, run by the node's own `axl`, and none of the user's other MCP servers. Both
 harnesses otherwise use the machine's own configuration (its plugins, `CLAUDE.md`,
 `AGENTS.md` and hooks), as a second interactive session on that machine would.
+
+### Skills and plugins on a run
+
+Before the harness starts, the executor asks Axle for the run's bundle
+(`POST /v1/fleet/runs/{id}/bundle`, with the run's token): what a session in the run's
+project is given.
+
+- **Instructions.** The composed [agent context](concepts.md#agent-context) text (the
+  owner's and the project's `agent.instructions`, then the skill list), as `GET /v1/context`
+  composes it for a session, without plugin questions. Claude Code gets it with
+  `--append-system-prompt-file <cfg>/instructions.md`; Codex ahead of the run's prompt.
+- **Skills.** For Claude Code each served skill is written as files under
+  `<work_root>/<run>/axle/.claude/skills/<name>/` (its `SKILL.md` and other files, each
+  framed as its source's words, as `skill_get` serves them), and that folder is added with
+  `--add-dir`. Codex loads skills with the axle `skill_get` tool. A source whose commit Axle
+  has not read yet is missing from the first run after a restart; `skill_get` serves it once
+  the background read is done.
+- **Plugins.** For each workspace source the owner set to **Install on fleet runs**
+  (`auto_install`, [sources](sources.md#installing-expected-plugins)), a Claude Code run first
+  runs `claude plugin install <plugin> --marketplace <owner/repo>#<commit> --scope user --json`
+  with `CLAUDE_CODE_PLUGIN_CACHE_DIR=<run>/tmp/plugins` and a private `HOME` and
+  `CLAUDE_CONFIG_DIR` under `tmp/`, so nothing in the machine's own Claude Code settings
+  changes. It reads the installed `gitCommitSha`: if it is not the approved commit (or an
+  approved external entry's), or the install fails, the run fails with the reason and the
+  harness never starts. The installed plugin loads for this run only (`--plugin-dir`). Codex
+  runs install no plugins.
+
+`axle/`, like `tmp/` and `cfg/`, is removed when the run ends. A server older than this
+release has no bundle route: the run goes on without instructions, skills or plugins.
 
 Commits use the machine's git identity. With an App token, the pull request's author is the
 GitHub App.

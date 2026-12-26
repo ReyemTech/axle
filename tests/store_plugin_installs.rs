@@ -898,3 +898,62 @@ store_matrix!(
         assert_eq!(cards, 0);
     }
 );
+
+store_matrix!(
+    auto_install_is_for_workspace_sources_and_lists_approved_plugins,
+    |store: Arc<dyn Store>| async move {
+        let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let web = store
+            .upsert_project("github.com/acme/web", "web", now)
+            .await
+            .unwrap();
+        let all = store
+            .put_source(&source("acme/market", "install", json!("all")))
+            .await
+            .unwrap();
+        let mine = store
+            .put_source(&source("acme/mine", "install", json!([web.id.to_string()])))
+            .await
+            .unwrap();
+        assert!(!all.auto_install);
+        // Only a workspace source takes it on; turning off always works.
+        assert!(store.set_source_auto_install(all.id, true).await.unwrap());
+        assert!(!store.set_source_auto_install(mine.id, true).await.unwrap());
+        assert!(store.set_source_auto_install(mine.id, false).await.unwrap());
+        let by_repo = |list: Vec<axle::store::AgentSource>, repo: &str| {
+            list.into_iter().find(|s| s.repo == repo).unwrap()
+        };
+        assert!(by_repo(store.list_sources().await.unwrap(), "acme/market").auto_install);
+        assert!(!by_repo(store.list_sources().await.unwrap(), "acme/mine").auto_install);
+        // A re-subscribe keeps the switch.
+        let again = store
+            .put_source(&source("acme/market", "install", json!("all")))
+            .await
+            .unwrap();
+        assert!(again.auto_install);
+
+        // Nothing is installed until the owner approved the commit.
+        let project = store.get_project(web.id).await.unwrap();
+        let list = |store: Arc<dyn Store>, project: Option<axle::domain::Project>| async move {
+            axle::service::plugin_asks::auto_installs(&*store, project.as_ref())
+                .await
+                .unwrap()
+        };
+        assert!(list(store.clone(), project.clone()).await.is_empty());
+        approve(&*store, "acme/market", &["tool", "$(id)"], hook()).await;
+        let got = list(store.clone(), project.clone()).await;
+        assert_eq!(got.len(), 1, "an invalid name is left out: {got:?}");
+        assert_eq!(got[0].plugin, "tool");
+        assert_eq!(got[0].commit, LIVE);
+        assert_eq!(got[0].allowed, [LIVE]);
+        // A project that turned the source off gets none of it.
+        store
+            .set_source_disable(web.id.as_uuid(), "source", "acme/market", true, now)
+            .await
+            .unwrap();
+        assert!(list(store.clone(), project).await.is_empty());
+        assert_eq!(list(store.clone(), None).await.len(), 1);
+        store.set_source_auto_install(all.id, false).await.unwrap();
+        assert!(list(store.clone(), None).await.is_empty());
+    }
+);

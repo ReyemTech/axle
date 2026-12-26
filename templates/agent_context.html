@@ -79,7 +79,7 @@
       <tr>
         <td>{{ s.repo }} {% call ui::chip_quiet("source-trust", s.trust) %}{% endcall %}{% if let Some(from) = s.from %}<br>{{ from }}{% endif %}</td>
         <td>{{ s.applies }}</td>
-        <td><strong>{{ s.mode }}</strong>: {{ s.why }}</td>
+        <td><strong>{{ s.mode }}</strong>: {{ s.why }}{% if s.auto_install_offer %}<br>{% if s.auto_install %}Fleet runs install its approved plugins themselves.{% else %}Fleet runs do not install its plugins.{% endif %}{% endif %}</td>
         <td><code>{{ s.commit }}</code></td>
         <td>Policy {{ s.policy }}: {{ s.updates }}</td>
         <td>{{ s.license }}</td>
@@ -108,6 +108,14 @@
             <input type="hidden" name="repo" value="{{ s.repo }}">
             {% if s.policy == "pin" %}<input type="hidden" name="policy" value="review"><button type="submit">Unpin</button>{% else %}<input type="hidden" name="policy" value="pin"><button type="submit">Pin</button>{% endif %}
           </form>
+          {% if s.auto_install_offer %}
+          <form method="post" action="/ui/settings/context/sources/auto-install">
+            {% call ui::csrf(csrf) %}{% endcall %}
+            <input type="hidden" name="scope" value="{{ scope }}">
+            <input type="hidden" name="repo" value="{{ s.repo }}">
+            {% if s.auto_install %}<input type="hidden" name="state" value="off"><button type="submit">Stop installing on fleet runs</button>{% else %}<input type="hidden" name="state" value="on"><button type="submit">Install on fleet runs</button>{% endif %}
+          </form>
+          {% endif %}
           <form method="post" action="/ui/settings/context/sources/remove">
             {% call ui::csrf(csrf) %}{% endcall %}
             <input type="hidden" name="scope" value="{{ scope }}">

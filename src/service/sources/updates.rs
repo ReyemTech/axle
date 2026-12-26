@@ -535,6 +535,7 @@ mod tests {
             behind_by: None,
             behind_of: None,
             origin: None,
+            auto_install: false,
             created_at: t,
             updated_at: t,
         }

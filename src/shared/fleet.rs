@@ -261,6 +261,41 @@ impl std::fmt::Debug for GitToken {
     }
 }
 
+/// `POST /v1/fleet/runs/{id}/bundle`'s answer: what a session in the run's project is
+/// given, for the node to hand the harness before it starts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunBundle {
+    /// The composed instructions (`GET /v1/context`'s text, without plugin questions).
+    pub instructions: String,
+    pub bundle_rev: String,
+    #[serde(default)]
+    pub skills: Vec<BundleSkill>,
+    /// Approved plugins of workspace sources with `auto_install` on (Claude Code runs).
+    #[serde(default)]
+    pub plugins: Vec<AutoPlugin>,
+}
+
+/// One served skill as files: `SKILL.md` first, each path relative to the skill's folder,
+/// each text framed as its source's words (as `skill_get` serves it).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BundleSkill {
+    pub name: String,
+    pub files: Vec<(String, String)>,
+}
+
+/// A plugin a run installs before it starts, pinned to the approved commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoPlugin {
+    pub plugin: String,
+    /// The marketplace's `owner/repo`.
+    pub repo: String,
+    /// The approved commit, which the install pins.
+    pub commit: String,
+    /// The commits an installed copy may report: the approved one, and the pinned commits of
+    /// the approved external entries.
+    pub allowed: Vec<String>,
+}
+
 /// A hint on `GET /v1/fleet/stream` (the SSE event name is `kind`). Hints only: the node
 /// also polls every 30 s, and the stream replays nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

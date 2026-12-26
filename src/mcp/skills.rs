@@ -28,9 +28,10 @@ pub fn uri(name: &str, path: &str) -> String {
     format!("{SCHEME}{}/{}", encode(name), encode(path))
 }
 
-/// Every file `x` serves as `(uri, text)`, its `SKILL.md` first: the frontmatter (name and
-/// the framed one-line description), then the framed body; then its other files, framed.
-pub fn files(x: &Served) -> Vec<(String, String)> {
+/// Every file `x` serves as `(path in its folder, text)`, its `SKILL.md` first: the
+/// frontmatter (name and the framed one-line description), then the framed body; then its
+/// other files, framed. A fleet run writes these as files (`/v1/fleet/runs/{id}/bundle`).
+pub fn local_files(x: &Served) -> Vec<(String, String)> {
     // JSON strings are valid YAML, so names like `true` or `123` stay strings.
     let name = serde_json::to_string(&x.name).unwrap_or_default();
     let description = serde_json::to_string(&framed_description(x)).unwrap_or_default();
@@ -38,11 +39,19 @@ pub fn files(x: &Served) -> Vec<(String, String)> {
         "---\nname: {name}\ndescription: {description}\n---\n\n{}\n",
         framed_text(x, &x.skill.body)
     );
-    let mut out = vec![(uri(&x.name, rmcp::model::SKILL_MD), skill_md)];
+    let mut out = vec![(rmcp::model::SKILL_MD.to_string(), skill_md)];
     for (path, text) in &x.skill.files {
-        out.push((uri(&x.name, path), framed_text(x, text)));
+        out.push((path.clone(), framed_text(x, text)));
     }
     out
+}
+
+/// [`local_files`] as `(uri, text)`.
+pub fn files(x: &Served) -> Vec<(String, String)> {
+    local_files(x)
+        .into_iter()
+        .map(|(path, text)| (uri(&x.name, &path), text))
+        .collect()
 }
 
 /// `x`'s `skills/list` entry, or `None` when the extension cannot serve it (its name is

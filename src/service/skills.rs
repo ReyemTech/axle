@@ -459,6 +459,7 @@ pub fn file_sources(
                 behind_of: None,
                 // The file it comes from (`axle.toml` or `.axle/config.toml`), for the page.
                 origin: Some(snap.path.clone()),
+                auto_install: false,
                 created_at: snap.created_at,
                 updated_at: snap.created_at,
             };
@@ -639,6 +640,7 @@ mod tests {
             behind_by: None,
             behind_of: None,
             origin: None,
+            auto_install: false,
             created_at: OffsetDateTime::UNIX_EPOCH,
             updated_at: OffsetDateTime::UNIX_EPOCH,
         }

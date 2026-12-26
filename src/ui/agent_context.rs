@@ -90,6 +90,9 @@ struct SourceRow {
     locked: bool,
     /// For a config-file source, which file: it is changed there, not on this page.
     from: Option<&'static str>,
+    /// The fleet switch: offered for a workspace source that has plugins to install.
+    auto_install_offer: bool,
+    auto_install: bool,
 }
 
 struct SkillRow {
@@ -329,6 +332,10 @@ pub async fn page(
                 disabled,
                 locked,
                 from: file.map(|(from, _)| from),
+                auto_install_offer: file.is_none()
+                    && s.applies_to == serde_json::json!("all")
+                    && s.mode != "serve",
+                auto_install: s.auto_install,
                 repo: s.repo,
             }
         })
@@ -637,6 +644,9 @@ pub struct SourceForm {
     /// `pin` or `review`, for a pin.
     #[serde(default)]
     pub policy: String,
+    /// `on` or `off`, for `auto-install`.
+    #[serde(default)]
+    pub state: String,
 }
 
 /// The form's scope, checked: `user`, or a project that exists.
@@ -688,7 +698,8 @@ fn scope_word(project: Option<&crate::domain::Project>) -> String {
     project.map_or_else(|| "user".into(), |p| p.id.to_string())
 }
 
-/// `refresh`, `pin` or `remove` one source, through the same service as `axl sources`.
+/// `refresh`, `pin`, `remove` or `auto-install` one source, through the same service as
+/// `axl sources`.
 pub async fn source_action(
     State(state): State<AppState>,
     Path(action): Path<String>,
@@ -720,6 +731,10 @@ pub async fn source_action(
         "remove" => sources::remove_repo(&*state.store, &form.repo)
             .await
             .map(drop),
+        // Owner only: the UI is the one place this switch is set (no MCP tool, no CLI).
+        "auto-install" => {
+            sources::set_auto_install(&*state.store, &form.repo, form.state == "on").await
+        }
         _ => return Err(super::views::UiError::NotFound("No such action.")),
     }
     .map_err(refused)?;
