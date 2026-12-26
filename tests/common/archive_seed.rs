@@ -689,6 +689,13 @@ pub async fn seed_agent_sources(raw: &RawDb) {
         ts(46)
     ))
     .await;
+    raw.execute(&format!(
+        "INSERT INTO session_skills (session_id, source, name, commit_sha, digest, served_at) \
+         VALUES ('{S1}', 'acme/skills', 'review', '{}', 'abcdef012345', {})",
+        "c".repeat(40),
+        ts(46)
+    ))
+    .await;
 }
 
 /// A fleet node with token `TK1` and an ended run of task `K1` on it, bound to session

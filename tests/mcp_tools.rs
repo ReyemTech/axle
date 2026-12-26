@@ -6330,6 +6330,24 @@ store_matrix!(
         )
         .await;
         assert!(is_error && text.contains("has no such file"), "{text}");
+        // The session records what it was served, once per skill and commit (spec §12).
+        let sid: axle::domain::SessionId = me["session"].as_str().unwrap().parse().unwrap();
+        let served = server.store.session_skills(&[sid]).await.unwrap();
+        assert_eq!(served.len(), 1, "{served:?}");
+        assert_eq!(
+            (served[0].source.as_str(), served[0].name.as_str()),
+            ("acme/skills", "review")
+        );
+        assert_eq!(served[0].commit, commit);
+        let skill = Skill {
+            name: "review".into(),
+            description: "Review the diff.".into(),
+            body: "Read every hunk.".into(),
+            always: false,
+            path: "skills/review/SKILL.md".into(),
+            files: [("refs/checklist.md".to_string(), "Tests pass.".to_string())].into(),
+        };
+        assert_eq!(served[0].digest, axle::service::skills::digest(&skill));
 
         // Another project's sessions are not served this project's source.
         let other = server
@@ -6417,6 +6435,8 @@ store_matrix!(
                 ("x-axl-skills", "mcp"),
             ])
             .await;
+        // A skill is recorded only for a registered session: listing and serving enrol none.
+        ok(&m, "whoami", json!({})).await;
 
         let listed = m.list_skills(None).await.unwrap();
         assert_eq!(listed.skills.len(), 1, "{listed:?}");
@@ -6464,6 +6484,11 @@ store_matrix!(
             .map(|x| x["name"].clone())
             .collect();
         assert_eq!(names, vec![json!("Upper_Case")]);
+        // skills/get and resources/read recorded the skill for this session, once.
+        let sid: axle::domain::SessionId = me["session"].as_str().unwrap().parse().unwrap();
+        let served = server.store.session_skills(&[sid]).await.unwrap();
+        let names: Vec<_> = served.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names, ["review"], "{served:?}");
         // skill_get still serves every skill.
         ok(&m, "skill_get", json!({"name": "review"})).await;
 

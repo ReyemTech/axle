@@ -1480,7 +1480,9 @@ overview update and every 30 seconds).
   delivery ("Delivery: ok", the GitHub problem, or "no GitHub source").
 - **Agents**: live agents first; the ones seen in the last 24 hours but not live wait behind
   **Show N stale**. An agent that enabled [standing jobs](#standing-jobs) pin adds
-  "handles: Issue intake". With none: **No agents yet. Connect a machine**. Sessions that died empty
+  "handles: Issue intake". A session that loaded skills adds "skills served: review
+  1a2b3c4d5e6f from acme/skills@b1c2d3e" (name, digest, source and commit; see
+  [`skill_get`](mcp-tools.md#skill_get)). With none: **No agents yet. Connect a machine**. Sessions that died empty
   (a one-shot `codex review`, say) are hidden after 6 hours and deleted after 24; see
   [one-shot runs and session pruning](concepts.md#one-shot-runs-and-session-pruning).
 - **Recent**: tasks finished in the last two hours, with who finished them and their PR;

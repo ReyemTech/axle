@@ -394,6 +394,9 @@ pub struct AgentRow {
     /// The enabled standing jobs that pin this agent, by name ("Issue intake, Release
     /// captain"); `None` when none does.
     pub handles: Option<String>,
+    /// The skills the latest session was served, each with its digest and source commit
+    /// ("review 1a2b3c4d5e6f from acme/skills@b1c2d3e"); `None` when it was served none.
+    pub skills: Option<String>,
 }
 
 /// Projects, Agents and Recent: the region that re-fetches on `overview`.
@@ -626,6 +629,14 @@ async fn agents(
         .map(|r| (r.session_id, r))
         .collect();
     let handoffs = state.store.handoffs_of_sessions(&ids).await?;
+    let mut served: HashMap<SessionId, Vec<String>> = HashMap::new();
+    for x in state.store.session_skills(&ids).await? {
+        let commit = &x.commit[..x.commit.len().min(7)];
+        served.entry(x.session).or_default().push(format!(
+            "{} {} from {}@{commit}",
+            x.name, x.digest, x.source
+        ));
+    }
     let wake_tasks: Vec<TaskId> = wakes.values().filter_map(|w| w.task_id).collect();
     labels.prefetch_titles(&wake_tasks).await?;
     let all = settings::all_effective(&*state.store).await?;
@@ -706,6 +717,7 @@ async fn agents(
                     .collect();
                 (!names.is_empty()).then(|| names.join(", "))
             },
+            skills: served.remove(&session).map(|v| v.join(", ")),
         };
         if is_live {
             live.push(row);

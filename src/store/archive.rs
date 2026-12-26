@@ -693,6 +693,12 @@ pub const TABLES: &[TableSpec] = &[
         ),
     },
     TableSpec {
+        name: "session_skills",
+        decision: Decision::Skipped(
+            "served-skill records are per-session history; sessions on the target record their own",
+        ),
+    },
+    TableSpec {
         name: "plugin_answers",
         decision: Decision::Skipped(
             "plugin answers are each machine's own; a lost one only asks the question again",

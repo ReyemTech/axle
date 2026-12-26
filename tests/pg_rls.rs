@@ -264,7 +264,7 @@ async fn catalogue_rls_forced() {
             assert_eq!(using.as_deref(), Some(want), "{table}: USING");
             assert_eq!(check.as_deref(), Some(want), "{table}: WITH CHECK");
         }
-        assert_eq!(scoped, 107);
+        assert_eq!(scoped, 108);
         admin.close().await;
     })
     .await;

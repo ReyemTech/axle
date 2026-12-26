@@ -387,6 +387,10 @@ executable plugin parts are never served).
 Errors: `no skill by that name is served to this session` (it is not listed, or the project
 turned it off), and `skill review has no such file`.
 
+Each skill a session loads is recorded once per commit, with its source, commit and digest
+(the first 12 hex digits of the SHA-256 of its body and files), so the owner can see what an
+agent ran with: the Overview's agent row shows it as "skills served".
+
 ### The MCP Skills extension
 
 `/mcp` and the local bridge also declare the MCP Skills extension
@@ -395,7 +399,8 @@ that supports it lists the same skills natively: `skills/list` and `skills/get` 
 each skill's manifest, and `resources/read` serves its files at `skill://<name>/<path>`
 (`skill://review/SKILL.md`, `skill://review/references/checklist.md`). They answer for the
 caller's project, with the same sources, disables and locks as `skill_get`, and never enrol
-a session. Each file is framed exactly as `skill_get` frames it; `SKILL.md` starts with a
+a session. `skills/get` and `resources/read` record the skill for the caller's session as
+`skill_get` does, when that session is already registered. Each file is framed exactly as `skill_get` frames it; `SKILL.md` starts with a
 frontmatter of `name` and the framed one-line `description`. Each manifest entry carries the
 `sha256:` digest and size of the bytes `resources/read` returns. A skill whose name is not
 lowercase letters, digits and hyphens is served by `skill_get` only. Results carry
