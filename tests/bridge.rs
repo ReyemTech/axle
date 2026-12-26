@@ -5266,6 +5266,12 @@ store_matrix!(bridge_forwards_the_skills_extension, |store: Arc<
         panic!("text contents");
     };
     files[0].verify(text.as_bytes()).unwrap();
+    // The next SessionStart hook of this harness learns it from the marker.
+    assert!(
+        axle::bridge::session_file::skills_marker_path(&home.0, "claude-code")
+            .unwrap()
+            .exists()
+    );
 
     // The bridge declares the extension upstream, so whoami leaves the skill out.
     let (is_error, text) = bridge.call("whoami").await;

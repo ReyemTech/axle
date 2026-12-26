@@ -61,6 +61,18 @@ pub fn path(home: &Path, harness_pid: u32) -> PathBuf {
         .join(format!("{harness_pid}.json"))
 }
 
+/// `<home>/.axl/skills-mcp/<harness>`: present when this harness's last bridge saw it declare
+/// the MCP Skills extension. The SessionStart hook runs before the harness negotiates, so it
+/// reads this to leave those skills out of its text. `None` for a harness name that is not
+/// plain letters, digits, `-` and `_`.
+pub fn skills_marker_path(home: &Path, harness: &str) -> Option<PathBuf> {
+    (!harness.is_empty()
+        && harness
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+    .then(|| home.join(".axl").join("skills-mcp").join(harness))
+}
+
 /// Removes the files in `<home>/.axl/sessions` named for a harness process (`<pid>.…`)
 /// that is gone: they outlive a harness that was killed before its bridge could clean up.
 /// `axl statusline`'s context files (`<claude-session>.ctx.json`) go once they are a day

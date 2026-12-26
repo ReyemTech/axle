@@ -445,8 +445,9 @@ The [agent instructions](concepts.md#agent-context) the session's project compos
 blank when neither is set. `bundle_rev` is the first 16 hex characters of the text's
 SHA-256. The answer carries `ETag: "<bundle_rev>"` and `Cache-Control: no-cache`; a request
 whose `If-None-Match` names that tag (or `*`) gets `304 Not Modified` with no body. Either
-way the session row records the `bundle_rev`. The session is named like the other session
-reads (below).
+way the session row records the `bundle_rev`. With `X-Axl-Skills: mcp` the skills list leaves
+out the skills the [MCP Skills extension](mcp-tools.md#the-mcp-skills-extension) serves, as
+`whoami` does. The session is named like the other session reads (below).
 
 ## Fleets: `/v1/fleet/*`
 

@@ -491,6 +491,9 @@ struct Inner {
     /// The harness declared the MCP Skills extension: upstream connections say so
     /// (`SKILLS_HEADER`), so the server leaves those skills out of `whoami`'s list.
     harness_skills: std::sync::atomic::AtomicBool,
+    /// Whether this process wrote or removed the harness's skills marker
+    /// (`session_file::skills_marker_path`) yet: once, at its first request.
+    skills_marker_set: std::sync::atomic::AtomicBool,
     /// Wakes and resets being delivered: an in-place switch waits for them.
     busy: reexec::Busy,
     /// Set once the server turned out to be from before the `X-Axl-Session` header: no
@@ -646,6 +649,7 @@ impl Bridge {
                 urgent_notices_seen: Default::default(),
                 late_presence: StdMutex::new(None),
                 harness_skills: std::sync::atomic::AtomicBool::new(false),
+                skills_marker_set: std::sync::atomic::AtomicBool::new(false),
                 busy: reexec::Busy::default(),
                 events_too_old: std::sync::atomic::AtomicBool::new(false),
                 wake_pending_missing: std::sync::atomic::AtomicBool::new(false),
@@ -1874,11 +1878,35 @@ impl ServerHandler for Bridge {
 impl Bridge {
     /// Records whether the harness declared the MCP Skills extension (its capabilities come
     /// with every request), before any upstream connection is made for it.
+    /// The first request also leaves the answer on disk for the next SessionStart hook of this
+    /// harness, which runs before negotiation (best effort).
     fn note_harness(&self, context: &RequestContext<RoleServer>) {
-        if crate::shared::protocol::skills_negotiated(context.client_capabilities().as_ref()) {
+        let declared =
+            crate::shared::protocol::skills_negotiated(context.client_capabilities().as_ref());
+        if declared {
             self.inner
                 .harness_skills
                 .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if self
+            .inner
+            .skills_marker_set
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let Some(path) = self.inner.config.home.as_deref().and_then(|h| {
+            session_file::skills_marker_path(h, &self.inner.config.harness)
+        }) else {
+            return;
+        };
+        if declared {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(&path, b"");
+        } else {
+            let _ = std::fs::remove_file(&path);
         }
     }
 
