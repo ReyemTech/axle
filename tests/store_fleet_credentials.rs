@@ -204,12 +204,27 @@ store_matrix!(
         assert_eq!(metadata[0].config, json!({}));
         assert!(!format!("{metadata:?}").contains("sealed-v2"));
 
+        assert!(
+            env.write("anthropic-secondary", 1, b"sealed-secondary-v1")
+                .await
+        );
         let binding = FleetCredentialBinding {
             credential_id: "anthropic-primary".into(),
             harness: "claude-code".into(),
             node_id: None,
         };
+        let overlapping_binding = FleetCredentialBinding {
+            credential_id: "anthropic-secondary".into(),
+            harness: "claude-code".into(),
+            node_id: None,
+        };
         assert!(env.store.fleet_bind_credential(&binding).await.unwrap());
+        assert!(
+            env.store
+                .fleet_bind_credential(&overlapping_binding)
+                .await
+                .unwrap()
+        );
         assert_eq!(
             env.store
                 .fleet_credential_bindings("anthropic-primary")
@@ -245,13 +260,36 @@ store_matrix!(
         assert_eq!(opened.credential_id, "anthropic-primary");
         assert_eq!(opened.config_version, 2);
         assert_eq!(opened.sealed, b"sealed-v2");
+        let (second_node, second_run) = env.setup_run().await;
+        let selected_again = env
+            .store
+            .fleet_fetch_run_credential(FleetCredentialFetch {
+                run: second_run.id,
+                node: second_node.id,
+                epoch: second_run.lease_epoch,
+                now: env.clock.now(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected_again.credential_id, opened.credential_id);
+        assert_eq!(selected_again.sealed, opened.sealed);
+        assert!(env.write("anthropic-primary", 3, b"sealed-v3").await);
         assert!(
             env.store
                 .fleet_fetch_run_credential(fetch(run.lease_epoch, env.clock.now()))
                 .await
                 .unwrap()
+                .is_some_and(|retry| retry == opened),
+            "the same run, node and epoch retry returns the original credential snapshot"
+        );
+        assert!(
+            env.store
+                .fleet_fetch_run_credential(fetch(run.lease_epoch + 1, env.clock.now()))
+                .await
+                .unwrap()
                 .is_none(),
-            "a run fetch is one-shot"
+            "a different epoch cannot retry a consumed fetch"
         );
         let wrong_node = FleetCredentialFetch {
             run: run.id,

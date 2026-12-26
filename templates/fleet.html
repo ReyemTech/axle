@@ -100,12 +100,23 @@
       <option value="anthropic">Anthropic (Claude Code)</option>
       <option value="openai">OpenAI (Codex)</option>
       <option value="openrouter">OpenRouter (Claude Code)</option>
+      <option value="amazon-bedrock">Amazon Bedrock (Claude Code)</option>
+      <option value="azure">Azure Foundry (Claude Code)</option>
+      <option value="google-vertex">Google Vertex AI (Claude Code)</option>
     </select>
-    <label for="fleet-api-key">API key</label>
-    <input id="fleet-api-key" name="api_key" type="password" autocomplete="new-password" required>
-    <label for="fleet-config">Provider configuration (JSON)</label>
-    <textarea id="fleet-config" name="config" rows="2">{}</textarea>
-    <p class="hint">The key is never shown again after saving. Rotate a credential by selecting it above and entering its replacement key.</p>
+    <label for="fleet-api-key">API key <span class="muted">Anthropic, OpenAI, OpenRouter, or Azure Foundry</span></label>
+    <input id="fleet-api-key" name="api_key" type="password" autocomplete="new-password">
+    <label for="fleet-bearer-token">Bedrock bearer token</label>
+    <input id="fleet-bearer-token" name="bearer_token" type="password" autocomplete="new-password">
+    <label for="fleet-service-account-json">Vertex service account JSON</label>
+    <textarea id="fleet-service-account-json" name="service_account_json" rows="4" autocomplete="off"></textarea>
+    <label for="fleet-region">Region <span class="muted">Amazon Bedrock or Google Vertex AI</span></label>
+    <input id="fleet-region" name="region" autocomplete="off">
+    <label for="fleet-resource">Azure Foundry resource</label>
+    <input id="fleet-resource" name="resource" autocomplete="off">
+    <label for="fleet-project">Google Cloud project <span class="muted">Google Vertex AI</span></label>
+    <input id="fleet-project" name="project" autocomplete="off">
+    <p class="hint">Fill the secret and configuration fields for the selected provider. Secrets are never shown again after saving. Rotate a credential by selecting it above and entering its replacement values.</p>
     <button type="submit">Save credential</button>
   </form>
   {% if !credentials.is_empty() %}
@@ -137,6 +148,9 @@
           {% if c.provider == "anthropic" %}<option value="{{ c.id }}|claude-code">Anthropic → Claude Code</option>{% endif %}
           {% if c.provider == "openai" %}<option value="{{ c.id }}|codex">OpenAI → Codex</option>{% endif %}
           {% if c.provider == "openrouter" %}<option value="{{ c.id }}|claude-code">OpenRouter → Claude Code</option>{% endif %}
+          {% if c.provider == "amazon-bedrock" %}<option value="{{ c.id }}|claude-code">Amazon Bedrock → Claude Code</option>{% endif %}
+          {% if c.provider == "azure" %}<option value="{{ c.id }}|claude-code">Azure Foundry → Claude Code</option>{% endif %}
+          {% if c.provider == "google-vertex" %}<option value="{{ c.id }}|claude-code">Google Vertex AI → Claude Code</option>{% endif %}
         {% endif %}
       {% endfor %}
     </select>

@@ -69,6 +69,10 @@ pub fn routes() -> Router<AppState> {
         .route("/fleet/runs/{id}/finish", post(finish))
         .route("/fleet/runs/{id}/git-token", post(git_token))
         .route("/fleet/runs/{id}/bundle", post(bundle))
+        .route(
+            "/fleet/runs/{id}/credential/status",
+            post(run_credential_status),
+        )
         .route("/fleet/runs/{id}/credential", post(run_credential))
 }
 
@@ -386,6 +390,29 @@ async fn run_credential(
             response
         }
         Ok(None) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => ApiError::internal(e).into_response(),
+    }
+}
+
+async fn run_credential_status(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    Path(id): Path<FleetRunId>,
+    headers: HeaderMap,
+) -> Response {
+    let (r, epoch) = match run(&state, token, id, &headers).await {
+        Ok(r) => r,
+        Err(res) => return *res,
+    };
+    if r.lease_epoch != epoch || !r.status.is_live() {
+        return error(FleetError::RunLost);
+    }
+    let Some(node) = r.node_id else {
+        return ApiError::new(StatusCode::CONFLICT, "run_lost").into_response();
+    };
+    match service(&state).run_api_key_available(&r, node).await {
+        Ok(true) => StatusCode::OK.into_response(),
+        Ok(false) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => ApiError::internal(e).into_response(),
     }
 }

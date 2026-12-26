@@ -1163,32 +1163,65 @@ impl PostgresStore {
         f: FleetCredentialFetch,
     ) -> StoreResult<Option<SealedFleetCredential>> {
         let mut tx = begin(&self.db).await?;
-        let run=sqlx::query("SELECT harness FROM fleet_runs WHERE id=$1 AND node_id=$2 AND lease_epoch=$3 AND status IN ('claimed','preparing','running') AND lease_expires_at>$4 FOR UPDATE")
+        let run=sqlx::query("SELECT r.harness FROM fleet_runs r JOIN fleet_nodes n ON n.id=r.node_id WHERE r.id=$1 AND r.node_id=$2 AND r.lease_epoch=$3 AND r.status IN ('claimed','preparing','running') AND r.lease_expires_at>$4 AND n.status='active' FOR UPDATE OF r")
             .bind(f.run.as_uuid()).bind(f.node.as_uuid()).bind(f.epoch).bind(f.now).fetch_optional(&mut *tx).await?;
         let Some(run) = run else {
             tx.rollback().await?;
             return Ok(None);
         };
         let harness: String = run.try_get("harness")?;
-        let row=sqlx::query("SELECT c.id,c.provider,c.config_version,c.config_json,c.sealed,c.key_id,b.node_id FROM fleet_credential_bindings b JOIN fleet_credentials c ON c.id=b.credential_id JOIN fleet_nodes n ON n.id=$2 WHERE b.harness=$1 AND (b.node_id=$2 OR b.node_id IS NULL) AND n.status='active' AND c.status='active' AND (c.expires_at IS NULL OR c.expires_at>$3) AND NOT EXISTS(SELECT 1 FROM fleet_credential_fetches x WHERE x.run_id=$4) ORDER BY CASE WHEN b.node_id=$2 THEN 0 ELSE 1 END LIMIT 1")
-            .bind(&harness).bind(f.node.as_uuid()).bind(f.now).bind(f.run.as_uuid()).fetch_optional(&mut *tx).await?;
+        if let Some(row) = sqlx::query("SELECT node_id,lease_epoch,credential_id,provider,config_version,config_json,sealed,key_id,harness,binding_node_id FROM fleet_credential_fetches WHERE run_id=$1")
+            .bind(f.run.as_uuid()).fetch_optional(&mut *tx).await?
+        {
+            if row.try_get::<Uuid, _>("node_id")? != f.node.as_uuid()
+                || row.try_get::<i64, _>("lease_epoch")? != f.epoch
+            {
+                tx.rollback().await?;
+                return Ok(None);
+            }
+            let credential_id: String = row.try_get("credential_id")?;
+            let result = SealedFleetCredential {
+                credential_id: credential_id.clone(),
+                provider: row.try_get("provider")?,
+                config_version: row.try_get("config_version")?,
+                config: row.try_get("config_json")?,
+                sealed: row.try_get("sealed")?,
+                key_id: row.try_get("key_id")?,
+                binding: FleetCredentialBinding {
+                    credential_id,
+                    harness: row.try_get("harness")?,
+                    node_id: opt_id(&row, "binding_node_id")?,
+                },
+            };
+            tx.commit().await?;
+            return Ok(Some(result));
+        }
+        let row=sqlx::query("SELECT c.id,c.provider,c.config_version,c.config_json,c.sealed,c.key_id,b.node_id FROM fleet_credential_bindings b JOIN fleet_credentials c ON c.scope_id=b.scope_id AND c.id=b.credential_id WHERE b.harness=$1 AND (b.node_id=$2 OR b.node_id IS NULL) AND c.status='active' AND (c.expires_at IS NULL OR c.expires_at>$3) ORDER BY CASE WHEN b.node_id=$2 THEN 0 ELSE 1 END, c.id ASC LIMIT 1")
+            .bind(&harness).bind(f.node.as_uuid()).bind(f.now).fetch_optional(&mut *tx).await?;
         let Some(row) = row else {
             tx.rollback().await?;
             return Ok(None);
         };
         let id: String = row.try_get("id")?;
-        sqlx::query("INSERT INTO fleet_credential_fetches(run_id,credential_id,fetched_at) VALUES($1,$2,$3)").bind(f.run.as_uuid()).bind(&id).bind(f.now).execute(&mut *tx).await?;
+        let provider: String = row.try_get("provider")?;
+        let config_version: i64 = row.try_get("config_version")?;
+        let config: serde_json::Value = row.try_get("config_json")?;
+        let sealed: Vec<u8> = row.try_get("sealed")?;
+        let key_id: String = row.try_get("key_id")?;
+        let binding_node_id: Option<FleetNodeId> = opt_id(&row, "node_id")?;
+        sqlx::query("INSERT INTO fleet_credential_fetches(run_id,node_id,lease_epoch,credential_id,provider,config_version,config_json,sealed,key_id,harness,binding_node_id,fetched_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)")
+            .bind(f.run.as_uuid()).bind(f.node.as_uuid()).bind(f.epoch).bind(&id).bind(&provider).bind(config_version).bind(&config).bind(&sealed).bind(&key_id).bind(&harness).bind(binding_node_id.map(|id| id.as_uuid())).bind(f.now).execute(&mut *tx).await?;
         let result = SealedFleetCredential {
             credential_id: id.clone(),
-            provider: row.try_get("provider")?,
-            config_version: row.try_get("config_version")?,
-            config: row.try_get("config_json")?,
-            sealed: row.try_get("sealed")?,
-            key_id: row.try_get("key_id")?,
+            provider,
+            config_version,
+            config,
+            sealed,
+            key_id,
             binding: FleetCredentialBinding {
                 credential_id: id,
                 harness,
-                node_id: opt_id(&row, "node_id")?,
+                node_id: binding_node_id,
             },
         };
         tx.commit().await?;

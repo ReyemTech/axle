@@ -207,18 +207,14 @@ impl FleetService {
             .await?)
     }
 
-    /// Atomically consumes a live run's binding, then opens the value server-side. The HTTP
-    /// route must first authenticate this run token and epoch; the store repeats node/epoch,
-    /// scope and lease checks while marking the binding fetched.
-    pub async fn fetch_run_api_key(
+    /// Whether this run has a compatible credential binding. This reveals metadata only and
+    /// does not require `AXL_SECRET_KEY`, so nodes can skip the vault request on ordinary runs.
+    pub async fn run_api_key_available(
         &self,
         run: &FleetRun,
         node: FleetNodeId,
-        epoch: i64,
-    ) -> Result<Option<FleetRunSecret>, FleetCredentialError> {
-        let key = self.vault_key()?;
+    ) -> Result<bool, FleetCredentialError> {
         let metadata = self.store.fleet_credentials().await?;
-        let mut can_deliver = false;
         for credential in metadata.into_iter().filter(|c| c.status == "active") {
             if validate_provider_binding(&credential.provider, &run.harness, &credential.config)
                 && self
@@ -230,13 +226,25 @@ impl FleetService {
                         b.harness == run.harness && (b.node_id.is_none() || b.node_id == Some(node))
                     })
             {
-                can_deliver = true;
-                break;
+                return Ok(true);
             }
         }
-        if !can_deliver {
+        Ok(false)
+    }
+
+    /// Atomically consumes a live run's binding, then opens the value server-side. The HTTP
+    /// route must first authenticate this run token and epoch; the store repeats node/epoch,
+    /// scope and lease checks while marking the binding fetched.
+    pub async fn fetch_run_api_key(
+        &self,
+        run: &FleetRun,
+        node: FleetNodeId,
+        epoch: i64,
+    ) -> Result<Option<FleetRunSecret>, FleetCredentialError> {
+        if !self.run_api_key_available(run, node).await? {
             return Ok(None);
         }
+        let key = self.vault_key()?;
         let Some(row) = self
             .store
             .fleet_fetch_run_credential(FleetCredentialFetch {

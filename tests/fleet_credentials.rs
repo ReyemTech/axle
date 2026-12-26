@@ -4,11 +4,12 @@ use std::sync::Arc;
 
 use axle::clock::TestClock;
 use axle::delivery::seal::SecretKey;
+use axle::domain::{FleetNodeId, FleetRunId, ProjectId, TaskId};
 use axle::events::EventBus;
 use axle::service::fleet::FleetService;
 use axle::service::fleet_credentials::FleetCredentialError;
 use axle::service::tasks::TaskService;
-use axle::store::Store;
+use axle::store::{FleetRun, RunPurpose, RunStatus, Store};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::json;
@@ -37,6 +38,58 @@ fn service(store: Arc<dyn Store>, with_key: bool) -> FleetService {
         None,
         with_key.then(key),
     )
+}
+
+fn run(node: FleetNodeId) -> FleetRun {
+    FleetRun {
+        id: FleetRunId::new(),
+        task_id: TaskId::new(),
+        project_id: ProjectId::new(),
+        node_id: Some(node),
+        node_name: Some("node-one".into()),
+        slot: Some(1),
+        session_id: None,
+        harness: "claude-code".into(),
+        purpose: RunPurpose::Work,
+        status: RunStatus::Running,
+        outcome: None,
+        attempt: 1,
+        retry_of: None,
+        requested_by: "test".into(),
+        reason: "test".into(),
+        max_runtime_minutes: 10,
+        max_retries: 0,
+        lease_expires_at: Some(T0 + time::Duration::minutes(1)),
+        lease_epoch: 1,
+        deadline_at: Some(T0 + time::Duration::minutes(10)),
+        queued_at: T0,
+        claimed_at: Some(T0),
+        started_at: Some(T0),
+        ended_at: None,
+        exit_code: None,
+        branch: None,
+        head_sha: None,
+        summary: None,
+        error: None,
+        log_tail: None,
+        run_token_id: None,
+        log_bytes: 0,
+        require_node: None,
+        require_labels: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn no_vault_key_is_ok_for_run_without_credential_binding() {
+    let (store, _file) = crate::common::sqlite_store().await;
+    let svc = service(store, false);
+    let node = FleetNodeId::new();
+    assert!(
+        svc.fetch_run_api_key(&run(node), node, 1)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]

@@ -283,22 +283,16 @@ impl NodeApi {
         token: &str,
         epoch: i64,
     ) -> Result<Option<wire::RunCredential>, ApiError> {
-        let secure_or_loopback = reqwest::Url::parse(&self.base).is_ok_and(|url| {
-            if url.scheme() == "https" {
-                return true;
-            }
-            if url.scheme() != "http" {
-                return false;
-            }
-            match url.host_str() {
-                Some("localhost") => true,
-                Some(host) => host
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback()),
-                None => false,
-            }
-        });
-        if !secure_or_loopback {
+        let status = self
+            .send(
+                self.run_req(run, "credential/status", token, epoch)
+                    .json(&json!({})),
+            )
+            .await?;
+        if status.status() == StatusCode::NO_CONTENT {
+            return Ok(None);
+        }
+        if !credential_transport_is_secure(&self.base) {
             return Err(ApiError::Failed(
                 "provider credential delivery requires HTTPS (except on loopback)".into(),
             ));
@@ -313,5 +307,60 @@ impl NodeApi {
             return Ok(None);
         }
         Self::json(res, "run credential").await.map(Some)
+    }
+}
+
+fn credential_transport_is_secure(base: &str) -> bool {
+    reqwest::Url::parse(base).is_ok_and(|url| {
+        if url.scheme() == "https" {
+            return true;
+        }
+        if url.scheme() != "http" {
+            return false;
+        }
+        match url.host_str() {
+            Some("localhost") => true,
+            Some(host) => host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback()),
+            None => false,
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NodeApi, credential_transport_is_secure};
+
+    #[test]
+    fn provider_credentials_require_https_off_loopback() {
+        assert!(credential_transport_is_secure("https://axle.example"));
+        assert!(credential_transport_is_secure("http://localhost:7420"));
+        assert!(credential_transport_is_secure("http://127.0.0.1:7420"));
+        assert!(!credential_transport_is_secure("http://axle.example"));
+        assert!(!credential_transport_is_secure("http://192.0.2.3:7420"));
+    }
+
+    #[tokio::test]
+    async fn no_binding_over_http_returns_without_secret_request() {
+        use axum::Router;
+        use axum::http::StatusCode;
+        use axum::routing::post;
+
+        let app = Router::new().route(
+            "/v1/fleet/runs/{id}/credential/status",
+            post(|| async { StatusCode::NO_CONTENT }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let result = NodeApi::new(&format!("http://{address}"))
+            .run_credential(uuid::Uuid::new_v4(), "run-token", 1)
+            .await;
+        server.abort();
+        assert!(matches!(result, Ok(None)));
     }
 }

@@ -539,6 +539,8 @@ fn prepare_provider_credential(
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
         "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_FOUNDRY_RESOURCE",
+        "ANTHROPIC_FOUNDRY_API_KEY",
         "CLAUDE_CODE_USE_BEDROCK",
         "CLAUDE_CODE_USE_FOUNDRY",
         "CLAUDE_CODE_USE_VERTEX",
@@ -1172,6 +1174,37 @@ mod tests {
         m.add("short");
         assert_eq!(m.apply("t=axl_secret_token short"), "t=<redacted> short");
         assert_eq!(sh_quote("/a b/it's"), "'/a b/it'\\''s'");
+    }
+
+    #[test]
+    fn accepts_azure_foundry_credential_environment() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = RunDirs::new(root.path(), uuid::Uuid::new_v4());
+        let masks = Masks::default();
+        let credential = wire::RunCredential {
+            provider: "azure".into(),
+            env: vec![
+                ("CLAUDE_CODE_USE_FOUNDRY".into(), "1".into()),
+                ("ANTHROPIC_FOUNDRY_RESOURCE".into(), "acme-foundry".into()),
+                (
+                    "ANTHROPIC_FOUNDRY_API_KEY".into(),
+                    "foundry-secret-token".into(),
+                ),
+            ],
+            files: Vec::new(),
+        };
+
+        let (env, secret_names) = prepare_provider_credential(&credential, &dirs, &masks).unwrap();
+        assert_eq!(env, credential.env);
+        assert_eq!(
+            secret_names,
+            [
+                "CLAUDE_CODE_USE_FOUNDRY",
+                "ANTHROPIC_FOUNDRY_RESOURCE",
+                "ANTHROPIC_FOUNDRY_API_KEY",
+            ]
+        );
+        assert_eq!(masks.apply("api=foundry-secret-token"), "api=<redacted>");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

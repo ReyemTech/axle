@@ -370,8 +370,27 @@ struct VaultBindingRow {
 pub(super) struct FleetCredentialForm {
     credential_id: Option<String>,
     provider: String,
+    #[serde(default)]
     api_key: String,
-    config: String,
+    #[serde(default)]
+    bearer_token: String,
+    #[serde(default)]
+    service_account_json: String,
+    #[serde(default)]
+    region: String,
+    #[serde(default)]
+    resource: String,
+    #[serde(default)]
+    project: String,
+}
+
+impl Drop for FleetCredentialForm {
+    fn drop(&mut self) {
+        use secrecy::zeroize::Zeroize;
+        self.api_key.zeroize();
+        self.bearer_token.zeroize();
+        self.service_account_json.zeroize();
+    }
 }
 
 #[derive(Deserialize)]
@@ -653,15 +672,26 @@ pub(super) async fn put_fleet_credential(
     State(state): State<AppState>,
     Form(mut form): Form<FleetCredentialForm>,
 ) -> UiResult<Response> {
-    let config: Value = serde_json::from_str(&form.config).map_err(|_| {
-        use secrecy::zeroize::Zeroize;
-        form.api_key.zeroize();
-        UiError::Invalid("Configuration must be valid JSON.".into())
-    })?;
+    let (secret_name, secret) = match form.provider.as_str() {
+        "amazon-bedrock" => ("bearer_token", std::mem::take(&mut form.bearer_token)),
+        "google-vertex" => (
+            "service_account_json",
+            std::mem::take(&mut form.service_account_json),
+        ),
+        _ => ("api_key", std::mem::take(&mut form.api_key)),
+    };
     let secrets = Value::Object(serde_json::Map::from_iter([(
-        "api_key".into(),
-        Value::String(std::mem::take(&mut form.api_key)),
+        secret_name.into(),
+        Value::String(secret),
     )]));
+    let config = match form.provider.as_str() {
+        "amazon-bedrock" => serde_json::json!({ "region": form.region }),
+        "azure" => serde_json::json!({ "resource": form.resource }),
+        "google-vertex" => {
+            serde_json::json!({ "project": form.project, "region": form.region })
+        }
+        _ => serde_json::json!({}),
+    };
     crate::http::fleet::service(&state)
         .put_api_key(
             form.credential_id.as_deref().filter(|id| !id.is_empty()),

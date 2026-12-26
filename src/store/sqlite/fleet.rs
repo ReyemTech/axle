@@ -1255,26 +1255,69 @@ impl SqliteStore {
         f: FleetCredentialFetch,
     ) -> StoreResult<Option<SealedFleetCredential>> {
         let mut tx = self.db.write().await?;
-        let picked: Option<String> = sqlx::query_scalar("INSERT INTO fleet_credential_fetches(scope_id,run_id,credential_id,fetched_at) SELECT r.scope_id,r.id,c.id,?1 FROM fleet_runs r JOIN fleet_nodes n ON n.scope_id=r.scope_id AND n.id=r.node_id JOIN fleet_credential_bindings b ON b.scope_id=r.scope_id AND b.harness=r.harness AND (b.node_id=r.node_id OR b.node_id IS NULL) JOIN fleet_credentials c ON c.scope_id=b.scope_id AND c.id=b.credential_id WHERE r.scope_id=?2 AND r.id=?3 AND r.node_id=?4 AND r.lease_epoch=?5 AND r.status IN ('claimed','preparing','running') AND r.lease_expires_at>?1 AND n.status='active' AND c.status='active' AND (c.expires_at IS NULL OR c.expires_at>?1) AND NOT EXISTS(SELECT 1 FROM fleet_credential_fetches x WHERE x.scope_id=r.scope_id AND x.run_id=r.id) ORDER BY CASE WHEN b.node_id=r.node_id THEN 0 ELSE 1 END LIMIT 1 RETURNING credential_id")
-            .bind(ts::enc(f.now)).bind(self.db.scope()).bind(f.run.to_string()).bind(f.node.to_string()).bind(f.epoch).fetch_optional(&mut *tx).await?;
-        let Some(id) = picked else {
+        let node = f.node.to_string();
+        let run = sqlx::query("SELECT r.harness FROM fleet_runs r JOIN fleet_nodes n ON n.scope_id=r.scope_id AND n.id=r.node_id WHERE r.scope_id=?1 AND r.id=?2 AND r.node_id=?3 AND r.lease_epoch=?4 AND r.status IN ('claimed','preparing','running') AND r.lease_expires_at>?5 AND n.status='active'")
+            .bind(self.db.scope()).bind(f.run.to_string()).bind(&node).bind(f.epoch).bind(ts::enc(f.now)).fetch_optional(&mut *tx).await?;
+        let Some(run) = run else {
             tx.rollback().await?;
             return Ok(None);
         };
-        let row = sqlx::query("SELECT c.provider,c.config_version,c.config_json,c.sealed,c.key_id,b.harness,b.node_id FROM fleet_credentials c JOIN fleet_credential_bindings b ON b.scope_id=c.scope_id AND b.credential_id=c.id WHERE c.scope_id=?1 AND c.id=?2 AND b.harness=(SELECT harness FROM fleet_runs WHERE id=?3) AND (b.node_id=?4 OR b.node_id IS NULL) ORDER BY CASE WHEN b.node_id=?4 THEN 0 ELSE 1 END LIMIT 1")
-            .bind(self.db.scope()).bind(&id).bind(f.run.to_string()).bind(f.node.to_string()).fetch_one(&mut *tx).await?;
+        let harness: String = run.try_get("harness")?;
+        if let Some(row) = sqlx::query("SELECT node_id,lease_epoch,credential_id,provider,config_version,config_json,sealed,key_id,harness,binding_node_id FROM fleet_credential_fetches WHERE scope_id=?1 AND run_id=?2")
+            .bind(self.db.scope()).bind(f.run.to_string()).fetch_optional(&mut *tx).await?
+        {
+            if row.try_get::<String, _>("node_id")? != node
+                || row.try_get::<i64, _>("lease_epoch")? != f.epoch
+            {
+                tx.rollback().await?;
+                return Ok(None);
+            }
+            let credential_id: String = row.try_get("credential_id")?;
+            let result = SealedFleetCredential {
+                credential_id: credential_id.clone(),
+                provider: row.try_get("provider")?,
+                config_version: row.try_get("config_version")?,
+                config: serde_json::from_str(row.try_get("config_json")?)
+                    .map_err(|e| StoreError::Corrupt(format!("fleet credential config: {e}")))?,
+                sealed: row.try_get("sealed")?,
+                key_id: row.try_get("key_id")?,
+                binding: FleetCredentialBinding {
+                    credential_id,
+                    harness: row.try_get("harness")?,
+                    node_id: opt_uuid(&row, "binding_node_id")?,
+                },
+            };
+            tx.commit().await?;
+            return Ok(Some(result));
+        }
+
+        let Some(row) = sqlx::query("SELECT c.id,c.provider,c.config_version,c.config_json,c.sealed,c.key_id,b.harness,b.node_id FROM fleet_credential_bindings b JOIN fleet_credentials c ON c.scope_id=b.scope_id AND c.id=b.credential_id WHERE b.scope_id=?1 AND b.harness=?2 AND (b.node_id=?3 OR b.node_id IS NULL) AND c.status='active' AND (c.expires_at IS NULL OR c.expires_at>?4) ORDER BY CASE WHEN b.node_id=?3 THEN 0 ELSE 1 END, c.id ASC LIMIT 1")
+            .bind(self.db.scope()).bind(&harness).bind(&node).bind(ts::enc(f.now)).fetch_optional(&mut *tx).await?
+        else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        let credential_id: String = row.try_get("id")?;
+        let provider: String = row.try_get("provider")?;
+        let config_version: i64 = row.try_get("config_version")?;
+        let config_json: String = row.try_get("config_json")?;
+        let sealed: Vec<u8> = row.try_get("sealed")?;
+        let key_id: String = row.try_get("key_id")?;
+        let binding_node_id: Option<FleetNodeId> = opt_uuid(&row, "node_id")?;
+        sqlx::query("INSERT INTO fleet_credential_fetches(scope_id,run_id,node_id,lease_epoch,credential_id,provider,config_version,config_json,sealed,key_id,harness,binding_node_id,fetched_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)")
+            .bind(self.db.scope()).bind(f.run.to_string()).bind(&node).bind(f.epoch).bind(&credential_id).bind(&provider).bind(config_version).bind(&config_json).bind(&sealed).bind(&key_id).bind(&harness).bind(binding_node_id.map(|id| id.to_string())).bind(ts::enc(f.now)).execute(&mut *tx).await?;
         let result = SealedFleetCredential {
-            credential_id: id.clone(),
-            provider: row.try_get("provider")?,
-            config_version: row.try_get("config_version")?,
-            config: serde_json::from_str(row.try_get("config_json")?)
+            credential_id: credential_id.clone(),
+            provider,
+            config_version,
+            config: serde_json::from_str(&config_json)
                 .map_err(|e| StoreError::Corrupt(format!("fleet credential config: {e}")))?,
-            sealed: row.try_get("sealed")?,
-            key_id: row.try_get("key_id")?,
+            sealed,
+            key_id,
             binding: FleetCredentialBinding {
-                credential_id: id,
-                harness: row.try_get("harness")?,
-                node_id: opt_uuid(&row, "node_id")?,
+                credential_id,
+                harness,
+                node_id: binding_node_id,
             },
         };
         tx.commit().await?;

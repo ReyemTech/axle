@@ -35,10 +35,21 @@ CREATE POLICY axl_scope ON fleet_credential_bindings USING (scope_id = axl_curre
 CREATE TABLE fleet_credential_fetches (
     scope_id uuid NOT NULL DEFAULT axl_current_scope(),
     run_id uuid NOT NULL,
+    node_id uuid NOT NULL,
+    lease_epoch bigint NOT NULL,
     credential_id text NOT NULL,
+    provider text NOT NULL,
+    config_version bigint NOT NULL,
+    config_json jsonb NOT NULL,
+    sealed bytea NOT NULL,
+    key_id text NOT NULL,
+    harness text NOT NULL,
+    binding_node_id uuid,
     fetched_at timestamptz NOT NULL,
     PRIMARY KEY (scope_id, run_id),
     FOREIGN KEY (scope_id, run_id) REFERENCES fleet_runs(scope_id, id),
+    FOREIGN KEY (scope_id, node_id) REFERENCES fleet_nodes(scope_id, id),
+    FOREIGN KEY (scope_id, binding_node_id) REFERENCES fleet_nodes(scope_id, id),
     FOREIGN KEY (scope_id, credential_id) REFERENCES fleet_credentials(scope_id, id)
 );
 ALTER TABLE fleet_credential_fetches ENABLE ROW LEVEL SECURITY;
