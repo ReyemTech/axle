@@ -9,7 +9,9 @@ use axle::events::EventBus;
 use axle::service::fleet::FleetService;
 use axle::service::fleet_credentials::FleetCredentialError;
 use axle::service::tasks::TaskService;
-use axle::store::{FleetRun, RunPurpose, RunStatus, Store};
+use axle::store::{
+    FleetCredentialBinding, FleetCredentialWrite, FleetRun, RunPurpose, RunStatus, Store,
+};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::json;
@@ -90,6 +92,49 @@ async fn no_vault_key_is_ok_for_run_without_credential_binding() {
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn expired_credential_binding_is_unavailable_for_run_preflight() {
+    let (store, _file) = crate::common::sqlite_store().await;
+    let svc = service(store.clone(), true);
+    let node = FleetNodeId::new();
+    assert!(
+        store
+            .fleet_put_credential(
+                &FleetCredentialWrite {
+                    id: "expired-anthropic".into(),
+                    provider: "anthropic".into(),
+                    config_version: 1,
+                    status: "active".into(),
+                    config: json!({}),
+                    sealed: b"sealed-test-value".to_vec(),
+                    key_id: "test-key".into(),
+                    created_at: T0 - time::Duration::minutes(2),
+                    expires_at: Some(T0 - time::Duration::minutes(1)),
+                },
+                "owner",
+                T0,
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .fleet_bind_credential(
+                &FleetCredentialBinding {
+                    credential_id: "expired-anthropic".into(),
+                    harness: "claude-code".into(),
+                    node_id: None,
+                },
+                "owner",
+                T0,
+            )
+            .await
+            .unwrap()
+    );
+
+    assert!(!svc.run_api_key_available(&run(node), node).await.unwrap());
 }
 
 #[tokio::test]

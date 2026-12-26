@@ -171,17 +171,21 @@ impl Env {
 
     async fn write(&self, id: &str, version: i64, sealed: &[u8]) -> bool {
         self.store
-            .fleet_put_credential(&FleetCredentialWrite {
-                id: id.into(),
-                provider: "anthropic".into(),
-                config_version: version,
-                status: "active".into(),
-                config: json!({}),
-                sealed: sealed.into(),
-                key_id: "test-key".into(),
-                created_at: self.clock.now(),
-                expires_at: None,
-            })
+            .fleet_put_credential(
+                &FleetCredentialWrite {
+                    id: id.into(),
+                    provider: "anthropic".into(),
+                    config_version: version,
+                    status: "active".into(),
+                    config: json!({}),
+                    sealed: sealed.into(),
+                    key_id: "test-key".into(),
+                    created_at: self.clock.now(),
+                    expires_at: None,
+                },
+                "owner",
+                self.clock.now(),
+            )
             .await
             .unwrap()
     }
@@ -218,10 +222,15 @@ store_matrix!(
             harness: "claude-code".into(),
             node_id: None,
         };
-        assert!(env.store.fleet_bind_credential(&binding).await.unwrap());
         assert!(
             env.store
-                .fleet_bind_credential(&overlapping_binding)
+                .fleet_bind_credential(&binding, "owner", env.clock.now())
+                .await
+                .unwrap()
+        );
+        assert!(
+            env.store
+                .fleet_bind_credential(&overlapping_binding, "owner", env.clock.now())
                 .await
                 .unwrap()
         );
@@ -232,12 +241,30 @@ store_matrix!(
                 .unwrap(),
             vec![binding.clone()]
         );
-        assert!(env.store.fleet_bind_credential(&binding).await.unwrap());
-        assert!(env.store.fleet_unbind_credential(&binding).await.unwrap());
-        assert!(!env.store.fleet_unbind_credential(&binding).await.unwrap());
+        assert!(
+            env.store
+                .fleet_bind_credential(&binding, "owner", env.clock.now())
+                .await
+                .unwrap()
+        );
+        assert!(
+            env.store
+                .fleet_unbind_credential(&binding, "owner", env.clock.now())
+                .await
+                .unwrap()
+        );
+        assert!(
+            !env.store
+                .fleet_unbind_credential(&binding, "owner", env.clock.now())
+                .await
+                .unwrap()
+        );
 
         let (node, run) = env.setup_run().await;
-        env.store.fleet_bind_credential(&binding).await.unwrap();
+        env.store
+            .fleet_bind_credential(&binding, "owner", env.clock.now())
+            .await
+            .unwrap();
         let fetch = |epoch, now| FleetCredentialFetch {
             run: run.id,
             node: node.id,
@@ -304,5 +331,60 @@ store_matrix!(
                 .unwrap()
                 .is_none()
         );
+
+        let audit = env.store.fleet_credential_audit().await.unwrap();
+        assert_eq!(audit.len(), 9);
+        assert!(audit.iter().all(|record| record.actor == "owner"));
+        assert!(audit.iter().all(|record| record.at == env.clock.now()));
+        let primary_create = audit
+            .iter()
+            .find(|record| record.action == "create" && record.credential_id == "anthropic-primary")
+            .unwrap();
+        assert_eq!(primary_create.provider, "anthropic");
+        assert_eq!(primary_create.config_version, 1);
+        assert_eq!(primary_create.harness, None);
+        assert_eq!(primary_create.node_id, None);
+        let mut primary_rotation_versions = audit
+            .iter()
+            .filter(|record| {
+                record.action == "rotate" && record.credential_id == "anthropic-primary"
+            })
+            .map(|record| record.config_version)
+            .collect::<Vec<_>>();
+        primary_rotation_versions.sort_unstable();
+        assert_eq!(primary_rotation_versions, [2, 3]);
+        assert!(audit.iter().any(|record| {
+            record.action == "create"
+                && record.credential_id == "anthropic-secondary"
+                && record.provider == "anthropic"
+                && record.config_version == 1
+        }));
+        let primary_binding = audit
+            .iter()
+            .find(|record| record.action == "bind" && record.credential_id == "anthropic-primary")
+            .unwrap();
+        assert_eq!(primary_binding.harness.as_deref(), Some("claude-code"));
+        assert_eq!(primary_binding.node_id, None);
+        let primary_unbind = audit
+            .iter()
+            .find(|record| record.action == "unbind" && record.credential_id == "anthropic-primary")
+            .unwrap();
+        assert_eq!(primary_unbind.harness.as_deref(), Some("claude-code"));
+        assert_eq!(primary_unbind.node_id, None);
+        assert_eq!(
+            audit
+                .iter()
+                .filter(|record| record.action == "bind")
+                .count(),
+            4
+        );
+        assert_eq!(
+            audit
+                .iter()
+                .filter(|record| record.action == "unbind")
+                .count(),
+            1
+        );
+        assert!(!format!("{audit:?}").contains("sealed-v"));
     }
 );

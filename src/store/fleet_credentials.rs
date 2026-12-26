@@ -36,6 +36,20 @@ pub struct FleetCredentialWrite {
     pub expires_at: Option<OffsetDateTime>,
 }
 
+/// An append-only, secret-free record of an owner changing a Fleet credential or binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetCredentialAuditRecord {
+    pub id: String,
+    pub action: String,
+    pub actor: String,
+    pub credential_id: String,
+    pub provider: String,
+    pub config_version: i64,
+    pub harness: Option<String>,
+    pub node_id: Option<FleetNodeId>,
+    pub at: OffsetDateTime,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealedFleetCredential {
     pub credential_id: String,

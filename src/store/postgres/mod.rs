@@ -2114,23 +2114,34 @@ impl Store for PostgresStore {
     ) -> StoreResult<Vec<crate::store::FleetCredentialBinding>> {
         PostgresStore::fleet_credential_bindings(self, credential).await
     }
+    async fn fleet_credential_audit(
+        &self,
+    ) -> StoreResult<Vec<crate::store::FleetCredentialAuditRecord>> {
+        PostgresStore::fleet_credential_audit(self).await
+    }
     async fn fleet_put_credential(
         &self,
         credential: &crate::store::FleetCredentialWrite,
+        actor: &str,
+        at: time::OffsetDateTime,
     ) -> StoreResult<bool> {
-        PostgresStore::fleet_put_credential(self, credential).await
+        PostgresStore::fleet_put_credential(self, credential, actor, at).await
     }
     async fn fleet_bind_credential(
         &self,
         binding: &crate::store::FleetCredentialBinding,
+        actor: &str,
+        at: time::OffsetDateTime,
     ) -> StoreResult<bool> {
-        PostgresStore::fleet_bind_credential(self, binding).await
+        PostgresStore::fleet_bind_credential(self, binding, actor, at).await
     }
     async fn fleet_unbind_credential(
         &self,
         binding: &crate::store::FleetCredentialBinding,
+        actor: &str,
+        at: time::OffsetDateTime,
     ) -> StoreResult<bool> {
-        PostgresStore::fleet_unbind_credential(self, binding).await
+        PostgresStore::fleet_unbind_credential(self, binding, actor, at).await
     }
     async fn fleet_fetch_run_credential(
         &self,

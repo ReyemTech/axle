@@ -1972,12 +1972,32 @@ pub trait Store: Send + Sync {
         &self,
         credential: &str,
     ) -> StoreResult<Vec<FleetCredentialBinding>>;
+    /// Lists append-only, secret-free credential changes in time order.
+    async fn fleet_credential_audit(&self) -> StoreResult<Vec<FleetCredentialAuditRecord>>;
     /// Creates or replaces a server-sealed provider API key record.
-    async fn fleet_put_credential(&self, credential: &FleetCredentialWrite) -> StoreResult<bool>;
+    /// The credential write and its audit row are atomic.
+    async fn fleet_put_credential(
+        &self,
+        credential: &FleetCredentialWrite,
+        actor: &str,
+        at: time::OffsetDateTime,
+    ) -> StoreResult<bool>;
     /// Adds or replaces a credential's binding for one harness and optional node.
-    async fn fleet_bind_credential(&self, binding: &FleetCredentialBinding) -> StoreResult<bool>;
+    /// The binding write and its audit row are atomic.
+    async fn fleet_bind_credential(
+        &self,
+        binding: &FleetCredentialBinding,
+        actor: &str,
+        at: time::OffsetDateTime,
+    ) -> StoreResult<bool>;
     /// Removes one binding.
-    async fn fleet_unbind_credential(&self, binding: &FleetCredentialBinding) -> StoreResult<bool>;
+    /// The binding removal and its audit row are atomic.
+    async fn fleet_unbind_credential(
+        &self,
+        binding: &FleetCredentialBinding,
+        actor: &str,
+        at: time::OffsetDateTime,
+    ) -> StoreResult<bool>;
     /// Atomically consumes one credential for a live run owned by `node` at `epoch`.
     async fn fleet_fetch_run_credential(
         &self,

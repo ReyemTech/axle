@@ -683,9 +683,9 @@ pub(super) async fn put_fleet_credential(
             .into_iter()
             .find(|credential| credential.id == id)
             .map(|credential| credential.provider)
-            .ok_or_else(|| {
-                UiError::Conflict("That Fleet credential is no longer available.".into())
-            })?
+            .ok_or(UiError::Conflict(
+                "That Fleet credential is no longer available.".into(),
+            ))?
     } else {
         form.provider.clone()
     };

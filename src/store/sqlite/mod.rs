@@ -2097,23 +2097,34 @@ impl Store for SqliteStore {
     ) -> StoreResult<Vec<crate::store::FleetCredentialBinding>> {
         SqliteStore::fleet_credential_bindings(self, credential).await
     }
+    async fn fleet_credential_audit(
+        &self,
+    ) -> StoreResult<Vec<crate::store::FleetCredentialAuditRecord>> {
+        SqliteStore::fleet_credential_audit(self).await
+    }
     async fn fleet_put_credential(
         &self,
         credential: &crate::store::FleetCredentialWrite,
+        actor: &str,
+        at: time::OffsetDateTime,
     ) -> StoreResult<bool> {
-        SqliteStore::fleet_put_credential(self, credential).await
+        SqliteStore::fleet_put_credential(self, credential, actor, at).await
     }
     async fn fleet_bind_credential(
         &self,
         binding: &crate::store::FleetCredentialBinding,
+        actor: &str,
+        at: time::OffsetDateTime,
     ) -> StoreResult<bool> {
-        SqliteStore::fleet_bind_credential(self, binding).await
+        SqliteStore::fleet_bind_credential(self, binding, actor, at).await
     }
     async fn fleet_unbind_credential(
         &self,
         binding: &crate::store::FleetCredentialBinding,
+        actor: &str,
+        at: time::OffsetDateTime,
     ) -> StoreResult<bool> {
-        SqliteStore::fleet_unbind_credential(self, binding).await
+        SqliteStore::fleet_unbind_credential(self, binding, actor, at).await
     }
     async fn fleet_fetch_run_credential(
         &self,

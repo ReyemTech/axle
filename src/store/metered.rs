@@ -3120,33 +3120,48 @@ impl Store for MeteredStore {
         )
         .await
     }
+    async fn fleet_credential_audit(
+        &self,
+    ) -> StoreResult<Vec<crate::store::FleetCredentialAuditRecord>> {
+        self.timed(
+            "fleet_credential_audit",
+            self.inner.fleet_credential_audit(),
+        )
+        .await
+    }
     async fn fleet_put_credential(
         &self,
         credential: &crate::store::FleetCredentialWrite,
+        actor: &str,
+        at: time::OffsetDateTime,
     ) -> StoreResult<bool> {
         self.timed(
             "fleet_put_credential",
-            self.inner.fleet_put_credential(credential),
+            self.inner.fleet_put_credential(credential, actor, at),
         )
         .await
     }
     async fn fleet_bind_credential(
         &self,
         binding: &crate::store::FleetCredentialBinding,
+        actor: &str,
+        at: time::OffsetDateTime,
     ) -> StoreResult<bool> {
         self.timed(
             "fleet_bind_credential",
-            self.inner.fleet_bind_credential(binding),
+            self.inner.fleet_bind_credential(binding, actor, at),
         )
         .await
     }
     async fn fleet_unbind_credential(
         &self,
         binding: &crate::store::FleetCredentialBinding,
+        actor: &str,
+        at: time::OffsetDateTime,
     ) -> StoreResult<bool> {
         self.timed(
             "fleet_unbind_credential",
-            self.inner.fleet_unbind_credential(binding),
+            self.inner.fleet_unbind_credential(binding, actor, at),
         )
         .await
     }

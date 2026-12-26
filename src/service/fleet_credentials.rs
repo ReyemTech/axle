@@ -11,6 +11,13 @@ use crate::store::{
     FleetRun, StoreError,
 };
 
+const AUDIT_ACTOR_OWNER: &str = "owner";
+
+struct DeliveredProviderCredential {
+    env: Vec<(String, String)>,
+    files: Vec<crate::shared::fleet::RunCredentialFile>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum FleetCredentialError {
     #[error("AXL_SECRET_KEY is required to use the Fleet credential vault")]
@@ -148,7 +155,11 @@ impl FleetService {
             created_at,
             expires_at: None,
         };
-        if !self.store.fleet_put_credential(&write).await? {
+        if !self
+            .store
+            .fleet_put_credential(&write, AUDIT_ACTOR_OWNER, now)
+            .await?
+        {
             return Err(FleetCredentialError::UnsupportedBinding);
         }
         Ok(FleetCredentialMetadata {
@@ -180,11 +191,15 @@ impl FleetService {
         }
         Ok(self
             .store
-            .fleet_bind_credential(&FleetCredentialBinding {
-                credential_id: credential_id.into(),
-                harness: harness.into(),
-                node_id,
-            })
+            .fleet_bind_credential(
+                &FleetCredentialBinding {
+                    credential_id: credential_id.into(),
+                    harness: harness.into(),
+                    node_id,
+                },
+                AUDIT_ACTOR_OWNER,
+                self.clock.now(),
+            )
             .await?)
     }
 
@@ -199,11 +214,15 @@ impl FleetService {
         }
         Ok(self
             .store
-            .fleet_unbind_credential(&FleetCredentialBinding {
-                credential_id: credential_id.into(),
-                harness: harness.into(),
-                node_id,
-            })
+            .fleet_unbind_credential(
+                &FleetCredentialBinding {
+                    credential_id: credential_id.into(),
+                    harness: harness.into(),
+                    node_id,
+                },
+                AUDIT_ACTOR_OWNER,
+                self.clock.now(),
+            )
             .await?)
     }
 
@@ -215,7 +234,10 @@ impl FleetService {
         node: FleetNodeId,
     ) -> Result<bool, FleetCredentialError> {
         let metadata = self.store.fleet_credentials().await?;
-        for credential in metadata.into_iter().filter(|c| c.status == "active") {
+        let now = self.clock.now();
+        for credential in metadata.into_iter().filter(|c| {
+            c.status == "active" && c.expires_at.is_none_or(|expires_at| expires_at > now)
+        }) {
             if validate_provider_binding(&credential.provider, &run.harness, &credential.config)
                 && self
                     .store
@@ -265,11 +287,11 @@ impl FleetService {
             serde_json::from_str(plain.expose_secret())
                 .map_err(|_| FleetCredentialError::CannotOpen)?,
         );
-        let (env, files) = deliver(&row.provider, &run.harness, &secrets.0, &row.config)?;
+        let delivery = deliver(&row.provider, &run.harness, &secrets.0, &row.config)?;
         Ok(Some(FleetRunSecret {
             provider: row.provider,
-            env,
-            files,
+            env: delivery.env,
+            files: delivery.files,
         }))
     }
 }
@@ -373,13 +395,7 @@ fn deliver(
     harness: &str,
     secrets: &serde_json::Value,
     config: &serde_json::Value,
-) -> Result<
-    (
-        Vec<(String, String)>,
-        Vec<crate::shared::fleet::RunCredentialFile>,
-    ),
-    FleetCredentialError,
-> {
+) -> Result<DeliveredProviderCredential, FleetCredentialError> {
     use crate::shared::fleet::RunCredentialFile;
     if !validate_provider_binding(provider, harness, config) {
         return Err(FleetCredentialError::UnsupportedBinding);
@@ -450,7 +466,7 @@ fn deliver(
     } else {
         Vec::new()
     };
-    Ok((env, files))
+    Ok(DeliveredProviderCredential { env, files })
 }
 
 fn credential_aad(id: &str, provider: &str, version: i64) -> Vec<u8> {

@@ -2521,19 +2521,41 @@ impl Store for PausingStore {
         self.inner.fleet_credential_bindings(credential).await
     }
 
-    async fn fleet_put_credential(&self, credential: &FleetCredentialWrite) -> StoreResult<bool> {
+    async fn fleet_credential_audit(
+        &self,
+    ) -> StoreResult<Vec<axle::store::FleetCredentialAuditRecord>> {
+        self.before("fleet_credential_audit").await;
+        self.inner.fleet_credential_audit().await
+    }
+
+    async fn fleet_put_credential(
+        &self,
+        credential: &FleetCredentialWrite,
+        actor: &str,
+        at: time::OffsetDateTime,
+    ) -> StoreResult<bool> {
         self.before("fleet_put_credential").await;
-        self.inner.fleet_put_credential(credential).await
+        self.inner.fleet_put_credential(credential, actor, at).await
     }
 
-    async fn fleet_bind_credential(&self, binding: &FleetCredentialBinding) -> StoreResult<bool> {
+    async fn fleet_bind_credential(
+        &self,
+        binding: &FleetCredentialBinding,
+        actor: &str,
+        at: time::OffsetDateTime,
+    ) -> StoreResult<bool> {
         self.before("fleet_bind_credential").await;
-        self.inner.fleet_bind_credential(binding).await
+        self.inner.fleet_bind_credential(binding, actor, at).await
     }
 
-    async fn fleet_unbind_credential(&self, binding: &FleetCredentialBinding) -> StoreResult<bool> {
+    async fn fleet_unbind_credential(
+        &self,
+        binding: &FleetCredentialBinding,
+        actor: &str,
+        at: time::OffsetDateTime,
+    ) -> StoreResult<bool> {
         self.before("fleet_unbind_credential").await;
-        self.inner.fleet_unbind_credential(binding).await
+        self.inner.fleet_unbind_credential(binding, actor, at).await
     }
 
     async fn fleet_fetch_run_credential(
