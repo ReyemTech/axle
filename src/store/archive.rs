@@ -853,6 +853,26 @@ pub const TABLES: &[TableSpec] = &[
         name: "fleet_run_events",
         decision: Decision::Skipped("the history of fleet runs, which do not travel"),
     },
+    // Provider credentials, their node/harness bindings, fetch receipts and audit history stay
+    // on the source server; a target's Fleet nodes and credentials must be enrolled again.
+    TableSpec {
+        name: "fleet_credentials",
+        decision: Decision::Skipped(
+            "provider credentials are server-local and must be entered again",
+        ),
+    },
+    TableSpec {
+        name: "fleet_credential_bindings",
+        decision: Decision::Skipped("credential bindings are server-local and must be recreated"),
+    },
+    TableSpec {
+        name: "fleet_credential_fetches",
+        decision: Decision::Skipped("run credential fetch receipts belong to server-local runs"),
+    },
+    TableSpec {
+        name: "fleet_credential_audit",
+        decision: Decision::Skipped("credential audit history stays with the server-local vault"),
+    },
     TableSpec {
         name: "fleet_run_logs",
         decision: Decision::Skipped("fleet run logs age out; their runs do not travel"),
