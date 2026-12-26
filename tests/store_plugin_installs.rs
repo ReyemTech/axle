@@ -32,6 +32,7 @@ fn installed(plugin: &str, repo: &str, scope: &str) -> InstalledPlugin {
         version: Some("1.2.0".into()),
         git_commit_sha: Some("abc123".into()),
         auto_update: None,
+        package: None,
     }
 }
 

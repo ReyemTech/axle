@@ -6253,3 +6253,90 @@ async fn explicit_token_alone_checks_the_configured_server() {
     assert_eq!(out.code, 0, "{out:?}");
     assert_eq!(a_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
+
+store_matrix!(
+    codex_session_start_reports_installed_plugins_from_codex_plugin_list,
+    |store: Arc<dyn Store>| async move {
+        let home = TempDir::new();
+        let l = live(store, &home.0).await;
+        let now = OffsetDateTime::now_utc();
+        let commit = "c".repeat(40);
+        l.state
+            .store
+            .put_source(&axle::store::AgentSourceWrite {
+                id: uuid::Uuid::now_v7(),
+                repo: "acme/market".into(),
+                path: String::new(),
+                reference: "main".into(),
+                revision: commit.clone(),
+                policy: "review".into(),
+                mode: "install".into(),
+                applies_to: json!("all"),
+                audience: json!([]),
+                live_commit: Some(commit.clone()),
+                seen_commit: Some(commit.clone()),
+                origin: None,
+                now,
+            })
+            .await
+            .unwrap();
+        // A Codex session of its own (the live one is Claude Code's).
+        let session = SessionId::new();
+        reqwest::Client::new()
+            .post(format!("{}/v1/register", l.server))
+            .bearer_auth(&l.token)
+            .json(&json!({
+                "session_id": session,
+                "host": "mac",
+                "harness": "codex",
+                "project_key": "github.com/acme/platform-infra",
+            }))
+            .send()
+            .await
+            .unwrap();
+        write_session_for(
+            &home.0,
+            session,
+            &l.server,
+            "github.com/acme/platform-infra",
+            "codex",
+        );
+        let bin = home.0.join("bin");
+        common::fake_bin::fake_bin(
+            &bin,
+            "codex",
+            "#!/bin/sh\n[ \"$*\" = \"plugin list --json\" ] || exit 2\n\
+             printf '%s' '{\"installed\":[{\"pluginId\":\"tool@market\",\"version\":\"1.0.0\",\
+             \"installed\":true,\"marketplaceSource\":{\"sourceType\":\"git\",\
+             \"source\":\"https://github.com/acme/market.git\"}}]}'\n",
+        );
+        let (h, t) = (home.0.clone(), l.token.clone());
+        let path = bin.to_string_lossy().into_owned();
+        let o = tokio::task::spawn_blocking(move || {
+            hook_envs(
+                &h,
+                &["session-start", "--harness", "codex"],
+                CODEX_SESSION_START,
+                Some(&t),
+                &[SLOW_OK[0], ("PATH", path.as_str())],
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(o.code, 0, "{o:?}");
+        let rows = l.state.store.list_plugin_installs().await.unwrap();
+        let row = rows
+            .iter()
+            .find(|r| r.harness == "codex")
+            .expect("a codex row");
+        assert_eq!(
+            (
+                row.plugin.as_str(),
+                row.installed,
+                row.project_id,
+                row.version.as_deref()
+            ),
+            ("tool@market", true, None, Some("1.0.0"))
+        );
+    }
+);

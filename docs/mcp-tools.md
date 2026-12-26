@@ -310,6 +310,14 @@ approved commit (`--marketplace '<owner/repo>#<commit>'`). Axle then checks the 
 commit at the next session start. Ask the user with your question tool;
 on the first option run `command` (a `project` install from the project's folder), tell the
 user to run `/reload-plugins`, and record the answer with [`plugin_answer`](#plugin_answer).
+Codex and OpenCode sessions get the same install questions with their own commands
+(`codex plugin marketplace add <owner/repo> --ref <commit> && codex plugin add
+<plugin>@<marketplace>`; `opencode plugin add <package>@<version>`) and the option
+**Install on this machine (all projects)**. A `switch_off` question (options **Switch off
+here** / **Leave on**) asks about a plugin installed machine-wide whose source this project
+turned off; for Codex its `command` is empty and `edit` names the config edit to make instead.
+`stays_on` lists the OpenCode plugins in that case, which have no per-project switch: tell the
+user, ask nothing. See [Switching off a plugin a project turned off](sources.md#switching-off-a-plugin-a-project-turned-off).
 Each entry's `kind` is `install`, or `update` for an installed plugin behind the approved
 version ([Updating installed plugins](sources.md#updating-installed-plugins)): then
 `installed` and `version` are the installed and approved versions (manifest version, else
@@ -406,12 +414,13 @@ Records the user's answer to a plugin question, by its `id`, from [`whoami`](#wh
 (the SessionStart text carries the same questions). A question for all projects is answered
 for this machine and harness; a project question for this project only; an update question
 for this machine and project. A new answer replaces the earlier one. An install question
-takes `installed`, `later` or `never`; an update question `updated`, `later` or `skip`.
+takes `installed`, `later` or `never`; an update question `updated`, `later` or `skip`; a
+switch-off question (answered once for this machine and project) `switched_off` or `left_on`.
 
 | Parameter | Type | Notes |
 |---|---|---|
 | `id` | string | Required. The question's `id`, `<plugin>@<owner/repo>`, as `plugin_asks` lists it. |
-| `answer` | string | Required. Install: `installed` (the user said yes and the command ran), `later` (Not now: asked again after 7 days or at a newly approved commit) or `never`. Update: `updated` (the commands ran), `later` (Not now: asked again next session) or `skip` (Skip this version: asked again at a newer approved version). |
+| `answer` | string | Required. Install: `installed` (the user said yes and the command ran), `later` (Not now: asked again after 7 days or at a newly approved commit) or `never`. Update: `updated` (the commands ran), `later` (Not now: asked again next session) or `skip` (Skip this version: asked again at a newer approved version). Switch-off: `switched_off` (the command or edit was made) or `left_on` (Leave on); neither is asked again. |
 
 ```json
 {
@@ -426,7 +435,7 @@ takes `installed`, `later` or `never`; an update question `updated`, `later` or 
 ```
 
 
-`asked_again_after` is `null` for `never`, `skip`, and `later` to an update (next session). Error: `no plugin question with that id is open for
+`asked_again_after` is `null` for `never`, `skip`, `switched_off`, `left_on`, and `later` to an update (next session). Error: `no plugin question with that id is open for
 this session` (it is not in `plugin_asks`).
 
 ### `settings_get`

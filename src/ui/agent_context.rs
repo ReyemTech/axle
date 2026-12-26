@@ -509,6 +509,8 @@ async fn plugin_rows(
                     "later" => "Not now".into(),
                     "never" => "Never".into(),
                     "updated" => "Updated".into(),
+                    "switched_off" => "Switched off here".into(),
+                    "left_on" => "Left on".into(),
                     "skip" => format!(
                         "Skip this version ({})",
                         a.version

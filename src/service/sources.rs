@@ -638,6 +638,8 @@ pub async fn request_install_approval(
                 "plugins": &contents.plugins,
                 "versions": &contents.versions,
                 "commits": &contents.commits,
+                "packages": &contents.packages,
+                "marketplace": &contents.marketplace,
                 "changes": changes,
             })),
             snapshot_id: None,

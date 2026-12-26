@@ -72,6 +72,34 @@ pub async fn record(
             }
         };
         let before = rows.len();
+        // OpenCode installs name a package, not a marketplace: each is matched to the plugin
+        // whose approved marketplace entry fetches that package, and recorded by its name.
+        if harness == "opencode" {
+            let commit = crate::service::skills::commit_of(&source);
+            let packages = crate::service::plugin_asks::approved_install(store, &source, commit)
+                .await?
+                .and_then(|c| c.to_value?.get("packages").cloned());
+            for (name, spec) in packages
+                .as_ref()
+                .and_then(|v| v.as_object())
+                .into_iter()
+                .flatten()
+            {
+                let want = spec
+                    .as_str()
+                    .and_then(crate::shared::plugin_installs::split_package)
+                    .map(|(package, _)| package);
+                if !crate::shared::plugin_installs::valid_name(name) {
+                    continue;
+                }
+                if let Some(p) = installed
+                    .iter()
+                    .find(|p| want.is_some() && p.package.as_deref() == want)
+                {
+                    rows.push(row(name, true, None, Some(p)));
+                }
+            }
+        }
         for p in installed.iter().filter(|p| {
             p.marketplace_repo
                 .as_deref()

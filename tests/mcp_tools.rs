@@ -6651,6 +6651,7 @@ store_matrix!(
             version: Some("1.0.0".into()),
             git_commit_sha: Some(commit.clone()),
             auto_update: None,
+            package: None,
         };
         axle::service::plugin_installs::record(
             &*server.store,
@@ -6709,5 +6710,316 @@ store_matrix!(
             ("later", Some("2.0.0"))
         );
         agent.cancel().await.unwrap();
+    }
+);
+
+/// An install source for every project, with its install card approved at `c…c`.
+async fn approved_source(server: &Server, repo: &str, card: Value) -> String {
+    let commit = "c".repeat(40);
+    let now = server.clock.now();
+    server
+        .store
+        .put_source(&axle::store::AgentSourceWrite {
+            id: uuid::Uuid::now_v7(),
+            repo: repo.into(),
+            path: String::new(),
+            reference: "main".into(),
+            revision: commit.clone(),
+            policy: "review".into(),
+            mode: "install".into(),
+            applies_to: json!("all"),
+            audience: json!([]),
+            live_commit: Some(commit.clone()),
+            seen_commit: Some(commit.clone()),
+            origin: None,
+            now,
+        })
+        .await
+        .unwrap();
+    let change = server
+        .store
+        .create_pending_change(&axle::store::PendingChangeWrite {
+            id: uuid::Uuid::now_v7(),
+            kind: "source_install".into(),
+            subject: format!("{repo} @ {commit}"),
+            from_value: None,
+            to_value: Some(card),
+            snapshot_id: None,
+            created_at: now,
+        })
+        .await
+        .unwrap();
+    server
+        .store
+        .decide_pending_change(change.id, "approved", "owner", now)
+        .await
+        .unwrap();
+    commit
+}
+
+store_matrix!(
+    codex_and_opencode_sessions_are_asked_to_install_on_the_machine,
+    |store: Arc<dyn Store>| async move {
+        let server = start(store).await;
+        let commit = approved_source(
+            &server,
+            "acme/market",
+            json!({"plugins": ["tool", "js", "ranged"], "inventory": [], "marketplace": "acme",
+                   "packages": {"js": "@acme/js@1.2.0", "ranged": "ranged@1.x"}}),
+        )
+        .await;
+        let now = server.clock.now();
+        let codex = server.agent("mac", "codex").await;
+        let opencode = server.agent("mac", "opencode").await;
+        for harness in ["codex", "opencode"] {
+            axle::service::plugin_installs::record(&*server.store, "mac", harness, None, &[], now)
+                .await
+                .unwrap();
+        }
+
+        let me = ok(&codex, "whoami", json!({})).await;
+        let asks = me["plugin_asks"]["asks"].as_array().unwrap().clone();
+        let commands: Vec<&str> = asks
+            .iter()
+            .map(|a| a["command"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                format!(
+                    "codex plugin marketplace add acme/market --ref {commit} && \
+                     codex plugin add js@acme"
+                ),
+                format!(
+                    "codex plugin marketplace add acme/market --ref {commit} && \
+                     codex plugin add ranged@acme"
+                ),
+                format!(
+                    "codex plugin marketplace add acme/market --ref {commit} && \
+                     codex plugin add tool@acme"
+                ),
+            ]
+        );
+        assert_eq!(
+            asks[0]["options"][0],
+            "Install on this machine (all projects)"
+        );
+
+        // OpenCode: only the plugin whose entry names a package at an exact version (npm
+        // reads `1.x` as a range, so `ranged` is not asked about).
+        let me = ok(&opencode, "whoami", json!({})).await;
+        let asks = me["plugin_asks"]["asks"].as_array().unwrap().clone();
+        assert_eq!(asks.len(), 1, "{asks:?}");
+        assert_eq!(asks[0]["command"], "opencode plugin add @acme/js@1.2.0");
+        ok(
+            &opencode,
+            "plugin_answer",
+            json!({"id": "js@acme/market", "answer": "installed"}),
+        )
+        .await;
+
+        // Once OpenCode reports the package, nothing is missing.
+        let package = axle::service::plugin_installs::InstalledPlugin {
+            plugin: "@acme/js".into(),
+            marketplace_repo: None,
+            scope: "user".into(),
+            version: Some("1.2.0".into()),
+            git_commit_sha: None,
+            auto_update: None,
+            package: Some("@acme/js".into()),
+        };
+        server
+            .store
+            .delete_plugin_answer(&axle::store::PluginAnswerKey {
+                host: "mac".into(),
+                harness: "opencode".into(),
+                project_id: None,
+                repo: "acme/market".into(),
+                plugin: "js".into(),
+            })
+            .await
+            .unwrap();
+        axle::service::plugin_installs::record(
+            &*server.store,
+            "mac",
+            "opencode",
+            None,
+            &[package],
+            now,
+        )
+        .await
+        .unwrap();
+        let rows = server.store.list_plugin_installs().await.unwrap();
+        assert!(
+            rows.iter()
+                .any(|r| r.harness == "opencode" && r.plugin == "js" && r.installed),
+            "{rows:?}"
+        );
+        let me = ok(&opencode, "whoami", json!({})).await;
+        assert_eq!(me["plugin_asks"]["asks"], json!([]));
+        codex.cancel().await.unwrap();
+        opencode.cancel().await.unwrap();
+    }
+);
+
+store_matrix!(
+    a_plugin_a_project_turned_off_is_offered_a_switch_off_once,
+    |store: Arc<dyn Store>| async move {
+        let server = start(store).await;
+        approved_source(
+            &server,
+            "acme/market",
+            json!({"plugins": ["tool"], "inventory": []}),
+        )
+        .await;
+        let now = server.clock.now();
+        let claude = server.agent("mac", "claude-code").await;
+        let codex = server.agent("mac", "codex").await;
+        let opencode = server.agent("mac", "opencode").await;
+        ok(&claude, "whoami", json!({})).await;
+        let project = server
+            .store
+            .get_project_by_key(PROJECT)
+            .await
+            .unwrap()
+            .unwrap();
+        let tool = |harness: &str| axle::service::plugin_installs::InstalledPlugin {
+            plugin: if harness == "opencode" {
+                "@acme/tool"
+            } else {
+                "tool@market"
+            }
+            .into(),
+            marketplace_repo: (harness != "opencode").then(|| "acme/market".into()),
+            scope: "user".into(),
+            version: Some("1.0.0".into()),
+            git_commit_sha: None,
+            auto_update: None,
+            package: None,
+        };
+        for harness in ["claude-code", "codex"] {
+            axle::service::plugin_installs::record(
+                &*server.store,
+                "mac",
+                harness,
+                Some(&project),
+                &[tool(harness)],
+                now,
+            )
+            .await
+            .unwrap();
+        }
+        // OpenCode's install row, as a report matching a package would leave it.
+        server
+            .store
+            .replace_plugin_installs(&axle::store::PluginInstallReport {
+                host: "mac".into(),
+                harness: "opencode".into(),
+                project_id: None,
+                repos: vec!["acme/market".into()],
+                rows: vec![axle::store::PluginInstall {
+                    host: "mac".into(),
+                    harness: "opencode".into(),
+                    project_id: None,
+                    repo: "acme/market".into(),
+                    plugin: "tool".into(),
+                    installed: true,
+                    install_scope: Some("user".into()),
+                    version: None,
+                    git_commit_sha: None,
+                    auto_update: None,
+                    reported_at: now,
+                }],
+                now,
+            })
+            .await
+            .unwrap();
+        // Installed and current: nothing to ask yet.
+        let me = ok(&claude, "whoami", json!({})).await;
+        assert_eq!(me["plugin_asks"]["asks"], json!([]));
+
+        server
+            .store
+            .set_source_disable(project.id.as_uuid(), "source", "acme/market", true, now)
+            .await
+            .unwrap();
+        let me = ok(&claude, "whoami", json!({})).await;
+        let ask = me["plugin_asks"]["asks"][0].clone();
+        assert_eq!(
+            (
+                ask["kind"].as_str(),
+                ask["id"].as_str(),
+                ask["command"].as_str()
+            ),
+            (
+                Some("switch_off"),
+                Some("tool@acme/market"),
+                Some("claude plugin disable tool@market --scope local")
+            )
+        );
+        assert_eq!(ask["options"], json!(["Switch off here", "Leave on"]));
+        let instructions = me["context"]["instructions"].as_str().unwrap();
+        assert!(
+            instructions.contains("1. Switch off here 2. Leave on"),
+            "{instructions}"
+        );
+        let (is_error, text) = call(
+            &claude,
+            "plugin_answer",
+            json!({"id": "tool@acme/market", "answer": "never"}),
+        )
+        .await;
+        assert!(
+            is_error && text.contains("another kind of question"),
+            "{text}"
+        );
+        let got = ok(
+            &claude,
+            "plugin_answer",
+            json!({"id": "tool@acme/market", "answer": "switched_off"}),
+        )
+        .await;
+        assert!(got["asked_again_after"].is_null());
+        // Remembered for this machine and project: not asked again, even in a new session.
+        let again = server.agent("mac", "claude-code").await;
+        let me = ok(&again, "whoami", json!({})).await;
+        assert_eq!(me["plugin_asks"]["asks"], json!([]));
+        let answers = server
+            .store
+            .plugin_answers("mac", "claude-code")
+            .await
+            .unwrap();
+        assert_eq!(
+            (answers[0].answer.as_str(), answers[0].project_id),
+            ("switched_off", Some(project.id.as_uuid()))
+        );
+
+        // Codex: a config edit instead of a command.
+        let me = ok(&codex, "whoami", json!({})).await;
+        let ask = me["plugin_asks"]["asks"][0].clone();
+        assert_eq!(ask["command"], "");
+        assert!(
+            ask["edit"]
+                .as_str()
+                .unwrap()
+                .contains("`[plugins.\"tool@market\"]` with `enabled = false`"),
+            "{ask}"
+        );
+        ok(
+            &codex,
+            "plugin_answer",
+            json!({"id": "tool@acme/market", "answer": "left_on"}),
+        )
+        .await;
+        let me = ok(&codex, "whoami", json!({})).await;
+        assert_eq!(me["plugin_asks"]["asks"], json!([]));
+
+        // OpenCode: told, not asked.
+        let me = ok(&opencode, "whoami", json!({})).await;
+        assert_eq!(me["plugin_asks"]["asks"], json!([]));
+        assert_eq!(me["plugin_asks"]["stays_on"][0]["plugin"], "tool");
+        for c in [claude, again, codex, opencode] {
+            c.cancel().await.unwrap();
+        }
     }
 );

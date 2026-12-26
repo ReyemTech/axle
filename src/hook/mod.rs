@@ -2445,11 +2445,13 @@ async fn session_start_extra(
                     Err(_) => instructions::offline(home, &info),
                 }
             },
-            // Best effort, on a fresh Claude Code start only (Codex: a later step).
+            // Best effort, on a fresh Claude Code or Codex start only.
             async {
-                if harness == Harness::ClaudeCode && !resuming {
+                let codex = harness == Harness::Codex;
+                if (harness == Harness::ClaudeCode || codex) && !resuming {
                     let by = deadline - network_budget() / 10;
-                    let send = plugins::report(&client, &info, &token, home, folder.as_deref());
+                    let send =
+                        plugins::report(&client, &info, &token, home, folder.as_deref(), codex);
                     let _ = tokio::time::timeout_at(by, send).await;
                 }
             }
