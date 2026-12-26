@@ -13,11 +13,51 @@ config points to the same root used by the wrapper and sweeper. `AXLE_CARGO_SLOT
 number of slots used by `axl-cargo` (default 3, including direct-build slot 0).
 
 The installed scheduler uses the `.worktrees` directory next to the repository from which you
-ran the installer. It sweeps Axle's stale package build units and incremental caches after 24
-hours. It also removes an entire per-worktree `target` directory only when every file is older
-than 24 hours. It does not remove source worktrees. Active Cargo builds are skipped. Preview the work
+ran the installer. It sweeps Axle's stale package build units after 24 hours. It also removes
+an entire per-worktree `target` directory only when every file is older than 24 hours; a
+worktree target with recent files still has its stale units and incremental caches swept. It
+does not remove source worktrees. Active Cargo builds are skipped. Preview the work
 with `just sweep-cargo-cache`; run the installed job manually with
 `~/.local/libexec/axle-cargo-sweeper/run-sweeper.sh --dry-run`.
+
+## Incremental caches
+
+With `CARGO_INCREMENTAL=1`, each target's `<profile>/incremental/<crate>-<hash>/` caches can
+grow to tens of GB a slot (on 2026-12-02 they filled a 477 GB volume). `scripts/sweep-target.sh`
+gives them their own, shorter window:
+
+| Condition | Incremental cache kept for |
+|---|---|
+| Default | 6 hours since its last write |
+| The target's volume has under 40 GB free | 2 hours |
+| That profile's `incremental/` is over the cap (default 20 GB) | 1 hour |
+
+`--incremental-hours N` sets the window (and turns off the free-space rule);
+`--incremental-cap-gb N` or `AXLE_SWEEP_INCREMENTAL_CAP_GB` sets the cap. Each run logs every
+`incremental/` directory's size before and after, with the window it used. A target that a
+`cargo` or `rustc` process names in its arguments or environment is skipped whole, and
+`--dry-run` only lists what it would remove. `bash tests/sweep-target.sh` checks these rules
+on a throwaway fixture.
+
+## External build volume
+
+A machine that keeps Cargo build dirs on an external volume (`/Volumes/ReyemTech/cargo-build/slotN`
+and friends) can run `scripts/sweep-volume.sh` hourly instead. It sweeps every slot with
+`sweep-target.sh` (units after 24 hours, 6 under 40 GB free), removes unpinned
+`cargo-build/<hash>` dirs and `tmp/axl-fake-bin-*` dirs idle for a day (skipping a
+`cargo-build/<hash>` dir a `cargo` or `rustc` process still names, checked with
+`sweep-target.sh --in-use DIR`), and logs free space
+before and after. `AXLE_SWEEP_VOLUME` picks the volume. Install or refresh it from a checkout
+with:
+
+```sh
+scripts/install-cargo-sweeper.sh --volume-sweep
+```
+
+That copies the two scripts to `~/.local/bin/axl-disk-sweep.sh` and
+`~/.local/bin/axl-sweep-target.sh` (the paths an existing launchd job runs) and changes nothing
+else: no Cargo config, no launchd or systemd unit, no schedule. Preview with
+`~/.local/bin/axl-disk-sweep.sh --dry-run`.
 
 On Linux the scheduler is a systemd user timer. On macOS it is a launchd user agent with a
 small native launcher at `~/.local/libexec/axle-cargo-sweeper/axle-cargo-sweeper-launcher`.
