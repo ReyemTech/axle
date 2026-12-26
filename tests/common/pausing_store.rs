@@ -2508,6 +2508,64 @@ impl Store for PausingStore {
         self.inner.fleet_run_by_short(short).await
     }
 
+    async fn fleet_credentials(&self) -> StoreResult<Vec<FleetCredentialMetadata>> {
+        self.before("fleet_credentials").await;
+        self.inner.fleet_credentials().await
+    }
+
+    async fn fleet_credential_bindings(
+        &self,
+        credential: &str,
+    ) -> StoreResult<Vec<FleetCredentialBinding>> {
+        self.before("fleet_credential_bindings").await;
+        self.inner.fleet_credential_bindings(credential).await
+    }
+
+    async fn fleet_credential_audit(
+        &self,
+    ) -> StoreResult<Vec<axle::store::FleetCredentialAuditRecord>> {
+        self.before("fleet_credential_audit").await;
+        self.inner.fleet_credential_audit().await
+    }
+
+    async fn fleet_put_credential(
+        &self,
+        credential: &FleetCredentialWrite,
+        actor: &str,
+        at: time::OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.before("fleet_put_credential").await;
+        self.inner.fleet_put_credential(credential, actor, at).await
+    }
+
+    async fn fleet_bind_credential(
+        &self,
+        binding: &FleetCredentialBinding,
+        actor: &str,
+        at: time::OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.before("fleet_bind_credential").await;
+        self.inner.fleet_bind_credential(binding, actor, at).await
+    }
+
+    async fn fleet_unbind_credential(
+        &self,
+        binding: &FleetCredentialBinding,
+        actor: &str,
+        at: time::OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.before("fleet_unbind_credential").await;
+        self.inner.fleet_unbind_credential(binding, actor, at).await
+    }
+
+    async fn fleet_fetch_run_credential(
+        &self,
+        fetch: FleetCredentialFetch,
+    ) -> StoreResult<Option<SealedFleetCredential>> {
+        self.before("fleet_fetch_run_credential").await;
+        self.inner.fleet_fetch_run_credential(fetch).await
+    }
+
     async fn fleet_put_github_token(
         &self,
         token: &axle::store::RunGithubToken,

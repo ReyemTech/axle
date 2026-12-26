@@ -70,6 +70,101 @@
 {% endif %}
 </section>
 </div>
+<section class="panel fleet-section" id="fleet-credentials" aria-labelledby="fleet-credentials-title">
+  <h2 class="panel-title" id="fleet-credentials-title">Provider API credentials</h2>
+  <p class="muted">Store provider API keys for Fleet runs. Keys are sealed on this server and sent only to a matching harness on an enrolled node. Subscription and sign-in credentials stay on the node.</p>
+  {% if !vault_ready %}
+  <p class="callout">Set <code>AXL_SECRET_KEY</code> before storing Fleet credentials.</p>
+  {% else %}
+  {% if credentials.is_empty() %}
+  <p class="muted">No provider API credentials are stored.</p>
+  {% else %}
+  <ul class="rows">
+    {% for c in credentials %}
+    <li class="row">
+      <div><strong>{{ c.provider }}</strong> <span class="muted">version {{ c.version }} · {{ c.status }} · added {{ c.created }}</span></div>
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  <form class="stack" method="post" action="/ui/fleet/credentials" autocomplete="off">
+    {% if let Some(token) = shell.csrf %}{% call ui::csrf(token) %}{% endcall %}{% endif %}
+    <h3>Add or rotate a key</h3>
+    <label for="fleet-credential-id">Credential</label>
+    <select id="fleet-credential-id" name="credential_id">
+      <option value="">Add a new credential</option>
+      {% for c in credentials %}<option value="{{ c.id }}">Rotate {{ c.provider }} credential (version {{ c.version }})</option>{% endfor %}
+    </select>
+    <label for="fleet-provider">Provider</label>
+    <select id="fleet-provider" name="provider" required>
+      <option value="anthropic">Anthropic (Claude Code)</option>
+      <option value="openai">OpenAI (Codex)</option>
+      <option value="openrouter">OpenRouter (Claude Code)</option>
+      <option value="amazon-bedrock">Amazon Bedrock (Claude Code)</option>
+      <option value="azure">Azure Foundry (Claude Code)</option>
+      <option value="google-vertex">Google Vertex AI (Claude Code)</option>
+    </select>
+    <label for="fleet-api-key">API key <span class="muted">Anthropic, OpenAI, OpenRouter, or Azure Foundry</span></label>
+    <input id="fleet-api-key" name="api_key" type="password" autocomplete="new-password">
+    <label for="fleet-bearer-token">Bedrock bearer token</label>
+    <input id="fleet-bearer-token" name="bearer_token" type="password" autocomplete="new-password">
+    <label for="fleet-service-account-json">Vertex service account JSON</label>
+    <textarea id="fleet-service-account-json" name="service_account_json" rows="4" autocomplete="off"></textarea>
+    <label for="fleet-region">Region <span class="muted">Amazon Bedrock or Google Vertex AI</span></label>
+    <input id="fleet-region" name="region" autocomplete="off">
+    <label for="fleet-resource">Azure Foundry resource</label>
+    <input id="fleet-resource" name="resource" autocomplete="off">
+    <label for="fleet-project">Google Cloud project <span class="muted">Google Vertex AI</span></label>
+    <input id="fleet-project" name="project" autocomplete="off">
+    <p class="hint">Fill the secret and configuration fields for the selected provider. Secrets are never shown again after saving. Rotate a credential by selecting it above and entering its replacement values.</p>
+    <button type="submit">Save credential</button>
+  </form>
+  {% if !credentials.is_empty() %}
+  <h3>Bindings</h3>
+  {% if bindings.is_empty() %}<p class="muted">No credential is bound to a harness and node.</p>{% else %}
+  <ul class="rows">
+    {% for b in bindings %}
+    <li class="row">
+      <div><strong>{{ b.provider }}</strong> for {{ b.harness }} · {{ b.node }}</div>
+      {% if let Some(token) = shell.csrf %}
+      <form method="post" action="/ui/fleet/credentials/unbind">
+        {% call ui::csrf(token) %}{% endcall %}
+        <input type="hidden" name="credential_id" value="{{ b.credential_id }}">
+        <input type="hidden" name="harness" value="{{ b.harness }}">
+        <input type="hidden" name="node_id" value="{{ b.node_id }}">
+        <button type="submit" class="secondary">Unbind</button>
+      </form>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  <form class="stack" method="post" action="/ui/fleet/credentials/bind">
+    {% if let Some(token) = shell.csrf %}{% call ui::csrf(token) %}{% endcall %}{% endif %}
+    <label for="fleet-bind-credential">Credential and supported harness</label>
+    <select id="fleet-bind-credential" name="binding" required>
+      {% for c in credentials %}
+        {% if c.status == "active" %}
+          {% if c.provider == "anthropic" %}<option value="{{ c.id }}|claude-code">Anthropic → Claude Code</option>{% endif %}
+          {% if c.provider == "openai" %}<option value="{{ c.id }}|codex">OpenAI → Codex</option>{% endif %}
+          {% if c.provider == "openrouter" %}<option value="{{ c.id }}|claude-code">OpenRouter → Claude Code</option>{% endif %}
+          {% if c.provider == "amazon-bedrock" %}<option value="{{ c.id }}|claude-code">Amazon Bedrock → Claude Code</option>{% endif %}
+          {% if c.provider == "azure" %}<option value="{{ c.id }}|claude-code">Azure Foundry → Claude Code</option>{% endif %}
+          {% if c.provider == "google-vertex" %}<option value="{{ c.id }}|claude-code">Google Vertex AI → Claude Code</option>{% endif %}
+        {% endif %}
+      {% endfor %}
+    </select>
+    <label for="fleet-bind-node">Node</label>
+    <select id="fleet-bind-node" name="node_id">
+      <option value="">Any eligible node</option>
+      {% for n in nodes %}<option value="{{ n.id }}">{{ n.name }}</option>{% endfor %}
+    </select>
+    <button type="submit">Bind credential</button>
+    <p class="hint">A binding applies only to runs on the selected node. Provider and harness combinations without an API key mapping are unavailable.</p>
+  </form>
+  {% endif %}
+  {% endif %}
+</section>
 <section class="panel connect" id="connect-node" aria-labelledby="connect-node-title">
   <h2 class="panel-title" id="connect-node-title">Connect a node</h2>
 {% if !node_cli %}

@@ -970,6 +970,15 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/tasks/{id}/fleet", post(fleet::run_on_fleet))
         .route("/ui/fleet", get(fleet::fleet_page))
         .route("/ui/fleet/connect", post(fleet::connect_node))
+        .route("/ui/fleet/credentials", post(fleet::put_fleet_credential))
+        .route(
+            "/ui/fleet/credentials/bind",
+            post(fleet::bind_fleet_credential),
+        )
+        .route(
+            "/ui/fleet/credentials/unbind",
+            post(fleet::unbind_fleet_credential),
+        )
         .route("/ui/fleet/nodes/{id}/{action}", post(fleet::node_action))
         .route("/ui/runs/{id}", get(fleet::run_page))
         .route("/ui/runs/{id}/cancel", post(fleet::cancel_run))

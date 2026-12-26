@@ -46,10 +46,10 @@ same node daemon run by the provider in Kubernetes, one container per run.
    daemon; no database, UI or engine) and `axl-server`. Existing deployments must not break:
    `axl serve` keeps working by delegating to `axl-server` when present; the Docker image,
    the Helm chart and Homebrew ship both.
-5. **Credentials** are chosen per tenant (optionally per node or harness): a subscription
-   login or an API key. Self-hosted nodes may use subscriptions. Hosted runners use a BYOK
-   API key, or tokens sold by the provider with a margin (metered). Re-auth when a
-   subscription's tokens expire must be designed.
+5. **Credentials** are chosen per tenant (optionally per node or harness): provider API
+   keys are stored in the sealed vault. Self-hosted nodes may run the native harness with
+   the user's existing subscription sign-in, which remains local to that harness. Hosted
+   runners use a BYOK API key, or tokens sold by the provider with a margin (metered).
 6. **Run mode: fire and forget** (claim → work → PR → exit). Live attach is out of scope;
    live sessions already attach through MCP and the plugin.
 7. **"Bring that context."** An open agent can make an MCP call to pull a fleet run's
@@ -62,9 +62,10 @@ Answers to the design's open questions (owner, 2026-12-11):
    automatically, as autonomy dispatches work. When it is off, Axle asks with a **Run
    follow-up** card. No separate fleet knob unless an override turns out to be needed.
 9. **Unattended permissions:** `sandboxed` by default, `full` as an opt-in per node.
-10. **Subscription terms:** the owner or legal checks the Anthropic and OpenAI terms before
-    phase 6. Until the terms say otherwise, a subscription credential runs only tasks
-    requested by its owner.
+10. **Subscription terms (updated 2026-12-23):** consumer subscription credentials stay
+    inside the unmodified native harness on a tenant node. Axle never reads, stores,
+    refreshes, relays, or proxies them. The vault stores provider API keys only. Hosted
+    runners use API keys or provider-sold metered tokens.
 11. **Provider-sold tokens: BYOK first.** Hosted runners launch with BYOK only; the metered
     gateway comes later. The design must cover Anthropic, OpenAI and Google, plus
     OpenRouter, AWS Bedrock, Azure OpenAI / Foundry and GCP Vertex AI, both as BYOK
@@ -117,7 +118,8 @@ Answers to the design's open questions (owner, 2026-12-11):
 ## Anti-goals (must never happen)
 
 - A node that can read another tenant's code, tasks, runs or secrets.
-- Tenant secrets (provider keys, subscription tokens, GitHub tokens) at rest on a node
+- Provider API keys or GitHub tokens at rest on a node beyond the life of the run that
+  fetched them
   beyond the life of the run that fetched them. The node's own enrollment token is the
   one credential a node keeps (as `~/.axl/token` today); it grants nothing outside its scope
   and is revocable.
@@ -408,16 +410,16 @@ done**, **Force release** or **Cancel run** end the live run in the same transac
    (`X-Axl-Scope`).
 3. **Prepare** (`axl node exec-run`, a child of the daemon in its own process group):
    creates `work_root/<run>/` (0700) and a private temp dir (tmpfs where available), fetches
-   secrets once (`POST /v1/fleet/runs/{id}/secrets`), configures git with
+   provider API-key material once (`POST /v1/fleet/runs/{id}/secrets`), configures git with
    `axl node git-credential` as the credential helper, clones (or, author's call, fetches
    into a per-project bare mirror under `work_root/mirrors/` on tenant nodes to save
    bandwidth; hosted pods always clone shallow), and writes the harness's per-run config:
    the Axle MCP server (`axl bridge` with the run token), the hooks, the Axle rules (the
    text `axl install` puts in the global instructions, `src/install/instructions.md`) and
-   the provider credential, into a per-run config directory, never into the user's global
-   harness config. **Exception, `local` credentials** (author's call): the harness must see
-   the machine's own login (macOS Keychain for Claude Code, `~/.codex/auth.json`), so a
-   `local` run does not isolate the config dir. It runs with the user's global config and
+   the provider API credential, into a per-run config directory, never into the user's
+   global harness config. For consumer subscriptions, the native harness uses its existing
+   node-local sign-in without copying the login into the run directory or exposing it to Axle.
+   A `local` run uses the user's global config and
    login, exactly as a second interactive session on that machine would (which already
    shares that login), and points it at the run instead: `AXL_TOKEN`, `AXL_HOST` and
    `AXL_PROJECT` in the harness env (all honoured by the bridge and hooks today), plus
@@ -517,9 +519,9 @@ unchanged: the mode, the sit time, the daily per-task cap, quiet hours, the wake
 per-machine `work.max_parallel_builds`, the daily API budgets and the 80% subscription
 limit (`work.autonomy_limit_percent`). A queued run counts as the wake sent for the task.
 The spend gate is applied to the run's credential the way autonomy applies it to a
-session's billing: an API key uses the API budgets; a subscription (vault or `local`)
-needs a usable rate-limit reading for that node's harness account under the limit, else
-autonomy holds. There is no fleet-specific setting or gate. Autonomy still never approves
+session's billing: an API key uses the API budgets; native subscription sign-in needs a
+usable rate-limit reading for that node's harness account under the limit, else autonomy
+holds. There is no fleet-specific setting or gate. Autonomy still never approves
 a plan, completes a task or merges. The **Run on fleet** button is always available to the
 human when a node can take the task.
 
@@ -530,15 +532,15 @@ Eligibility is part of the claim statement (so it is one guarded write):
 1. **Scope.** The node's token is granted in the run's scope (row-level security already
    enforces it on Postgres; SQLite holds one scope).
 2. **Ownership.** `fleet_runs.placement` is `tenant`, `hosted` or `any` (from the
-   request, else the project's `fleet.placement` setting, default `tenant`). A run whose
-   credential is a subscription is `tenant` only, always (see the risk section).
+   request, else the project's `fleet.placement` setting, default `tenant`). A run using
+   native consumer sign-in is tenant-node only; no subscription credential is resolved or
+   sent by Axle.
 3. **Harness.** The node offers the run's harness at a version the server accepts.
 4. **Labels.** The run's `require_labels` (from the project setting `fleet.labels`) are a
    subset of the node's.
-5. **Credential.** The run's resolved credential is `active`; a subscription credential
-   (`oauth_bundle`, `long_lived_token`, `local`) is used only for a run whose task was
-   requested by the credential's owner (owner's decision 10, below); and, for a credential with a
-   rotating refresh token, not leased by another run (see the vault).
+5. **Credential.** Any resolved provider API-key credential is `active`. Native consumer
+   sign-in is available only through the tenant node's existing harness configuration and
+   is not represented by a transferable vault credential.
 6. **Capacity.** The node's free capacity is above zero, and (phase 5) the scope's running
    count is below the policy's concurrency limit, counted in the same transaction.
 7. **Affinity** (author's call): a run prefers the node that last ran the project (warm
@@ -585,31 +587,28 @@ no node online, no node with the harness, credential expired, tier limit).
 
 ### 6. Credential vault
 
-**Proposal.** An encrypted per-scope vault on the server; nodes never store tenant secrets.
+**Proposal.** An encrypted per-scope vault on the server for provider API keys; nodes keep
+only run-lifetime copies delivered for a run.
 
 **Store.** `fleet_credentials` (scoped): `id`, `provider` (see "Providers" below:
-`anthropic`, `openai`, `google`, `openrouter`, `bedrock`, `azure`, `vertex`), `kind`
-(`api_key` (for the cloud providers a sealed field set, below), `oauth_bundle` (a harness's auth file with refresh
-token), `long_lived_token` (e.g. Claude's `setup-token`), `local` (use whatever the node's
-harness is already logged in with; tenant nodes only, no secret), `metered` (provider-sold,
-via the gateway)), `label`, `sealed` and `key_id` (XChaCha20-Poly1305 under `AXL_SECRET_KEY` through
+`anthropic`, `openai`, `openrouter`, `bedrock`, `azure`, `vertex`), `kind` (`api_key`,
+with provider-specific secret fields sealed together; later `metered` credentials may refer
+to provider-sold tokens through the gateway), `label`, `sealed` and `key_id`
+(XChaCha20-Poly1305 under `AXL_SECRET_KEY` through
 `seal_credential`, `src/delivery/seal.rs`, with a fleet AAD built like `credential_aad`:
 `axl/fleet-credential/v1|<provider>|<kind>|<label>`, no scope or row id, so `axl move`
 into another scope still opens it; the key id is stored beside the ciphertext, as for
 forge credentials), `version` (bumped on every rotation), `status`
-(`active`, `expired`, `revoked`), `expires_at` (when known), `lease_run_id` and
-`lease_expires_at` (for single-use refresh tokens), `config` (plain, non-secret: region,
-endpoint, deployment or project id, default model), `owner_subject` (who owns it; for
-subscription kinds this is the person whose subscription it is), `created_by`, `updated_at`. Secrets are
+(`active`, `expired`, `revoked`), `expires_at` (when known), `config` (plain, non-secret:
+region, endpoint, deployment or project id, default model), `created_by`, `updated_at`. Secrets are
 write-only through the UI and API, as forge credentials are. **Without `AXL_SECRET_KEY`**
-(it is optional) the vault is off: only `local` credentials can be bound, and the Fleet page
-says why (author's call).
+(it is optional) the vault is off and the Fleet page explains why. Native subscription
+sign-in does not depend on the vault.
 
 `fleet_credential_bindings`: `(scope_id, harness, node_id NULL, credential_id)`. Resolution
 for a run: the binding for (node, harness), else (any node, harness), else none: the run is
-not claimable and Needs you says why. A `local` binding is the default for tenant nodes that
-have no binding (author's call: zero-setup self-hosted, the machine's own login, which is
-what the owner's nodes use today).
+not claimable and Needs you says why. Native subscription sign-in is not a vault binding;
+the node uses its own harness configuration.
 
 **Delivery to a run.** `POST /v1/fleet/runs/{id}/secrets`, run token only, while the run is
 `claimed` or `preparing` and its lease is live, once per run (a second call is 409; a
@@ -618,10 +617,7 @@ retried prepare is a new run). Returns the env vars and files for the harness:
 | Kind | What the node gets | How it is used |
 |---|---|---|
 | `api_key` | `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / … | env of the harness only |
-| `long_lived_token` | e.g. `CLAUDE_CODE_OAUTH_TOKEN` (**assumed** variable name; verify) | env |
-| `oauth_bundle` | the harness's auth file contents | written into the per-run config dir (0600) |
 | `metered` | gateway base URL and a per-run virtual key | env (`ANTHROPIC_BASE_URL` etc., **assumed** honoured) |
-| `local` | nothing | the harness uses its own login on that machine |
 
 Everything is written under the run's private temp dir, passed as env to the harness
 process only (never the daemon's env, never argv), and removed when the run ends, also on
@@ -662,45 +658,32 @@ Vertex and Azure upstreams, which also gives Codex access to those clouds. A `me
 credential is therefore just "gateway URL + per-run virtual key + upstream choice", and the
 harness table above does not grow.
 
-**Subscription re-auth** (proposal), in order of preference per harness:
+**Subscription sign-in** (tenant-local only):
 
-1. **Long-lived headless token where the CLI has one.** Claude Code: `claude setup-token`
-   exists ("Set up a long-lived authentication token (requires Claude subscription)",
-   **verified** on 2.1.337); its lifetime and the env variable it is consumed through are
-   **assumed** (about a year; `CLAUDE_CODE_OAUTH_TOKEN`). Codex: `codex login
-   --with-access-token` **verified**; whether a ChatGPT-plan token used that way refreshes
-   itself is **unverified**. OpenCode and Gemini: no headless subscription token
-   **verified**; treat as API key or `local` only until checked.
-2. **Node-side refresh with write-back.** A harness whose auth file holds a refresh token
-   (Codex's `auth.json`, **assumed**) may rotate it during a run. After the run the executor
-   compares the file with what it was given; if it changed it sends
-   `PUT /v1/fleet/runs/{id}/credential` with the new file and the version it started from.
-   The vault stores it only if the version still matches (compare-and-swap); else it keeps
-   the newer one and logs. Because rotating refresh tokens are usually single-use, an
-   `oauth_bundle` credential is **leased to one run at a time** (`lease_run_id`); a second
-   run that needs it waits in the queue (author's call). This serialises runs per
-   subscription, which also matches a person's subscription limits.
-3. **Expired.** When a run fails with the harness's auth error (detected per harness from
-   its exit output), or `expires_at` passes, the credential becomes `expired`. Runs that
-   resolve to it stop being claimable; queued ones stay queued with that reason. **One**
-   Needs you card per credential: "Claude subscription for <label> expired: Sign in
-   again". The button starts a login on a tenant node of the owner's choice (default: the
-   node that last used it): the server sends `login_request` on that node's stream; the node
-   runs, with a **login token** the server issues for it (single use, 15 min, can write
-   only that credential), the harness's device or browser login (`codex login --device-auth`, **verified**
-   flag; `claude setup-token`, interactive, **unverified** whether it can be driven without
-   a TTY) in a scratch config dir, relays the URL and user code to the card, the human
-   completes it in the browser, and the node uploads the resulting token or auth file to the
-   vault with the login token, and wipes the scratch dir. The node token itself can never
-   read or write the vault. Where a harness cannot do this headless, the card says
-   so and shows the exact command to run on a machine, with `axl node credential put` to
-   upload the result.
+> **Terms boundary (2026-12-23):** Claude.ai consumer subscription credentials are never
+> read, copied, stored, refreshed, proxied, relayed, or sent to Axle. They stay inside the
+> unmodified Claude Code binary on the tenant's own node. Axle may show node-local sign-in
+> status and instructions only; it must not collect or relay browser/device login output.
+> The same local-only rule applies to consumer subscription credentials for other
+> providers. Fleet vault entries and run secret delivery are for provider API keys (BYOK)
+> only. OAuth bundles, long-lived subscription tokens, refresh/write-back and login relay
+> are excluded from the design.
 
-`local` credentials expire on the machine; the run's auth failure marks the **node's**
-harness `needs_login` (shown on the Fleet page and as one Needs you card per node and
-harness), and the node stops offering that harness until its status command reports a login
-(`claude auth status` and `codex login status` both exist, verified; the daemon runs them
-every 5 min while a harness is `needs_login`, and they spend no tokens).
+Consumer subscription authentication stays in the native harness configuration on a tenant
+node. The server stores no credential contents or transferable reference for it, and the
+node does not copy the login into a run directory. Hosted nodes cannot use it. If a run
+reports an authentication failure, the node marks that harness `needs_login` and displays
+the native sign-in command as instructions. The
+owner signs in directly in the unmodified harness on that node; Axle does not start or
+relay a browser/device login, inspect login output, or upload resulting credentials. The
+node may report only the harness's signed-in status (for example via `claude auth status`
+or `codex login status`).
+
+API-key vault credentials are selected by scope, provider, harness and optional node. A
+run may fetch its bound API key once after claim, while its lease is live. The fetch checks
+the run token, scope, node, harness and lease together; a second fetch is refused. The key
+is sealed server-side, delivered only to that run, and never returned in UI reads or
+credential listings. Binding a `local` login has no secret fetch path.
 
 ### 7. GitHub access for runs
 
@@ -898,16 +881,14 @@ the run).
 | Method and path | Caller | Purpose |
 |---|---|---|
 | `POST /v1/enroll` (existing) with `kind: node` | `axl node enroll` | Exchange a one-time code or device approval for a node token and a `fleet_nodes` row. |
-| `GET /v1/fleet/stream` | node | SSE hints: `run_queued`, `run_cancel {run}`, `node_drain`, `login_request {credential, ...}`. |
+| `GET /v1/fleet/stream` | node | SSE hints: `run_queued`, `run_cancel {run}`, `node_drain`, `needs_login`. |
 | `POST /v1/fleet/heartbeat` | node | Capacity, harnesses, labels, active runs; renews their leases; returns drain state and runs to cancel. |
 | `POST /v1/fleet/claim` | node | Claim the next eligible run; returns run, run token, repo, harness, task. 204 when none. |
 | `POST /v1/fleet/runs/{id}/phase` | run | `preparing` / `running` with detail. |
 | `POST /v1/fleet/runs/{id}/secrets` | run | Once: the env and files for the harness. |
 | `POST /v1/fleet/runs/{id}/git-token` | run | A repo-narrowed installation token, cached until near expiry. |
-| `PUT /v1/fleet/runs/{id}/credential` | run | Rotated auth file write-back (compare-and-swap on version). |
 | `POST /v1/fleet/runs/{id}/log` | run | Append log and transcript chunks (batched, capped). |
 | `POST /v1/fleet/runs/{id}/finish` | run | Exit code, summary, branch, head SHA, final log tail. |
-| `POST /v1/fleet/login/{credential}` | login token | Relay a login's URL/code to the UI card, then upload the result. |
 
 Every write checks the run's `lease_epoch` the node was given, so a node that lost a run
 (lease expired, run retried elsewhere) gets 409 `run_lost` and must stop: kill the process
@@ -956,29 +937,12 @@ revoked, so a partitioned node cannot keep pushing. Unpushed work on that node i
   node enrollment, drain and removal is recorded append-only.
 - `docs/security.md` gets a Fleets section with this model.
 
-### Risk: subscription terms (check before building hosted runners)
+### Risk: subscription terms
 
-Consumer subscriptions (Claude Pro/Max, ChatGPT Plus/Pro) are licensed to individuals.
-Running a tenant's subscription on **provider-operated** hosted runners (several tenants'
-logins on the provider's machines, driven by the provider's service) may violate the model
-providers' terms. Check the current Anthropic and OpenAI consumer terms (and any guidance on
-`claude setup-token` and Codex sign-in for automation) before phase 6.
-
-The owner's decision already keeps subscriptions to self-hosted and tenant nodes; hosted
-runners take BYOK API keys (and, later, provider-sold metered tokens) only. That matches:
-the design enforces it in the scheduler (a run whose credential is a subscription kind is
-`tenant` placement only) and in the vault (a subscription credential cannot be bound to a
-hosted node).
-
-**Owner's decision 10.** The owner or legal checks the Anthropic and OpenAI terms before
-phase 6. Until the terms say otherwise, **a subscription credential runs only tasks
-requested by its owner**: the task's creator, or for a task an agent created, the creator
-of its origin task (`origin_task_id`, else its parent chain), must be the credential's
-`owner_subject`. With today's single human (`Actor::Human`, the owner), every task
-qualifies, so a self-hosted owner's nodes are unaffected. Once the SaaS has per-user
-principals (embedding spec seam 4 records the `subject`), the check compares subjects; a
-task that fails it is not claimable with that credential, and the run page and Needs you
-say so in words.
+Consumer subscription credentials stay inside the unmodified native harness on a tenant
+node. Axle does not collect, store, refresh, relay or proxy them. The node may report
+sign-in status and show native sign-in instructions, without transmitting browser or device
+login output. Hosted runners use provider API keys or provider-sold metered tokens only.
 
 ### Billing and metering hooks
 
@@ -1048,14 +1012,14 @@ releasable.
 2. **Run queue and self-hosted node daemon.** The `fleet` store area and migrations, node
    enrollment (`kind: node`), `/v1/fleet/*` claim, heartbeat, stream, phase, finish, log;
    the scheduler job; task reservation; run tokens with expiry; `axl node` and its service
-   unit; GitHub App per-run tokens and the credential helper; `local` credentials only;
+   unit; GitHub App per-run tokens and the credential helper; provider API keys and native
+   node-local subscription sign-in;
    **Run on fleet**, the Fleet page, run page, Needs you cards. Starts with a spike that
    confirms the headless table per harness; Claude Code and Codex first.
-3. **Credential vault and subscription re-auth.** `fleet_credentials`, bindings, the
-   provider table (the seven BYOK providers, each harness pair confirmed by the spike), the
-   subscription owner rule, the secrets endpoint, masking, write-back with compare-and-swap, credential leases, expiry detection,
-   the login relay and **Sign in again**. API keys first, then long-lived tokens, then
-   OAuth bundles.
+3. **Credential vault.** `fleet_credentials`, bindings, supported provider/harness
+   mappings, the secrets endpoint and secret masking. The vault stores BYOK API keys only.
+   Native subscription sign-in uses the harness's existing tenant-node configuration; the
+   vault has no subscription-token refresh, write-back or login relay.
 4. **`run_context`** and transcript capture (could ship right after phase 2 with summary and
    log only; transcript excerpts need the JSON stream parsers).
 5. **Automatic dispatch, tier limits and SaaS seams.** Autonomy's pick-up and chain queue
@@ -1063,8 +1027,8 @@ releasable.
    `ServerBuilder` and lifecycle policy work, axl-5cf4f0e1, merged); `RunFinished` event;
    `fleet_run_usage`.
 6. **Hosted runner controller, BYOK first.** The executor trait and k8s executor, hosted
-   pools with multi-scope grants, pod template contract, hosted minutes, BYOK credentials
-   only. Gated on the subscription-terms check (owner's decision 10).
+   pools with multi-scope grants, pod template contract and hosted minutes. Hosted runners
+   use BYOK credentials only; consumer subscription credentials stay in tenant-node harnesses.
 7. **Metered gateway** (later, owner's decision 11). The gateway contract (Anthropic- and
    OpenAI-compatible endpoints, the seven upstreams), per-run virtual keys, `metered`
    credentials, gateway-reported usage for billing.
@@ -1100,8 +1064,8 @@ A fresh reader, briefed as the engineer who will build this, read the doc and th
 cites and raised 47 questions and 24 contradictions. Those the owner's decisions or the
 repo answer are folded into the sections above; the smaller ones are settled there as
 author's calls (the client/server module boundary and command forwarding, token kinds and
-expiry, the reservation rule, settle and follow-ups, `local` credentials without config
-isolation, the fleet AAD, the login token, hosted pools as one node row per scope, single
+expiry, the reservation rule, settle and follow-ups, native local sign-in without credential
+transfer, the fleet AAD, the login token, hosted pools as one node row per scope, single
 scope tenant nodes, the scheduler as a plain loop until #273, `FleetPolicy` as a sibling of
 seam 6, the GitHub write credential and workflow permission, slots and host clashes); the
 rest went to the owner and are now owner's decisions 8–12.

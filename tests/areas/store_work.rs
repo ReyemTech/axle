@@ -35,6 +35,8 @@ mod store_done_ack;
 mod store_file_reservations;
 #[path = "../store_fleet.rs"]
 mod store_fleet;
+#[path = "../store_fleet_credentials.rs"]
+mod store_fleet_credentials;
 #[path = "../store_handoffs.rs"]
 mod store_handoffs;
 #[path = "../store_links.rs"]

@@ -18,6 +18,7 @@ pub mod engine_health;
 pub mod enroll;
 pub mod event_sinks;
 pub mod fleet;
+pub mod fleet_credentials;
 pub mod forge_credentials;
 pub mod forge_projects;
 pub mod forge_status;

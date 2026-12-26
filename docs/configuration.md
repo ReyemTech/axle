@@ -520,6 +520,14 @@ Fleet runs read these settings (Settings page, **Work and wake-ups** section):
 | `fleet.keep_workdir_hours` | 0 to 720, default 24 | How long a node keeps a finished run's clone. |
 | `fleet.log_retention_days` | 1 to 365, default 14 | How long run logs are kept; the scheduler prunes them hourly. |
 
+Fleet provider credentials are API keys sealed with `AXL_SECRET_KEY`. A key can be bound to
+a provider and supported harness, optionally on one tenant node, and is fetched once by a
+claimed run while its lease is live. Credential values are write-only; listings show
+metadata only. Consumer subscription sign-in remains inside the unmodified harness on the
+tenant's node. Axle does not read, store, refresh, proxy, relay or upload Claude.ai
+subscription credentials, and its sign-in guidance never collects browser or device-login
+output. See [Fleet credentials](fleets.md#provider-credentials-and-subscription-sign-in).
+
 Follow-ups on a task a fleet run held queue a `followup` run by themselves; they have no
 setting of their own (see [Follow-ups on a fleet run's task](delivery.md#follow-ups-on-a-fleet-runs-task)).
 

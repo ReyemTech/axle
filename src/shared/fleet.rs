@@ -252,6 +252,46 @@ pub struct GitToken {
     pub expires_at: OffsetDateTime,
 }
 
+/// A private credential file written under the run's config directory. The server sends a
+/// filename only; absolute paths are constructed and checked on the node.
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunCredentialFile {
+    pub env_name: String,
+    pub file_name: String,
+    pub contents: String,
+}
+
+/// One-time provider API credential delivery for a claimed run. Debug output never includes
+/// environment values or file contents.
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunCredential {
+    pub provider: String,
+    pub env: Vec<(String, String)>,
+    pub files: Vec<RunCredentialFile>,
+}
+
+impl Drop for RunCredential {
+    fn drop(&mut self) {
+        use secrecy::zeroize::Zeroize;
+        for (_, value) in &mut self.env {
+            value.zeroize();
+        }
+        for file in &mut self.files {
+            file.contents.zeroize();
+        }
+    }
+}
+
+impl std::fmt::Debug for RunCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunCredential")
+            .field("provider", &self.provider)
+            .field("env", &"<redacted>")
+            .field("files", &self.files.len())
+            .finish()
+    }
+}
+
 impl std::fmt::Debug for GitToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GitToken")
