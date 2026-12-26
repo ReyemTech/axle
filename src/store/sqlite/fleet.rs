@@ -1285,7 +1285,7 @@ impl SqliteStore {
     ) -> StoreResult<bool> {
         let node = b.node_id.map(|id| id.to_string());
         let mut tx = self.db.write().await?;
-        let metadata = sqlx::query("SELECT c.provider,c.config_version FROM fleet_credential_bindings b JOIN fleet_credentials c ON c.scope_id=b.scope_id AND c.id=b.credential_id WHERE b.scope_id=?1 AND b.credential_id=?2 AND b.harness=?3 AND b.node_key=?4")
+        let metadata = sqlx::query("SELECT c.provider,c.config_version FROM fleet_credential_bindings b JOIN fleet_credentials c ON c.scope_id=b.scope_id AND c.scope_id=?1 AND c.id=b.credential_id WHERE b.scope_id=?1 AND b.credential_id=?2 AND b.harness=?3 AND b.node_key=?4")
             .bind(self.db.scope()).bind(&b.credential_id).bind(&b.harness).bind(node.as_deref().unwrap_or("")).fetch_optional(&mut *tx).await?;
         let r = sqlx::query("DELETE FROM fleet_credential_bindings WHERE scope_id=?1 AND credential_id=?2 AND harness=?3 AND node_key=?4")
             .bind(self.db.scope()).bind(&b.credential_id).bind(&b.harness).bind(node.as_deref().unwrap_or("")).execute(&mut *tx).await?;
@@ -1308,7 +1308,7 @@ impl SqliteStore {
     ) -> StoreResult<Option<SealedFleetCredential>> {
         let mut tx = self.db.write().await?;
         let node = f.node.to_string();
-        let run = sqlx::query("SELECT r.harness FROM fleet_runs r JOIN fleet_nodes n ON n.scope_id=r.scope_id AND n.id=r.node_id WHERE r.scope_id=?1 AND r.id=?2 AND r.node_id=?3 AND r.lease_epoch=?4 AND r.status IN ('claimed','preparing','running') AND r.lease_expires_at>?5 AND n.status='active'")
+        let run = sqlx::query("SELECT r.harness FROM fleet_runs r JOIN fleet_nodes n ON n.scope_id=r.scope_id AND n.scope_id=?1 AND n.id=r.node_id WHERE r.scope_id=?1 AND r.id=?2 AND r.node_id=?3 AND r.lease_epoch=?4 AND r.status IN ('claimed','preparing','running') AND r.lease_expires_at>?5 AND n.status='active'")
             .bind(self.db.scope()).bind(f.run.to_string()).bind(&node).bind(f.epoch).bind(ts::enc(f.now)).fetch_optional(&mut *tx).await?;
         let Some(run) = run else {
             tx.rollback().await?;
@@ -1343,7 +1343,7 @@ impl SqliteStore {
             return Ok(Some(result));
         }
 
-        let Some(row) = sqlx::query("SELECT c.id,c.provider,c.config_version,c.config_json,c.sealed,c.key_id,b.harness,b.node_id FROM fleet_credential_bindings b JOIN fleet_credentials c ON c.scope_id=b.scope_id AND c.id=b.credential_id WHERE b.scope_id=?1 AND b.harness=?2 AND (b.node_id=?3 OR b.node_id IS NULL) AND c.status='active' AND (c.expires_at IS NULL OR c.expires_at>?4) ORDER BY CASE WHEN b.node_id=?3 THEN 0 ELSE 1 END, c.id ASC LIMIT 1")
+        let Some(row) = sqlx::query("SELECT c.id,c.provider,c.config_version,c.config_json,c.sealed,c.key_id,b.harness,b.node_id FROM fleet_credential_bindings b JOIN fleet_credentials c ON c.scope_id=b.scope_id AND c.scope_id=?1 AND c.id=b.credential_id WHERE b.scope_id=?1 AND b.harness=?2 AND (b.node_id=?3 OR b.node_id IS NULL) AND c.status='active' AND (c.expires_at IS NULL OR c.expires_at>?4) ORDER BY CASE WHEN b.node_id=?3 THEN 0 ELSE 1 END, c.id ASC LIMIT 1")
             .bind(self.db.scope()).bind(&harness).bind(&node).bind(ts::enc(f.now)).fetch_optional(&mut *tx).await?
         else {
             tx.rollback().await?;
