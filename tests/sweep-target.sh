@@ -58,5 +58,23 @@ else
   echo "FAIL in-use: $out"; fails=$((fails + 1))
 fi
 
+kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null || true; pid=
+
+# sweep-volume.sh: an idle (old) unpinned cargo-build/<hash> dir that a cargo process names
+# is kept; an idle one nobody uses is removed.
+vol="$work/vol"
+mkdir -p "$vol/cargo-build/busy/f" "$vol/cargo-build/idle/f"
+touch -t "$(ago 2880)" "$vol/cargo-build/busy/f" "$vol/cargo-build/busy" "$vol/cargo-build/idle/f" "$vol/cargo-build/idle"
+"$work/bin/cargo" "$(cd "$vol/cargo-build/busy" && pwd -P)" &
+pid=$!
+sleep 1
+out="$(AXLE_SWEEP_VOLUME="$vol" "$repo/scripts/sweep-volume.sh" --dry-run)"
+if grep -q '^skip .*/busy/: a cargo process is using it' <<<"$out" \
+  && ! grep -q 'would remove .*/busy' <<<"$out" && grep -q 'would remove .*/idle' <<<"$out"; then
+  echo "ok   sweep-volume keeps an in-use cache dir"
+else
+  echo "FAIL sweep-volume in-use: $out"; fails=$((fails + 1))
+fi
+
 if [ "$fails" != 0 ]; then echo "$fails failed"; exit 1; fi
 echo "all sweep-target checks passed"

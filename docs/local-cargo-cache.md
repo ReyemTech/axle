@@ -44,7 +44,9 @@ on a throwaway fixture.
 A machine that keeps Cargo build dirs on an external volume (`/Volumes/ReyemTech/cargo-build/slotN`
 and friends) can run `scripts/sweep-volume.sh` hourly instead. It sweeps every slot with
 `sweep-target.sh` (units after 24 hours, 6 under 40 GB free), removes unpinned
-`cargo-build/<hash>` dirs and `tmp/axl-fake-bin-*` dirs idle for a day, and logs free space
+`cargo-build/<hash>` dirs and `tmp/axl-fake-bin-*` dirs idle for a day (skipping a
+`cargo-build/<hash>` dir a `cargo` or `rustc` process still names, checked with
+`sweep-target.sh --in-use DIR`), and logs free space
 before and after. `AXLE_SWEEP_VOLUME` picks the volume. Install or refresh it from a checkout
 with:
 

@@ -39,7 +39,10 @@ done
 # changed for a day.
 for d in "$vol"/cargo-build/*/; do
   case "$(basename "$d")" in slot*) continue ;; esac
-  [ -n "$(find "$d" -mmin -1440 -print -quit)" ] || remove "$d"
+  [ -n "$(find "$d" -mmin -1440 -print -quit)" ] && continue
+  # Cargo can use a cache without writing to it (reused artifacts, waiting on a lock).
+  if "$sweep" --in-use "$d"; then echo "skip $d: a cargo process is using it"; continue; fi
+  remove "$d"
 done
 # Test fake-bin leftovers. Other tmp/ entries may be scratch worktrees with uncommitted
 # work, so they are left alone.

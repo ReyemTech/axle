@@ -3,6 +3,7 @@
 #
 #   scripts/sweep-target.sh [--hours N] [--incremental-hours N] [--incremental-cap-gb N]
 #                          [--package NAME] [--dry-run] [--whole-dir-if-stale] TARGET_DIR...
+#   scripts/sweep-target.sh --in-use DIR   # exit 0 when a cargo/rustc process uses DIR
 #
 # A build unit is a hash directory under <target>/<profile>/build/<package>/ (cargo's
 # build-dir layout). Only units of --package (default axle-mcp, this crate) are swept: cargo
@@ -20,6 +21,7 @@ package=axle-mcp
 dry=0
 whole_dir_if_stale=0
 incr_hours=
+check=
 incr_cap_gb="${AXLE_SWEEP_INCREMENTAL_CAP_GB:-20}"
 targets=()
 while [ $# -gt 0 ]; do
@@ -28,13 +30,14 @@ while [ $# -gt 0 ]; do
     --incremental-hours) incr_hours="$2"; shift 2 ;;
     --incremental-cap-gb) incr_cap_gb="$2"; shift 2 ;;
     --package) package="$2"; shift 2 ;;
+    --in-use) check="$2"; shift 2 ;;
     --dry-run) dry=1; shift ;;
     --whole-dir-if-stale) whole_dir_if_stale=1; shift ;;
-    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
     *) targets+=("$1"); shift ;;
   esac
 done
-[ ${#targets[@]} -gt 0 ] || { echo "usage: $0 [--hours N] [--incremental-hours N] [--incremental-cap-gb N] [--dry-run] TARGET_DIR..." >&2; exit 2; }
+[ -n "$check" ] || [ ${#targets[@]} -gt 0 ] || { echo "usage: $0 [--hours N] [--incremental-hours N] [--incremental-cap-gb N] [--dry-run] TARGET_DIR..." >&2; exit 2; }
 mins=$((hours * 60))
 
 in_use() {
@@ -72,6 +75,8 @@ in_use() {
   done
   return 1
 }
+
+if [ -n "$check" ]; then in_use "$(cd "$check" && pwd -P)"; exit; fi
 
 free_gb() {
   # AXLE_SWEEP_FREE_GB overrides the measurement (tests).
