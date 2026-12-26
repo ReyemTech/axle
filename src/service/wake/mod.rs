@@ -40,7 +40,7 @@ use crate::store::{
 };
 use guards::{
     GuardError, PEER_WAKES_PER_PAIR_HOUR, PEER_WAKES_PER_SESSION_HOUR, SESSION_WAKES_PER_HOUR,
-    SESSION_WAKES_PER_MINUTE, TASK_WAKE_GAP,
+    SESSION_WAKES_PER_MINUTE, TASK_WAKE_GAP, UNANSWERED_WAKES,
 };
 
 fn wake_event(
@@ -120,6 +120,12 @@ pub const COALESCED: &str = "coalesced";
 /// The wake-log detail of a wake skipped because the owner's own session (or, for GitHub
 /// review replies, the PR author's account) caused the event it would report.
 pub const CAUSED_BY_OWNER: &str = "caused by the owner";
+/// The wake-log detail of a router skip: the session left `UNANSWERED_WAKES` task wakes
+/// unanswered this hour.
+const UNANSWERED: &str = "unanswered";
+/// The wake-log detail of a router skip: the session's reservation was refused because it
+/// holds a live claim on another task.
+const LIVE_CLAIM: &str = "live_claim";
 /// The window the peer-wake budgets count over.
 const PEER_WINDOW: Duration = Duration::HOUR;
 /// The triggers the peer-wake budgets count: a peer's task post and its direct message.
@@ -1141,7 +1147,7 @@ impl WakeService {
             .collect();
         // Each ranked candidate's headroom and how many the gate dropped, for the note.
         let mut ranked: Vec<(SessionId, Option<capacity::Headroom>)> = Vec::new();
-        let mut dropped = 0;
+        let mut dropped: Vec<SessionId> = Vec::new();
         if let Some(allow) = &opts.allow {
             candidates.sort_by_key(|(_, s)| allow.iter().position(|a| *a == s.id));
         } else if !candidates.is_empty() {
@@ -1156,19 +1162,22 @@ impl WakeService {
                     .zip(headroom)
                     .map(|(item, headroom)| capacity::Candidate { item, headroom })
                     .collect();
-                let before = all.len();
+                let before: Vec<SessionId> = all.iter().map(|c| c.item.1.id).collect();
                 let mut kept = capacity::gate(all, limit, trigger);
                 capacity::rank(&mut kept);
                 ranked = kept.iter().map(|c| (c.item.1.id, c.headroom)).collect();
-                dropped = before - kept.len();
+                dropped = before
+                    .into_iter()
+                    .filter(|id| !ranked.iter().any(|(k, _)| k == id))
+                    .collect();
                 candidates = kept.into_iter().map(|c| c.item).collect();
             }
         }
-        if dropped > 0 {
+        for session in &dropped {
             self.log(Attempt {
                 trigger,
                 task: Some(task.id),
-                session: None,
+                session: Some(*session),
                 from: requester,
                 outcome: WakeOutcome::Skipped,
                 detail: Some("subscription_limit".into()),
@@ -1207,6 +1216,19 @@ impl WakeService {
         };
         for (agent, session) in candidates {
             let c = caps.get(&session.id);
+            if !human_trigger(trigger) && c.is_some_and(|c| c.unanswered >= UNANSWERED_WAKES) {
+                self.log(Attempt {
+                    trigger,
+                    task: Some(task.id),
+                    session: Some(session.id),
+                    from: requester,
+                    outcome: WakeOutcome::Skipped,
+                    detail: Some(UNANSWERED.into()),
+                    at: now,
+                })
+                .await?;
+                continue;
+            }
             if autonomy_origin {
                 let cap_reason = cap_hold_of(c, true, trigger);
                 let (decision_now, wake_paused, autonomy_off, quiet, delegations) =
@@ -1255,7 +1277,7 @@ impl WakeService {
                             session: Some(session.id),
                             from: requester,
                             outcome: WakeOutcome::Skipped,
-                            detail: Some("session_cap".into()),
+                            detail: Some(reason.into()),
                             at: *decision_now,
                         })
                         .await?;
@@ -1274,7 +1296,7 @@ impl WakeService {
                 }
             } else {
                 let reason = if !human_trigger(trigger) {
-                    cap_hold_of(c, true, trigger).map(|_| "session_cap")
+                    cap_hold_of(c, true, trigger)
                 } else {
                     None
                 }
@@ -1302,6 +1324,20 @@ impl WakeService {
                 ..self.reservation(session.id, Some(task.id), now, true)
             };
             if !self.store.reserve_session(&reservation).await? {
+                // Only the live-claim refusal is logged; the rest are races (busy, reserved
+                // or the task taken meanwhile) the next tick settles.
+                if self.holds_live_claim(&agent, session.id, task, now).await? {
+                    self.log(Attempt {
+                        trigger,
+                        task: Some(task.id),
+                        session: Some(session.id),
+                        from: requester,
+                        outcome: WakeOutcome::Skipped,
+                        detail: Some(LIVE_CLAIM.into()),
+                        at: now,
+                    })
+                    .await?;
+                }
                 continue;
             }
             self.log(Attempt {
@@ -1329,7 +1365,7 @@ impl WakeService {
                 .find(|(id, _)| *id == session.id)
                 .and_then(|p| {
                     let readings: Vec<_> = ranked.iter().map(|(_, h)| *h).collect();
-                    capacity::pick_reason(p.1, &agent.harness, &readings, dropped)
+                    capacity::pick_reason(p.1, &agent.harness, &readings, dropped.len())
                 });
             let why: Vec<&str> = opts
                 .reason
@@ -4130,6 +4166,42 @@ impl WakeService {
 
     /// The wake-cap counts of each of `sessions` (about `task`), in one read: see
     /// [`Self::cap_hold`] and [`Self::gave_up`].
+    /// Whether `session` holds a live `planning` or `claimed` lease other than on `task`'s
+    /// parent or the parent's parent: the lease `reserve_session` refuses a new job for.
+    async fn holds_live_claim(
+        &self,
+        agent: &crate::domain::Agent,
+        session: SessionId,
+        task: &Task,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let held = self
+            .store
+            .list_tasks(&TaskFilter {
+                owner: Some(agent.id),
+                ..TaskFilter::default()
+            })
+            .await?;
+        let live: Vec<TaskId> = held
+            .iter()
+            .filter(|t| {
+                t.owner_session_id == Some(session)
+                    && matches!(t.status, TaskStatus::Planning | TaskStatus::Claimed)
+                    && t.lease_expires_at.is_some_and(|l| l > now)
+                    && Some(t.id) != task.parent_id
+            })
+            .map(|t| t.id)
+            .collect();
+        if live.is_empty() {
+            return Ok(false);
+        }
+        let grandparent = match task.parent_id {
+            Some(p) => self.store.get_task(p).await?.and_then(|p| p.parent_id),
+            None => None,
+        };
+        Ok(live.iter().any(|t| Some(*t) != grandparent))
+    }
+
     pub(super) async fn caps_of(
         &self,
         sessions: &[SessionId],

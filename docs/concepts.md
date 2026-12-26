@@ -463,7 +463,17 @@ are never skipped; they go after those with a reading. A wake the human caused (
 an approved request) only ranks by headroom and skips nobody. When headroom decided the
 pick, the `routed` event's note says so: "Picked: most headroom (Claude 34% used)" or
 "Picked: only session under the limit". A session whose wake failed, was held or was refused is not
-tried again for that task for an hour; after that it is tried again like any other.
+tried again for that task for an hour; after that it is tried again like any other. A session
+that left 3 task wakes unanswered within the hour (no turn started and no claim since them) is
+not picked for routed work until it answers one or the hour passes; a human-caused wake still
+reaches it.
+
+Each session the router passes over is logged `skipped` in the wake log (`axl wake explain`) with
+why: `subscription_limit` (its account is at the limit), `unanswered` (the 3 unanswered wakes
+above), `task_gave_up` (a failed, held or refused wake about this task within the hour),
+`live_claim` (it holds a live claim on another task), or the cap that held it, such as
+"session cap: 1 wake per minute", "session cap: 30 wakes per hour" or "task gap: 1 wake per
+task per 5 minutes".
 
 **Quiet hours** (the `work.quiet_hours` setting, per project, in the server's local time) hold
 every wake for that project: routed work is queued and placed when the hours end, and the
