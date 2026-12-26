@@ -696,6 +696,12 @@ pub async fn seed_agent_sources(raw: &RawDb) {
 pub async fn seed_fleet(raw: &RawDb) {
     let node = "01900000-0000-7000-8000-000000002001";
     let run = "01900000-0000-7000-8000-000000002002";
+    let credential = "seed-fleet-credential";
+    let blob = if raw.is_sqlite() {
+        "X'0102'"
+    } else {
+        "'\\x0102'::bytea"
+    };
     raw.execute(&format!(
         "INSERT INTO fleet_nodes (id, name, token_id, created_at) \
          VALUES ('{node}', 'macmini', '{TK1}', {})",
@@ -727,6 +733,34 @@ pub async fn seed_fleet(raw: &RawDb) {
          VALUES ('01900000-0000-7000-8000-000000002004', '{run}', 'sealed', 'k1', {}, {})",
         ts(50),
         ts(41)
+    ))
+    .await;
+    raw.execute(&format!(
+        "INSERT INTO fleet_credentials (id, provider, config_version, config_json, status, \
+         sealed, key_id, created_at) VALUES ('{credential}', 'anthropic', 1, '{{}}', 'active', \
+         {blob}, 'seed-key', {})",
+        ts(42)
+    ))
+    .await;
+    raw.execute(&format!(
+        "INSERT INTO fleet_credential_bindings (credential_id, harness, node_id) \
+         VALUES ('{credential}', 'claude-code', '{node}')"
+    ))
+    .await;
+    raw.execute(&format!(
+        "INSERT INTO fleet_credential_fetches (run_id, node_id, lease_epoch, credential_id, \
+         provider, config_version, config_json, sealed, key_id, harness, binding_node_id, \
+         fetched_at) VALUES ('{run}', '{node}', 1, '{credential}', 'anthropic', 1, '{{}}', \
+         {blob}, 'seed-key', 'claude-code', '{node}', {})",
+        ts(43)
+    ))
+    .await;
+    raw.execute(&format!(
+        "INSERT INTO fleet_credential_audit (id, action, actor, credential_id, provider, \
+         config_version, harness, node_id, at) VALUES \
+         ('01900000-0000-7000-8000-000000002005', 'create', 'human', '{credential}', \
+          'anthropic', 1, NULL, NULL, {})",
+        ts(42)
     ))
     .await;
 }

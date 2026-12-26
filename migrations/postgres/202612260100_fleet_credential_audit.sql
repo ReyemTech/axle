@@ -19,6 +19,10 @@ CREATE POLICY axl_scope ON fleet_credential_audit USING (scope_id = axl_current_
 CREATE FUNCTION reject_fleet_credential_audit_mutation() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
+    IF TG_OP = 'DELETE'
+       AND current_setting('axl.purge_scope', true) = OLD.scope_id::text THEN
+        RETURN OLD;
+    END IF;
     RAISE EXCEPTION 'fleet credential audit is append-only' USING ERRCODE = '42501';
     RETURN NULL;
 END;
