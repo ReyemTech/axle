@@ -2730,8 +2730,9 @@ pub trait Store: Send + Sync {
 
     /// Queues `w.key`, deduped on the key. A new key inserts a queued row. An existing queued
     /// row: a `Nudge` sets `not_before = min(old, new)` and `reason = nudge`; a `Reconcile`
-    /// changes nothing. An existing leased row: sets `requeue = true` (a nudge also lowers
-    /// `not_before`). Returns the row.
+    /// changes nothing. An existing leased row: sets `requeue = true`, and `not_before` to the
+    /// first request's since the claim (a later nudge lowers it): the finish requeues it then.
+    /// Returns the row.
     async fn enqueue_engine_work(&self, w: &NewEngineWork<'_>) -> StoreResult<EngineWork>;
     /// One guarded statement: leases the row with the smallest `not_before` that is queued
     /// with `not_before <= now`, or leased with `lease_until < now`. Sets a new lease token and

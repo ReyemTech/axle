@@ -206,7 +206,10 @@ and wake the owner, as before. When the owner is not there to act, the fix can g
 agent: on each observation of a **handoff-ready** PR whose owner session has been busy (since
 its turn started), quiet (no turn reports and no tool call) or offline (no heartbeat) for
 [`work.followup_owner_grace`](configuration.md#pr-follow-ups) (5 minutes by default), Axle
-opens a subtask of the task for each fix it needs:
+opens a subtask of the task for each fix it needs. A live owner that is not idle also counts
+as away once the fix's note (the review or CI note) is that old, however many new turns it
+started since, unless it pushed to the PR after the note. A fix held only by the grace is read
+again when the grace ends, so its subtask opens then even if nothing else happens on the PR:
 
 | The PR | Subtask |
 |---|---|
@@ -239,8 +242,8 @@ cancels them when it closes unmerged; a round still open on a merged or closed P
 subtask was being created as the PR ended) is settled the same way at the next reconcile. A subtask someone closes by hand stays closed, and no
 new one opens until the PR is clean for that kind and the problem comes back. A restack is
 remembered from its note: when the owner is still within the grace then, its subtask is
-created by a later observation once the grace has passed, unless the PR was restacked
-meanwhile.
+created by a later observation once the grace has passed (the PR is read again when it
+ends), unless the PR was restacked meanwhile.
 
 #### Follow-ups on a fleet run's task
 

@@ -485,7 +485,9 @@ shortened title), never the task's body.
 table below that wakes "the owner session") is not dropped when that session is busy:
 mid-turn, idle for under 5 seconds, or already reserved for another wake. Axle records it as
 pending, one per session and task (a later trigger replaces the earlier one), logs it
-`deferred` ("busy"), and the task's history shows **wake deferred** once. When the session
+`deferred` ("busy"), and the task's history shows **wake deferred** once. A review, CI or
+conflict wake about the owner's own PR shows **wake deferred** each time, with why, even when
+it joins a wake already pending. When the session
 reports `idle` again, Axle sends **one** wake as soon as the 5-second settle has passed (else
 at the next tick, every 15 seconds). Only the session's own turn counts: its Stop reports it
 idle even while background subagents are still running, and a subagent's tool calls never
@@ -506,7 +508,8 @@ GitHub wake never replaces another kind, and failing CI or a conflict never repl
 feedback, so a wake is dropped only when none of its reasons holds any more. A session
 that cannot be woken at all (no wake channel, never reported its turn, or no heartbeat) gets
 nothing pending: the wake is logged `skipped` with why (for example "session offline" or
-"session has no wake channel").
+"session has no wake channel"). A skipped review, CI or conflict wake also shows
+**wake failed** in the task's history, with why.
 
 **A lost turn end does not block wakes forever.** A live session whose turn has read busy
 for longer than twice its project's `work.stall_minutes` (an hour by default) with no tool

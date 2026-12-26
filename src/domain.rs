@@ -1712,11 +1712,13 @@ pub enum TaskEventKind {
     /// The session's bridge reported that it delivered the wake prompt, or (payload
     /// `deferred: true`) Axle sent a wake it had deferred while the session was busy.
     WakeSent,
-    /// The holder's session was busy, so a wake about this task waits until it goes idle
-    /// (the note says why).
+    /// The holder's session was busy (or over a cap), so a wake about this task waits until
+    /// it can be sent (the note says why). Also written when a review, CI or conflict wake
+    /// joins a wake already waiting.
     WakeDeferred,
     /// The wake could not be delivered (failed, held or refused); that session is not tried
-    /// again for this task.
+    /// again for this task. Also written, with the reason, when a review, CI or conflict
+    /// wake of the owner was skipped (offline, no wake channel, paused, quiet hours).
     WakeFailed,
     /// The human acknowledged a done task. Only ever published as a live event; it is
     /// never written to a task's history.

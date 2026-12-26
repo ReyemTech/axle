@@ -1829,3 +1829,126 @@ store_matrix!(
         assert_eq!(env.wakes(owner.session.id).len(), 1);
     }
 );
+
+/// The newest history event of `kind` on `task`: its note and payload trigger.
+async fn newest_wake_event(
+    env: &Env,
+    task: TaskId,
+    kind: TaskEventKind,
+) -> Option<(Option<String>, Option<String>)> {
+    env.store
+        .task_events(task)
+        .await
+        .unwrap()
+        .into_iter()
+        .rfind(|e| e.kind == kind)
+        .map(|e| {
+            let trigger = e
+                .payload
+                .as_ref()
+                .and_then(|p| p["trigger"].as_str().map(String::from));
+            (e.note, trigger)
+        })
+}
+
+store_matrix!(
+    a_review_wake_folded_into_a_pending_ci_wake_is_recorded,
+    |store: Arc<dyn Store>| async move {
+        use axle::domain::CiState;
+        let env = Env::new(store);
+        let owner = env.session_of(PA, "a").await;
+        let task = env.task(PA, "fix the review", false).await;
+        env.claim(&owner, task.id).await;
+        open_pr(&env, &owner, task.id, 7, "clean", CiState::Failing).await;
+        let t = env.store.get_task(task.id).await.unwrap().unwrap();
+        env.busy(&owner).await;
+        // CI fails while the owner is busy: deferred, a new row.
+        env.wake
+            .wake_owner(&t, WakeTrigger::CiFailing, None)
+            .await
+            .unwrap();
+        assert_eq!(env.history(task.id, TaskEventKind::WakeDeferred).await, 1);
+        // Review findings follow: the wake joins the row already pending, and the history
+        // still says so, with why and what for.
+        env.wake
+            .wake_owner(&t, WakeTrigger::ReviewActivity, None)
+            .await
+            .unwrap();
+        assert_eq!(env.pending(&owner).await.len(), 1);
+        assert_eq!(env.history(task.id, TaskEventKind::WakeDeferred).await, 2);
+        assert_eq!(
+            newest_wake_event(&env, task.id, TaskEventKind::WakeDeferred).await,
+            Some((Some("busy".into()), Some("review_activity".into())))
+        );
+    }
+);
+
+store_matrix!(
+    a_skipped_owner_review_wake_records_wake_failed,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let owner = env.session_of(PA, "a").await;
+        let task = env.task(PA, "fix the review", false).await;
+        env.claim(&owner, task.id).await;
+        let t = env.store.get_task(task.id).await.unwrap().unwrap();
+        // The session never set up a wake channel: the wake cannot be sent.
+        env.wake
+            .wake_owner(&t, WakeTrigger::ReviewActivity, None)
+            .await
+            .unwrap();
+        assert!(env.pending(&owner).await.is_empty());
+        assert_eq!(
+            newest_wake_event(&env, task.id, TaskEventKind::WakeFailed).await,
+            Some((
+                Some("session has no wake channel".into()),
+                Some("review_activity".into())
+            ))
+        );
+        // A wake the owner owes no fix for leaves no history.
+        env.wake
+            .wake_owner(&t, WakeTrigger::PeerPost, None)
+            .await
+            .unwrap();
+        assert_eq!(env.history(task.id, TaskEventKind::WakeFailed).await, 1);
+    }
+);
+
+store_matrix!(
+    a_paused_owner_review_wake_is_deferred_with_why,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let owner = env.session_of(PA, "a").await;
+        let task = env.task(PA, "fix the review", false).await;
+        env.claim(&owner, task.id).await;
+        env.idle(&owner).await;
+        let t = env.store.get_task(task.id).await.unwrap().unwrap();
+        env.store
+            .put_server_settings(
+                &axle::domain::ServerSettings {
+                    wake_paused: true,
+                    headless_paused: false,
+                },
+                env.now(),
+            )
+            .await
+            .unwrap();
+        env.wake
+            .wake_owner(&t, WakeTrigger::CiFailing, None)
+            .await
+            .unwrap();
+        env.wake
+            .wake_owner(&t, WakeTrigger::ReviewActivity, None)
+            .await
+            .unwrap();
+        // Paused wake-ups hold the wake in the queue: each one is in the history.
+        assert_eq!(env.pending(&owner).await.len(), 1);
+        assert_eq!(env.history(task.id, TaskEventKind::WakeDeferred).await, 2);
+        assert_eq!(
+            newest_wake_event(&env, task.id, TaskEventKind::WakeDeferred).await,
+            Some((
+                Some("wake-ups paused".into()),
+                Some("review_activity".into())
+            ))
+        );
+    }
+);

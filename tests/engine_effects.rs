@@ -338,6 +338,51 @@ store_matrix!(
     }
 );
 
+store_matrix!(engine_effect_findings_note_wakes_the_owner, |store: Arc<
+    dyn Store,
+>| async move {
+    let f = fx_with(store, false, true, true).await;
+    let (t, pr) = (f.task().await, f.pr().await);
+    f.store
+        .report_turn(
+            f.owner.session.id,
+            Some(TurnState::Idle),
+            Some(WakeChannel::CodexAppServer),
+            f.clock.now() - Duration::seconds(6),
+        )
+        .await
+        .unwrap();
+    f.store
+        .touch_heartbeat(f.owner.session.id, f.clock.now())
+        .await
+        .unwrap();
+    let items = vec![Feedback {
+        who: "bob".into(),
+        place: Some("src/a.rs:3".into()),
+        body: Some("rename this".into()),
+        re_raised: false,
+    }];
+    f.delivery
+        .engine_findings_note(&t, &pr, &items, None)
+        .await
+        .unwrap();
+    let wakes = f
+        .store
+        .count_wake_attempts(&AttemptQuery {
+            kind: WakeKind::Wake,
+            outcome: WakeOutcome::Sent,
+            session: Some(f.owner.session.id),
+            task: Some(f.task),
+            from_agent: None,
+            triggers: Some(vec![WakeTrigger::ReviewActivity]),
+            since: T0,
+            per_prompt: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(wakes, 1, "the findings note wakes the task owner");
+});
+
 store_matrix!(
     engine_effect_review_wanted_names_the_ignored_request,
     |store: Arc<dyn Store>| async move {
