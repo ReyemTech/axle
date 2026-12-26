@@ -4060,3 +4060,51 @@ async fn config_changes_and_refused_files_are_cards() {
         "{empty:?}"
     );
 }
+
+#[tokio::test]
+async fn an_unapproved_installed_commit_card_is_marked_resolved() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let id = uuid::Uuid::now_v7();
+    app.state
+        .store
+        .create_pending_change(&PendingChangeWrite {
+            id,
+            kind: "plugin_commit".into(),
+            subject: "acme/market: tool@market on mac/claude-code @ abc1234".into(),
+            from_value: None,
+            to_value: Some(
+                serde_json::json!({"repo": "acme/market", "plugin": "tool@market",
+                "host": "mac", "harness": "claude-code", "installed_commit": "abc1234",
+                "approved_commit": "0123456789012345678901234567890123456789"}),
+            ),
+            snapshot_id: None,
+            created_at: app.clock.now(),
+        })
+        .await
+        .unwrap();
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    let card = ".need-card[data-need=plugin-commit]";
+    assert_eq!(
+        select_texts(&page, &format!("{card} .card-title")),
+        ["acme/market: tool@market on mac/claude-code @ abc1234"]
+    );
+    assert!(page.body.contains("Installed commit not approved"));
+    assert!(
+        page.body
+            .contains("is installed at abc1234; the owner approved")
+    );
+    assert!(page.body.contains("Mark resolved"));
+    let csrf = csrf_of(&page);
+    let done = app
+        .post_form(
+            &format!("/ui/sources/pending/{id}/reject"),
+            Some(&cookie),
+            &form(&csrf, &[("back", "/ui/needs")]),
+        )
+        .await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert!(select_texts(&page, &format!("{card} .card-title")).is_empty());
+}

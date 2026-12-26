@@ -38,10 +38,21 @@ pub fn compose(e: &Effective) -> Context {
     }
 }
 
-/// [`compose`], ended with the session's skill list (`service::skills::section`) in what
-/// is left of [`MAX_COMPOSED`]; the rev covers both.
-pub fn compose_with(e: &Effective, skills: &crate::service::skills::SessionSkills) -> Context {
-    let base = compose(e).instructions;
+/// [`compose`], then the plugin questions (`service::plugin_asks::section`) when they fit,
+/// ended with the session's skill list (`service::skills::section`) in what is left of
+/// [`MAX_COMPOSED`]; the rev covers all of it.
+pub fn compose_with(
+    e: &Effective,
+    skills: &crate::service::skills::SessionSkills,
+    asks: Option<&str>,
+) -> Context {
+    let mut base = compose(e).instructions;
+    if let Some(asks) = asks.filter(|a| base.len() + 2 + a.len() <= MAX_COMPOSED) {
+        if !base.is_empty() {
+            base.push_str("\n\n");
+        }
+        base.push_str(asks);
+    }
     let sep = if base.is_empty() { 0 } else { 2 };
     let room = MAX_COMPOSED.saturating_sub(base.len() + sep);
     let instructions = match crate::service::skills::section(skills, room) {

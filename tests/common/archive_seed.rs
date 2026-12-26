@@ -682,6 +682,13 @@ pub async fn seed_agent_sources(raw: &RawDb) {
         ts(46)
     ))
     .await;
+    raw.execute(&format!(
+        "INSERT INTO plugin_answers (id, host, harness, project_id, repo, plugin, answer, \
+         approved_commit, answered_at) VALUES ('01900000-0000-7000-8000-000000002603', \
+         'macmini', 'claude-code', NULL, 'acme/skills', 'skills', 'never', 'abc', {})",
+        ts(46)
+    ))
+    .await;
 }
 
 /// A fleet node with token `TK1` and an ended run of task `K1` on it, bound to session

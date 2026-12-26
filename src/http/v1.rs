@@ -1118,7 +1118,17 @@ async fn session_context(
         .session_skills(r.project.as_ref())
         .await
         .map_err(ApiError::internal)?;
-    let c = context::compose_with(&effective, &skills);
+    let asks = crate::service::plugin_asks::for_session(
+        &*state.store,
+        &r.agent.host,
+        &r.agent.harness,
+        r.project.as_ref(),
+        state.clock.now(),
+    )
+    .await
+    .map_err(ApiError::internal)?;
+    let section = crate::service::plugin_asks::section(&asks);
+    let c = context::compose_with(&effective, &skills, section.as_deref());
     context::record(&*state.store, &r.session, &c)
         .await
         .map_err(ApiError::internal)?;

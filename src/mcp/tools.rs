@@ -96,6 +96,25 @@ pub struct SkillGetParams {
     pub file: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum PluginAnswerKind {
+    /// The user said yes and the command ran.
+    Installed,
+    /// Not now: asked again after 7 days or at the next approved commit.
+    Later,
+    /// Never asked again on this machine (or, for a project question, in this project).
+    Never,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PluginAnswerParams {
+    /// The question's `id` (`<plugin>@<owner/repo>`), as `whoami`'s `plugin_asks` lists it.
+    pub id: String,
+    /// The user's answer.
+    pub answer: PluginAnswerKind,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct AgentListParams {
     /// Only agents whose home project this is (key, e.g. `github.com/acme/platform-infra`, or
@@ -708,6 +727,30 @@ impl AxleMcp {
     ) -> CallToolResult {
         let me = me!(self, parts);
         render(self.skill_get_impl(&me, p).await)
+    }
+
+    #[tool(
+        description = described!(
+            "Record the user's answer to a plugin question by its `id` (`whoami`'s \
+             `plugin_asks`, also in the SessionStart text): `installed` after the install command ran, `later` for \
+             Not now (asked again after 7 days or at a newly approved commit), `never`. A \
+             question for all projects is answered for this machine and harness; a project \
+             question for this project only."
+        ),
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn plugin_answer(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<PluginAnswerParams>,
+    ) -> CallToolResult {
+        let me = me!(self, parts);
+        render(self.plugin_answer_impl(&me, p).await)
     }
 
     #[tool(
@@ -1446,9 +1489,19 @@ impl AxleMcp {
             // The harness lists these itself (`skills/list`); only the rest stay here.
             skills.skills.retain(|x| super::skills::skill(x).is_none());
         }
-        let context = crate::service::context::compose_with(&effective, &skills);
-        crate::service::context::record(&*self.state.store, &me.session, &context).await?;
         let now = self.state.clock.now();
+        let asks = crate::service::plugin_asks::for_session(
+            &*self.state.store,
+            &me.agent.host,
+            &me.agent.harness,
+            me.project.as_ref(),
+            now,
+        )
+        .await?;
+        let section = crate::service::plugin_asks::section(&asks);
+        let context =
+            crate::service::context::compose_with(&effective, &skills, section.as_deref());
+        crate::service::context::record(&*self.state.store, &me.session, &context).await?;
         let review_local = crate::service::review_local::review_local(
             &*self.state.store,
             &effective,
@@ -1478,6 +1531,9 @@ impl AxleMcp {
             // The skills this session is served (docs/mcp-tools.md, `skill_get`); each
             // description is its source repository's words, framed.
             "skills": crate::service::skills::to_json(&skills),
+            // Expected plugins missing on this machine (docs/sources.md): ask the user each
+            // question, run `command` on the first option, then call plugin_answer.
+            "plugin_asks": asks,
             "review_local": review_local,
             // Guardrails (docs/guardrails.md): what to run before pushing, and what
             // task_complete does without a passing result.
@@ -1522,6 +1578,58 @@ impl AxleMcp {
             "file": file,
             "text": crate::service::skills::framed_text(x, text),
             "files": x.skill.files.keys().collect::<Vec<_>>(),
+        }))
+    }
+
+    async fn plugin_answer_impl(&self, me: &Resolved, p: PluginAnswerParams) -> ToolResult {
+        use crate::service::plugin_asks;
+        let now = self.state.clock.now();
+        let asks = plugin_asks::for_session(
+            &*self.state.store,
+            &me.agent.host,
+            &me.agent.harness,
+            me.project.as_ref(),
+            now,
+        )
+        .await?;
+        let id = p.id.trim();
+        let Some(ask) = asks.asks.into_iter().find(|a| a.id == id) else {
+            // The id is not echoed: it may be text from outside Axle.
+            return Err(ToolError::invalid(
+                "no plugin question with that id is open for this session: whoami's \
+                 `plugin_asks` lists them",
+            ));
+        };
+        let answer = match p.answer {
+            PluginAnswerKind::Installed => "installed",
+            PluginAnswerKind::Later => "later",
+            PluginAnswerKind::Never => "never",
+        };
+        let project_id = match ask.scope {
+            "project" => me.project.as_ref().map(|p| p.id.as_uuid()),
+            _ => None,
+        };
+        self.state
+            .store
+            .put_plugin_answer(&crate::store::PluginAnswer {
+                host: me.agent.host.clone(),
+                harness: me.agent.harness.clone(),
+                project_id,
+                repo: ask.repo.clone(),
+                plugin: ask.plugin.clone(),
+                answer: answer.into(),
+                approved_commit: ask.commit.clone(),
+                answered_at: now,
+            })
+            .await?;
+        Ok(json!({
+            "id": ask.id,
+            "plugin": ask.plugin,
+            "repo": ask.repo,
+            "answer": answer,
+            "scope": ask.scope,
+            "asked_again_after": (answer != "never")
+                .then(|| timestamp(now + plugin_asks::ASK_AGAIN)),
         }))
     }
 

@@ -693,6 +693,12 @@ pub const TABLES: &[TableSpec] = &[
         ),
     },
     TableSpec {
+        name: "plugin_answers",
+        decision: Decision::Skipped(
+            "plugin answers are each machine's own; a lost one only asks the question again",
+        ),
+    },
+    TableSpec {
         name: "review_jobs",
         decision: Decision::Skipped(
             "queued and leased local reviews; the poller queues a job again for any head \

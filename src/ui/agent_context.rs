@@ -206,7 +206,7 @@ pub async fn page(
     let owner = layer(false);
     let project_text = layer(true);
     let served = state.session_skills(project.as_ref()).await?;
-    let composed = context::compose_with(&effective, &served).instructions;
+    let composed = context::compose_with(&effective, &served, None).instructions;
     let locks = skills::workspace_locks(&*state.store).await?;
     let disables = match &project {
         Some(p) => state.store.source_disables(p.id.as_uuid()).await?,

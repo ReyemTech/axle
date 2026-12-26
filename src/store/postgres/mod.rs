@@ -3452,6 +3452,16 @@ impl Store for PostgresStore {
     async fn list_plugin_installs(&self) -> StoreResult<Vec<crate::store::PluginInstall>> {
         PostgresStore::list_plugin_installs(self).await
     }
+    async fn put_plugin_answer(&self, answer: &crate::store::PluginAnswer) -> StoreResult<()> {
+        PostgresStore::put_plugin_answer(self, answer).await
+    }
+    async fn plugin_answers(
+        &self,
+        host: &str,
+        harness: &str,
+    ) -> StoreResult<Vec<crate::store::PluginAnswer>> {
+        PostgresStore::plugin_answers(self, host, harness).await
+    }
     async fn put_extension_approval(&self, x: &ExtensionApprovalWrite) -> StoreResult<()> {
         PostgresStore::put_extension_approval(self, x).await
     }

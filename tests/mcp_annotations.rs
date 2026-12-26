@@ -16,6 +16,9 @@ const EXPECTED: &[(&str, Hints)] = &[
     ("whoami", (true, false, true, false)),
     ("settings_get", (true, false, true, false)),
     ("skill_get", (true, false, true, false)),
+    // Replaces the machine's earlier answer about the same plugin; the same answer again
+    // changes nothing but its time.
+    ("plugin_answer", (false, false, true, false)),
     ("project_list", (true, false, true, false)),
     ("agent_list", (true, false, true, false)),
     ("send_message", (false, false, false, false)),
