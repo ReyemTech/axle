@@ -720,10 +720,9 @@ pub(super) async fn bind_fleet_credential(
     State(state): State<AppState>,
     Form(form): Form<FleetBindingForm>,
 ) -> UiResult<Response> {
-    let (credential_id, harness) = form
-        .binding
-        .split_once('|')
-        .ok_or_else(|| UiError::BadRequest("Choose a supported credential binding."))?;
+    let (credential_id, harness) = form.binding.split_once('|').ok_or(UiError::BadRequest(
+        "Choose a supported credential binding.",
+    ))?;
     let node_id = form
         .node_id
         .as_deref()
