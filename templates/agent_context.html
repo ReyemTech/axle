@@ -77,7 +77,7 @@
     <tbody>
     {% for s in sources %}
       <tr>
-        <td>{{ s.repo }} {% call ui::chip_quiet("source-trust", s.trust) %}{% endcall %}</td>
+        <td>{{ s.repo }} {% call ui::chip_quiet("source-trust", s.trust) %}{% endcall %}{% if let Some(from) = s.from %}<br>{{ from }}{% endif %}</td>
         <td>{{ s.applies }}</td>
         <td><strong>{{ s.mode }}</strong>: {{ s.why }}</td>
         <td><code>{{ s.commit }}</code></td>
@@ -95,6 +95,7 @@
             {% if s.disabled %}<input type="hidden" name="state" value="on"><button type="submit">Turn on here</button>{% else %}<input type="hidden" name="state" value="off"><button type="submit"{% if s.locked %} disabled title="Locked by the workspace repo's axle.toml"{% endif %}>Turn off here</button>{% endif %}
           </form>
           {% endif %}{% endif %}
+          {% if s.from.is_some() %}Change it in its file{% else %}
           <form method="post" action="/ui/settings/context/sources/refresh">
             {% call ui::csrf(csrf) %}{% endcall %}
             <input type="hidden" name="scope" value="{{ scope }}">
@@ -113,6 +114,7 @@
             <input type="hidden" name="repo" value="{{ s.repo }}">
             <button type="submit">Remove</button>
           </form>
+          {% endif %}
         </td>
       </tr>
     {% endfor %}

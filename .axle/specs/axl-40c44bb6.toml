@@ -1,0 +1,9 @@
+# .axle/specs/axl-40c44bb6.toml: A personal UI source no longer hides a config-file source; Agent context lists file sources
+
+[[spec]]
+name = "personal-source-does-not-shadow-file-source"
+run = "cargo nextest run --no-tests=fail -E 'binary(store) & test(/^store_config_sources::a_personal_ui_source_does_not_shadow_a_file_source/)'"
+
+[[spec]]
+name = "agent-context-lists-file-sources"
+run = "cargo nextest run --no-tests=fail -E 'binary(ui) & test(/^settings::agent_context_lists_config_file_sources/)'"

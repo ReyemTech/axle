@@ -156,10 +156,14 @@ Every change to sources from a file waits on **Needs you** as a config change, e
 workspace repo that trusts merges: adding, removing or moving a source (a new `rev`, or a
 changed skills directory), and a disable. Until you approve, the approved list keeps serving.
 A changed `instructions.md` waits like any `agent.instructions` change (at once only when the
-binding trusts merges). A file source is pinned at its `rev`; a repo added with `axl sources` keeps its own
-subscription when a file names the same repo. Sources from files are served to sessions
-(`whoami`, `skill_get`); the Agent context page and `axl sources list` show only sources added
-there.
+binding trusts merges). A file source is pinned at its `rev`. A repo added with `axl sources` or
+on the Agent context page takes the place of a file's source for the same repo in a project
+when it applies to that project and is not personal (its audience is empty); an `install`
+one still takes its place, so the harness installs it and Axle does not serve the file's
+copy. A personal source, which is not served yet, leaves the file's source served. Sources
+from files are served to sessions (`whoami`, `skill_get`) and listed, read-only, on the Agent
+context page with the file they come from; `axl sources list` shows only sources added with
+the CLI or on the page.
 
 ## Sources from registries
 

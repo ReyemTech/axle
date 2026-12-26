@@ -71,6 +71,8 @@ struct SourceRow {
     switch: bool,
     disabled: bool,
     locked: bool,
+    /// For a config-file source, which file: it is changed there, not on this page.
+    from: Option<&'static str>,
 }
 
 struct SkillRow {
@@ -225,19 +227,45 @@ pub async fn page(
         })
         .collect();
     let official = crate::service::sources::official_repo(&*state.store).await;
-    let sources = state
-        .store
-        .list_sources()
-        .await?
-        .into_iter()
-        .map(|s| {
+    let stored = state.store.list_sources().await?;
+    let live = state.store.live_config_snapshots().await?;
+    let (from_files, file_disables) = skills::file_sources(&live, project.as_ref());
+    // A config-file source is read-only here, labelled with its file, and not served where
+    // a source added here takes its place (`skills::shadows`).
+    let files = from_files.into_iter().map(|s| {
+        let from = match s.origin.as_deref() {
+            Some(".axle/config.toml") => "From this project's .axle/config.toml",
+            _ => "From the workspace repo's axle.toml",
+        };
+        let shadowed = stored.iter().any(|x| {
+            x.repo.eq_ignore_ascii_case(&s.repo)
+                && !skills::official_pending(x)
+                && skills::shadows(x, project.as_ref())
+        });
+        (s, Some((from, shadowed)))
+    });
+    let sources = stored
+        .iter()
+        .cloned()
+        .map(|s| (s, None))
+        .chain(files)
+        .map(|(s, file)| {
             let servable = skills::servable(&s) && !skills::official_pending(&s);
             let layer = skills::layer(&s, project.as_ref());
             let disabled = disables
                 .iter()
+                .chain(
+                    file.is_some()
+                        .then_some(&file_disables)
+                        .into_iter()
+                        .flatten(),
+                )
                 .any(|d| d.kind == KIND_SOURCE && d.target == s.repo);
             let locked = skills::locked(&locks, &s.repo);
             let state = match () {
+                _ if file.is_some_and(|(_, shadowed)| shadowed) => {
+                    "Not served: the source added here takes its place"
+                }
                 _ if !servable => "Not served",
                 _ if project.is_some() && layer.is_none() => "Not for this project",
                 _ if project.is_none() && layer.is_none() => "Served to its projects",
@@ -265,18 +293,25 @@ pub async fn page(
                     "untrusted"
                 },
                 policy: s.policy.clone(),
-                updates: updates_line(&s),
+                updates: if file.is_some() {
+                    "Pinned at the commit its file names".into()
+                } else {
+                    updates_line(&s)
+                },
                 license: s.license.clone().unwrap_or_else(|| "Not reported".into()),
                 dropped: served
                     .dropped
                     .iter()
                     .filter(|d| d.source.eq_ignore_ascii_case(&s.repo))
+                    // A row of the same repo that is not served did not drop them.
+                    .filter(|_| servable && !file.is_some_and(|(_, shadowed)| shadowed))
                     .map(|d| format!("{}: {}", d.name, d.reason))
                     .collect(),
                 state,
-                switch: project.is_some() && servable && layer.is_some(),
+                switch: file.is_none() && project.is_some() && servable && layer.is_some(),
                 disabled,
                 locked,
+                from: file.map(|(from, _)| from),
                 repo: s.repo,
             }
         })

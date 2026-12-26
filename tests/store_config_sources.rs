@@ -388,3 +388,57 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(
+    a_personal_ui_source_does_not_shadow_a_file_source,
+    |store: Arc<dyn Store>| async move {
+        use axle::delivery::engine::github::GithubForge;
+        use axle::service::skills::{SkillCache, for_project};
+        use axle::service::sources::Skill;
+        let s = store.as_ref();
+        let site = project(s).await;
+        let repo = format!("version = 1\n[[sources]]\nrepo = \"a/b\"\nrev = \"{REV}\"\n");
+        push(s, Some(site.id), "r1", &repo, false, &Extras::default()).await;
+        approve_all(s).await;
+        let cache = Arc::new(SkillCache::default());
+        let skill = Skill {
+            name: "x".into(),
+            description: "x".into(),
+            body: "Body.".into(),
+            always: false,
+            path: "skills/x/SKILL.md".into(),
+            files: Default::default(),
+        };
+        cache.insert("a/b", "", REV, true, vec![skill]);
+        let id = uuid::Uuid::now_v7();
+        for (mode, audience, file_served) in [
+            ("serve", json!(["someone"]), true),
+            ("install", json!([]), false),
+        ] {
+            s.put_source(&axle::store::AgentSourceWrite {
+                id,
+                repo: "a/b".into(),
+                path: String::new(),
+                reference: "main".into(),
+                revision: REV.into(),
+                policy: "pin".into(),
+                mode: mode.into(),
+                applies_to: json!([site.key]),
+                audience,
+                live_commit: None,
+                seen_commit: Some(REV.into()),
+                origin: None,
+                now: NOW,
+            })
+            .await
+            .unwrap();
+            let forge = || -> Arc<GithubForge> { unreachable!("served from the cache") };
+            let served = for_project(s, &cache, forge, Some(&site)).await.unwrap();
+            assert_eq!(
+                served.skills.len(),
+                usize::from(file_served),
+                "{mode}: {served:?}"
+            );
+        }
+    }
+);
