@@ -219,6 +219,23 @@ high-importance note naming the host and path instead (a `stall_escalated` event
 something else happens on the task. Every write is guarded on the task's version, so several workers do each
 change once. On upgrade, tasks that are already stale reopen within about 10 minutes.
 
+<a id="fruitless-releases"></a>**Fruitless releases.** `work.fruitless_release_limit` (per
+project, 0 to 50, default 3; 0 turns it off) parks a task agents keep picking up and putting
+down. Before the wake queue routes a task, Axle counts its claim rounds that ended with no
+work, newest first: a `released` by an agent, a `force_released` or `released` by Axle (a
+stale holder or a fleet run, payload `by`), a `lease_expired_takeover`, and a task that
+arrives claimed or planning with its lease run out. The count stops at the first sign of
+work or of you: a PR linked or relinked, its files or declared paths, a plan submitted or
+approved, an `axl check`, a delivery stage, a block, a workspace set explicitly (not the
+automatic one), an edit, a link, a priority or requirements change, an unblock, a Start, an
+approved request, or a move to the backlog. A message you post in the task's thread after
+the oldest counted release starts the count again too. Your own **Force release** is
+neither. At the limit Axle moves the task to the [backlog](concepts.md#the-backlog) instead
+of routing it, unowned and unsanctioned (a `backlogged` event with payload
+`{"reason": "fruitless", "cycles", "last_note"}`), posts one system note in its thread for
+its creator, and shows it in Needs you as **Keeps being released**. **Start** routes it again
+with a fresh count. A task with a started subtask is never parked.
+
 **Review requests** (per project, all enforced): how Axle asks for each
 [review round](delivery.md#review-rounds-and-findings) after the first, and whose review answers.
 

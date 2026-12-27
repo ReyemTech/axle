@@ -2066,7 +2066,11 @@ impl TaskEvent {
                 && self
                     .payload
                     .as_ref()
-                    .is_some_and(|p| p.get("auto").is_some())))
+                    .is_some_and(|p| p.get("auto").is_some()))
+                || (self.kind == K::Backlogged
+                    && self.payload.as_ref().is_some_and(|p| {
+                        p.get("reason").and_then(|r| r.as_str()) == Some("fruitless")
+                    })))
     }
 }
 

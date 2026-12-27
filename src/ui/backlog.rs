@@ -51,6 +51,8 @@ pub struct BacklogRow {
     pub age: String,
     /// "Epic · 2 of 6 started" for a task with children.
     pub epic: Option<String>,
+    /// Axle parked it here: agents kept releasing it with no work.
+    pub parked_by_axle: bool,
     pub children: Vec<BacklogRow>,
     /// Plan this applies (in the backlog, no approved plan).
     pub can_plan: bool,
@@ -147,6 +149,9 @@ struct Loaded {
     started: HashMap<TaskId, Task>,
     children: HashMap<TaskId, Vec<Task>>,
     blockers: HashMap<TaskId, Vec<(TaskId, bool)>>,
+    /// Parked tasks Axle moved here because agents kept releasing them (their newest
+    /// `backlogged` event has the reason `fruitless`).
+    fruitless: HashSet<TaskId>,
 }
 
 async fn load_tasks(state: &AppState, project: Option<ProjectId>) -> UiResult<Loaded> {
@@ -234,12 +239,31 @@ async fn load_tasks(state: &AppState, project: Option<ProjectId>) -> UiResult<Lo
             .or_default()
             .push((b.id, parked_blocker.contains(&b.id)));
     }
+    let parked_ids: Vec<TaskId> = parked.iter().map(|t| t.id).collect();
+    let fruitless = if parked_ids.is_empty() {
+        HashSet::new()
+    } else {
+        store
+            .latest_task_events(&parked_ids, crate::domain::TaskEventKind::Backlogged)
+            .await?
+            .into_iter()
+            .filter(|e| {
+                e.payload
+                    .as_ref()
+                    .and_then(|p| p.get("reason"))
+                    .and_then(|r| r.as_str())
+                    == Some("fruitless")
+            })
+            .map(|e| e.task_id)
+            .collect()
+    };
     Ok(Loaded {
         parked,
         planning,
         started,
         children,
         blockers,
+        fruitless,
     })
 }
 
@@ -332,6 +356,7 @@ impl Builder<'_> {
             by: labels.actor_label(t.created_by).await?,
             age: ago(self.now, t.created_at),
             epic,
+            parked_by_axle: self.loaded.fruitless.contains(&t.id),
             children: Vec::new(),
             can_plan: parked && t.plan_state != PlanState::Approved,
             // Nothing starts under a task being planned only.

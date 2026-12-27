@@ -3149,6 +3149,8 @@ pub struct InboxSummaryItem {
     pub importance: Importance,
     /// The body on one line, at most `PREVIEW_CHARS` characters.
     pub preview: String,
+    /// For a task-thread message, the task's short id (`axl-xxxxxxxx`).
+    pub task: Option<String>,
 }
 
 /// The session's unacked messages, oldest first, for hooks to inject as short summaries.
@@ -3238,6 +3240,7 @@ async fn inbox_summary(
             project,
             importance: m.importance,
             preview: preview(&m.body),
+            task: m.task_id.map(crate::domain::short_id),
         });
     }
     Ok(Json(out))

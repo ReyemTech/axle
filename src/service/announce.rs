@@ -451,6 +451,10 @@ impl Notifier {
                         (NoticeWoke::Deferred, "queued: wake-ups are paused")
                     }
                     Ok(RouteOutcome::Quiet) => (NoticeWoke::Deferred, "queued: quiet hours"),
+                    Ok(RouteOutcome::Parked) => (
+                        NoticeWoke::None,
+                        "moved to the backlog: keeps being released",
+                    ),
                     Err(e) => {
                         eprintln!("axl: failed to route unblocked task {}: {e}", u.task.id);
                         (NoticeWoke::None, "routing failed")

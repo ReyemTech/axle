@@ -548,6 +548,9 @@ pub struct TaskUpdateParams {
     pub docs: Option<Vec<String>>,
     /// Set true to clear both host and harness pins so any eligible agent can claim the task.
     pub clear_eligibility: Option<bool>,
+    /// Set true to cancel a task you asked for and no longer need (the creating agent only;
+    /// pass nothing else with it). It stops for good: nobody can claim it.
+    pub cancel: Option<bool>,
     /// Revise the estimate (`XS`, `S`, `M`, `L` or `XL`; creator only, with
     /// `estimate_rationale`; open tasks only).
     pub size: Option<String>,
@@ -1194,7 +1197,9 @@ impl AxleMcp {
              its `priority` (low, normal or high; creator or holder); only the human sets or \
              clears urgent. Set `clear_eligibility` to `true` to remove the task's host and \
              harness pins. Revise its estimate with `size` and a required \
-             `estimate_rationale` (creator), or replace its `requirements` (creator or holder)."
+             `estimate_rationale` (creator), or replace its `requirements` (creator or holder). \
+             Set `cancel: true` to cancel a task you created and no longer need (creator only, \
+             alone)."
         ),
         annotations(
             read_only_hint = false,
@@ -2477,6 +2482,22 @@ impl AxleMcp {
     /// so rejected input leaves the task untouched. The status change (owner-guarded) runs
     /// before the edit. After a
     /// successful status change the caller holds the task, so the edit's guard passes.
+    /// `task_update { cancel: true }`: the creating agent cancels its own request
+    /// (`TaskService::cancel`).
+    async fn task_cancel(&self, me: &Resolved, id: TaskId) -> ToolResult {
+        let task = match self.state.tasks.cancel(Caller::Agent(me), id).await {
+            Ok(t) => t,
+            Err(crate::service::tasks::TaskError::NotOwner) => {
+                return Err(ToolError::invalid(
+                    "only the agent that created this task may cancel it; ask its creator or \
+                     the human",
+                ));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        self.summary(&mut self.labels(), &task).await
+    }
+
     async fn task_update_impl(&self, me: &Resolved, p: TaskUpdateParams) -> ToolResult {
         let id: TaskId = parse_id("task", &p.id)?;
         let add_projects = p.add_projects.unwrap_or_default();
@@ -2537,9 +2558,17 @@ impl AxleMcp {
             || p.priority.is_some()
             || p.docs.is_some()
             || p.clear_eligibility == Some(true);
+        if p.cancel == Some(true) {
+            if other_changes || !sizing.is_empty() {
+                return Err(ToolError::invalid(
+                    "`cancel` goes alone: pass only `id` and `cancel: true`",
+                ));
+            }
+            return self.task_cancel(me, id).await;
+        }
         if !other_changes && sizing.is_empty() {
             return Err(ToolError::invalid(
-                "nothing to update: pass `status`, `title`, `body`, `add_projects`, `related`, \
+                "nothing to update: pass `cancel`, `status`, `title`, `body`, `add_projects`, `related`, \
                  `unrelate`, `parent`, `pr`, `unlink_pr`, `workspace`, `paths`, `priority`, \
                  `expected_prs`, `docs`, `clear_eligibility`, `size` (with `estimate_rationale`) and/or \
                  `requirements`",

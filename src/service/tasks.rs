@@ -5693,9 +5693,12 @@ impl TaskService {
         };
         match wake.route(task, trigger, requester).await {
             Ok(RouteOutcome::Routed { .. }) => RequestState::Routed,
-            Ok(RouteOutcome::Queued | RouteOutcome::Paused | RouteOutcome::Quiet) => {
-                RequestState::Queued
-            }
+            Ok(
+                RouteOutcome::Queued
+                | RouteOutcome::Paused
+                | RouteOutcome::Quiet
+                | RouteOutcome::Parked,
+            ) => RequestState::Queued,
             Err(e) => {
                 eprintln!("axl: failed to route request {}: {e}", task.id);
                 RequestState::Queued
@@ -5749,9 +5752,12 @@ impl TaskService {
         };
         match wake.route_queued(task, trigger).await {
             Ok(RouteOutcome::Routed { .. }) => RequestState::Routed,
-            Ok(RouteOutcome::Queued | RouteOutcome::Paused | RouteOutcome::Quiet) => {
-                RequestState::Queued
-            }
+            Ok(
+                RouteOutcome::Queued
+                | RouteOutcome::Paused
+                | RouteOutcome::Quiet
+                | RouteOutcome::Parked,
+            ) => RequestState::Queued,
             Err(e) => {
                 eprintln!("axl: failed to route request {}: {e}", task.id);
                 RequestState::Queued

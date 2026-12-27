@@ -2700,3 +2700,341 @@ async fn a_claim_without_a_wake_logs_no_claimed_row() {
     env.wake.on_claimed(task.id, a.session.id).await.unwrap();
     assert_eq!(env.attempts(WakeOutcome::Claimed, None).await, 0);
 }
+
+// ---- fruitless claim rounds (`work.fruitless_release_limit`) ----
+
+impl Env {
+    /// `who` claims `task` and, a minute later, releases it with `note`.
+    async fn fruitless_round(&self, who: &Resolved, task: TaskId, note: &str) {
+        self.claim(who, task).await;
+        self.advance(Duration::minutes(1));
+        let now = self.now();
+        let req = TransitionRequest {
+            end_live_run: false,
+            task,
+            from: vec![TaskStatus::Claimed],
+            to: Some(TaskStatus::Open),
+            owner: Some(who.session.id),
+            lease: LeaseUpdate::Clear,
+            clear_owner: true,
+            now,
+            token: None,
+            event: TaskEvent {
+                id: uuid::Uuid::now_v7(),
+                task_id: task,
+                at: now,
+                actor: Actor::Agent(who.agent.id, who.session.id),
+                kind: TaskEventKind::Released,
+                note: Some(note.into()),
+                payload: None,
+            },
+            plan_from: None,
+            plan_to: None,
+            message: None,
+            latest_plan: None,
+            archive_plans: false,
+            version: None,
+            sanctioned: None,
+            block: None,
+            unblock: None,
+            plan_only: None,
+        };
+        assert!(self.store.transition_task(&req).await.unwrap().is_some());
+        self.advance(Duration::minutes(1));
+    }
+
+    async fn note_event(
+        &self,
+        task: TaskId,
+        kind: TaskEventKind,
+        payload: Option<serde_json::Value>,
+    ) {
+        self.store
+            .append_task_event(&TaskEvent {
+                id: uuid::Uuid::now_v7(),
+                task_id: task,
+                at: self.now(),
+                actor: Actor::Human,
+                kind,
+                note: None,
+                payload,
+            })
+            .await
+            .unwrap();
+        self.advance(Duration::minutes(1));
+    }
+
+    async fn route_again(&self, task: TaskId) -> RouteOutcome {
+        let task = self.get(task).await;
+        self.wake
+            .route_queued(&task, WakeTrigger::Queue)
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn fruitless_releases_park_task() {
+    let env = Env::new().await;
+    let s = env.session("s").await;
+    let task = env.task("stuck").await;
+    env.fruitless_round(&s, task.id, "first").await;
+    env.fruitless_round(&s, task.id, "second").await;
+    assert_ne!(env.route_again(task.id).await, RouteOutcome::Parked);
+    env.fruitless_round(&s, task.id, "needs a token I lack")
+        .await;
+    assert_eq!(env.route_again(task.id).await, RouteOutcome::Parked);
+
+    let parked = env.get(task.id).await;
+    assert_eq!(parked.status, TaskStatus::Backlog);
+    assert!(!parked.sanctioned);
+    assert_eq!(parked.owner_session_id, None);
+    assert_eq!(parked.lease_expires_at, None);
+    let last = env.store.task_events(task.id).await.unwrap().pop().unwrap();
+    assert_eq!(last.kind, TaskEventKind::Backlogged);
+    let p = last.payload.unwrap();
+    assert_eq!(p["reason"], "fruitless");
+    assert_eq!(p["cycles"], 3);
+    assert_eq!(p["last_note"], "needs a token I lack");
+    let thread = env.store.task_thread(task.id).await.unwrap();
+    let system: Vec<_> = thread
+        .iter()
+        .filter(|m| m.kind == MessageKind::System)
+        .collect();
+    assert_eq!(system.len(), 1);
+    assert!(system[0].body.contains("released it 3 times"));
+    // Parked tasks leave the queue.
+    assert!(
+        env.store
+            .list_queued(env.now())
+            .await
+            .unwrap()
+            .iter()
+            .all(|t| t.id != task.id)
+    );
+}
+
+#[tokio::test]
+async fn fruitless_count_resets_on_edit() {
+    let env = Env::new().await;
+    let s = env.session("s").await;
+    let task = env.task("edited").await;
+    env.fruitless_round(&s, task.id, "a").await;
+    env.fruitless_round(&s, task.id, "b").await;
+    env.note_event(task.id, TaskEventKind::Edited, None).await;
+    env.fruitless_round(&s, task.id, "c").await;
+    env.fruitless_round(&s, task.id, "d").await;
+    assert_ne!(env.route_again(task.id).await, RouteOutcome::Parked);
+    env.fruitless_round(&s, task.id, "e").await;
+    assert_eq!(env.route_again(task.id).await, RouteOutcome::Parked);
+}
+
+#[tokio::test]
+async fn fruitless_count_resets_on_human_post() {
+    let env = Env::new().await;
+    let s = env.session("s").await;
+    let task = env.task("talked").await;
+    env.fruitless_round(&s, task.id, "a").await;
+    env.fruitless_round(&s, task.id, "b").await;
+    let reply = Message {
+        id: MessageId::new(),
+        project_id: Some(task.project_id),
+        from: Actor::Human,
+        to: Address::Task(task.id),
+        subject: None,
+        body: "use the staging token".into(),
+        importance: Importance::High,
+        task_id: Some(task.id),
+        reply_to: None,
+        created_at: env.now(),
+        kind: MessageKind::Message,
+        options: Vec::new(),
+    };
+    env.store.insert_message(&reply, None).await.unwrap();
+    env.advance(Duration::minutes(1));
+    env.fruitless_round(&s, task.id, "c").await;
+    assert_ne!(env.route_again(task.id).await, RouteOutcome::Parked);
+    env.fruitless_round(&s, task.id, "d").await;
+    assert_ne!(env.route_again(task.id).await, RouteOutcome::Parked);
+    env.fruitless_round(&s, task.id, "e").await;
+    assert_eq!(env.route_again(task.id).await, RouteOutcome::Parked);
+}
+
+#[tokio::test]
+async fn fruitless_count_resets_on_a_human_post_buried_in_the_thread() {
+    let env = Env::new().await;
+    let s = env.session("s").await;
+    let task = env.task("buried").await;
+    env.fruitless_round(&s, task.id, "a").await;
+    let note = |from: Actor, kind: MessageKind, body: &str| Message {
+        id: MessageId::new(),
+        project_id: Some(task.project_id),
+        from,
+        to: Address::Task(task.id),
+        subject: None,
+        body: body.into(),
+        importance: Importance::Normal,
+        task_id: Some(task.id),
+        reply_to: None,
+        created_at: env.now(),
+        kind,
+        options: Vec::new(),
+    };
+    env.store
+        .insert_message(
+            &note(Actor::Human, MessageKind::Message, "try the staging token"),
+            None,
+        )
+        .await
+        .unwrap();
+    env.advance(Duration::minutes(1));
+    // More than one page of later agent and system messages.
+    for i in 0..60 {
+        let from = if i % 2 == 0 {
+            Actor::Agent(s.agent.id, s.session.id)
+        } else {
+            Actor::Human
+        };
+        let kind = if i % 2 == 0 {
+            MessageKind::Message
+        } else {
+            MessageKind::System
+        };
+        env.store
+            .insert_message(&note(from, kind, &format!("update {i}")), None)
+            .await
+            .unwrap();
+        env.clock.advance(Duration::seconds(1));
+    }
+    env.fruitless_round(&s, task.id, "b").await;
+    env.fruitless_round(&s, task.id, "c").await;
+    // Three releases, but the human replied after the first: two count.
+    assert_ne!(env.route_again(task.id).await, RouteOutcome::Parked);
+    assert_eq!(env.get(task.id).await.status, TaskStatus::Open);
+}
+
+#[tokio::test]
+async fn pr_link_is_progress() {
+    let env = Env::new().await;
+    let s = env.session("s").await;
+    let task = env.task("pr").await;
+    env.fruitless_round(&s, task.id, "a").await;
+    env.fruitless_round(&s, task.id, "b").await;
+    env.note_event(task.id, TaskEventKind::PrLinked, None).await;
+    env.fruitless_round(&s, task.id, "c").await;
+    assert_ne!(env.route_again(task.id).await, RouteOutcome::Parked);
+    assert_eq!(env.get(task.id).await.status, TaskStatus::Open);
+}
+
+#[tokio::test]
+async fn auto_workspace_is_not_progress() {
+    let env = Env::new().await;
+    let s = env.session("s").await;
+    let task = env.task("ws").await;
+    env.fruitless_round(&s, task.id, "a").await;
+    env.note_event(
+        task.id,
+        TaskEventKind::Workspace,
+        Some(serde_json::json!({"workspace": "h:/x", "previous": null, "source": "auto"})),
+    )
+    .await;
+    env.fruitless_round(&s, task.id, "b").await;
+    env.fruitless_round(&s, task.id, "c").await;
+    assert_eq!(env.route_again(task.id).await, RouteOutcome::Parked);
+
+    // An explicit workspace is progress.
+    let other = env.task("ws explicit").await;
+    env.fruitless_round(&s, other.id, "a").await;
+    env.note_event(
+        other.id,
+        TaskEventKind::Workspace,
+        Some(serde_json::json!({"workspace": "h:/x", "previous": null, "source": "explicit"})),
+    )
+    .await;
+    env.fruitless_round(&s, other.id, "b").await;
+    env.fruitless_round(&s, other.id, "c").await;
+    assert_ne!(env.route_again(other.id).await, RouteOutcome::Parked);
+}
+
+#[tokio::test]
+async fn lapsed_lease_takeovers_count() {
+    let env = Env::new().await;
+    let a = env.session("a").await;
+    let b = env.session("b").await;
+    let task = env.task("lapsing").await;
+    env.claim(&a, task.id).await;
+    env.advance(Duration::minutes(20));
+    // Each takeover of a lapsed lease is a round.
+    env.claim(&b, task.id).await;
+    env.advance(Duration::minutes(20));
+    env.claim(&a, task.id).await;
+    assert_eq!(
+        env.count_kind(task.id, TaskEventKind::LeaseExpiredTakeover)
+            .await,
+        2
+    );
+    env.advance(Duration::minutes(10));
+    // Still leased: two rounds, routing goes on.
+    assert_ne!(env.route_again(task.id).await, RouteOutcome::Parked);
+    env.advance(Duration::minutes(10));
+    // The task arrives claimed with its lease run out: the third round.
+    assert_eq!(env.route_again(task.id).await, RouteOutcome::Parked);
+    assert_eq!(env.get(task.id).await.status, TaskStatus::Backlog);
+}
+
+#[tokio::test]
+async fn start_rearms_and_clears_count() {
+    let env = Env::new().await;
+    let s = env.session("s").await;
+    let task = env.task("restart").await;
+    for n in ["a", "b", "c"] {
+        env.fruitless_round(&s, task.id, n).await;
+    }
+    assert_eq!(env.route_again(task.id).await, RouteOutcome::Parked);
+    let req = axle::store::StartRequest {
+        task: task.id,
+        now: env.now(),
+        event: TaskEvent {
+            id: uuid::Uuid::now_v7(),
+            task_id: task.id,
+            at: env.now(),
+            actor: Actor::Human,
+            kind: TaskEventKind::Started,
+            note: None,
+            payload: None,
+        },
+    };
+    let moved = env.store.start_backlog(&req).await.unwrap();
+    assert_eq!(moved.len(), 1);
+    env.advance(Duration::minutes(1));
+    let started = env.get(task.id).await;
+    assert_eq!(started.status, TaskStatus::Open);
+    assert!(started.sanctioned);
+    assert_ne!(env.route_again(task.id).await, RouteOutcome::Parked);
+    env.fruitless_round(&s, task.id, "d").await;
+    env.fruitless_round(&s, task.id, "e").await;
+    assert_ne!(env.route_again(task.id).await, RouteOutcome::Parked);
+    env.fruitless_round(&s, task.id, "f").await;
+    assert_eq!(env.route_again(task.id).await, RouteOutcome::Parked);
+}
+
+#[tokio::test]
+async fn limit_zero_never_parks() {
+    let env = Env::new().await;
+    let s = env.session("s").await;
+    let task = env.task("unlimited").await;
+    settings::set(
+        &*env.store,
+        env.now(),
+        SettingScope::Project(task.project_id),
+        "work.fruitless_release_limit",
+        &serde_json::json!(0),
+    )
+    .await
+    .unwrap();
+    for n in ["a", "b", "c", "d", "e"] {
+        env.fruitless_round(&s, task.id, n).await;
+    }
+    assert_ne!(env.route_again(task.id).await, RouteOutcome::Parked);
+    assert_eq!(env.get(task.id).await.status, TaskStatus::Open);
+}

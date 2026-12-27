@@ -95,6 +95,10 @@ pub enum Need {
     /// built-in policy keeps nudging (the task is only flagged); a task a custom policy or an
     /// older release blocked on the human shows here instead of "Blocked on you".
     NoProgress,
+    /// Agents claimed and released the task `work.fruitless_release_limit` times with no
+    /// work between, so Axle moved it to the backlog (its newest `backlogged` event has the
+    /// reason `fruitless`). Start, Cancel or reply.
+    KeepsReleasing,
     /// A follow-up subtask on a PR no agent has claimed for `work.followup_owner_grace`.
     PrFixer,
     /// A session stayed busy without tool activity past its autonomy threshold.
@@ -151,6 +155,7 @@ impl Need {
             | Need::WorkRequest
             | Need::BlockedOnYou
             | Need::NoProgress
+            | Need::KeepsReleasing
             | Need::Reply
             | Need::HandoffReady
             | Need::HandoffLoaded
@@ -199,6 +204,7 @@ impl Need {
             Need::RepeatedDequeue => "repeated-dequeue",
             Need::ReviewRound => "review-round",
             Need::NoProgress => "no-progress",
+            Need::KeepsReleasing => "keeps-releasing",
             Need::PrFixer => "pr-fixer",
             Need::BusySilence => "busy-silence",
             Need::Stalled => "stalled",
@@ -237,6 +243,7 @@ impl Need {
             Need::RepeatedDequeue => "Repeated queue removals",
             Need::ReviewRound => "Review round needed",
             Need::NoProgress => "No progress",
+            Need::KeepsReleasing => "Keeps being released",
             Need::PrFixer => "PR needs a fixer",
             Need::BusySilence => "Busy without activity",
             Need::Stalled => "Stalled",
@@ -277,6 +284,7 @@ impl Need {
             Need::RepeatedDequeue => ("repeated queue removal", "repeated queue removals"),
             Need::ReviewRound => ("review round needed", "review rounds needed"),
             Need::NoProgress => ("no progress", "no progress"),
+            Need::KeepsReleasing => ("keeps being released", "keep being released"),
             Need::PrFixer => ("PR needs a fixer", "PRs need a fixer"),
             Need::BusySilence => ("busy without activity", "busy without activity"),
             Need::Stalled => ("stalled", "stalled"),
@@ -856,6 +864,7 @@ enum Source {
     Plans,
     Blocked,
     PlanningStops,
+    KeepsReleasing,
     Reviews,
     Delivery,
     Conflict,
@@ -875,11 +884,12 @@ enum Source {
     Replies,
 }
 
-const EVERY_SOURCE: [Source; 21] = [
+const EVERY_SOURCE: [Source; 22] = [
     Source::Requests,
     Source::Plans,
     Source::Blocked,
     Source::PlanningStops,
+    Source::KeepsReleasing,
     Source::Reviews,
     Source::Delivery,
     Source::Conflict,
@@ -942,6 +952,7 @@ pub(super) async fn card_by_key(state: &AppState, key: &str) -> StoreResult<Opti
         "plan" => (&[Source::Plans], ids(subject)),
         "blocked" => (&[Source::Blocked], ids(subject)),
         "no-progress" => (&[Source::Blocked, Source::PlanningStops], ids(subject)),
+        "keeps-releasing" => (&[Source::KeepsReleasing], ids(subject)),
         "review" => (&[Source::Reviews], ids(subject)),
         // With the stale holder a CI failing or conflict card may carry (its fingerprint).
         // Both PR kinds: the holder folds into the first of them, as in the full read.
@@ -1330,6 +1341,9 @@ async fn cards_from(
     }
     if want(Source::PlanningStops) {
         cards.extend(planning_stops(state, labels, now).await?);
+    }
+    if want(Source::KeepsReleasing) {
+        cards.extend(keeps_releasing(state, labels, now).await?);
     }
 
     let all = settings::all_effective(&*state.store).await?;
@@ -4060,6 +4074,90 @@ async fn planning_stops(
             lost_work: lost_work(state, n.task).await?,
             subject: Some(n.task),
             priority: Some(n.priority),
+        });
+    }
+    Ok(cards)
+}
+
+/// "Keeps being released" cards: backlog tasks whose newest `backlogged` event has the
+/// reason `fruitless` (`service::wake::fruitless`), with the last release note (agent text).
+async fn keeps_releasing(
+    state: &AppState,
+    labels: &mut Labels<'_>,
+    now: OffsetDateTime,
+) -> StoreResult<Vec<NeedCard>> {
+    let backlog = labels.tasks_in(TaskStatus::Backlog).await?;
+    if backlog.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<TaskId> = backlog.iter().map(|t| t.id).collect();
+    let mut parked: std::collections::HashMap<TaskId, crate::domain::TaskEvent> = state
+        .store
+        .latest_task_events(&ids, crate::domain::TaskEventKind::Backlogged)
+        .await?
+        .into_iter()
+        .filter(|e| {
+            e.payload
+                .as_ref()
+                .and_then(|p| p.get("reason"))
+                .and_then(|r| r.as_str())
+                == Some("fruitless")
+        })
+        .map(|e| (e.task_id, e))
+        .collect();
+    let mut cards = Vec::new();
+    for t in backlog {
+        let Some(e) = parked.remove(&t.id) else {
+            continue;
+        };
+        let p = e.payload.unwrap_or_default();
+        let cycles = p.get("cycles").and_then(|c| c.as_u64()).unwrap_or(0);
+        let note = p
+            .get("last_note")
+            .and_then(|n| n.as_str())
+            .map_or_else(|| "none".to_string(), clip);
+        cards.push(NeedCard {
+            need: Need::KeepsReleasing,
+            class: Need::KeepsReleasing.class(),
+            aspect: "backlog",
+            title: t.title.clone(),
+            href: format!("/ui/tasks/{}", t.id),
+            project: Some(labels.project(t.project_id)),
+            agent: None,
+            task_title: None,
+            preview: Some(format!(
+                "Released {cycles} time{} with no work. Last note: {note}",
+                if cycles == 1 { "" } else { "s" }
+            )),
+            plan_html: None,
+            plan_only: false,
+            plan_model: None,
+            plan_specs: Vec::new(),
+            waited: waited(now, e.at),
+            since: e.at.format(&Rfc3339).unwrap_or_default(),
+            task_id: None,
+            plan_id: None,
+            message_id: None,
+            importance: "high",
+            options: Vec::new(),
+            reply: None,
+            reply_task: Some(t.id.to_string()),
+            request_head: None,
+            request_version: None,
+            pr_url: None,
+            autonomy_project: None,
+            stall: None,
+            handoff_id: None,
+            app_checklist: None,
+            config: None,
+            key: format!("keeps-releasing:{}", t.id),
+            fingerprint: fingerprint(&[&e.id.to_string()]),
+            about: Some(t.id),
+            also_unblocks: Vec::new(),
+            stall_line: None,
+            lost_work: None,
+            subject: Some(t.id),
+            priority: Some(t.priority),
         });
     }
     Ok(cards)

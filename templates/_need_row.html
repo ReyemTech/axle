@@ -46,6 +46,13 @@
           </form>
         </details>
       {% endif %}
+      {% else if n.need.key() == "keeps-releasing" %}{% if let Some(rt) = n.reply_task %}
+        <form method="post" action="/ui/tasks/{{ rt }}/start">
+          {% call ui::csrf(token) %}{% endcall %}
+          <input type="hidden" name="back" value="{{ back }}">
+          <button type="submit">Start again</button>
+        </form>
+      {% endif %}
       {% else if n.need.key() == "reply" %}
         {% if let Some(r) = n.reply %}{% if let Some(mid) = n.message_id %}
         <details class="need-changes">

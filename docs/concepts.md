@@ -257,6 +257,15 @@ Only the human moves a task out, on the [Backlog page](web-ui.md#backlog) or the
   ends the planning claim and tells the planner), goes back to the backlog. Refused while it
   has a started subtask.
 
+Axle parks a task on its own in one case: agents claimed and released it
+[`work.fruitless_release_limit`](configuration.md#fruitless-releases) times in a row (3 by
+default) with no work in between and nothing from the human. Instead of routing it again,
+the wake queue moves it to the backlog (a `backlogged` event with the reason `fruitless`),
+tells its creator in the thread and asks the human in Needs you (**Keeps being released**).
+Start routes it again; the count starts over from the Start. A parked subtask keeps its epic
+open (`children_complete` waits for it), and Start on the epic starts it again with the
+rest.
+
 The backlog is ordered by the human's rank (ranked first, then oldest first); a started task
 keeps its rank, so the order carries into the pick order. Tasks can name the project docs
 they come from (`docs`, at most 8 names).

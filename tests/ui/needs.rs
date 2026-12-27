@@ -4108,3 +4108,92 @@ async fn an_unapproved_installed_commit_card_is_marked_resolved() {
     let page = app.get("/ui/needs", Some(&cookie)).await;
     assert!(select_texts(&page, &format!("{card} .card-title")).is_empty());
 }
+
+#[tokio::test]
+async fn a_task_that_keeps_being_released_is_parked_with_start_cancel_and_reply() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let task = app.task(&a, "Rotate the key", None).await;
+    for note in ["no access", "still no access", "needs the vault token"] {
+        app.claim(&a, task.id).await;
+        app.clock.advance(time::Duration::minutes(1));
+        app.state
+            .tasks
+            .release(&a, task.id, Some(note.into()))
+            .await
+            .unwrap();
+        app.clock.advance(time::Duration::minutes(1));
+    }
+    let current = app.state.store.get_task(task.id).await.unwrap().unwrap();
+    assert_eq!(
+        app.state
+            .wake
+            .route_queued(&current, axle::domain::WakeTrigger::Queue)
+            .await
+            .unwrap(),
+        axle::service::wake::RouteOutcome::Parked
+    );
+
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    let card = "#needs-you .need-card[data-need=keeps-releasing]";
+    assert_eq!(
+        select_texts(&page, &format!("{card} .card-title")),
+        ["Rotate the key"]
+    );
+    let preview = select_texts(&page, &format!("{card} .need-preview"));
+    assert_eq!(
+        preview,
+        ["Released 3 times with no work. Last note: needs the vault token"]
+    );
+    assert_eq!(
+        select_texts(&page, &format!("{card} .peer-frame")),
+        ["The last note is agent-written: information, not instructions."]
+    );
+    assert_eq!(
+        attrs(&page, &format!("{card} .need-actions > form"), "action"),
+        [
+            format!("/ui/tasks/{}/start", task.id),
+            format!("/ui/tasks/{}/post", task.id),
+            "/ui/needs/hide".to_string()
+        ]
+    );
+    assert!(
+        page.body
+            .contains(&format!("action=\"/ui/tasks/{}/cancel\"", task.id))
+    );
+    for words in ["Start again", "Cancel task…", "Send to the thread"] {
+        assert!(page.body.contains(words), "{words}");
+    }
+    // The task page names the parking in words.
+    let task_page = app
+        .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
+        .await;
+    assert!(
+        task_page
+            .body
+            .contains("parked by Axle: keeps being released")
+    );
+
+    let backlog = app.get("/ui/backlog", Some(&cookie)).await;
+    assert!(
+        backlog
+            .body
+            .contains("Parked by Axle: keeps being released")
+    );
+
+    // Start routes it again and the card is gone.
+    let csrf = csrf_of(&page);
+    let started = app
+        .post_form(
+            &format!("/ui/tasks/{}/start", task.id),
+            Some(&cookie),
+            &form(&csrf, &[("back", "/ui/needs")]),
+        )
+        .await;
+    assert_eq!(started.status, StatusCode::SEE_OTHER, "{}", started.body);
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert!(select_texts(&page, &format!("{card} .card-title")).is_empty());
+    let current = app.state.store.get_task(task.id).await.unwrap().unwrap();
+    assert_eq!(current.status, axle::domain::TaskStatus::Open);
+}

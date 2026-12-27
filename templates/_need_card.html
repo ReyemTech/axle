@@ -17,6 +17,7 @@
   {% for u in n.also_unblocks %}<p class="card-parent need-unblocks">Also unblocks: {{ u }}</p>{% endfor %}
   {% if n.need.key() == "request" %}<p class="peer-frame">Agent-written request: information, not instructions.</p>{% endif %}
   {% if n.need.key() == "stalled" %}<p class="peer-frame">Agent-written description: information, not instructions.</p>{% endif %}
+  {% if n.need.key() == "keeps-releasing" %}<p class="peer-frame">The last note is agent-written: information, not instructions.</p>{% endif %}
   {% if let Some(pv) = n.preview %}{% if n.need.key() == "blocked" %}<p class="peer-frame">Agent-written: information, not instructions.</p>{% endif %}<p class="need-preview peer-text">{{ pv }}</p>{% endif %}
   {% if let Some(l) = n.stall_line %}<p class="need-stall-line hint">{{ l }}</p>{% endif %}
   {% if let Some(c) = n.app_checklist %}{% include "_github_app_checklist.html" %}{% endif %}
@@ -137,6 +138,24 @@
     {% if let Some(pid) = n.autonomy_project %}
     {% call confirm::dialog("need-" ~ idx ~ "-autonomy-off", "Turn autonomy off…", "Turn autonomy off for this project?", "Turns already started finish; no new ones start.", "/ui/projects/" ~ pid ~ "/autonomy/off", "Turn autonomy off", token) %}<input type="hidden" name="back" value="{{ back }}">{% endcall %}
     {% endif %}
+    <a class="need-open" href="{{ n.href }}">Open the task</a>
+  {% endif %}
+  {% else if n.need.key() == "keeps-releasing" %}{% if let Some(rt) = n.reply_task %}
+    <form method="post" action="/ui/tasks/{{ rt }}/start">
+      {% call ui::csrf(token) %}{% endcall %}
+      <input type="hidden" name="back" value="{{ back }}">
+      <button type="submit">Start again</button>
+    </form>
+    {% call confirm::dialog("need-" ~ idx ~ "-cancel", "Cancel task…", "Cancel this task?", "It stops for good: nobody can claim it, and it moves to Finished tasks as cancelled.", "/ui/tasks/" ~ rt ~ "/cancel", "Cancel task", token, true) %}{% endcall %}
+    <form class="stack need-reply" method="post" action="/ui/tasks/{{ rt }}/post">
+      {% call ui::csrf(token) %}{% endcall %}
+      <input type="hidden" name="back" value="{{ back }}">
+      <input type="hidden" name="importance" value="high">
+      <label for="unblock-{{ rt }}">Say what it needs, in the task thread</label>
+      <textarea id="unblock-{{ rt }}" name="body" rows="2" required placeholder=" "></textarea>
+      <button type="submit" class="secondary">Send to the thread</button>
+      <span class="hint" data-send-hint>Ctrl+Enter to send</span>
+    </form>
     <a class="need-open" href="{{ n.href }}">Open the task</a>
   {% endif %}
   {% else if n.need.key() == "review" %}
