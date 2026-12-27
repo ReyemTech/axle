@@ -464,9 +464,9 @@ an approved request) only ranks by headroom and skips nobody. When headroom deci
 pick, the `routed` event's note says so: "Picked: most headroom (Claude 34% used)" or
 "Picked: only session under the limit". A session whose wake failed, was held or was refused is not
 tried again for that task for an hour; after that it is tried again like any other. A session
-that left 3 task wakes unanswered within the hour (no turn started and no claim since them) is
-not picked for routed work until it answers one or the hour passes; a human-caused wake still
-reaches it.
+that left 3 task wakes unanswered within the hour (no claim since them, nor a delivered wake
+without a task) is not picked for routed work until it answers or the hour passes; a
+human-caused wake still reaches it. Steers into a busy turn do not count.
 
 Each session the router passes over is logged `skipped` in the wake log (`axl wake explain`) with
 why: `subscription_limit` (its account is at the limit), `unanswered` (the 3 unanswered wakes

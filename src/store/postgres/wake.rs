@@ -305,7 +305,7 @@ impl PostgresStore {
                     COUNT(*) FILTER (WHERE outcome IN ('failed', 'held', 'refused')
                                        AND task_id = $4),
                     COUNT(*) FILTER (WHERE outcome = 'sent' AND task_id IS NOT NULL
-                                       AND (detail IS NULL OR detail <> 'coalesced')
+                                       AND detail IS NULL
                                        AND (answered IS NULL OR created_at > answered))
                FROM (SELECT session_id, outcome, detail, task_id, created_at,
                             MAX(CASE WHEN outcome IN ('claimed', 'delivered')

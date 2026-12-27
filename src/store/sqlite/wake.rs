@@ -340,8 +340,7 @@ impl SqliteStore {
                              THEN 1 ELSE 0 END),
                     SUM(CASE WHEN outcome IN ('failed', 'held', 'refused') AND task_id = ?5
                              THEN 1 ELSE 0 END),
-                    SUM(CASE WHEN outcome = 'sent' AND task_id IS NOT NULL
-                              AND (detail IS NULL OR detail <> 'coalesced')
+                    SUM(CASE WHEN outcome = 'sent' AND task_id IS NOT NULL AND detail IS NULL
                               AND (answered IS NULL OR created_at > answered)
                              THEN 1 ELSE 0 END)
                FROM (SELECT session_id, outcome, detail, task_id, created_at,

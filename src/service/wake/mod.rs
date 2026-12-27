@@ -4164,8 +4164,6 @@ impl WakeService {
         Ok(true)
     }
 
-    /// The wake-cap counts of each of `sessions` (about `task`), in one read: see
-    /// [`Self::cap_hold`] and [`Self::gave_up`].
     /// Whether `session` holds a live `planning` or `claimed` lease other than on `task`'s
     /// parent or the parent's parent: the lease `reserve_session` refuses a new job for.
     async fn holds_live_claim(
@@ -4202,6 +4200,8 @@ impl WakeService {
         Ok(live.iter().any(|t| Some(*t) != grandparent))
     }
 
+    /// The wake-cap counts of each of `sessions` (about `task`), in one read: see
+    /// [`Self::cap_hold`] and [`Self::gave_up`].
     pub(super) async fn caps_of(
         &self,
         sessions: &[SessionId],
