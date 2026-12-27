@@ -153,6 +153,7 @@ fi
 check "helm chart" code=false helm=true docker=false 'shards=[]' -- deploy/helm/axle/values.yaml
 check "helm test" code=false helm=true -- tests/helm.sh
 check "dockerfile" code=false helm=false docker=true 'shards=[]' -- Dockerfile
+check "runner dockerfile" code=false helm=false docker=true 'shards=[]' -- Dockerfile.runner
 check "smoke test" code=false docker=true -- tests/smoke.sh .dockerignore
 check "harness checks" "${NONE[@]}" -- tests/harness/codex.sh tests/harness/snapshots/codex.json
 check "helm plus docs" code=false helm=true docker=false -- deploy/helm/axle/templates/svc.yaml docs/helm.md

@@ -217,7 +217,7 @@ elif [[ $all == false ]]; then
         unit "${name%.rs}"
         ;;
       tests/helm.sh | deploy/helm/*) helm=true ;;
-      tests/smoke.sh | Dockerfile | .dockerignore) docker=true ;;
+      tests/smoke.sh | Dockerfile | Dockerfile.runner | .dockerignore) docker=true ;;
 
       src/store/*)
         area=${path#src/store/}

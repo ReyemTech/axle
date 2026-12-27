@@ -241,7 +241,7 @@ executor = "k8s"
 
 [k8s]
 namespace = "axl-runs"
-image = "ghcr.io/reyemtech/axle-runner:X.Y.Z"   # the same axl version as the node
+image = "ghcr.io/reyemtech/axle-runner:X.Y.Z"   # optional; default the node's own axl version
 context = "prod"                 # optional; default kubectl's current context
 server_url = "https://axle.example.com"          # the server as a pod reaches it; default server_url
 cpu = "2"                        # limits; these are the defaults
@@ -251,6 +251,30 @@ workdir_size = "10Gi"            # sizeLimit of the run's /work emptyDir
 runtime_class = "gvisor"         # optional runtimeClassName
 active_deadline_secs = 28800     # optional; default 8 hours, also the node's run limit
 ```
+
+**The image.** Every release publishes `ghcr.io/reyemtech/axle-runner:<version>` (and
+`:latest`) for linux/amd64 and linux/arm64, with an SBOM, provenance and a GitHub
+attestation like the server image. It holds the release's `axl`, Claude Code, Codex, `git`,
+`ca-certificates` and `kubectl` (the node Deployment runs the same image), runs as uid and
+gid 10001 and writes only to its home (`/home/axl`) and `/tmp`, which the pod mounts as
+emptyDirs. Leave `image` unset and the node uses the tag of its own `axl` version, so the
+image always matches the node. Never use `:latest` there: a node whose image has another `axl`
+offers nothing.
+
+For extra toolchains, build your own image `FROM` it at the node's version, install what you
+need as root, then switch back to uid 10001 and set `image` to it:
+
+```dockerfile
+FROM ghcr.io/reyemtech/axle-runner:X.Y.Z
+USER root
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3 golang \
+    && rm -rf /var/lib/apt/lists/*
+USER 10001:10001
+```
+
+Install into the image, not the home: the home is an empty emptyDir in every pod. Rebuild
+it after every `axl` upgrade.
 
 A k8s node runs on **provider API keys only**: nothing is mounted from the node, and there
 is no sign-in. It reports every harness its image answers as `needs_login`, so Axle gives
