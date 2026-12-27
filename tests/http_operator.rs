@@ -563,6 +563,43 @@ async fn device_token_cannot_write_settings() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+/// A teammate reads whether wake-ups are paused; only a device or above sets it.
+#[tokio::test]
+async fn wake_pause_state_is_readable() {
+    let app = app().await;
+    let device = app.paired("pixel").await;
+    let teammate = app.operator("desk", OperatorRole::Teammate).await;
+    let read = || async {
+        let (status, body) = app
+            .call("GET", "/v1/operator/wake-pause", Some(&teammate), None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["paused"].as_bool().unwrap()
+    };
+    let set = |paused: bool, token: String| {
+        let app = &app;
+        async move {
+            app.call(
+                "POST",
+                "/v1/operator/wake-pause",
+                Some(&token),
+                Some(json!({ "paused": paused })),
+            )
+            .await
+        }
+    };
+
+    assert!(!read().await);
+    assert_eq!(set(true, device.clone()).await.0, StatusCode::OK);
+    assert!(read().await);
+    assert_eq!(set(false, device.clone()).await.0, StatusCode::OK);
+    assert!(!read().await);
+    let (status, body) = set(true, teammate.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "insufficient_role");
+    assert!(!read().await);
+}
+
 /// Every operator route, its method and least role, as `docs/operator-api.md` lists them.
 const ROUTES: &[(&str, &str, &str)] = &[
     ("get", "/v1/operator/me", "teammate"),
@@ -575,6 +612,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("get", "/v1/operator/autonomy", "teammate"),
     ("get", "/v1/operator/usage", "teammate"),
     ("get", "/v1/operator/stats", "teammate"),
+    ("get", "/v1/operator/wake-pause", "teammate"),
     ("get", "/v1/operator/events", "teammate"),
     ("post", "/v1/operator/tasks", "device"),
     ("post", "/v1/operator/tasks/{id}/post", "device"),
