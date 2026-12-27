@@ -250,6 +250,7 @@ pub async fn page(
     let stored = state.store.list_sources().await?;
     let live = state.store.live_config_snapshots().await?;
     let (from_files, file_disables) = skills::file_sources(&live, project.as_ref());
+    state.look_up_source_bumps().await;
     let bumps = state.source_bumps.clone();
     // A config-file source is read-only here, labelled with its file, and not served where
     // a source added here takes its place (`skills::shadows`).

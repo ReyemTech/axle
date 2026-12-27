@@ -5,10 +5,13 @@
 //! merges and syncs like any other edit of the file.
 //!
 //! At most one bump PR is open per entry, found by its branch name
-//! (`axle/bump-<owner>--<repo>-<file hash>-<short commit>`), so nothing is stored. A PR the
-//! owner closed at a head without merging is not opened again until the ref moves on.
+//! (`axle/bump-<owner>--<repo>-<file hash>-<short commit>`), so nothing is stored: the
+//! leader keeps its last poll in memory, and another replica reads the open PRs from GitHub
+//! by that name ([`look_up`]). A PR the owner closed at a head without merging is not opened
+//! again until the ref moves on.
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
 use uuid::Uuid;
@@ -37,11 +40,22 @@ pub enum BumpState {
     Blocked(String),
 }
 
-/// The last poll's [`BumpState`]s, by file (`None`: the workspace repo's `axle.toml`, else
-/// the project) and entry repo (lower case). Kept in memory: shown from the first poll after
-/// the server starts.
+type Key = (Option<Uuid>, String);
+
+/// How long a replica that does not poll trusts what it read from GitHub, a found PR or
+/// none, before reading again.
+pub const LOOKUP_TTL: Duration = Duration::from_secs(5 * 60);
+
+/// The [`BumpState`]s by file (`None`: the workspace repo's `axle.toml`, else the project)
+/// and entry repo (lower case). The leader keeps its last poll's in memory; a replica that
+/// does not poll (or has not for two poll intervals) shows what [`look_up`] read from GitHub.
 #[derive(Debug, Default)]
-pub struct BumpBoard(Mutex<HashMap<(Option<Uuid>, String), BumpState>>);
+pub struct BumpBoard {
+    polled: Mutex<Option<(Instant, HashMap<Key, BumpState>)>>,
+    looked_up: Mutex<Option<(Instant, HashMap<Key, BumpState>)>>,
+    /// Held while one request reads GitHub, so concurrent pages don't read it again.
+    looking: tokio::sync::Mutex<()>,
+}
 
 impl BumpBoard {
     /// The state of a config-file source row (`skills::file_entries`).
@@ -52,18 +66,144 @@ impl BumpBoard {
             None
         };
         let key = (project, row.repo.to_ascii_lowercase());
-        self.0.lock().ok()?.get(&key).cloned()
+        if self.polled_recently() {
+            return self.get(&key);
+        }
+        self.looked_up.lock().ok()?.as_ref()?.1.get(&key).cloned()
     }
 
-    fn get(&self, key: &(Option<Uuid>, String)) -> Option<BumpState> {
-        self.0.lock().ok()?.get(key).cloned()
+    fn get(&self, key: &Key) -> Option<BumpState> {
+        self.polled.lock().ok()?.as_ref()?.1.get(key).cloned()
     }
 
-    fn replace(&self, states: HashMap<(Option<Uuid>, String), BumpState>) {
-        if let Ok(mut board) = self.0.lock() {
-            *board = states;
+    fn replace(&self, states: HashMap<Key, BumpState>) {
+        if let Ok(mut board) = self.polled.lock() {
+            *board = Some((Instant::now(), states));
         }
     }
+
+    fn polled_recently(&self) -> bool {
+        self.polled.lock().is_ok_and(|p| {
+            p.as_ref()
+                .is_some_and(|(at, _)| at.elapsed() < 2 * super::updates::POLL_INTERVAL)
+        })
+    }
+
+    fn looked_up_recently(&self) -> bool {
+        self.looked_up
+            .lock()
+            .is_ok_and(|l| l.as_ref().is_some_and(|(at, _)| at.elapsed() < LOOKUP_TTL))
+    }
+}
+
+/// On a replica that has not polled (one that does not hold the leader lease), reads the
+/// open update PRs from GitHub by their branch names, at most once per [`LOOKUP_TTL`], and
+/// keeps what it found on `board`, none included. Bounded by the GitHub request timeout; a
+/// file whose read fails (or a read that times out) keeps what the last read found, else
+/// shows no PR, until the next read.
+pub async fn look_up(
+    store: &dyn Store,
+    client: &AppClient,
+    mint: &MintWriter<'_>,
+    board: &BumpBoard,
+) {
+    if board.polled_recently() || board.looked_up_recently() {
+        return;
+    }
+    // Another page is reading: render with what is there rather than wait.
+    let Ok(_reading) = board.looking.try_lock() else {
+        return;
+    };
+    if board.looked_up_recently() {
+        return;
+    }
+    let prior = board
+        .looked_up
+        .lock()
+        .ok()
+        .and_then(|l| l.as_ref().map(|(_, m)| m.clone()))
+        .unwrap_or_default();
+    let found = tokio::time::timeout(
+        crate::shared::forge::REQUEST_TIMEOUT,
+        open_bump_pulls(store, client, mint, &prior),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        eprintln!("axl: source bumps: reading open update PRs timed out");
+        prior.clone()
+    });
+    if let Ok(mut l) = board.looked_up.lock() {
+        *l = Some((Instant::now(), found));
+    }
+}
+
+/// The open update PR of each applied file entry that follows a ref, found by its branch:
+/// `branch_prefix` of the entry and file at the PR's base, then a 12-hex commit.
+async fn open_bump_pulls(
+    store: &dyn Store,
+    client: &AppClient,
+    mint: &MintWriter<'_>,
+    prior: &HashMap<Key, BumpState>,
+) -> HashMap<Key, BumpState> {
+    let files = match files(store).await {
+        Ok(files) => files,
+        Err(error) => {
+            eprintln!("axl: source bumps: {error}");
+            return HashMap::new();
+        }
+    };
+    let mut out = HashMap::new();
+    for file in files {
+        let target = file.repo.to_string();
+        let pulls = async {
+            let Some(token) = mint(file.repo.clone()).await? else {
+                return Ok(vec![]);
+            };
+            client
+                .open_pulls_with_prefix(&token, &target, "axle/bump-")
+                .await
+        }
+        .await;
+        let pulls = match pulls {
+            Ok(pulls) => pulls,
+            Err(error) => {
+                eprintln!("axl: source bumps {target} {}: {error}", file.path);
+                for (repo, _, _) in &file.entries {
+                    let key = (file.project, repo.to_ascii_lowercase());
+                    if let Some(state) = prior.get(&key) {
+                        out.insert(key, state.clone());
+                    }
+                }
+                continue;
+            }
+        };
+        for (repo, _, _) in &file.entries {
+            // The workspace file is read from its bound branch; a project's from the default
+            // one, which the PR's base names.
+            let found = pulls.iter().find(|p| {
+                file.branch.as_ref().is_none_or(|b| *b == p.base)
+                    && is_bump_branch(&p.branch, &branch_prefix(repo, file.path, &p.base))
+            });
+            if let Some(p) = found {
+                let state = BumpState::Open {
+                    number: p.number,
+                    url: p.html_url.clone(),
+                };
+                out.insert((file.project, repo.to_ascii_lowercase()), state);
+            }
+        }
+    }
+    out
+}
+
+/// Whether `branch` is `prefix` and a 12-hex short commit: another repo's prefix may start
+/// with this one.
+fn is_bump_branch(branch: &str, prefix: &str) -> bool {
+    branch.len() == prefix.len() + 12
+        && branch.starts_with(prefix)
+        && branch[prefix.len()..]
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit())
 }
 
 /// The owner-facing label of a row's ref and bump state: "follows `main`", then the open PR
@@ -195,7 +335,7 @@ async fn poll_file(
     mint: &MintWriter<'_>,
     file: &File,
     board: &BumpBoard,
-    states: &mut HashMap<(Option<Uuid>, String), BumpState>,
+    states: &mut HashMap<Key, BumpState>,
 ) {
     // Minted once per file, and only when an entry is behind its ref.
     let mut writer: Option<Option<SecretToken>> = None;
@@ -295,13 +435,7 @@ async fn bump(
         .open_pulls_with_prefix(token, &target, &prefix)
         .await?
         .into_iter()
-        .filter(|p| {
-            p.branch != branch
-                && p.branch.len() == branch.len()
-                && p.branch[prefix.len()..]
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit())
-        });
+        .filter(|p| p.branch != branch && is_bump_branch(&p.branch, &prefix));
     for old in superseded {
         client
             .close_pull(token, &target, old.number, &old.branch)

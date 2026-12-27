@@ -13,7 +13,9 @@ use axle::delivery::github::credentials::{
 use axle::delivery::links::RepoRef;
 use axle::service::config_files::{FetchedFile, apply, decide};
 use axle::service::skills::file_entries;
-use axle::service::sources::bumps::{BumpBoard, BumpState, branch_prefix, label, poll_bumps};
+use axle::service::sources::bumps::{
+    BumpBoard, BumpState, branch_prefix, label, look_up, poll_bumps,
+};
 use axle::store::{ConfigBindingWrite, Store};
 use base64::Engine;
 use common::github_stub::{GithubStub, StubResponse};
@@ -154,7 +156,8 @@ fn pr(number: u64, short: &str) -> serde_json::Value {
     json!({
         "number": number,
         "html_url": format!("https://github.com/acme/workspace/pull/{number}"),
-        "head": { "ref": format!("{}{short}", branch_prefix("obra/superpowers", "axle.toml", "main")), "repo": { "full_name": WS } }
+        "head": { "ref": format!("{}{short}", branch_prefix("obra/superpowers", "axle.toml", "main")), "repo": { "full_name": WS } },
+        "base": { "ref": "main" }
     })
 }
 
@@ -178,6 +181,17 @@ async fn poll(store: &dyn Store, stub: &GithubStub, can_write: bool, board: &Bum
         &transport,
         &AppClient::new(stub.url.clone()),
         &writer(can_write),
+        board,
+    )
+    .await;
+}
+
+/// What a replica that does not poll reads from the stub.
+async fn look(store: &dyn Store, stub: &GithubStub, board: &BumpBoard) {
+    look_up(
+        store,
+        &AppClient::new(stub.url.clone()),
+        &writer(true),
         board,
     )
     .await;
@@ -568,3 +582,121 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(
+    a_replica_that_does_not_poll_reads_the_open_pr_by_its_branch,
+    |store: Arc<dyn Store>| async move {
+        let s = store.as_ref();
+        workspace(s, &file(true)).await;
+        let stub = GithubStub::start().await;
+        // Another file's bump PR, one against another base and a lookalike branch are not
+        // this entry's.
+        let mut other_file = pr(5, &C[..12]);
+        other_file["head"]["ref"] = json!(format!(
+            "{}{}",
+            branch_prefix("obra/superpowers", ".axle/config.toml", "main"),
+            &C[..12]
+        ));
+        let mut other_base = pr(6, &C[..12]);
+        other_base["base"]["ref"] = json!("dev");
+        let lookalike = pr(4, "bbbbbbbbbbbbx");
+        stub.get(
+            PULLS,
+            vec![StubResponse::ok(json!([
+                other_file,
+                other_base,
+                lookalike,
+                pr(7, &B[..12])
+            ]))],
+        );
+        let board = BumpBoard::default();
+        look(s, &stub, &board).await;
+        assert_eq!(
+            label(&row(s).await, &board).as_deref(),
+            Some("follows main, update PR #7 open")
+        );
+        // Kept for a few minutes: the next page reads nothing.
+        let reads = stub.requests().len();
+        look(s, &stub, &board).await;
+        assert_eq!(stub.requests().len(), reads);
+    }
+);
+
+store_matrix!(
+    no_open_pr_is_cached_and_the_leader_never_looks_up,
+    |store: Arc<dyn Store>| async move {
+        let s = store.as_ref();
+        let text = file(true);
+        workspace(s, &text).await;
+        let stub = GithubStub::start().await;
+        stub.get(PULLS, vec![StubResponse::ok(json!([]))]);
+        let board = BumpBoard::default();
+        look(s, &stub, &board).await;
+        assert_eq!(sent(&stub, "GET", PULLS).len(), 1);
+        assert_eq!(
+            label(&row(s).await, &board).as_deref(),
+            Some("follows main")
+        );
+        look(s, &stub, &board).await;
+        assert_eq!(sent(&stub, "GET", PULLS).len(), 1);
+
+        // A replica that polled shows its poll and reads nothing more.
+        github(&stub, A, &text);
+        let polled = BumpBoard::default();
+        poll(s, &stub, true, &polled).await;
+        let reads = stub.requests().len();
+        look(s, &stub, &polled).await;
+        assert_eq!(stub.requests().len(), reads);
+    }
+);
+
+store_matrix!(
+    a_failed_read_shows_no_pr,
+    |store: Arc<dyn Store>| async move {
+        let s = store.as_ref();
+        workspace(s, &file(true)).await;
+        let stub = GithubStub::start().await;
+        stub.get(PULLS, vec![StubResponse::status(500)]);
+        let board = BumpBoard::default();
+        look(s, &stub, &board).await;
+        assert_eq!(
+            label(&row(s).await, &board).as_deref(),
+            Some("follows main")
+        );
+    }
+);
+
+store_matrix!(a_bump_pr_past_the_first_page_is_found, |store: Arc<
+    dyn Store,
+>| async move {
+    let s = store.as_ref();
+    workspace(s, &file(true)).await;
+    let stub = GithubStub::start().await;
+    // 100 newer PRs from other branches fill the first page.
+    let others: Vec<_> = (1000..1100)
+        .map(|n| {
+            let mut p = pr(n, &C[..12]);
+            p["head"]["ref"] = json!(format!("feature-{n}"));
+            p
+        })
+        .collect();
+    let next = format!("{PULLS}&page=2");
+    stub.get(
+        PULLS,
+        vec![StubResponse::ok(json!(others)).header(
+            "link",
+            &format!(
+                "<{}{next}>; rel=\"next\", <{}{next}>; rel=\"last\"",
+                stub.url, stub.url
+            ),
+        )],
+    );
+    stub.get(&next, vec![StubResponse::ok(json!([pr(7, &B[..12])]))]);
+    let board = BumpBoard::default();
+    look(s, &stub, &board).await;
+    assert_eq!(sent(&stub, "GET", &next).len(), 1);
+    assert_eq!(
+        label(&row(s).await, &board).as_deref(),
+        Some("follows main, update PR #7 open")
+    );
+});

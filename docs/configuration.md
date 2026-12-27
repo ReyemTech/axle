@@ -522,8 +522,11 @@ than the applied one (a change waiting for approval), the entry is skipped until
 - The write uses the same short-lived App token as **Open PR as Axle App** (metadata read,
   contents write, pull requests write on that repo). Without one, nothing is opened and
   `axl sources list` and the Agent context page say the ref is ahead and Axle can't open a PR.
-- Only the server that holds the leader lease polls, and the PR state shown is kept in its
-  memory: with several replicas, another replica shows "follows `<ref>`" without the PR.
+- Only the server that holds the leader lease polls, and keeps what it found in memory. With
+  several replicas, another replica finds the open PR on GitHub by its branch name (one list of
+  the file repo's open PRs, kept for 5 minutes, a PR or none). If that read fails or times out,
+  it shows "follows `<ref>`" without a PR number until the next read. It shows only the open
+  PR, not the warning that Axle can't write there.
 
 ### Fleets
 

@@ -295,11 +295,12 @@ struct WirePullRequest {
     html_url: String,
 }
 
-/// An open pull request: its number, head branch and page.
+/// An open pull request: its number, head and base branches and page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenPull {
     pub number: u64,
     pub branch: String,
+    pub base: String,
     pub html_url: String,
 }
 
@@ -308,6 +309,8 @@ struct WireOpenPull {
     number: u64,
     html_url: String,
     head: WireHead,
+    #[serde(default)]
+    base: Option<WireHead>,
     #[serde(default)]
     merged_at: Option<String>,
 }
@@ -991,9 +994,8 @@ impl AppClient {
     }
 
     /// The open pull requests of `repo` whose head is a branch of `repo` itself starting with
-    /// `prefix` (a fork's branch of the same name is not Axle's).
-    /// shortcut: reads the first 100 only, so an older bump PR past them stays open; page
-    /// through them if a repo with that many open PRs follows refs.
+    /// `prefix` (a fork's branch of the same name is not Axle's), every page. An error when
+    /// the list runs past `MAX_PAGES`: a caller would take the PRs it did not reach as gone.
     pub async fn open_pulls_with_prefix(
         &self,
         token: &SecretToken,
@@ -1003,29 +1005,47 @@ impl AppClient {
         if !valid_repo(repo) {
             return Err(CredentialError::Mint("invalid pull request target".into()));
         }
-        let path = format!("/repos/{repo}/pulls?state=open&per_page=100");
-        let (status, body, _) = self.send_full("GET", &path, Auth::Token(token)).await?;
-        if !(200..=299).contains(&status) {
-            return Err(CredentialError::Mint(format!(
-                "pull requests: HTTP {status}"
-            )));
+        let mut out = Vec::new();
+        let mut page = 1;
+        loop {
+            let mut path = format!("/repos/{repo}/pulls?state=open&per_page=100");
+            if page > 1 {
+                path.push_str(&format!("&page={page}"));
+            }
+            let (status, body, next) = self.send("GET", &path, Auth::Token(token)).await?;
+            if !(200..=299).contains(&status) {
+                return Err(CredentialError::Mint(format!(
+                    "pull requests: HTTP {status}"
+                )));
+            }
+            let pulls: Vec<WireOpenPull> = decode(&body)?;
+            out.extend(
+                pulls
+                    .into_iter()
+                    .filter(|p| {
+                        p.head.reference.starts_with(prefix)
+                            && p.head
+                                .repo
+                                .as_ref()
+                                .is_some_and(|r| r.full_name.eq_ignore_ascii_case(repo))
+                    })
+                    .map(|p| OpenPull {
+                        number: p.number,
+                        branch: p.head.reference,
+                        base: p.base.map(|b| b.reference).unwrap_or_default(),
+                        html_url: p.html_url,
+                    }),
+            );
+            match next {
+                None => return Ok(out),
+                Some(n) if n > page && page < MAX_PAGES => page = n,
+                Some(_) => {
+                    return Err(CredentialError::Mint(format!(
+                        "pull requests: more than {MAX_PAGES} pages"
+                    )));
+                }
+            }
         }
-        let pulls: Vec<WireOpenPull> = decode(&body)?;
-        Ok(pulls
-            .into_iter()
-            .filter(|p| {
-                p.head.reference.starts_with(prefix)
-                    && p.head
-                        .repo
-                        .as_ref()
-                        .is_some_and(|r| r.full_name.eq_ignore_ascii_case(repo))
-            })
-            .map(|p| OpenPull {
-                number: p.number,
-                branch: p.head.reference,
-                html_url: p.html_url,
-            })
-            .collect())
     }
 
     /// The pull requests of `repo` in `state` (`open` or `closed`) whose head is `branch` of
