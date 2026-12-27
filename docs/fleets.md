@@ -135,7 +135,8 @@ project is given.
   changes. It reads the installed `gitCommitSha`: if it is not the approved commit (or an
   approved external entry's), or the install fails, the run fails with the reason and the
   harness never starts. The installed plugin loads for this run only (`--plugin-dir`). Codex
-  runs install no plugins.
+  runs install no plugins. Each install may take up to 5 minutes; the daemon's heartbeat keeps
+  the run's lease meanwhile, as it does for the whole run.
 
 `axle/`, like `tmp/` and `cfg/`, is removed when the run ends. A server older than this
 release has no bundle route: the run goes on without instructions, skills or plugins.

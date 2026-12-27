@@ -47,6 +47,7 @@ case "$1" in
   auth) [ -f "$d/signed-out" ] && exit 1; exit 0 ;;
   plugin)
     printf '%s\n' "$@" > "$d/plugin.argv"
+    [ -f "$d/plugin-sleeps" ] && { touch "$d/plugin.started"; sleep "$(cat "$d/plugin-sleeps")"; }
     { echo "CACHE=$CLAUDE_CODE_PLUGIN_CACHE_DIR"; echo "HOME=$HOME"; echo "CONFIG=$CLAUDE_CONFIG_DIR"; } > "$d/plugin.env"
     sha="$(cat "$d/plugin-sha" 2>/dev/null)"
     [ -n "$sha" ] || sha="${5#*#}"
@@ -606,6 +607,38 @@ async fn an_auto_installed_plugin_at_another_commit_fails_the_run() {
     );
     // The harness never started.
     assert!(node.file("claude.argv").is_empty());
+}
+
+/// The daemon's heartbeat renews a run's lease while its plugins install, before the harness
+/// starts: each install may take minutes, longer than the lease.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_lease_renews_while_plugins_install() {
+    let mut node = Node::new().await;
+    seed_bundle(&node).await;
+    std::fs::write(node.bin.join("plugin-sleeps"), "4").unwrap();
+    node.mode("ok");
+    let run = node.queue().await;
+    node.start();
+    let started = node.bin.join("plugin.started");
+    wait_for("the plugin install to start", || started.exists()).await;
+    let lease = async || {
+        let r = node.state.store.fleet_run(run).await.unwrap().unwrap();
+        (r.lease_expires_at.unwrap(), r.status)
+    };
+    let (first, _) = lease().await;
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    let (later, status) = lease().await;
+    assert!(
+        node.file("claude.argv").is_empty(),
+        "the install ended before the check: lengthen plugin-sleeps"
+    );
+    assert!(status.is_live(), "{status:?}");
+    assert!(
+        later > first,
+        "the lease did not renew during the install: {first} -> {later}"
+    );
+    let ended = node.wait_ended(run).await;
+    assert_eq!(ended.status, RunStatus::Finished, "{ended:?}");
 }
 
 async fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
