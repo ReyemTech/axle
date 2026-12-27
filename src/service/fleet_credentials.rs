@@ -288,16 +288,20 @@ impl FleetService {
             .await?)
     }
 
-    /// Whether this run has a compatible credential binding. This reveals metadata only and
-    /// does not require `AXL_SECRET_KEY`, so nodes can skip the vault request on ordinary runs.
+    /// Whether this run has a compatible credential binding the server can open. This reveals
+    /// metadata only, so nodes can skip the vault request on ordinary runs. Without
+    /// `AXL_SECRET_KEY` no binding counts: the run goes on the node's own sign-in instead of
+    /// failing to fetch a key the server cannot open.
     pub async fn run_api_key_available(
         &self,
         run: &FleetRun,
         node: FleetNodeId,
     ) -> Result<bool, FleetCredentialError> {
-        Ok(VaultBindings::load(&*self.store, self.clock.now())
-            .await?
-            .covers(node, &run.harness))
+        Ok(
+            VaultBindings::usable(&*self.store, self.clock.now(), self.secret_key.as_ref())
+                .await?
+                .covers(node, &run.harness),
+        )
     }
 
     /// Atomically consumes a live run's binding, then opens the value server-side. The HTTP

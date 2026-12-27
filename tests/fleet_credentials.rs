@@ -254,3 +254,27 @@ async fn bind_requires_active_compatible_provider_and_keeps_metadata_secret_free
     assert!(svc.unbind_api_key(&info.id, "codex", None).await.unwrap());
     assert!(!svc.unbind_api_key(&info.id, "codex", None).await.unwrap());
 }
+
+#[tokio::test]
+async fn without_a_secret_key_a_bound_key_is_not_available_to_a_run() {
+    let (store, _file) = crate::common::sqlite_store().await;
+    let node = FleetNodeId::new();
+    crate::common::bind_vault_key(&*store, None, T0).await;
+    // The server could not open it, so the node runs on its own sign-in instead.
+    let keyless = service(store.clone(), false);
+    assert!(
+        !keyless
+            .run_api_key_available(&run(node), node)
+            .await
+            .unwrap()
+    );
+    assert!(
+        keyless
+            .fetch_run_api_key(&run(node), node, 1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let svc = service(store, true);
+    assert!(svc.run_api_key_available(&run(node), node).await.unwrap());
+}

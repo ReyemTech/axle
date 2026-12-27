@@ -328,8 +328,9 @@ carries it as its node selector). Otherwise the task is not queued.
   `work.autonomy_limit_percent` holds it; no reading does not. A node is checked again when
   it claims: a node held for a harness takes no autonomous run on it (the owner-level
   `work.autonomy_limit_percent` applies there), while your own **Run on fleet** runs still go.
-  A harness signed out on the node and running on a vault API key does not spend the node's
-  subscription, so neither check holds it; signed in, it runs on the subscription and both do.
+  A harness signed out on the node runs only on a vault API key, which the node's
+  subscription does not govern, so neither check holds it. A signed-in harness stays under
+  both checks, with or without a bound key.
 - Autonomy queues no more runs than the kept nodes have capacity for, counting the scope's
   live runs, and at most `work.autonomy_max_nudges` runs of one task a day.
 - The task's sit time and offer backoff are pick up's own.
@@ -353,7 +354,8 @@ A harness with an active API key bound to it (for that node or any node) takes r
 node even when it is not signed in there: the key is its sign-in for the run. Automatic
 dispatch, follow-up runs and the waiting reason count it as ready too, and **Needs you**
 shows no "Sign in" card for it. Without `AXL_SECRET_KEY` the server cannot open a bound key,
-so no key counts: a signed-out harness needs sign-in, and nothing is queued for it. A key
+so no key counts: a signed-out harness needs sign-in, nothing is queued for it, and a
+signed-in one runs on its sign-in without asking for the key. A key
 bound only to another node leaves this node's harness at "Needs sign-in", and its node card
 says "API key bound to another node". Masking covers
 a credential file line by line and as the harness's JSON output escapes it, so a run that
