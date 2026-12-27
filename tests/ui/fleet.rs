@@ -737,3 +737,91 @@ async fn a_key_bound_to_another_node_is_named_on_the_card() {
         "{chips:?}"
     );
 }
+
+#[tokio::test]
+async fn a_k8s_node_asks_to_bind_an_api_key_not_to_sign_in() {
+    let app = app_with(|config| config.secret_key = Some(test_key())).await;
+    let cookie = app.login().await;
+    let kube = labelled_node(&app, "kube", "needs_login", &["executor:k8s"]).await;
+    let task = github_task(&app, "Pod build").await;
+    queue(&app, task.id).await;
+    let page = app.get("/ui/fleet", Some(&cookie)).await;
+    let chips = select_texts(&page, ".node-harness");
+    assert!(
+        chips
+            .iter()
+            .any(|c| c.contains("Bind an API key") && !c.contains("Needs sign-in")),
+        "{chips:?}"
+    );
+    assert!(
+        page.attrs(".node-harness a", "href")
+            .contains(&"#fleet-credentials".to_string()),
+        "{}",
+        page.body
+    );
+    let waiting = select_texts(&page, ".run-waiting");
+    assert!(
+        waiting.contains(
+            &"Waiting because: Claude Code needs an API key on every node that offers it: Bind \
+              an API key to it in Provider API credentials on the Fleet page"
+                .to_string()
+        ),
+        "{waiting:?}"
+    );
+    let needs = app.get("/ui/needs", Some(&cookie)).await;
+    let text = needs.text();
+    assert!(
+        text.contains("Bind an API key for Claude Code on kube"),
+        "{text}"
+    );
+    assert!(!text.contains("Sign in to Claude Code on kube"), "{text}");
+    assert!(!text.contains("claude auth login"), "{text}");
+    assert!(
+        needs
+            .attrs("a", "href")
+            .contains(&"/ui/fleet#fleet-credentials".to_string()),
+        "{}",
+        needs.body
+    );
+
+    // With a key bound to it: the API key chip and no card.
+    bind_key(&app, "kube-key", Some(kube)).await;
+    let page = app.get("/ui/fleet", Some(&cookie)).await;
+    let chips = select_texts(&page, ".node-harness");
+    assert!(
+        chips
+            .iter()
+            .any(|c| c.contains("API key") && !c.contains("Bind an API key")),
+        "{chips:?}"
+    );
+    let needs = app.get("/ui/needs", Some(&cookie)).await.text();
+    assert!(!needs.contains("Bind an API key"), "{needs}");
+}
+
+#[tokio::test]
+async fn a_signed_out_docker_node_still_asks_to_sign_in() {
+    let app = app_with(|config| config.secret_key = Some(test_key())).await;
+    let cookie = app.login().await;
+    labelled_node(&app, "dock", "needs_login", &["executor:docker"]).await;
+    let task = github_task(&app, "Container build").await;
+    queue(&app, task.id).await;
+    let page = app.get("/ui/fleet", Some(&cookie)).await;
+    let chips = select_texts(&page, ".node-harness");
+    assert!(
+        chips
+            .iter()
+            .any(|c| c.contains("Needs sign-in") && !c.contains("Bind an API key")),
+        "{chips:?}"
+    );
+    let waiting = select_texts(&page, ".run-waiting");
+    assert!(
+        waiting.contains(
+            &"Waiting because: Claude Code needs sign-in or an API key on every node that offers it"
+                .to_string()
+        ),
+        "{waiting:?}"
+    );
+    let needs = app.get("/ui/needs", Some(&cookie)).await.text();
+    assert!(needs.contains("Sign in to Claude Code on dock"), "{needs}");
+    assert!(!needs.contains("Bind an API key"), "{needs}");
+}

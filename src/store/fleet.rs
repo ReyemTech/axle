@@ -117,6 +117,12 @@ impl FleetNode {
         self.last_heartbeat_at
             .is_some_and(|t| now - t < NODE_OFFLINE_AFTER)
     }
+
+    /// Reports the label `executor:k8s`: its harnesses cannot sign in, only run on a vault
+    /// API key.
+    pub fn is_k8s(&self) -> bool {
+        self.labels.iter().any(|l| l == "executor:k8s")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

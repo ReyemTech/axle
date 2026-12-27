@@ -974,11 +974,15 @@ A card is one of:
   [`fleet.unclaimed_alert_minutes`](configuration.md), with why no node takes it: no node
   is online, no node matches its selector ("No node matches its selector (labels gpu)"),
   no node offers the harness, every node that offers it is draining, or the harness needs
-  sign-in or a vault API key on every node that offers it. **Open the run** goes to its page.
+  sign-in or a vault API key on every node that offers it (when only Kubernetes nodes offer
+  it, which cannot sign in, it says to bind an API key in Provider API credentials).
+  **Open the run** goes to its page.
 - **Node needs sign-in**: one per node and harness whose sign-in lapsed, "Sign in to
   Claude Code on macmini", with the command to run there (`claude auth login`,
   `codex login`). Until then the node runs nothing with that harness. A harness with a
-  vault API key bound to it runs signed out and gets no card. A decision: it shows at once.
+  vault API key bound to it runs signed out and gets no card. A Kubernetes node
+  (`executor:k8s`) cannot sign in, so its card reads "Bind an API key for Claude Code on
+  kube" and links to Provider API credentials on the Fleet page. A decision: it shows at once.
 - **Node offline**: a node that stopped sending heartbeats while runs wait, with what to
   start on it.
 - **Review**: a task in `review`, with a link to review the work. A review of a task you
@@ -1854,7 +1858,9 @@ terminal, the runs queued and running on them, and the last 50 runs that ended. 
   14:02 UTC", "Draining", "Not connected yet"), how busy it is ("1 of 2 busy"), each harness
   it offers with its version and "Signed in", "API key" (signed out, but a vault API key
   bound to it lets it take runs; it needs `AXL_SECRET_KEY`) or "Needs sign-in" (with "API key
-  bound to another node" when the only key for it is bound elsewhere), its permission profile in
+  bound to another node" when the only key for it is bound elsewhere; on a Kubernetes node,
+  `executor:k8s`, which cannot sign in, it reads "Bind an API key" and links to Provider API
+  credentials), its permission profile in
   words ("Sandboxed: edits and listed commands only" or "Full: no prompts, no sandbox"), its
   last heartbeat, its axl version and platform, its executor ("Executor local", from a
   label `executor:<name>`) and each label as a chip. A node whose executor is not `local`

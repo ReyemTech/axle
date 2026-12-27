@@ -145,7 +145,15 @@ pub fn unclaimed_reason(
             .iter()
             .any(|h| h.name == run.harness && harness_ready(n.id, h, vault))
     };
+    // Kubernetes nodes cannot sign in: when only they offer it, ask for a key alone.
+    let keys_only = offering.iter().all(|n| n.is_k8s());
     if !offering.iter().any(|n| ready(n)) {
+        if keys_only {
+            return format!(
+                "{harness} needs an API key on every node that offers it: Bind an API key to \
+                 it in Provider API credentials on the Fleet page"
+            );
+        }
         return format!("{harness} needs sign-in or an API key on every node that offers it");
     }
     if !offering.iter().any(|n| n.online(now)) {
@@ -156,6 +164,11 @@ pub fn unclaimed_reason(
         .iter()
         .any(|n| n.online(now) && n.status == NodeStatus::Active && ready(n));
     if !eligible {
+        if keys_only {
+            return format!(
+                "No node that offers {harness} is online, taking runs and on an API key"
+            );
+        }
         return format!(
             "No node that offers {harness} is online, taking runs and signed in or on an API key"
         );
@@ -192,6 +205,8 @@ pub struct NodeRow {
     pub labels: Vec<String>,
     /// From the label `executor:<name>`; `local` without one.
     pub executor: String,
+    /// `FleetNode::is_k8s`: its harnesses cannot sign in, only take a vault API key.
+    pub k8s: bool,
 }
 
 fn node_row(now: OffsetDateTime, n: &FleetNode, vault: &VaultBindings, busy: usize) -> NodeRow {
@@ -247,6 +262,7 @@ fn node_row(now: OffsetDateTime, n: &FleetNode, vault: &VaultBindings, busy: usi
             .filter(|e| !e.is_empty())
             .unwrap_or("local")
             .to_string(),
+        k8s: n.is_k8s(),
     }
 }
 
@@ -1272,6 +1288,40 @@ mod tests {
         assert_eq!(
             unclaimed_reason(&run, &signed_out, &anywhere, now),
             "Every node that offers it is busy"
+        );
+        // Only Kubernetes nodes offer it: they cannot sign in, so it asks for a key.
+        let k8s = |online: bool| FleetNode {
+            labels: vec!["executor:k8s".into()],
+            ..node("k", online, "needs_login")
+        };
+        assert_eq!(
+            unclaimed_reason(&run, &[k8s(true)], &none, now),
+            "Codex needs an API key on every node that offers it: Bind an API key to it in \
+             Provider API credentials on the Fleet page"
+        );
+        assert_eq!(
+            unclaimed_reason(&run, &[k8s(true), k8s(false)], &none, now),
+            unclaimed_reason(&run, &[k8s(true)], &none, now)
+        );
+        let keyed_offline = VaultBindings(vec![(None, "codex".into())]);
+        assert_eq!(
+            unclaimed_reason(
+                &run,
+                &[
+                    FleetNode {
+                        status: NodeStatus::Draining,
+                        ..k8s(true)
+                    },
+                    k8s(false)
+                ],
+                &keyed_offline,
+                now
+            ),
+            "No node that offers Codex is online, taking runs and on an API key"
+        );
+        assert_eq!(
+            unclaimed_reason(&run, &[k8s(true), split[0].clone()], &none, now),
+            "Codex needs sign-in or an API key on every node that offers it"
         );
         let picky = FleetRun {
             require_labels: vec!["executor:docker".into()],
