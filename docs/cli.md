@@ -1387,7 +1387,7 @@ environment the node settings come with it), `axl node exec-recipe --run R` (one
 the node's recipe: create, start, destroy) and `axl node git-credential` (the run's git
 credential helper, and `--print-token` for its `gh` wrapper). `status` also shows the
 node's executor and any recipe run whose `destroy` has not succeeded yet. See
-[Fleets](fleets.md) for `node.toml`, the [executors](fleets.md#executors-local-docker-or-a-recipe)
+[Fleets](fleets.md) for `node.toml`, the [executors](fleets.md#executors-local-docker-kubernetes-or-a-recipe)
 (a Docker node needs `claude setup-token` run once before its first run), the permission
 profiles and what a run does.
 
