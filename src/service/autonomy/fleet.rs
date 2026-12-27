@@ -10,6 +10,7 @@ use time::OffsetDateTime;
 
 use crate::domain::{FleetRunId, PlanState, Project, Task, WakeTrigger};
 use crate::service::capacity::{self, Candidate};
+use crate::service::fleet_credentials::{VaultBindings, harness_ready};
 use crate::settings::Effective;
 use crate::shared::links::is_github_key;
 use crate::store::{NewRun, NodeStatus, RunFilter, RunPurpose, StoreResult, placeable};
@@ -55,6 +56,7 @@ impl AutonomyService {
         if nodes.is_empty() {
             return Ok(0);
         }
+        let vault = VaultBindings::load(&*self.store, now).await?;
         let policy_max = self
             .lifecycle
             .fleet_limits(Some(project.id))
@@ -81,7 +83,7 @@ impl AutonomyService {
                     require_node.as_deref().is_none_or(|r| r == n.name)
                         && n.harnesses.iter().any(|h| {
                             h.name == harness
-                                && h.signed_in()
+                                && harness_ready(n.id, h, &vault)
                                 && crate::shared::fleet::version_accepted(&h.name, &h.version)
                         })
                 })

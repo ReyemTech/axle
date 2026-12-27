@@ -3814,6 +3814,7 @@ async fn fleet_needs(
     all: &settings::AllEffective,
     now: OffsetDateTime,
 ) -> StoreResult<Vec<NeedCard>> {
+    use crate::service::fleet_credentials::{VaultBindings, harness_ready};
     use crate::store::{NodeStatus, RunFilter, RunStatus, run_short};
     use crate::ui::fleet::{harness_name, run_state, unclaimed_reason};
     // Removed nodes too: a run queued or failed after the last node was removed still
@@ -3839,6 +3840,7 @@ async fn fleet_needs(
         .into_iter()
         .filter(|n| n.status != NodeStatus::Removed)
         .collect();
+    let vault = VaultBindings::load(&*state.store, now).await?;
     // The newest runs, for failures.
     let runs = state
         .store
@@ -3904,7 +3906,7 @@ async fn fleet_needs(
         if now - r.queued_at < alert {
             continue;
         }
-        let reason = unclaimed_reason(r, &nodes, now);
+        let reason = unclaimed_reason(r, &nodes, &vault, now);
         let title = labels.task_title(r.task_id).await?.unwrap_or_default();
         cards.push(fleet_card(
             Need::RunUnclaimed,
@@ -3920,7 +3922,12 @@ async fn fleet_needs(
         ));
     }
     for n in &nodes {
-        for h in n.harnesses.iter().filter(|h| !h.signed_in()) {
+        // A harness on a vault API key runs without a sign-in, so it needs no card.
+        for h in n
+            .harnesses
+            .iter()
+            .filter(|h| !harness_ready(n.id, h, &vault))
+        {
             let login = match h.name.as_str() {
                 "claude-code" => "claude auth login",
                 "codex" => "codex login",

@@ -6,12 +6,48 @@ use time::OffsetDateTime;
 use crate::delivery::seal::{self, SecretKey};
 use crate::domain::FleetNodeId;
 use crate::service::fleet::FleetService;
+use crate::shared::fleet::HarnessOffer;
 use crate::store::{
     FleetCredentialBinding, FleetCredentialFetch, FleetCredentialMetadata, FleetCredentialWrite,
-    FleetRun, StoreError,
+    FleetRun, Store, StoreError,
 };
 
 const AUDIT_ACTOR_OWNER: &str = "owner";
+
+/// The harnesses nodes can run on a vault credential: each active, unexpired API key's
+/// bindings with a compatible provider, as (node, or any node; harness). Metadata only, so it
+/// needs no `AXL_SECRET_KEY`. Subscription sign-ins stay on the node and never count.
+#[derive(Debug, Default)]
+pub struct VaultBindings(pub(crate) Vec<(Option<FleetNodeId>, String)>);
+
+impl VaultBindings {
+    pub async fn load(store: &dyn Store, now: OffsetDateTime) -> Result<Self, StoreError> {
+        let mut out = Vec::new();
+        for credential in store.fleet_credentials().await?.into_iter().filter(|c| {
+            c.status == "active" && c.expires_at.is_none_or(|expires_at| expires_at > now)
+        }) {
+            for b in store.fleet_credential_bindings(&credential.id).await? {
+                if validate_provider_binding(&credential.provider, &b.harness, &credential.config) {
+                    out.push((b.node_id, b.harness));
+                }
+            }
+        }
+        Ok(Self(out))
+    }
+
+    /// Whether a key bound to `harness` covers `node` (bound to it or to any node).
+    pub fn covers(&self, node: FleetNodeId, harness: &str) -> bool {
+        self.0
+            .iter()
+            .any(|(n, h)| h == harness && n.is_none_or(|n| n == node))
+    }
+}
+
+/// Whether `node` can run `harness`: signed in there, or on a vault API key bound to it. The
+/// claim, follow-up offers, autonomy dispatch and the UI's waiting text all use this rule.
+pub fn harness_ready(node: FleetNodeId, harness: &HarnessOffer, vault: &VaultBindings) -> bool {
+    harness.signed_in() || vault.covers(node, &harness.name)
+}
 
 struct DeliveredProviderCredential {
     env: Vec<(String, String)>,
@@ -226,37 +262,6 @@ impl FleetService {
             .await?)
     }
 
-    /// The harnesses `node` can run on a vault credential: an active, unexpired API key bound
-    /// to the harness for this node or any node, with a compatible provider. Metadata only, so
-    /// it needs no `AXL_SECRET_KEY`. Subscription sign-ins stay on the node and never count.
-    pub async fn vault_harnesses(&self, node: FleetNodeId) -> Result<Vec<String>, StoreError> {
-        let now = self.clock.now();
-        let mut out = Vec::new();
-        for credential in self
-            .store
-            .fleet_credentials()
-            .await?
-            .into_iter()
-            .filter(|c| {
-                c.status == "active" && c.expires_at.is_none_or(|expires_at| expires_at > now)
-            })
-        {
-            for b in self.store.fleet_credential_bindings(&credential.id).await? {
-                if (b.node_id.is_none() || b.node_id == Some(node))
-                    && validate_provider_binding(
-                        &credential.provider,
-                        &b.harness,
-                        &credential.config,
-                    )
-                    && !out.contains(&b.harness)
-                {
-                    out.push(b.harness);
-                }
-            }
-        }
-        Ok(out)
-    }
-
     /// Whether this run has a compatible credential binding. This reveals metadata only and
     /// does not require `AXL_SECRET_KEY`, so nodes can skip the vault request on ordinary runs.
     pub async fn run_api_key_available(
@@ -264,7 +269,9 @@ impl FleetService {
         run: &FleetRun,
         node: FleetNodeId,
     ) -> Result<bool, FleetCredentialError> {
-        Ok(self.vault_harnesses(node).await?.contains(&run.harness))
+        Ok(VaultBindings::load(&*self.store, self.clock.now())
+            .await?
+            .covers(node, &run.harness))
     }
 
     /// Atomically consumes a live run's binding, then opens the value server-side. The HTTP

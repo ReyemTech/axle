@@ -24,6 +24,7 @@ use crate::domain::{EnrollmentPurpose, FleetNodeId, FleetRunId, Task, TaskId, Ta
 use crate::events::Event;
 use crate::http::AppState;
 use crate::service::fleet::FleetError;
+use crate::service::fleet_credentials::{VaultBindings, harness_ready};
 use crate::shared::fleet::HARNESSES;
 use crate::store::{
     FleetNode, FleetRun, NodeStatus, RunFilter, RunOutcome, RunStatus, StoreResult, run_short,
@@ -110,7 +111,12 @@ pub fn board_text(run: &FleetRun) -> String {
 }
 
 /// Why a queued run waits, from the nodes as they are (`Need::RunUnclaimed`).
-pub fn unclaimed_reason(run: &FleetRun, nodes: &[FleetNode], now: OffsetDateTime) -> String {
+pub fn unclaimed_reason(
+    run: &FleetRun,
+    nodes: &[FleetNode],
+    vault: &VaultBindings,
+    now: OffsetDateTime,
+) -> String {
     let live: Vec<&FleetNode> = nodes
         .iter()
         .filter(|n| n.status != NodeStatus::Removed && run.placeable_on(n))
@@ -134,26 +140,25 @@ pub fn unclaimed_reason(run: &FleetRun, nodes: &[FleetNode], now: OffsetDateTime
     if offering.iter().all(|n| n.status == NodeStatus::Draining) {
         return format!("Every node that offers {harness} is draining");
     }
-    if offering.iter().all(|n| {
-        !n.harnesses
+    let ready = |n: &FleetNode| {
+        n.harnesses
             .iter()
-            .any(|h| h.name == run.harness && h.signed_in())
-    }) {
-        return format!("{harness} needs sign-in on every node that offers it");
+            .any(|h| h.name == run.harness && harness_ready(n.id, h, vault))
+    };
+    if !offering.iter().any(|n| ready(n)) {
+        return format!("{harness} needs sign-in or an API key on every node that offers it");
     }
     if !offering.iter().any(|n| n.online(now)) {
         return format!("No node that offers {harness} is online");
     }
     // Each condition holds on some node, but maybe not all on one.
-    let eligible = offering.iter().any(|n| {
-        n.online(now)
-            && n.status == NodeStatus::Active
-            && n.harnesses
-                .iter()
-                .any(|h| h.name == run.harness && h.signed_in())
-    });
+    let eligible = offering
+        .iter()
+        .any(|n| n.online(now) && n.status == NodeStatus::Active && ready(n));
     if !eligible {
-        return format!("No node that offers {harness} is online, taking runs and signed in");
+        return format!(
+            "No node that offers {harness} is online, taking runs and signed in or on an API key"
+        );
     }
     "Every node that offers it is busy".to_string()
 }
@@ -441,6 +446,7 @@ async fn render_fleet(
             ..RunFilter::default()
         })
         .await?;
+    let vault = VaultBindings::load(&*state.store, now).await?;
     let vault_ready = state.config.secret_key.is_some();
     let listing = if vault_ready {
         crate::http::fleet::service(state)
@@ -476,7 +482,7 @@ async fn render_fleet(
             let mut rows = run_rows(&mut labels, now, &live).await?;
             for (row, run) in rows.iter_mut().zip(&live) {
                 if run.status == RunStatus::Queued {
-                    row.waiting = Some(unclaimed_reason(run, &nodes, now));
+                    row.waiting = Some(unclaimed_reason(run, &nodes, &vault, now));
                 }
             }
             rows
@@ -1164,7 +1170,7 @@ mod tests {
     }
 
     #[test]
-    fn a_queued_run_waits_for_one_node_that_is_online_undrained_and_signed_in() {
+    fn a_queued_run_waits_for_one_node_that_is_online_undrained_and_ready() {
         use crate::domain::TokenId;
         use crate::store::{HarnessOffer, RunPurpose};
         let now = OffsetDateTime::UNIX_EPOCH + time::Duration::days(1);
@@ -1228,15 +1234,37 @@ mod tests {
             require_node: None,
             require_labels: Vec::new(),
         };
+        let none = VaultBindings::default();
         // Online but signed out, and signed in but offline: no node can take it.
         let split = [node("a", true, "needs_login"), node("b", false, "ok")];
         assert_eq!(
-            unclaimed_reason(&run, &split, now),
-            "No node that offers Codex is online, taking runs and signed in"
+            unclaimed_reason(&run, &split, &none, now),
+            "No node that offers Codex is online, taking runs and signed in or on an API key"
         );
         let ready = [node("a", true, "ok")];
         assert_eq!(
-            unclaimed_reason(&run, &ready, now),
+            unclaimed_reason(&run, &ready, &none, now),
+            "Every node that offers it is busy"
+        );
+        // Signed out everywhere: it waits for a sign-in, unless a vault key covers the node.
+        let signed_out = [node("a", true, "needs_login")];
+        assert_eq!(
+            unclaimed_reason(&run, &signed_out, &none, now),
+            "Codex needs sign-in or an API key on every node that offers it"
+        );
+        let other = VaultBindings(vec![(Some(FleetNodeId::new()), "codex".into())]);
+        assert_eq!(
+            unclaimed_reason(&run, &signed_out, &other, now),
+            "Codex needs sign-in or an API key on every node that offers it"
+        );
+        let keyed = VaultBindings(vec![(Some(signed_out[0].id), "codex".into())]);
+        assert_eq!(
+            unclaimed_reason(&run, &signed_out, &keyed, now),
+            "Every node that offers it is busy"
+        );
+        let anywhere = VaultBindings(vec![(None, "codex".into())]);
+        assert_eq!(
+            unclaimed_reason(&run, &signed_out, &anywhere, now),
             "Every node that offers it is busy"
         );
         let picky = FleetRun {
@@ -1244,7 +1272,7 @@ mod tests {
             ..run
         };
         assert_eq!(
-            unclaimed_reason(&picky, &ready, now),
+            unclaimed_reason(&picky, &ready, &none, now),
             "No node matches its selector (labels executor:docker)"
         );
     }

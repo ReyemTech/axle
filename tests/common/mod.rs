@@ -489,6 +489,50 @@ pub async fn token(store: &dyn Store) -> axle::domain::TokenId {
     id
 }
 
+/// Stores an active Anthropic API key in the fleet vault and binds it to `claude-code` on
+/// `node` (any node when `None`), so that harness runs signed out there.
+pub async fn bind_vault_key(
+    store: &dyn Store,
+    node: Option<axle::domain::FleetNodeId>,
+    now: time::OffsetDateTime,
+) {
+    let id = format!("vault-{}", uuid::Uuid::now_v7());
+    assert!(
+        store
+            .fleet_put_credential(
+                &axle::store::FleetCredentialWrite {
+                    id: id.clone(),
+                    provider: "anthropic".into(),
+                    config_version: 1,
+                    status: "active".into(),
+                    config: serde_json::json!({}),
+                    sealed: b"sealed-test-value".to_vec(),
+                    key_id: "test-key".into(),
+                    created_at: now,
+                    expires_at: None,
+                },
+                "owner",
+                now,
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .fleet_bind_credential(
+                &axle::store::FleetCredentialBinding {
+                    credential_id: id,
+                    harness: "claude-code".into(),
+                    node_id: node,
+                },
+                "owner",
+                now,
+            )
+            .await
+            .unwrap()
+    );
+}
+
 /// A temp SQLite database file (plus `-wal` / `-shm`), deleted on drop.
 pub struct TempDb(PathBuf);
 

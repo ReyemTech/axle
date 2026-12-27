@@ -150,16 +150,17 @@ async fn node(store: &dyn Store, clock: &TestClock, name: &str, capacity: u32) -
 
 /// The node's heartbeat: `claude-code` signed in, no runs reported.
 async fn beat(store: &dyn Store, node: &FleetNode, capacity: u32, now: OffsetDateTime) {
-    beat_at(store, node, capacity, now, "9.9.9").await;
+    beat_at(store, node, capacity, now, "9.9.9", "ok").await;
 }
 
-/// `beat`, reporting `claude-code` at `version`.
+/// `beat`, reporting `claude-code` at `version` with sign-in state `login`.
 async fn beat_at(
     store: &dyn Store,
     node: &FleetNode,
     capacity: u32,
     now: OffsetDateTime,
     version: &str,
+    login: &str,
 ) {
     store
         .fleet_heartbeat(
@@ -168,7 +169,7 @@ async fn beat_at(
                 harnesses: vec![HarnessOffer {
                     name: "claude-code".into(),
                     version: version.into(),
-                    login: "ok".into(),
+                    login: login.into(),
                 }],
                 capacity,
                 labels: Vec::new(),
@@ -636,7 +637,7 @@ store_matrix!(
         f.clock.advance(Duration::minutes(30));
         // The only node is online and signed in, but below `MIN_VERSIONS`: it could never
         // claim the run, so the round takes the subtask path.
-        beat_at(&*f.store, &f.node, 1, f.clock.now(), "1.0.0").await;
+        beat_at(&*f.store, &f.node, 1, f.clock.now(), "1.0.0", "ok").await;
         f.project_failing().await;
         assert!(
             f.followup_runs().await.is_empty(),
@@ -717,5 +718,37 @@ store_matrix!(
             .unwrap();
         f.project(unknown).await;
         assert_eq!(f.followup_runs().await.len(), 1);
+    }
+);
+
+store_matrix!(
+    a_signed_out_node_offers_a_followup_only_on_a_vault_key,
+    |store| async move {
+        let f = fx(store, 1).await;
+        f.project_failing().await;
+        f.tasks
+            .record_push(&f.harness, "/w/x", "feat/x", HEAD, false, false, None, None)
+            .await
+            .unwrap();
+        f.end_run().await;
+        f.clock.advance(Duration::minutes(30));
+        // Signed out with no vault key: the node could never claim it, so no fleet run.
+        beat_at(&*f.store, &f.node, 1, f.clock.now(), "9.9.9", "needs_login").await;
+        assert!(
+            !axle::service::fleet::followup_offered(
+                &*f.store,
+                &f.task,
+                "claude-code",
+                f.clock.now()
+            )
+            .await
+            .unwrap()
+        );
+        // A key bound to this node lets it run signed out: the round gets a fleet run.
+        common::bind_vault_key(&*f.store, Some(f.node.id), f.clock.now()).await;
+        f.project_failing().await;
+        let runs = f.followup_runs().await;
+        assert_eq!(runs.len(), 1, "a follow-up run on the vault key");
+        assert!(f.round().await["task"].is_null(), "no subtask");
     }
 );

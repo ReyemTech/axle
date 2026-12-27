@@ -274,6 +274,10 @@ impl Env {
     }
 
     async fn beat_with(&self, node: &FleetNode, harnesses: &[&str]) {
+        self.beat_login(node, harnesses, "ok").await;
+    }
+
+    async fn beat_login(&self, node: &FleetNode, harnesses: &[&str], login: &str) {
         self.store
             .fleet_heartbeat(
                 node.id,
@@ -283,7 +287,7 @@ impl Env {
                         .map(|h| HarnessOffer {
                             name: (*h).into(),
                             version: "9.9.9".into(),
-                            login: "ok".into(),
+                            login: login.into(),
                         })
                         .collect(),
                     capacity: 2,
@@ -488,3 +492,26 @@ store_matrix!(a_host_pinned_task_runs_only_on_that_node, |store: Arc<
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].require_node.as_deref(), Some("studio"));
 });
+
+store_matrix!(
+    a_signed_out_node_takes_autonomy_runs_on_a_vault_key,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let author = env.session("author").await;
+        let t = env.open(&author, "loose").await;
+        env.clock.advance(Duration::hours(1));
+        let node = env.node("macmini").await;
+        env.beat_login(&node, &["claude-code"], "needs_login").await;
+        env.set(&author, "work.autonomy", json!("pickup")).await;
+        env.set(&author, "fleet.auto_dispatch", json!(true)).await;
+        env.autonomy.tick().await.unwrap();
+        assert!(env.runs(t.id).await.is_empty(), "signed out, no vault key");
+
+        // A key bound to any node makes its harness ready without a sign-in.
+        common::bind_vault_key(&*env.store, None, env.now()).await;
+        env.autonomy.tick().await.unwrap();
+        let runs = env.runs(t.id).await;
+        assert_eq!(runs.len(), 1, "queued on the vault key");
+        assert_eq!(runs[0].harness, "claude-code");
+    }
+);

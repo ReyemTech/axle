@@ -609,3 +609,75 @@ async fn run_on_fleet_takes_the_selector_from_the_form_or_the_project() {
         "{needs}"
     );
 }
+
+#[tokio::test]
+async fn a_signed_out_node_on_a_vault_key_needs_no_sign_in() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let buildbox = node(&app, "buildbox", "needs_login").await;
+    let task = github_task(&app, "Keyed build").await;
+    queue(&app, task.id).await;
+    let page = app.get("/ui/fleet", Some(&cookie)).await;
+    let waiting = select_texts(&page, ".run-waiting");
+    assert!(
+        waiting.contains(
+            &"Waiting because: Claude Code needs sign-in or an API key on every node that offers it"
+                .to_string()
+        ),
+        "{waiting:?}"
+    );
+    let needs = app.get("/ui/needs", Some(&cookie)).await.text();
+    assert!(
+        needs.contains("Sign in to Claude Code on buildbox"),
+        "{needs}"
+    );
+
+    // A vault key bound to the node: it can take the run signed out.
+    let now = app.clock.now();
+    let store = &app.state.store;
+    assert!(
+        store
+            .fleet_put_credential(
+                &axle::store::FleetCredentialWrite {
+                    id: "keyed".into(),
+                    provider: "anthropic".into(),
+                    config_version: 1,
+                    status: "active".into(),
+                    config: serde_json::json!({}),
+                    sealed: b"sealed-test-value".to_vec(),
+                    key_id: "test-key".into(),
+                    created_at: now,
+                    expires_at: None,
+                },
+                "owner",
+                now,
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .fleet_bind_credential(
+                &axle::store::FleetCredentialBinding {
+                    credential_id: "keyed".into(),
+                    harness: "claude-code".into(),
+                    node_id: Some(buildbox),
+                },
+                "owner",
+                now,
+            )
+            .await
+            .unwrap()
+    );
+    let page = app.get("/ui/fleet", Some(&cookie)).await;
+    let waiting = select_texts(&page, ".run-waiting");
+    assert!(
+        waiting.contains(&"Waiting because: Every node that offers it is busy".to_string()),
+        "{waiting:?}"
+    );
+    let needs = app.get("/ui/needs", Some(&cookie)).await.text();
+    assert!(
+        !needs.contains("Sign in to Claude Code on buildbox"),
+        "{needs}"
+    );
+}
