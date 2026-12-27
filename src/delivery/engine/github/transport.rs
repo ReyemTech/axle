@@ -418,6 +418,11 @@ impl Transport {
         }
     }
 
+    /// The GitHub API base URL this transport talks to.
+    pub fn api_url(&self) -> &str {
+        &self.api_url
+    }
+
     /// Replaces the ETag cache with an empty one of `cap` bytes (tests, embedders).
     pub fn with_etag_cap(self, cap: usize) -> Self {
         *self.etags.lock().unwrap_or_else(|e| e.into_inner()) = EtagCache::new(cap);

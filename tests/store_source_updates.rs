@@ -662,3 +662,43 @@ store_matrix!(
         assert!(axle::service::skills::official_pending(&sources[0]));
     }
 );
+
+store_matrix!(a_new_commit_reads_only_its_changed_files, |store: Arc<
+    dyn Store,
+>| async move {
+    let stub = GithubStub::start().await;
+    let t = transport(&stub);
+    // The blob cache lives for the process: a unique repo keeps `cargo test` runs apart.
+    let repo = &format!("acme/blobs-{}", uuid::Uuid::now_v7().simple());
+    let same = skill("same");
+    commit_files(
+        &stub,
+        repo,
+        A,
+        &[(SKILL, "s1", &same), ("README.md", "r1", "one")],
+    );
+    commit_files(
+        &stub,
+        repo,
+        B,
+        &[(SKILL, "s1", &same), ("README.md", "r2", "two")],
+    );
+    let mut s = subscribe(&*store, repo, "review").await;
+    let first = axle::service::sources::fetch_source_layout(&t, &s)
+        .await
+        .unwrap();
+    s.revision = B.into();
+    let second = axle::service::sources::fetch_source_layout(&t, &s)
+        .await
+        .unwrap();
+    assert_eq!(first.contents.skills.len(), 1);
+    assert_eq!(first.contents.skills, second.contents.skills);
+    let reads = |path: &str| stub.paths().iter().filter(|p| p.contains(path)).count();
+    assert_eq!(
+        reads(&format!("/contents/{SKILL}?")),
+        1,
+        "{:?}",
+        stub.paths()
+    );
+    assert_eq!(reads("/contents/README.md?"), 2, "{:?}", stub.paths());
+});

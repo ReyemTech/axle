@@ -113,6 +113,47 @@ pub async fn subscribe_builtins(
 const MAX_EXTERNAL_DEPTH: usize = 2;
 const MAX_EXTERNAL_REPOS: usize = 16;
 const MAX_SOURCE_FILES: usize = 256;
+/// The bytes of source files kept in process by git blob SHA, so a new commit reads only
+/// the files it changed.
+const BLOB_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Source file bytes keyed by (API URL, repository, blob SHA), with their total size.
+type Blobs = (std::collections::HashMap<String, Arc<[u8]>>, usize);
+static BLOBS: std::sync::LazyLock<std::sync::Mutex<Blobs>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn blob_key(
+    transport: &crate::delivery::engine::github::transport::Transport,
+    repo: &crate::delivery::links::RepoRef,
+    sha: &str,
+) -> String {
+    format!(
+        "{}\n{}/{}\n{sha}",
+        transport.api_url(),
+        repo.owner,
+        repo.name
+    )
+}
+
+fn cached_blob(key: &str) -> Option<Vec<u8>> {
+    let blobs = BLOBS.lock().unwrap_or_else(|e| e.into_inner());
+    blobs.0.get(key).map(|b| b.to_vec())
+}
+
+fn keep_blob(key: String, bytes: &[u8]) {
+    if bytes.len() > BLOB_CACHE_BYTES {
+        return;
+    }
+    let mut blobs = BLOBS.lock().unwrap_or_else(|e| e.into_inner());
+    // shortcut: drops every blob when full, like `SkillCache`; an LRU only if hit rates show it.
+    if blobs.1 + bytes.len() > BLOB_CACHE_BYTES {
+        *blobs = Default::default();
+    }
+    blobs.1 += bytes.len();
+    if let Some(old) = blobs.0.insert(key, bytes.into()) {
+        blobs.1 -= old.len();
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -378,14 +419,25 @@ fn fetch_layout_inner<'a>(
                         }),
                     );
                 }
-                match crate::delivery::github::registry::read_file(
-                    transport, &repo, &commit, &path, reserve,
-                )
-                .await
-                {
-                    Ok(file) if file.bytes.len() <= reserve => {
-                        remaining.fetch_add(reserve - file.bytes.len(), Ordering::AcqRel);
-                        (Some((path, file.bytes)), None)
+                let key = blob_key(transport, &repo, &entry.sha);
+                let read = match cached_blob(&key) {
+                    Some(bytes) => Ok(bytes),
+                    None => crate::delivery::github::registry::read_file(
+                        transport, &repo, &commit, &path, reserve,
+                    )
+                    .await
+                    .map(|file| {
+                        // Kept only when GitHub confirms the blob the tree listed.
+                        if file.blob_sha == entry.sha {
+                            keep_blob(key, &file.bytes);
+                        }
+                        file.bytes
+                    }),
+                };
+                match read {
+                    Ok(bytes) if bytes.len() <= reserve => {
+                        remaining.fetch_add(reserve - bytes.len(), Ordering::AcqRel);
+                        (Some((path, bytes)), None)
                     }
                     Ok(_) => {
                         remaining.fetch_add(reserve, Ordering::AcqRel);
