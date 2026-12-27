@@ -1013,3 +1013,49 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(
+    a_re_add_whose_poll_fails_keeps_the_old_refs_card,
+    |store: Arc<dyn Store>| async move {
+        let repo = "other/skills";
+        let (update, before) = refresh_auto(&*store, repo, &[(SKILL, "2", &skill("new"))]).await;
+        assert_eq!(update, "review", "a card for main's head B");
+        // `dev` names C: the re-add reads it, but the poll's compare fails.
+        let stub = GithubStub::start().await;
+        commit_files(&stub, repo, C, &[(SKILL, "3", &skill("dev"))]);
+        stub.get(
+            &format!("/repos/{repo}/commits?per_page=1&sha=dev"),
+            vec![StubResponse::ok(json!([{ "sha": C }]))],
+        );
+        stub.get(
+            &format!("/repos/{repo}/compare/{A}...{C}?per_page=1"),
+            vec![StubResponse::status(500)],
+        );
+        assert!(
+            axle::service::sources::add(
+                &*store,
+                &transport(&stub),
+                &format!("{repo}@dev"),
+                axle::service::sources::Mode::Serve,
+                json!("all"),
+                now(),
+            )
+            .await
+            .is_err()
+        );
+        let card = open_card(store.open_pending_changes().await.unwrap(), repo);
+        assert_eq!(
+            (card["kind"].as_str(), card["to"].as_str()),
+            (Some("update"), Some(B))
+        );
+        let after = source(&*store, repo).await;
+        assert_eq!(
+            (
+                after.reference.as_str(),
+                after.revision.as_str(),
+                after.seen_commit.as_deref()
+            ),
+            ("main", A, before.seen_commit.as_deref())
+        );
+    }
+);

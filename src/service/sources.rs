@@ -1073,9 +1073,12 @@ async fn resave(
 ) -> StoreResult<(AgentSource, Checked)> {
     let mut update = None;
     let moved = s.reference != reference || s.path != path;
-    if moved {
-        supersede_update_cards(store, &s.repo, now).await?;
-    }
+    // Cards written for the old ref or path, superseded only once the re-add is saved.
+    let stale = if moved {
+        open_update_cards(store, &s.repo).await?
+    } else {
+        Vec::new()
+    };
     if poll {
         // The poll decides under the settings being saved (an `install` mode is reviewed).
         let view = AgentSource {
@@ -1148,31 +1151,39 @@ async fn resave(
         now,
     )
     .await?;
+    supersede(store, &stale, now).await?;
     let source = record_facts(store, transport, source, &checked, head.as_deref()).await?;
     Ok((source, checked))
 }
 
-/// Supersedes the open update cards of `repo`: written for another ref or path, approving one
-/// could move the source to a commit its new ref never named.
-async fn supersede_update_cards(
-    store: &dyn Store,
-    repo: &str,
-    now: OffsetDateTime,
-) -> StoreResult<()> {
-    for card in store.open_pending_changes().await? {
-        let update = card
-            .to_value
-            .as_ref()
-            .is_some_and(|v| v["kind"] == "update" || v["kind"] == "auto");
-        if card.kind == updates::KIND && card.subject == repo && update {
-            match store
-                .decide_pending_change(card.id, "superseded", "axle", now)
-                .await
-            {
-                // Decided meanwhile: nothing left to supersede.
-                Ok(_) | Err(StoreError::NotFound(_)) => {}
-                Err(e) => return Err(e),
-            }
+/// The ids of the open update cards of `repo`. Once a re-add moved the source to another ref
+/// or path, approving one could move it to a commit its new ref never named.
+async fn open_update_cards(store: &dyn Store, repo: &str) -> StoreResult<Vec<Uuid>> {
+    Ok(store
+        .open_pending_changes()
+        .await?
+        .into_iter()
+        .filter(|c| {
+            c.kind == updates::KIND
+                && c.subject == repo
+                && c.to_value
+                    .as_ref()
+                    .is_some_and(|v| v["kind"] == "update" || v["kind"] == "auto")
+        })
+        .map(|c| c.id)
+        .collect())
+}
+
+/// Supersedes the cards `ids` that are still open.
+async fn supersede(store: &dyn Store, ids: &[Uuid], now: OffsetDateTime) -> StoreResult<()> {
+    for id in ids {
+        match store
+            .decide_pending_change(*id, "superseded", "axle", now)
+            .await
+        {
+            // Decided or superseded meanwhile (by the poll's own card, say): nothing to do.
+            Ok(_) | Err(StoreError::NotFound(_)) => {}
+            Err(e) => return Err(e),
         }
     }
     Ok(())
