@@ -59,6 +59,8 @@ pub struct NodeConfig {
     pub executor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docker: Option<DockerConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k8s: Option<K8sConfig>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub recipe: BTreeMap<String, RecipeConfig>,
 }
@@ -94,6 +96,66 @@ pub struct DockerLogin {
     pub codex_auth: Option<String>,
 }
 
+/// `[k8s]`: each run in a locked-down pod of `image`, made with `kubectl run`. Provider API
+/// keys only: nothing is mounted from the node, and the pod fetches its key after the claim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct K8sConfig {
+    /// The kubeconfig context; default kubectl's current one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    pub namespace: String,
+    /// The axle-runner image: the harness CLIs, `git`, `ca-certificates` and the node's `axl`.
+    pub image: String,
+    /// The server as a pod reaches it (https, or loopback); default the node's `server_url`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_url: Option<String>,
+    #[serde(default = "default_k8s_cpu")]
+    pub cpu: String,
+    #[serde(default = "default_k8s_memory")]
+    pub memory: String,
+    #[serde(default = "default_k8s_ephemeral_storage")]
+    pub ephemeral_storage: String,
+    /// The `sizeLimit` of the run's `/work` emptyDir.
+    #[serde(default = "default_k8s_workdir_size")]
+    pub workdir_size: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_class: Option<String>,
+    /// The pod's `activeDeadlineSeconds` and the node's run limit; default 8 hours.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_deadline_secs: Option<u64>,
+}
+
+fn default_k8s_cpu() -> String {
+    "2".into()
+}
+fn default_k8s_memory() -> String {
+    "4Gi".into()
+}
+fn default_k8s_ephemeral_storage() -> String {
+    "20Gi".into()
+}
+fn default_k8s_workdir_size() -> String {
+    "10Gi".into()
+}
+
+impl K8sConfig {
+    /// For tests and examples: `image` in `namespace`, the other fields at their defaults.
+    pub fn new(namespace: &str, image: &str) -> Self {
+        Self {
+            context: None,
+            namespace: namespace.into(),
+            image: image.into(),
+            server_url: None,
+            cpu: default_k8s_cpu(),
+            memory: default_k8s_memory(),
+            ephemeral_storage: default_k8s_ephemeral_storage(),
+            workdir_size: default_k8s_workdir_size(),
+            runtime_class: None,
+            active_deadline_secs: None,
+        }
+    }
+}
+
 /// `[recipe.<name>]`: the owner's own scripts, run with `sh -c` as the node's user.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecipeConfig {
@@ -121,6 +183,7 @@ fn default_script_timeout() -> u64 {
 
 pub const LOCAL: &str = "local";
 pub const DOCKER: &str = "docker";
+pub const K8S: &str = "k8s";
 
 fn default_capacity() -> u32 {
     1
@@ -144,6 +207,7 @@ impl NodeConfig {
             harness: BTreeMap::new(),
             executor: None,
             docker: None,
+            k8s: None,
             recipe: BTreeMap::new(),
         }
     }
@@ -202,9 +266,10 @@ impl NodeConfig {
                     }
                 }
             }
+            K8S => self.check_k8s()?,
             name => {
                 let r = self.recipe.get(name).ok_or_else(|| {
-                    format!("executor `{name}` is not local, docker or a [recipe.{name}]")
+                    format!("executor `{name}` is not local, docker, k8s or a [recipe.{name}]")
                 })?;
                 if r.start.trim().is_empty() {
                     return Err(format!("[recipe.{name}] start is empty"));
@@ -217,7 +282,72 @@ impl NodeConfig {
         Ok(())
     }
 
-    /// `local`, `docker` or a recipe's name.
+    /// `[k8s]`: the fields `kubectl` needs, none it would read as an option, a node name that
+    /// is a label value, and a pod server URL the credential fetch accepts.
+    fn check_k8s(&self) -> Result<(), String> {
+        let k = self
+            .k8s
+            .as_ref()
+            .ok_or("executor = \"k8s\" needs a [k8s] table with a namespace and an image")?;
+        for (field, v) in [("namespace", &k.namespace), ("image", &k.image)] {
+            if v.trim().is_empty() {
+                return Err(format!("[k8s] {field} is empty"));
+            }
+        }
+        for v in [
+            k.context.as_ref(),
+            Some(&k.namespace),
+            Some(&k.image),
+            Some(&k.cpu),
+            Some(&k.memory),
+            Some(&k.ephemeral_storage),
+            Some(&k.workdir_size),
+            k.runtime_class.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if v.starts_with('-') {
+                return Err(format!("[k8s] value `{v}` may not start with -"));
+            }
+        }
+        if k.active_deadline_secs == Some(0) {
+            return Err("[k8s] active_deadline_secs must be above 0".into());
+        }
+        let label_ok = self.name.len() <= 63
+            && self.name.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && self.name.ends_with(|c: char| c.is_ascii_alphanumeric())
+            && self
+                .name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+        if !label_ok {
+            return Err(format!(
+                "the node name `{}` is not a Kubernetes label value (63 letters, digits, - _ . at most)",
+                self.name
+            ));
+        }
+        if k.server_url.is_none()
+            && !self.server_url.starts_with("https://")
+            && super::api::credential_transport_is_secure(&self.server_url)
+        {
+            return Err(format!(
+                "{} is this machine's loopback, which a pod cannot reach: set [k8s] server_url to \
+                 the server's https URL as a pod reaches it",
+                self.server_url
+            ));
+        }
+        let url = k.server_url.as_deref().unwrap_or(&self.server_url);
+        if !super::api::credential_transport_is_secure(url) {
+            return Err(format!(
+                "k8s runs fetch their API key from the server; use the server's https URL \
+                 (AXL_PUBLIC_URL), not {url}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// `local`, `docker`, `k8s` or a recipe's name.
     pub fn executor(&self) -> &str {
         self.executor
             .as_deref()
@@ -368,6 +498,19 @@ mod tests {
                 "may not start with -",
             ),
             ("executor = \"vm\"\n", "is not local, docker"),
+            ("executor = \"k8s\"\n", "needs a [k8s] table"),
+            (
+                "executor = \"k8s\"\n[k8s]\nnamespace = \"axl\"\nimage = \" \"\n",
+                "[k8s] image is empty",
+            ),
+            (
+                "executor = \"k8s\"\n[k8s]\nnamespace = \"axl\"\nimage = \"i\"\ncontext = \"--kubeconfig=/x\"\n",
+                "may not start with -",
+            ),
+            (
+                "executor = \"k8s\"\n[k8s]\nnamespace = \"axl\"\nimage = \"i\"\nactive_deadline_secs = 0\n",
+                "above 0",
+            ),
             (
                 "executor = \"vm\"\n[recipe.vm]\nstart = \" \"\n",
                 "start is empty",
@@ -385,6 +528,58 @@ mod tests {
             let err = NodeConfig::load(&home).unwrap_err();
             assert!(err.contains(want), "{extra}: {err}");
         }
+        // A k8s pod fetches its API key: plain http is refused off loopback, by the URL the
+        // pod uses.
+        let k8s = |server: &str, pod: &str, name: &str| {
+            std::fs::write(
+                NodeConfig::path(&home),
+                format!(
+                    "server_url = \"{server}\"\nname = \"{name}\"\nexecutor = \"k8s\"\n[k8s]\nnamespace = \"axl\"\nimage = \"runner:1\"\n{pod}"
+                ),
+            )
+            .unwrap();
+            NodeConfig::load(&home)
+        };
+        let err = k8s("http://axl.axl.svc:7420", "", "n").unwrap_err();
+        assert!(
+            err.contains("k8s runs fetch their API key from the server; use the server's https URL (AXL_PUBLIC_URL)"),
+            "{err}"
+        );
+        let err = k8s(
+            "https://axle.example",
+            "server_url = \"http://axl.axl.svc:7420\"\n",
+            "n",
+        )
+        .unwrap_err();
+        assert!(err.contains("https URL"), "{err}");
+        assert!(
+            k8s("https://axle.example", "", "bad name")
+                .unwrap_err()
+                .contains("label value")
+        );
+        assert!(
+            k8s("http://127.0.0.1:7420", "", "n")
+                .unwrap_err()
+                .contains("set [k8s] server_url")
+        );
+        assert!(
+            k8s(
+                "http://127.0.0.1:7420",
+                "server_url = \"https://axl.internal\"\n",
+                "n"
+            )
+            .is_ok()
+        );
+        let cfg = k8s(
+            "https://axle.example",
+            "server_url = \"https://axl.internal\"\n",
+            "mini.1",
+        )
+        .unwrap();
+        let k = cfg.k8s.as_ref().unwrap();
+        assert_eq!((k.cpu.as_str(), k.memory.as_str()), ("2", "4Gi"));
+        assert_eq!(k.workdir_size, "10Gi");
+        assert_eq!(cfg.reported_labels(), ["executor:k8s"]);
         std::fs::write(
             NodeConfig::path(&home),
             "server_url = \"x\"\nname = \"n\"\nlabels = [\"arm64\"]\nexecutor = \"vm\"\n[recipe.vm]\nstart = \"x\"\n",

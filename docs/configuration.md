@@ -528,6 +528,14 @@ tenant's node. Axle does not read, store, refresh, proxy, relay or upload Claude
 subscription credentials, and its sign-in guidance never collects browser or device-login
 output. See [Fleet credentials](fleets.md#provider-credentials-and-subscription-sign-in).
 
+A node's own settings live in its `~/.axl/node.toml`, not in the server's settings: see
+[`node.toml`](fleets.md#nodetoml). Its `executor` table, `[docker]` or `[k8s]`, says where
+each run runs. `[k8s]` takes `namespace` and `image` (required), `context`, `server_url`
+(https off loopback: the pod fetches its API key), the limits `cpu`, `memory`,
+`ephemeral_storage` (defaults `2`, `4Gi`, `20Gi`), `workdir_size` (default `10Gi`),
+`runtime_class` and `active_deadline_secs` (default 8 hours); see
+[Kubernetes](fleets.md#kubernetes).
+
 Follow-ups on a task a fleet run held queue a `followup` run by themselves; they have no
 setting of their own (see [Follow-ups on a fleet run's task](delivery.md#follow-ups-on-a-fleet-runs-task)).
 

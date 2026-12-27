@@ -40,16 +40,22 @@ impl RunDirs {
 /// Runs `bin args…` with stdin closed; `(exit success, stdout)`, `None` when it could not
 /// start or ran out of time.
 pub(super) async fn probe_cmd(bin: &str, args: &[&str]) -> Option<(bool, String)> {
+    probe_cmd_within(PROBE_TIMEOUT, bin, args).await
+}
+
+/// [`probe_cmd`] with its own time limit.
+pub(super) async fn probe_cmd_within(
+    limit: Duration,
+    bin: &str,
+    args: &[&str],
+) -> Option<(bool, String)> {
     let mut cmd = tokio::process::Command::new(bin);
     cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .env_remove(crate::session_mode::SESSION_ENV)
         .kill_on_drop(true);
-    let out = tokio::time::timeout(PROBE_TIMEOUT, cmd.output())
-        .await
-        .ok()?
-        .ok()?;
+    let out = tokio::time::timeout(limit, cmd.output()).await.ok()?.ok()?;
     Some((
         out.status.success(),
         String::from_utf8_lossy(&out.stdout).into_owned(),

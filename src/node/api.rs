@@ -310,7 +310,7 @@ impl NodeApi {
     }
 }
 
-fn credential_transport_is_secure(base: &str) -> bool {
+pub(super) fn credential_transport_is_secure(base: &str) -> bool {
     reqwest::Url::parse(base).is_ok_and(|url| {
         if url.scheme() == "https" {
             return true;

@@ -81,7 +81,13 @@ Fleet nodes (`axl node`) run tasks headless with the node machine's own harness 
   (`claude setup-token`'s token, Codex's `auth.json`), which axl never opens. The Claude
   token reaches the harness's environment from its file inside the container, never
   through `docker run -e`. A container run is stopped after 8 hours, so it never refreshes
-  the mounted logins.
+  the mounted logins. A Kubernetes run is a pod made with `kubectl run -i` that gets the
+  claim on stdin and no secret in its spec, env or a Secret; it runs as uid 10001 with every
+  capability dropped, no privilege escalation, a read-only root, `RuntimeDefault` seccomp
+  and no service account token, and mounts nothing from the node. It runs on provider API
+  keys only, fetched from the server after the claim, so a k8s node refuses a plain-`http`
+  server URL off loopback. The node's Role needs only pods, `pods/attach` and `pods/log`;
+  the node deletes a run's pod on a stop and after every run, and its leftovers at start.
 - **The human wins.** Cancelling, marking done or force-releasing a task cancels its live run
   in the same transaction; a lost or timed-out run's token is revoked by the scheduler.
 - **Audit.** Run events (queued, claimed, preparing, session bound, log capped, finished,
