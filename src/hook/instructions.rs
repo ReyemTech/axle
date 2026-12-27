@@ -45,18 +45,23 @@ pub fn read_cache(path: &Path) -> Option<Context> {
 
 /// `GET /v1/context`: the server's context (the cached one on `304`), `Ok(None)` from a
 /// server without the endpoint, else why it failed. A reply that fails the digest check is
-/// a failure, so the caller falls back to the cache.
+/// a failure, so the caller falls back to the cache. With `skills_mcp` it asks the server to
+/// leave out the skills the harness lists through the MCP Skills extension.
 pub(super) async fn fetch(
     client: &reqwest::Client,
     info: &SessionInfo,
     token: &str,
     cached: Option<&Context>,
+    skills_mcp: bool,
 ) -> Result<Option<Context>, String> {
     let url = format!("{}/v1/context", info.server_url.trim_end_matches('/'));
     let mut req = client.get(url).bearer_auth(token).header(
         crate::shared::protocol::SESSION_HEADER,
         info.session_id.to_string(),
     );
+    if skills_mcp {
+        req = req.header(crate::shared::protocol::SKILLS_HEADER, "mcp");
+    }
     if let Some(c) = cached {
         req = req.header(
             reqwest::header::IF_NONE_MATCH,
@@ -96,7 +101,10 @@ pub(super) async fn resolve(
 ) -> Option<Context> {
     let path = cache_path(home, info.project_key.as_deref());
     let cached = path.as_deref().and_then(read_cache);
-    match fetch(client, info, token, cached.as_ref()).await {
+    // This harness's last bridge saw it declare the MCP Skills extension.
+    let skills_mcp =
+        session_file::skills_marker_path(home, &info.harness).is_some_and(|p| p.exists());
+    match fetch(client, info, token, cached.as_ref(), skills_mcp).await {
         Ok(Some(c)) => {
             if let Some(path) = path.filter(|_| cached.as_ref() != Some(&c)) {
                 let _ = session_file::write_private_json(&path, &c);

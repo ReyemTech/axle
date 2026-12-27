@@ -4315,6 +4315,84 @@ store_matrix!(
 );
 
 store_matrix!(
+    session_start_leaves_out_skills_the_harness_lists_over_mcp,
+    |store: Arc<dyn Store>| async move {
+        let home = TempDir::new();
+        let l = live(store, &home.0).await;
+        let commit = "e".repeat(40);
+        l.state
+            .store
+            .put_source(&axle::store::AgentSourceWrite {
+                id: uuid::Uuid::now_v7(),
+                repo: "acme/skills".into(),
+                path: String::new(),
+                reference: "main".into(),
+                revision: commit.clone(),
+                policy: "review".into(),
+                mode: "serve".into(),
+                applies_to: json!("all"),
+                audience: json!([]),
+                live_commit: None,
+                seen_commit: Some(commit.clone()),
+                origin: None,
+                now: time::OffsetDateTime::now_utc(),
+            })
+            .await
+            .unwrap();
+        let skill = |name: &str| axle::service::sources::Skill {
+            name: name.into(),
+            description: "Review the diff.".into(),
+            body: "Read every hunk.".into(),
+            always: false,
+            path: format!("skills/{name}/SKILL.md"),
+            files: Default::default(),
+        };
+        // `Upper_Case` is outside the extension's name rule: only the tool path serves it.
+        l.state.skills.insert(
+            "acme/skills",
+            "",
+            &commit,
+            true,
+            vec![skill("review"), skill("Upper_Case")],
+        );
+        let run = || {
+            let (h, t) = (home.0.clone(), l.token.clone());
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    hook_envs(
+                        &h,
+                        &["session-start"],
+                        &json!({"source": "startup"}).to_string(),
+                        Some(&t),
+                        SLOW_OK,
+                    )
+                })
+                .await
+                .unwrap()
+            }
+        };
+
+        // No bridge of this harness has declared the extension yet: every skill is listed.
+        let ctx = within_budget(&run().await, "SessionStart");
+        assert!(ctx.contains("`review`"), "{ctx}");
+        assert!(ctx.contains("`Upper_Case`"), "{ctx}");
+
+        // The last bridge saw the harness declare it: its skills come over MCP instead.
+        let marker =
+            axle::bridge::session_file::skills_marker_path(&home.0, "claude-code").unwrap();
+        assert_eq!(
+            axle::bridge::session_file::skills_marker_path(&home.0, "../x"),
+            None
+        );
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(&marker, b"").unwrap();
+        let ctx = within_budget(&run().await, "SessionStart");
+        assert!(!ctx.contains("`review`"), "{ctx}");
+        assert!(ctx.contains("`Upper_Case`"), "{ctx}");
+    }
+);
+
+store_matrix!(
     session_start_instructions_fall_back_to_the_cache_then_the_rules,
     |store: Arc<dyn Store>| async move {
         let home = TempDir::new();

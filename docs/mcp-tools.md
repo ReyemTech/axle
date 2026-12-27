@@ -408,6 +408,15 @@ only for such a session (as it does for a 2026-07-28 client that declares the ex
 request's `_meta`). `/mcp` keeps no session, so a client that only declared it in
 `initialize` keeps the full list.
 
+The SessionStart hook runs before the harness negotiates, so the bridge leaves its answer on
+disk: at its first request it creates `~/.axl/skills-mcp/<harness>` when the harness declared
+the extension, and removes it when not. While that file exists, the hook asks
+`GET /v1/context` with `X-Axl-Skills: mcp`, and the SessionStart text lists only the skills
+the extension cannot serve. The first session of a harness on a machine, before any bridge
+of it has run, still gets the full list in both places. The file holds the last bridge's
+answer for that harness on the machine: after a switch to a client without the extension,
+the next SessionStart text can miss those skills once, and `whoami` still lists them.
+
 ### `plugin_answer`
 
 Records the user's answer to a plugin question, by its `id`, from [`whoami`](#whoami)'s `plugin_asks`

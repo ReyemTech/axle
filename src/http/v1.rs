@@ -1102,7 +1102,8 @@ async fn session_project(
 
 /// The agent instructions the session's project composes (`service::context`), for the
 /// SessionStart hook: `{instructions, bundle_rev}` with the rev as a strong ETag, or `304`
-/// when `If-None-Match` names it. Either way the session row records the rev.
+/// when `If-None-Match` names it. Either way the session row records the rev. With
+/// `X-Axl-Skills: mcp` the skills the MCP Skills extension serves are left out.
 async fn session_context(
     State(state): State<AppState>,
     Extension(AuthToken(token)): Extension<AuthToken>,
@@ -1114,10 +1115,19 @@ async fn session_context(
     let effective = settings::effective(&*state.store, r.project.as_ref().map(|p| p.id))
         .await
         .map_err(ApiError::internal)?;
-    let skills = state
+    let mut skills = state
         .session_skills(r.project.as_ref())
         .await
         .map_err(ApiError::internal)?;
+    if headers
+        .get(crate::shared::protocol::SKILLS_HEADER)
+        .is_some_and(|v| v == "mcp")
+    {
+        // The hook's harness lists these itself (`skills/list`), as `whoami` does.
+        skills
+            .skills
+            .retain(|x| crate::mcp::skills::skill(x).is_none());
+    }
     let asks = crate::service::plugin_asks::for_session(
         &*state.store,
         &r.agent.host,
