@@ -1847,7 +1847,8 @@ terminal, the runs queued and running on them, and the last 50 runs that ended. 
 
 - **Nodes**: each node's name and state in words ("Online", "Offline since 2026-12-21
   14:02 UTC", "Draining", "Not connected yet"), how busy it is ("1 of 2 busy"), each harness
-  it offers with its version and "Signed in" or "Needs sign-in", its permission profile in
+  it offers with its version and "Signed in", "API key" (signed out, but a vault API key
+  bound to it lets it take runs) or "Needs sign-in", its permission profile in
   words ("Sandboxed: edits and listed commands only" or "Full: no prompts, no sandbox"), its
   last heartbeat, its axl version and platform, its executor ("Executor local", from a
   label `executor:<name>`) and each label as a chip. A node whose executor is not `local`

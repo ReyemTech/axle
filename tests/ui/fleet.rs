@@ -675,6 +675,13 @@ async fn a_signed_out_node_on_a_vault_key_needs_no_sign_in() {
         waiting.contains(&"Waiting because: Every node that offers it is busy".to_string()),
         "{waiting:?}"
     );
+    let chips = select_texts(&page, ".node-harness");
+    assert!(
+        chips
+            .iter()
+            .any(|c| c.contains("API key") && !c.contains("Needs sign-in")),
+        "{chips:?}"
+    );
     let needs = app.get("/ui/needs", Some(&cookie)).await.text();
     assert!(
         !needs.contains("Sign in to Claude Code on buildbox"),

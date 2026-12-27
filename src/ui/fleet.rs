@@ -169,6 +169,8 @@ pub struct HarnessView {
     pub name: String,
     pub version: String,
     pub signed_in: bool,
+    /// Signed out, but a vault API key bound to it lets it take runs.
+    pub on_api_key: bool,
 }
 
 pub struct NodeRow {
@@ -190,7 +192,7 @@ pub struct NodeRow {
     pub executor: String,
 }
 
-fn node_row(now: OffsetDateTime, n: &FleetNode, busy: usize) -> NodeRow {
+fn node_row(now: OffsetDateTime, n: &FleetNode, vault: &VaultBindings, busy: usize) -> NodeRow {
     let online = n.online(now);
     let (aspect, state) = match (n.status, online) {
         (NodeStatus::Removed, _) => ("cancelled", "Removed".to_string()),
@@ -221,6 +223,7 @@ fn node_row(now: OffsetDateTime, n: &FleetNode, busy: usize) -> NodeRow {
                 name: harness_name(&h.name).to_string(),
                 version: h.version.clone(),
                 signed_in: h.signed_in(),
+                on_api_key: !h.signed_in() && harness_ready(n.id, h, vault),
             })
             .collect(),
         capacity: format!("{busy} of {} busy", n.capacity),
@@ -476,7 +479,7 @@ async fn render_fleet(
         nodes: nodes
             .iter()
             .filter(|n| n.status != NodeStatus::Removed)
-            .map(|n| node_row(now, n, busy(n.id)))
+            .map(|n| node_row(now, n, &vault, busy(n.id)))
             .collect(),
         live: {
             let mut rows = run_rows(&mut labels, now, &live).await?;
