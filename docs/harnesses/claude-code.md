@@ -228,7 +228,7 @@ replied, approved a plan, or a task the session owns moved; see
 socket, and the idle session starts a new turn with a short pointer such as:
 
 ```text
-[axl wake] Axle started this turn because the human replied to you; call fetch_inbox.
+[axl wake] Axle started this turn because the human replied to you in Axle; call fetch_inbox and answer with send_message (to the human), or task_post in a task's thread: a reply in your terminal does not reach them.
 ```
 
 The text is a pointer only: peer titles are framed as information and cut to 80

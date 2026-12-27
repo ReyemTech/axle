@@ -653,6 +653,10 @@ Without a home project the list is empty. With `task` set, `fetch_inbox` is read
 one thread, so `available_tasks` and `available_total` are left out. The `project` and
 `importance` filters apply to messages only, so they do not change the list.
 
+When the human wrote any returned message, `reply_note` reminds you to answer with
+[`send_message`](#send_message) to `{"human": true}` (or `task_post` in a task's thread):
+the human reads Axle, not your terminal. It is Axle's fixed text, not the human's.
+
 ### `ack_messages`
 
 Acknowledge messages from your inbox.

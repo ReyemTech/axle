@@ -2410,6 +2410,16 @@ store_matrix!(human_messages_are_framed_as_the_human, |store: Arc<
         agent["body"],
         format!("[axl from {PROJECT}/mac/claude-code in {PROJECT}] fyi {WRAP_TAIL}")
     );
+    // A message the human wrote comes with a note to answer through Axle, not the terminal.
+    assert_eq!(
+        inbox["reply_note"],
+        axle::mcp::tools::HUMAN_REPLY_NOTE,
+        "{inbox}"
+    );
+    ok(&reader, "ack_messages", json!({"ids": [human["id"]]})).await;
+    let inbox = ok(&reader, "fetch_inbox", json!({})).await;
+    assert_eq!(inbox["messages"].as_array().unwrap().len(), 1, "{inbox}");
+    assert!(inbox.get("reply_note").is_none(), "peer mail only: {inbox}");
     for c in [peer, reader] {
         c.cancel().await.unwrap();
     }

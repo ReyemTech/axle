@@ -4716,7 +4716,11 @@ fn ignored_for_routing(kind: TaskEventKind) -> bool {
 fn reason(trigger: WakeTrigger) -> &'static str {
     match trigger {
         WakeTrigger::RequestApproved => "the human approved a work request",
-        WakeTrigger::HumanReply => "the human replied to you; call fetch_inbox",
+        WakeTrigger::HumanReply => {
+            "the human replied to you in Axle; call fetch_inbox and answer with send_message (to \
+             the human), or task_post in a task's thread: a reply in your terminal does not reach \
+             them"
+        }
         WakeTrigger::HumanPost => "the human posted in your task",
         WakeTrigger::HumanDecision => "the human decided on your plan",
         WakeTrigger::StartNow => "the human started this task",
@@ -4748,7 +4752,10 @@ fn reason(trigger: WakeTrigger) -> &'static str {
         }
         WakeTrigger::HandoffContinue => "you are continuing from a session handoff",
         WakeTrigger::NewTask => "a new task was created in a project you work in",
-        WakeTrigger::DirectMessage => "the human sent you a message; call fetch_inbox",
+        WakeTrigger::DirectMessage => {
+            "the human sent you a message in Axle; call fetch_inbox and answer with send_message \
+             (to the human): a reply in your terminal does not reach them"
+        }
         WakeTrigger::PeerMessage => "another agent sent you a message; call fetch_inbox",
         WakeTrigger::DependencyReady => "the task your task waited on is ready",
         WakeTrigger::Dequeued => {

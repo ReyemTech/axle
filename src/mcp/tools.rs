@@ -207,6 +207,12 @@ pub struct SendMessageParams {
     pub options: Option<Vec<String>>,
 }
 
+/// `fetch_inbox`'s `reply_note` when the human wrote any returned message: they read Axle,
+/// so an answer left only in the agent's terminal never reaches them.
+pub const HUMAN_REPLY_NOTE: &str = "The human wrote at least one of these messages in Axle and reads \
+     replies there, not in your terminal: answer with send_message to {\"human\": true}, or \
+     task_post for a message in a task's thread.";
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct FetchInboxParams {
     /// Only messages about this project (key or display name).
@@ -1869,6 +1875,9 @@ impl AxleMcp {
             out.push(labels.message(&item.message).await?);
         }
         let mut reply = json!({ "messages": out });
+        if items.iter().any(|i| super::is_human_typed(&i.message)) {
+            reply["reply_note"] = json!(HUMAN_REPLY_NOTE);
+        }
         // Reading one thread is not the moment to offer new work.
         if p.task.is_none() {
             let (tasks, total, hidden) = match &me.project {
