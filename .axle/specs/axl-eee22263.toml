@@ -1,0 +1,23 @@
+[[spec]]
+name = "device-direct-chats-http"
+given = "A paired device has direct messages with an agent, alongside unrelated inbox, task-thread and agent-to-agent messages."
+when = "The authenticated device calls GET /v1/operator/chats with optional agent and before filters."
+then = "The response is read-only, contains only the documented direct-chat fields and messages, enforces the device role, and appears in the OpenAPI route contract."
+run = "cargo test --test server http_operator::device_direct_chats"
+expect = "fail"
+
+[[spec]]
+name = "direct-chats-store-scope"
+given = "Direct messages exist in both directions and across sessions, with unrelated message kinds and messages outside the requested agent/cursor scope."
+when = "The store-matrix direct chat query is exercised on each backend."
+then = "Only scoped direct message rows are returned, newest first, and cursor pagination remains bound to the same scope on SQLite and Postgres."
+run = "cargo test --test store store_chat::direct_chats"
+expect = "fail"
+
+[[spec]]
+name = "operator-openapi-route"
+given = "The Operator API route table includes the new direct chats endpoint."
+when = "The route table and generated OpenAPI parity test runs."
+then = "GET /v1/operator/chats is documented with its minimum device role, response schema, pagination and scope."
+run = "cargo test --test server http_operator::openapi_lists_every_operator_route"
+expect = "fail"
