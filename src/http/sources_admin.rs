@@ -137,6 +137,7 @@ fn checked_json(c: &Checked) -> Value {
         "external": c.contents.external,
         "requires_install_approval": c.contents.contents.requires_install_approval,
         "newer_commit": c.newer_commit,
+        "update": c.update,
     })
 }
 

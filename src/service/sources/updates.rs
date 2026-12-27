@@ -73,15 +73,62 @@ pub async fn poll_sources(store: &dyn Store, transport: &Transport, now: OffsetD
             return;
         }
     };
-    let settings = crate::service::settings::effective_or_defaults(store, None).await;
-    // The official marketplace is trusted as a whole `owner/repo` entry.
-    let mut trusted = settings.sources_trusted_owners();
-    trusted.extend(settings.official_marketplace());
+    let trusted = trusted_owners(store).await;
     for source in sources {
         if let Err(error) = poll_source(store, transport, &source, &trusted, now).await {
             eprintln!("axl: source poll {}: {error}", source.repo);
         }
     }
+}
+
+/// `sources.trusted_owners`, and the official marketplace as a whole `owner/repo` entry.
+pub async fn trusted_owners(store: &dyn Store) -> Vec<String> {
+    let settings = crate::service::settings::effective_or_defaults(store, None).await;
+    let mut trusted = settings.sources_trusted_owners();
+    trusted.extend(settings.official_marketplace());
+    trusted
+}
+
+/// `axl sources refresh` of an `auto` source: the update was applied (with a revert card).
+pub const REFRESH_APPLIED: &str = "applied";
+/// An update card waits for the owner's review.
+pub const REFRESH_REVIEW: &str = "review";
+/// Nothing new to apply: the source serves the ref's head, or the owner already decided it.
+pub const REFRESH_AT_HEAD: &str = "at_head";
+
+/// What a refresh's poll did, for the owner; `source` is the source as stored after it.
+pub async fn refresh_update(
+    store: &dyn Store,
+    source: &AgentSource,
+    outcome: PollOutcome,
+) -> StoreResult<&'static str> {
+    Ok(match outcome {
+        PollOutcome::AutoApplied => REFRESH_APPLIED,
+        PollOutcome::Review => REFRESH_REVIEW,
+        // An earlier poll saw this head: its update card may still be open.
+        PollOutcome::Unchanged
+            if store
+                .find_pending_change(KIND, &source.repo)
+                .await?
+                .is_some_and(|c| {
+                    c.state == "open" && c.to_value.as_ref().is_some_and(|v| v["kind"] == "update")
+                }) =>
+        {
+            REFRESH_REVIEW
+        }
+        PollOutcome::Unchanged | PollOutcome::Seen | PollOutcome::Pinned => REFRESH_AT_HEAD,
+        PollOutcome::Gone => {
+            return Err(StoreError::Invalid(format!(
+                "{} moved or is gone: it is pinned, and a card asks you to follow it again",
+                source.repo
+            )));
+        }
+        PollOutcome::Raced => {
+            return Err(StoreError::Conflict(
+                "the source changed while it was read; refresh again".into(),
+            ));
+        }
+    })
 }
 
 /// Polls one source: one conditional `commits` read, then the trees of the served and the new

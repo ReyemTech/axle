@@ -1145,10 +1145,13 @@ approve in the browser.
   not registered yet. A file's source that a source added here takes the place of ends in
   `(not served: …)`, or `(not served in <projects>: …)` when it is shadowed in some of the
   projects it applies to only (`shadowed_in` in `--json`: `null`, `"all"` or the project keys).
-- **`refresh`** reads a source again. Only an `auto` source moves to its ref's current head;
-  a `pin` or `review` source is read again at its commit, so new content never lands
-  without you. For a `review` source it says when the ref has a newer commit, which waits
-  for your review. It asks again for approval when the read holds code.
+- **`refresh`** reads a source again at its commit, so new content never lands without you.
+  An `auto` source is polled first, under the same rules as the hourly poll (trusted owner,
+  markdown only): it prints `applied` (the update serves now, with a revert card),
+  `update card opened for review`, or `already at head` (`check.update` in `--json`:
+  `applied`, `review` or `at_head`). For a `review` source, or an `auto` update that waits,
+  it says when the ref has a newer commit, which waits for your review. It asks again for
+  approval when the read holds code.
 - **`remove`** unsubscribes.
 - **`validate`** reads `owner/repo[@ref][:path]` as `add` would and saves nothing: push a
   skill or plugin layout to a branch and check what Axle keeps and drops before you add it.

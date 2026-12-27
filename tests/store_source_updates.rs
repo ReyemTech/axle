@@ -241,6 +241,130 @@ store_matrix!(auto_applies_for_trusted_owners_and_reverts, |store: Arc<
     );
 });
 
+/// `axl sources refresh` of an `auto` source subscribed at `A`, whose `main` moved to `B` with
+/// `files`; `acme` is a trusted owner. Returns the refresh's `update` and the stored source.
+async fn refresh_auto(
+    store: &dyn Store,
+    repo: &str,
+    files: &[(&str, &str, &str)],
+) -> (&'static str, AgentSource) {
+    use axle::settings::SettingScope;
+    let stub = GithubStub::start().await;
+    let t = transport(&stub);
+    commit_files(&stub, repo, A, &[(SKILL, "1", &skill("old"))]);
+    commit_files(&stub, repo, B, files);
+    head(&stub, repo, B);
+    for commit in [A, B] {
+        stub.get(
+            &format!("/repos/{repo}/commits?per_page=1&sha={commit}"),
+            vec![StubResponse::ok(json!([{ "sha": commit }]))],
+        );
+    }
+    store
+        .put_setting(
+            SettingScope::User,
+            "sources.trusted_owners",
+            Some(&json!(["acme"])),
+            "human",
+            now(),
+        )
+        .await
+        .unwrap();
+    subscribe(store, repo, "auto").await;
+    let (saved, checked) = axle::service::sources::refresh(store, &t, repo, now())
+        .await
+        .unwrap();
+    assert_eq!(
+        saved.revision, checked.commit,
+        "read at the commit it serves"
+    );
+    let update = checked.update.unwrap();
+    // A second refresh changes nothing: the poll saw this head.
+    let (_, again) = axle::service::sources::refresh(store, &t, repo, now())
+        .await
+        .unwrap();
+    let expected_again = if update == "applied" {
+        "at_head"
+    } else {
+        update
+    };
+    assert_eq!(again.update, Some(expected_again));
+    (update, source(store, repo).await)
+}
+
+fn open_card(cards: Vec<axle::store::PendingChange>, repo: &str) -> serde_json::Value {
+    let mine: Vec<_> = cards
+        .into_iter()
+        .filter(|c| c.kind == KIND && c.subject == repo)
+        .collect();
+    assert_eq!(mine.len(), 1, "one card");
+    mine[0].to_value.clone().unwrap()
+}
+
+store_matrix!(
+    refresh_of_an_untrusted_auto_source_opens_a_card,
+    |store: Arc<dyn Store>| async move {
+        let repo = "other/skills";
+        let (update, s) = refresh_auto(&*store, repo, &[(SKILL, "2", &skill("new"))]).await;
+        assert_eq!(update, "review");
+        assert_eq!(
+            (s.revision.as_str(), s.seen_commit.as_deref()),
+            (A, Some(B))
+        );
+        let card = open_card(store.open_pending_changes().await.unwrap(), repo);
+        assert_eq!(card["kind"], "update");
+        assert_eq!(card["reasons"], json!(["the owner is not trusted"]));
+    }
+);
+
+store_matrix!(
+    refresh_of_a_trusted_markdown_update_applies_with_a_revert_card,
+    |store: Arc<dyn Store>| async move {
+        let repo = "acme/skills";
+        let (update, s) = refresh_auto(&*store, repo, &[(SKILL, "2", &skill("new"))]).await;
+        assert_eq!(update, "applied");
+        assert_eq!(s.revision, B);
+        let card = open_card(store.open_pending_changes().await.unwrap(), repo);
+        assert_eq!(card["kind"], "auto");
+        // Reverted, a refresh does not apply it again.
+        let id = store.open_pending_changes().await.unwrap()[0].id;
+        assert!(decide(&*store, id, false, "owner", now()).await.unwrap());
+        let stub = GithubStub::start().await;
+        let t = transport(&stub);
+        head(&stub, repo, B);
+        commit_files(&stub, repo, A, &[(SKILL, "1", &skill("old"))]);
+        stub.get(
+            &format!("/repos/{repo}/commits?per_page=1&sha={A}"),
+            vec![StubResponse::ok(json!([{ "sha": A }]))],
+        );
+        let (_, checked) = axle::service::sources::refresh(&*store, &t, repo, now())
+            .await
+            .unwrap();
+        assert_eq!(checked.update, Some("at_head"));
+        assert_eq!(source(&*store, repo).await.revision, A);
+    }
+);
+
+store_matrix!(
+    refresh_of_a_trusted_non_markdown_update_opens_a_card,
+    |store: Arc<dyn Store>| async move {
+        let repo = "acme/tools";
+        let files = [
+            (SKILL, "1", skill("old")),
+            ("scripts/run.sh", "4", "echo hi\n".to_string()),
+        ];
+        let files: Vec<_> = files.iter().map(|(p, b, t)| (*p, *b, t.as_str())).collect();
+        let (update, s) = refresh_auto(&*store, repo, &files).await;
+        assert_eq!(update, "review");
+        assert_eq!(s.revision, A);
+        let card = open_card(store.open_pending_changes().await.unwrap(), repo);
+        assert_eq!(
+            card["reasons"],
+            json!(["the update touches a script or another non-markdown file"])
+        );
+    }
+);
+
 store_matrix!(
     a_rewritten_history_is_never_applied_automatically,
     |store: Arc<dyn Store>| async move {
