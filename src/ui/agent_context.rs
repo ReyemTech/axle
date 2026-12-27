@@ -250,6 +250,7 @@ pub async fn page(
     let stored = state.store.list_sources().await?;
     let live = state.store.live_config_snapshots().await?;
     let (from_files, file_disables) = skills::file_sources(&live, project.as_ref());
+    let bumps = state.source_bumps.clone();
     // A config-file source is read-only here, labelled with its file, and not served where
     // a source added here takes its place (`skills::shadows`).
     let files = from_files.into_iter().map(|s| {
@@ -314,7 +315,10 @@ pub async fn page(
                 },
                 policy: s.policy.clone(),
                 updates: if file.is_some() {
-                    "Pinned at the commit its file names".into()
+                    match crate::service::sources::bumps::label(&s, &bumps) {
+                        Some(follows) => format!("Pinned at the commit its file names; {follows}"),
+                        None => "Pinned at the commit its file names".into(),
+                    }
                 } else {
                     updates_line(&s)
                 },

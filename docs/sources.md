@@ -225,7 +225,7 @@ lock = ["source:obra/superpowers"]
 [[sources]]
 repo = "obra/superpowers"
 rev = "<full 40-character commit SHA>"   # required: the commit served
-ref = "main"                             # optional, informational
+ref = "main"                             # optional: an update PR when it moves
 path = ""                                # optional subdirectory
 mode = "auto"                            # auto | serve | install
 applies_to = "all"                       # or a list of project keys or ids
@@ -252,7 +252,12 @@ Every change to sources from a file waits on **Needs you** as a config change, e
 workspace repo that trusts merges: adding, removing or moving a source (a new `rev`, or a
 changed skills directory), and a disable. Until you approve, the approved list keeps serving.
 A changed `instructions.md` waits like any `agent.instructions` change (at once only when the
-binding trusts merges). A file source is pinned at its `rev`. A repo added with `axl sources` or
+binding trusts merges). A file source is pinned at its `rev`. One that names a `ref` follows it
+through the file: when the ref's head moves past `rev`, Axle opens a pull request in the file's
+repo that changes that `rev` line, at most one open per entry (see [Update PRs for sources that
+follow a ref](configuration.md#update-prs-for-sources-that-follow-a-ref)). `axl sources list`
+and the Agent context page show "follows `<ref>`" with the open PR's number (`follows`,
+`update_pr` and `warning` in the `--json` answer), or a warning when Axle can't write there. A repo added with `axl sources` or
 on the Agent context page takes the place of a file's source for the same repo in a project
 when it applies to that project and is not personal (its audience is empty); an `install`
 one still takes its place, so the harness installs it and Axle does not serve the file's

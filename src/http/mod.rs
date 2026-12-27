@@ -130,6 +130,9 @@ pub struct AppState {
     /// `None` when no GitHub credential can exist (no env token, no env App, no
     /// `AXL_SECRET_KEY`).
     pub credentials: Option<Arc<crate::delivery::github::resolver::CredentialResolver>>,
+    /// The last poll's update PRs of config-file sources that follow a ref
+    /// (`service::sources::bumps`).
+    pub source_bumps: Arc<crate::service::sources::bumps::BumpBoard>,
     /// The delivery engine's handle (Recheck now, link candidates, token expiry); `None`
     /// without a GitHub credential.
     pub engine_handle: Option<crate::delivery::engine::handle::EngineHandle>,
@@ -467,6 +470,7 @@ impl AppState {
             ))),
             github: None,
             credentials,
+            source_bumps: Arc::default(),
             engine_handle: None,
             review_client: None,
             merger: None,
@@ -757,7 +761,41 @@ impl AppState {
                                     }
                                 }
                             };
-                            tokio::join!(bootstrap, poll);
+                            // Config-file sources that follow a ref: an update PR in the
+                            // file's repo, at once and then on the source poll's cadence.
+                            let bumps = async {
+                                let resolver = bootstrap_state.credentials.as_deref();
+                                // Without a resolver nothing can write: every bump is a warning.
+                                let anonymous = crate::delivery::github::app::AppClient::new(
+                                    bootstrap_state.config.github.api_url.clone(),
+                                );
+                                let client = resolver.map_or(&anonymous, |r| r.app_client());
+                                let mint = |repo: crate::delivery::links::RepoRef| -> futures_util::future::BoxFuture<'_, _> {
+                                    Box::pin(async move {
+                                        match resolver {
+                                            Some(r) => r.mint_config_pr_token(&repo).await.map(|t| t.map(|t| t.token)),
+                                            None => Ok(None),
+                                        }
+                                    })
+                                };
+                                loop {
+                                    tokio::select! {
+                                        _ = bootstrap_term.wait() => return,
+                                        _ = crate::service::sources::bumps::poll_bumps(
+                                            &*bootstrap_state.store,
+                                            forge.transport(),
+                                            client,
+                                            &mint,
+                                            &bootstrap_state.source_bumps,
+                                        ) => {}
+                                    }
+                                    tokio::select! {
+                                        _ = bootstrap_term.wait() => return,
+                                        _ = tokio::time::sleep(crate::service::sources::updates::POLL_INTERVAL) => {}
+                                    }
+                                }
+                            };
+                            tokio::join!(bootstrap, poll, bumps);
                         });
                         // Each loop is boxed: inline, the join holds all their futures at
                         // once and polling it overflowed a debug build's 2 MiB test stack.

@@ -295,6 +295,43 @@ struct WirePullRequest {
     html_url: String,
 }
 
+/// An open pull request: its number, head branch and page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenPull {
+    pub number: u64,
+    pub branch: String,
+    pub html_url: String,
+}
+
+#[derive(Deserialize)]
+struct WireOpenPull {
+    number: u64,
+    html_url: String,
+    head: WireHead,
+    #[serde(default)]
+    merged_at: Option<String>,
+}
+
+/// A pull request from one branch: its number, page and whether it merged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchPull {
+    pub number: u64,
+    pub html_url: String,
+    pub merged: bool,
+}
+
+#[derive(Deserialize)]
+struct WireHead {
+    #[serde(rename = "ref")]
+    reference: String,
+    repo: Option<WireHeadRepo>,
+}
+
+#[derive(Deserialize)]
+struct WireHeadRepo {
+    full_name: String,
+}
+
 fn config_path(path: &str) -> bool {
     matches!(path, "axle.toml" | ".axle/config.toml")
 }
@@ -945,6 +982,134 @@ impl AppClient {
             number: wire.number,
             html_url: wire.html_url,
         })
+    }
+
+    /// The web host pull request and compare links point at (`https://github.com`, or the
+    /// Enterprise host).
+    pub fn web_url(&self) -> &str {
+        &self.oauth_url
+    }
+
+    /// The open pull requests of `repo` whose head is a branch of `repo` itself starting with
+    /// `prefix` (a fork's branch of the same name is not Axle's).
+    /// shortcut: reads the first 100 only, so an older bump PR past them stays open; page
+    /// through them if a repo with that many open PRs follows refs.
+    pub async fn open_pulls_with_prefix(
+        &self,
+        token: &SecretToken,
+        repo: &str,
+        prefix: &str,
+    ) -> Result<Vec<OpenPull>, CredentialError> {
+        if !valid_repo(repo) {
+            return Err(CredentialError::Mint("invalid pull request target".into()));
+        }
+        let path = format!("/repos/{repo}/pulls?state=open&per_page=100");
+        let (status, body, _) = self.send_full("GET", &path, Auth::Token(token)).await?;
+        if !(200..=299).contains(&status) {
+            return Err(CredentialError::Mint(format!(
+                "pull requests: HTTP {status}"
+            )));
+        }
+        let pulls: Vec<WireOpenPull> = decode(&body)?;
+        Ok(pulls
+            .into_iter()
+            .filter(|p| {
+                p.head.reference.starts_with(prefix)
+                    && p.head
+                        .repo
+                        .as_ref()
+                        .is_some_and(|r| r.full_name.eq_ignore_ascii_case(repo))
+            })
+            .map(|p| OpenPull {
+                number: p.number,
+                branch: p.head.reference,
+                html_url: p.html_url,
+            })
+            .collect())
+    }
+
+    /// The pull requests of `repo` in `state` (`open` or `closed`) whose head is `branch` of
+    /// `repo` itself, newest first (the first 30).
+    pub async fn pulls_at(
+        &self,
+        token: &SecretToken,
+        repo: &str,
+        branch: &str,
+        state: &str,
+    ) -> Result<Vec<BranchPull>, CredentialError> {
+        let owner = repo.split('/').next().unwrap_or_default();
+        if !valid_repo(repo) || !valid_ref(branch) || !matches!(state, "open" | "closed") {
+            return Err(CredentialError::Mint("invalid pull request target".into()));
+        }
+        let path = format!("/repos/{repo}/pulls?state={state}&head={owner}:{branch}");
+        let (status, body, _) = self.send_full("GET", &path, Auth::Token(token)).await?;
+        if !(200..=299).contains(&status) {
+            return Err(CredentialError::Mint(format!(
+                "pull requests: HTTP {status}"
+            )));
+        }
+        let pulls: Vec<WireOpenPull> = decode(&body)?;
+        Ok(pulls
+            .into_iter()
+            .filter(|p| p.head.reference == branch)
+            .map(|p| BranchPull {
+                number: p.number,
+                html_url: p.html_url,
+                merged: p.merged_at.is_some(),
+            })
+            .collect())
+    }
+
+    /// Deletes `branch` of `repo`; one that is already gone is no error.
+    pub async fn delete_branch(
+        &self,
+        token: &SecretToken,
+        repo: &str,
+        branch: &str,
+    ) -> Result<(), CredentialError> {
+        if !valid_repo(repo) || !valid_ref(branch) {
+            return Err(CredentialError::Mint("invalid branch target".into()));
+        }
+        let (status, _, _) = self
+            .send_body(
+                "DELETE",
+                &format!("/repos/{repo}/git/refs/heads/{branch}"),
+                Auth::Token(token),
+                None,
+            )
+            .await?;
+        // 422: already gone.
+        match status {
+            200..=299 | 404 | 422 => Ok(()),
+            s => Err(CredentialError::Mint(format!("delete branch: HTTP {s}"))),
+        }
+    }
+
+    /// Closes pull request `number` of `repo` and deletes its head `branch`.
+    pub async fn close_pull(
+        &self,
+        token: &SecretToken,
+        repo: &str,
+        number: u64,
+        branch: &str,
+    ) -> Result<(), CredentialError> {
+        if !valid_repo(repo) || !valid_ref(branch) {
+            return Err(CredentialError::Mint("invalid pull request target".into()));
+        }
+        let (status, _, _) = self
+            .send_body(
+                "PATCH",
+                &format!("/repos/{repo}/pulls/{number}"),
+                Auth::Token(token),
+                Some(&serde_json::json!({ "state": "closed" })),
+            )
+            .await?;
+        if !(200..=299).contains(&status) {
+            return Err(CredentialError::Mint(format!(
+                "close pull request: HTTP {status}"
+            )));
+        }
+        self.delete_branch(token, repo, branch).await
     }
 
     /// `DELETE /installation/token` with `token` as auth: revokes it at GitHub. 204 and 401
