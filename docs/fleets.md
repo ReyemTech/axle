@@ -49,7 +49,7 @@ name = "macmini"                 # each run's agent is <name>.f<slot>, e.g. macm
 capacity = 1                     # runs at once
 work_root = "~/.axl/runs"        # one directory per run
 labels = ["arm64"]
-executor = "local"               # or "docker", or a [recipe.<name>] (see Executors)
+executor = "local"               # or "docker", "k8s", or a [recipe.<name>] (see Executors)
 permission_profile = "sandboxed" # or "full"
 allow = ["Bash(cargo:*)"]        # Claude Code's extra tools under acceptEdits
 
@@ -153,7 +153,7 @@ node's (`run_lost`) is stopped with `SIGTERM` to its whole process group, then `
 after 10 seconds. When the daemon itself stops, its runs stop with it; Axle then retries
 them once their lease lapses.
 
-## Executors: local, Docker or a recipe
+## Executors: local, Docker, Kubernetes or a recipe
 
 `executor` in `node.toml` says where a node runs each run:
 
@@ -161,6 +161,7 @@ them once their lease lapses.
 |---|---|
 | `local` (default) | A child process on the node, as above. |
 | `docker` | A disposable container per run, from the `[docker]` image. |
+| `k8s` | A locked-down pod per run, from the `[k8s]` image, made with `kubectl`. |
 | any other name | The owner's own scripts in `[recipe.<name>]` make and remove an environment per run. |
 
 Only whoever can write `node.toml` defines an executor: a project, a run or a repository
@@ -232,6 +233,83 @@ Each run is `docker run --rm -i --init`, named `axl-run-<run>` and labelled
 A run in a container clones with its GitHub App token only: without one, it has no git
 credentials and can clone public repositories only. The node probes the image (its
 harnesses' `--version`) every 5 minutes; pull or build the image before you start the node.
+
+### Kubernetes
+
+```toml
+executor = "k8s"
+
+[k8s]
+namespace = "axl-runs"
+image = "ghcr.io/reyemtech/axle-runner:X.Y.Z"   # the same axl version as the node
+context = "prod"                 # optional; default kubectl's current context
+server_url = "https://axle.example.com"          # the server as a pod reaches it; default server_url
+cpu = "2"                        # limits; these are the defaults
+memory = "4Gi"
+ephemeral_storage = "20Gi"
+workdir_size = "10Gi"            # sizeLimit of the run's /work emptyDir
+runtime_class = "gvisor"         # optional runtimeClassName
+active_deadline_secs = 28800     # optional; default 8 hours, also the node's run limit
+```
+
+A k8s node runs on **provider API keys only**: nothing is mounted from the node, and there
+is no sign-in. It reports every harness its image answers as `needs_login`, so Axle gives
+it a run only when a [vault API key](#provider-credentials-and-subscription-sign-in) is
+bound to that harness; the run fetches the key from the server once it is claimed. That
+fetch needs **https** off loopback: a node whose pod server URL is plain `http` on another
+host fails at start with "k8s runs fetch their API key from the server; use the server's
+https URL (AXL_PUBLIC_URL)". A loopback `server_url` (a pod's loopback is the pod itself)
+needs `[k8s] server_url`.
+
+Each run is one `kubectl` call, which the node's own kubeconfig authorizes:
+
+```sh
+kubectl --context <ctx> -n <namespace> run axl-run-<run> --image=<image> --restart=Never \
+  --rm -i --quiet --labels=axl.run=<run>,axl.node=<node> --overrides=<pod>
+```
+
+- **The claim on stdin:** the container has `stdin` and `stdinOnce` set and runs
+  `axl node exec-run` directly (no shell: Kubernetes rewrites `$(VAR)` and `$$`). kubectl's
+  exit code is the pod's: 0 once the run reported its end, else the run fails with that
+  code (137: killed for memory, the deadline or disk use).
+- **Locked down:** uid and gid 10001 (`runAsNonRoot`), all capabilities dropped,
+  `allowPrivilegeEscalation: false`, a read-only root filesystem, `RuntimeDefault` seccomp,
+  no service account token (`automountServiceAccountToken: false`) and
+  `shareProcessNamespace: true` (so `SIGTERM` reaches the harness). The run directory is an
+  emptyDir at `/work` with `workdir_size` as its limit; the home and `/tmp` are emptyDirs
+  too. No secret is in the pod spec, its env or a Kubernetes Secret.
+- **The pod is the sandbox:** the run inside is `full` (no prompts).
+- **Stopping:** a signal to `kubectl` leaves the pod running, so on a cancel, at the run
+  limit and after every run the node runs `kubectl delete pod axl-run-<run> --wait=false`;
+  the pod's 10-second grace does the rest. `activeDeadlineSeconds` stops a pod the node
+  lost track of.
+- **After a crash:** at start-up the node runs `kubectl delete pod -l axl.node=<node>`.
+- **Probing** starts a pod per harness (about 2 s each, at most 2 minutes), so the node
+  probes every 30 minutes, not every 5, and only while it has no runs. Push the image
+  before you start the node.
+
+The node's ServiceAccount (or user) needs this Role in the namespace, and nothing more:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: axl-node
+  namespace: axl-runs
+rules:
+- apiGroups: [""]
+  resources: [pods]
+  verbs: [create, get, list, watch, delete]
+- apiGroups: [""]
+  resources: [pods/attach]
+  verbs: [create, get]   # get: kubectl 1.30+ attaches over WebSocket first
+- apiGroups: [""]
+  resources: [pods/log]
+  verbs: [get]           # kubectl run -i reads the logs from before the attach
+```
+
+No `secrets`, no `pods/exec`, no `events`. The measurements behind these choices are in
+[the k8s executor spike](superpowers/specs/2026-12-27-k8s-executor-spike.md).
 
 ### Recipes
 

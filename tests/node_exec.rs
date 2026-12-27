@@ -133,6 +133,24 @@ done
 exec "$ep" "$@"
 "#;
 
+/// The fake `kubectl`: logs each call; a probe pod runs its command here (the real `axl` and
+/// the fake `claude` "in the image"); a run pod saves its stdin (the claim) next to the link,
+/// then sleeps while a `kubectl.hold` file exists and exits with the `kubectl.exit` code.
+const KUBECTL: &str = r#"#!/bin/sh
+d="$(dirname "$0")"
+printf '%s\n' "$*" >> "$d/kubectl.calls"
+case "$*" in
+  *" delete pod "*) exit 0 ;;
+  *'"command":["axl","--version"]'*) exec axl --version ;;
+  *'"command":["claude","--version"]'*) exec claude --version ;;
+  *'"exec-run"'*)
+    cat > "$d/kubectl.stdin"
+    while [ -f "$d/kubectl.hold" ]; do sleep 0.1; done
+    exit "$(cat "$d/kubectl.exit" 2>/dev/null || echo 0)" ;;
+esac
+exit 1
+"#;
+
 /// The fake `codex`: only its version.
 const CODEX: &str = "#!/bin/sh\necho 'codex-cli 0.180.0'\n";
 
@@ -159,6 +177,11 @@ impl Drop for Node {
 impl Node {
     /// A server, a GitHub project task, and this machine enrolled through `axl node enroll`.
     async fn new() -> Self {
+        Self::build(false).await
+    }
+
+    /// [`Node::new`], with `AXL_SECRET_KEY` set (`sealed`): vault keys are usable.
+    async fn build(sealed: bool) -> Self {
         let opts: SqliteConnectOptions = "sqlite::memory:".parse().unwrap();
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
@@ -177,6 +200,10 @@ impl Node {
         let config = ServerConfig::from_lookup(|k| match k {
             "DATABASE_URL" => Some("sqlite::memory:".into()),
             "AXL_GITHUB_API_URL" => Some(github_url.clone()),
+            // A k8s node offers its harnesses signed out: they run on a sealed vault key.
+            "AXL_SECRET_KEY" if sealed => {
+                Some("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=".into())
+            }
             _ => None,
         })
         .unwrap();
@@ -300,6 +327,22 @@ impl Node {
             "executor = \"docker\"",
             "[docker]\nimage = \"axl-fleet:test\"\n[docker.login]\nclaude_token = \"{bin}/claude-token\"\ncodex_auth = \"{bin}/auth.json\"",
         );
+    }
+
+    /// `executor = "k8s"` with the fake `kubectl`, the real `axl` "in the image", and a vault
+    /// key bound to Claude Code (a pod has no sign-in).
+    async fn k8s(&self) {
+        common::fake_bin::fake_bin(&self.bin, "kubectl", KUBECTL);
+        let _ = std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_axl"), self.bin.join("axl"));
+        self.configure(
+            "executor = \"k8s\"",
+            "[k8s]\nnamespace = \"axl-runs\"\nimage = \"axle-runner:test\"\ncontext = \"kind-test\"\nserver_url = \"https://axle.test\"",
+        );
+        common::bind_vault_key(&*self.state.store, None, time::OffsetDateTime::now_utc()).await;
+    }
+
+    fn kubectl_calls(&self) -> String {
+        self.file("kubectl.calls")
     }
 
     /// `executor = "vm"`: a recipe whose scripts are fakes, `create_timeout_secs` as given.
@@ -1076,4 +1119,99 @@ async fn a_restarted_daemon_destroys_what_the_last_one_left() {
     })
     .await;
     wait_for("the journal entry to go", || !journal(&node, run).exists()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_k8s_run_gets_the_claim_on_stdin_and_reports_kubectls_exit_code() {
+    let mut node = Node::build(true).await;
+    node.k8s().await;
+    std::fs::write(node.bin.join("kubectl.exit"), "42").unwrap();
+    let run = node.queue().await;
+    node.start();
+    let ended = node.wait_ended(run).await;
+    assert_eq!(ended.exit_code, Some(42), "{ended:?}");
+    assert!(
+        ended
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("kubectl exited with 42"),
+        "{ended:?}"
+    );
+
+    // The claim, with the run's token, arrived on stdin; the pod runs `full`.
+    let stdin: serde_json::Value = serde_json::from_str(&node.file("kubectl.stdin")).unwrap();
+    assert_eq!(stdin["run"], run.as_uuid().to_string());
+    let token = stdin["token"].as_str().unwrap().to_string();
+    assert!(token.len() > 20, "{stdin}");
+    assert_eq!(stdin["node"]["permission_profile"], "full");
+    assert_eq!(stdin["node"]["work_root"], "/work");
+    assert_eq!(stdin["node"]["server_url"], "https://axle.test");
+
+    let name = format!("axl-run-{}", run.as_uuid());
+    let calls = node.kubectl_calls();
+    let run_call = calls
+        .lines()
+        .find(|c| c.contains("exec-run"))
+        .unwrap_or_else(|| panic!("no kubectl run: {calls}"));
+    assert!(
+        run_call.starts_with(&format!(
+            "--context kind-test -n axl-runs run {name} --image=axle-runner:test --restart=Never --rm -i --quiet"
+        )),
+        "{run_call}"
+    );
+    assert!(
+        run_call.contains(&format!("--labels=axl.run={},axl.node=mini", run.as_uuid())),
+        "{run_call}"
+    );
+    assert!(
+        !calls.contains(&token),
+        "no token in kubectl's argv: {calls}"
+    );
+    // At start-up the sweep; after the run its pod is deleted (a no-op after `--rm`).
+    assert!(
+        calls.lines().next().unwrap_or_default()
+            == "--context kind-test -n axl-runs delete pod -l axl.node=mini --wait=false --ignore-not-found --request-timeout=30s",
+        "{calls}"
+    );
+    wait_for("kubectl delete pod", || {
+        node.kubectl_calls()
+            .contains(&format!("delete pod {name} --wait=false"))
+    })
+    .await;
+    let nodes = node.state.store.fleet_nodes().await.unwrap();
+    assert!(
+        nodes[0].labels.contains(&"executor:k8s".to_string()),
+        "{nodes:?}"
+    );
+    let claude = nodes[0]
+        .harnesses
+        .iter()
+        .find(|h| h.name == "claude-code")
+        .unwrap();
+    assert_eq!(claude.login, "needs_login", "a pod has no sign-in");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_a_k8s_run_deletes_its_pod() {
+    let mut node = Node::build(true).await;
+    node.k8s().await;
+    std::fs::write(node.bin.join("kubectl.hold"), "").unwrap();
+    let run = node.queue().await;
+    node.start();
+    wait_for("the pod to get its claim", || {
+        node.bin.join("kubectl.stdin").exists()
+    })
+    .await;
+    axle::http::fleet::service(&node.state)
+        .cancel_run(run, "human")
+        .await
+        .unwrap()
+        .unwrap();
+    let name = format!("axl-run-{}", run.as_uuid());
+    wait_for("kubectl delete pod on stop", || {
+        node.kubectl_calls()
+            .contains(&format!("delete pod {name} --wait=false"))
+    })
+    .await;
 }

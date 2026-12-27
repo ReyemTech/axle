@@ -8,6 +8,7 @@ pub mod docker;
 pub mod exec;
 pub mod git_credential;
 pub mod harness;
+pub mod k8s;
 pub mod recipe;
 
 use std::collections::HashMap;
@@ -42,7 +43,17 @@ fn tick() -> Duration {
         .map_or(TICK, Duration::from_millis)
 }
 
-/// How long a run may go before the node stops it: 8 h in a container, a recipe's
+/// How often the harnesses are probed again: a k8s probe starts pods, so far less often.
+fn reprobe(cfg: &NodeConfig) -> Duration {
+    if cfg.executor() == config::K8S {
+        k8s::REPROBE
+    } else {
+        REPROBE
+    }
+}
+
+/// How long a run may go before the node stops it: 8 h in a container (or `[k8s]
+/// active_deadline_secs`), a recipe's
 /// `max_session_minutes`, none for a local run. `AXL_NODE_RUN_LIMIT_MS` overrides it (tests).
 fn run_limit(cfg: &NodeConfig) -> Option<Duration> {
     if let Some(ms) = std::env::var("AXL_NODE_RUN_LIMIT_MS")
@@ -53,6 +64,7 @@ fn run_limit(cfg: &NodeConfig) -> Option<Duration> {
     }
     match cfg.executor() {
         config::DOCKER => Some(docker::MAX_RUN),
+        config::K8S => cfg.k8s.as_ref().map(k8s::run_limit),
         _ => cfg
             .recipe()
             .and_then(|(_, r)| r.max_session_minutes)
@@ -135,6 +147,8 @@ impl Daemon {
         let mut offers = Vec::new();
         if let (config::DOCKER, Some(d)) = (self.cfg.executor(), &self.cfg.docker) {
             offers = docker::probe(&self.cfg, d, &self.home).await;
+        } else if let (config::K8S, Some(k)) = (self.cfg.executor(), &self.cfg.k8s) {
+            offers = k8s::probe(&self.cfg, k).await;
         } else {
             for h in wire::HARNESSES {
                 if let Some(o) = harness::probe(&self.cfg, h).await {
@@ -163,7 +177,9 @@ impl Daemon {
         }
         self.offers = offers;
         self.probed_at = Instant::now();
-        if self.cfg.executor() != config::DOCKER && self.offers.iter().any(|o| o.name == "codex") {
+        if !matches!(self.cfg.executor(), config::DOCKER | config::K8S)
+            && self.offers.iter().any(|o| o.name == "codex")
+        {
             self.write_codex_profile();
         }
     }
@@ -275,13 +291,13 @@ impl Daemon {
         let run = claim.run;
         let run_arg = run.to_string();
         let mut input = exec::ExecInput { claim, node: None };
-        let mut cmd = match (self.cfg.executor(), &self.cfg.docker) {
-            (config::LOCAL, _) => {
+        let mut cmd = match (self.cfg.executor(), &self.cfg.docker, &self.cfg.k8s) {
+            (config::LOCAL, ..) => {
                 let mut c = tokio::process::Command::new(&self.exe);
                 c.args(["node", "exec-run", "--run", &run_arg]);
                 c
             }
-            (config::DOCKER, Some(d)) => {
+            (config::DOCKER, Some(d), _) => {
                 // Made here, as this user: Docker would create a missing bind source as root.
                 let _ = exec::make_private_dir(&RunDirs::new(&self.work_root, run).root);
                 // SAFETY: getuid and getgid cannot fail.
@@ -290,6 +306,12 @@ impl Daemon {
                 input.node = Some(docker::inner_config(&self.cfg, d, &self.work_root));
                 let mut c = tokio::process::Command::new("docker");
                 c.args(args);
+                c
+            }
+            (config::K8S, _, Some(k)) => {
+                input.node = Some(k8s::inner_config(&self.cfg, k));
+                let mut c = tokio::process::Command::new("kubectl");
+                c.args(k8s::run_args(&self.cfg, k, run));
                 c
             }
             _ => {
@@ -360,6 +382,15 @@ impl Daemon {
             eprintln!("axl node: stopping run {run}: {why}");
             kill_group(c.pid, libc::SIGTERM);
             c.stopping = Some(Instant::now());
+            // A signal to kubectl leaves the pod running: delete it (its grace does the rest).
+            if let Some(k) = self
+                .cfg
+                .k8s
+                .as_ref()
+                .filter(|_| self.cfg.executor() == config::K8S)
+            {
+                tokio::spawn(k8s::remove(k.clone(), run));
+            }
         }
     }
 
@@ -374,6 +405,11 @@ impl Daemon {
             !due
         });
         let docker = self.cfg.executor() == config::DOCKER;
+        let pods = self
+            .cfg
+            .k8s
+            .clone()
+            .filter(|_| self.cfg.executor() == config::K8S);
         if let Some(limit) = run_limit(&self.cfg) {
             let over: Vec<Uuid> = self
                 .children
@@ -414,14 +450,24 @@ impl Daemon {
             self.stragglers
                 .push((c.pid, c.stopping.unwrap_or_else(Instant::now)));
             let dirs = RunDirs::new(&self.work_root, run);
+            // (A pod never writes these node-side marks; a k8s node offers `needs_login` anyway.)
             if let Ok(h) = std::fs::read_to_string(dirs.root.join(exec::AUTH_FAILED_MARK)) {
                 eprintln!("axl node: {h} is signed out; not offered until it signs in again");
                 self.needs_login.insert(h, Instant::now());
             }
-            let finished = dirs.root.join(exec::FINISHED_MARK).exists();
+            // A pod's run directory is not on the node: `exec-run` exits 0 only once it
+            // reported the run's end, so kubectl's 0 is the marker.
+            let finished = match &pods {
+                Some(_) => status.success(),
+                None => dirs.root.join(exec::FINISHED_MARK).exists(),
+            };
             eprintln!("axl node: run {run} ended ({status})");
             if docker {
                 docker::remove(run).await;
+            }
+            if let Some(k) = &pods {
+                // A remote API call: never block the loop on it.
+                tokio::spawn(k8s::remove(k.clone(), run));
             }
             // `exec-recipe` died before its `destroy` finished.
             if let Some(entry) = recipe::Journal::load(&self.work_root, run) {
@@ -432,14 +478,22 @@ impl Daemon {
                 ));
             }
             if !finished && (c.stopping.is_none() || c.limit_hit) {
+                let code = status.code().unwrap_or(-1);
                 let error = if c.limit_hit {
                     let mins = run_limit(&self.cfg).map_or(0, |d| d.as_secs() / 60);
                     format!("stopped at this node's run limit ({mins} min)")
+                } else if pods.is_some() {
+                    k8s::exit_error(code)
                 } else {
                     "executor crashed".into()
                 };
                 let report = wire::FinishReport {
-                    exit_code: -1,
+                    // kubectl's exit code is the pod's.
+                    exit_code: if pods.is_some() && !c.limit_hit {
+                        code
+                    } else {
+                        -1
+                    },
                     error: Some(error),
                     ..wire::FinishReport::default()
                 };
@@ -572,6 +626,9 @@ pub async fn run(home: &Path) -> i32 {
     if cfg.executor() == config::DOCKER {
         docker::sweep(&cfg).await;
     }
+    if let (config::K8S, Some(k)) = (cfg.executor(), &cfg.k8s) {
+        k8s::sweep(&cfg, k).await;
+    }
     recipe::sweep(&cfg, &work_root).await;
     let api = NodeApi::new(&cfg.server_url);
     eprintln!(
@@ -612,7 +669,9 @@ pub async fn run(home: &Path) -> i32 {
     loop {
         tokio::select! {
             _ = beat.tick() => {
-                if d.probed_at.elapsed() >= REPROBE {
+                // A k8s probe starts pods and may take minutes: never while runs need heartbeats.
+                let idle = d.cfg.executor() != config::K8S || d.children.is_empty();
+                if idle && d.probed_at.elapsed() >= reprobe(&d.cfg) {
                     d.probe().await;
                 }
                 d.heartbeat().await;
@@ -684,8 +743,13 @@ impl Daemon {
             kill_group(g, libc::SIGKILL);
         }
         if self.cfg.executor() == config::DOCKER {
+            for run in &runs {
+                docker::remove(*run).await;
+            }
+        }
+        if let (config::K8S, Some(k)) = (self.cfg.executor(), &self.cfg.k8s) {
             for run in runs {
-                docker::remove(run).await;
+                k8s::remove(k.clone(), run).await;
             }
         }
     }
@@ -888,6 +952,14 @@ mod tests {
         assert_eq!(run_limit(&cfg), None);
         cfg.executor = Some("docker".into());
         assert_eq!(run_limit(&cfg), Some(Duration::from_secs(8 * 3600)));
+        cfg.executor = Some("k8s".into());
+        let mut k = config::K8sConfig::new("axl", "runner:1");
+        cfg.k8s = Some(k.clone());
+        assert_eq!(run_limit(&cfg), Some(Duration::from_secs(8 * 3600)));
+        k.active_deadline_secs = Some(3600);
+        cfg.k8s = Some(k);
+        assert_eq!(run_limit(&cfg), Some(Duration::from_secs(3600)));
+        assert_eq!(reprobe(&cfg), k8s::REPROBE);
         cfg.executor = Some("vm".into());
         cfg.recipe.insert(
             "vm".into(),
