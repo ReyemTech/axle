@@ -24,7 +24,7 @@ use crate::domain::{EnrollmentPurpose, FleetNodeId, FleetRunId, Task, TaskId, Ta
 use crate::events::Event;
 use crate::http::AppState;
 use crate::service::fleet::FleetError;
-use crate::service::fleet_credentials::{VaultBindings, harness_ready};
+use crate::service::fleet_credentials::{VaultBindings, harness_ready, on_api_key};
 use crate::shared::fleet::HARNESSES;
 use crate::store::{
     FleetNode, FleetRun, NodeStatus, RunFilter, RunOutcome, RunStatus, StoreResult, run_short,
@@ -171,6 +171,8 @@ pub struct HarnessView {
     pub signed_in: bool,
     /// Signed out, but a vault API key bound to it lets it take runs.
     pub on_api_key: bool,
+    /// Needs sign-in here, though a vault API key for it is bound to another node.
+    pub key_elsewhere: bool,
 }
 
 pub struct NodeRow {
@@ -223,7 +225,8 @@ fn node_row(now: OffsetDateTime, n: &FleetNode, vault: &VaultBindings, busy: usi
                 name: harness_name(&h.name).to_string(),
                 version: h.version.clone(),
                 signed_in: h.signed_in(),
-                on_api_key: !h.signed_in() && harness_ready(n.id, h, vault),
+                on_api_key: on_api_key(n.id, h, vault),
+                key_elsewhere: vault.covers_elsewhere(n.id, &h.name),
             })
             .collect(),
         capacity: format!("{busy} of {} busy", n.capacity),
@@ -449,7 +452,7 @@ async fn render_fleet(
             ..RunFilter::default()
         })
         .await?;
-    let vault = VaultBindings::load(&*state.store, now).await?;
+    let vault = VaultBindings::usable(&*state.store, now, state.config.secret_key.as_ref()).await?;
     let vault_ready = state.config.secret_key.is_some();
     let listing = if vault_ready {
         crate::http::fleet::service(state)

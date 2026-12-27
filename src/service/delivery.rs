@@ -165,6 +165,12 @@ impl DeliveryService {
         }
     }
 
+    /// Uses `key` (`AXL_SECRET_KEY`), as `from_config` does.
+    pub fn with_secret_key(mut self, key: crate::delivery::seal::SecretKey) -> Self {
+        self.secret_key = Some(key);
+        self
+    }
+
     /// Makes lifecycle decisions through `lifecycle`; the built-in policy by default.
     pub fn with_lifecycle(mut self, lifecycle: Arc<crate::service::lifecycle::Lifecycle>) -> Self {
         self.lifecycle = lifecycle;

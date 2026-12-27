@@ -29,6 +29,12 @@ const T0: OffsetDateTime = datetime!(2026-12-21 12:00 UTC);
 const PROJECT: &str = "github.com/acme/web";
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
+/// The `AXL_SECRET_KEY` vault API keys need.
+fn key() -> axle::delivery::seal::SecretKey {
+    axle::delivery::seal::SecretKey::from_base64("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=")
+        .unwrap()
+}
+
 struct Fx {
     store: Arc<dyn Store>,
     clock: Arc<TestClock>,
@@ -69,7 +75,8 @@ async fn fx(store: Arc<dyn Store>, capacity: u32) -> Fx {
         Duration::hours(2),
         Duration::seconds(90),
     ));
-    let delivery = Arc::new(DeliveryService::new(store.clone(), clock.clone()));
+    let delivery =
+        Arc::new(DeliveryService::new(store.clone(), clock.clone()).with_secret_key(key()));
     let creator = resolve(&*store, &clock, "mac", common::token(&*store).await).await;
     let project = creator.project.clone().unwrap();
     delivery
@@ -739,7 +746,8 @@ store_matrix!(
                 &*f.store,
                 &f.task,
                 "claude-code",
-                f.clock.now()
+                f.clock.now(),
+                Some(&key()),
             )
             .await
             .unwrap()
@@ -750,5 +758,39 @@ store_matrix!(
         let runs = f.followup_runs().await;
         assert_eq!(runs.len(), 1, "a follow-up run on the vault key");
         assert!(f.round().await["task"].is_null(), "no subtask");
+    }
+);
+
+store_matrix!(
+    no_secret_key_offers_no_followup_on_a_vault_key,
+    |store| async move {
+        let f = fx(store, 1).await;
+        // A server without `AXL_SECRET_KEY` could not open the key for the run.
+        let f = Fx {
+            delivery: Arc::new(DeliveryService::new(f.store.clone(), f.clock.clone())),
+            ..f
+        };
+        f.project_failing().await;
+        f.tasks
+            .record_push(&f.harness, "/w/x", "feat/x", HEAD, false, false, None, None)
+            .await
+            .unwrap();
+        f.end_run().await;
+        f.clock.advance(Duration::minutes(30));
+        beat_at(&*f.store, &f.node, 1, f.clock.now(), "9.9.9", "needs_login").await;
+        common::bind_vault_key(&*f.store, Some(f.node.id), f.clock.now()).await;
+        assert!(
+            !axle::service::fleet::followup_offered(
+                &*f.store,
+                &f.task,
+                "claude-code",
+                f.clock.now(),
+                None,
+            )
+            .await
+            .unwrap()
+        );
+        f.project_failing().await;
+        assert!(f.followup_runs().await.is_empty(), "no fleet run");
     }
 );

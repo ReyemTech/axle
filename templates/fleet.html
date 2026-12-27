@@ -27,7 +27,7 @@
       <span class="node-capacity">{{ n.capacity }}</span>
     </div>
     <div class="fleet-node-meta">
-      {% for h in n.harnesses %}<span class="node-harness">{{ h.name }} <span class="mono muted">{{ h.version }}</span> {% if h.signed_in %}{% call ui::chip("fleet-ok", "Signed in") %}{% endcall %}{% else if h.on_api_key %}{% call ui::chip("fleet-ok", "API key", "Signed out here; runs on a vault API key bound to it") %}{% endcall %}{% else %}{% call ui::chip("fleet-warn", "Needs sign-in", "Sign in to this harness on the node; until then it runs nothing with it") %}{% endcall %}{% endif %}</span>{% endfor %}
+      {% for h in n.harnesses %}<span class="node-harness">{{ h.name }} <span class="mono muted">{{ h.version }}</span> {% if h.signed_in %}{% call ui::chip("fleet-ok", "Signed in") %}{% endcall %}{% else if h.on_api_key %}{% call ui::chip("fleet-ok", "API key", "Signed out here; runs on a vault API key bound to it") %}{% endcall %}{% else if h.key_elsewhere %}{% call ui::chip("fleet-warn", "Needs sign-in", "Sign in to this harness on the node, or bind its vault API key to this node too: the key is bound to another node only") %}{% endcall %} <span class="muted">API key bound to another node</span>{% else %}{% call ui::chip("fleet-warn", "Needs sign-in", "Sign in to this harness on the node; until then it runs nothing with it") %}{% endcall %}{% endif %}</span>{% endfor %}
       {% if n.harnesses.is_empty() %}<span class="muted">No harness reported yet</span>{% endif %}
     </div>
     <div class="fleet-node-meta node-placement">

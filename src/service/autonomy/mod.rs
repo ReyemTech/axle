@@ -265,6 +265,8 @@ pub struct AutonomyService {
     hub: snapshot::SnapshotHub,
     /// The lifecycle policy (the resume decision).
     lifecycle: Arc<crate::service::lifecycle::Lifecycle>,
+    /// `AXL_SECRET_KEY`: fleet dispatch counts vault API keys only with it.
+    secret_key: Option<crate::delivery::seal::SecretKey>,
 }
 
 impl AutonomyService {
@@ -282,6 +284,7 @@ impl AutonomyService {
             events: None,
             hub: snapshot::SnapshotHub::default(),
             lifecycle: Arc::default(),
+            secret_key: cfg.secret_key.clone(),
         }
     }
 

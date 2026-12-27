@@ -409,6 +409,10 @@ store_matrix!(
     a_signed_out_harness_claims_only_with_a_bound_vault_credential,
     |store: Arc<dyn Store>| async move {
         use axle::shared::fleet::{ClaimRequest, MIN_VERSIONS};
+        let key = axle::delivery::seal::SecretKey::from_base64(
+            "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=",
+        )
+        .unwrap();
         let env = Env::new(store.clone());
         let (node, run) = env.setup_queued("needs_login").await;
         let tasks = Arc::new(TaskService::new(
@@ -422,9 +426,9 @@ store_matrix!(
             store.clone(),
             env.clock.clone(),
             axle::events::EventBus::new(store.clone(), env.clock.clone()),
-            tasks,
+            tasks.clone(),
             None,
-            None,
+            Some(key.clone()),
         );
         let req = ClaimRequest {
             free: 1,
@@ -462,6 +466,16 @@ store_matrix!(
                 .await
                 .unwrap()
         );
+        // Without `AXL_SECRET_KEY` the server could not open the key: no claim.
+        let keyless = axle::service::fleet::FleetService::new(
+            store.clone(),
+            env.clock.clone(),
+            axle::events::EventBus::new(store.clone(), env.clock.clone()),
+            tasks,
+            None,
+            None,
+        );
+        assert!(keyless.claim(&node, &req).await.unwrap().is_none());
         let claimed = svc
             .claim(&node, &req)
             .await

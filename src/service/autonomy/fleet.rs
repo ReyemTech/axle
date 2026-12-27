@@ -10,7 +10,7 @@ use time::OffsetDateTime;
 
 use crate::domain::{FleetRunId, PlanState, Project, Task, WakeTrigger};
 use crate::service::capacity::{self, Candidate};
-use crate::service::fleet_credentials::{VaultBindings, harness_ready};
+use crate::service::fleet_credentials::{VaultBindings, harness_ready, on_api_key};
 use crate::settings::Effective;
 use crate::shared::links::is_github_key;
 use crate::store::{NewRun, NodeStatus, RunFilter, RunPurpose, StoreResult, placeable};
@@ -56,7 +56,7 @@ impl AutonomyService {
         if nodes.is_empty() {
             return Ok(0);
         }
-        let vault = VaultBindings::load(&*self.store, now).await?;
+        let vault = VaultBindings::usable(&*self.store, now, self.secret_key.as_ref()).await?;
         let policy_max = self
             .lifecycle
             .fleet_limits(Some(project.id))
@@ -76,7 +76,8 @@ impl AutonomyService {
                 (None, p) => p.map(str::to_string),
             };
             // The nodes that can take it, kept by the subscription gate, fail-open as for
-            // sessions.
+            // sessions. A harness on a vault API key does not spend the node's subscription,
+            // so its readings do not hold it.
             let candidates = nodes
                 .iter()
                 .filter(|(n, _)| {
@@ -88,9 +89,13 @@ impl AutonomyService {
                         })
                 })
                 .map(|(n, rows)| {
+                    let keyed = n
+                        .harnesses
+                        .iter()
+                        .any(|h| h.name == harness && on_api_key(n.id, h, &vault));
                     let rows: Vec<_> = rows
                         .iter()
-                        .filter(|l| l.key.harness == harness)
+                        .filter(|l| !keyed && l.key.harness == harness)
                         .cloned()
                         .collect();
                     Candidate {

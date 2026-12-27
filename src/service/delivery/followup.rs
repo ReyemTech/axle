@@ -851,6 +851,7 @@ impl DeliveryService {
             task,
             &holder.harness,
             self.clock.now(),
+            self.secret_key.as_ref(),
         )
         .await?
         {
