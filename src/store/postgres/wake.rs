@@ -294,20 +294,27 @@ impl PostgresStore {
             return Ok(Vec::new());
         }
         let ids: Vec<uuid::Uuid> = q.sessions.iter().map(|s| s.as_uuid()).collect();
-        let rows: Vec<(uuid::Uuid, i64, i64, i64, i64)> = sqlx::query_as(
+        let rows: Vec<(uuid::Uuid, i64, i64, i64, i64, i64)> = sqlx::query_as(
             "SELECT session_id,
                     COUNT(*) FILTER (WHERE outcome = 'sent' AND created_at >= $2
                                        AND (detail IS NULL OR detail <> 'coalesced')),
-                    COUNT(*) FILTER (WHERE outcome = 'sent' AND created_at >= $3
+                    COUNT(*) FILTER (WHERE outcome = 'sent'
                                        AND (detail IS NULL OR detail <> 'coalesced')),
                     COUNT(*) FILTER (WHERE outcome = 'sent' AND task_id = $4
                                        AND created_at >= $5),
                     COUNT(*) FILTER (WHERE outcome IN ('failed', 'held', 'refused')
-                                       AND task_id = $4)
-               FROM wake_attempts
-              WHERE scope_id = axl_current_scope() AND kind = 'wake'
-                AND session_id = ANY($1)
-                AND created_at >= $3
+                                       AND task_id = $4),
+                    COUNT(*) FILTER (WHERE outcome = 'sent' AND task_id IS NOT NULL
+                                       AND detail IS NULL
+                                       AND (answered IS NULL OR created_at > answered))
+               FROM (SELECT session_id, outcome, detail, task_id, created_at,
+                            MAX(CASE WHEN outcome IN ('claimed', 'delivered')
+                                     THEN created_at END)
+                                OVER (PARTITION BY session_id) AS answered
+                       FROM wake_attempts
+                      WHERE scope_id = axl_current_scope() AND kind = 'wake'
+                        AND session_id = ANY($1)
+                        AND created_at >= $3) w
               GROUP BY session_id",
         )
         .bind(ids)
@@ -318,7 +325,7 @@ impl PostgresStore {
         .fetch_all(&mut *self.db.read().await?)
         .await?;
         rows.into_iter()
-            .map(|(s, minute, hour, recent, gave_up)| {
+            .map(|(s, minute, hour, recent, gave_up, unanswered)| {
                 Ok((
                     s.into(),
                     WakeCaps {
@@ -326,6 +333,7 @@ impl PostgresStore {
                         last_hour: to_u32(hour)?,
                         task_recent: to_u32(recent)?,
                         task_gave_up: to_u32(gave_up)?,
+                        unanswered: to_u32(unanswered)?,
                     },
                 ))
             })

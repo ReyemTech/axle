@@ -330,20 +330,27 @@ impl SqliteStore {
         let listed =
             serde_json::to_string(&q.sessions.iter().map(|s| s.to_string()).collect::<Vec<_>>())
                 .expect("strings serialize");
-        let rows: Vec<(String, i64, i64, i64, i64)> = sqlx::query_as(
+        let rows: Vec<(String, i64, i64, i64, i64, i64)> = sqlx::query_as(
             "SELECT session_id,
                     SUM(CASE WHEN outcome = 'sent' AND created_at >= ?3
                               AND (detail IS NULL OR detail <> 'coalesced') THEN 1 ELSE 0 END),
-                    SUM(CASE WHEN outcome = 'sent' AND created_at >= ?4
+                    SUM(CASE WHEN outcome = 'sent'
                               AND (detail IS NULL OR detail <> 'coalesced') THEN 1 ELSE 0 END),
                     SUM(CASE WHEN outcome = 'sent' AND task_id = ?5 AND created_at >= ?6
                              THEN 1 ELSE 0 END),
                     SUM(CASE WHEN outcome IN ('failed', 'held', 'refused') AND task_id = ?5
+                             THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN outcome = 'sent' AND task_id IS NOT NULL AND detail IS NULL
+                              AND (answered IS NULL OR created_at > answered)
                              THEN 1 ELSE 0 END)
-               FROM wake_attempts
-              WHERE scope_id = ?1 AND kind = 'wake'
-                AND session_id IN (SELECT value FROM json_each(?2))
-                AND created_at >= ?4
+               FROM (SELECT session_id, outcome, detail, task_id, created_at,
+                            MAX(CASE WHEN outcome IN ('claimed', 'delivered')
+                                     THEN created_at END)
+                                OVER (PARTITION BY session_id) AS answered
+                       FROM wake_attempts
+                      WHERE scope_id = ?1 AND kind = 'wake'
+                        AND session_id IN (SELECT value FROM json_each(?2))
+                        AND created_at >= ?4) w
               GROUP BY session_id",
         )
         .bind(self.db.scope())
@@ -355,7 +362,7 @@ impl SqliteStore {
         .fetch_all(&mut *self.db.read().await?)
         .await?;
         rows.into_iter()
-            .map(|(s, minute, hour, recent, gave_up)| {
+            .map(|(s, minute, hour, recent, gave_up, unanswered)| {
                 Ok((
                     uuid_of(&s)?,
                     WakeCaps {
@@ -363,6 +370,7 @@ impl SqliteStore {
                         last_hour: to_u32(hour)?,
                         task_recent: to_u32(recent)?,
                         task_gave_up: to_u32(gave_up)?,
+                        unanswered: to_u32(unanswered)?,
                     },
                 ))
             })

@@ -19,6 +19,9 @@ pub const PENDING_PER_PROJECT: u32 = 20;
 pub const SESSION_WAKES_PER_MINUTE: u32 = 1;
 /// Wakes delivered to one session per hour.
 pub const SESSION_WAKES_PER_HOUR: u32 = 30;
+/// Task wakes a session may leave unanswered (no `claimed` or `delivered` since) within
+/// the hour before the router stops picking it.
+pub const UNANSWERED_WAKES: u32 = 3;
 /// Minimum gap between wakes about the same task.
 pub const TASK_WAKE_GAP: Duration = Duration::minutes(5);
 /// Peer-triggered wakes per session per hour.

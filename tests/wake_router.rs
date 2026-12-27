@@ -2478,3 +2478,219 @@ async fn route_waits_when_every_session_is_held() {
         "{note}"
     );
 }
+
+/// The `skipped` wake-log details recorded for `session`, oldest first.
+async fn skipped_details(env: &Env, session: SessionId) -> Vec<String> {
+    let mut rows = env
+        .store
+        .wake_attempts(
+            &AttemptQuery {
+                kind: WakeKind::Wake,
+                outcome: WakeOutcome::Skipped,
+                session: Some(session),
+                task: None,
+                from_agent: None,
+                triggers: None,
+                since: T0 - Duration::days(1),
+                per_prompt: false,
+            },
+            50,
+        )
+        .await
+        .unwrap();
+    rows.sort_by_key(|a| a.at);
+    rows.into_iter().filter_map(|a| a.detail).collect()
+}
+
+/// A wake-log row for `session` at `at`.
+fn logged(
+    session: SessionId,
+    task: Option<TaskId>,
+    outcome: WakeOutcome,
+    at: OffsetDateTime,
+) -> axle::domain::WakeAttempt {
+    axle::domain::WakeAttempt {
+        id: uuid::Uuid::now_v7(),
+        kind: WakeKind::Wake,
+        trigger: WakeTrigger::Queue,
+        task_id: task,
+        session_id: Some(session),
+        from_agent_id: None,
+        runner_id: None,
+        run_id: None,
+        outcome,
+        detail: None,
+        pr_url: None,
+        at,
+    }
+}
+
+#[tokio::test]
+async fn route_skips_a_session_that_left_three_task_wakes_unanswered() {
+    let env = Env::new().await;
+    let s = env.session("s").await;
+    env.idle(&s).await;
+    let task = env.task("nobody answers").await;
+    let rows: Vec<_> = [20, 15, 10]
+        .into_iter()
+        .map(|m| {
+            logged(
+                s.session.id,
+                Some(task.id),
+                WakeOutcome::Sent,
+                env.now() - Duration::minutes(m),
+            )
+        })
+        .collect();
+    env.store.insert_wake_attempts(&rows).await.unwrap();
+
+    let out = env
+        .wake
+        .route(&task, WakeTrigger::Queue, None)
+        .await
+        .unwrap();
+    assert_eq!(out, RouteOutcome::Queued);
+    assert_eq!(skipped_details(&env, s.session.id).await, ["unanswered"]);
+
+    // A delivered wake answers them: the session is picked again.
+    env.store
+        .insert_wake_attempts(&[logged(
+            s.session.id,
+            Some(task.id),
+            WakeOutcome::Delivered,
+            env.now() - Duration::minutes(2),
+        )])
+        .await
+        .unwrap();
+    let out = env
+        .wake
+        .route(&task, WakeTrigger::Queue, None)
+        .await
+        .unwrap();
+    assert_eq!(routed_to(out), s.session.id);
+}
+
+#[tokio::test]
+async fn route_logs_which_session_cap_skipped_a_session() {
+    let env = Env::new().await;
+    let s = env.session("s").await;
+    env.idle(&s).await;
+    env.store
+        .insert_wake_attempts(&[logged(s.session.id, None, WakeOutcome::Sent, env.now())])
+        .await
+        .unwrap();
+    let task = env.task("capped").await;
+    let out = env
+        .wake
+        .route(&task, WakeTrigger::Queue, None)
+        .await
+        .unwrap();
+    assert_eq!(out, RouteOutcome::Queued);
+    assert_eq!(
+        skipped_details(&env, s.session.id).await,
+        ["session cap: 1 wake per minute"]
+    );
+}
+
+#[tokio::test]
+async fn route_logs_a_live_claim_refusal() {
+    let env = Env::new().await;
+    let s = env.session("s").await;
+    let held = env.task("held").await;
+    env.claim(&s, held.id).await;
+    env.idle(&s).await;
+    let task = env.task("another").await;
+    let out = env
+        .wake
+        .route(&task, WakeTrigger::Queue, None)
+        .await
+        .unwrap();
+    assert_eq!(out, RouteOutcome::Queued);
+    assert_eq!(skipped_details(&env, s.session.id).await, ["live_claim"]);
+}
+
+#[tokio::test]
+async fn route_logs_subscription_limit_skips_per_session() {
+    let env = Env::new().await;
+    let a = env.session("a").await;
+    let b = env.session("b").await;
+    env.idle(&a).await;
+    env.idle(&b).await;
+    limit_reading(&env, &a, 85.0).await;
+    limit_reading(&env, &b, 90.0).await;
+    let task = env.task("nobody has room").await;
+    let out = env
+        .wake
+        .route(&task, WakeTrigger::Queue, None)
+        .await
+        .unwrap();
+    assert_eq!(out, RouteOutcome::Queued);
+    for s in [&a, &b] {
+        assert_eq!(
+            skipped_details(&env, s.session.id).await,
+            ["subscription_limit"]
+        );
+    }
+}
+
+/// `session`'s unanswered task wakes this hour.
+async fn unanswered(env: &Env, session: SessionId) -> u32 {
+    let hour = env.now() - Duration::HOUR;
+    env.store
+        .wake_caps(&axle::store::WakeCapQuery {
+            sessions: vec![session],
+            task: None,
+            minute_since: hour,
+            hour_since: hour,
+            gap_since: hour,
+        })
+        .await
+        .unwrap()
+        .first()
+        .map_or(0, |(_, c)| c.unanswered)
+}
+
+#[tokio::test]
+async fn a_claim_after_the_reservation_expired_answers_the_wake() {
+    let env = Env::new().await;
+    let a = env.session("a").await;
+    env.idle(&a).await;
+    let task = env.task("claimed late").await;
+    routed_to(
+        env.wake
+            .route(&task, WakeTrigger::Queue, None)
+            .await
+            .unwrap(),
+    );
+    env.advance(Duration::minutes(2));
+    env.store
+        .touch_heartbeat(a.session.id, env.now())
+        .await
+        .unwrap();
+    env.wake.tick().await.unwrap();
+    assert_eq!(env.reserved_task(&a).await, None);
+    assert_eq!(
+        env.attempts(WakeOutcome::Expired, Some(a.session.id)).await,
+        1
+    );
+    assert_eq!(unanswered(&env, a.session.id).await, 1);
+
+    env.claim(&a, task.id).await;
+    env.wake.on_claimed(task.id, a.session.id).await.unwrap();
+    assert_eq!(
+        env.attempts(WakeOutcome::Claimed, Some(a.session.id)).await,
+        1
+    );
+    assert_eq!(unanswered(&env, a.session.id).await, 0);
+}
+
+#[tokio::test]
+async fn a_claim_without_a_wake_logs_no_claimed_row() {
+    let env = Env::new().await;
+    let a = env.session("a").await;
+    env.idle(&a).await;
+    let task = env.task("never woken").await;
+    env.claim(&a, task.id).await;
+    env.wake.on_claimed(task.id, a.session.id).await.unwrap();
+    assert_eq!(env.attempts(WakeOutcome::Claimed, None).await, 0);
+}

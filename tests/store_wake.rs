@@ -2550,6 +2550,7 @@ store_matrix!(
                     last_hour: 2,
                     task_recent: 1,
                     task_gave_up: 0,
+                    unanswered: 1,
                 },
             ),
             (
@@ -2559,6 +2560,7 @@ store_matrix!(
                     last_hour: 0,
                     task_recent: 0,
                     task_gave_up: 1,
+                    unanswered: 0,
                 },
             ),
         ];
@@ -2582,6 +2584,70 @@ store_matrix!(
         assert!(store.wake_caps(&none).await.unwrap().is_empty());
     }
 );
+
+store_matrix!(wake_caps_count_unanswered_task_wakes, |store: Arc<
+    dyn Store,
+>| async move {
+    use axle::store::WakeCapQuery;
+    let clock = TestClock::new(T0);
+    let a = agent(&store, &clock).await;
+    let b = agent(&store, &clock).await;
+    let project = a.agent.project_id.unwrap();
+    let t = task_in(project, "t", T0);
+    insert(&store, &t).await;
+    let now = T0 + Duration::hours(2);
+    let at = |s, outcome, mins: i64, task: Option<TaskId>, detail: Option<&str>| {
+        let mut r = attempt(
+            s,
+            WakeTrigger::Queue,
+            outcome,
+            now - Duration::minutes(mins),
+        );
+        r.task_id = task;
+        r.detail = detail.map(Into::into);
+        r
+    };
+    let task = Some(t.id);
+    let rows = [
+        // a: a task wake outside the hour, one answered (claimed after it), then two
+        // unanswered task wakes, a taskless one and a coalesced row (neither counts).
+        at(a.session.id, WakeOutcome::Sent, 90, task, None),
+        at(a.session.id, WakeOutcome::Sent, 50, task, None),
+        at(a.session.id, WakeOutcome::Claimed, 45, task, None),
+        at(a.session.id, WakeOutcome::Sent, 30, task, None),
+        at(a.session.id, WakeOutcome::Expired, 28, task, None),
+        at(a.session.id, WakeOutcome::Sent, 20, task, None),
+        at(a.session.id, WakeOutcome::Sent, 20, task, Some("coalesced")),
+        at(a.session.id, WakeOutcome::Sent, 10, None, None),
+        // b: an old claim outside the hour, then three task wakes, the last delivered:
+        // none unanswered.
+        at(b.session.id, WakeOutcome::Claimed, 70, task, None),
+        at(b.session.id, WakeOutcome::Sent, 40, task, None),
+        at(b.session.id, WakeOutcome::Sent, 30, task, None),
+        at(b.session.id, WakeOutcome::Sent, 20, task, None),
+        at(b.session.id, WakeOutcome::Delivered, 19, task, None),
+    ];
+    store.insert_wake_attempts(&rows).await.unwrap();
+    let q = WakeCapQuery {
+        sessions: vec![a.session.id, b.session.id],
+        task: None,
+        minute_since: now - Duration::minutes(1),
+        hour_since: now - Duration::hours(1),
+        gap_since: now - Duration::minutes(5),
+    };
+    let caps: std::collections::HashMap<_, _> =
+        store.wake_caps(&q).await.unwrap().into_iter().collect();
+    assert_eq!(caps[&a.session.id].unanswered, 2);
+    assert_eq!(caps[&b.session.id].unanswered, 0);
+    // A task wake after the delivery counts again.
+    store
+        .insert_wake_attempts(&[at(b.session.id, WakeOutcome::Sent, 5, task, None)])
+        .await
+        .unwrap();
+    let caps: std::collections::HashMap<_, _> =
+        store.wake_caps(&q).await.unwrap().into_iter().collect();
+    assert_eq!(caps[&b.session.id].unanswered, 1);
+});
 
 store_matrix!(
     adopt_orphaned_moves_held_tasks_and_their_wakes,
