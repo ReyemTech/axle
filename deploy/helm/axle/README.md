@@ -41,6 +41,28 @@ An `extraEnv` entry named `AXL_PUBLIC_URL`, `AXL_TRUSTED_PROXY_HEADER` or `AXL_G
 
 See [a separate worker](../../../docs/deploy/kubernetes.md#a-separate-worker).
 
+## Fleet node (`fleetNode`)
+
+Off by default. On: `<fullname>-fleet-node`, one `axl node run` pod from the axle-runner image
+that starts each run as a locked-down pod with kubectl (the `k8s` executor), its
+ServiceAccount, a Role and RoleBinding in the runs namespace, and a NetworkPolicy for the run
+pods. The node's `node.toml` must say `executor = "k8s"` and name the runs namespace in
+`[k8s] namespace`.
+
+| Value | Default | Meaning |
+|---|---|---|
+| `fleetNode.enabled` | `false` | Render the fleet node objects. |
+| `fleetNode.existingSecret` | `""` | Required when enabled (the render fails without it): a Secret with the keys `node.toml` and `node-token`, the files `axl node enroll` writes. Mounted at `/home/axl/.axl/`. |
+| `fleetNode.runsNamespace` | `""` | Where the run pods go, and the Role, RoleBinding and NetworkPolicy with them; empty is the release namespace. |
+| `fleetNode.image.repository` / `.tag` / `.pullPolicy` | `ghcr.io/reyemtech/axle-runner` / `""` / `IfNotPresent` | The node's image; an empty tag is the chart `appVersion`. |
+| `fleetNode.resources` | requests `50m` / `128Mi`, limit `512Mi` | The node daemon's container; each run pod's limits come from `[k8s]` in `node.toml`. |
+| `fleetNode.networkPolicy.enabled` | `true` | A NetworkPolicy on every pod labelled `axl.run` in the runs namespace: no ingress; egress to kube-dns (UDP and TCP 53), the Axle server pods (TCP 7420) and TCP 443 anywhere but `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16` and `100.64.0.0/10`. |
+| `fleetNode.networkPolicy.extraEgress` | `[]` | NetworkPolicy egress rules appended as they are, such as the ingress controller when `publicUrl` resolves to a private address. |
+
+The node pod runs as uid 10001 with a read-only root filesystem, no capabilities and
+`RuntimeDefault` seccomp, one replica with the `Recreate` strategy. See
+[run a fleet node in Kubernetes](../../../docs/fleets.md#run-a-fleet-node-in-kubernetes).
+
 ## Threads and database pool (`server`, `database`)
 
 Each value is unset (`null`) by default and renders its env var on the web and worker pods

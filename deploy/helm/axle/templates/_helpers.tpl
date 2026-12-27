@@ -234,3 +234,27 @@ and not already in extraEnv. Takes (dict "root" $ "extraNames" $extraNames). */}
 {{- end }}
 {{- end }}
 {{- end }}
+
+{{/* The fleet node objects' name: the fullname cut to 52 characters plus -fleet-node. */}}
+{{- define "axle.fleetNodeName" -}}
+{{- printf "%s-fleet-node" (include "axle.fullname" . | trunc 52 | trimSuffix "-") }}
+{{- end }}
+
+{{/* The fleet node's selector labels: another name, so no Axle Service, PDB or spread selects its pod. */}}
+{{- define "axle.fleetNodeSelectorLabels" -}}
+app.kubernetes.io/name: {{ include "axle.name" . | trunc 52 | trimSuffix "-" }}-fleet-node
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/component: fleet-node
+{{- end }}
+
+{{- define "axle.fleetNodeLabels" -}}
+helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
+{{ include "axle.fleetNodeSelectorLabels" . }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{- end }}
+
+{{/* The namespace the fleet node starts its run pods in: fleetNode.runsNamespace, else the release's. */}}
+{{- define "axle.fleetNodeRunsNamespace" -}}
+{{- .Values.fleetNode.runsNamespace | default .Release.Namespace -}}
+{{- end }}

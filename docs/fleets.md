@@ -335,6 +335,78 @@ rules:
 No `secrets`, no `pods/exec`, no `events`. The measurements behind these choices are in
 [the k8s executor spike](superpowers/specs/2026-12-27-k8s-executor-spike.md).
 
+### Run a fleet node in Kubernetes
+
+The Helm chart (`deploy/helm/axle`) can run the node itself in the cluster, beside the server
+or in another release. Enroll it from any machine with `axl`, edit the `node.toml` it wrote,
+and hand both files to the chart as a Secret:
+
+```sh
+axl node enroll --code <code> --name k8s-1 --server https://axle.example.com
+```
+
+```toml
+# ~/.axl/node.toml: keep what enroll wrote, and add
+executor = "k8s"
+
+[k8s]
+namespace = "axl-runs"           # the chart's fleetNode.runsNamespace (default: its namespace)
+# no context: the node pod uses its own ServiceAccount
+```
+
+```sh
+kubectl -n axle create secret generic axle-node \
+  --from-file=node.toml=$HOME/.axl/node.toml --from-file=node-token=$HOME/.axl/node-token
+```
+
+```yaml
+fleetNode:
+  enabled: true
+  existingSecret: axle-node      # required: the render fails without it
+  runsNamespace: axl-runs        # optional; create it first
+```
+
+The chart then renders:
+
+- **A Deployment** `<fullname>-fleet-node`: one replica (`Recreate`, never two at once: a
+  starting node deletes every pod labelled with its name) running `axl node run` from
+  `ghcr.io/reyemtech/axle-runner:<chart appVersion>` (`fleetNode.image`). `node.toml` and
+  `node-token` are mounted from the Secret into `/home/axl/.axl`; the rest of the home is an
+  emptyDir. The pod runs as uid 10001, `runAsNonRoot`, with a read-only root filesystem, all
+  capabilities dropped and `RuntimeDefault` seccomp; `fleetNode.resources` sizes it.
+- **A ServiceAccount, Role and RoleBinding**: the Role [above](#kubernetes), in the runs
+  namespace, bound to the node's ServiceAccount.
+- **A NetworkPolicy** (`fleetNode.networkPolicy.enabled`, on by default) on every pod
+  labelled `axl.run` in the runs namespace (runs and probes): no ingress; egress to kube-dns
+  on UDP and TCP 53, to the Axle server pods on TCP 7420, and to TCP 443 anywhere except
+  `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16` and `100.64.0.0/10`.
+  Add rules with `fleetNode.networkPolicy.extraEgress` (appended as they are). The policy
+  needs a network plugin that enforces NetworkPolicy.
+
+**When the server's URL is this cluster's own ingress**, the runs cannot reach it with the
+default policy: kube-proxy sends traffic for the load balancer's address straight to the
+ingress controller's pods, whose addresses are private, and a private ingress address is
+excluded anyway. Allow the ingress controller's pods, for example with ingress-nginx:
+
+```yaml
+fleetNode:
+  networkPolicy:
+    extraEgress:
+      - to:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: ingress-nginx
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: ingress-nginx
+        ports:
+          - protocol: TCP
+            port: 443
+```
+
+A change to `node.toml` takes a new Secret and a restart of the Deployment
+(`kubectl rollout restart deploy/<fullname>-fleet-node`).
+
 ### Recipes
 
 ```toml

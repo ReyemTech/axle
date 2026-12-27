@@ -1,0 +1,192 @@
+{{- if .Values.fleetNode.enabled }}
+{{- $fn := .Values.fleetNode }}
+{{- if not (trim $fn.existingSecret) }}
+{{- fail "fleetNode.enabled needs fleetNode.existingSecret: a Secret with the keys node.toml and node-token, made from the files `axl node enroll` writes (docs/fleets.md#run-a-fleet-node-in-kubernetes)" }}
+{{- end }}
+{{- $name := include "axle.fleetNodeName" . }}
+{{- $runs := include "axle.fleetNodeRunsNamespace" . }}
+# An `axl node run` daemon with executor = "k8s" (its node.toml says so): it starts each
+# run as a pod in {{ $runs }} through kubectl and this ServiceAccount's Role.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "axle.fleetNodeLabels" . | nindent 4 }}
+---
+# The k8s executor's RBAC, nothing more (docs/fleets.md#kubernetes): no secrets, no
+# pods/exec, no events.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ $runs }}
+  labels:
+    {{- include "axle.fleetNodeLabels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [create, get, list, watch, delete]
+  - apiGroups: [""]
+    resources: [pods/attach]
+    # get: kubectl 1.30+ attaches over WebSocket first
+    verbs: [create, get]
+  - apiGroups: [""]
+    resources: [pods/log]
+    # kubectl run -i reads the logs from before the attach
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ $runs }}
+  labels:
+    {{- include "axle.fleetNodeLabels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "axle.fleetNodeLabels" . | nindent 4 }}
+spec:
+  # One daemon per node token: at start a node deletes every run pod labelled with its name,
+  # so a second pod (a surge) would kill the first one's runs.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "axle.fleetNodeSelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "axle.fleetNodeSelectorLabels" . | nindent 8 }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ $name }}
+      # kubectl in the pod authenticates with this token (in-cluster config).
+      automountServiceAccountToken: true
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: fleet-node
+          image: "{{ $fn.image.repository }}:{{ $fn.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ $fn.image.pullPolicy }}
+          command: ["axl", "node", "run"]
+          env:
+            - name: HOME
+              value: /home/axl
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          {{- with $fn.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: home
+              mountPath: /home/axl
+            # ~/.axl stays writable (the node's state and work root); only the two files
+            # come from the Secret.
+            - name: axl
+              mountPath: /home/axl/.axl
+            - name: node
+              mountPath: /home/axl/.axl/node.toml
+              subPath: node.toml
+              readOnly: true
+            - name: node
+              mountPath: /home/axl/.axl/node-token
+              subPath: node-token
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: home
+          emptyDir: {}
+        - name: axl
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+        - name: node
+          secret:
+            secretName: {{ $fn.existingSecret }}
+            defaultMode: 0440
+{{- if $fn.networkPolicy.enabled }}
+---
+# The run pods (every pod with an axl.run label: runs and probes): no ingress; egress only
+# to DNS, the Axle server and HTTPS on the internet (no private, link-local or CGNAT range).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}-runs
+  namespace: {{ $runs }}
+  labels:
+    {{- include "axle.fleetNodeLabels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchExpressions:
+      - key: axl.run
+        operator: Exists
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+          podSelector:
+            matchLabels:
+              {{- include "axle.selectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 7420
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+              - 100.64.0.0/10
+      ports:
+        - protocol: TCP
+          port: 443
+    {{- with $fn.networkPolicy.extraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}
+{{- end }}
