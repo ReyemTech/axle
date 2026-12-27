@@ -4,7 +4,8 @@ use time::OffsetDateTime;
 
 use crate::domain::{Agent, AgentId, ProjectId, Session, SessionId, TokenId};
 use crate::store::{
-    CapabilityProfile, HarnessModels, ReportedModel, SessionPrune, StoreError, StoreResult,
+    CapabilityProfile, HarnessModels, ReportedModel, SessionPrune, SessionSkill, StoreError,
+    StoreResult,
 };
 use sqlx::Row;
 
@@ -253,6 +254,52 @@ impl PostgresStore {
         Ok(())
     }
 
+    pub(super) async fn record_session_skill(&self, x: &SessionSkill) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
+        sqlx::query(
+            "INSERT INTO session_skills
+                 (session_id, source, name, commit_sha, digest, served_at)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (scope_id, session_id, source, name, commit_sha) DO NOTHING",
+        )
+        .bind(x.session.as_uuid())
+        .bind(&x.source)
+        .bind(&x.name)
+        .bind(&x.commit)
+        .bind(&x.digest)
+        .bind(x.served_at)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(super) async fn session_skills(
+        &self,
+        sessions: &[SessionId],
+    ) -> StoreResult<Vec<SessionSkill>> {
+        let ids: Vec<uuid::Uuid> = sessions.iter().map(|s| s.as_uuid()).collect();
+        let rows = sqlx::query(
+            "SELECT session_id, source, name, commit_sha, digest, served_at FROM session_skills
+              WHERE session_id = ANY($1) ORDER BY served_at, source, name",
+        )
+        .bind(&ids)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(SessionSkill {
+                    session: r.try_get::<uuid::Uuid, _>("session_id")?.into(),
+                    source: r.try_get("source")?,
+                    name: r.try_get("name")?,
+                    commit: r.try_get("commit_sha")?,
+                    digest: r.try_get("digest")?,
+                    served_at: r.try_get("served_at")?,
+                })
+            })
+            .collect()
+    }
+
     pub(super) async fn touch_tool_call(
         &self,
         id: SessionId,
@@ -403,6 +450,7 @@ impl PostgresStore {
         if !doomed.is_empty() {
             for sql in [
                 "DELETE FROM session_tools WHERE session_id = ANY($1)",
+                "DELETE FROM session_skills WHERE session_id = ANY($1)",
                 "DELETE FROM session_runtime WHERE session_id = ANY($1)",
                 "DELETE FROM session_limit_accounts WHERE session_id = ANY($1)",
                 "DELETE FROM wake_attempts WHERE session_id = ANY($1)",

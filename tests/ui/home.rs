@@ -493,3 +493,31 @@ async fn an_agent_row_says_which_standing_jobs_it_handles() {
     let home = app.get("/ui/home/panel", Some(&cookie)).await;
     assert_eq!(handles(&home), ["handles: Issue intake"]);
 }
+
+/// Skills spec §12: an agent row lists the skills its latest session was served, each with
+/// its digest and source commit.
+#[tokio::test]
+async fn an_agent_row_lists_the_skills_its_session_was_served() {
+    use axle::clock::Clock;
+    let app = app().await;
+    let cookie = app.login().await;
+    let me = app.agent(INFRA, "mac", "claude-code").await;
+    app.agent(INFRA, "mac", "codex").await;
+    app.state
+        .store
+        .record_session_skill(&axle::store::SessionSkill {
+            session: me.session.id,
+            source: "acme/skills".into(),
+            name: "review".into(),
+            commit: "b".repeat(40),
+            digest: "1a2b3c4d5e6f".into(),
+            served_at: app.clock.now(),
+        })
+        .await
+        .unwrap();
+    let home = app.get("/ui/", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&home, ".agent-skills"),
+        ["skills served: review 1a2b3c4d5e6f from acme/skills@bbbbbbb"]
+    );
+}

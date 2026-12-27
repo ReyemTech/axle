@@ -4,7 +4,8 @@ use time::OffsetDateTime;
 
 use crate::domain::{Agent, AgentId, ProjectId, Session, SessionId, TokenId};
 use crate::store::{
-    CapabilityProfile, HarnessModels, ReportedModel, SessionPrune, StoreError, StoreResult,
+    CapabilityProfile, HarnessModels, ReportedModel, SessionPrune, SessionSkill, StoreError,
+    StoreResult,
 };
 use sqlx::Row;
 
@@ -342,6 +343,57 @@ impl SqliteStore {
         Ok(())
     }
 
+    pub(super) async fn record_session_skill(&self, x: &SessionSkill) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
+        sqlx::query(
+            "INSERT INTO session_skills
+                 (scope_id, session_id, source, name, commit_sha, digest, served_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (scope_id, session_id, source, name, commit_sha) DO NOTHING",
+        )
+        .bind(self.db.scope())
+        .bind(x.session.to_string())
+        .bind(&x.source)
+        .bind(&x.name)
+        .bind(&x.commit)
+        .bind(&x.digest)
+        .bind(ts::enc(x.served_at))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(super) async fn session_skills(
+        &self,
+        sessions: &[SessionId],
+    ) -> StoreResult<Vec<SessionSkill>> {
+        let in_scope = self.db.scope();
+        let mut out = Vec::new();
+        for s in sessions {
+            let rows = sqlx::query(
+                "SELECT source, name, commit_sha, digest, served_at FROM session_skills
+                  WHERE scope_id = ?1 AND session_id = ?2 ORDER BY served_at, source, name",
+            )
+            .bind(in_scope)
+            .bind(s.to_string())
+            .fetch_all(&mut *self.db.read().await?)
+            .await?;
+            for r in rows {
+                let at: String = r.try_get("served_at")?;
+                out.push(SessionSkill {
+                    session: *s,
+                    source: r.try_get("source")?,
+                    name: r.try_get("name")?,
+                    commit: r.try_get("commit_sha")?,
+                    digest: r.try_get("digest")?,
+                    served_at: ts::dec(&at)?,
+                });
+            }
+        }
+        Ok(out)
+    }
+
     pub(super) async fn get_session(&self, id: SessionId) -> StoreResult<Option<Session>> {
         sqlx::query(concat!(
             "SELECT ",
@@ -462,6 +514,7 @@ impl SqliteStore {
         for id in &doomed {
             for sql in [
                 "DELETE FROM session_tools WHERE scope_id = ?1 AND session_id = ?2",
+                "DELETE FROM session_skills WHERE scope_id = ?1 AND session_id = ?2",
                 "DELETE FROM session_runtime WHERE scope_id = ?1 AND session_id = ?2",
                 "DELETE FROM session_limit_accounts WHERE scope_id = ?1 AND session_id = ?2",
                 "DELETE FROM wake_attempts WHERE scope_id = ?1 AND session_id = ?2",

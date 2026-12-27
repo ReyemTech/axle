@@ -1036,6 +1036,19 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn record_session_skill(&self, skill: &SessionSkill) -> StoreResult<()> {
+        self.timed(
+            "record_session_skill",
+            self.inner.record_session_skill(skill),
+        )
+        .await
+    }
+
+    async fn session_skills(&self, sessions: &[SessionId]) -> StoreResult<Vec<SessionSkill>> {
+        self.timed("session_skills", self.inner.session_skills(sessions))
+            .await
+    }
+
     async fn list_sessions(
         &self,
         project: Option<ProjectId>,

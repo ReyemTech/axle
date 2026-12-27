@@ -232,16 +232,20 @@ impl ServerHandler for AxleMcp {
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::GetSkillResult, rmcp::ErrorData> {
         let served = self.served_skills(&context).await?;
-        let skill = served
+        let (x, skill) = served
             .iter()
-            .filter_map(skills::skill)
-            .find(|s| s.uri == request.uri)
+            .find_map(|x| {
+                skills::skill(x)
+                    .filter(|s| s.uri == request.uri)
+                    .map(|s| (x, s))
+            })
             .ok_or_else(|| {
                 rmcp::ErrorData::invalid_params(
                     "no skill at that uri is served to this session",
                     None,
                 )
             })?;
+        self.record_served(&context, x).await;
         let mut result = rmcp::model::GetSkillResult::new(skill);
         (result.ttl_ms, result.cache_scope) = cache_hints(&context);
         Ok(result)
@@ -254,12 +258,13 @@ impl ServerHandler for AxleMcp {
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::ReadResourceResponse, rmcp::ErrorData> {
         let served = self.served_skills(&context).await?;
-        let text = skills::read(&served, &request.uri).ok_or_else(|| {
+        let (x, text) = skills::read(&served, &request.uri).ok_or_else(|| {
             rmcp::ErrorData::resource_not_found(
                 "no resource at that uri is served to this session",
                 None,
             )
         })?;
+        self.record_served(&context, x).await;
         let mut result =
             rmcp::model::ReadResourceResult::new(vec![rmcp::model::ResourceContents::text(
                 text,
@@ -339,6 +344,34 @@ impl AxleMcp {
             .await
             .map_err(|e| internal(e.to_string()))?
             .skills)
+    }
+
+    /// Records that the caller's session was served `x` (Skills spec §12), when that session
+    /// is already registered under this token: like listing, serving enrols nothing. Best
+    /// effort: a failure is logged, never the request's error.
+    async fn record_served(
+        &self,
+        context: &rmcp::service::RequestContext<rmcp::RoleServer>,
+        x: &crate::service::skills::Served,
+    ) {
+        let Some(parts) = context.extensions.get::<Parts>() else {
+            return;
+        };
+        let Some(token) = parts.extensions.get::<AuthToken>().map(|t| t.0) else {
+            return;
+        };
+        let id = identity_input(&parts.headers, token).session;
+        let store = &*self.state.store;
+        let result = match store.get_session(id).await {
+            Ok(Some(s)) if s.token_id == token => {
+                crate::service::skills::record_served(store, id, x, self.state.clock.now()).await
+            }
+            Ok(_) => Ok(()),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = result {
+            eprintln!("axl: recording a skill served to session {id} failed: {e}");
+        }
     }
 
     /// Calls a proxied extension tool for the caller's project; its text comes back framed.

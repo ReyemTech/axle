@@ -70,13 +70,19 @@ pub fn skill(x: &Served) -> Option<Skill> {
     skill.validate().is_ok().then_some(skill)
 }
 
-/// The text at `uri` among `served`, if one of them serves it.
-pub fn read<'a>(served: impl IntoIterator<Item = &'a Served>, uri: &str) -> Option<String> {
+/// The skill among `served` that serves `uri`, and the text there.
+pub fn read<'a>(
+    served: impl IntoIterator<Item = &'a Served>,
+    uri: &str,
+) -> Option<(&'a Served, String)> {
     served
         .into_iter()
         .filter(|x| skill(x).is_some())
-        .flat_map(files)
-        .find_map(|(u, text)| (u == uri).then_some(text))
+        .find_map(|x| {
+            files(x)
+                .into_iter()
+                .find_map(|(u, text)| (u == uri).then_some((x, text)))
+        })
 }
 
 #[cfg(test)]
@@ -124,13 +130,14 @@ mod tests {
         };
         assert_eq!(files[1].uri, "skill://review/refs/check%20list.md");
         for f in files {
-            let text = read([&x], &f.uri).expect("served");
+            let (_, text) = read([&x], &f.uri).expect("served");
             f.verify(text.as_bytes()).expect("digest matches");
         }
-        let md = read([&x], "skill://review/SKILL.md").unwrap();
+        let (from, md) = read([&x], "skill://review/SKILL.md").unwrap();
+        assert_eq!(from.name, "review");
         assert!(md.starts_with("---\nname: \"review\"\ndescription: \"[axl from acme/skills]"));
         assert!(md.contains("[axl from acme/skills@bbbbbbb] Read every hunk."));
-        assert_eq!(read([&x], "skill://review/nope.md"), None);
+        assert!(read([&x], "skill://review/nope.md").is_none());
     }
 
     #[test]

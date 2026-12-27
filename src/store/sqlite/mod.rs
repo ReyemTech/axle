@@ -1130,6 +1130,15 @@ impl Store for SqliteStore {
     async fn set_session_bundle_rev(&self, id: SessionId, rev: &str) -> StoreResult<()> {
         SqliteStore::set_session_bundle_rev(self, id, rev).await
     }
+    async fn record_session_skill(&self, skill: &super::SessionSkill) -> StoreResult<()> {
+        SqliteStore::record_session_skill(self, skill).await
+    }
+    async fn session_skills(
+        &self,
+        sessions: &[SessionId],
+    ) -> StoreResult<Vec<super::SessionSkill>> {
+        SqliteStore::session_skills(self, sessions).await
+    }
 
     async fn list_sessions(
         &self,

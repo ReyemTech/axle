@@ -9,7 +9,7 @@ use axle::clock::{Clock, TestClock};
 use axle::domain::{SessionId, TokenId};
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{Caller, NewTask, TaskService};
-use axle::store::{IDLE_SESSION_HIDE, IDLE_SESSION_PURGE, SessionPrune, Store};
+use axle::store::{IDLE_SESSION_HIDE, IDLE_SESSION_PURGE, SessionPrune, SessionSkill, Store};
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
 
@@ -45,6 +45,17 @@ async fn prune(store: &Arc<dyn Store>, now: OffsetDateTime) -> SessionPrune {
         .unwrap()
 }
 
+fn served(session: SessionId, name: &str, commit: &str, at: OffsetDateTime) -> SessionSkill {
+    SessionSkill {
+        session,
+        source: "acme/skills".into(),
+        name: name.into(),
+        commit: commit.repeat(40),
+        digest: format!("{commit}0123456789a"),
+        served_at: at,
+    }
+}
+
 async fn listed(store: &Arc<dyn Store>) -> Vec<SessionId> {
     store
         .list_sessions(None)
@@ -68,6 +79,10 @@ store_matrix!(dead_empty_sessions_are_hidden_then_purged, |store: Arc<
     let oneshot = session(&store, &clock).await;
     store
         .record_session_tool(oneshot.session.id, "shell", T0)
+        .await
+        .unwrap();
+    store
+        .record_session_skill(&served(oneshot.session.id, "review", "a", T0))
         .await
         .unwrap();
     // A session that created a task: never pruned, however long it is dead.
@@ -161,6 +176,13 @@ store_matrix!(dead_empty_sessions_are_hidden_then_purged, |store: Arc<
     );
     assert!(
         store
+            .session_skills(&[oneshot.session.id])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
             .get_session(sleeper.session.id)
             .await
             .unwrap()
@@ -226,3 +248,41 @@ store_matrix!(
         assert!(store.get_session(only.session.id).await.unwrap().is_none());
     }
 );
+
+// A session's served skills: one row per skill and commit, the first serve kept; read
+// oldest first, per session.
+store_matrix!(served_skills_are_recorded_once_per_commit, |store: Arc<
+    dyn Store,
+>| async move {
+    let clock = TestClock::new(T0);
+    let token = common::token(&*store).await;
+    let a = session_as(&store, &clock, token, SessionId::new())
+        .await
+        .session
+        .id;
+    let b = session_as(&store, &clock, token, SessionId::new())
+        .await
+        .session
+        .id;
+    let later = T0 + Duration::minutes(1);
+    for x in [
+        served(a, "review", "a", T0),
+        served(a, "review", "a", later),
+        served(a, "lint", "a", later),
+        served(a, "review", "b", later + Duration::minutes(1)),
+        served(b, "review", "a", T0),
+    ] {
+        store.record_session_skill(&x).await.unwrap();
+    }
+    let got = store.session_skills(&[a]).await.unwrap();
+    assert_eq!(
+        got,
+        vec![
+            served(a, "review", "a", T0),
+            served(a, "lint", "a", later),
+            served(a, "review", "b", later + Duration::minutes(1)),
+        ]
+    );
+    assert_eq!(store.session_skills(&[a, b]).await.unwrap().len(), 4);
+    assert!(store.session_skills(&[]).await.unwrap().is_empty());
+});

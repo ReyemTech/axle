@@ -766,11 +766,12 @@ async fn store_calls_per_route() {
     // the shared top bar: held tasks, live sessions, and open delegations.
     // Standing jobs 3/5: the agent rows' "handles" read every enabled pinned job once
     // (`list_pinned_standing_jobs`, none without agent rows); the boosted home stays within
-    // its budget.
-    budget("home", &overview, 54);
-    budget("home, boosted", &home_boosted, 19);
+    // its budget. Their "skills served" lines read the sessions' served skills once
+    // (`session_skills`).
+    budget("home", &overview, 55);
+    budget("home, boosted", &home_boosted, 20);
     budget("home attention re-fetch", &home_attention, 4);
-    budget("home panel re-fetch", &home_panel, 19);
+    budget("home panel re-fetch", &home_panel, 20);
     // Activity: the top bar's counts plus one read per list; thread titles in one read.
     // Busy-silence cards add three constant reads to the shared top bar: held tasks, live
     // sessions, and open delegations.

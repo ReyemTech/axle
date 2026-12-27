@@ -1147,6 +1147,15 @@ impl Store for PostgresStore {
     async fn set_session_bundle_rev(&self, id: SessionId, rev: &str) -> StoreResult<()> {
         PostgresStore::set_session_bundle_rev(self, id, rev).await
     }
+    async fn record_session_skill(&self, skill: &super::SessionSkill) -> StoreResult<()> {
+        PostgresStore::record_session_skill(self, skill).await
+    }
+    async fn session_skills(
+        &self,
+        sessions: &[SessionId],
+    ) -> StoreResult<Vec<super::SessionSkill>> {
+        PostgresStore::session_skills(self, sessions).await
+    }
 
     async fn list_sessions(
         &self,

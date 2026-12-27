@@ -284,6 +284,26 @@ pub fn digest(skill: &Skill) -> String {
         .collect()
 }
 
+/// Records that `session` was served `x` (Skills spec §12): its source, commit and
+/// [`digest`]. A repeat at the same commit keeps the first record.
+pub async fn record_served(
+    store: &dyn Store,
+    session: crate::domain::SessionId,
+    x: &Served,
+    now: time::OffsetDateTime,
+) -> Result<(), StoreError> {
+    store
+        .record_session_skill(&crate::store::SessionSkill {
+            session,
+            source: x.source.clone(),
+            name: x.name.clone(),
+            commit: x.commit.clone(),
+            digest: digest(&x.skill),
+            served_at: now,
+        })
+        .await
+}
+
 /// Whether the workspace repo's `lock` list names `repo` as `source:<repo>`.
 pub fn locked(locks: &[String], repo: &str) -> bool {
     locks.iter().any(|l| {

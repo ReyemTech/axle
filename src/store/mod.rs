@@ -1082,6 +1082,10 @@ pub trait Store: Send + Sync {
     /// Records the agent instructions' digest the session received (`service::context`);
     /// `NotFound` for an unknown session.
     async fn set_session_bundle_rev(&self, id: SessionId, rev: &str) -> StoreResult<()>;
+    /// Records that a session was served a skill at a commit; a repeat keeps the first row.
+    async fn record_session_skill(&self, skill: &SessionSkill) -> StoreResult<()>;
+    /// The skills each listed session was served, oldest first.
+    async fn session_skills(&self, sessions: &[SessionId]) -> StoreResult<Vec<SessionSkill>>;
     /// `get_session` of every listed id, in one read: the sessions that exist, in no order.
     async fn get_sessions(&self, ids: &[SessionId]) -> StoreResult<Vec<Session>>;
     /// Sessions with their agents, oldest first. `Some(p)`: only agents whose home project

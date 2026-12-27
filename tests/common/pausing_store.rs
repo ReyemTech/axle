@@ -697,6 +697,16 @@ impl Store for PausingStore {
         self.inner.set_session_bundle_rev(id, rev).await
     }
 
+    async fn record_session_skill(&self, skill: &SessionSkill) -> StoreResult<()> {
+        self.before("record_session_skill").await;
+        self.inner.record_session_skill(skill).await
+    }
+
+    async fn session_skills(&self, sessions: &[SessionId]) -> StoreResult<Vec<SessionSkill>> {
+        self.before("session_skills").await;
+        self.inner.session_skills(sessions).await
+    }
+
     async fn list_sessions(
         &self,
         project: Option<ProjectId>,

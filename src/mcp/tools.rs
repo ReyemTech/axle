@@ -1585,6 +1585,15 @@ impl AxleMcp {
                 }
             },
         };
+        let now = self.state.clock.now();
+        if let Err(e) =
+            crate::service::skills::record_served(&*self.state.store, me.session.id, x, now).await
+        {
+            eprintln!(
+                "axl: recording a skill served to session {} failed: {e}",
+                me.session.id
+            );
+        }
         Ok(json!({
             "name": x.name,
             "source": x.source,
