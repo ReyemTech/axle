@@ -485,6 +485,7 @@ store_matrix!(
             expect: B.into(),
             revision: C.into(),
             policy: None,
+            follows: None,
         };
         let change = axle::store::PendingChangeWrite {
             id: uuid::Uuid::now_v7(),
@@ -593,6 +594,7 @@ store_matrix!(a_poll_read_before_a_pin_writes_nothing, |store: Arc<
             expect: read.revision.clone(),
             revision: B.into(),
             policy: None,
+            follows: None,
         }),
         change: None,
         now: now(),
@@ -1056,6 +1058,58 @@ store_matrix!(
                 after.seen_commit.as_deref()
             ),
             ("main", A, before.seen_commit.as_deref())
+        );
+    }
+);
+
+store_matrix!(
+    approving_a_card_for_a_ref_the_source_left_is_refused,
+    |store: Arc<dyn Store>| async move {
+        let repo = "other/skills";
+        let (update, s) = refresh_auto(&*store, repo, &[(SKILL, "2", &skill("new"))]).await;
+        assert_eq!(update, "review", "a card for main's head B");
+        let card = store.open_pending_changes().await.unwrap().remove(0);
+        assert_eq!(card.to_value.as_ref().unwrap()["ref"], "main");
+        // A re-add to `dev` saved, before it supersedes main's card.
+        store
+            .put_source_guarded(
+                &AgentSourceWrite {
+                    id: s.id,
+                    repo: s.repo.clone(),
+                    path: s.path.clone(),
+                    reference: "dev".into(),
+                    revision: A.into(),
+                    policy: s.policy.clone(),
+                    mode: s.mode.clone(),
+                    applies_to: s.applies_to.clone(),
+                    audience: s.audience.clone(),
+                    live_commit: None,
+                    seen_commit: Some(A.into()),
+                    origin: None,
+                    now: now(),
+                },
+                A,
+                &s.policy,
+            )
+            .await
+            .unwrap();
+        let refused = decide(&*store, card.id, true, "owner", now()).await;
+        match refused {
+            Err(axle::store::StoreError::Invalid(why)) => assert_eq!(
+                why,
+                "this update was for ref main; the source now follows dev"
+            ),
+            other => panic!("{other:?}"),
+        }
+        let after = source(&*store, repo).await;
+        assert_eq!(
+            (after.reference.as_str(), after.revision.as_str()),
+            ("dev", A)
+        );
+        assert_eq!(
+            store.open_pending_changes().await.unwrap().len(),
+            1,
+            "still open"
         );
     }
 );

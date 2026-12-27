@@ -218,6 +218,8 @@ pub async fn poll_source(
             "kind": if auto { "auto" } else { "update" },
             "source_id": source.id,
             "repo": &source.repo,
+            "ref": &source.reference,
+            "path": &source.path,
             "from": &source.revision,
             "to": &head,
             "files": read.iter().map(FileChange::card).collect::<Vec<_>>(),
@@ -239,6 +241,7 @@ pub async fn poll_source(
                 expect: source.revision.clone(),
                 revision: head.clone(),
                 policy: None,
+                follows: None,
             }),
             change: Some(change),
             now,
@@ -350,11 +353,17 @@ pub async fn decide(
     let text = |key: &str| v[key].as_str().unwrap_or_default().to_owned();
     let source_id = Uuid::parse_str(&text("source_id"))
         .map_err(|_| StoreError::Corrupt("source update without a source".into()))?;
+    // The ref and path the card was written for; a card from before they were recorded matches.
+    let follows = v["ref"]
+        .as_str()
+        .zip(v["path"].as_str())
+        .map(|(r, p)| (r.to_owned(), p.to_owned()));
     let movement = |expect: String, revision: String, policy: Option<String>| SourceMove {
         source_id,
         expect,
         revision,
         policy,
+        follows: follows.clone(),
     };
     let apply = match (v["kind"].as_str(), approve) {
         (Some("update"), true) => Some(movement(text("from"), text("to"), None)),
@@ -363,9 +372,34 @@ pub async fn decide(
         _ => None,
     };
     let state = if approve { "approved" } else { "rejected" };
-    store
+    let done = store
         .decide_source_change(id, state, actor, now, apply.as_ref())
-        .await
+        .await?;
+    if !done
+        && let Some((reference, path)) = &follows
+        && let Some(s) = store
+            .list_sources()
+            .await?
+            .into_iter()
+            .find(|s| s.id == source_id)
+        && (&s.reference != reference || &s.path != path)
+    {
+        return Err(StoreError::Invalid(format!(
+            "this update was for ref {reference}{}; the source now follows {}{}",
+            at_path(path),
+            s.reference,
+            at_path(&s.path)
+        )));
+    }
+    Ok(done)
+}
+
+fn at_path(path: &str) -> String {
+    if path.is_empty() {
+        String::new()
+    } else {
+        format!(" (path {path})")
+    }
 }
 
 /// A deleted repository answers 404 (or 410); a renamed or transferred one a redirect, which
@@ -399,6 +433,7 @@ async fn pin_gone(
                 expect: source.revision.clone(),
                 revision: source.revision.clone(),
                 policy: Some("pin".into()),
+                follows: None,
             }),
             change: Some(PendingChangeWrite {
                 id: Uuid::now_v7(),

@@ -12,6 +12,9 @@ pub struct SourceMove {
     pub expect: String,
     pub revision: String,
     pub policy: Option<String>,
+    /// Only while the source still follows this `(ref, path)`: an update card's move, so a card
+    /// written for a ref the source no longer follows cannot move it. `None`: no such guard.
+    pub follows: Option<(String, String)>,
 }
 
 /// One poll of a source, written in one transaction by `Store::record_source_poll`.

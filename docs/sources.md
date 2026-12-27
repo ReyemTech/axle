@@ -6,7 +6,9 @@ mode (`auto`, `serve`, or `install`), project applicability, audience, and the l
 commits. Subscription requests must provide a full resolved commit SHA. Adding the same repo
 again updates its ref, path and mode and widens a project list (`all` covers every project);
 it keeps its policy and commit, and the ref's head goes through the poll below, so it lands
-only with a card or as an `auto` update may.
+only with a card or as an `auto` update may. Once it follows another ref or path, the open update cards
+written for the old one are superseded, and approving one that is still on screen is refused
+("this update was for ref main; the source now follows dev").
 
 ## The official marketplace
 

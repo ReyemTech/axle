@@ -786,6 +786,7 @@ pub async fn decide_install(
             expect: commit.into(),
             revision: commit.into(),
             policy: None,
+            follows: None,
         });
     }
     let state = if approve { "approved" } else { "rejected" };
@@ -1246,6 +1247,7 @@ pub async fn set_policy(
                 expect: s.revision.clone(),
                 revision: s.revision.clone(),
                 policy: Some(word.into()),
+                follows: None,
             }),
             change: None,
             now,
