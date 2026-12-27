@@ -254,6 +254,47 @@ async fn add_refresh_and_remove_a_project_source() {
 }
 
 #[tokio::test]
+async fn refresh_of_a_gone_repository_succeeds_with_its_card() {
+    let a = app().await; // Nothing scripted for acme/gone: every read is a 404.
+    a.store
+        .put_source(&axle::store::AgentSourceWrite {
+            id: uuid::Uuid::now_v7(),
+            repo: "acme/gone".into(),
+            path: String::new(),
+            reference: "main".into(),
+            revision: A.into(),
+            policy: "auto".into(),
+            mode: "serve".into(),
+            applies_to: json!("all"),
+            audience: json!([]),
+            live_commit: None,
+            seen_commit: Some(A.into()),
+            origin: None,
+            now: time::OffsetDateTime::now_utc(),
+        })
+        .await
+        .unwrap();
+    let (status, v) = a
+        .call(
+            "POST",
+            "/v1/admin/sources/refresh",
+            Some(json!({"repo": "acme/gone"})),
+            true,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["policy"], "pin");
+    assert_eq!(v["revision"], A);
+    assert_eq!(v["check"]["update"], "gone");
+    let pending = a.store.open_pending_changes().await.unwrap();
+    assert!(
+        pending
+            .iter()
+            .any(|c| c.kind == "source_update" && c.to_value.as_ref().unwrap()["kind"] == "gone")
+    );
+}
+
+#[tokio::test]
 async fn list_shows_config_file_sources_read_only() {
     let a = app().await;
     let now = time::OffsetDateTime::now_utc();

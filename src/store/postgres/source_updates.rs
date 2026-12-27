@@ -8,8 +8,9 @@ async fn apply_move(
     apply: &SourceMove,
     now: time::OffsetDateTime,
 ) -> StoreResult<bool> {
-    let moved = sqlx::query("UPDATE sources SET rev=$2,live_commit=$2,policy=COALESCE($3,policy),updated_at=$4 WHERE scope_id=axl_current_scope() AND id=$1 AND rev=$5")
+    let moved = sqlx::query("UPDATE sources SET rev=$2,live_commit=$2,policy=COALESCE($3,policy),updated_at=$4 WHERE scope_id=axl_current_scope() AND id=$1 AND rev=$5 AND ($6::text IS NULL OR (ref=$6 AND path=$7))")
         .bind(apply.source_id).bind(&apply.revision).bind(&apply.policy).bind(now).bind(&apply.expect)
+        .bind(apply.follows.as_ref().map(|f| &f.0)).bind(apply.follows.as_ref().map(|f| &f.1))
         .execute(&mut *conn).await?;
     Ok(moved.rows_affected() == 1)
 }

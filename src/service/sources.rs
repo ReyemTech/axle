@@ -105,6 +105,7 @@ pub async fn subscribe_builtins(
             serde_json::json!("all"),
             serde_json::json!([]),
             Some(ORIGIN_OFFICIAL),
+            None,
             now,
         )
         .await?,
@@ -171,6 +172,17 @@ pub enum Mode {
     Install,
 }
 
+impl Mode {
+    /// The stored spelling.
+    pub fn word(self) -> &'static str {
+        match self {
+            Mode::Auto => "auto",
+            Mode::Serve => "serve",
+            Mode::Install => "install",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum AppliesTo {
@@ -219,6 +231,8 @@ pub fn wants_install(mode: &str, layout: &layout::LayoutContents) -> bool {
 }
 
 /// Adds or widens a repository subscription. `revision` must already be a resolved commit SHA.
+/// With `guard` (the stored row as read), it saves only while that row still serves the same
+/// commit under the same policy, else `Conflict`.
 #[allow(clippy::too_many_arguments)]
 pub async fn subscribe(
     store: &dyn Store,
@@ -231,6 +245,7 @@ pub async fn subscribe(
     applies_to: serde_json::Value,
     audience: serde_json::Value,
     origin: Option<&str>,
+    guard: Option<&AgentSource>,
     now: OffsetDateTime,
 ) -> StoreResult<AgentSource> {
     if !valid_repo(repo)
@@ -251,11 +266,14 @@ pub async fn subscribe(
             "applies_to must be 'all' or a project id list".into(),
         ));
     }
-    let existing = store
-        .list_sources()
-        .await?
-        .into_iter()
-        .find(|s| s.repo == repo);
+    let existing = match guard {
+        Some(s) => Some(s.clone()),
+        None => store
+            .list_sources()
+            .await?
+            .into_iter()
+            .find(|s| s.repo == repo),
+    };
     // Saved again at the same commit, ref and path (a refresh), it keeps the head the poll
     // last saw, so a rejected or reverted update is not offered or applied again.
     let (id, applicability, seen) = match existing {
@@ -266,33 +284,34 @@ pub async fn subscribe(
         }
         None => (Uuid::now_v7(), applies_to, None),
     };
-    store
-        .put_source(&AgentSourceWrite {
-            id,
-            repo: repo.into(),
-            path: path.into(),
-            reference: reference.into(),
-            revision: revision.into(),
-            policy: match policy {
-                Policy::Pin => "pin",
-                Policy::Review => "review",
-                Policy::Auto => "auto",
-            }
-            .into(),
-            mode: match mode {
-                Mode::Auto => "auto",
-                Mode::Serve => "serve",
-                Mode::Install => "install",
-            }
-            .into(),
-            applies_to: applicability,
-            audience,
-            live_commit: None,
-            seen_commit: Some(seen.unwrap_or_else(|| revision.into())),
-            origin: origin.map(str::to_owned),
-            now,
-        })
-        .await
+    let write = AgentSourceWrite {
+        id,
+        repo: repo.into(),
+        path: path.into(),
+        reference: reference.into(),
+        revision: revision.into(),
+        policy: match policy {
+            Policy::Pin => "pin",
+            Policy::Review => "review",
+            Policy::Auto => "auto",
+        }
+        .into(),
+        mode: mode.word().into(),
+        applies_to: applicability,
+        audience,
+        live_commit: None,
+        seen_commit: Some(seen.unwrap_or_else(|| revision.into())),
+        origin: origin.map(str::to_owned),
+        now,
+    };
+    match guard {
+        Some(s) => {
+            store
+                .put_source_guarded(&write, &s.revision, &s.policy)
+                .await
+        }
+        None => store.put_source(&write).await,
+    }
 }
 
 pub async fn remove(store: &dyn Store, id: Uuid) -> StoreResult<()> {
@@ -767,6 +786,7 @@ pub async fn decide_install(
             expect: commit.into(),
             revision: commit.into(),
             policy: None,
+            follows: None,
         });
     }
     let state = if approve { "approved" } else { "rejected" };
@@ -833,6 +853,7 @@ pub async fn subscribe_pinned(
         serde_json::json!([project.to_string()]),
         audience,
         None,
+        None,
         now,
     )
     .await?;
@@ -852,8 +873,9 @@ pub struct Checked {
     pub contents: layout::LayoutContents,
     /// On a `review` refresh: the ref's newer head, which waits for the owner's review.
     pub newer_commit: Option<String>,
-    /// On an `auto` refresh, what the poll's rules did (`updates::refresh_update`): `applied`,
-    /// `review` (an update card is open) or `at_head`.
+    /// When the refresh or re-add polled, what the poll's rules did
+    /// (`updates::refresh_update`): `applied`, `review` (an update card is open), `at_head`,
+    /// `unchanged_path`, `decided` or `gone`.
     pub update: Option<&'static str>,
     /// The licence GitHub reports (an SPDX id); `None` when it reports none or the read failed.
     pub license: Option<String>,
@@ -944,6 +966,7 @@ async fn save_checked(
     mode: Mode,
     applies_to: serde_json::Value,
     audience: serde_json::Value,
+    guard: Option<&AgentSource>,
     now: OffsetDateTime,
 ) -> StoreResult<AgentSource> {
     let source = subscribe(
@@ -957,6 +980,7 @@ async fn save_checked(
         applies_to,
         audience,
         None,
+        guard,
         now,
     )
     .await?;
@@ -967,8 +991,9 @@ async fn save_checked(
 }
 
 /// `axl sources add`: check the spec, then subscribe at the resolved commit. Adding a
-/// subscribed repo again moves it to the new ref and path, sets its mode and widens where it
-/// applies; it keeps its policy and audience.
+/// subscribed repo again sets its ref, path and mode and widens where it applies; it keeps its
+/// policy, audience and commit: the ref's head goes through the poll's rules like a refresh
+/// (`resave`), so it lands only with a card or as an `auto` update may.
 pub async fn add(
     store: &dyn Store,
     transport: &crate::delivery::engine::github::transport::Transport,
@@ -978,17 +1003,31 @@ pub async fn add(
     now: OffsetDateTime,
 ) -> StoreResult<(AgentSource, Checked)> {
     let checked = check(transport, spec).await?;
-    let existing = find_source(store.list_sources().await?, &checked.repo);
-    let (repo, policy, audience) = match existing {
-        Some(s) => (
-            s.repo,
-            parse_word(&s.policy).unwrap_or(Policy::Review),
-            s.audience,
-        ),
-        None => (checked.repo.clone(), Policy::Review, serde_json::json!([])),
-    };
+    if let Some(s) = find_source(store.list_sources().await?, &checked.repo) {
+        let poll = s.policy != "pin";
+        return resave(
+            store,
+            transport,
+            s,
+            &checked.reference,
+            &checked.path,
+            mode,
+            applies_to,
+            poll,
+            now,
+        )
+        .await;
+    }
     let source = save_checked(
-        store, &checked, &repo, policy, mode, applies_to, audience, now,
+        store,
+        &checked,
+        &checked.repo,
+        Policy::Review,
+        mode,
+        applies_to,
+        serde_json::json!([]),
+        None,
+        now,
     )
     .await?;
     let head = checked.commit.clone();
@@ -1006,29 +1045,88 @@ pub async fn refresh(
     repo: &str,
     now: OffsetDateTime,
 ) -> StoreResult<(AgentSource, Checked)> {
-    let mut s =
-        find_source(store.list_sources().await?, repo).ok_or(StoreError::NotFound("source"))?;
-    let policy = parse_word(&s.policy).unwrap_or(Policy::Review);
+    let s = find_source(store.list_sources().await?, repo).ok_or(StoreError::NotFound("source"))?;
+    let (reference, path) = (s.reference.clone(), s.path.clone());
+    let mode = parse_word(&s.mode).unwrap_or(Mode::Auto);
+    let (applies_to, poll) = (s.applies_to.clone(), s.policy == "auto");
+    resave(
+        store, transport, s, &reference, &path, mode, applies_to, poll, now,
+    )
+    .await
+}
+
+/// Reads `s` again at the commit it serves and saves it with `reference`, `path`, `mode` and
+/// `applies_to` (widened), only while it still serves that commit under its policy
+/// (`Conflict` otherwise). With `poll`, the head of `reference` first goes through
+/// `updates::poll_source`, whose outcome is `Checked::update`; a moved or deleted repository
+/// is pinned with a card and not read.
+#[allow(clippy::too_many_arguments)]
+async fn resave(
+    store: &dyn Store,
+    transport: &crate::delivery::engine::github::transport::Transport,
+    mut s: AgentSource,
+    reference: &str,
+    path: &str,
+    mode: Mode,
+    applies_to: serde_json::Value,
+    poll: bool,
+    now: OffsetDateTime,
+) -> StoreResult<(AgentSource, Checked)> {
     let mut update = None;
-    if policy == Policy::Auto {
+    let moved = s.reference != reference || s.path != path;
+    // Cards written for the old ref or path, superseded only once the re-add is saved.
+    let stale = if moved {
+        open_update_cards(store, &s.repo).await?
+    } else {
+        Vec::new()
+    };
+    if poll {
+        // The poll decides under the settings being saved (an `install` mode is reviewed).
+        let view = AgentSource {
+            reference: reference.into(),
+            path: path.into(),
+            mode: mode.word().into(),
+            // A head seen under another ref or path says nothing about this one.
+            seen_commit: if moved { None } else { s.seen_commit.clone() },
+            ..s.clone()
+        };
         let trusted = updates::trusted_owners(store).await;
-        let outcome = updates::poll_source(store, transport, &s, &trusted, now).await?;
-        s = find_source(store.list_sources().await?, repo).ok_or(StoreError::NotFound("source"))?;
-        update = Some(updates::refresh_update(store, &s, outcome).await?);
+        let outcome = updates::poll_source(store, transport, &view, &trusted, now).await?;
+        s = find_source(store.list_sources().await?, &s.repo)
+            .ok_or(StoreError::NotFound("source"))?;
+        // The poll's seen head belongs to the new ref and path: `subscribe` keeps it.
+        (s.reference, s.path) = (reference.into(), path.into());
+        let label = updates::refresh_update(store, &s, outcome).await?;
+        if label == updates::REFRESH_GONE {
+            // Nothing to read: the snapshot keeps serving, pinned, and the card asks the owner.
+            let checked = Checked {
+                repo: s.repo.clone(),
+                path: s.path.clone(),
+                reference: s.reference.clone(),
+                commit: s.revision.clone(),
+                contents: layout::LayoutContents::default(),
+                newer_commit: None,
+                update: Some(label),
+                license: s.license.clone(),
+            };
+            return Ok((s, checked));
+        }
+        update = Some(label);
     }
+    let policy = parse_word(&s.policy).unwrap_or(Policy::Review);
     let mut spec = format!("{}@{}", s.repo, s.revision);
-    if !s.path.is_empty() {
-        spec = format!("{spec}:{}", s.path);
+    if !path.is_empty() {
+        spec = format!("{spec}:{path}");
     }
     let mut checked = check(transport, &spec).await?;
     // The commit was the ref read; keep the ref the source follows.
-    checked.reference = s.reference.clone();
+    checked.reference = reference.into();
     checked.update = update;
     // The ref's head, to count the commits behind.
     let head = match crate::delivery::links::RepoRef::parse(&s.repo) {
         Some(repo_ref) => {
             let head =
-                crate::delivery::github::registry::resolve_ref(transport, &repo_ref, &s.reference)
+                crate::delivery::github::registry::resolve_ref(transport, &repo_ref, reference)
                     .await;
             if policy == Policy::Pin {
                 // A pinned source refreshes even when its ref no longer resolves.
@@ -1047,14 +1145,49 @@ pub async fn refresh(
         &checked,
         &s.repo,
         policy,
-        parse_word(&s.mode).unwrap_or(Mode::Auto),
-        s.applies_to,
-        s.audience,
+        mode,
+        applies_to,
+        s.audience.clone(),
+        Some(&s),
         now,
     )
     .await?;
+    supersede(store, &stale, now).await?;
     let source = record_facts(store, transport, source, &checked, head.as_deref()).await?;
     Ok((source, checked))
+}
+
+/// The ids of the open update cards of `repo`. Once a re-add moved the source to another ref
+/// or path, approving one could move it to a commit its new ref never named.
+async fn open_update_cards(store: &dyn Store, repo: &str) -> StoreResult<Vec<Uuid>> {
+    Ok(store
+        .open_pending_changes()
+        .await?
+        .into_iter()
+        .filter(|c| {
+            c.kind == updates::KIND
+                && c.subject == repo
+                && c.to_value
+                    .as_ref()
+                    .is_some_and(|v| v["kind"] == "update" || v["kind"] == "auto")
+        })
+        .map(|c| c.id)
+        .collect())
+}
+
+/// Supersedes the cards `ids` that are still open.
+async fn supersede(store: &dyn Store, ids: &[Uuid], now: OffsetDateTime) -> StoreResult<()> {
+    for id in ids {
+        match store
+            .decide_pending_change(*id, "superseded", "axle", now)
+            .await
+        {
+            // Decided or superseded meanwhile (by the poll's own card, say): nothing to do.
+            Ok(_) | Err(StoreError::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// Stores the licence `checked` read and how many commits `head` is ahead of the commit the
@@ -1114,6 +1247,7 @@ pub async fn set_policy(
                 expect: s.revision.clone(),
                 revision: s.revision.clone(),
                 policy: Some(word.into()),
+                follows: None,
             }),
             change: None,
             now,

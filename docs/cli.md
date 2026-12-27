@@ -1138,8 +1138,10 @@ approve in the browser.
   `github.com/acme/web`, repeatable) for some. `--all`, "all my projects", writes the same
   as `--workspace` until workspaces have members. `--mode` is `auto` (the default: serve
   skills, ask before installing anything that runs code), `serve` or `install`. Run on a
-  repository you already have, it moves it to the new ref and path, sets its mode and widens
-  where it applies; its policy stays.
+  repository you already have, it sets the new ref, path and mode and widens where it
+  applies; its policy and commit stay. The ref's head then goes through the same poll as
+  `refresh`: a `review` source, or an `auto` one the rules refuse, gets an update card in
+  Needs you, and a `pin` source does not move.
 - **`list`** shows each source with its ref, path, commit, mode, policy and where it applies,
   then the sources config files name, read-only, each with the file it comes from (`from` in
   `--json`: `axle.toml` or `.axle/config.toml`; `null` for one added here). Every entry of
@@ -1149,9 +1151,19 @@ approve in the browser.
   projects it applies to only (`shadowed_in` in `--json`: `null`, `"all"` or the project keys).
 - **`refresh`** reads a source again at its commit, so new content never lands without you.
   An `auto` source is polled first, under the same rules as the hourly poll (trusted owner,
-  markdown only): it prints `applied` (the update serves now, with a revert card),
-  `update card opened for review`, or `already at head` (`check.update` in `--json`:
-  `applied`, `review` or `at_head`). For a `review` source, or an `auto` update that waits,
+  markdown only). It prints what the poll did (`check.update` in `--json`):
+
+  | `check.update` | Printed | Meaning |
+  |---|---|---|
+  | `applied` | `applied: the update serves now` | Applied, with a revert card. |
+  | `review` | `update card opened for review` | An update card waits in Needs you. |
+  | `at_head` | `already at the head of its ref` | The source serves its ref's head. |
+  | `unchanged_path` | `the ref moved, but nothing under this source's path changed` | Behind its ref, with nothing to apply. |
+  | `decided` | `behind its ref: you already rejected or reverted that head` | Not offered again until the ref moves. |
+  | `gone` | `the repository moved or is gone: pinned at this commit` | Pinned, with a card to follow it again; the answer is still a success. |
+
+  A source that changed while it was read (a pin, a revert or another refresh) answers 409:
+  refresh again. For a `review` source, or an `auto` update that waits,
   it says when the ref has a newer commit, which waits for your review. It asks again for
   approval when the read holds code.
 - **`remove`** unsubscribes.

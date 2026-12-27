@@ -49,29 +49,29 @@ impl SqliteStore {
             .bind(self.db.scope()).bind(x.id.to_string()).bind(&x.repo).bind(&x.path).bind(&x.reference).bind(&x.revision).bind(&x.policy).bind(&x.mode)
             .bind(x.applies_to.to_string()).bind(x.audience.to_string()).bind(&x.live_commit).bind(&x.seen_commit).bind(&now).bind(&now).bind(&x.origin).fetch_one(&mut *tx).await?;
         tx.commit().await?;
-        use sqlx::Row;
-        Ok(AgentSource {
-            id: Uuid::parse_str(&row.try_get::<String, _>("id")?)
-                .map_err(|e| StoreError::Corrupt(e.to_string()))?,
-            repo: x.repo.clone(),
-            path: x.path.clone(),
-            reference: x.reference.clone(),
-            revision: x.revision.clone(),
-            policy: x.policy.clone(),
-            mode: x.mode.clone(),
-            applies_to: serde_json::from_str(&row.try_get::<String, _>("applies_to")?)
-                .map_err(|e| StoreError::Corrupt(e.to_string()))?,
-            audience: x.audience.clone(),
-            live_commit: x.live_commit.clone(),
-            seen_commit: x.seen_commit.clone(),
-            license: row.try_get("license")?,
-            behind_by: row.try_get("behind_by")?,
-            behind_of: row.try_get("behind_of")?,
-            origin: row.try_get("origin")?,
-            auto_install: row.try_get("auto_install")?,
-            created_at: ts::dec(row.try_get("created_at")?)?,
-            updated_at: x.now,
-        })
+        source_from(x, &row)
+    }
+    pub(super) async fn put_source_guarded(
+        &self,
+        x: &AgentSourceWrite,
+        expect_rev: &str,
+        expect_policy: &str,
+    ) -> StoreResult<AgentSource> {
+        let mut tx = self.db.write().await?;
+        // The same fields as `put_source`'s update, only while the row serves `expect_rev`
+        // under `expect_policy`: a revert, pin or poll meanwhile wins.
+        let row = sqlx::query("UPDATE sources SET path=?3,ref=?4,rev=?5,policy=?6,mode=?7,applies_to=CASE WHEN sources.applies_to='\"all\"' OR ?8='\"all\"' THEN '\"all\"' ELSE (SELECT json_group_array(value) FROM (SELECT value,MIN(ord) AS ord FROM (SELECT value,CAST(key AS INTEGER) AS ord FROM json_each(sources.applies_to) UNION ALL SELECT value,1000000+CAST(key AS INTEGER) AS ord FROM json_each(?8)) GROUP BY value ORDER BY ord)) END,audience=?9,seen_commit=?10,updated_at=?11 WHERE scope_id=?1 AND id=?2 AND rev=?12 AND policy=?13 RETURNING id,created_at,applies_to,license,behind_by,behind_of,origin,auto_install")
+            .bind(self.db.scope()).bind(x.id.to_string()).bind(&x.path).bind(&x.reference).bind(&x.revision).bind(&x.policy).bind(&x.mode)
+            .bind(x.applies_to.to_string()).bind(x.audience.to_string()).bind(&x.seen_commit).bind(ts::enc(x.now)).bind(expect_rev).bind(expect_policy)
+            .fetch_optional(&mut *tx).await?;
+        let Some(row) = row else {
+            return Err(StoreError::Conflict(format!(
+                "{} changed meanwhile; refresh again",
+                x.repo
+            )));
+        };
+        tx.commit().await?;
+        source_from(x, &row)
     }
     pub(super) async fn list_sources(&self) -> StoreResult<Vec<AgentSource>> {
         use sqlx::Row;
@@ -1145,5 +1145,30 @@ fn binding_of(r: &sqlx::sqlite::SqliteRow) -> StoreResult<ConfigBinding> {
         created_at: ts::dec(r.try_get("created_at")?)?,
         updated_at: ts::dec(r.try_get("updated_at")?)?,
         sync_lease: r.try_get("sync_lease")?,
+    })
+}
+
+fn source_from(x: &AgentSourceWrite, row: &sqlx::sqlite::SqliteRow) -> StoreResult<AgentSource> {
+    Ok(AgentSource {
+        id: Uuid::parse_str(&row.try_get::<String, _>("id")?)
+            .map_err(|e| StoreError::Corrupt(e.to_string()))?,
+        repo: x.repo.clone(),
+        path: x.path.clone(),
+        reference: x.reference.clone(),
+        revision: x.revision.clone(),
+        policy: x.policy.clone(),
+        mode: x.mode.clone(),
+        applies_to: serde_json::from_str(&row.try_get::<String, _>("applies_to")?)
+            .map_err(|e| StoreError::Corrupt(e.to_string()))?,
+        audience: x.audience.clone(),
+        live_commit: x.live_commit.clone(),
+        seen_commit: x.seen_commit.clone(),
+        license: row.try_get("license")?,
+        behind_by: row.try_get("behind_by")?,
+        behind_of: row.try_get("behind_of")?,
+        origin: row.try_get("origin")?,
+        auto_install: row.try_get("auto_install")?,
+        created_at: ts::dec(row.try_get("created_at")?)?,
+        updated_at: x.now,
     })
 }

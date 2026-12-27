@@ -4059,6 +4059,17 @@ impl Store for PausingStore {
         self.before("put_source").await;
         self.inner.put_source(x).await
     }
+    async fn put_source_guarded(
+        &self,
+        x: &AgentSourceWrite,
+        expect_rev: &str,
+        expect_policy: &str,
+    ) -> StoreResult<AgentSource> {
+        self.before("put_source_guarded").await;
+        self.inner
+            .put_source_guarded(x, expect_rev, expect_policy)
+            .await
+    }
     async fn list_sources(&self) -> StoreResult<Vec<AgentSource>> {
         self.before("list_sources").await;
         self.inner.list_sources().await

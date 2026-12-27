@@ -3264,6 +3264,15 @@ pub trait Store: Send + Sync {
         apply: Option<&SourceMove>,
     ) -> StoreResult<bool>;
     async fn put_source(&self, source: &AgentSourceWrite) -> StoreResult<AgentSource>;
+    /// `put_source` of an existing row (by id), only while it still serves `expect_rev` under
+    /// `expect_policy`; it never inserts. `Conflict`: the row moved, changed policy or is gone,
+    /// and nothing was written.
+    async fn put_source_guarded(
+        &self,
+        source: &AgentSourceWrite,
+        expect_rev: &str,
+        expect_policy: &str,
+    ) -> StoreResult<AgentSource>;
     async fn list_sources(&self) -> StoreResult<Vec<AgentSource>>;
     async fn remove_source(&self, id: uuid::Uuid) -> StoreResult<()>;
     /// Records what GitHub reported at an add or refresh: the licence, and how many commits
