@@ -1,0 +1,6 @@
+# .axle/specs/axl-7aa137c8.toml: Operator API, read the wake-up pause state
+
+[[spec]]
+name = "operator-reads-wake-pause"
+run = "cargo test --test server http_operator::wake_pause_state_is_readable"
+expect = "fail"
