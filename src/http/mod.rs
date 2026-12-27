@@ -620,6 +620,30 @@ impl AppState {
         self
     }
 
+    /// Fills `source_bumps` from GitHub on a replica that does not poll them (see
+    /// `service::sources::bumps::look_up`); a no-op without a GitHub credential.
+    pub async fn look_up_source_bumps(&self) {
+        let Some(resolver) = self.credentials.as_deref() else {
+            return;
+        };
+        let mint =
+            |repo: crate::delivery::links::RepoRef| -> futures_util::future::BoxFuture<'_, _> {
+                Box::pin(async move {
+                    resolver
+                        .mint_config_pr_token(&repo)
+                        .await
+                        .map(|t| t.map(|t| t.token))
+                })
+            };
+        crate::service::sources::bumps::look_up(
+            &*self.store,
+            resolver.app_client(),
+            &mint,
+            &self.source_bumps,
+        )
+        .await;
+    }
+
     /// Runs the scheduled background work for as long as this replica holds the lease.
     pub fn spawn_leader_tasks(&self) -> tokio::task::JoinHandle<()> {
         tokio::spawn(self.leader_tasks())

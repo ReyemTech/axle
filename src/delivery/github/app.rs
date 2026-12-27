@@ -295,11 +295,12 @@ struct WirePullRequest {
     html_url: String,
 }
 
-/// An open pull request: its number, head branch and page.
+/// An open pull request: its number, head and base branches and page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenPull {
     pub number: u64,
     pub branch: String,
+    pub base: String,
     pub html_url: String,
 }
 
@@ -308,6 +309,8 @@ struct WireOpenPull {
     number: u64,
     html_url: String,
     head: WireHead,
+    #[serde(default)]
+    base: Option<WireHead>,
     #[serde(default)]
     merged_at: Option<String>,
 }
@@ -1023,6 +1026,7 @@ impl AppClient {
             .map(|p| OpenPull {
                 number: p.number,
                 branch: p.head.reference,
+                base: p.base.map(|b| b.reference).unwrap_or_default(),
                 html_url: p.html_url,
             })
             .collect())

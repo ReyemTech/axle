@@ -170,6 +170,7 @@ async fn list(State(state): State<AppState>) -> Response {
             .collect();
         let stored = state.store.list_sources().await?;
         let mut list: Vec<Value> = stored.iter().map(|s| source_json(s, &keys)).collect();
+        state.look_up_source_bumps().await;
         // Then the config files' sources, read-only, each saying where an added source for
         // the same repo takes its place.
         list.extend(file_rows(&state, &projects).await?.iter().map(|s| {
