@@ -15,8 +15,9 @@ use crate::store::{
 const AUDIT_ACTOR_OWNER: &str = "owner";
 
 /// The harnesses nodes can run on a vault credential: each active, unexpired API key's
-/// bindings with a compatible provider, as (node, or any node; harness). Metadata only, so it
-/// needs no `AXL_SECRET_KEY`. Subscription sign-ins stay on the node and never count.
+/// bindings with a compatible provider, as (node, or any node; harness). `load` reads metadata
+/// only, so it needs no `AXL_SECRET_KEY`; readiness uses [`VaultBindings::usable`], which also
+/// needs the key that opens them. Subscription sign-ins stay on the node and never count.
 #[derive(Debug, Default)]
 pub struct VaultBindings(pub(crate) Vec<(Option<FleetNodeId>, String)>);
 
@@ -35,11 +36,29 @@ impl VaultBindings {
         Ok(Self(out))
     }
 
+    /// The bindings a run can actually use: none without `key` (`AXL_SECRET_KEY`), since the
+    /// server could not open a bound key to deliver it. Readiness checks load through this.
+    pub async fn usable(
+        store: &dyn Store,
+        now: OffsetDateTime,
+        key: Option<&SecretKey>,
+    ) -> Result<Self, StoreError> {
+        match key {
+            Some(_) => Self::load(store, now).await,
+            None => Ok(Self::default()),
+        }
+    }
+
     /// Whether a key bound to `harness` covers `node` (bound to it or to any node).
     pub fn covers(&self, node: FleetNodeId, harness: &str) -> bool {
         self.0
             .iter()
             .any(|(n, h)| h == harness && n.is_none_or(|n| n == node))
+    }
+
+    /// Whether a key bound to `harness` covers another node but not `node`.
+    pub fn covers_elsewhere(&self, node: FleetNodeId, harness: &str) -> bool {
+        !self.covers(node, harness) && self.0.iter().any(|(_, h)| h == harness)
     }
 }
 
@@ -47,6 +66,13 @@ impl VaultBindings {
 /// claim, follow-up offers, autonomy dispatch and the UI's waiting text all use this rule.
 pub fn harness_ready(node: FleetNodeId, harness: &HarnessOffer, vault: &VaultBindings) -> bool {
     harness.signed_in() || vault.covers(node, &harness.name)
+}
+
+/// Whether `node` runs `harness` on a vault API key rather than its own sign-in: signed out
+/// there and covered. Such a run does not spend the node's subscription, so the subscription
+/// gate does not hold it.
+pub fn on_api_key(node: FleetNodeId, harness: &HarnessOffer, vault: &VaultBindings) -> bool {
+    !harness.signed_in() && vault.covers(node, &harness.name)
 }
 
 struct DeliveredProviderCredential {

@@ -612,7 +612,7 @@ async fn run_on_fleet_takes_the_selector_from_the_form_or_the_project() {
 
 #[tokio::test]
 async fn a_signed_out_node_on_a_vault_key_needs_no_sign_in() {
-    let app = app().await;
+    let app = app_with(|config| config.secret_key = Some(test_key())).await;
     let cookie = app.login().await;
     let buildbox = node(&app, "buildbox", "needs_login").await;
     let task = github_task(&app, "Keyed build").await;
@@ -633,13 +633,42 @@ async fn a_signed_out_node_on_a_vault_key_needs_no_sign_in() {
     );
 
     // A vault key bound to the node: it can take the run signed out.
+    bind_key(&app, "keyed", Some(buildbox)).await;
+    let page = app.get("/ui/fleet", Some(&cookie)).await;
+    let waiting = select_texts(&page, ".run-waiting");
+    assert!(
+        waiting.contains(&"Waiting because: Every node that offers it is busy".to_string()),
+        "{waiting:?}"
+    );
+    let chips = select_texts(&page, ".node-harness");
+    assert!(
+        chips
+            .iter()
+            .any(|c| c.contains("API key") && !c.contains("Needs sign-in")),
+        "{chips:?}"
+    );
+    let needs = app.get("/ui/needs", Some(&cookie)).await.text();
+    assert!(
+        !needs.contains("Sign in to Claude Code on buildbox"),
+        "{needs}"
+    );
+}
+
+/// An `AXL_SECRET_KEY` (32 bytes of 7).
+fn test_key() -> axle::delivery::seal::SecretKey {
+    axle::delivery::seal::SecretKey::from_base64("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=")
+        .unwrap()
+}
+
+/// Stores an active Anthropic key `id` bound to Claude Code on `node` (any node when `None`).
+async fn bind_key(app: &App, id: &str, node: Option<FleetNodeId>) {
     let now = app.clock.now();
     let store = &app.state.store;
     assert!(
         store
             .fleet_put_credential(
                 &axle::store::FleetCredentialWrite {
-                    id: "keyed".into(),
+                    id: id.into(),
                     provider: "anthropic".into(),
                     config_version: 1,
                     status: "active".into(),
@@ -659,9 +688,9 @@ async fn a_signed_out_node_on_a_vault_key_needs_no_sign_in() {
         store
             .fleet_bind_credential(
                 &axle::store::FleetCredentialBinding {
-                    credential_id: "keyed".into(),
+                    credential_id: id.into(),
                     harness: "claude-code".into(),
-                    node_id: Some(buildbox),
+                    node_id: node,
                 },
                 "owner",
                 now,
@@ -669,22 +698,42 @@ async fn a_signed_out_node_on_a_vault_key_needs_no_sign_in() {
             .await
             .unwrap()
     );
+}
+
+#[tokio::test]
+async fn without_a_secret_key_a_vault_key_still_needs_sign_in() {
+    let app = app().await;
+    let cookie = app.login().await;
+    node(&app, "buildbox", "needs_login").await;
+    bind_key(&app, "keyed", None).await;
     let page = app.get("/ui/fleet", Some(&cookie)).await;
-    let waiting = select_texts(&page, ".run-waiting");
-    assert!(
-        waiting.contains(&"Waiting because: Every node that offers it is busy".to_string()),
-        "{waiting:?}"
-    );
     let chips = select_texts(&page, ".node-harness");
     assert!(
         chips
             .iter()
-            .any(|c| c.contains("API key") && !c.contains("Needs sign-in")),
+            .any(|c| c.contains("Needs sign-in") && !c.contains("API key")),
         "{chips:?}"
     );
     let needs = app.get("/ui/needs", Some(&cookie)).await.text();
     assert!(
-        !needs.contains("Sign in to Claude Code on buildbox"),
+        needs.contains("Sign in to Claude Code on buildbox"),
         "{needs}"
+    );
+}
+
+#[tokio::test]
+async fn a_key_bound_to_another_node_is_named_on_the_card() {
+    let app = app_with(|config| config.secret_key = Some(test_key())).await;
+    let cookie = app.login().await;
+    node(&app, "buildbox", "needs_login").await;
+    let other = node(&app, "studio", "ok").await;
+    bind_key(&app, "keyed", Some(other)).await;
+    let page = app.get("/ui/fleet", Some(&cookie)).await;
+    let chips = select_texts(&page, ".node-harness");
+    assert!(
+        chips
+            .iter()
+            .any(|c| c.contains("Needs sign-in") && c.contains("API key bound to another node")),
+        "{chips:?}"
     );
 }

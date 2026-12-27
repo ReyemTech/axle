@@ -28,6 +28,8 @@ use time::{Duration, OffsetDateTime};
 
 const T0: OffsetDateTime = datetime!(2026-12-01 9:00 UTC);
 const PA: &str = "github.com/acme/a";
+/// An `AXL_SECRET_KEY` (32 bytes of 7).
+const TEST_KEY: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
 
 struct NoPrice;
 
@@ -46,11 +48,17 @@ struct Env {
 
 impl Env {
     fn new(store: Arc<dyn Store>) -> Self {
+        Self::with_key(store, true)
+    }
+
+    /// `new`, with an `AXL_SECRET_KEY` (which vault API keys need) only when `key`.
+    fn with_key(store: Arc<dyn Store>, key: bool) -> Self {
         let clock = Arc::new(TestClock::new(T0 - Duration::hours(1)));
         let bus = EventBus::new(store.clone(), clock.clone());
         let cfg = ServerConfig::from_lookup(|k| match k {
             "DATABASE_URL" => Some("sqlite::memory:".into()),
             "AXL_ADMIN_SECRET" => Some("test-secret-0123456789".into()),
+            "AXL_SECRET_KEY" if key => Some(TEST_KEY.into()),
             _ => None,
         })
         .unwrap();
@@ -513,5 +521,76 @@ store_matrix!(
         let runs = env.runs(t.id).await;
         assert_eq!(runs.len(), 1, "queued on the vault key");
         assert_eq!(runs[0].harness, "claude-code");
+    }
+);
+
+store_matrix!(no_secret_key_leaves_a_vault_key_unused, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::with_key(store, false);
+    let author = env.session("author").await;
+    let t = env.open(&author, "loose").await;
+    env.clock.advance(Duration::hours(1));
+    let node = env.node("macmini").await;
+    env.beat_login(&node, &["claude-code"], "needs_login").await;
+    common::bind_vault_key(&*env.store, None, env.now()).await;
+    env.set(&author, "work.autonomy", json!("pickup")).await;
+    env.set(&author, "fleet.auto_dispatch", json!(true)).await;
+    env.autonomy.tick().await.unwrap();
+    assert!(
+        env.runs(t.id).await.is_empty(),
+        "the server could not open the key"
+    );
+});
+
+store_matrix!(
+    a_vault_keyed_harness_skips_the_subscription_gate,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let author = env.session("author").await;
+        let t = env.open(&author, "loose").await;
+        env.clock.advance(Duration::hours(1));
+        let node = env.node("macmini").await;
+        common::bind_vault_key(&*env.store, None, env.now()).await;
+        env.reading(&author, "macmini.f1", "claude-code", 100.0)
+            .await;
+        env.set(&author, "work.autonomy", json!("pickup")).await;
+        env.set(&author, "fleet.auto_dispatch", json!(true)).await;
+        // Signed in, it runs on the subscription: the spent account holds it, key or not.
+        env.beat_with(&node, &["claude-code"]).await;
+        env.autonomy.tick().await.unwrap();
+        assert!(env.runs(t.id).await.is_empty(), "signed in and spent");
+
+        // Signed out, it runs on the vault key, which the subscription does not govern.
+        env.beat_login(&node, &["claude-code"], "needs_login").await;
+        env.autonomy.tick().await.unwrap();
+        assert_eq!(env.runs(t.id).await.len(), 1, "queued on the vault key");
+
+        // The claim's own gate agrees: signed in, the spent account holds the autonomous
+        // run; signed out on the key, the node takes it.
+        let fleet = axle::service::fleet::FleetService::new(
+            env.store.clone(),
+            env.clock.clone(),
+            EventBus::new(env.store.clone(), env.clock.clone()),
+            env.tasks.clone(),
+            None,
+            Some(axle::delivery::seal::SecretKey::from_base64(TEST_KEY).unwrap()),
+        );
+        let offer = |login: &str| axle::shared::fleet::ClaimRequest {
+            free: 1,
+            harnesses: vec![HarnessOffer {
+                name: "claude-code".into(),
+                version: "9.9.9".into(),
+                login: login.into(),
+            }],
+        };
+        assert!(fleet.claim(&node, &offer("ok")).await.unwrap().is_none());
+        assert!(
+            fleet
+                .claim(&node, &offer("needs_login"))
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 );

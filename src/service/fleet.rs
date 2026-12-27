@@ -17,7 +17,7 @@ use crate::domain::{
 use crate::events::{Event, EventBus};
 use crate::service::auth::{self, AuthError};
 use crate::service::capacity;
-use crate::service::fleet_credentials::{VaultBindings, harness_ready};
+use crate::service::fleet_credentials::{VaultBindings, harness_ready, on_api_key};
 use crate::service::settings::effective;
 use crate::service::tasks::TaskService;
 use crate::shared::fleet as wire;
@@ -184,15 +184,17 @@ pub async fn holding_run(store: &dyn Store, task: &Task) -> Result<Option<FleetR
 /// `fleet.labels`) admits offers `harness` ready (signed in or on a bound vault API key) at an
 /// accepted version (the claim's own gate): an automatic follow-up run is queued only then (a
 /// draining, removed, offline, unready, outdated or unmatched node would leave it waiting).
+/// `key` is `AXL_SECRET_KEY`: without it no vault key counts.
 pub async fn followup_offered(
     store: &dyn Store,
     task: &Task,
     harness: &str,
     now: time::OffsetDateTime,
+    key: Option<&SecretKey>,
 ) -> Result<bool, StoreError> {
     let settings = effective(store, Some(task.project_id)).await?;
     let (node, labels) = (settings.fleet_node(), settings.fleet_labels());
-    let vault = VaultBindings::load(store, now).await?;
+    let vault = VaultBindings::usable(store, now, key).await?;
     Ok(store.fleet_nodes().await?.iter().any(|n| {
         n.status == crate::store::NodeStatus::Active
             && n.online(now)
@@ -511,7 +513,7 @@ impl FleetService {
         let vault = if req.harnesses.iter().all(|h| h.signed_in()) {
             VaultBindings::default()
         } else {
-            VaultBindings::load(&*self.store, self.clock.now()).await?
+            VaultBindings::usable(&*self.store, self.clock.now(), self.secret_key.as_ref()).await?
         };
         let offered: Vec<String> = req
             .harnesses
@@ -527,7 +529,8 @@ impl FleetService {
             return Ok(None);
         }
         // Autonomy's subscription gate, on the claiming node's own account readings (owner
-        // level `work.autonomy_limit_percent`): a held harness takes no autonomous run.
+        // level `work.autonomy_limit_percent`): a held harness takes no autonomous run. One
+        // running on a vault API key does not spend the subscription, so it is never held.
         let now = self.clock.now();
         let limit_percent = effective(&*self.store, None)
             .await?
@@ -537,6 +540,13 @@ impl FleetService {
         let held_autonomy = offered
             .iter()
             .filter(|h| {
+                if req
+                    .harnesses
+                    .iter()
+                    .any(|o| &o.name == *h && on_api_key(node.id, o, &vault))
+                {
+                    return false;
+                }
                 let rows: Vec<_> = readings
                     .iter()
                     .filter(|l| &l.key.harness == *h)

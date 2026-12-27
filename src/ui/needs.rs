@@ -3840,7 +3840,7 @@ async fn fleet_needs(
         .into_iter()
         .filter(|n| n.status != NodeStatus::Removed)
         .collect();
-    let vault = VaultBindings::load(&*state.store, now).await?;
+    let vault = VaultBindings::usable(&*state.store, now, state.config.secret_key.as_ref()).await?;
     // The newest runs, for failures.
     let runs = state
         .store
