@@ -3933,16 +3933,36 @@ async fn fleet_needs(
                 "codex" => "codex login",
                 other => other,
             };
+            let harness = harness_name(&h.name);
+            // A Kubernetes node cannot sign in: it runs only on a vault API key.
+            let (title, href, preview) = if n.is_k8s() {
+                (
+                    format!("Bind an API key for {harness} on {}", n.name),
+                    "/ui/fleet#fleet-credentials".to_string(),
+                    format!(
+                        "{} is a Kubernetes node and cannot sign in: bind a vault API key for \
+                         {harness} to it in Provider API credentials; until then it runs \
+                         nothing with {harness}.",
+                        n.name
+                    ),
+                )
+            } else {
+                (
+                    format!("Sign in to {harness} on {}", n.name),
+                    "/ui/fleet".to_string(),
+                    format!(
+                        "Run `{login}` on {} as the user the node runs as; until then it runs \
+                         nothing with {harness}.",
+                        n.name
+                    ),
+                )
+            };
             cards.push(fleet_card(
                 Need::NodeNeedsLogin,
-                format!("Sign in to {} on {}", harness_name(&h.name), n.name),
-                "/ui/fleet".to_string(),
+                title,
+                href,
                 None,
-                format!(
-                    "Run `{login}` on {} as the user the node runs as; until then it runs                      nothing with {}.",
-                    n.name,
-                    harness_name(&h.name)
-                ),
+                preview,
                 n.last_heartbeat_at.unwrap_or(n.created_at),
                 now,
                 format!("node-login:{}:{}", n.id, h.name),
