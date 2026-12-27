@@ -11,11 +11,13 @@ expect() { [ "$1" = "$2" ] || fail "$3: expected '$2', got '$1'"; }
 helm lint "$CHART"
 helm lint "$CHART" -f "$CHART/ci/metrics-values.yaml"
 helm lint "$CHART" -f "$CHART/ci/postgres-ha-values.yaml"
+helm lint "$CHART" -f "$CHART/ci/fleet-node-values.yaml"
 
 # kind of every document, and one document selected by kind
 render() { helm template t "$CHART" "$@"; }
-# doc and count leave out the TEI embeddings objects (asserted on their own, near the end)
-axle_only='(.metadata.labels."app.kubernetes.io/component" // "") != "embeddings"'
+# doc and count leave out the TEI embeddings and fleet node objects (asserted on their own,
+# near the end)
+axle_only='((.metadata.labels."app.kubernetes.io/component" // "") != "embeddings" and (.metadata.labels."app.kubernetes.io/component" // "") != "fleet-node")'
 doc() { local kind="$1"; shift; render "$@" | yq "select(.kind == \"$kind\" and $axle_only)"; }
 count() { local kind="$1"; shift; render "$@" | yq "select(.kind == \"$kind\" and $axle_only) | .kind" | grep -c "^$kind\$" || true; }
 
@@ -692,9 +694,65 @@ expect "$(doc Deployment -f "$P" --set embeddings.externalEndpoint=http://tei.ml
   http://tei.ml:8080 "Axle uses the external embeddings endpoint"
 ! has "$(notes --set embeddings.externalEndpoint=http://tei.ml:8080)" "embeddings_" || fail "notes do not require embeddings setup"
 
+# fleetNode (off by default): an `axl node run` Deployment from the axle-runner image, its
+# ServiceAccount, a Role and RoleBinding in the runs namespace and the run pods' NetworkPolicy.
+F="$CHART/ci/fleet-node-values.yaml"
+fleet() { render -f "$F" -n axle "${@:2}" | yq "select(.kind == \"$1\" and (.metadata.labels.\"app.kubernetes.io/component\" // \"\") == \"fleet-node\")"; }
+fleet_kinds() { render "$@" | yq -N 'select((.metadata.labels."app.kubernetes.io/component" // "") == "fleet-node") | .kind' | paste -sd, -; }
+expect "$(fleet_kinds -f "$P")" "" "fleetNode renders nothing by default"
+expect "$(fleet_kinds -f "$P" --set fleetNode.existingSecret=x)" "" "fleetNode renders nothing while disabled"
+expect "$(fleet_kinds -f "$F")" "NetworkPolicy,ServiceAccount,Role,RoleBinding,Deployment" "fleetNode objects"
+d="$(fleet Deployment)"; c='.spec.template.spec.containers[0]'
+expect "$(echo "$d" | yq "$c.image")" ghcr.io/reyemtech/axle-runner:"$(yq .appVersion "$CHART/Chart.yaml")" \
+  "fleet node image defaults to the appVersion"
+expect "$(fleet Deployment --set fleetNode.image.tag=1.2.3 | yq "$c.image")" ghcr.io/reyemtech/axle-runner:1.2.3 "fleet node image tag"
+expect "$(echo "$d" | yq "$c.command | join(\" \")")" "axl node run" "fleet node runs axl node run"
+expect "$(echo "$d" | yq '.spec.replicas')" 1 "one fleet node pod"
+expect "$(echo "$d" | yq '.spec.strategy.type')" Recreate "fleet node never surges"
+expect "$(echo "$d" | yq '.spec.template.spec.serviceAccountName')" t-axle-fleet-node "fleet node ServiceAccount"
+expect "$(echo "$d" | yq '.spec.template.spec.securityContext.runAsNonRoot')" true "fleet node runAsNonRoot"
+expect "$(echo "$d" | yq '.spec.template.spec.securityContext.runAsUser')" 10001 "fleet node uid"
+expect "$(echo "$d" | yq '.spec.template.spec.securityContext.seccompProfile.type')" RuntimeDefault "fleet node seccomp"
+expect "$(echo "$d" | yq "$c.securityContext.readOnlyRootFilesystem")" true "fleet node readOnlyRootFilesystem"
+expect "$(echo "$d" | yq "$c.securityContext.allowPrivilegeEscalation")" false "fleet node no privilege escalation"
+expect "$(echo "$d" | yq "$c.securityContext.capabilities.drop | join(\",\")")" ALL "fleet node drops all capabilities"
+expect "$(echo "$d" | yq "$c.resources.requests.memory")" 128Mi "fleet node resources render"
+expect "$(fleet Deployment --set fleetNode.resources.limits.memory=1Gi | yq "$c.resources.limits.memory")" 1Gi "fleet node resources are values"
+expect "$(echo "$d" | yq '.spec.template.spec.volumes[] | select(.name == "node") | .secret.secretName')" axle-node "fleet node Secret"
+expect "$(echo "$d" | yq "$c.volumeMounts[] | select(.name == \"node\") | .mountPath" | paste -sd, -)" \
+  /home/axl/.axl/node.toml,/home/axl/.axl/node-token "fleet node mounts node.toml and node-token"
+role="$(fleet Role)"
+expect "$(echo "$role" | yq '.metadata.namespace')" axl-runs "Role in the runs namespace"
+expect "$(echo "$role" | yq -o=json -I=0 '[.rules[] | {"r": .resources, "v": .verbs, "g": .apiGroups}]')" \
+  '[{"r":["pods"],"v":["create","get","list","watch","delete"],"g":[""]},{"r":["pods/attach"],"v":["create","get"],"g":[""]},{"r":["pods/log"],"v":["get"],"g":[""]}]' \
+  "Role verbs are exactly the k8s executor's"
+rb="$(fleet RoleBinding)"
+expect "$(echo "$rb" | yq '.metadata.namespace')" axl-runs "RoleBinding in the runs namespace"
+expect "$(echo "$rb" | yq '.subjects[0].name + "@" + .subjects[0].namespace')" t-axle-fleet-node@axle "RoleBinding binds the node's ServiceAccount"
+expect "$(fleet Role --set fleetNode.runsNamespace= | yq '.metadata.namespace')" axle "runs namespace defaults to the release's"
+np="$(fleet NetworkPolicy)"
+expect "$(echo "$np" | yq '.metadata.namespace')" axl-runs "NetworkPolicy in the runs namespace"
+expect "$(echo "$np" | yq -o=json -I=0 '.spec.podSelector')" '{"matchExpressions":[{"key":"axl.run","operator":"Exists"}]}' \
+  "NetworkPolicy selects the run pods (k8s.rs labels axl.run)"
+expect "$(echo "$np" | yq '.spec.policyTypes | join(",")')" Ingress,Egress "NetworkPolicy governs ingress and egress"
+expect "$(echo "$np" | yq '.spec | has("ingress")')" false "NetworkPolicy allows no ingress"
+expect "$(echo "$np" | yq '.spec.egress[0].ports | map(.protocol + "/" + (.port | tostring)) | join(",")')" UDP/53,TCP/53 "egress to DNS"
+expect "$(echo "$np" | yq '.spec.egress[1].to[0].podSelector.matchLabels | to_json(0)')" \
+  "$(doc Service -f "$F" | yq '.spec.selector | to_json(0)')" "egress to the Axle server pods"
+expect "$(echo "$np" | yq '.spec.egress[2].to[0].ipBlock.cidr')" 0.0.0.0/0 "egress to the internet"
+expect "$(echo "$np" | yq '.spec.egress[2].to[0].ipBlock.except | join(",")')" \
+  10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,100.64.0.0/10 "private, link-local and CGNAT ranges excluded"
+expect "$(echo "$np" | yq '.spec.egress[2].ports | map(.protocol + "/" + (.port | tostring)) | join(",")')" TCP/443 "internet egress on 443 only"
+expect "$(echo "$np" | yq '.spec.egress[3].to[0].ipBlock.cidr')" 10.20.0.0/16 "extraEgress appended"
+expect "$(echo "$np" | yq '.spec.egress | length')" 4 "no other egress"
+expect "$(fleet_kinds -f "$F" --set fleetNode.networkPolicy.enabled=false)" "ServiceAccount,Role,RoleBinding,Deployment" \
+  "fleetNode.networkPolicy.enabled=false renders no NetworkPolicy"
+out="$(render -f "$F" --set fleetNode.existingSecret= 2>&1)" && fail "fleetNode without existingSecret rendered"
+has "$out" "fleetNode.enabled needs fleetNode.existingSecret" || fail "fleetNode secret message: $out"
+
 # No rendered mapping sets a key twice (yq and Kubernetes would keep the last silently).
 for args in "-f $CHART/ci/sqlite-values.yaml" "-f $CHART/ci/postgres-values.yaml" "-f $CHART/ci/metrics-values.yaml" \
-  "-f $CHART/ci/postgres-ha-values.yaml" "-f $CHART/ci/postgres-values.yaml --set embeddings.persistence.enabled=true" \
+  "-f $CHART/ci/postgres-ha-values.yaml" "-f $CHART/ci/fleet-node-values.yaml" "-f $CHART/ci/postgres-values.yaml --set embeddings.persistence.enabled=true" \
   "-f $P --set worker.enabled=true --set metrics.enabled=true --set metrics.serviceMonitor.enabled=true --set worker.replicaCount=2 --set autoscaling.enabled=true --set resources.requests.cpu=1"; do
   # shellcheck disable=SC2086
   render $args | python3 tests/helm/dupkeys.py || fail "duplicate keys rendering $args"

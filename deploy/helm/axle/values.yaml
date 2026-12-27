@@ -367,3 +367,35 @@ podAnnotations: {}
 nodeSelector: {}
 tolerations: []
 affinity: {}
+
+# A fleet node in the cluster (docs/fleets.md#run-a-fleet-node-in-kubernetes): one
+# `axl node run` pod from the axle-runner image that starts each run as a locked-down pod
+# with kubectl. Its node.toml must say executor = "k8s" and name the runs namespace in
+# [k8s] namespace (leave [k8s] context unset: the pod uses its ServiceAccount).
+fleetNode:
+  enabled: false
+  # Required when enabled: a Secret with the keys node.toml and node-token, the two files
+  # `axl node enroll` writes.
+  existingSecret: ""
+  # Where the run pods go, and where the Role, RoleBinding and NetworkPolicy are made.
+  # Empty: the release namespace.
+  runsNamespace: ""
+  image:
+    repository: ghcr.io/reyemtech/axle-runner
+    # Defaults to the chart appVersion. Use the same axl version as the runs' image.
+    tag: ""
+    pullPolicy: IfNotPresent
+  # The node daemon only; each run pod's limits are [k8s] cpu, memory and ephemeral_storage.
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+  # Selects the run pods (label axl.run): no ingress; egress to kube-dns, the Axle server
+  # pods and TCP 443 outside private, link-local and CGNAT ranges.
+  networkPolicy:
+    enabled: true
+    # NetworkPolicy egress rules appended as they are, e.g. a git host or proxy inside a
+    # private range, or the ingress controller when publicUrl resolves to a private address.
+    extraEgress: []
