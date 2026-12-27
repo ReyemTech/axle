@@ -24,7 +24,9 @@ jobs:
       issues: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         with:
           tool: cargo-deny
       - name: cargo deny check advisories
