@@ -1,5 +1,6 @@
 //! `/v1/admin/sources*`: owner-only, validate saves nothing, add maps project keys to ids and
-//! queues the install decision, refresh follows the ref, remove unsubscribes.
+//! queues the install decision, refresh reads again (an `auto` source under the poll's rules),
+//! remove unsubscribes.
 
 use crate::common;
 
@@ -198,7 +199,12 @@ async fn add_refresh_and_remove_a_project_source() {
     assert_eq!(v["mode"], "install");
     assert_eq!(a.store.list_sources().await.unwrap()[0].revision, A);
 
-    // An `auto` source follows its ref.
+    // An `auto` source goes through the poll's rules: an untrusted owner (and install mode)
+    // gets an update card, and the source stays at its commit.
+    a.stub.get(
+        &format!("/repos/acme/skills/compare/{A}...{B}?per_page=1"),
+        vec![StubResponse::ok(json!({ "status": "ahead" }))],
+    );
     let s = a.store.list_sources().await.unwrap().remove(0);
     a.store
         .put_source(&axle::store::AgentSourceWrite {
@@ -220,8 +226,11 @@ async fn add_refresh_and_remove_a_project_source() {
         .unwrap();
     let (status, v) = refresh().await;
     assert_eq!(status, StatusCode::OK, "{v}");
-    assert_eq!(v["revision"], B);
-    assert_eq!(v["check"]["newer_commit"], Value::Null);
+    assert_eq!(v["revision"], A);
+    assert_eq!(v["check"]["update"], "review");
+    assert_eq!(v["check"]["newer_commit"], B);
+    let pending = a.store.open_pending_changes().await.unwrap();
+    assert!(pending.iter().any(|c| c.kind == "source_update"));
 
     let (status, _) = a
         .call(

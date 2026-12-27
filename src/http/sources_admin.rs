@@ -66,6 +66,8 @@ fn error(e: StoreError) -> Response {
     let (status, class) = match &e {
         StoreError::Invalid(_) => (StatusCode::UNPROCESSABLE_ENTITY, "invalid"),
         StoreError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
+        // A refresh raced another change to the source (`updates::refresh_update`).
+        StoreError::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
         _ => return super::ApiError::internal(e).into_response(),
     };
     (
@@ -137,6 +139,7 @@ fn checked_json(c: &Checked) -> Value {
         "external": c.contents.external,
         "requires_install_approval": c.contents.contents.requires_install_approval,
         "newer_commit": c.newer_commit,
+        "update": c.update,
     })
 }
 
@@ -392,5 +395,22 @@ async fn switch(state: &AppState, b: SwitchBody, off: bool) -> Response {
     match r {
         Ok(v) => Json(v).into_response(),
         Err(e) => error(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_raced_refresh_answers_409_and_says_refresh_again() {
+        let r = error(StoreError::Conflict("refresh again".into()));
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["error"], "conflict");
+        assert!(v["detail"].as_str().unwrap().contains("refresh again"));
     }
 }

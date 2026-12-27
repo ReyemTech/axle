@@ -187,6 +187,14 @@ pub fn render_check(c: &Value) -> String {
     for d in c["dropped"].as_array().cloned().unwrap_or_default() {
         let _ = writeln!(out, "  dropped {}: {}", s(&d, "path"), s(&d, "reason"));
     }
+    match c["update"].as_str() {
+        Some("applied") => {
+            out.push_str("  applied: the update serves now; revert it in Needs you\n")
+        }
+        Some("review") => out.push_str("  update card opened for review in Needs you\n"),
+        Some("at_head") => out.push_str("  already at head\n"),
+        _ => {}
+    }
     if let Some(newer) = c["newer_commit"].as_str() {
         let _ = writeln!(
             out,

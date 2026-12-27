@@ -256,9 +256,15 @@ pub async fn subscribe(
         .await?
         .into_iter()
         .find(|s| s.repo == repo);
-    let (id, applicability) = match existing {
-        Some(s) => (s.id, widen(s.applies_to, applies_to)),
-        None => (Uuid::now_v7(), applies_to),
+    // Saved again at the same commit, ref and path (a refresh), it keeps the head the poll
+    // last saw, so a rejected or reverted update is not offered or applied again.
+    let (id, applicability, seen) = match existing {
+        Some(s) => {
+            let same = s.revision == revision && s.path == path && s.reference == reference;
+            let seen = same.then_some(s.seen_commit).flatten();
+            (s.id, widen(s.applies_to, applies_to), seen)
+        }
+        None => (Uuid::now_v7(), applies_to, None),
     };
     store
         .put_source(&AgentSourceWrite {
@@ -282,7 +288,7 @@ pub async fn subscribe(
             applies_to: applicability,
             audience,
             live_commit: None,
-            seen_commit: Some(revision.into()),
+            seen_commit: Some(seen.unwrap_or_else(|| revision.into())),
             origin: origin.map(str::to_owned),
             now,
         })
@@ -846,6 +852,9 @@ pub struct Checked {
     pub contents: layout::LayoutContents,
     /// On a `review` refresh: the ref's newer head, which waits for the owner's review.
     pub newer_commit: Option<String>,
+    /// On an `auto` refresh, what the poll's rules did (`updates::refresh_update`): `applied`,
+    /// `review` (an update card is open) or `at_head`.
+    pub update: Option<&'static str>,
     /// The licence GitHub reports (an SPDX id); `None` when it reports none or the read failed.
     pub license: Option<String>,
 }
@@ -910,6 +919,7 @@ pub async fn check(
         commit,
         contents,
         newer_commit: None,
+        update: None,
         license,
     })
 }
@@ -986,47 +996,50 @@ pub async fn add(
     Ok((source, checked))
 }
 
-/// `axl sources refresh`: read a subscribed source again. Only an `auto` source follows its
-/// ref to the current head; `pin` and `review` sources are read again at their commit, so new
-/// content never lands without the owner. A `review` source reports a newer head, which waits
-/// for review.
+/// `axl sources refresh`: read a subscribed source again at the commit it serves, so new
+/// content never lands without the owner. An `auto` source is first polled
+/// (`updates::poll_source`): its update applies only as the poll's rules allow, else an update
+/// card opens for review. A `review` source reports a newer head, which waits for review.
 pub async fn refresh(
     store: &dyn Store,
     transport: &crate::delivery::engine::github::transport::Transport,
     repo: &str,
     now: OffsetDateTime,
 ) -> StoreResult<(AgentSource, Checked)> {
-    let s = find_source(store.list_sources().await?, repo).ok_or(StoreError::NotFound("source"))?;
+    let mut s =
+        find_source(store.list_sources().await?, repo).ok_or(StoreError::NotFound("source"))?;
     let policy = parse_word(&s.policy).unwrap_or(Policy::Review);
-    let reference = if policy == Policy::Auto {
-        &s.reference
-    } else {
-        &s.revision
-    };
-    let mut spec = format!("{}@{}", s.repo, reference);
+    let mut update = None;
+    if policy == Policy::Auto {
+        let trusted = updates::trusted_owners(store).await;
+        let outcome = updates::poll_source(store, transport, &s, &trusted, now).await?;
+        s = find_source(store.list_sources().await?, repo).ok_or(StoreError::NotFound("source"))?;
+        update = Some(updates::refresh_update(store, &s, outcome).await?);
+    }
+    let mut spec = format!("{}@{}", s.repo, s.revision);
     if !s.path.is_empty() {
         spec = format!("{spec}:{}", s.path);
     }
     let mut checked = check(transport, &spec).await?;
     // The commit was the ref read; keep the ref the source follows.
     checked.reference = s.reference.clone();
-    // The ref's head, to count the commits behind: an `auto` source was just read there.
+    checked.update = update;
+    // The ref's head, to count the commits behind.
     let head = match crate::delivery::links::RepoRef::parse(&s.repo) {
-        _ if policy == Policy::Auto => Some(checked.commit.clone()),
         Some(repo_ref) => {
             let head =
                 crate::delivery::github::registry::resolve_ref(transport, &repo_ref, &s.reference)
                     .await;
-            if policy == Policy::Review {
-                Some(head.map_err(|e| forge_error(&s.repo, e))?)
-            } else {
+            if policy == Policy::Pin {
                 // A pinned source refreshes even when its ref no longer resolves.
                 head.ok()
+            } else {
+                Some(head.map_err(|e| forge_error(&s.repo, e))?)
             }
         }
         None => None,
     };
-    if policy == Policy::Review {
+    if policy == Policy::Review || update == Some(updates::REFRESH_REVIEW) {
         checked.newer_commit = head.clone().filter(|h| *h != s.revision);
     }
     let source = save_checked(
