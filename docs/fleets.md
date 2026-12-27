@@ -380,9 +380,29 @@ The chart then renders:
   labelled `axl.run` in the runs namespace (runs and probes): no ingress; egress to kube-dns
   on UDP and TCP 53, to the Axle server pods on TCP 7420, and to TCP 443 anywhere except
   `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16` and `100.64.0.0/10`.
-  Add rules with `fleetNode.networkPolicy.extraEgress` (appended as they are), for example
-  when the server's https URL resolves to a private address such as an in-cluster ingress
-  controller. The policy needs a network plugin that enforces NetworkPolicy.
+  Add rules with `fleetNode.networkPolicy.extraEgress` (appended as they are). The policy
+  needs a network plugin that enforces NetworkPolicy.
+
+**When the server's URL is this cluster's own ingress**, the runs cannot reach it with the
+default policy: kube-proxy sends traffic for the load balancer's address straight to the
+ingress controller's pods, whose addresses are private, and a private ingress address is
+excluded anyway. Allow the ingress controller's pods, for example with ingress-nginx:
+
+```yaml
+fleetNode:
+  networkPolicy:
+    extraEgress:
+      - to:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: ingress-nginx
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: ingress-nginx
+        ports:
+          - protocol: TCP
+            port: 443
+```
 
 A change to `node.toml` takes a new Secret and a restart of the Deployment
 (`kubectl rollout restart deploy/<fullname>-fleet-node`).
