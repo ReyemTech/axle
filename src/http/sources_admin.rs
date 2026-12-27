@@ -175,6 +175,19 @@ async fn list(State(state): State<AppState>) -> Response {
         list.extend(file_rows(&state, &projects).await?.iter().map(|s| {
             let mut v = source_json(s, &keys);
             v["shadowed_in"] = shadowed_in(s, &stored, &projects);
+            // A file entry that follows a ref: its update PR, or why Axle can't open one.
+            v["follows"] = json!((!s.reference.is_empty()).then_some(&s.reference));
+            let bump = state.source_bumps.for_row(s);
+            v["update_pr"] = match &bump {
+                Some(sources::bumps::BumpState::Open { number, url }) => {
+                    json!({ "number": number, "url": url })
+                }
+                _ => Value::Null,
+            };
+            v["warning"] = match bump {
+                Some(sources::bumps::BumpState::Blocked(why)) => json!(why),
+                _ => Value::Null,
+            };
             v
         }));
         Ok::<_, StoreError>(list)

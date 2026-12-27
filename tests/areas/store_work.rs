@@ -7,6 +7,8 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+#[path = "../source_bumps.rs"]
+mod source_bumps;
 #[path = "../store_archive.rs"]
 mod store_archive;
 #[path = "../store_auto_complete.rs"]

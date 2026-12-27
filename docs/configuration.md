@@ -504,6 +504,26 @@ repository with metadata read, contents write and pull requests write. The API w
 permission itself remains repository-wide. If the config branch changes after preview,
 Axle asks for a fresh preview. The PR is authored by the Axle GitHub App.
 
+#### Update PRs for sources that follow a ref
+
+A `[[sources]]` entry in `axle.toml` or `.axle/config.toml` that names a `ref` next to its
+`rev` gets an update pull request when the ref moves. Hourly (and once when the server starts),
+Axle resolves each such ref; when its head is not the entry's `rev`, it opens a pull request in
+the repo that holds the file, against the branch the file is read from, on a branch
+`axle/bump-<owner>--<repo>-<short commit>`, titled `chore(axle): bump <owner/repo> to <short
+commit>`. The PR changes only that entry's `rev` line and links the compare view. Merging it
+syncs like any other change to the file (an owner approval in **Needs you**); Axle never serves
+a commit the file does not name.
+
+- At most one update PR is open per entry: once the PR for a newer head opens, the older
+  one is closed and its branch deleted. Closing the PR yourself declines that commit; the next
+  head opens a new one.
+- The write uses the same short-lived App token as **Open PR as Axle App** (metadata read,
+  contents write, pull requests write on that repo). Without one, nothing is opened and
+  `axl sources list` and the Agent context page say the ref is ahead and Axle can't open a PR.
+- Only the server that holds the leader lease polls, and the PR state shown is kept in its
+  memory: with several replicas, another replica shows "follows `<ref>`" without the PR.
+
 ### Fleets
 
 Fleet runs read these settings (Settings page, **Work and wake-ups** section):

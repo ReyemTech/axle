@@ -1147,6 +1147,10 @@ approve in the browser.
   not registered yet. A file's source that a source added here takes the place of ends in
   `(not served: …)`, or `(not served in <projects>: …)` when it is shadowed in some of the
   projects it applies to only (`shadowed_in` in `--json`: `null`, `"all"` or the project keys).
+  A file's source that names a `ref` adds `Follows <ref>`, with `update PR #N open` when Axle
+  has an update PR open for it, or why Axle can't open one (`follows`, `update_pr`
+  `{number, url}` and `warning` in `--json`; see
+  [Update PRs](configuration.md#update-prs-for-sources-that-follow-a-ref)).
 - **`refresh`** reads a source again at its commit, so new content never lands without you.
   An `auto` source is polled first, under the same rules as the hourly poll (trusted owner,
   markdown only): it prints `applied` (the update serves now, with a revert card),

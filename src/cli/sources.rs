@@ -163,8 +163,22 @@ pub fn render(v: &Value) -> String {
         Value::String(_) => " (not served: the added source takes its place)".into(),
         _ => String::new(),
     };
+    // A file entry that follows a ref: its update PR, or why Axle can't open one.
+    let follows = match v["follows"].as_str() {
+        Some(r) => {
+            let mut out = format!("\n  Follows {r}");
+            if let Some(n) = v["update_pr"]["number"].as_u64() {
+                let _ = write!(out, ": update PR #{n} open");
+            }
+            if let Some(w) = v["warning"].as_str() {
+                let _ = write!(out, ": {w}");
+            }
+            out
+        }
+        None => String::new(),
+    };
     format!(
-        "{}  mode {}  policy {}  commit {}  applies to {}{from}{shadowed}\n",
+        "{}  mode {}  policy {}  commit {}  applies to {}{from}{shadowed}{follows}\n",
         spec(v),
         s(v, "mode"),
         s(v, "policy"),
