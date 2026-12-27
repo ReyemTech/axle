@@ -7,6 +7,70 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.3.7](https://github.com/ReyemTech/axle/compare/v0.3.6...v0.3.7) - 2026-12-27
+
+### Added
+
+- *(fleet)* ask to bind an API key, not to sign in, for k8s nodes
+- *(node)* k8s executor, one locked-down pod per run
+- *(skills)* record each served skill's digest per session
+- *(hook)* leave MCP-served skills out of the SessionStart text
+- *(fleet)* audit credential and binding changes
+- *(fleet)* add sealed credential vault
+- plugin asks on Codex and OpenCode, and offer to switch off a plugin a project disables
+- skills and auto-installed plugins on fleet runs
+- *(skills)* ask to update installed plugins and list plugin installs by machine
+- *(config)* sync each project's .axle/config.toml from its repo
+- *(skills)* ask the user to install an expected plugin
+
+### Fixed
+
+- *(sources)* refuse approving an update card made for a ref the source no longer follows
+- *(sources)* supersede an old ref's cards only after the re-add succeeds
+- *(sources)* poll a re-add with its new settings and supersede cards of an old ref
+- *(sources)* keep the poll's seen head on a re-add with a new ref or path
+- *(sources)* guard refresh saves, poll re-adds, succeed on gone, split at_head
+- *(chat)* tell agents to answer the human with send_message
+- *(sources)* return 409 when a refresh races another change
+- *(wake)* reset the unanswered count when a session claims after its reservation expired
+- *(wake)* count only plain task wakes as unanswered, not steers
+- *(wake)* stop routing to sessions that leave task wakes unanswered, and log why each session was skipped
+- *(sources)* send refresh of an auto source through the poll's rules
+- *(fleet)* offer no vault key to a run when the server cannot open it
+- *(fleet)* count vault keys only with AXL_SECRET_KEY and skip the subscription gate on them
+- *(fleet)* show an API key chip for a vault-backed harness on the node card
+- *(fleet)* count vault-backed harnesses as ready outside the claim
+- list every workspace source entry and say when a file copy is shadowed
+- *(fleet)* let vault-backed harnesses claim runs and mask credential file lines
+- *(fleet)* include credentials in scope purge
+- *(fleet)* update credential scope test inventories
+- *(fleet)* account for credential tables in archive checks
+- *(fleet)* satisfy binding lint check
+- *(fleet)* retain provider when rotating credentials
+- *(node)* name the credential env tuple for clippy's type_complexity
+- *(fleet)* make credential delivery safe and deterministic
+- pin OpenCode installs only to a complete semantic version
+- guard plugin specs against non-ASCII, skip disabled Codex plugins, validate reported names
+- file disables on store-source rows; config-file sources in axl sources list
+- record every review wake outcome and open the review follow-up when the grace ends
+- wait for cold skill reads before returning a run's bundle
+- tighten fleet bundle fallback and skill writing
+- *(skills)* pin plugin updates to the approved commit and compare external plugins with their entry commit
+- *(skills)* ask to update only to a newer version and keep install and update answers apart
+- a personal UI source no longer hides a config-file source; list file sources on Agent context
+- a source scoped to another project no longer hides a config-file source
+- *(config)* make an early-claimed project sync reclaimable after its lease
+- *(config)* refuse unreadable config files and re-read projects on the current interval
+- *(skills)* pin plugin installs to the approved commit and answer by id
+
+### Other
+
+- *(sources)* reuse source file bytes by blob SHA across commits
+- Merge pull request #783 from ReyemTech/feat/axl-e0d0e2cc
+- cargo fmt
+- Merge pull request #776 from ReyemTech/feat/axl-8f80d537-plugin-updates
+- Merge pull request #769 from ReyemTech/feat/axl-1b5ad39b-project-repo-sync
+
 ## [0.3.6](https://github.com/ReyemTech/axle/compare/v0.3.5...v0.3.6) - 2026-12-25
 
 ### Added
