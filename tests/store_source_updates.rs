@@ -241,16 +241,11 @@ store_matrix!(auto_applies_for_trusted_owners_and_reverts, |store: Arc<
     );
 });
 
-/// `axl sources refresh` of an `auto` source subscribed at `A`, whose `main` moved to `B` with
-/// `files`; `acme` is a trusted owner. Returns the refresh's `update` and the stored source.
-async fn refresh_auto(
-    store: &dyn Store,
-    repo: &str,
-    files: &[(&str, &str, &str)],
-) -> (&'static str, AgentSource) {
+/// An `auto` source subscribed at `A`, whose `main` moved to `B` with `files`; `acme` is a
+/// trusted owner.
+async fn moved_auto(store: &dyn Store, repo: &str, files: &[(&str, &str, &str)]) -> GithubStub {
     use axle::settings::SettingScope;
     let stub = GithubStub::start().await;
-    let t = transport(&stub);
     commit_files(&stub, repo, A, &[(SKILL, "1", &skill("old"))]);
     commit_files(&stub, repo, B, files);
     head(&stub, repo, B);
@@ -271,6 +266,17 @@ async fn refresh_auto(
         .await
         .unwrap();
     subscribe(store, repo, "auto").await;
+    stub
+}
+
+/// `axl sources refresh` of `moved_auto`. Returns the refresh's `update` and the stored source.
+async fn refresh_auto(
+    store: &dyn Store,
+    repo: &str,
+    files: &[(&str, &str, &str)],
+) -> (&'static str, AgentSource) {
+    let stub = moved_auto(store, repo, files).await;
+    let t = transport(&stub);
     let (saved, checked) = axle::service::sources::refresh(store, &t, repo, now())
         .await
         .unwrap();
@@ -340,7 +346,11 @@ store_matrix!(
         let (_, checked) = axle::service::sources::refresh(&*store, &t, repo, now())
             .await
             .unwrap();
-        assert_eq!(checked.update, Some("at_head"));
+        assert_eq!(
+            checked.update,
+            Some("decided"),
+            "behind, by the owner's choice"
+        );
         assert_eq!(source(&*store, repo).await.revision, A);
     }
 );
@@ -825,4 +835,112 @@ store_matrix!(a_new_commit_reads_only_its_changed_files, |store: Arc<
         stub.paths()
     );
     assert_eq!(reads("/contents/README.md?"), 2, "{:?}", stub.paths());
+});
+
+store_matrix!(
+    refresh_of_a_head_that_changes_nothing_under_the_path_says_so,
+    |store: Arc<dyn Store>| async move {
+        let repo = "acme/same";
+        let (update, s) = refresh_auto(&*store, repo, &[(SKILL, "1", &skill("old"))]).await;
+        assert_eq!(update, "unchanged_path");
+        assert_eq!(
+            (s.revision.as_str(), s.seen_commit.as_deref()),
+            (A, Some(B))
+        );
+        assert!(store.open_pending_changes().await.unwrap().is_empty());
+    }
+);
+
+store_matrix!(re_adding_an_untrusted_source_opens_a_card, |store: Arc<
+    dyn Store,
+>| async move {
+    let repo = "other/skills";
+    let stub = moved_auto(&*store, repo, &[(SKILL, "2", &skill("new"))]).await;
+    let (saved, checked) = axle::service::sources::add(
+        &*store,
+        &transport(&stub),
+        &format!("{repo}@main"),
+        axle::service::sources::Mode::Serve,
+        json!("all"),
+        now(),
+    )
+    .await
+    .unwrap();
+    // Not moved to the head: the poll's rules decide, and an untrusted owner gets a card.
+    assert_eq!((saved.revision.as_str(), checked.commit.as_str()), (A, A));
+    assert_eq!(checked.update, Some("review"));
+    assert_eq!(checked.newer_commit.as_deref(), Some(B));
+    assert_eq!(source(&*store, repo).await.revision, A);
+    let card = open_card(store.open_pending_changes().await.unwrap(), repo);
+    assert_eq!(card["kind"], "update");
+    assert_eq!(card["reasons"], json!(["the owner is not trusted"]));
+});
+
+store_matrix!(
+    a_refresh_of_a_gone_repository_pins_it_with_a_card,
+    |store: Arc<dyn Store>| async move {
+        let stub = GithubStub::start().await; // Nothing scripted: every read is a 404.
+        subscribe(&*store, "acme/gone", "auto").await;
+        let (saved, checked) =
+            axle::service::sources::refresh(&*store, &transport(&stub), "acme/gone", now())
+                .await
+                .unwrap();
+        assert_eq!(checked.update, Some("gone"));
+        assert_eq!((saved.policy.as_str(), saved.revision.as_str()), ("pin", A));
+        let card = open_card(store.open_pending_changes().await.unwrap(), "acme/gone");
+        assert_eq!(card["kind"], "gone");
+    }
+);
+
+store_matrix!(a_guarded_put_loses_to_a_concurrent_pin, |store: Arc<
+    dyn Store,
+>| async move {
+    let repo = "acme/guarded";
+    // A refresh read the source under `review` at A; the owner pins it before the save.
+    let read = subscribe(&*store, repo, "review").await;
+    axle::service::sources::set_policy(&*store, repo, axle::service::sources::Policy::Pin, now())
+        .await
+        .unwrap();
+    let write = AgentSourceWrite {
+        id: read.id,
+        repo: read.repo.clone(),
+        path: read.path.clone(),
+        reference: read.reference.clone(),
+        revision: A.into(),
+        policy: "review".into(),
+        mode: "install".into(),
+        applies_to: json!("all"),
+        audience: json!([]),
+        live_commit: None,
+        seen_commit: Some(B.into()),
+        origin: None,
+        now: now(),
+    };
+    assert!(matches!(
+        store.put_source_guarded(&write, A, "review").await,
+        Err(axle::store::StoreError::Conflict(_))
+    ));
+    let after = source(&*store, repo).await;
+    assert_eq!(
+        (
+            after.policy.as_str(),
+            after.mode.as_str(),
+            after.seen_commit.as_deref()
+        ),
+        ("pin", "serve", Some(A))
+    );
+    // A guard that matches writes; a removed row is never re-created.
+    let pinned = AgentSourceWrite {
+        policy: "pin".into(),
+        ..write.clone()
+    };
+    let saved = store.put_source_guarded(&pinned, A, "pin").await.unwrap();
+    assert_eq!((saved.mode.as_str(), saved.id), ("install", read.id));
+    assert_eq!(source(&*store, repo).await.mode, "install");
+    store.remove_source(read.id).await.unwrap();
+    assert!(matches!(
+        store.put_source_guarded(&pinned, A, "pin").await,
+        Err(axle::store::StoreError::Conflict(_))
+    ));
+    assert!(store.list_sources().await.unwrap().is_empty());
 });

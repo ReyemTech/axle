@@ -93,8 +93,14 @@ pub async fn trusted_owners(store: &dyn Store) -> Vec<String> {
 pub const REFRESH_APPLIED: &str = "applied";
 /// An update card waits for the owner's review.
 pub const REFRESH_REVIEW: &str = "review";
-/// Nothing new to apply: the source serves the ref's head, or the owner already decided it.
+/// The source serves its ref's head.
 pub const REFRESH_AT_HEAD: &str = "at_head";
+/// The ref moved, but nothing under the source's path changed: it stays at its commit.
+pub const REFRESH_UNCHANGED_PATH: &str = "unchanged_path";
+/// The owner already rejected or reverted the ref's head: the source stays behind it.
+pub const REFRESH_DECIDED: &str = "decided";
+/// The repository moved or is gone: the source is pinned, and a card asks to follow it again.
+pub const REFRESH_GONE: &str = "gone";
 
 /// What a refresh's poll did, for the owner; `source` is the source as stored after it.
 pub async fn refresh_update(
@@ -105,28 +111,31 @@ pub async fn refresh_update(
     Ok(match outcome {
         PollOutcome::AutoApplied => REFRESH_APPLIED,
         PollOutcome::Review => REFRESH_REVIEW,
-        // An earlier poll saw this head: its update card may still be open.
-        PollOutcome::Unchanged
-            if store
-                .find_pending_change(KIND, &source.repo)
-                .await?
-                .is_some_and(|c| {
-                    c.state == "open" && c.to_value.as_ref().is_some_and(|v| v["kind"] == "update")
-                }) =>
-        {
-            REFRESH_REVIEW
-        }
-        PollOutcome::Unchanged | PollOutcome::Seen | PollOutcome::Pinned => REFRESH_AT_HEAD,
-        PollOutcome::Gone => {
-            return Err(StoreError::Invalid(format!(
-                "{} moved or is gone: it is pinned, and a card asks you to follow it again",
-                source.repo
-            )));
-        }
+        PollOutcome::Gone => REFRESH_GONE,
         PollOutcome::Raced => {
             return Err(StoreError::Conflict(
                 "the source changed while it was read; refresh again".into(),
             ));
+        }
+        PollOutcome::Unchanged | PollOutcome::Seen | PollOutcome::Pinned => {
+            // The poll recorded the ref's head as seen.
+            let Some(head) = source
+                .seen_commit
+                .as_deref()
+                .filter(|h| *h != source.revision)
+            else {
+                return Ok(REFRESH_AT_HEAD);
+            };
+            let card = store.find_pending_change(KIND, &source.repo).await?;
+            let card = card
+                .as_ref()
+                .and_then(|c| Some((c.state.as_str(), c.to_value.as_ref()?)));
+            match card {
+                // An earlier poll's update card may still be open.
+                Some(("open", v)) if v["kind"] == "update" => REFRESH_REVIEW,
+                Some(("rejected", v)) if v["to"] == head => REFRESH_DECIDED,
+                _ => REFRESH_UNCHANGED_PATH,
+            }
         }
     })
 }

@@ -3478,6 +3478,14 @@ impl Store for SqliteStore {
     async fn put_source(&self, x: &AgentSourceWrite) -> StoreResult<AgentSource> {
         SqliteStore::put_source(self, x).await
     }
+    async fn put_source_guarded(
+        &self,
+        x: &AgentSourceWrite,
+        expect_rev: &str,
+        expect_policy: &str,
+    ) -> StoreResult<AgentSource> {
+        SqliteStore::put_source_guarded(self, x, expect_rev, expect_policy).await
+    }
     async fn list_sources(&self) -> StoreResult<Vec<AgentSource>> {
         SqliteStore::list_sources(self).await
     }

@@ -45,31 +45,33 @@ impl PostgresStore {
     }
     pub(super) async fn put_source(&self, x: &AgentSourceWrite) -> StoreResult<AgentSource> {
         let mut tx = self.db.write().await?;
-        use sqlx::Row;
         let row = sqlx::query("INSERT INTO sources(scope_id,id,repo,path,ref,rev,policy,mode,applies_to,audience,live_commit,seen_commit,created_at,updated_at,origin) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$12,$13) ON CONFLICT(scope_id,repo) DO UPDATE SET path=excluded.path,ref=excluded.ref,rev=excluded.rev,policy=excluded.policy,mode=excluded.mode,applies_to=CASE WHEN sources.applies_to='\"all\"'::jsonb OR excluded.applies_to='\"all\"'::jsonb THEN '\"all\"'::jsonb ELSE COALESCE((SELECT jsonb_agg(v ORDER BY ord) FROM (SELECT value AS v,MIN(ord) AS ord FROM (SELECT value,ordinality AS ord FROM jsonb_array_elements(sources.applies_to) WITH ORDINALITY UNION ALL SELECT value,1000000+ordinality AS ord FROM jsonb_array_elements(excluded.applies_to) WITH ORDINALITY) entries GROUP BY value) merged),'[]'::jsonb) END,audience=excluded.audience,seen_commit=excluded.seen_commit,updated_at=excluded.updated_at RETURNING id,created_at,applies_to,license,behind_by,behind_of,origin,auto_install")
             .bind(x.id).bind(&x.repo).bind(&x.path).bind(&x.reference).bind(&x.revision).bind(&x.policy).bind(&x.mode)
             .bind(&x.applies_to).bind(&x.audience).bind(&x.live_commit).bind(&x.seen_commit).bind(x.now).bind(&x.origin).fetch_one(&mut *tx).await?;
         tx.commit().await?;
-        Ok(AgentSource {
-            id: row.try_get("id")?,
-            repo: x.repo.clone(),
-            path: x.path.clone(),
-            reference: x.reference.clone(),
-            revision: x.revision.clone(),
-            policy: x.policy.clone(),
-            mode: x.mode.clone(),
-            applies_to: row.try_get("applies_to")?,
-            audience: x.audience.clone(),
-            live_commit: x.live_commit.clone(),
-            seen_commit: x.seen_commit.clone(),
-            license: row.try_get("license")?,
-            behind_by: row.try_get("behind_by")?,
-            behind_of: row.try_get("behind_of")?,
-            origin: row.try_get("origin")?,
-            auto_install: row.try_get("auto_install")?,
-            created_at: row.try_get("created_at")?,
-            updated_at: x.now,
-        })
+        source_from(x, &row)
+    }
+    pub(super) async fn put_source_guarded(
+        &self,
+        x: &AgentSourceWrite,
+        expect_rev: &str,
+        expect_policy: &str,
+    ) -> StoreResult<AgentSource> {
+        let mut tx = self.db.write().await?;
+        // The same fields as `put_source`'s update, only while the row serves `expect_rev`
+        // under `expect_policy`: a revert, pin or poll meanwhile wins.
+        let row = sqlx::query("UPDATE sources SET path=$2,ref=$3,rev=$4,policy=$5,mode=$6,applies_to=CASE WHEN sources.applies_to='\"all\"'::jsonb OR $7::jsonb='\"all\"'::jsonb THEN '\"all\"'::jsonb ELSE COALESCE((SELECT jsonb_agg(v ORDER BY ord) FROM (SELECT value AS v,MIN(ord) AS ord FROM (SELECT value,ordinality AS ord FROM jsonb_array_elements(sources.applies_to) WITH ORDINALITY UNION ALL SELECT value,1000000+ordinality AS ord FROM jsonb_array_elements($7::jsonb) WITH ORDINALITY) entries GROUP BY value) merged),'[]'::jsonb) END,audience=$8,seen_commit=$9,updated_at=$10 WHERE scope_id=axl_current_scope() AND id=$1 AND rev=$11 AND policy=$12 RETURNING id,created_at,applies_to,license,behind_by,behind_of,origin,auto_install")
+            .bind(x.id).bind(&x.path).bind(&x.reference).bind(&x.revision).bind(&x.policy).bind(&x.mode)
+            .bind(&x.applies_to).bind(&x.audience).bind(&x.seen_commit).bind(x.now).bind(expect_rev).bind(expect_policy)
+            .fetch_optional(&mut *tx).await?;
+        let Some(row) = row else {
+            return Err(StoreError::Conflict(format!(
+                "{} changed meanwhile; refresh again",
+                x.repo
+            )));
+        };
+        tx.commit().await?;
+        source_from(x, &row)
     }
     pub(super) async fn list_sources(&self) -> StoreResult<Vec<AgentSource>> {
         use sqlx::Row;
@@ -1006,5 +1008,28 @@ fn binding_of(r: &sqlx::postgres::PgRow) -> StoreResult<ConfigBinding> {
         created_at: r.try_get("created_at")?,
         updated_at: r.try_get("updated_at")?,
         sync_lease: r.try_get("sync_lease")?,
+    })
+}
+
+fn source_from(x: &AgentSourceWrite, row: &sqlx::postgres::PgRow) -> StoreResult<AgentSource> {
+    Ok(AgentSource {
+        id: row.try_get("id")?,
+        repo: x.repo.clone(),
+        path: x.path.clone(),
+        reference: x.reference.clone(),
+        revision: x.revision.clone(),
+        policy: x.policy.clone(),
+        mode: x.mode.clone(),
+        applies_to: row.try_get("applies_to")?,
+        audience: x.audience.clone(),
+        live_commit: x.live_commit.clone(),
+        seen_commit: x.seen_commit.clone(),
+        license: row.try_get("license")?,
+        behind_by: row.try_get("behind_by")?,
+        behind_of: row.try_get("behind_of")?,
+        origin: row.try_get("origin")?,
+        auto_install: row.try_get("auto_install")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: x.now,
     })
 }

@@ -177,6 +177,10 @@ pub fn render(v: &Value) -> String {
 /// owner must approve an install.
 pub fn render_check(c: &Value) -> String {
     let mut out = format!("{} at commit {}\n", spec(c), short(&s(c, "commit")));
+    if c["update"] == "gone" {
+        out.push_str("  the repository moved or is gone: pinned at this commit; follow it again from its card in Needs you\n");
+        return out;
+    }
     let skills = c["skills"].as_array().cloned().unwrap_or_default();
     if skills.is_empty() {
         out.push_str("  no skills\n");
@@ -192,7 +196,13 @@ pub fn render_check(c: &Value) -> String {
             out.push_str("  applied: the update serves now; revert it in Needs you\n")
         }
         Some("review") => out.push_str("  update card opened for review in Needs you\n"),
-        Some("at_head") => out.push_str("  already at head\n"),
+        Some("at_head") => out.push_str("  already at the head of its ref\n"),
+        Some("unchanged_path") => out.push_str(
+            "  the ref moved, but nothing under this source's path changed; it stays at its commit\n",
+        ),
+        Some("decided") => out.push_str(
+            "  behind its ref: you already rejected or reverted that head in Needs you\n",
+        ),
         _ => {}
     }
     if let Some(newer) = c["newer_commit"].as_str() {
@@ -280,5 +290,21 @@ mod tests {
         assert!(render_check(&check).contains(
             "  newer commit 0123456789ab on main waits for review; this source stays at its commit\n"
         ));
+    }
+
+    #[test]
+    fn says_what_each_refresh_update_did() {
+        let said = |update: &str| {
+            render_check(&json!({
+                "repo": "acme/skills", "ref": "main", "path": "", "commit": "abc",
+                "skills": [], "update": update,
+            }))
+        };
+        assert!(said("at_head").contains("already at the head of its ref"));
+        assert!(said("unchanged_path").contains("nothing under this source's path changed"));
+        assert!(said("decided").contains("you already rejected or reverted that head"));
+        let gone = said("gone");
+        assert!(gone.contains("moved or is gone: pinned at this commit"));
+        assert!(!gone.contains("no skills"), "{gone}");
     }
 }

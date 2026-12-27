@@ -4,7 +4,9 @@ Axle stores one source per repository in each workspace. A source records its re
 subdirectory, ref and resolved commit, update policy (`pin`, `review`, or `auto`), delivery
 mode (`auto`, `serve`, or `install`), project applicability, audience, and the live and seen
 commits. Subscription requests must provide a full resolved commit SHA. Adding the same repo
-again updates its settings and widens a project list; `all` covers every project.
+again updates its ref, path and mode and widens a project list (`all` covers every project);
+it keeps its policy and commit, and the ref's head goes through the poll below, so it lands
+only with a card or as an `auto` update may.
 
 ## The official marketplace
 
@@ -55,8 +57,12 @@ and re-created under the same name, possibly by someone else), the update is nev
 automatically: its card says the history was rewritten, and the approved commit keeps serving.
 `axl sources refresh` on an `auto` source runs the same poll now, under the same rules: the
 update is applied with a revert card, or an update card opens for review. Its answer's
-`check.update` says which (`applied`, `review`, or `at_head` when there is nothing new to
-apply, including a head the owner already reverted or rejected).
+`check.update` says which: `applied`, `review`, `at_head` (the source serves its ref's head),
+`unchanged_path` (the ref moved, but nothing under the source's path changed), `decided` (the
+owner already rejected or reverted that head), or `gone` (the repository moved or is gone: the
+source is pinned, with a card to follow it again; the refresh still succeeds). The save is
+guarded: a pin, revert or poll that lands while the refresh reads wins, and the refresh answers
+409.
 
 Sessions are served the skills of each source that applies to their project, at the source's
 pinned commit: `whoami` lists them (see [`skill_get`](mcp-tools.md#skill_get)) and the
