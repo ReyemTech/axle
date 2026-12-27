@@ -323,7 +323,7 @@ carries it as its node selector). Otherwise the task is not queued.
 - An API budget hold on the project (`work.autonomy_daily_budget`, the owner-wide budget,
   unpriced API usage) queues nothing.
 - A node must be active, online, match the project's `fleet.node` and `fleet.labels` (the run
-  carries that selector) and offer the harness signed in. Its account readings (host =
+  carries that selector) and offer the harness signed in or on a bound vault API key. Its account readings (host =
   the node's name, or `<node>.f<slot>` as its runs report them) go through the same subscription gate as sessions: a reading at or above
   `work.autonomy_limit_percent` holds it; no reading does not. A node is checked again when
   it claims: a node held for a harness takes no autonomous run on it (the owner-level
@@ -348,7 +348,9 @@ run only after the run has been claimed. The node receives it for that run and p
 only to the selected harness. Provider, model and endpoint settings are configuration, not
 secret values. A missing `AXL_SECRET_KEY` disables API-key vault storage and delivery.
 A harness with an active API key bound to it (for that node or any node) takes runs on that
-node even when it is not signed in there: the key is its sign-in for the run. Masking covers
+node even when it is not signed in there: the key is its sign-in for the run. Automatic
+dispatch, follow-up runs and the waiting reason count it as ready too, and **Needs you**
+shows no "Sign in" card for it. Masking covers
 a credential file line by line and as the harness's JSON output escapes it, so a run that
 prints the file does not log its secrets.
 

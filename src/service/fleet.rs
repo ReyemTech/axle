@@ -17,6 +17,7 @@ use crate::domain::{
 use crate::events::{Event, EventBus};
 use crate::service::auth::{self, AuthError};
 use crate::service::capacity;
+use crate::service::fleet_credentials::{VaultBindings, harness_ready};
 use crate::service::settings::effective;
 use crate::service::tasks::TaskService;
 use crate::shared::fleet as wire;
@@ -180,9 +181,9 @@ pub async fn holding_run(store: &dyn Store, task: &Task) -> Result<Option<FleetR
 }
 
 /// Whether an active, online node that `task`'s project placement (`fleet.node`,
-/// `fleet.labels`) admits offers `harness` signed in at an accepted version (the claim's own
-/// gate): an automatic follow-up run is queued only then (a draining, removed, offline,
-/// signed-out, outdated or unmatched node would leave it waiting).
+/// `fleet.labels`) admits offers `harness` ready (signed in or on a bound vault API key) at an
+/// accepted version (the claim's own gate): an automatic follow-up run is queued only then (a
+/// draining, removed, offline, unready, outdated or unmatched node would leave it waiting).
 pub async fn followup_offered(
     store: &dyn Store,
     task: &Task,
@@ -191,12 +192,15 @@ pub async fn followup_offered(
 ) -> Result<bool, StoreError> {
     let settings = effective(store, Some(task.project_id)).await?;
     let (node, labels) = (settings.fleet_node(), settings.fleet_labels());
+    let vault = VaultBindings::load(store, now).await?;
     Ok(store.fleet_nodes().await?.iter().any(|n| {
         n.status == crate::store::NodeStatus::Active
             && n.online(now)
             && crate::store::placeable(n, node.as_deref(), &labels)
             && n.harnesses.iter().any(|h| {
-                h.name == harness && h.signed_in() && wire::version_accepted(&h.name, &h.version)
+                h.name == harness
+                    && harness_ready(n.id, h, &vault)
+                    && wire::version_accepted(&h.name, &h.version)
             })
     }))
 }
@@ -505,15 +509,15 @@ impl FleetService {
     ) -> Result<Option<wire::ClaimedRun>, FleetError> {
         // A harness signed out on the node still runs on a vault API key bound to it.
         let vault = if req.harnesses.iter().all(|h| h.signed_in()) {
-            Vec::new()
+            VaultBindings::default()
         } else {
-            self.vault_harnesses(node.id).await?
+            VaultBindings::load(&*self.store, self.clock.now()).await?
         };
         let offered: Vec<String> = req
             .harnesses
             .iter()
             .filter(|h| {
-                (h.signed_in() || vault.contains(&h.name))
+                harness_ready(node.id, h, &vault)
                     && wire::HARNESSES.contains(&h.name.as_str())
                     && wire::version_accepted(&h.name, &h.version)
             })
