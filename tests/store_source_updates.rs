@@ -944,3 +944,72 @@ store_matrix!(a_guarded_put_loses_to_a_concurrent_pin, |store: Arc<
     ));
     assert!(store.list_sources().await.unwrap().is_empty());
 });
+
+store_matrix!(
+    re_adding_a_trusted_source_in_install_mode_is_reviewed,
+    |store: Arc<dyn Store>| async move {
+        let repo = "acme/skills";
+        let stub = moved_auto(&*store, repo, &[(SKILL, "2", &skill("new"))]).await;
+        let (saved, checked) = axle::service::sources::add(
+            &*store,
+            &transport(&stub),
+            &format!("{repo}@main"),
+            axle::service::sources::Mode::Install,
+            json!("all"),
+            now(),
+        )
+        .await
+        .unwrap();
+        // The poll decides under the mode being saved: install mode is always reviewed.
+        assert_eq!(checked.update, Some("review"));
+        assert_eq!(
+            (saved.revision.as_str(), saved.mode.as_str()),
+            (A, "install")
+        );
+        let card = open_card(store.open_pending_changes().await.unwrap(), repo);
+        assert_eq!(card["kind"], "update");
+        assert_eq!(card["reasons"], json!(["install mode is always reviewed"]));
+    }
+);
+
+store_matrix!(
+    re_adding_with_a_new_ref_supersedes_the_old_refs_cards,
+    |store: Arc<dyn Store>| async move {
+        let repo = "other/skills";
+        let (update, _) = refresh_auto(&*store, repo, &[(SKILL, "2", &skill("new"))]).await;
+        assert_eq!(update, "review", "a card for main's head B");
+        // `dev` names the served commit: the new poll opens no card of its own.
+        let stub = GithubStub::start().await;
+        commit_files(&stub, repo, A, &[(SKILL, "1", &skill("old"))]);
+        for (sha, commit) in [("dev", A), (A, A)] {
+            stub.get(
+                &format!("/repos/{repo}/commits?per_page=1&sha={sha}"),
+                vec![StubResponse::ok(json!([{ "sha": commit }]))],
+            );
+        }
+        let (saved, checked) = axle::service::sources::add(
+            &*store,
+            &transport(&stub),
+            &format!("{repo}@dev"),
+            axle::service::sources::Mode::Serve,
+            json!("all"),
+            now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(checked.update, Some("at_head"));
+        assert_eq!(
+            (saved.reference.as_str(), saved.revision.as_str()),
+            ("dev", A)
+        );
+        assert!(
+            store
+                .open_pending_changes()
+                .await
+                .unwrap()
+                .iter()
+                .all(|c| c.subject != repo),
+            "main's card no longer applies"
+        );
+    }
+);

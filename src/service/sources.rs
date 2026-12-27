@@ -172,6 +172,17 @@ pub enum Mode {
     Install,
 }
 
+impl Mode {
+    /// The stored spelling.
+    pub fn word(self) -> &'static str {
+        match self {
+            Mode::Auto => "auto",
+            Mode::Serve => "serve",
+            Mode::Install => "install",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum AppliesTo {
@@ -285,12 +296,7 @@ pub async fn subscribe(
             Policy::Auto => "auto",
         }
         .into(),
-        mode: match mode {
-            Mode::Auto => "auto",
-            Mode::Serve => "serve",
-            Mode::Install => "install",
-        }
-        .into(),
+        mode: mode.word().into(),
         applies_to: applicability,
         audience,
         live_commit: None,
@@ -1066,11 +1072,16 @@ async fn resave(
     now: OffsetDateTime,
 ) -> StoreResult<(AgentSource, Checked)> {
     let mut update = None;
+    let moved = s.reference != reference || s.path != path;
+    if moved {
+        supersede_update_cards(store, &s.repo, now).await?;
+    }
     if poll {
-        let moved = s.reference != reference || s.path != path;
+        // The poll decides under the settings being saved (an `install` mode is reviewed).
         let view = AgentSource {
             reference: reference.into(),
             path: path.into(),
+            mode: mode.word().into(),
             // A head seen under another ref or path says nothing about this one.
             seen_commit: if moved { None } else { s.seen_commit.clone() },
             ..s.clone()
@@ -1139,6 +1150,32 @@ async fn resave(
     .await?;
     let source = record_facts(store, transport, source, &checked, head.as_deref()).await?;
     Ok((source, checked))
+}
+
+/// Supersedes the open update cards of `repo`: written for another ref or path, approving one
+/// could move the source to a commit its new ref never named.
+async fn supersede_update_cards(
+    store: &dyn Store,
+    repo: &str,
+    now: OffsetDateTime,
+) -> StoreResult<()> {
+    for card in store.open_pending_changes().await? {
+        let update = card
+            .to_value
+            .as_ref()
+            .is_some_and(|v| v["kind"] == "update" || v["kind"] == "auto");
+        if card.kind == updates::KIND && card.subject == repo && update {
+            match store
+                .decide_pending_change(card.id, "superseded", "axle", now)
+                .await
+            {
+                // Decided meanwhile: nothing left to supersede.
+                Ok(_) | Err(StoreError::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Stores the licence `checked` read and how many commits `head` is ahead of the commit the
