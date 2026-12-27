@@ -3527,7 +3527,9 @@ async fn agent_context_adds_refreshes_pins_and_removes_sources() {
     );
     stub.get(
         &format!("/repos/acme/skills/compare/{SRC_A}...{SRC_B}?per_page=1"),
-        vec![StubResponse::ok(json!({ "ahead_by": 3 }))],
+        vec![StubResponse::ok(
+            json!({ "status": "ahead", "ahead_by": 3 }),
+        )],
     );
     let action = |name: &str, extra: &[(&str, &str)]| {
         let mut fields = vec![("repo", "acme/skills"), ("scope", scope.as_str())];
@@ -3568,8 +3570,8 @@ async fn agent_context_adds_refreshes_pins_and_removes_sources() {
         "review"
     );
 
-    // Add for all projects widens it (read at the branch's new head); a bad spec is the
-    // service's error.
+    // Add for all projects widens it; the branch's new head goes through the poll, so the
+    // review source stays at A with an update card. A bad spec is the service's error.
     stub.get(
         &format!("/repos/acme/skills/git/trees/{SRC_B}?recursive=1"),
         vec![StubResponse::ok(json!({"truncated": false, "tree": []}))],
@@ -3578,9 +3580,19 @@ async fn agent_context_adds_refreshes_pins_and_removes_sources() {
         .post_form("/ui/settings/context/sources", Some(&cookie), &add("all"))
         .await;
     assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    let stored = app.state.store.list_sources().await.unwrap().remove(0);
     assert_eq!(
-        app.state.store.list_sources().await.unwrap()[0].applies_to,
-        json!("all")
+        (stored.applies_to, stored.revision.as_str()),
+        (json!("all"), SRC_A)
+    );
+    assert!(
+        app.state
+            .store
+            .open_pending_changes()
+            .await
+            .unwrap()
+            .iter()
+            .any(|c| c.kind == "source_update")
     );
     let bad = app
         .post_form(

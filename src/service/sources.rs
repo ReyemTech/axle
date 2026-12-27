@@ -1067,15 +1067,20 @@ async fn resave(
 ) -> StoreResult<(AgentSource, Checked)> {
     let mut update = None;
     if poll {
+        let moved = s.reference != reference || s.path != path;
         let view = AgentSource {
             reference: reference.into(),
             path: path.into(),
+            // A head seen under another ref or path says nothing about this one.
+            seen_commit: if moved { None } else { s.seen_commit.clone() },
             ..s.clone()
         };
         let trusted = updates::trusted_owners(store).await;
         let outcome = updates::poll_source(store, transport, &view, &trusted, now).await?;
         s = find_source(store.list_sources().await?, &s.repo)
             .ok_or(StoreError::NotFound("source"))?;
+        // The poll's seen head belongs to the new ref and path: `subscribe` keeps it.
+        (s.reference, s.path) = (reference.into(), path.into());
         let label = updates::refresh_update(store, &s, outcome).await?;
         if label == updates::REFRESH_GONE {
             // Nothing to read: the snapshot keeps serving, pinned, and the card asks the owner.
