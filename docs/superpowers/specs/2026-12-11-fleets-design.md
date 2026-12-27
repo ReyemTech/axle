@@ -666,12 +666,21 @@ harness table above does not grow.
 > status and instructions only; it must not collect or relay browser/device login output.
 > The same local-only rule applies to consumer subscription credentials for other
 > providers. Fleet vault entries and run secret delivery are for provider API keys (BYOK)
-> only. OAuth bundles, long-lived subscription tokens, refresh/write-back and login relay
-> are excluded from the design.
+> only. OAuth bundles, subscription tokens held or relayed by Axle, refresh/write-back and
+> login relay are excluded from the design.
+
+**Docker nodes (`[docker.login]`, owner decision 2026-12-27, Q2 A).** A Docker node's
+containers cannot read the macOS Keychain, so the owner may save a `claude setup-token`
+token (and point at Codex's `auth.json`) in a file on their own node. That file is
+tenant-local: it stays on the tenant's own node, the node passes only its path to
+`docker run` as a read-only mount, and Axle never reads it, stores it, refreshes it or
+receives it. It is a native sign-in that lives on the node, not a vault credential. It is
+not available to `k8s` nodes: they run with provider API keys from the vault only.
 
 Consumer subscription authentication stays in the native harness configuration on a tenant
 node. The server stores no credential contents or transferable reference for it, and the
-node does not copy the login into a run directory. Hosted nodes cannot use it. If a run
+node does not copy the login into a run directory (a Docker node mounts its `[docker.login]`
+files read-only, above). Hosted and `k8s` nodes cannot use it. If a run
 reports an authentication failure, the node marks that harness `needs_login` and displays
 the native sign-in command as instructions. The
 owner signs in directly in the unmodified harness on that node; Axle does not start or
