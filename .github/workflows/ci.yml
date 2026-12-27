@@ -229,10 +229,12 @@ jobs:
           env-vars: CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_DEV_STRIP
           # PR caches are scoped to their merge ref and cannot write to main's cache.
           save-if: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         if: ${{ needs.changes.outputs.code == 'true' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         with:
-          tool: nextest
+          tool: nextest@0.9.152
       # `tests` is `all`, or the affected binaries: then the unit tests (`--lib --bins`) and
       # one `--test` per binary, so the shards only download what they run.
       # The restored cache can hold an axl from an older commit; the fallback builds below
@@ -313,9 +315,11 @@ jobs:
     steps:
       # Tests read fixtures and the chart from the source tree.
       - uses: actions/checkout@v4
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         with:
-          tool: nextest
+          tool: nextest@0.9.152
       # tests/install_script.rs runs shellcheck on the served install script.
       - name: shellcheck
         run: command -v shellcheck || (sudo apt-get update && sudo apt-get install -y shellcheck)
@@ -387,8 +391,10 @@ jobs:
           env-vars: CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_DEV_STRIP
           save-if: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         with:
-          tool: nextest
+          tool: nextest@0.9.152
       # tests/install_script.rs runs shellcheck on the served install script.
       - name: shellcheck
         run: command -v shellcheck || (sudo apt-get update && sudo apt-get install -y shellcheck)
