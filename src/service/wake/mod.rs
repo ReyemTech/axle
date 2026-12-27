@@ -3304,7 +3304,26 @@ impl WakeService {
         self.store
             .drop_task_pending_wakes(task, WakeTrigger::NewTask)
             .await?;
-        for session in self.store.clear_task_reservations(task).await? {
+        let cleared = self.store.clear_task_reservations(task).await?;
+        // A claim after the reservation expired still answers the wake: without a
+        // `claimed` row the session's unanswered count would keep growing.
+        if !cleared.contains(&by) {
+            let sent = AttemptQuery {
+                kind: WakeKind::Wake,
+                outcome: WakeOutcome::Sent,
+                session: Some(by),
+                task: Some(task),
+                from_agent: None,
+                triggers: None,
+                since: now - Duration::HOUR,
+                per_prompt: false,
+            };
+            if self.store.count_wake_attempts(&sent).await? > 0 {
+                self.follow_up(by, Some(task), WakeOutcome::Claimed, None, now)
+                    .await?;
+            }
+        }
+        for session in cleared {
             let outcome = if session == by {
                 WakeOutcome::Claimed
             } else {

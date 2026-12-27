@@ -2632,3 +2632,65 @@ async fn route_logs_subscription_limit_skips_per_session() {
         );
     }
 }
+
+/// `session`'s unanswered task wakes this hour.
+async fn unanswered(env: &Env, session: SessionId) -> u32 {
+    let hour = env.now() - Duration::HOUR;
+    env.store
+        .wake_caps(&axle::store::WakeCapQuery {
+            sessions: vec![session],
+            task: None,
+            minute_since: hour,
+            hour_since: hour,
+            gap_since: hour,
+        })
+        .await
+        .unwrap()
+        .first()
+        .map_or(0, |(_, c)| c.unanswered)
+}
+
+#[tokio::test]
+async fn a_claim_after_the_reservation_expired_answers_the_wake() {
+    let env = Env::new().await;
+    let a = env.session("a").await;
+    env.idle(&a).await;
+    let task = env.task("claimed late").await;
+    routed_to(
+        env.wake
+            .route(&task, WakeTrigger::Queue, None)
+            .await
+            .unwrap(),
+    );
+    env.advance(Duration::minutes(2));
+    env.store
+        .touch_heartbeat(a.session.id, env.now())
+        .await
+        .unwrap();
+    env.wake.tick().await.unwrap();
+    assert_eq!(env.reserved_task(&a).await, None);
+    assert_eq!(
+        env.attempts(WakeOutcome::Expired, Some(a.session.id)).await,
+        1
+    );
+    assert_eq!(unanswered(&env, a.session.id).await, 1);
+
+    env.claim(&a, task.id).await;
+    env.wake.on_claimed(task.id, a.session.id).await.unwrap();
+    assert_eq!(
+        env.attempts(WakeOutcome::Claimed, Some(a.session.id)).await,
+        1
+    );
+    assert_eq!(unanswered(&env, a.session.id).await, 0);
+}
+
+#[tokio::test]
+async fn a_claim_without_a_wake_logs_no_claimed_row() {
+    let env = Env::new().await;
+    let a = env.session("a").await;
+    env.idle(&a).await;
+    let task = env.task("never woken").await;
+    env.claim(&a, task.id).await;
+    env.wake.on_claimed(task.id, a.session.id).await.unwrap();
+    assert_eq!(env.attempts(WakeOutcome::Claimed, None).await, 0);
+}
