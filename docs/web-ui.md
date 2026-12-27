@@ -1629,8 +1629,13 @@ you with `send_message` and what you send it. Activity stays the full log.
 - **Message this agent** on Home's agent rows, a task page's holder and a message in
   Activity opens its conversation.
 
-Not yet: notifications on your phone, and a reply an agent writes only in its terminal
-without sending it (both are planned, see `docs/superpowers/plans/2026-12-19-chat.md`).
+An agent's answer reaches Chat only when it sends it through Axle, so agents are told to
+reply with `send_message` to you (or `task_post` in a task's thread): the wake for your message says so, `fetch_inbox` adds a
+`reply_note` when you wrote a message it returns, and the instructions `axl install` writes
+repeat it.
+
+Not yet: notifications on your phone, and capturing a reply an agent writes only in its
+terminal without sending it (both are planned, see `docs/superpowers/plans/2026-12-19-chat.md`).
 
 ## Projects
 

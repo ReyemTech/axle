@@ -1633,7 +1633,13 @@ async fn wake_text_frames_and_caps_title() {
 
     assert_eq!(
         wake_text(WakeTrigger::HumanReply, None),
-        "[axl wake] Axle started this turn because the human replied to you; call fetch_inbox."
+        "[axl wake] Axle started this turn because the human replied to you in Axle; call \
+         fetch_inbox and answer with send_message (to the human), or task_post in a task's \
+         thread: a reply in your terminal does not reach them."
+    );
+    assert!(
+        wake_text(WakeTrigger::DirectMessage, None)
+            .contains("answer with send_message (to the human)")
     );
 }
 
