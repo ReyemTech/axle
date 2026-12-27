@@ -665,3 +665,38 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(a_bump_pr_past_the_first_page_is_found, |store: Arc<
+    dyn Store,
+>| async move {
+    let s = store.as_ref();
+    workspace(s, &file(true)).await;
+    let stub = GithubStub::start().await;
+    // 100 newer PRs from other branches fill the first page.
+    let others: Vec<_> = (1000..1100)
+        .map(|n| {
+            let mut p = pr(n, &C[..12]);
+            p["head"]["ref"] = json!(format!("feature-{n}"));
+            p
+        })
+        .collect();
+    let next = format!("{PULLS}&page=2");
+    stub.get(
+        PULLS,
+        vec![StubResponse::ok(json!(others)).header(
+            "link",
+            &format!(
+                "<{}{next}>; rel=\"next\", <{}{next}>; rel=\"last\"",
+                stub.url, stub.url
+            ),
+        )],
+    );
+    stub.get(&next, vec![StubResponse::ok(json!([pr(7, &B[..12])]))]);
+    let board = BumpBoard::default();
+    look(s, &stub, &board).await;
+    assert_eq!(sent(&stub, "GET", &next).len(), 1);
+    assert_eq!(
+        label(&row(s).await, &board).as_deref(),
+        Some("follows main, update PR #7 open")
+    );
+});
