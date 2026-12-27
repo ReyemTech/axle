@@ -2861,6 +2861,59 @@ async fn fruitless_count_resets_on_human_post() {
 }
 
 #[tokio::test]
+async fn fruitless_count_resets_on_a_human_post_buried_in_the_thread() {
+    let env = Env::new().await;
+    let s = env.session("s").await;
+    let task = env.task("buried").await;
+    env.fruitless_round(&s, task.id, "a").await;
+    let note = |from: Actor, kind: MessageKind, body: &str| Message {
+        id: MessageId::new(),
+        project_id: Some(task.project_id),
+        from,
+        to: Address::Task(task.id),
+        subject: None,
+        body: body.into(),
+        importance: Importance::Normal,
+        task_id: Some(task.id),
+        reply_to: None,
+        created_at: env.now(),
+        kind,
+        options: Vec::new(),
+    };
+    env.store
+        .insert_message(
+            &note(Actor::Human, MessageKind::Message, "try the staging token"),
+            None,
+        )
+        .await
+        .unwrap();
+    env.advance(Duration::minutes(1));
+    // More than one page of later agent and system messages.
+    for i in 0..60 {
+        let from = if i % 2 == 0 {
+            Actor::Agent(s.agent.id, s.session.id)
+        } else {
+            Actor::Human
+        };
+        let kind = if i % 2 == 0 {
+            MessageKind::Message
+        } else {
+            MessageKind::System
+        };
+        env.store
+            .insert_message(&note(from, kind, &format!("update {i}")), None)
+            .await
+            .unwrap();
+        env.clock.advance(Duration::seconds(1));
+    }
+    env.fruitless_round(&s, task.id, "b").await;
+    env.fruitless_round(&s, task.id, "c").await;
+    // Three releases, but the human replied after the first: two count.
+    assert_ne!(env.route_again(task.id).await, RouteOutcome::Parked);
+    assert_eq!(env.get(task.id).await.status, TaskStatus::Open);
+}
+
+#[tokio::test]
 async fn pr_link_is_progress() {
     let env = Env::new().await;
     let s = env.session("s").await;

@@ -3680,19 +3680,46 @@ impl WakeService {
             return Ok(false);
         }
         // A human message since the oldest counted release starts the count again from it.
-        let human = self
-            .store
-            .task_thread_page(task.id, None, 50)
-            .await?
-            .into_iter()
-            .find(|m| m.from == Actor::Human && m.kind == MessageKind::Message)
-            .map(|m| m.created_at);
-        if let (Some(h), Some(oldest)) = (human, t.oldest)
-            && h >= oldest
-        {
-            t = fruitless::tally(&events, lapsed, Some(h));
-            if t.cycles < limit {
+        // Newest first, a page at a time, back to that release; undecided after the cap, it
+        // does not park this tick.
+        if let Some(oldest) = t.oldest {
+            const THREAD_PAGE: u32 = 50;
+            let mut before = None;
+            let mut human = None;
+            let mut decided = false;
+            for _ in 0..10 {
+                let page = self
+                    .store
+                    .task_thread_page(task.id, before, THREAD_PAGE)
+                    .await?;
+                if let Some(m) = page
+                    .iter()
+                    .find(|m| m.from == Actor::Human && m.kind == MessageKind::Message)
+                {
+                    human = Some(m.created_at);
+                    decided = true;
+                    break;
+                }
+                match page.last() {
+                    Some(last)
+                        if page.len() == THREAD_PAGE as usize && last.created_at >= oldest =>
+                    {
+                        before = Some(last.id);
+                    }
+                    _ => {
+                        decided = true;
+                        break;
+                    }
+                }
+            }
+            if !decided {
                 return Ok(false);
+            }
+            if let Some(h) = human.filter(|h| *h >= oldest) {
+                t = fruitless::tally(&events, lapsed, Some(h));
+                if t.cycles < limit {
+                    return Ok(false);
+                }
             }
         }
         // Nothing started sits under a backlog task.
