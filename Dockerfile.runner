@@ -1,0 +1,35 @@
+# The axle-runner image (ghcr.io/reyemtech/axle-runner): the image of an `axl node` with
+# `executor = "k8s"` and of each run pod it starts (docs/fleets.md#kubernetes). Claude Code,
+# Codex, git, kubectl and the thin `axl` of the release. Like Dockerfile.release it compiles
+# nothing: docker.yml puts the released thin `axl` in bin/<arch>/axl.
+#
+# Runs as uid and gid 10001 (src/node/k8s.rs sets the same in the pod's securityContext). The
+# root filesystem may be read-only: HOME (/home/axl) and /tmp are expected to be emptyDirs.
+
+# Docker Hub images via mirror.gcr.io: anonymous Docker Hub pulls from CI hit 429s.
+FROM mirror.gcr.io/library/node:22-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
+ARG TARGETARCH
+ARG KUBECTL_VERSION=v1.38.0
+ARG KUBECTL_SHA256_AMD64=1926169e7cc6b4db41157ea544fb523ef2bf610602d2685839e5628fea9c6cdd
+ARG KUBECTL_SHA256_ARM64=221b7e17e75568a6b65f8c73e8c2db5392784c0083328b83e9c80e603817eee0
+# Codex needs the system CA bundle (node:22-slim has none); runs clone with git.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl git \
+    && rm -rf /var/lib/apt/lists/*
+RUN set -eu; \
+    case "$TARGETARCH" in \
+      amd64) sum="$KUBECTL_SHA256_AMD64" ;; \
+      arm64) sum="$KUBECTL_SHA256_ARM64" ;; \
+      *) echo "no kubectl checksum for $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl"; \
+    echo "$sum  /usr/local/bin/kubectl" | sha256sum -c -; \
+    chmod 755 /usr/local/bin/kubectl
+RUN npm i -g @anthropic-ai/claude-code @openai/codex && npm cache clean --force
+RUN groupadd -g 10001 axl && useradd -u 10001 -g 10001 -d /home/axl -m -s /bin/sh axl
+# The thin client: `axl node`, `axl node exec-run` and `axl bridge`.
+COPY --chmod=755 bin/${TARGETARCH}/axl /usr/local/bin/axl
+ENV HOME=/home/axl
+WORKDIR /home/axl
+# Numeric, so a pod's runAsNonRoot can check it.
+USER 10001:10001

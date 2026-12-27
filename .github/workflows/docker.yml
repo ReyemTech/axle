@@ -6,8 +6,9 @@ name: docker
 #
 # Each pushed image carries a BuildKit SBOM and SLSA provenance (mode=max) in its index, plus
 # a GitHub artifact attestation for the GHCR digest (`gh attestation verify oci://...`, see
-# docs/security.md). A manual run rebuilds an existing release tag and pushes only
-# `ghcr.io/<owner>/axle:test-<sha>`, to check this pipeline without moving the version or
+# docs/security.md). The same job builds `ghcr.io/<owner>/axle-runner` (Dockerfile.runner)
+# from the same binaries. A manual run rebuilds an existing release tag and pushes only
+# `ghcr.io/<owner>/axle:test-<sha>` (and `axle-runner:test-<sha>`), to check this pipeline without moving the version or
 # `latest` tags, the ECR mirror or the chart.
 on:
   push:
@@ -99,6 +100,7 @@ jobs:
               echo "version=$version"
               echo "owner=$owner"
               echo "tags=ghcr.io/${owner}/axle:test-$(git rev-parse --short=12 HEAD)"
+              echo "runner_tags=ghcr.io/${owner}/axle-runner:test-$(git rev-parse --short=12 HEAD)"
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -112,6 +114,10 @@ jobs:
               echo "${ECR_REGISTRY}/${ECR_REPOSITORY:-axle}:${version}"
               echo "${ECR_REGISTRY}/${ECR_REPOSITORY:-axle}:latest"
             fi
+            echo "EOF"
+            echo "runner_tags<<EOF"
+            echo "ghcr.io/${owner}/axle-runner:${version}"
+            echo "ghcr.io/${owner}/axle-runner:latest"
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
@@ -199,6 +205,41 @@ jobs:
         with:
           subject-name: ghcr.io/${{ steps.meta.outputs.owner }}/axle
           subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      # The axle-runner image (Dockerfile.runner) for k8s fleet nodes and their run pods: the
+      # same thin `axl` from bin/<arch>/, plus the harness CLIs, git and kubectl. GHCR only.
+      # A manual rebuild of a tag from before it existed has no Dockerfile.runner and skips it.
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        id: runner
+        if: ${{ hashFiles('Dockerfile.runner') != '' }}
+        with:
+          context: .
+          file: Dockerfile.runner
+          platforms: linux/amd64,linux/arm64
+          push: true
+          sbom: true
+          provenance: mode=max
+          tags: ${{ steps.meta.outputs.runner_tags }}
+          labels: |
+            org.opencontainers.image.title=axle-runner
+            org.opencontainers.image.description=Runner image for Axle fleet nodes on Kubernetes: axl, Claude Code, Codex, git and kubectl.
+            org.opencontainers.image.source=https://github.com/ReyemTech/axle
+            org.opencontainers.image.url=https://github.com/ReyemTech/axle
+            org.opencontainers.image.documentation=https://github.com/ReyemTech/axle/blob/main/docs/fleets.md
+            org.opencontainers.image.licenses=Elastic-2.0
+            org.opencontainers.image.vendor=Reyem Tech
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+          annotations: |
+            index:org.opencontainers.image.description=Runner image for Axle fleet nodes on Kubernetes: axl, Claude Code, Codex, git and kubectl.
+            index:org.opencontainers.image.source=https://github.com/ReyemTech/axle
+            index:org.opencontainers.image.licenses=Elastic-2.0
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: ${{ steps.runner.outcome == 'success' }}
+        with:
+          subject-name: ghcr.io/${{ steps.meta.outputs.owner }}/axle-runner
+          subject-digest: ${{ steps.runner.outputs.digest }}
           push-to-registry: true
 
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0

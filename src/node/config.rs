@@ -104,7 +104,9 @@ pub struct K8sConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
     pub namespace: String,
-    /// The axle-runner image: the harness CLIs, `git`, `ca-certificates` and the node's `axl`.
+    /// The axle-runner image: the harness CLIs, `git`, `ca-certificates` and the node's `axl`;
+    /// default `ghcr.io/reyemtech/axle-runner:<this axl's version>`.
+    #[serde(default = "default_k8s_image")]
     pub image: String,
     /// The server as a pod reaches it (https, or loopback); default the node's `server_url`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -125,6 +127,12 @@ pub struct K8sConfig {
     pub active_deadline_secs: Option<u64>,
 }
 
+fn default_k8s_image() -> String {
+    format!(
+        "ghcr.io/reyemtech/axle-runner:{}",
+        env!("CARGO_PKG_VERSION")
+    )
+}
 fn default_k8s_cpu() -> String {
     "2".into()
 }
@@ -288,7 +296,7 @@ impl NodeConfig {
         let k = self
             .k8s
             .as_ref()
-            .ok_or("executor = \"k8s\" needs a [k8s] table with a namespace and an image")?;
+            .ok_or("executor = \"k8s\" needs a [k8s] table with a namespace")?;
         for (field, v) in [("namespace", &k.namespace), ("image", &k.image)] {
             if v.trim().is_empty() {
                 return Err(format!("[k8s] {field} is empty"));
@@ -470,6 +478,18 @@ impl NodeState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn k8s_image_defaults_to_this_versions_runner() {
+        let k: K8sConfig = toml::from_str("namespace = \"axl\"\n").unwrap();
+        assert_eq!(
+            k.image,
+            format!(
+                "ghcr.io/reyemtech/axle-runner:{}",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+    }
 
     #[test]
     fn defaults_and_round_trip() {

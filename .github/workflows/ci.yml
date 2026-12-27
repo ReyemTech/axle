@@ -497,6 +497,13 @@ jobs:
       - run: bash tests/smoke.sh
         env:
           AXL_SMOKE_IMAGE: axle-smoke:ci
+      # Build only, never pushed or run: a broken Dockerfile.runner fails the PR. The thin
+      # test binary stands in for the released one docker.yml puts in bin/<arch>/; it is not
+      # run, since it is linked against ubuntu-24.04's glibc and the image is bookworm.
+      - name: Build the axle-runner image from the test binary
+        run: |
+          install -D -m 755 target/debug/axl-thin bin/amd64/axl
+          docker build --file Dockerfile.runner --tag axle-runner:ci .
 
   # The full release Dockerfile build still gates the merge queue and runs on main/nightly.
   docker:
