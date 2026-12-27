@@ -510,10 +510,11 @@ A `[[sources]]` entry in `axle.toml` or `.axle/config.toml` that names a `ref` n
 `rev` gets an update pull request when the ref moves. Hourly (and once when the server starts),
 Axle resolves each such ref; when its head is not the entry's `rev`, it opens a pull request in
 the repo that holds the file, against the branch the file is read from, on a branch
-`axle/bump-<owner>--<repo>-<short commit>`, titled `chore(axle): bump <owner/repo> to <short
+`axle/bump-<owner>--<repo>-<file hash>-<short commit>`, titled `chore(axle): bump <owner/repo> to <short
 commit>`. The PR changes only that entry's `rev` line and links the compare view. Merging it
 syncs like any other change to the file (an owner approval in **Needs you**); Axle never serves
-a commit the file does not name.
+a commit the file does not name. While the file on the branch names another `ref` or `rev`
+than the applied one (a change waiting for approval), the entry is skipped until it catches up.
 
 - At most one update PR is open per entry: once the PR for a newer head opens, the older
   one is closed and its branch deleted. Closing the PR yourself declines that commit; the next

@@ -4,9 +4,9 @@
 //! repo that holds the file, changing that one line. The file stays what is served: the PR
 //! merges and syncs like any other edit of the file.
 //!
-//! At most one bump PR is open per entry, found by its branch name (`axle/bump-<owner>--<repo>-`
-//! then the short commit), so nothing is stored. A PR closed at a head without merging is
-//! not opened again until the ref moves on (its branch is left behind as the marker).
+//! At most one bump PR is open per entry, found by its branch name
+//! (`axle/bump-<owner>--<repo>-<file hash>-<short commit>`), so nothing is stored. A PR the
+//! owner closed at a head without merging is not opened again until the ref moves on.
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -175,11 +175,16 @@ async fn files(store: &dyn Store) -> Result<Vec<File>, crate::store::StoreError>
     Ok(out)
 }
 
-/// `owner/repo` as a branch-name part: `axle/bump-<owner>--<repo>-`. An owner never holds
-/// `--`, so two repos never share a prefix.
-fn branch_prefix(repo: &str) -> String {
+/// The bump branch prefix of `repo`'s entry in the file at `path` on `base`:
+/// `axle/bump-<owner>--<repo>-<8 hex of path@base>-`. An owner never holds `--`, so two repos
+/// never share a prefix, and the hash keeps two files of one repo (a workspace repo that is
+/// also a project) from sharing a branch.
+pub fn branch_prefix(repo: &str, path: &str, base: &str) -> String {
+    use sha2::Digest as _;
+    let file = sha2::Sha256::digest(format!("{path}@{base}").as_bytes());
+    let file: String = file[..4].iter().map(|b| format!("{b:02x}")).collect();
     format!(
-        "axle/bump-{}-",
+        "axle/bump-{}-{file}-",
         repo.to_ascii_lowercase().replacen('/', "--", 1)
     )
 }
@@ -256,7 +261,7 @@ async fn poll_entry(
         .map_err(|e| e.to_string())
 }
 
-/// Brings one entry's bump PR to `head`: keeps an open one at `head`, else opens a new one
+/// Brings one entry's bump PR to `head`: keeps an open one at `head`, else opens a new one,
 /// and then closes the older ones (so a failed open never leaves none). `None`: nothing is
 /// open (the file already names `head`, or the owner closed the PR at `head` unmerged).
 async fn bump(
@@ -264,38 +269,62 @@ async fn bump(
     token: &SecretToken,
     file: &File,
     base: &str,
-    (repo, reference, rev): &(String, String, String),
+    entry: &(String, String, String),
     head: &str,
 ) -> Result<Option<BumpState>, CredentialError> {
+    let repo = &entry.0;
     let target = file.repo.to_string();
-    let prefix = branch_prefix(repo);
+    let prefix = branch_prefix(repo, file.path, base);
     let short = &head[..12];
     let branch = format!("{prefix}{short}");
-    // Only `<prefix><12 hex>`: another repo's prefix may start with this one.
-    let open: Vec<_> = client
+    // Exact by head, so a repo with more open PRs than one listing holds still finds it.
+    let current = client.pulls_at(token, &target, &branch, "open").await?;
+    let state = match current.first() {
+        Some(pr) => BumpState::Open {
+            number: pr.number,
+            url: pr.html_url.clone(),
+        },
+        None => match open_pull(client, token, file, base, entry, head, &branch).await? {
+            Some(state) => state,
+            None => return Ok(None),
+        },
+    };
+    // Superseded PRs, also when the current one already existed: a close that failed before
+    // is retried. Only `<prefix><12 hex>`: another repo's prefix may start with this one.
+    let superseded = client
         .open_pulls_with_prefix(token, &target, &prefix)
         .await?
         .into_iter()
         .filter(|p| {
-            p.branch.len() == branch.len()
+            p.branch != branch
+                && p.branch.len() == branch.len()
                 && p.branch[prefix.len()..]
                     .bytes()
                     .all(|b| b.is_ascii_hexdigit())
-        })
-        .collect();
-    // Exact by head, so a repo with more open PRs than one listing holds still finds it.
-    if let Some(pr) = client
-        .pulls_at(token, &target, &branch, "open")
-        .await?
-        .first()
-    {
-        return Ok(Some(BumpState::Open {
-            number: pr.number,
-            url: pr.html_url.clone(),
-        }));
+        });
+    for old in superseded {
+        client
+            .close_pull(token, &target, old.number, &old.branch)
+            .await?;
     }
+    Ok(Some(state))
+}
+
+/// Opens the bump PR for `head` on `branch`. `None`: the owner closed one at `head` unmerged,
+/// or the file no longer names the entry's ref and rev.
+async fn open_pull(
+    client: &AppClient,
+    token: &SecretToken,
+    file: &File,
+    base: &str,
+    (repo, reference, rev): &(String, String, String),
+    head: &str,
+    branch: &str,
+) -> Result<Option<BumpState>, CredentialError> {
+    let target = file.repo.to_string();
+    let short = &head[..12];
     // The owner closed the PR at this head without merging: declined until the ref moves.
-    let closed = client.pulls_at(token, &target, &branch, "closed").await?;
+    let closed = client.pulls_at(token, &target, branch, "closed").await?;
     if closed.iter().any(|p| !p.merged) {
         return Ok(None);
     }
@@ -305,11 +334,11 @@ async fn bump(
     else {
         return Ok(None);
     };
-    let Some(content) = edit_rev(&current.text, repo, head) else {
+    let Some(content) = edit_rev(&current.text, repo, reference, rev, head) else {
         return Ok(None);
     };
     // A branch left by an open that failed part way.
-    client.delete_branch(token, &target, &branch).await?;
+    client.delete_branch(token, &target, branch).await?;
     let title = format!("chore(axle): bump {repo} to {short}");
     let body = format!(
         "`{reference}` of {repo} moved. This changes its `rev` in `{path}` from `{old}` to \
@@ -325,7 +354,7 @@ async fn bump(
             repo: &target,
             path: file.path,
             base,
-            branch: &branch,
+            branch,
             old_sha: Some(&current.sha),
             content: &content,
             title: &title,
@@ -336,15 +365,10 @@ async fn bump(
         Ok(c) => c,
         Err(e) => {
             // Best effort: the next poll deletes it too.
-            let _ = client.delete_branch(token, &target, &branch).await;
+            let _ = client.delete_branch(token, &target, branch).await;
             return Err(e);
         }
     };
-    for old in open.iter().filter(|p| p.branch != branch) {
-        client
-            .close_pull(token, &target, old.number, &old.branch)
-            .await?;
-    }
     Ok(Some(BumpState::Open {
         number: created.number,
         url: created.html_url,
@@ -352,17 +376,22 @@ async fn bump(
 }
 
 /// `text` with the `rev` of its `[[sources]]` entry for `repo` set to `head`, every other
-/// byte kept. `None`: no such entry, or it already names `head`.
-pub fn edit_rev(text: &str, repo: &str, head: &str) -> Option<String> {
+/// byte kept. `None`: no such entry, or it no longer names `reference` and `rev` (the file
+/// changed after the applied snapshot was read: it waits until the config catches up).
+pub fn edit_rev(text: &str, repo: &str, reference: &str, rev: &str, head: &str) -> Option<String> {
     let mut doc = text.parse::<toml_edit::DocumentMut>().ok()?;
     let sources = doc.get_mut("sources")?;
-    let rev: &mut toml_edit::Value = if let Some(tables) = sources.as_array_of_tables_mut() {
+    let text_of =
+        |v: Option<&toml_edit::Value>| v.and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    let follows = |r: String, f: String, v: String| {
+        r.eq_ignore_ascii_case(repo) && f == reference && v.eq_ignore_ascii_case(rev)
+    };
+    let value: &mut toml_edit::Value = if let Some(tables) = sources.as_array_of_tables_mut() {
         tables
             .iter_mut()
             .find(|t| {
-                t.get("repo")
-                    .and_then(|r| r.as_str())
-                    .is_some_and(|r| r.eq_ignore_ascii_case(repo))
+                let get = |k: &str| text_of(t.get(k).and_then(toml_edit::Item::as_value));
+                follows(get("repo"), get("ref"), get("rev"))
             })?
             .get_mut("rev")?
             .as_value_mut()?
@@ -372,18 +401,17 @@ pub fn edit_rev(text: &str, repo: &str, head: &str) -> Option<String> {
             .iter_mut()
             .filter_map(toml_edit::Value::as_inline_table_mut)
             .find(|t| {
-                t.get("repo")
-                    .and_then(|r| r.as_str())
-                    .is_some_and(|r| r.eq_ignore_ascii_case(repo))
+                let get = |k: &str| text_of(t.get(k));
+                follows(get("repo"), get("ref"), get("rev"))
             })?
             .get_mut("rev")?
     };
-    if rev.as_str().is_some_and(|r| r.eq_ignore_ascii_case(head)) {
+    if rev.eq_ignore_ascii_case(head) {
         return None;
     }
-    let decor = rev.decor().clone();
-    *rev = toml_edit::Value::from(head);
-    *rev.decor_mut() = decor;
+    let decor = value.decor().clone();
+    *value = toml_edit::Value::from(head);
+    *value.decor_mut() = decor;
     Some(doc.to_string())
 }
 
@@ -398,27 +426,34 @@ mod tests {
         let text = format!(
             "version = 1\n# comment\n\n[[sources]]\nrepo = \"x/y\"\nrev   = \"{a}\"   # pinned\nref = \"main\"\n\n[[sources]]\nrepo = \"Obra/Superpowers\"\nrev = \"{a}\"\n"
         );
-        let out = edit_rev(&text, "obra/superpowers", &b).unwrap();
+        let out = edit_rev(&text, "obra/superpowers", "", &a, &b).unwrap();
         assert_eq!(
             out,
             text.replacen(&format!("rev = \"{a}\""), &format!("rev = \"{b}\""), 1)
         );
-        let out = edit_rev(&text, "x/y", &b).unwrap();
+        let out = edit_rev(&text, "x/y", "main", &a, &b).unwrap();
         assert!(out.contains(&format!("rev   = \"{b}\"   # pinned\n")));
-        assert_eq!(edit_rev(&out, "x/y", &b), None);
-        assert_eq!(edit_rev(&text, "no/such", &b), None);
+        // The file moved on: a new `rev`, or another `ref`, is left alone.
+        assert_eq!(edit_rev(&out, "x/y", "main", &a, &b), None);
+        assert_eq!(edit_rev(&text, "x/y", "dev", &a, &b), None);
+        assert_eq!(edit_rev(&text, "no/such", "", &a, &b), None);
         let inline = format!("sources = [{{ repo = \"x/y\", rev = \"{a}\" }}]\n");
         assert_eq!(
-            edit_rev(&inline, "x/y", &b).unwrap(),
+            edit_rev(&inline, "x/y", "", &a, &b).unwrap(),
             format!("sources = [{{ repo = \"x/y\", rev = \"{b}\" }}]\n")
         );
     }
 
     #[test]
     fn branch_prefix_is_a_safe_ref() {
-        assert_eq!(
-            branch_prefix("Obra/Super.Powers"),
-            "axle/bump-obra--super.powers-"
+        let p = branch_prefix("Obra/Super.Powers", "axle.toml", "main");
+        assert!(
+            p.starts_with("axle/bump-obra--super.powers-") && p.len() == 38,
+            "{p}"
+        );
+        assert_ne!(
+            p,
+            branch_prefix("Obra/Super.Powers", ".axle/config.toml", "main")
         );
     }
 }

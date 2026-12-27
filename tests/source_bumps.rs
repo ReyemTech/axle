@@ -13,7 +13,7 @@ use axle::delivery::github::credentials::{
 use axle::delivery::links::RepoRef;
 use axle::service::config_files::{FetchedFile, apply, decide};
 use axle::service::skills::file_entries;
-use axle::service::sources::bumps::{BumpBoard, BumpState, label, poll_bumps};
+use axle::service::sources::bumps::{BumpBoard, BumpState, branch_prefix, label, poll_bumps};
 use axle::store::{ConfigBindingWrite, Store};
 use base64::Engine;
 use common::github_stub::{GithubStub, StubResponse};
@@ -30,7 +30,16 @@ const PULLS: &str = "/repos/acme/workspace/pulls?state=open&per_page=100";
 /// The pull requests in `state` from the bump branch at `head`.
 fn at(state: &str, head: &str) -> String {
     format!(
-        "/repos/acme/workspace/pulls?state={state}&head=acme:axle/bump-obra--superpowers-{}",
+        "/repos/acme/workspace/pulls?state={state}&head=acme:{}",
+        branch(head)
+    )
+}
+
+/// The bump branch of the workspace file's `obra/superpowers` entry at `head`.
+fn branch(head: &str) -> String {
+    format!(
+        "{}{}",
+        branch_prefix("obra/superpowers", "axle.toml", "main"),
         &head[..12]
     )
 }
@@ -145,7 +154,7 @@ fn pr(number: u64, short: &str) -> serde_json::Value {
     json!({
         "number": number,
         "html_url": format!("https://github.com/acme/workspace/pull/{number}"),
-        "head": { "ref": format!("axle/bump-obra--superpowers-{short}"), "repo": { "full_name": WS } }
+        "head": { "ref": format!("{}{short}", branch_prefix("obra/superpowers", "axle.toml", "main")), "repo": { "full_name": WS } }
     })
 }
 
@@ -223,7 +232,7 @@ store_matrix!(
         );
         stub.on(
             "DELETE",
-            "/repos/acme/workspace/git/refs/heads/axle/bump-obra--superpowers-bbbbbbbbbbbb",
+            &format!("/repos/acme/workspace/git/refs/heads/{}", branch(B)),
             vec![StubResponse::status(204)],
         );
         let board = BumpBoard::default();
@@ -231,7 +240,7 @@ store_matrix!(
         poll(s, &stub, true, &board).await;
         let refs = sent(&stub, "POST", "/repos/acme/workspace/git/refs");
         assert_eq!(refs.len(), 1);
-        assert!(refs[0].contains("refs/heads/axle/bump-obra--superpowers-bbbbbbbbbbbb"));
+        assert!(refs[0].contains(&format!("refs/heads/{}", branch(B))));
         let commits = sent(&stub, "PUT", "/repos/acme/workspace/contents/axle.toml");
         assert_eq!(commits.len(), 1);
         let body: serde_json::Value = serde_json::from_str(&commits[0]).unwrap();
@@ -294,7 +303,7 @@ store_matrix!(
             sent(
                 &stub,
                 "DELETE",
-                "/repos/acme/workspace/git/refs/heads/axle/bump-obra--superpowers-bbbbbbbbbbbb"
+                &format!("/repos/acme/workspace/git/refs/heads/{}", branch(B))
             )
             .len(),
             // The first poll cleared a stray branch before creating it; this one closed it.
@@ -392,6 +401,170 @@ store_matrix!(
         assert_eq!(
             label(&row(s).await, &board).as_deref(),
             Some("follows main")
+        );
+    }
+);
+
+store_matrix!(
+    two_files_following_one_source_get_separate_prs,
+    |store: Arc<dyn Store>| async move {
+        let s = store.as_ref();
+        let text = file(true);
+        workspace(s, &text).await;
+        // The workspace repo is a project too, and its own file follows the same source.
+        let project = s
+            .upsert_project(
+                "github.com/acme/workspace",
+                "github.com/acme/workspace",
+                now(),
+            )
+            .await
+            .unwrap();
+        let own = format!(
+            "version = 1\n\n[[sources]]\nrepo = \"obra/superpowers\"\nrev = \"{A}\"\nref = \"main\"\n"
+        );
+        apply(
+            s,
+            now(),
+            &FetchedFile {
+                project: Some(project.id),
+                commit: "p1",
+                blob_sha: "p1",
+                text: &own,
+                trusted: false,
+                fence: None,
+            },
+        )
+        .await
+        .unwrap();
+        for c in s.open_pending_changes().await.unwrap() {
+            decide(s, now(), c.id, true, "owner")
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let stub = GithubStub::start().await;
+        github(&stub, B, &text);
+        let project_branch = format!(
+            "{}{}",
+            branch_prefix("obra/superpowers", ".axle/config.toml", "main"),
+            &B[..12]
+        );
+        assert_ne!(project_branch, branch(B));
+        stub.get(
+            "/repos/acme/workspace",
+            vec![StubResponse::ok(
+                json!({ "id": 1, "full_name": WS, "default_branch": "main" }),
+            )],
+        );
+        let content = base64::engine::general_purpose::STANDARD.encode(&own);
+        stub.get(
+            "/repos/acme/workspace/contents/.axle/config.toml?ref=main",
+            vec![StubResponse::ok(json!({
+                "type": "file", "encoding": "base64", "sha": "blob2",
+                "size": own.len(), "content": content
+            }))],
+        );
+        stub.on(
+            "PUT",
+            "/repos/acme/workspace/contents/.axle/config.toml",
+            vec![StubResponse::ok(json!({}))],
+        );
+        for b in [branch(B), project_branch.clone()] {
+            for state in ["open", "closed"] {
+                stub.get(
+                    &format!("/repos/acme/workspace/pulls?state={state}&head=acme:{b}"),
+                    vec![StubResponse::ok(json!([]))],
+                );
+            }
+        }
+        stub.on(
+            "POST",
+            "/repos/acme/workspace/pulls",
+            vec![
+                StubResponse::json(
+                    201,
+                    json!({ "number": 7, "html_url": "https://github.com/acme/workspace/pull/7" }),
+                ),
+                StubResponse::json(
+                    201,
+                    json!({ "number": 8, "html_url": "https://github.com/acme/workspace/pull/8" }),
+                ),
+            ],
+        );
+        let board = BumpBoard::default();
+        poll(s, &stub, true, &board).await;
+        let refs = sent(&stub, "POST", "/repos/acme/workspace/git/refs");
+        assert_eq!(refs.len(), 2);
+        assert!(refs.iter().any(|r| r.contains(&branch(B))));
+        assert!(refs.iter().any(|r| r.contains(&project_branch)));
+        assert_eq!(sent(&stub, "POST", "/repos/acme/workspace/pulls").len(), 2);
+        assert!(stub.requests().iter().all(|r| r.method != "PATCH"));
+        let live = s.live_config_snapshots().await.unwrap();
+        let mine = file_entries(&live, Some(&project)).remove(0);
+        assert!(matches!(board.for_row(&mine), Some(BumpState::Open { .. })));
+        assert!(matches!(
+            board.for_row(&row(s).await),
+            Some(BumpState::Open { .. })
+        ));
+    }
+);
+
+store_matrix!(
+    an_entry_whose_ref_changed_in_the_file_waits,
+    |store: Arc<dyn Store>| async move {
+        let s = store.as_ref();
+        workspace(s, &file(true)).await;
+        let stub = GithubStub::start().await;
+        // The branch's file follows `dev` now; that change waits for approval.
+        github(
+            &stub,
+            B,
+            &file(true).replace("ref = \"main\"", "ref = \"dev\""),
+        );
+        let board = BumpBoard::default();
+        poll(s, &stub, true, &board).await;
+        assert!(stub.requests().iter().all(|r| r.method == "GET"));
+        assert_eq!(
+            label(&row(s).await, &board).as_deref(),
+            Some("follows main")
+        );
+    }
+);
+
+store_matrix!(
+    a_stale_pr_is_closed_when_the_current_one_exists,
+    |store: Arc<dyn Store>| async move {
+        let s = store.as_ref();
+        let text = file(true);
+        workspace(s, &text).await;
+        let stub = GithubStub::start().await;
+        github(&stub, B, &text);
+        // An earlier close of the PR at C... failed: it is still open beside the current one.
+        stub.get(
+            &at("open", B),
+            vec![StubResponse::ok(json!([pr(7, &B[..12])]))],
+        );
+        stub.get(
+            PULLS,
+            vec![StubResponse::ok(json!([pr(7, &B[..12]), pr(5, &C[..12])]))],
+        );
+        stub.on(
+            "PATCH",
+            "/repos/acme/workspace/pulls/5",
+            vec![StubResponse::ok(json!({}))],
+        );
+        let board = BumpBoard::default();
+        poll(s, &stub, true, &board).await;
+        assert_eq!(
+            sent(&stub, "PATCH", "/repos/acme/workspace/pulls/5").len(),
+            1
+        );
+        assert!(sent(&stub, "PATCH", "/repos/acme/workspace/pulls/7").is_empty());
+        assert!(sent(&stub, "POST", "/repos/acme/workspace/pulls").is_empty());
+        assert_eq!(
+            label(&row(s).await, &board).as_deref(),
+            Some("follows main, update PR #7 open")
         );
     }
 );
