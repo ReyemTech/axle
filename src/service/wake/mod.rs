@@ -6,6 +6,7 @@
 //! reservation only stops Axle waking two sessions for one task.
 
 pub mod decide;
+pub mod fruitless;
 pub mod guards;
 mod new_task;
 mod not_routed;
@@ -212,6 +213,9 @@ pub enum RouteOutcome {
     /// The task's project is in its quiet hours (`work.quiet_hours`); the task waits in the
     /// queue until they end.
     Quiet,
+    /// Agents kept claiming and releasing it without work (`work.fruitless_release_limit`):
+    /// Axle moved it to the backlog instead of routing it.
+    Parked,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3609,6 +3613,9 @@ impl WakeService {
         task: &Task,
         trigger: WakeTrigger,
     ) -> StoreResult<RouteOutcome> {
+        if self.park_fruitless(task).await? {
+            return Ok(RouteOutcome::Parked);
+        }
         let mut exclude = self.exclusion(task).await?;
         let mut creator_last = None;
         if trigger == WakeTrigger::NewTask
@@ -3626,6 +3633,164 @@ impl WakeService {
             ..RouteOpts::default()
         };
         self.route_with(task, trigger, exclude.agent, &opts).await
+    }
+
+    /// Moves `task` to the backlog when agents claimed and released it
+    /// `work.fruitless_release_limit` times in a row with no progress between
+    /// ([`fruitless::tally`]) and no human message in its thread since the oldest of those
+    /// releases. Tells its creator in the task thread. `true` when it parked the task.
+    async fn park_fruitless(&self, task: &Task) -> StoreResult<bool> {
+        let now = self.clock.now();
+        let lapsed = matches!(task.status, TaskStatus::Claimed | TaskStatus::Planning)
+            && task.lease_expires_at.is_some_and(|at| at <= now);
+        // Newest first, a page at a time, until the count settles or reaches the limit. The
+        // first page alone decides most tasks: no release, no settings read.
+        const PAGE: u32 = 100;
+        let mut events: Vec<TaskEvent> = Vec::new();
+        let mut limit = None;
+        let mut t = loop {
+            let before = events.last().map(|e| e.id);
+            let page = self
+                .store
+                .task_events_page(task.id, None, before, PAGE)
+                .await?;
+            let more = page.len() == PAGE as usize;
+            events.extend(page);
+            let t = fruitless::tally(&events, lapsed, None);
+            if t.cycles == 0 && (t.settled || !more) {
+                return Ok(false);
+            }
+            let limit = match limit {
+                Some(l) => l,
+                None => *limit.insert(
+                    crate::service::settings::effective(&*self.store, Some(task.project_id))
+                        .await?
+                        .fruitless_release_limit(),
+                ),
+            };
+            if limit == 0 {
+                return Ok(false);
+            }
+            if t.settled || t.cycles >= limit || !more || events.len() >= 10 * PAGE as usize {
+                break t;
+            }
+        };
+        let limit = limit.unwrap_or(u32::MAX);
+        if t.cycles < limit {
+            return Ok(false);
+        }
+        // A human message since the oldest counted release starts the count again from it.
+        let human = self
+            .store
+            .task_thread_page(task.id, None, 50)
+            .await?
+            .into_iter()
+            .find(|m| m.from == Actor::Human && m.kind == MessageKind::Message)
+            .map(|m| m.created_at);
+        if let (Some(h), Some(oldest)) = (human, t.oldest)
+            && h >= oldest
+        {
+            t = fruitless::tally(&events, lapsed, Some(h));
+            if t.cycles < limit {
+                return Ok(false);
+            }
+        }
+        // Nothing started sits under a backlog task.
+        let children = self
+            .store
+            .list_tasks(&TaskFilter {
+                parent: Some(task.id),
+                ..TaskFilter::default()
+            })
+            .await?;
+        if children.iter().any(|c| {
+            !matches!(
+                c.status,
+                TaskStatus::Backlog | TaskStatus::Done | TaskStatus::Cancelled
+            )
+        }) {
+            return Ok(false);
+        }
+        let cycles = t.cycles;
+        let note = format!(
+            "Axle moved this task to the backlog: agents released it {cycles} times with no \
+             work in between. Press Start to route it again."
+        );
+        let message = Message {
+            id: MessageId::new(),
+            project_id: Some(task.project_id),
+            from: Actor::Human,
+            to: Address::Task(task.id),
+            subject: Some("moved to the backlog: keeps being released".into()),
+            body: format!(
+                "{note} Reply in this thread or edit the task to say what it needs; the human \
+                 decides when it runs again."
+            ),
+            importance: Importance::Normal,
+            task_id: Some(task.id),
+            reply_to: None,
+            created_at: now,
+            kind: MessageKind::System,
+            options: Vec::new(),
+        };
+        let event = TaskEvent {
+            id: uuid::Uuid::now_v7(),
+            task_id: task.id,
+            at: now,
+            actor: Actor::Human,
+            kind: TaskEventKind::Backlogged,
+            note: Some(note),
+            payload: Some(json!({
+                "reason": "fruitless",
+                "cycles": cycles,
+                "last_note": t.last_note,
+            })),
+        };
+        let req = crate::store::TransitionRequest {
+            end_live_run: false,
+            task: task.id,
+            from: vec![TaskStatus::Open, TaskStatus::Claimed, TaskStatus::Planning],
+            to: Some(TaskStatus::Backlog),
+            owner: None,
+            lease: crate::store::LeaseUpdate::Clear,
+            clear_owner: true,
+            now,
+            token: None,
+            event,
+            plan_from: None,
+            // As the human's Move to backlog: a plan in progress is dropped, an approved one kept.
+            plan_to: Some(crate::domain::PlanState::None),
+            message: Some(message.clone()),
+            latest_plan: None,
+            archive_plans: true,
+            block: None,
+            unblock: None,
+            version: Some(task.version),
+            sanctioned: Some(false),
+            plan_only: Some(false),
+        };
+        let Some(done) = self.store.transition_task(&req).await? else {
+            return Ok(false);
+        };
+        let notifier = crate::service::announce::Notifier::new(
+            self.store.clone(),
+            self.clock.clone(),
+            self.events.clone(),
+            String::new(),
+        );
+        notifier
+            .announce(
+                &done.task,
+                req.event.kind,
+                req.event.note.as_deref(),
+                req.event.actor,
+                None,
+                &done.children_complete,
+                &done.ancestors,
+            )
+            .await;
+        notifier.message_created(&message).await;
+        Ok(true)
     }
 
     /// Routes queued tasks in FIFO order (`WakeTrigger::Queue`), never to the session that

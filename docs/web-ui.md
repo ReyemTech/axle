@@ -457,7 +457,8 @@ parked, a task sent to be planned with "Plan being written by …" or "Plan wait
 then the **parked** items, numbered in your order: ranked first, then oldest first, so a
 roadmap created in order reads in order. Each row says, in words, its priority when not
 normal, its plan ("No plan", "Plan approved"), what blocks it ("Blocked by axl-… · in
-backlog"), the docs it names, and who created it when. An epic (a task with subtasks) reads
+backlog"), the docs it names, "Parked by Axle: keeps being released" when
+[Axle parked it](configuration.md#fruitless-releases), and who created it when. An epic (a task with subtasks) reads
 "Epic · 2 of 6 started" and expands to its subtasks, the parked ones first with their own
 buttons, the others with their status word. The first 200 items show; **Show all** lists the
 rest. The page updates live as tasks change, except while you drag a row.
@@ -871,6 +872,7 @@ the title (a link), the project, the agent, how long it has waited and one prima
 | Approve plan | **Approve plan** (a plan that offers paths: **Choose a path**, to its task page) |
 | Work request | **Approve request** |
 | Blocked on you, No progress | **Reply**: opens a small reply box that posts into the task's thread |
+| Keeps being released | **Start again** |
 | Reply | **Reply**: opens the quick replies, if any, and a reply box |
 | Review | **Review the work** |
 | CI failing, PR conflict, PR overlap, Review cap reached | **Open the PR** |
@@ -1096,6 +1098,14 @@ CI escalation applies using the configured delay.
   continue (it has no wake channel, or the continue window passed) and it has not started
   ("Handoff loaded — say anything to continue in claude-code on mac"). Type anything in that
   session; the card leaves once it works. **View handoff** opens what it was given.
+- **Keeps being released**: agents claimed and released a task
+  [`work.fruitless_release_limit`](configuration.md#fruitless-releases) times with no work
+  between, so Axle parked it in the Backlog. The card reads "Released 3 times with no work.
+  Last note: …" (the last note is the agent's words, framed as information) and offers
+  **Start again** (routes it with a fresh count), **Cancel task…**, a reply box that posts
+  into the task's thread, and Snooze and Dismiss. The task's history names the move "parked
+  by Axle: keeps being released"; its Backlog row says "Parked by Axle: keeps being
+  released".
 - **Stalled**: a subagent (a [delegation](architecture.md#delegations)) or a claimed task
   with no activity for its project's [`work.stall_minutes`](#settings) (30 by default). A
   subagent's activity is its last hook event. A subagent whose task is done or cancelled, or

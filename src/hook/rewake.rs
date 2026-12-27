@@ -663,6 +663,7 @@ mod tests {
             project: Some("github.com/acme/web".into()),
             importance: importance.into(),
             preview: "I am changing src/auth.rs".into(),
+            task: None,
         }
     }
 

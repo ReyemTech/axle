@@ -1255,6 +1255,10 @@ pub(super) fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
             ("delivery.github_budget_percent", Some(n)) => {
                 format!("{n}% of each GitHub credential's rate budget")
             }
+            ("work.fruitless_release_limit", Some(0)) => "Off (never park)".into(),
+            ("work.fruitless_release_limit", Some(n)) => {
+                format!("{n} release{}", if n == 1 { "" } else { "s" })
+            }
             ("work.autonomy_max_nudges", Some(n)) => {
                 format!("{n} nudge{}", if n == 1 { "" } else { "s" })
             }

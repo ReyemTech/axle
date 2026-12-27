@@ -9,6 +9,7 @@
     {% call ui::short_id(row.short) %}{% endcall %}
     {% if row.status != "backlog" %}{% call ui::chip_quiet("status", row.status, "Where it is now") %}{% endcall %}{% endif %}
     {% if let Some(p) = row.priority %}<span class="backlog-fact">{{ p }}</span>{% endif %}
+    {% if row.parked_by_axle %}<span class="backlog-fact">Parked by Axle: keeps being released</span>{% endif %}
     <span class="backlog-fact">{{ row.plan }}</span>
     {% for b in row.blockers %}<span class="backlog-fact">{{ b }}</span>{% endfor %}
     {% if !row.docs.is_empty() %}<span class="backlog-fact">Docs: {% for d in row.docs %}<code>{{ d }}</code>{% if !loop.last %}, {% endif %}{% endfor %}</span>{% endif %}

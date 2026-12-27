@@ -446,6 +446,37 @@ store_matrix!(
     }
 );
 
+store_matrix!(task_update_cancel_is_the_creators, |store: Arc<
+    dyn Store,
+>| async move {
+    let server = start(store).await;
+    let creator = server.agent("mac", "claude-code").await;
+    let other = server.agent("linux", "codex").await;
+    let task = ok(
+        &creator,
+        "task_create",
+        json!({"title": "Not needed", "body": "b"}),
+    )
+    .await;
+    let id = task["id"].as_str().unwrap();
+
+    let (is_error, text) = call(&other, "task_update", json!({"id": id, "cancel": true})).await;
+    assert!(
+        is_error && text.contains("only the agent that created"),
+        "{text}"
+    );
+    let (is_error, text) = call(
+        &creator,
+        "task_update",
+        json!({"id": id, "cancel": true, "title": "x"}),
+    )
+    .await;
+    assert!(is_error && text.contains("`cancel` goes alone"), "{text}");
+
+    let cancelled = ok(&creator, "task_update", json!({"id": id, "cancel": true})).await;
+    assert_eq!(cancelled["status"], "cancelled", "{cancelled}");
+});
+
 store_matrix!(task_update_edits_and_changes_status, |store: Arc<
     dyn Store,
 >| async move {

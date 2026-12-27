@@ -336,7 +336,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 82] = [
+pub static KEYS: [KeySpec; 83] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -914,6 +914,20 @@ pub static KEYS: [KeySpec; 82] = [
         gated: false,
         from_file: true,
         default: || json!(24),
+    },
+    KeySpec {
+        key: "work.fruitless_release_limit",
+        label: "Park after fruitless releases",
+        help: "Times in a row agents may claim a task and release it with no work in between \
+               (no plan, PR, declared paths, check or block, and no edit or reply from you) \
+               before Axle moves it to the backlog and asks you in Needs you. Start routes it \
+               again. 0 turns it off.",
+        kind: Kind::Int { min: 0, max: 50 },
+        per_project: true,
+        enforced: true,
+        gated: false,
+        from_file: true,
+        default: || json!(3),
     },
     KeySpec {
         key: "work.share_followups",
@@ -3012,6 +3026,13 @@ impl Effective {
             .map_or(24, |n| n.min(720) as u32)
     }
 
+    /// `work.fruitless_release_limit` (0: never park).
+    pub fn fruitless_release_limit(&self) -> u32 {
+        self.value("work.fruitless_release_limit")
+            .as_u64()
+            .map_or(3, |n| n.min(50) as u32)
+    }
+
     /// `work.share_followups`.
     pub fn share_followups(&self) -> bool {
         self.value("work.share_followups").as_bool().unwrap_or(true)
@@ -4814,6 +4835,12 @@ mod tests {
         assert_eq!(d.get("work.stall_minutes").unwrap().value, json!(30));
         assert!(d.get("work.stall_minutes").unwrap().spec.enforced);
         assert_eq!(d.stall_release_hours(), 24);
+        assert_eq!(d.fruitless_release_limit(), 3);
+        assert_eq!(
+            Effective::resolve(&[row("work.fruitless_release_limit", json!(0))], None)
+                .fruitless_release_limit(),
+            0
+        );
         let user = [
             row("work.auto_start_peer_requests", json!(true)),
             row("work.require_plan_default", json!(true)),
@@ -5293,7 +5320,7 @@ mod tests {
         let gated = KEYS.iter().filter(|s| s.gated).count();
         let never = KEYS.iter().filter(|s| !s.from_file).count();
         let plain = KEYS.iter().filter(|s| s.from_file && !s.gated).count();
-        assert_eq!((gated, never, plain), (37, 8, 37));
+        assert_eq!((gated, never, plain), (37, 8, 38));
         assert!(KEYS.iter().all(|s| s.from_file || !s.gated));
         for key in [
             "delivery.auto_merge_paused",

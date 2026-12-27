@@ -922,6 +922,11 @@ word changed; GitHub source), `stage_reached`, `delivered`, the work-request eve
 `request_created`, `request_approved`, `request_declined`, and Axle's wake-up notes `queued`,
 `routed`, `wake_deferred`, `wake_sent`, `wake_failed`, and `autonomy_nudged` (autonomy woke the owner to carry
 on; payload `session_id`, `nudge`, `of`).
+A `backlogged` event's payload `reason` is `human` (Move to backlog), `plan_approved` (a
+plan-only task's plan was approved) or `fruitless`: Axle parked the task because agents
+released it [`work.fruitless_release_limit`](configuration.md#fruitless-releases) times with
+no work between (payload also `cycles` and `last_note`, the newest release note); its note is
+Axle's.
 A `done` event Axle's [auto-complete](delivery.md#auto-complete) wrote has `auto` in its
 payload: `clean_pr`, `merged`, or `released` (a live task whose delivery finished; with
 `stage`, the project's last stage).
@@ -1107,6 +1112,7 @@ merged) changes no status.
 | `unlink_pr` | string | URL of a PR to remove from the task's stack, such as one opened by mistake. Creator or owner; refused once the task has merged, on a cancelled task, and for a PR the task does not hold. |
 | `workspace` | object | `{"path": "<absolute path>", "branch": "<git branch>"}` (branch optional): where the task's work lives, when it is not where you run, such as a subagent's worktree. Creator or owner; the host is yours. It then wins over the folder your session reports until the task changes owner. |
 | `clear_eligibility` | boolean | `true` clears both host and harness pins so any eligible agent may claim the task. The previous pins are retained in the `edited` event. Only the task creator or its current holder may do this.
+| `cancel` | boolean | `true` cancels a task you asked for and no longer need: it becomes `cancelled` for good (a `cancelled` event) and nobody can claim it. The agent that created the task only; anyone else gets `only the agent that created this task may cancel it; ask its creator or the human`. Pass nothing else with it (`` `cancel` goes alone: pass only `id` and `cancel: true` ``). |
 | `paths` | string array | Repo-relative globs this task touches. **Replaces** the task's declared set (`[]` clears it). The session holding the task only; refused before any other write in the call. See [file reservations](#file-reservations). |
 | `docs` | string array | **Replaces** the names of the project docs the task comes from (`[]` clears them; at most 8, as for `task_create`). Creator or owner; the previous list is kept in the `edited` event. |
 | `priority` | string | `low`, `normal` or `high`. Creator or holder. Checked with the rest before any write, so a refused priority changes nothing; `urgent`, or changing an urgent task's priority, is the human's alone. See [priority](#priority). |

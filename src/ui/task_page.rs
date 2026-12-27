@@ -1109,7 +1109,17 @@ async fn event_view(
         None => e.note.clone(),
     };
     Ok(EventView {
-        kind: e.kind.as_str().replace('_', " "),
+        kind: if e.kind == crate::domain::TaskEventKind::Backlogged
+            && e.payload
+                .as_ref()
+                .and_then(|p| p.get("reason"))
+                .and_then(|r| r.as_str())
+                == Some("fruitless")
+        {
+            "parked by Axle: keeps being released".into()
+        } else {
+            e.kind.as_str().replace('_', " ")
+        },
         actor: labels.actor_label(e.actor).await?,
         at: Stamp::new(now, e.at),
         note,

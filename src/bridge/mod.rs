@@ -2367,6 +2367,7 @@ mod tests {
             project: Some("project".into()),
             importance: "urgent".into(),
             preview: "please review".into(),
+            task: None,
         }
     }
 

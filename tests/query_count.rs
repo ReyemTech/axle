@@ -698,6 +698,9 @@ async fn store_calls_per_route() {
     // human inbox's unread count (one read) since the live counters (Activity's "N unread").
     // Quick scope choices add one constant-time project_activity read to rank the five
     // projects with the newest activity on each full-page request.
+    // Needs you's "Keeps being released" kind lists the backlog (one read; one more for
+    // the newest `backlogged` events when it is not empty), so every count it feeds grew by
+    // one.
     let budget = |route: &str, cost: &Cost, max: u64| {
         assert!(
             cost.calls <= max,
@@ -742,8 +745,8 @@ async fn store_calls_per_route() {
     // Needs you's "Event sink stopped" cards read every approval (one read; the sinks'
     // delivery rows only when one is stopped): one more call on each page whose top bar
     // computes the shared counts.
-    budget("top bar", &pulse, 36);
-    budget("top bar, computed", &pulse_cold, 36);
+    budget("top bar", &pulse, 37);
+    budget("top bar, computed", &pulse_cold, 37);
     budget("top bar, shared", &pulse_shared, 1);
     budget("strip summary, shared", &strip_shared, 1);
     budget("scope controls, shared", &scope_shared, 1);
@@ -768,42 +771,42 @@ async fn store_calls_per_route() {
     // (`list_pinned_standing_jobs`, none without agent rows); the boosted home stays within
     // its budget. Their "skills served" lines read the sessions' served skills once
     // (`session_skills`).
-    budget("home", &overview, 55);
+    budget("home", &overview, 56);
     budget("home, boosted", &home_boosted, 20);
     budget("home attention re-fetch", &home_attention, 4);
     budget("home panel re-fetch", &home_panel, 20);
     // Activity: the top bar's counts plus one read per list; thread titles in one read.
     // Busy-silence cards add three constant reads to the shared top bar: held tasks, live
     // sessions, and open delegations.
-    budget("activity", &activity, 41);
-    budget("activity, all messages", &activity_all, 41);
+    budget("activity", &activity, 42);
+    budget("activity, all messages", &activity_all, 42);
     // The cross-replica event relay adds one outbox page read on each request.
-    budget("activity, finished", &finished, 38);
+    budget("activity, finished", &finished, 39);
     budget("activity, boosted", &activity_boosted, 7);
     budget("activity finished, boosted", &finished_boosted, 4);
     // The strip's shared counts include the unread count (one read).
     // Rebases 2/5: plus the same-code chips' one `live_branch_hunks` read.
     // Standing jobs 3/5: plus the chips' one `list_task_standing_jobs` read.
-    budget("board", &board_page, 75);
+    budget("board", &board_page, 76);
     // Projects: one read each for the projects, deliveries, settings, webhook health and
     // every project's App repository links (the filters), the task lists by state Home reads
     // too, and the top bar; nothing per project.
-    budget("projects", &projects, 47);
+    budget("projects", &projects, 48);
     budget("projects, boosted", &projects_boosted, 13);
     // A project's page: its delivery, webhook, signals, autonomy status, recent wakes and
     // App repository links ("last seen via").
     // A project page reads source configuration and queued lifecycle-effect health.
     // Findings: one list read, plus one history read per listed note (none here).
     // Docs: one more list read, of the project's open docs (no bodies).
-    budget("project page", &project_page, 56);
+    budget("project page", &project_page, 57);
     budget("project page, boosted", &project_boosted, 19);
     // Settings: every scope's rows in one read and the projects (both cached for 30 s) and
     // the top bar, which includes the unread count (GitHub credentials moved to the Tokens
     // page). Config files: the open pending changes and the refused files, one read each.
-    budget("settings", &settings, 39);
+    budget("settings", &settings, 40);
     // A project's page also lists its standing jobs and reads approvals once to
     // populate the risk-tier picker. Other settings consumers skip registry reads.
-    budget("settings, a project", &settings_project, 41);
+    budget("settings, a project", &settings_project, 42);
     assert_eq!(
         settings_project.by_method.get("extension_approvals"),
         Some(&1)
@@ -814,7 +817,7 @@ async fn store_calls_per_route() {
     // locks are checked before the write (one read of the config file layers), and the row
     // reads the open pending changes for its own.
     budget("setting saved in place", &setting_saved, 7);
-    budget("needs", &needs, 35);
+    budget("needs", &needs, 36);
     // The task page: the confirm dialogs are markup only; nothing per subtask, link or message.
     // It reads the latest estimate event, or the creation event when no revision exists.
     // A task page also reads its external source reference for the issue link.
@@ -830,7 +833,7 @@ async fn store_calls_per_route() {
     // read).
     // Operator API 2/3: the history's "you, via <device>" reads the task's device-made
     // events once, when the page shows an event of the human's (one read).
-    budget("task page", &task, 75);
+    budget("task page", &task, 76);
     // The Timeline panel (a fragment): the session, the task, one children read per level of
     // its tree (one here, a leaf) and one page of spans. Nothing per span or per task.
     budget("timeline fragment", &timeline, 4);
@@ -840,7 +843,7 @@ async fn store_calls_per_route() {
     // done tasks' late links) in one read. The #489 stack adds one bounded health sample; this
     // branch adds one more bounded failed-action lookup for the label-permission notice. The
     // status line reads the engine's last stored pass (one row), credential or not.
-    budget("engine", &engine, 48);
+    budget("engine", &engine, 49);
     budget("heartbeat", &heartbeat, 4);
     budget("inbox summary", &inbox, 3);
     // whoami's findings summary: the session's reservations and two board reads. Held
@@ -1206,8 +1209,10 @@ async fn wake_routing_calls() {
     // framed as from its source): 47 before that. The wake engine adds two attempt reads
     // per route, so a queued task keeps a held new-task announcement's trigger on retry
     // (spec 2026-12-22-wake-engine): 49 before it.
+    // Fruitless rounds (`work.fruitless_release_limit`) add one read of the task's newest
+    // events per route: 55 before it.
     assert!(
-        turn_calls <= 55,
+        turn_calls <= 58,
         "idle turn: {turn_calls} calls: {turn_by:?}"
     );
     assert!(
