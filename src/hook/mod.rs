@@ -2087,9 +2087,6 @@ struct FindingsSummary {
     open: usize,
     #[serde(default)]
     top: Vec<FindingTop>,
-    /// Read from the old `/v1/findings/summary`: that server's tool is `finding_list`.
-    #[serde(skip)]
-    legacy: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2110,14 +2107,9 @@ fn findings_pointer(s: &FindingsSummary, fresh: bool) -> Option<String> {
     };
     // The server frames each title; keep it on one line.
     let line = |t: &FindingTop| t.title.split_whitespace().collect::<Vec<_>>().join(" ");
-    let tool = if s.legacy {
-        "finding_list"
-    } else {
-        "knowledge_list"
-    };
     if fresh {
         return Some(format!(
-            "Findings: {count}. Top: {}. Call {tool} before you start.",
+            "Findings: {count}. Top: {}. Call knowledge_list before you start.",
             line(&s.top[0])
         ));
     }
@@ -2128,7 +2120,7 @@ fn findings_pointer(s: &FindingsSummary, fresh: bool) -> Option<String> {
         .map(|t| format!("- {}", line(t)))
         .collect();
     Some(format!(
-        "Findings: {count}. Top:\n{}\nCall {tool} for the rest.",
+        "Findings: {count}. Top:\n{}\nCall knowledge_list for the rest.",
         titles.join("\n")
     ))
 }
@@ -2429,14 +2421,7 @@ async fn session_start_extra(
                             "findings summary",
                         )
                     };
-                    // A server from before Knowledge answers the old route only. shortcut:
-                    // drop the fallback with the old routes, a release after the rename.
-                    match get("knowledge/summary").await {
-                        Ok(None) => get("findings/summary")
-                            .await
-                            .map(|r| r.map(|s| s.map(|s| FindingsSummary { legacy: true, ..s }))),
-                        read => read,
-                    }
+                    get("knowledge/summary").await
                 };
                 let by = deadline - network_budget() / 10;
                 tokio::time::timeout_at(by, read).await.ok()

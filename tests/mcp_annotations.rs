@@ -54,22 +54,12 @@ const EXPECTED: &[(&str, Hints)] = &[
     // Without `capabilities` it only reads; with them it replaces the whole profile, and the
     // same list again changes nothing.
     ("capability_profile", (false, true, true, false)),
-    // Deprecated aliases: the same hints as their new names (`aliases_are_pinned`).
-    ("finding_post", (false, false, false, false)),
-    ("finding_list", (true, false, true, false)),
-];
-
-/// The deprecated names, listed for one release, and the tools they stand for.
-const ALIASES: &[(&str, &str)] = &[
-    ("finding_post", "knowledge_post"),
-    ("finding_list", "knowledge_list"),
 ];
 
 const READ_ONLY: &[&str] = &[
     "agent_list",
     "delegation_get",
     "delegation_list",
-    "finding_list",
     "knowledge_get",
     "knowledge_list",
     "project_list",
@@ -164,32 +154,10 @@ fn no_tool_reaches_an_open_world() {
     }
 }
 
-/// Exactly `finding_post` and `finding_list` are listed as deprecated, each with a one-line
-/// description naming its new tool, and the new tool's annotations and parameters (the
-/// calls themselves: `knowledge_tools::deprecated_aliases_answer_as_their_new_names`).
+/// The removed MCP aliases stay absent from the published tool list.
 #[test]
-fn aliases_are_pinned() {
+fn old_aliases_are_absent() {
     let listed = listed();
-    let deprecated: Vec<&str> = listed
-        .iter()
-        .filter(|(_, t)| {
-            t["description"]
-                .as_str()
-                .is_some_and(|d| d.contains("Deprecated"))
-        })
-        .map(|(n, _)| n.as_str())
-        .collect();
-    assert_eq!(deprecated, ["finding_list", "finding_post"]);
-    for (old, new) in ALIASES {
-        let (o, n) = (&listed[*old], &listed[*new]);
-        assert!(
-            o["description"].as_str().unwrap().ends_with(&format!(
-                "Deprecated: use `{new}`. Removed in the next release."
-            )),
-            "{old}: {}",
-            o["description"]
-        );
-        assert_eq!(o["annotations"], n["annotations"], "{old}");
-        assert_eq!(o["inputSchema"], n["inputSchema"], "{old}");
-    }
+    assert!(!listed.contains_key("finding_post"));
+    assert!(!listed.contains_key("finding_list"));
 }

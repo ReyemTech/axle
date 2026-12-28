@@ -1,6 +1,6 @@
 # MCP tools
 
-Axle serves 29 tools over MCP, plus two [deprecated aliases](#deprecated-aliases), both through `axl bridge` (stdio) and directly at `/mcp`
+Axle serves 30 tools over MCP, both through `axl bridge` (stdio) and directly at `/mcp`
 (Streamable HTTP). This page is the reference: what each tool does, its parameters, its
 errors, and an example.
 
@@ -23,7 +23,7 @@ project, after the rest, with their descriptions and results framed as
 | Delegations | [`delegation_list`](#delegation_list), [`delegation_get`](#delegation_get) |
 | Fleet | [`run_context`](#run_context) |
 | Session handoff | [`session_handoff`](#session_handoff) |
-| Knowledge | [`knowledge_post`](#knowledge_post), [`knowledge_list`](#knowledge_list), [`knowledge_get`](#knowledge_get); deprecated aliases [`finding_post` and `finding_list`](#deprecated-aliases) |
+| Knowledge | [`knowledge_post`](#knowledge_post), [`knowledge_list`](#knowledge_list), [`knowledge_get`](#knowledge_get) |
 | Task sizing and fit | [`capability_profile`](#capability_profile) |
 
 ## Conventions
@@ -122,8 +122,6 @@ decide what to run without asking (for example, auto-approve read-only tools):
 | `knowledge_post` | no | no | no | no |
 | `knowledge_list` | yes | no | yes | no |
 | `knowledge_get` | yes | no | yes | no |
-| `finding_post` (deprecated) | no | no | no | no |
-| `finding_list` (deprecated) | yes | no | yes | no |
 | `capability_profile` | no | yes | yes | no |
 
 `tests/mcp_annotations.rs` pins this table: a new tool, or a changed hint, fails it until the
@@ -1769,15 +1767,6 @@ returned, and `versions` lists them all, without bodies. It also reads a short n
 Errors: ``pass exactly one of `id` or `path` ``, `no open doc named "…"`, `no note or doc … in
 this project`, `version … does not exist; this one has 1 to …`, `finding id "…" is not a
 valid id`.
-
-### Deprecated aliases
-
-`finding_post` and `finding_list` are the old names of `knowledge_post` and
-`knowledge_list`. They are still listed, so a machine whose installed rules still name them
-keeps working, with the same parameters, annotations and results. Each result also carries
-`"deprecated": "finding_list is now knowledge_list; the old name is removed in the next
-release"` (or the same for `finding_post`). They are removed in the release after the one
-that renamed them. `axl upgrade` rewrites the installed rules to the new names.
 
 ## Task sizing and fit
 

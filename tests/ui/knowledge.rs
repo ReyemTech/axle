@@ -528,7 +528,7 @@ async fn the_docs_section_and_the_doc_page_read_each_version() {
 }
 
 #[tokio::test]
-async fn a_setting_under_its_old_name_shows_and_reset_clears_it() {
+async fn a_setting_under_its_removed_name_is_not_shown() {
     use axle::settings::SettingScope;
     let app = app().await;
     let cookie = app.login().await;
@@ -548,12 +548,7 @@ async fn a_setting_under_its_old_name_shows_and_reset_clears_it() {
         &page,
         "#setting-knowledge\\.embeddings_model .setting-source",
     );
-    assert_eq!(
-        source,
-        [
-            "Your default, set under its old name findings.embeddings_model; saving writes the new one"
-        ]
-    );
+    assert_eq!(source, ["Built-in default"]);
     axle::service::settings::reset(
         store,
         app.clock.now(),
@@ -566,8 +561,5 @@ async fn a_setting_under_its_old_name_shows_and_reset_clears_it() {
         .await
         .unwrap();
     let m = e.get("knowledge.embeddings_model").unwrap();
-    assert_eq!(
-        (m.source, m.legacy),
-        (axle::settings::Source::Default, None)
-    );
+    assert_eq!(m.source, axle::settings::Source::Default);
 }

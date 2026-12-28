@@ -534,7 +534,7 @@ store_matrix!(
         let a = server.agent("claude-code", &session()).await;
 
         let too_many: Vec<String> = (0..51).map(|i| format!("src/explicit/{i}.rs")).collect();
-        let error = refused(&a, "finding_list", json!({"paths": too_many})).await;
+        let error = refused(&a, "knowledge_list", json!({"paths": too_many})).await;
         assert!(error.contains("at most 50 paths"), "{error}");
 
         for group in 0..3 {
@@ -550,7 +550,7 @@ store_matrix!(
             ok(&a, "task_claim", json!({"id": task["id"], "paths": paths})).await;
         }
 
-        let listed = ok(&a, "finding_list", json!({})).await;
+        let listed = ok(&a, "knowledge_list", json!({})).await;
         assert_eq!(listed["findings"], json!([]));
     }
 );
@@ -657,7 +657,7 @@ store_matrix!(
 );
 
 store_matrix!(
-    whoami_and_v1_summary_rank_like_finding_list,
+    whoami_and_v1_summary_rank_like_knowledge_list,
     |store: Arc<dyn Store>| async move {
         let server = start(store).await;
         let s = session();
@@ -720,7 +720,7 @@ store_matrix!(
         assert!(top[0].contains(&format!("] {clipped}… (")), "{}", top[0]);
         assert!(top[1].contains("] of the task ("), "{}", top[1]);
         assert!(top[2].contains("] pinned ("), "{}", top[2]);
-        // The same order as `finding_list` with no arguments.
+        // The same order as `knowledge_list` with no arguments.
         let listed = ok(&a, "knowledge_list", json!({})).await;
         assert_eq!(titles(&listed)[1..3], ["of the task", "pinned"]);
 
@@ -739,32 +739,21 @@ store_matrix!(
 );
 
 store_matrix!(
-    deprecated_aliases_answer_as_their_new_names,
+    knowledge_names_work_and_legacy_routes_are_gone,
     |store: Arc<dyn Store>| async move {
         let server = start(store).await;
         let s = session();
         let a = server.agent("claude-code", &s).await;
-        let posted = ok(
+        ok(
             &a,
-            "finding_post",
-            json!({"kind": "fact", "title": "via the old name"}),
+            "knowledge_post",
+            json!({"kind": "fact", "title": "via the current name"}),
         )
         .await;
-        assert_eq!(
-            posted["deprecated"],
-            "finding_post is now knowledge_post; the old name is removed in the next release"
-        );
-        let old = ok(&a, "finding_list", json!({})).await;
-        assert_eq!(
-            old["deprecated"],
-            "finding_list is now knowledge_list; the old name is removed in the next release"
-        );
         let new = ok(&a, "knowledge_list", json!({})).await;
         assert!(new.get("deprecated").is_none());
-        assert_eq!(old["findings"], new["findings"]);
-        assert_eq!(titles(&new), ["via the old name"]);
+        assert_eq!(titles(&new), ["via the current name"]);
 
-        // The old routes answer as the new ones, marked deprecated.
         let http = reqwest::Client::new();
         for (old, new) in [
             ("/v1/findings", "/v1/knowledge"),
@@ -780,17 +769,9 @@ store_matrix!(
                     .send()
             };
             let (o, n) = (get(old).await.unwrap(), get(new).await.unwrap());
-            assert_eq!(
-                (o.status().as_u16(), n.status().as_u16()),
-                (200, 200),
-                "{old}"
-            );
-            assert_eq!(o.headers()["deprecation"], "true", "{old}");
+            assert_eq!(o.status().as_u16(), 404, "{old}");
+            assert_eq!(n.status().as_u16(), 200, "{new}");
             assert!(n.headers().get("deprecation").is_none(), "{new}");
-            assert_eq!(
-                o.json::<Value>().await.unwrap(),
-                n.json::<Value>().await.unwrap()
-            );
         }
     }
 );

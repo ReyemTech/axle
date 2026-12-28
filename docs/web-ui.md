@@ -2185,10 +2185,8 @@ hides sections with nothing left, and says "No setting matches …" when none do
 JavaScript press **Search** (`?q=` is the same search as a link). Each row shows the first
 sentence of its help; **More…** opens the rest.
 
-An embeddings value stored under its old name (before **Findings** became **Knowledge**)
-still applies; its row adds ", set under its old name findings.embeddings_model; saving
-writes the new one", and **Reset** clears both names. See
-[knowledge embeddings](configuration.md#knowledge-embeddings).
+See [knowledge embeddings](configuration.md#knowledge-embeddings) for the available
+settings and their built-in defaults.
 
 **Saving.** A change saves as soon as you make it: choosing an option, ticking a box, or
 leaving (or pressing Enter in) a field you edited. The row updates in place, and a note in

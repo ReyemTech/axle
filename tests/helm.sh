@@ -543,12 +543,9 @@ web="$(dep t-axle)"; wrk="$(dep t-axle-worker)"
 envof() { echo "$1" | yq ".spec.template.spec.containers[0].env[] | select(.name == \"$2\") | .value"; }
 expect "$(envof "$web" AXL_ROLE)" web "web role"
 expect "$(envof "$wrk" AXL_ROLE)" worker "worker role"
-expect "$(envof "$wrk" AXL_FINDINGS_EMBEDDINGS_PROVIDER)" openai "worker embeddings provider"
-expect "$(envof "$wrk" AXL_FINDINGS_EMBEDDINGS_ENDPOINT)" http://t-axle-embeddings.default.svc:8080 "worker embeddings endpoint"
-expect "$(envof "$wrk" AXL_FINDINGS_EMBEDDINGS_MODEL)" BAAI/bge-small-en-v1.5 "worker embeddings model"
-for name in PROVIDER ENDPOINT MODEL; do
-  expect "$(envof "$wrk" AXL_KNOWLEDGE_EMBEDDINGS_$name)" "$(envof "$wrk" AXL_FINDINGS_EMBEDDINGS_$name)" "worker sets both embeddings $name names"
-done
+expect "$(envof "$wrk" AXL_KNOWLEDGE_EMBEDDINGS_PROVIDER)" openai "worker embeddings provider"
+expect "$(envof "$wrk" AXL_KNOWLEDGE_EMBEDDINGS_ENDPOINT)" http://t-axle-embeddings.default.svc:8080 "worker embeddings endpoint"
+expect "$(envof "$wrk" AXL_KNOWLEDGE_EMBEDDINGS_MODEL)" BAAI/bge-small-en-v1.5 "worker embeddings model"
 expect "$(echo "$wrk" | yq '.spec.template.spec.containers[0].args | join(" ")')" "serve --role worker --bind 0.0.0.0:7420" "worker args"
 expect "$(echo "$web" | yq '.spec.replicas')" 2 "web replicas"
 expect "$(echo "$wrk" | yq '.spec.replicas')" 2 "worker replicas"
@@ -667,13 +664,9 @@ expect "$(selects "$(doc Service -f "$P" | yq -o=json -I=0 '.spec.selector')" "$
 expect "$(selects "$(tei Service | yq -o=json -I=0 '.spec.selector')" "$axl")" false "the TEI Service does not select Axle pods"
 n="$(notes)"
 axle_dep="$(doc Deployment -f "$P")"
-expect "$(echo "$axle_dep" | yq "$c.env[] | select(.name == \"AXL_FINDINGS_EMBEDDINGS_PROVIDER\") | .value")" openai "Axle defaults embeddings provider to TEI"
-expect "$(echo "$axle_dep" | yq "$c.env[] | select(.name == \"AXL_FINDINGS_EMBEDDINGS_ENDPOINT\") | .value")" http://t-axle-embeddings.default.svc:8080 "Axle defaults embeddings endpoint to TEI"
-expect "$(echo "$axle_dep" | yq "$c.env[] | select(.name == \"AXL_FINDINGS_EMBEDDINGS_MODEL\") | .value")" BAAI/bge-small-en-v1.5 "Axle defaults embeddings model to TEI"
-for name in PROVIDER ENDPOINT MODEL; do
-  expect "$(echo "$axle_dep" | yq "$c.env[] | select(.name == \"AXL_KNOWLEDGE_EMBEDDINGS_$name\") | .value")" \
-    "$(echo "$axle_dep" | yq "$c.env[] | select(.name == \"AXL_FINDINGS_EMBEDDINGS_$name\") | .value")" "Axle sets both embeddings $name names"
-done
+expect "$(echo "$axle_dep" | yq "$c.env[] | select(.name == \"AXL_KNOWLEDGE_EMBEDDINGS_PROVIDER\") | .value")" openai "Axle defaults embeddings provider to TEI"
+expect "$(echo "$axle_dep" | yq "$c.env[] | select(.name == \"AXL_KNOWLEDGE_EMBEDDINGS_ENDPOINT\") | .value")" http://t-axle-embeddings.default.svc:8080 "Axle defaults embeddings endpoint to TEI"
+expect "$(echo "$axle_dep" | yq "$c.env[] | select(.name == \"AXL_KNOWLEDGE_EMBEDDINGS_MODEL\") | .value")" BAAI/bge-small-en-v1.5 "Axle defaults embeddings model to TEI"
 ! has "$n" "embeddings_" || fail "notes no longer require embeddings setup"
 # persistence: a PVC for the model cache, Recreate
 d="$(tei Deployment --set embeddings.persistence.enabled=true --set embeddings.persistence.storageClass=fast)"
@@ -685,12 +678,12 @@ pvc="$(render -f "$P" --set embeddings.persistence.enabled=true --set embeddings
 expect "$(echo "$pvc" | yq '.spec.resources.requests.storage + "/" + .spec.storageClassName')" 2Gi/fast "TEI cache PVC"
 # disabled: no TEI or Axle embeddings defaults; no setup notes.
 expect "$(emb --set embeddings.enabled=false)" "" "embeddings.enabled=false renders no TEI objects"
-expect "$(doc Deployment -f "$P" --set embeddings.enabled=false | yq '.spec.template.spec.containers[0].env[] | select(.name | test("^AXL_(FINDINGS|KNOWLEDGE)_EMBEDDINGS_"))')" "" \
+expect "$(doc Deployment -f "$P" --set embeddings.enabled=false | yq '.spec.template.spec.containers[0].env[] | select(.name | test("^AXL_KNOWLEDGE_EMBEDDINGS_"))')" "" \
   "embeddings.enabled=false leaves the Axle embeddings defaults unset"
 has "$(notes --set embeddings.enabled=false)" "embeddings_" && fail "notes mention embeddings while disabled"
 # externalEndpoint: no TEI; Axle receives the external endpoint without a setup note.
 expect "$(emb --set embeddings.externalEndpoint=http://tei.ml:8080)" "" "an external endpoint renders no TEI objects"
-expect "$(doc Deployment -f "$P" --set embeddings.externalEndpoint=http://tei.ml:8080 | yq "$c.env[] | select(.name == \"AXL_FINDINGS_EMBEDDINGS_ENDPOINT\") | .value")" \
+expect "$(doc Deployment -f "$P" --set embeddings.externalEndpoint=http://tei.ml:8080 | yq "$c.env[] | select(.name == \"AXL_KNOWLEDGE_EMBEDDINGS_ENDPOINT\") | .value")" \
   http://tei.ml:8080 "Axle uses the external embeddings endpoint"
 ! has "$(notes --set embeddings.externalEndpoint=http://tei.ml:8080)" "embeddings_" || fail "notes do not require embeddings setup"
 

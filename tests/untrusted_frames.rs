@@ -516,7 +516,7 @@ store_matrix!(every_catalog_tool_frames_peer_text, |store: Arc<
         ),
         ("ack_messages", &s.reader, json!({"ids": [s.message]})),
         ("knowledge_list", &s.reader, json!({})),
-        ("finding_list", &s.reader, json!({})),
+        ("knowledge_list", &s.reader, json!({})),
         ("knowledge_get", &s.reader, json!({"id": s.note})),
         (
             "knowledge_post",
@@ -524,7 +524,7 @@ store_matrix!(every_catalog_tool_frames_peer_text, |store: Arc<
             json!({"kind": "fact", "title": "reader fact", "task": s.task}),
         ),
         (
-            "finding_post",
+            "knowledge_post",
             &s.reader,
             json!({"kind": "fact", "title": "reader finding"}),
         ),

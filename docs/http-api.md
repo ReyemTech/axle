@@ -1388,11 +1388,6 @@ for a refused post or list, 401 without a valid token.
 (`{"matching","open","top"}`, or `null` without a home project; never docs). The SessionStart
 hook turns it into its findings pointer.
 
-**Deprecated:** `GET`/`POST /v1/findings` and `GET /v1/findings/summary` are the old paths of
-these routes. They answer the same, with the header `Deprecation: true`, and are removed in
-the release after the one that renamed them. A hook that gets a 404 from
-`/v1/knowledge/summary` (a server from before Knowledge) asks `/v1/findings/summary` instead.
-
 ## `GET /v1/project`
 
 The session's home project, or `null` without one. The SessionStart hook uses it to tell the

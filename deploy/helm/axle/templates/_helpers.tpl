@@ -214,7 +214,7 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | 
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end }}
 
-{{/* The endpoint findings.embeddings_endpoint should name: the external one, else the in-chart TEI Service. */}}
+{{/* The endpoint knowledge.embeddings_endpoint should name: the external one, else the in-chart TEI Service. */}}
 {{- define "axle.embeddingsEndpoint" -}}
 {{- with trim .Values.embeddings.externalEndpoint -}}
 {{- . -}}

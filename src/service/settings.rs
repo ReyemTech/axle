@@ -242,12 +242,7 @@ pub async fn reset(
     key: &str,
 ) -> Result<bool, SettingsError> {
     let spec = check_key(scope, key)?;
-    // A row under the key's old name would otherwise come back as its value.
-    let old = match crate::settings::old_name(spec.key) {
-        Some(old) => store.put_setting(scope, old, None, HUMAN, now).await?,
-        None => false,
-    };
-    Ok(store.put_setting(scope, spec.key, None, HUMAN, now).await? || old)
+    Ok(store.put_setting(scope, spec.key, None, HUMAN, now).await?)
 }
 
 /// A one-key write ([`write`]): its spec, the scope's own value before it (`None`: it set

@@ -177,8 +177,8 @@ serialized output, JSON escaping included, under **8,000 characters** (counted i
    human's, each preview at most 160 characters.
 6. `…and N more; use fetch_inbox to read them.` for the messages left out. Only the
    messages listed count as shown; the rest come again on the next prompt.
-7. A pointer to the project's [findings](../concepts.md#findings) (`GET /v1/knowledge/summary`,
-   or `GET /v1/findings/summary` when an older server answers 404; docs are never in it),
+7. A pointer to the project's [findings](../concepts.md#findings) (`GET /v1/knowledge/summary`;
+   docs are never in it),
    whole or not at all, ranked as [`knowledge_list`](../mcp-tools.md#knowledge_list) with no
    arguments ranks; each title is framed as its author's words and cut to 80 characters. On a
    fresh start or `/clear` it names the top note:

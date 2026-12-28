@@ -20,6 +20,7 @@ use sqlx::sqlite::SqlitePoolOptions;
 
 /// The last sequential version; everything after it is a timestamp.
 const LAST_SEQUENTIAL: i64 = 15;
+const REMOVE_FINDINGS_SETTINGS: i64 = 202612280353;
 
 /// `version -> file name` for one directory, failing on any file that is not `<digits>_x.sql`.
 fn versions(dir: &str) -> BTreeMap<i64, String> {
@@ -243,6 +244,50 @@ fn new_migrations_only_expand_unless_marked() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn findings_setting_contract_migration_removes_only_old_keys() {
+    let dir = migrations_below("sqlite", REMOVE_FINDINGS_SETTINGS);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .expect("sqlite");
+    Migrator::new(dir.0.as_path())
+        .await
+        .expect("previous migrations")
+        .run(&pool)
+        .await
+        .expect("previous schema");
+    for key in [
+        "findings.embeddings_provider",
+        "findings.embeddings_endpoint",
+        "findings.embeddings_model",
+        "findings.embeddings_region",
+        "knowledge.embeddings_model",
+    ] {
+        sqlx::query(
+            "INSERT INTO settings (scope, key, value, updated_at, updated_by) \
+             VALUES ('user', ?, 'null', '2026-12-27T00:00:00Z', 'test')",
+        )
+        .bind(key)
+        .execute(&pool)
+        .await
+        .expect("setting row");
+    }
+    add_migration(&dir, "sqlite", REMOVE_FINDINGS_SETTINGS);
+    Migrator::new(dir.0.as_path())
+        .await
+        .expect("contract migration")
+        .run(&pool)
+        .await
+        .expect("contract migration applies");
+    let keys: Vec<String> = sqlx::query_scalar("SELECT key FROM settings ORDER BY key")
+        .fetch_all(&pool)
+        .await
+        .expect("remaining settings");
+    assert_eq!(keys, ["knowledge.embeddings_model"]);
 }
 
 /// A fresh scratch directory, removed on drop.
