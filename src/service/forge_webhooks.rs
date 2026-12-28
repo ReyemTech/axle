@@ -38,8 +38,10 @@ fn bucket_key(r: &WebhookHealthRow) -> BucketKey {
 /// A replica's webhook health counts between writes: the forge webhook counts each delivery
 /// here, in memory, and the `webhook-health-flush` job writes every bucket's change in one
 /// transaction (`Store::add_webhook_health`) every `WEBHOOK_HEALTH_FLUSH_EVERY` and once more
-/// at a graceful shutdown. So a webhook request makes no write of its own, and readers of
-/// the health buckets lag by up to one interval.
+/// at a graceful shutdown. So a webhook request makes no write of its own. The owner's
+/// views (`/ui/admin`, `GET /v1/admin/github/status`) flush their replica's buffer before
+/// they read; other readers, and other replicas' deliveries, lag by up to one interval
+/// (nothing that reads them decides on less than the 24-hour healthy window).
 ///
 /// A failed write keeps its batch for the next one (folded with what came since, up to
 /// `HEALTH_BUFFER_MAX` buckets). Counts are not durable: a crash loses up to one interval of
