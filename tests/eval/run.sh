@@ -66,6 +66,10 @@ done
 [[ -n ${AXL_BIN:-} && -x ${AXL_BIN:-} ]] || die "AXL_BIN must name the axl binary (cargo build, then target/debug/axl)"
 [[ -n ${AXL_EVAL_FAKE_AGENT:-} && -x ${AXL_EVAL_FAKE_AGENT:-} ]] ||
   die "--harness fake runs AXL_EVAL_FAKE_AGENT, the fake agent's executable; it is not set or not executable"
+# Both run from inside the fixture repository: make relative paths absolute.
+AXL_BIN=$(cd "$(dirname "$AXL_BIN")" && pwd)/$(basename "$AXL_BIN")
+AXL_EVAL_FAKE_AGENT=$(cd "$(dirname "$AXL_EVAL_FAKE_AGENT")" && pwd)/$(basename "$AXL_EVAL_FAKE_AGENT")
+export AXL_BIN AXL_EVAL_FAKE_AGENT
 max_usd=${AXL_EVAL_MAX_USD:-5}
 [[ $max_usd =~ ^[0-9]+([.][0-9]+)?$ ]] || die "AXL_EVAL_MAX_USD must be a number of dollars"
 timeout=${AXL_EVAL_TIMEOUT:-600}
