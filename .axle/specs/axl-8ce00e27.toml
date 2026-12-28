@@ -7,7 +7,6 @@
 [[spec]]
 name = "signed-event-creates-one-framed-plan-first-task"
 run = "cargo test --test server http_task_hook::signed_event_creates_one_framed_plan_first_task"
-expect = "fail"
 
 # Given an open task created by a trigger, when a second signed event with a new
 # delivery id and the same key arrives, then no new task is created, one framed post is
@@ -15,7 +14,6 @@ expect = "fail"
 [[spec]]
 name = "same-key-folds-into-the-open-task"
 run = "cargo test --test server http_task_hook::same_key_folds_into_the_open_task"
-expect = "fail"
 
 # Given a project with a task hook, when an event arrives with a wrong signature, a
 # timestamp more than 300 s off, or an already applied X-Axl-Delivery id, then the hook
@@ -23,7 +21,6 @@ expect = "fail"
 [[spec]]
 name = "bad-signature-stale-timestamp-and-replay-create-nothing"
 run = "cargo test --test server http_task_hook::bad_signature_stale_timestamp_and_replay_create_nothing"
-expect = "fail"
 
 # Given a `ci_failed` rule, when the default branch head goes red and 20 failure hints
 # follow, then exactly one main-is-red task with source `github-event` exists.

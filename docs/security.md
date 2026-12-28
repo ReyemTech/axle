@@ -392,6 +392,27 @@ Released and Deployed without an agent token.
 - `axl report` with an agent token can move stages too: the same trust as any agent on the
   server. Agents still cannot move stages through MCP.
 
+### Task hook
+
+`POST /hooks/task/{hook_id}` ([task hook](delivery.md#task-hook)) turns an event into a task
+through the project's `work.triggers`, so it is checked like the delivery webhook and more:
+
+- **Same hook, same checks.** The hook id and secret are the delivery webhook's; an unknown
+  hook is `404`, and every other authentication failure (a missing or garbled header, a
+  wrong signature, a timestamp more than 300 s off, no `X-Axl-Delivery`) is the same empty
+  `401`.
+- **Replay.** Besides the 300 s window, the `X-Axl-Delivery` id is claimed once per project
+  (kept for good) before anything is created; a seen id is `409`.
+- **Limits.** Bodies over 64 KB are `413`; each hook takes 60 requests a minute on a bucket
+  of its own (`429`); a project's triggers create at most 10 tasks an hour (`429`, nothing
+  created). Events for a key whose task is open become posts on it, not tasks.
+- **Framing.** Only the owner's rule text is the task's title and body. Event values reach
+  the task only as the key's one-line fragment in the title (at most 60 characters,
+  brackets and control characters neutralised) and as `pick`ed values inside an
+  "untrusted data" block, each line quoted and `&`, `<`, `>` escaped. The task is created
+  as the human but reads `[axl from trigger in <project>]` to agents, always needs a plan
+  the owner approves, and is never `urgent`.
+
 ## Forge webhooks
 
 `POST /v1/forge/github/webhook` lets GitHub queue PR reads for the delivery engine without a

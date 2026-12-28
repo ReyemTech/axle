@@ -440,6 +440,14 @@ impl Store for PostgresStore {
     ) -> StoreResult<Option<super::ExternalRef>> {
         PostgresStore::latest_external_ref(self, s, h).await
     }
+    async fn count_external_refs_since(
+        &self,
+        s: &str,
+        p: crate::domain::ProjectId,
+        since: time::OffsetDateTime,
+    ) -> StoreResult<u32> {
+        PostgresStore::count_external_refs_since(self, s, p, since).await
+    }
     async fn list_external_refs_for_task(
         &self,
         task: crate::domain::TaskId,

@@ -657,6 +657,39 @@ impl MessageService {
         Ok(())
     }
 
+    /// Writes a system note into `task`'s thread (and tells the live UI).
+    pub async fn task_note(
+        &self,
+        task: &crate::domain::Task,
+        subject: &str,
+        body: String,
+    ) -> Result<Message, MessageError> {
+        let message = Message {
+            id: MessageId::new(),
+            project_id: Some(task.project_id),
+            from: Actor::Human,
+            to: Address::Task(task.id),
+            subject: Some(subject.to_string()),
+            body,
+            importance: Importance::Normal,
+            task_id: Some(task.id),
+            reply_to: None,
+            created_at: self.clock.now(),
+            kind: crate::domain::MessageKind::System,
+            options: Vec::new(),
+        };
+        let message = self.store.insert_message(&message, None).await?;
+        if let Some(bus) = &self.events {
+            bus.emit(Event::MessageCreated {
+                id: message.id,
+                to: message.to,
+                project_id: message.project_id,
+            })
+            .await;
+        }
+        Ok(message)
+    }
+
     /// The human answers the requester of work request `task` in its thread. The request
     /// stays pending; the requester's agent is woken to read the answer (a requested task
     /// has no owner, so the post itself wakes nobody). The reply is saved even when the wake

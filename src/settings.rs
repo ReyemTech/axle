@@ -140,6 +140,9 @@ pub enum Kind {
     /// `{"<name>": {"title", "body", "when", "if_open", "start_now", "priority"}}`: recurring
     /// tasks (`crate::schedule`).
     Schedules,
+    /// `{"<name>": {"on", "title", "body", "key", "where", "contains", "pick", "priority",
+    /// "job"}}`: event triggers (`crate::trigger`).
+    Triggers,
     /// `{"mode": "shadow" | "live", "names": {label: name}}` for Axle PR labels.
     LabelPolicy,
     /// `{"<harness>": "<model>" | "best"}`: the model each harness plans on.
@@ -216,6 +219,7 @@ impl KeySpec {
             Kind::RiskTiers => risk_tiers(v),
             Kind::RiskPresets => risk_presets(v),
             Kind::Schedules => schedules(v),
+            Kind::Triggers => triggers(v),
             Kind::LabelPolicy => label_policy(v),
             Kind::PlanningModels => planning_models(v),
             Kind::Instructions => instructions(v),
@@ -273,6 +277,12 @@ pub const MAX_SCHEDULES: usize = 50;
 /// The longest schedule title and body.
 const MAX_SCHEDULE_TITLE: usize = 200;
 const MAX_SCHEDULE_BODY: usize = 10_000;
+/// The most rules `work.triggers` may hold.
+pub const MAX_TRIGGERS: usize = 20;
+/// The most entries one trigger's `where`, `contains` or `pick` may hold.
+const MAX_TRIGGER_MATCHES: usize = 20;
+/// The longest JSON pointer, `contains` substring and `where` value (as JSON) a trigger holds.
+const MAX_TRIGGER_POINTER: usize = 200;
 /// `work.schedules`' `if_open`: what a slot does while the schedule's last task is still
 /// open.
 pub const SCHEDULE_IF_OPEN: &[&str] = &["skip", "stack"];
@@ -336,7 +346,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 83] = [
+pub static KEYS: [KeySpec; 84] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -855,6 +865,27 @@ pub static KEYS: [KeySpec; 83] = [
                the project: while it is enabled, its tasks get its pin and instructions. Slots missed while the server was down make one \
                task, not one each. Across a daylight-saving change a run can be an hour off.",
         kind: Kind::Schedules,
+        per_project: true,
+        enforced: false,
+        gated: false,
+        from_file: true,
+        default: || json!({}),
+    },
+    KeySpec {
+        key: "work.triggers",
+        label: "Event triggers",
+        help: "Rules that turn an event into a plan-first task in this project. The value is \
+               {\"name\": {\"on\", \"title\", \"body\", \"key\", \"where\", \"contains\", \
+               \"pick\", \"priority\", \"job\"}}, at most 20; a name is lowercase letters, \
+               digits, - and _. on: webhook (an event POSTed, signed, to the project's task \
+               hook); ci_failed and security_alert are reserved and do nothing yet. key, \
+               where, contains and pick take JSON pointers (/issue/id): where maps a pointer \
+               to the value it must equal, contains to a substring it must hold, key says \
+               which events are the same thing (one open task each; later ones post on it), \
+               pick lists values copied into the body as untrusted data. Rules are tried in \
+               name order; the first match wins. priority is low, normal (the default) or \
+               high. job (optional) names a standing job of the project.",
+        kind: Kind::Triggers,
         per_project: true,
         enforced: false,
         gated: false,
@@ -1902,6 +1933,175 @@ fn schedules(v: &Value) -> Result<Value, String> {
     Ok(Value::Object(out))
 }
 
+/// A JSON pointer: empty (the whole event) or `/`-led, one line, at most
+/// `MAX_TRIGGER_POINTER` characters.
+fn trigger_pointer(rule: &str, what: &str, p: &Value) -> Result<String, String> {
+    match p.as_str() {
+        Some(p)
+            if (p.is_empty() || p.starts_with('/'))
+                && p.chars().count() <= MAX_TRIGGER_POINTER
+                && !p.chars().any(char::is_control) =>
+        {
+            Ok(p.to_string())
+        }
+        _ => Err(format!(
+            "trigger {rule} {what} must be a JSON pointer like /issue/id"
+        )),
+    }
+}
+
+/// `work.triggers`: each rule's `on` is required, and `title` for an `on: webhook` rule;
+/// `key`, `where`, `contains` and `pick` only belong to webhook rules. `priority` is never
+/// urgent.
+fn triggers(v: &Value) -> Result<Value, String> {
+    const COMMON: &[&str] = &["on", "title", "body", "priority", "job"];
+    const WEBHOOK: &[&str] = &["key", "where", "contains", "pick"];
+    let o = v
+        .as_object()
+        .ok_or_else(|| "must be an object of trigger names to rules".to_string())?;
+    if o.len() > MAX_TRIGGERS {
+        return Err(format!("may hold at most {MAX_TRIGGERS} triggers"));
+    }
+    let mut out = Map::new();
+    for (name, r) in o {
+        if !preset_name_ok(name) {
+            return Err(format!(
+                "has {name:?}, which is not a trigger name (lowercase letters, digits, - and _)"
+            ));
+        }
+        let f = r
+            .as_object()
+            .ok_or_else(|| format!("trigger {name} must be an object with on and title"))?;
+        let on = f
+            .get("on")
+            .and_then(Value::as_str)
+            .filter(|on| crate::trigger::ON.contains(on))
+            .ok_or_else(|| {
+                format!(
+                    "trigger {name} on must be one of {}",
+                    crate::trigger::ON.join(", ")
+                )
+            })?;
+        let webhook = on == "webhook";
+        if let Some(extra) = f
+            .keys()
+            .find(|k| !COMMON.contains(&k.as_str()) && !(webhook && WEBHOOK.contains(&k.as_str())))
+        {
+            return Err(format!(
+                "trigger {name} has an unknown field {extra:?} for on: {on}"
+            ));
+        }
+        let mut rule = Map::new();
+        rule.insert("on".into(), json!(on));
+        match f.get("title").map(|t| t.as_str().map(str::trim)) {
+            None if !webhook => {}
+            Some(Some(t))
+                if !t.is_empty()
+                    && t.chars().count() <= MAX_SCHEDULE_TITLE
+                    && !t.chars().any(char::is_control) =>
+            {
+                rule.insert("title".into(), json!(t));
+            }
+            _ => {
+                return Err(format!(
+                    "trigger {name} title must be one line of 1 to {MAX_SCHEDULE_TITLE} \
+                     characters"
+                ));
+            }
+        }
+        let body = match f.get("body") {
+            None => json!(""),
+            Some(b) if b.as_str().is_some_and(|b| b.trim().is_empty()) => json!(""),
+            Some(b) => {
+                text(b, MAX_SCHEDULE_BODY).map_err(|why| format!("trigger {name} body {why}"))?
+            }
+        };
+        rule.insert("body".into(), body);
+        let priority = match f.get("priority") {
+            None => json!("normal"),
+            Some(_) => field(f, "priority", &["low", "normal", "high"])
+                .map_err(|why| format!("trigger {name} {why}"))?,
+        };
+        rule.insert("priority".into(), priority);
+        match f.get("job") {
+            None | Some(Value::Null) => {}
+            Some(j) => match j.as_str().map(str::trim) {
+                Some("") => {}
+                Some(j)
+                    if j.chars().count() <= MAX_SCHEDULE_TITLE
+                        && !j.chars().any(char::is_control) =>
+                {
+                    rule.insert("job".into(), json!(j));
+                }
+                _ => return Err(format!("trigger {name} job must be a standing job's name")),
+            },
+        }
+        if webhook {
+            if let Some(k) = f.get("key").filter(|k| !k.is_null()) {
+                rule.insert("key".into(), json!(trigger_pointer(name, "key", k)?));
+            }
+            let map_of = |what: &str| -> Result<Map<String, Value>, String> {
+                match f.get(what) {
+                    None | Some(Value::Null) => Ok(Map::new()),
+                    Some(Value::Object(m)) if m.len() <= MAX_TRIGGER_MATCHES => Ok(m.clone()),
+                    Some(_) => Err(format!(
+                        "trigger {name} {what} must be an object of at most \
+                         {MAX_TRIGGER_MATCHES} JSON pointers"
+                    )),
+                }
+            };
+            let mut r#where = Map::new();
+            for (p, want) in map_of("where")? {
+                trigger_pointer(name, "where", &json!(p))?;
+                if want.to_string().chars().count() > MAX_TRIGGER_POINTER {
+                    return Err(format!(
+                        "trigger {name} where {p} must be at most {MAX_TRIGGER_POINTER} \
+                         characters of JSON"
+                    ));
+                }
+                r#where.insert(p, want);
+            }
+            rule.insert("where".into(), Value::Object(r#where));
+            let mut contains = Map::new();
+            for (p, part) in map_of("contains")? {
+                trigger_pointer(name, "contains", &json!(p))?;
+                match part.as_str() {
+                    Some(s)
+                        if !s.is_empty()
+                            && s.chars().count() <= MAX_TRIGGER_POINTER
+                            && !s.chars().any(char::is_control) =>
+                    {
+                        contains.insert(p, json!(s));
+                    }
+                    _ => {
+                        return Err(format!(
+                            "trigger {name} contains {p} must be one line of 1 to \
+                             {MAX_TRIGGER_POINTER} characters"
+                        ));
+                    }
+                }
+            }
+            rule.insert("contains".into(), Value::Object(contains));
+            let pick = match f.get("pick") {
+                None | Some(Value::Null) => vec![],
+                Some(Value::Array(a)) if a.len() <= MAX_TRIGGER_MATCHES => a
+                    .iter()
+                    .map(|p| trigger_pointer(name, "pick", p))
+                    .collect::<Result<Vec<_>, _>>()?,
+                Some(_) => {
+                    return Err(format!(
+                        "trigger {name} pick must be a list of at most {MAX_TRIGGER_MATCHES} \
+                         JSON pointers"
+                    ));
+                }
+            };
+            rule.insert("pick".into(), json!(pick));
+        }
+        out.insert(name.clone(), Value::Object(rule));
+    }
+    Ok(Value::Object(out))
+}
+
 /// A label mode and optional names keyed by the built-in label id.
 fn label_policy(v: &Value) -> Result<Value, String> {
     let o = object(v, &["mode", "names"])?;
@@ -2702,6 +2902,54 @@ impl Effective {
                 })
             })
             .collect()
+    }
+
+    /// `work.triggers`, in name order. A stored rule that no longer parses is left out.
+    pub fn triggers(&self) -> Vec<crate::trigger::Rule> {
+        let v = self.value("work.triggers");
+        let Some(o) = v.as_object() else {
+            return vec![];
+        };
+        let mut rules: Vec<_> = o
+            .iter()
+            .filter_map(|(name, r)| {
+                let str_at = |f: &str| r.get(f).and_then(Value::as_str);
+                let pairs = |f: &str| {
+                    r.get(f)
+                        .and_then(Value::as_object)
+                        .map(|m| m.iter().map(|(p, v)| (p.clone(), v.clone())).collect())
+                        .unwrap_or_default()
+                };
+                Some(crate::trigger::Rule {
+                    name: name.clone(),
+                    on: str_at("on")?.to_string(),
+                    title: str_at("title").unwrap_or_default().to_string(),
+                    body: str_at("body").unwrap_or_default().to_string(),
+                    key: str_at("key").map(str::to_string),
+                    r#where: pairs("where"),
+                    contains: pairs("contains")
+                        .into_iter()
+                        .filter_map(|(p, v): (String, Value)| Some((p, v.as_str()?.to_string())))
+                        .collect(),
+                    pick: r
+                        .get("pick")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|p| p.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    priority: str_at("priority")
+                        .and_then(|p| p.parse().ok())
+                        .filter(|p| *p != crate::domain::Priority::Urgent)
+                        .unwrap_or_default(),
+                    job: str_at("job").map(str::to_string),
+                })
+            })
+            .collect();
+        rules.sort_by(|a, b| a.name.cmp(&b.name));
+        rules
     }
 
     /// `done.auto_ack_days`: `None` when it is 0 (never auto-ack).
@@ -4490,6 +4738,105 @@ mod tests {
     }
 
     #[test]
+    fn triggers_setting_fills_defaults_and_refuses_bad_rules() {
+        let key = "work.triggers";
+        assert_eq!(spec(key).unwrap().default_value(), json!({}));
+        let project = SettingScope::Project(ProjectId::new());
+        let (_, v) = check(
+            project,
+            key,
+            &json!({"bugs": {"on": "webhook", "title": " Bug report ", "key": "/issue/id",
+                             "where": {"/action": "opened"},
+                             "contains": {"/issue/labels": "bug"},
+                             "pick": ["/issue/title"], "priority": "high"},
+                    "red": {"on": "ci_failed"}}),
+        )
+        .unwrap();
+        assert_eq!(
+            v,
+            json!({"bugs": {"on": "webhook", "title": "Bug report", "body": "",
+                            "priority": "high", "key": "/issue/id",
+                            "where": {"/action": "opened"},
+                            "contains": {"/issue/labels": "bug"}, "pick": ["/issue/title"]},
+                   "red": {"on": "ci_failed", "body": "", "priority": "normal"}})
+        );
+        let too_many: Map<String, Value> = (0..=MAX_TRIGGERS)
+            .map(|i| (format!("t{i}"), json!({"on": "ci_failed"})))
+            .collect();
+        for (bad, why) in [
+            (json!([]), "must be an object"),
+            (Value::Object(too_many), "at most 20"),
+            (
+                json!({"T": {"on": "webhook", "title": "t"}}),
+                "not a trigger name",
+            ),
+            (json!({"t": {"title": "t"}}), "on must be one of"),
+            (
+                json!({"t": {"on": "cron", "title": "t"}}),
+                "on must be one of",
+            ),
+            (json!({"t": {"on": "webhook"}}), "title must be one line"),
+            (
+                json!({"t": {"on": "webhook", "title": "t", "priority": "urgent"}}),
+                "priority",
+            ),
+            (
+                json!({"t": {"on": "webhook", "title": "t", "key": "issue/id"}}),
+                "key must be a JSON pointer",
+            ),
+            (
+                json!({"t": {"on": "webhook", "title": "t", "where": {"x": 1}}}),
+                "where must be a JSON pointer",
+            ),
+            (
+                json!({"t": {"on": "webhook", "title": "t", "contains": {"/x": 1}}}),
+                "contains /x must be one line",
+            ),
+            (
+                json!({"t": {"on": "webhook", "title": "t", "pick": "/x"}}),
+                "pick must be a list",
+            ),
+            (
+                json!({"t": {"on": "ci_failed", "key": "/x"}}),
+                "unknown field",
+            ),
+            (
+                json!({"t": {"on": "webhook", "title": "t", "when": "x"}}),
+                "unknown field",
+            ),
+        ] {
+            let err = check(project, key, &bad).unwrap_err().to_string();
+            assert!(err.contains(why), "{bad}: {err}");
+        }
+        let eff = Effective {
+            entries: vec![EffectiveSetting {
+                spec: spec(key).unwrap(),
+                value: v,
+                source: Source::Project,
+                user: None,
+                project: None,
+                workspace: None,
+                repo: None,
+                locked: false,
+                commit: None,
+            }],
+            local_presets: json!({}),
+        };
+        let read = eff.triggers();
+        assert_eq!(
+            read.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            ["bugs", "red"]
+        );
+        let bugs = &read[0];
+        assert_eq!(bugs.key.as_deref(), Some("/issue/id"));
+        assert_eq!(bugs.r#where, vec![("/action".into(), json!("opened"))]);
+        assert_eq!(bugs.contains, vec![("/issue/labels".into(), "bug".into())]);
+        assert_eq!(bugs.pick, vec!["/issue/title".to_string()]);
+        assert_eq!(bugs.priority, crate::domain::Priority::High);
+        assert_eq!(read[1].on, "ci_failed");
+    }
+
+    #[test]
     fn project_pr_label_policy_defaults_to_shadow_and_accepts_names() {
         let project = SettingScope::Project(ProjectId::new());
         let spec = spec("delivery.pr_labels").unwrap();
@@ -5275,7 +5622,7 @@ mod tests {
         let gated = KEYS.iter().filter(|s| s.gated).count();
         let never = KEYS.iter().filter(|s| !s.from_file).count();
         let plain = KEYS.iter().filter(|s| s.from_file && !s.gated).count();
-        assert_eq!((gated, never, plain), (37, 8, 38));
+        assert_eq!((gated, never, plain), (37, 8, 39));
         assert!(KEYS.iter().all(|s| s.from_file || !s.gated));
         for key in [
             "delivery.auto_merge_paused",

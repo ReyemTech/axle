@@ -1221,10 +1221,25 @@ impl TaskService {
         new: NewTask,
         source_ref: ExternalRefDraft,
     ) -> Result<Task, TaskError> {
-        Ok(self
-            .insert(Caller::Human, new, None, None, Some(source_ref))
-            .await?
-            .task())
+        Ok(self.create_from_source_checked(new, source_ref).await?.0)
+    }
+
+    /// `create_from_source`, also saying whether this call wrote the task (`false`: the ref
+    /// was already there, and the task is the one it names).
+    pub async fn create_from_source_checked(
+        &self,
+        new: NewTask,
+        source_ref: ExternalRefDraft,
+    ) -> Result<(Task, bool), TaskError> {
+        Ok(
+            match self
+                .insert(Caller::Human, new, None, None, Some(source_ref))
+                .await?
+            {
+                Inserted::New(c) => (c.task, true),
+                Inserted::Existing(task) => (task, false),
+            },
+        )
     }
 
     /// `create`, also saying where the task went. A subtask asked for under a running task X

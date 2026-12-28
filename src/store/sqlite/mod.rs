@@ -425,6 +425,14 @@ impl Store for SqliteStore {
     ) -> StoreResult<Option<super::ExternalRef>> {
         SqliteStore::latest_external_ref(self, s, h).await
     }
+    async fn count_external_refs_since(
+        &self,
+        s: &str,
+        p: crate::domain::ProjectId,
+        since: time::OffsetDateTime,
+    ) -> StoreResult<u32> {
+        SqliteStore::count_external_refs_since(self, s, p, since).await
+    }
     async fn list_external_refs_for_task(
         &self,
         task: crate::domain::TaskId,

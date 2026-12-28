@@ -1399,3 +1399,79 @@ store_matrix!(
         assert_eq!(payload["reason"], "not a supported request");
     }
 );
+
+store_matrix!(
+    racing_trigger_refs_create_one_task_and_count_by_project_and_hour,
+    |store: Arc<dyn Store>| async move {
+        let project = store
+            .upsert_project("example/trigger", "Trigger", NOW)
+            .await
+            .unwrap();
+        let tasks = Arc::new(TaskService::new(
+            store.clone(),
+            Arc::new(TestClock::new(NOW)),
+            Duration::minutes(15),
+            Duration::hours(2),
+            Duration::seconds(90),
+        ));
+        let draft = |at: OffsetDateTime| ExternalRefDraft {
+            source: "trigger".into(),
+            host: format!("{}/bugs/00112233aabbccdd", project.id),
+            external_id: "0".into(),
+            canonical_url: String::new(),
+            metadata_json: "{}".into(),
+            created_at: at,
+            standing_job_id: None,
+        };
+        let new = |title: &str| NewTask {
+            project_id: project.id,
+            title: title.into(),
+            requires_plan: Some(true),
+            ..NewTask::default()
+        };
+        // Two events for the same key race to open its first task: one writes it, the
+        // other gets that task back.
+        let (a, b) = tokio::join!(
+            tasks.create_from_source_checked(new("a"), draft(NOW)),
+            tasks.create_from_source_checked(new("b"), draft(NOW)),
+        );
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!(a.0.id, b.0.id);
+        assert_eq!([a.1, b.1].iter().filter(|c| **c).count(), 1);
+        let hour_ago = NOW - Duration::hours(1);
+        assert_eq!(
+            store
+                .count_external_refs_since("trigger", project.id, hour_ago)
+                .await
+                .unwrap(),
+            1
+        );
+        // An older ref, another source or another project is not counted.
+        let mut old = draft(NOW - Duration::minutes(61));
+        old.external_id = "1".into();
+        tasks
+            .create_from_source_checked(new("old"), old)
+            .await
+            .unwrap();
+        let mut other = draft(NOW);
+        other.source = "schedule".into();
+        tasks
+            .create_from_source_checked(new("other"), other)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .count_external_refs_since("trigger", project.id, hour_ago)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .count_external_refs_since("trigger", ProjectId::new(), hour_ago)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+);

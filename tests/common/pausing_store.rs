@@ -405,6 +405,18 @@ impl Store for PausingStore {
         self.inner.latest_external_ref(source, host).await
     }
 
+    async fn count_external_refs_since(
+        &self,
+        source: &str,
+        project: ProjectId,
+        since: OffsetDateTime,
+    ) -> StoreResult<u32> {
+        self.before("count_external_refs_since").await;
+        self.inner
+            .count_external_refs_since(source, project, since)
+            .await
+    }
+
     async fn list_external_refs_for_task(
         &self,
         task: axle::domain::TaskId,

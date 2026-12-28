@@ -56,5 +56,6 @@ pub mod task_sources;
 pub mod tasks;
 pub mod throttle;
 pub mod timeline;
+pub mod triggers;
 pub mod usage;
 pub mod wake;
