@@ -227,6 +227,10 @@ fn project_issue(url: &str) -> Option<(String, String, i64)> {
 #[derive(Deserialize)]
 struct Checked {
     head_sha: String,
+    /// A suite's branch (null for a fork's or a tag's).
+    head_branch: Option<String>,
+    /// A run's suite, which names its branch.
+    check_suite: Option<SuiteBranch>,
     #[serde(default)]
     pull_requests: Vec<Numbered>,
     /// A check run's own fields (a suite has no name).
@@ -236,6 +240,11 @@ struct Checked {
     details_url: Option<String>,
     html_url: Option<String>,
     app: Option<App>,
+}
+
+#[derive(Deserialize)]
+struct SuiteBranch {
+    head_branch: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -529,7 +538,19 @@ pub fn parse(event: &str, bytes: &[u8], host: &str) -> Result<WebhookDelivery, W
                 body::<CheckRun>(bytes)?.check_run
             };
             facts.extend(c.fact(event == "check_run").map(Fact::Check));
+            let branch = c
+                .head_branch
+                .clone()
+                .or_else(|| c.check_suite.as_ref().and_then(|s| s.head_branch.clone()));
+            let default = env
+                .repository
+                .as_ref()
+                .and_then(|r| r.default_branch.as_deref());
+            let finished = c.status.as_deref() == Some("completed");
             let mut hints = vec![WebhookHint::Head(c.head_sha)];
+            if let Some(branch) = branch.filter(|b| finished && Some(b.as_str()) == default) {
+                hints.push(WebhookHint::DefaultBranchChecks(branch));
+            }
             hints.extend(
                 c.pull_requests
                     .into_iter()
@@ -881,6 +902,36 @@ mod tests {
             hints("check_suite", suite),
             vec![WebhookHint::Head("def".into())]
         );
+    }
+
+    #[test]
+    fn a_finished_check_on_the_default_branch_hints_its_branch() {
+        let repo = json!({ "full_name": "Acme/Web", "default_branch": "main" });
+        let suite = json!({ "check_suite": { "head_sha": "def", "head_branch": "main",
+                                             "status": "completed" },
+                            "repository": repo });
+        assert_eq!(
+            hints("check_suite", suite),
+            vec![
+                WebhookHint::Head("def".into()),
+                WebhookHint::DefaultBranchChecks("main".into())
+            ]
+        );
+        let run = json!({ "check_run": { "head_sha": "abc", "name": "ci", "status": "completed",
+                                         "conclusion": "failure",
+                                         "check_suite": { "head_branch": "main" } },
+                          "repository": repo });
+        assert!(hints("check_run", run).contains(&WebhookHint::DefaultBranchChecks("main".into())));
+        // Still running, or on another branch: no hint.
+        for (branch, status) in [("main", "in_progress"), ("feature", "completed")] {
+            let suite = json!({ "check_suite": { "head_sha": "def", "head_branch": branch,
+                                                 "status": status },
+                                "repository": repo });
+            assert_eq!(
+                hints("check_suite", suite),
+                vec![WebhookHint::Head("def".into())]
+            );
+        }
     }
 
     #[test]

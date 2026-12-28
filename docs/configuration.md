@@ -165,8 +165,9 @@ digits, `-` and `_`) to `{"on", "title", "body", "key", "where", "contains", "pi
 ```
 
 `on: webhook` rules match events POSTed to the project's signed
-[task hook](delivery.md#task-hook); `ci_failed` and `security_alert` are accepted but do
-nothing yet. `title` is required for a webhook rule; `body` is optional. `key`, `where`,
+[task hook](delivery.md#task-hook); `ci_failed` rules watch the project repository's
+default branch ([red default branch](delivery.md#red-default-branch)); `security_alert` is
+accepted but does nothing yet. `title` is required for a webhook rule; `body` is optional. `key`, `where`,
 `contains` and `pick` take JSON pointers ([RFC 6901](https://www.rfc-editor.org/rfc/rfc6901),
 `/issue/id`), and only webhook rules have them: `where` maps a pointer to the JSON value the
 event must hold there (`7` is not `"7"`), `contains` to a substring the value there must
@@ -182,6 +183,19 @@ Events with the same key are one thing: while the key's latest task is open, a l
 a post on that task (framed the same way), not a new task; once it is done or cancelled, the
 next event opens a new one. Without a `key`, the event's delivery id is the key, so each
 event is a task of its own. A project's triggers create at most 10 tasks an hour.
+
+A `ci_failed` rule takes only `title`, `body`, `priority` and `job`:
+
+```json
+{"main-red": {"on": "ci_failed", "title": "main is red", "body": "Fix the build first."}}
+```
+
+When a check run or the commit status fails on the current head of the project repository's
+default branch, it opens one plan-first task (source `github-event`; without a `title`,
+`<branch> is red in <repo>`), whose body names the commit and, framed as untrusted data, the
+failing checks. While that task is open, further failures add nothing. Once every check on
+the head passes, an unclaimed task is cancelled with a note naming the green commit, and a
+claimed one gets that note once. The next red opens a new task that names the previous one.
 
 **Plans are written on the best model.** `work.planning_model` maps a harness to the model
 its agents write a [plan-gated](concepts.md#the-plan-gate) task's plan on, in a subagent,

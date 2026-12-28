@@ -45,6 +45,8 @@ mod github_admin;
 mod github_app;
 #[path = "../github_client.rs"]
 mod github_client;
+#[path = "../github_event_rules.rs"]
+mod github_event_rules;
 #[path = "../github_rebuild.rs"]
 mod github_rebuild;
 #[path = "../github_resolver.rs"]

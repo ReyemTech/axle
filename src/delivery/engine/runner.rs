@@ -72,6 +72,8 @@ pub struct Engine {
     runtime: EngineRuntime,
     bus: crate::events::EventBus,
     task_source: crate::delivery::github::task_sources::GithubTaskSource,
+    /// `work.triggers`' `ci_failed` rules; the reconcile pass is their catch-up.
+    event_rules: crate::delivery::github::event_rules::GithubEventRules,
 }
 
 impl Engine {
@@ -120,6 +122,13 @@ impl Engine {
             )),
             state.clock.clone(),
             host.clone(),
+        );
+        let event_rules = crate::delivery::github::event_rules::GithubEventRules::new(
+            state.store.clone(),
+            writer.clone(),
+            state.tasks.clone(),
+            state.messages.clone(),
+            state.clock.clone(),
         );
         // Remote registry facts and actions share one signed, guarded, rate-limited client.
         let remote = Arc::new(crate::service::registry::remote::Remote::new(
@@ -217,6 +226,7 @@ impl Engine {
             runtime: state.engine.clone(),
             bus: state.bus.clone(),
             task_source,
+            event_rules,
         })
     }
 
@@ -318,6 +328,10 @@ impl Engine {
             if let Err(e) = self.task_source.reconcile().await {
                 errored = true;
                 (self.log)(format!("engine: reconcile task sources: {e}"));
+            }
+            if let Err(e) = self.event_rules.reconcile().await {
+                errored = true;
+                (self.log)(format!("engine: reconcile ci_failed rules: {e}"));
             }
             // Stored, so a replica that does not run the engine (a web pod) can tell it runs.
             let pass = crate::store::EnginePass {
