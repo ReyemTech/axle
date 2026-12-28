@@ -9,6 +9,8 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::domain::{Message, Project, Task, TaskEvent};
+use crate::service::chat::{DirectChatsPage, Direction};
+use crate::store::DirectChatMessage;
 
 pub(super) fn ts(t: OffsetDateTime) -> String {
     t.format(&Rfc3339).unwrap_or_default()
@@ -232,6 +234,18 @@ pub struct InboxQuery {
     pub limit: Option<u32>,
 }
 
+/// `GET /v1/operator/chats`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct ChatsQuery {
+    /// Agent UUID. Omit to include every direct conversation in the authenticated scope.
+    pub agent: Option<String>,
+    /// Exclusive message UUID cursor from `next`. A malformed or ineligible cursor,
+    /// including one outside the authenticated scope or agent filter, gives an empty page.
+    pub before: Option<String>,
+    /// Maximum number of messages. Defaults to 50, clamped to 1–100.
+    pub limit: Option<u32>,
+}
+
 /// `GET /v1/operator/settings` and `/autonomy`.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct ProjectQuery {
@@ -417,6 +431,66 @@ pub struct TaskDetail {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct Inbox {
     pub messages: Vec<MessageView>,
+}
+
+/// The agent taking part in a direct conversation.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ChatAgent {
+    pub id: String,
+    pub project_id: Option<String>,
+    pub host: String,
+    pub harness: String,
+}
+
+/// An ordinary message exchanged directly between the scope's human and an agent.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ChatMessage {
+    pub id: String,
+    pub agent: ChatAgent,
+    pub direction: Direction,
+    pub subject: Option<String>,
+    pub body: String,
+    pub created_at: String,
+}
+
+impl From<DirectChatMessage> for ChatMessage {
+    fn from(m: DirectChatMessage) -> Self {
+        Self {
+            id: m.id.to_string(),
+            agent: ChatAgent {
+                id: m.agent_id.to_string(),
+                project_id: m.project_id.map(|p| p.to_string()),
+                host: m.host,
+                harness: m.harness,
+            },
+            direction: if m.from_agent {
+                Direction::FromAgent
+            } else {
+                Direction::ToAgent
+            },
+            subject: m.subject,
+            body: m.body,
+            created_at: ts(m.created_at),
+        }
+    }
+}
+
+/// Read-only history for the authenticated scope's human, across agent sessions.
+#[derive(Debug, Default, Serialize, JsonSchema)]
+pub struct Chats {
+    /// Direct messages, newest first.
+    pub messages: Vec<ChatMessage>,
+    /// Use as `before` with the same agent filter. Null when no older messages remain.
+    pub next: Option<String>,
+}
+
+impl From<DirectChatsPage> for Chats {
+    fn from(page: DirectChatsPage) -> Self {
+        Self {
+            messages: page.messages.into_iter().map(ChatMessage::from).collect(),
+            next: page.next.map(|id| id.to_string()),
+        }
+    }
 }
 
 /// A Needs you card: something waiting on you.

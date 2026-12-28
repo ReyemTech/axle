@@ -62,6 +62,20 @@ pub struct ConversationItem {
     pub acked: bool,
 }
 
+/// A direct chat message and the identity of its agent, with no delivery or session data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectChatMessage {
+    pub id: MessageId,
+    pub agent_id: AgentId,
+    pub project_id: Option<ProjectId>,
+    pub host: String,
+    pub harness: String,
+    pub from_agent: bool,
+    pub subject: Option<String>,
+    pub body: String,
+    pub created_at: OffsetDateTime,
+}
+
 /// `Store::human_unread_counts`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HumanUnread {

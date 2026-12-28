@@ -22,7 +22,7 @@ Each route takes a least role. A token below it gets 403 `{"error":"insufficient
 | Role | May |
 |---|---|
 | `teammate` | Read: who it is, projects, tasks, a task with its plan, history and thread, Needs you, your inbox, settings, autonomy, usage, stats, whether wake-ups are paused. |
-| `device` | Everything a teammate may, and act as you: create tasks, post, approve plans and ask for changes, approve, decline and answer work requests, start, plan, park, reprioritise, cancel and ack tasks, send and archive mail, snooze and restore Needs you cards, pause wake-ups, write and reset settings, turn a project's autonomy off or wake its waiting tasks. |
+| `device` | Everything a teammate may, plus read direct agent chats and act as you: create tasks, post, approve plans and ask for changes, approve, decline and answer work requests, start, plan, park, reprioritise, cancel and ack tasks, send and archive mail, snooze and restore Needs you cards, pause wake-ups, write and reset settings, turn a project's autonomy off or wake its waiting tasks. |
 | `owner` | Everything a device may, and list and revoke paired devices, rename and hide projects. |
 
 What a stolen device token can and cannot do is in
@@ -70,6 +70,7 @@ RFC 3339.
 | `GET /v1/operator/stats` | `teammate` | | `Stats`: tasks by status, unread mail |
 | `GET /v1/operator/wake-pause` | `teammate` | | `WakePauseState` (`paused`): whether wake-ups are paused, for every project in the scope |
 | `GET /v1/operator/events` | `teammate` | header `Last-Event-ID` | `text/event-stream` of `PublicEvent`; see [Events](#events) |
+| `GET /v1/operator/chats` | `device` | query `agent`, `before`, `limit` | `Chats`: direct human–agent messages with a `next` cursor |
 | `POST /v1/operator/tasks` | `device` | `CreateTask` | `TaskView` |
 | `POST /v1/operator/tasks/{id}/post` | `device` | `Post` | `MessageView` |
 | `POST /v1/operator/tasks/{id}/plan/approve` | `device` | `PlanApprove` (`plan`, `option`, `note`) | `TaskView` |
@@ -98,6 +99,27 @@ RFC 3339.
 | `POST /v1/operator/projects/{id}/hidden` | `owner` | `Hidden` (`hidden`) | `ProjectView` |
 
 A route without a body takes none (an empty body, or `{}`).
+
+## Direct chats
+
+`GET /v1/operator/chats` is read-only and requires a device or owner operator token.
+Each Axle scope has one human identity, so its paired devices see the same direct history
+across agent sessions. It includes ordinary messages addressed from the human to an agent
+or from an agent to the human. Project mail, agent-to-agent mail, session-addressed mail,
+task threads, plans, and system messages are excluded. Reading does not change delivery,
+read, or archive state.
+
+The response is `{messages, next}`, with messages newest first. Each message has
+`id`, `agent` (`id`, `project_id`, `host`, `harness`), `direction` (`to_agent` or
+`from_agent`), `subject`, `body`, and `created_at`. The subject and the agent's project
+ID can be null.
+
+- `agent` selects one agent by UUID. Omit it to include all direct conversations in the
+  authenticated scope.
+- `limit` defaults to 50 and is clamped to 1–100.
+- `before` takes the previous page's `next` and excludes that message from the new page.
+  Keep the same scope and agent filter when paging. A malformed, unknown, or ineligible
+  cursor returns an empty page. `next` is null when no older messages remain.
 
 ## Example
 
