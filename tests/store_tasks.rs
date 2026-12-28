@@ -4413,7 +4413,7 @@ store_matrix!(
             Some("Which release should I prepare?")
         );
         assert_eq!(first.options, ["Stable", "Preview"]);
-        assert_eq!(first.question_revision, 1);
+        assert!(first.question_revision > 0);
         assert_eq!(first.question_since, Some(env.clock.now()));
 
         env.svc
@@ -4496,6 +4496,33 @@ store_matrix!(human_question_answer_resumes_owner_once, |store: Arc<
     assert!(matches!(
         env.svc
             .answer_human_question(task.id, revision, "Preview", None)
+            .await,
+        Err(TaskError::RequestChanged)
+    ));
+
+    env.svc
+        .block_with(
+            &a,
+            task.id,
+            BlockInput {
+                reason: Some("Need another decision".into()),
+                waiting_on: Some(WaitingOn::Human),
+                ask: Some("Ship the follow-up?".into()),
+                options: Some(vec!["Yes".into(), "No".into()]),
+                ..BlockInput::default()
+            },
+        )
+        .await
+        .unwrap();
+    let next_revision = task_of(&env, task.id)
+        .await
+        .block
+        .unwrap()
+        .question_revision;
+    assert!(next_revision > revision);
+    assert!(matches!(
+        env.svc
+            .answer_human_question(task.id, revision, "Yes", None)
             .await,
         Err(TaskError::RequestChanged)
     ));

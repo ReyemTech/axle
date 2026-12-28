@@ -2997,12 +2997,7 @@ impl TaskService {
                         until,
                         ask: ask.clone(),
                         options: options.clone(),
-                        question_revision: ask.as_ref().map(|_| {
-                            current
-                                .block
-                                .as_ref()
-                                .map_or(1, |block| block.question_revision.saturating_add(1))
-                        }),
+                        question_revision: ask.as_ref().map(|_| current.version.saturating_add(1)),
                         question_since: ask.as_ref().map(|_| self.clock.now()),
                         record_previous: updating,
                     }),
