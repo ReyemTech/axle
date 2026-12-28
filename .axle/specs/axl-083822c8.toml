@@ -3,7 +3,6 @@
 [[spec]]
 name = "full-runs-use-eight-shards"
 run = "bash scripts/ci/affected-tests.test.sh"
-expect = "fail"
 
 [[spec]]
 name = "sqlite-stores-from-template-isolated"

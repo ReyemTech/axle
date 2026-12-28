@@ -15,13 +15,13 @@
 #                       for the passed-test manifest
 #   pg=true|false       run the Postgres variants of the tests (`name::postgres`,
 #                       `<unit>::postgres::name`, the `pg_*` units)
-#   shards=<json>       the test shard matrix: [], [1], [1,2] or [1,2,3,4]
+#   shards=<json>       the test shard matrix: [], [1], [1,2] or [1,2,3,4,5,6,7,8]
 #   helm=true|false     run the Helm chart job
 #   docker=true|false   run the Docker smoke test
 #   site=true|false     build the docs site (site/, from docs/)
 #
 # `--all` (merge queue, nightly, the `ci:full` label) turns everything on and ignores stdin:
-# every binary, the Postgres variants, the slow timing tests and four shards.
+# every binary, the Postgres variants, the slow timing tests and eight shards.
 #
 # The map below selects test units, the files `tests/<unit>.rs` and directories
 # `tests/<unit>/` (scripts/ci/test-units.sh). Each unit is a module of an area test binary,
@@ -319,7 +319,7 @@ if [[ $all == true && -z $only ]]; then
   echo "tests=all"
   echo "units=all"
   echo "pg=$pg"
-  echo "shards=[1,2,3,4]"
+  echo "shards=[1,2,3,4,5,6,7,8]"
   echo "helm=true"
   echo "docker=true"
   echo "site=true"
@@ -378,7 +378,7 @@ if [[ $code == true ]]; then
   elif ((size < TWO_SHARDS_UNDER)); then
     shards="[1,2]"
   else
-    shards="[1,2,3,4]"
+    shards="[1,2,3,4,5,6,7,8]"
   fi
 fi
 

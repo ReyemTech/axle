@@ -45,8 +45,8 @@ SLOW='(binary(=server) & test(=leader_lease::postgres::two_replicas_share_the_re
 NOPG="(test(/::postgres\$/)) | (kind(test) & test(/^[^:]+::postgres::/)) | (test(/^pg_[^:]*::/)) | $SLOW"
 UNIT='kind(lib) | kind(bin)'
 # A pull request that falls back to everything, without and with the Postgres variants.
-ALL=(code=true "filter=all() - ($NOPG)" tests=all units=all pg=false 'shards=[1,2,3,4]' helm=true docker=true site=true)
-ALL_PG=(code=true "filter=all() - ($SLOW)" tests=all units=all pg=true 'shards=[1,2,3,4]' helm=true docker=true site=true)
+ALL=(code=true "filter=all() - ($NOPG)" tests=all units=all pg=false 'shards=[1,2,3,4,5,6,7,8]' helm=true docker=true site=true)
+ALL_PG=(code=true "filter=all() - ($SLOW)" tests=all units=all pg=true 'shards=[1,2,3,4,5,6,7,8]' helm=true docker=true site=true)
 NONE=(code=false filter= tests= units= pg=false 'shards=[]' helm=false docker=false site=false)
 
 # Docs only: nothing runs, and ci-ok still passes.
@@ -90,13 +90,13 @@ check "store postgres area" pg=true \
 check "store area without its own tests" pg=false \
   "filter=($UNIT | (binary(=store) & test(/^store_[^:]*::/)) | (binary(=store_ship) & test(/^store_[^:]*::/)) | (binary(=store_work) & test(/^store_[^:]*::/)) | (binary(=store) & test(/^store_scope::/)) | (binary(=store) & test(/^pg_rls::/)) | (binary(=store) & test(/^sqlite_scope_lint::/)) | (binary(=store) & test(/^query_count::/))) - ($NOPG)" -- \
   src/store/sqlite/wake_queue.rs
-check "migrations" code=true pg=false 'shards=[1,2,3,4]' \
+check "migrations" code=true pg=false 'shards=[1,2,3,4,5,6,7,8]' \
   "filter=($UNIT | (binary(=store) & test(/^store_[^:]*::/)) | (binary(=store_ship) & test(/^store_[^:]*::/)) | (binary(=store_work) & test(/^store_[^:]*::/)) | (binary(=store) & test(/^migrations::/)) | (binary(=store) & test(/^pg_[^:]*::/)) | (binary(=store) & test(/^sqlite_scope_lint::/)) | (binary(=store) & test(/^query_count::/))) - ($NOPG)" -- \
   migrations/sqlite/202612020000_x.sql
 check "postgres migration" pg=true -- migrations/postgres/202612020000_x.sql
 check "wake service" "filter=($UNIT | (binary(=wake) & test(/^wake_[^:]*::/)) | (binary(=wake) & test(/^autonomy_[^:]*::/)) | (binary(=client) & test(/^hook[^:]*::/))) - ($NOPG)" -- \
   src/service/wake/router.rs
-check "delivery" 'shards=[1,2,3,4]' \
+check "delivery" 'shards=[1,2,3,4,5,6,7,8]' \
   "filter=($UNIT | (binary(=delivery) & test(/^engine_[^:]*::/)) | (binary(=engine) & test(/^engine_[^:]*::/)) | (binary(=delivery) & test(/^delivery_[^:]*::/)) | (binary(=server) & test(/^http_delivery::/)) | binary(=ui)) - ($NOPG)" -- \
   src/delivery/merge.rs
 check "bridge" "filter=($UNIT | (binary(=client) & test(/^bridge[^:]*::/)) | (binary(=client) & test(/^adapter[^:]*::/)) | (binary(=client) & test(/^driver_[^:]*::/))) - ($NOPG)" -- \
@@ -181,7 +181,7 @@ check "unmapped first, mapped after" "${ALL[@]}" -- src/cli/mod.rs src/service/t
 
 # --all ignores stdin and runs everything, Postgres and the slow tests included.
 got=$(echo docs/x.md | bash "$script" --all | paste -sd ';' -)
-want_all='code=true;filter=all();tests=all;units=all;pg=true;shards=[1,2,3,4];helm=true;docker=true;site=true'
+want_all='code=true;filter=all();tests=all;units=all;pg=true;shards=[1,2,3,4,5,6,7,8];helm=true;docker=true;site=true'
 if [[ $got == "$want_all" ]]; then
   echo "ok   --all"
 else
