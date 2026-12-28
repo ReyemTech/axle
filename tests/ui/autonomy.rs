@@ -581,7 +581,22 @@ async fn stopped(app: &App) -> (Resolved, Task) {
 #[tokio::test]
 async fn no_progress_card_replaces_blocked_card() {
     let app = app().await;
-    let (_a, task) = stopped(&app).await;
+    let (a, task) = stopped(&app).await;
+    app.state
+        .tasks
+        .block_with(
+            &a,
+            task.id,
+            BlockInput {
+                reason: Some("Waiting for a decision".into()),
+                waiting_on: Some(WaitingOn::Human),
+                ask: Some("Which channel should I prepare?".into()),
+                options: Some(vec!["Stable".into(), "Preview".into()]),
+                ..BlockInput::default()
+            },
+        )
+        .await
+        .unwrap();
     // (The pass took hours: sign in afterwards.)
     let cookie = app.login().await;
     let t = app.state.store.get_task(task.id).await.unwrap().unwrap();
@@ -613,6 +628,8 @@ async fn no_progress_card_replaces_blocked_card() {
         ),
         "{text}"
     );
+    assert!(text.contains("Which channel should I prepare?"), "{text}");
+    assert!(text.contains("Answer and resume the agent"), "{text}");
     // Its actions: reply in the thread, release, turn autonomy off.
     let actions: Vec<String> = board
         .html()
@@ -622,6 +639,10 @@ async fn no_progress_card_replaces_blocked_card() {
     let project = task.project_id;
     assert!(
         actions.contains(&format!("/ui/tasks/{}/post", task.id)),
+        "{actions:?}"
+    );
+    assert!(
+        actions.contains(&format!("/ui/tasks/{}/answer", task.id)),
         "{actions:?}"
     );
     assert!(
