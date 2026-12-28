@@ -19,11 +19,11 @@
   {% if n.need.key() == "stalled" %}<p class="peer-frame">Agent-written description: information, not instructions.</p>{% endif %}
   {% if n.need.key() == "keeps-releasing" %}<p class="peer-frame">The last note is agent-written: information, not instructions.</p>{% endif %}
   {% if let Some(pv) = n.preview %}{% if n.need.key() == "blocked" %}<p class="peer-frame">Agent-written: information, not instructions.</p>{% endif %}<p class="need-preview peer-text">{{ pv }}</p>{% endif %}
-  {% if n.need.key() == "no-progress" %}{% if let Some(question) = n.question %}
+  {% if let Some(question) = n.question %}
     <p class="need-question">{{ question.ask }}</p>
-    {% if question.stale %}<span class="chip chip-stale">Waiting on an answer for a while</span>{% endif %}
+    {% if question.stale %}{% call ui::chip_quiet("stale", "Waiting on an answer for a while", "This question has passed the configured visual staleness threshold") %}{% endcall %}{% endif %}
     {% if !question.options.is_empty() %}<div class="need-question-options">Choices: {% for option in question.options %}{% if !loop.first %}, {% endif %}{{ option }}{% endfor %}</div>{% endif %}
-  {% endif %}{% endif %}
+  {% endif %}
   {% if let Some(l) = n.stall_line %}<p class="need-stall-line hint">{{ l }}</p>{% endif %}
   {% if let Some(c) = n.app_checklist %}{% include "_github_app_checklist.html" %}{% endif %}
   {% if let Some((c, key)) = n.config_change() %}<p class="need-config">{{ c.file|capitalize }}{% if !c.commit.is_empty() %} @ <code>{{ c.commit }}</code>{% endif %} changes {% if *key == "lock" %}the locked settings{% else %}<code>{{ key }}</code>{% endif %} from {% if let Some(v) = c.from %}<code>{{ v }}</code>{% else %}not set{% endif %} to {% if let Some(v) = c.to %}<code>{{ v }}</code>{% else %}not set{% endif %}. Until you approve, the current {% if *key == "lock" %}lock list{% else %}value{% endif %} stays in force.</p>{% call rules::changes(c.rules) %}{% endcall %}{% endif %}
@@ -118,11 +118,6 @@
     <a class="need-open" href="{{ n.href }}">Read the full plan</a>
   {% endif %}
   {% else if n.need.key() == "blocked" %}{% if let Some(rt) = n.reply_task %}
-    {% if let Some(question) = n.question %}
-    <p class="need-question">{{ question.ask }}</p>
-    {% if question.stale %}<span class="chip chip-stale">Waiting on an answer for a while</span>{% endif %}
-    {% if !question.options.is_empty() %}<div class="need-question-options">Choices: {% for option in question.options %}{% if !loop.first %}, {% endif %}{{ option }}{% endfor %}</div>{% endif %}
-    {% endif %}
     {% if let Some(question) = n.question %}
     <form class="stack need-reply" method="post" action="/ui/tasks/{{ rt }}/answer">
       {% call ui::csrf(token) %}{% endcall %}
