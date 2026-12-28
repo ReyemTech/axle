@@ -206,7 +206,8 @@ elif [[ $all == false ]]; then
       # eval_harness runs the runner, which also sources the harness checks' lib.sh.
       tests/eval/* | tests/harness/lib.sh) rust eval_harness ;;
       # Nightly harness checks (harness-compat.yml): no Rust; the `changes` job shellchecks them.
-      tests/harness/*) ;;
+      # The nightly eval's workflow only runs run.sh, which eval_harness tests.
+      tests/harness/* | .github/workflows/eval-nightly.yml) ;;
       # The area binaries' roots decide what runs where.
       tests/areas/*) all=true ;;
       # A test file is its own unit; a directory with a `main.rs` (`tests/ui/`,

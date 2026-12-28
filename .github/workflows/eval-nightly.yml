@@ -1,0 +1,123 @@
+name: eval-nightly
+
+# The agent eval (tests/eval/, CONTRIBUTING.md "Agent eval"): real Claude Code and Codex runs
+# against every scenario, graded by tests/eval/grade.sh. It spends money, so it never runs on
+# a pull request: by hand from the Actions tab, or nightly once the repository variable
+# AXL_EVAL_NIGHTLY is `true`. Secrets, by name only: ANTHROPIC_API_KEY (Claude Code) and
+# CODEX_API_KEY (an OpenAI API key, for Codex). A leg without its secret fails as
+# infrastructure (exit 2). A run that broke a rule is a warning, not a red run; the report is
+# in the job summary and the `eval-<harness>` artifact.
+on:
+  schedule:
+    - cron: "43 4 * * *"
+  workflow_dispatch:
+    inputs:
+      scenario:
+        description: Scenarios (comma-separated names; `all` is every one not held out; empty is every one)
+        default: ""
+      runs:
+        description: Runs per scenario
+        default: "3"
+      max_usd:
+        description: Spend cap per harness, in USD (AXL_EVAL_MAX_USD)
+        default: "5"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    if: ${{ github.event_name == 'workflow_dispatch' || vars.AXL_EVAL_NIGHTLY == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # The same plain `cargo build` of the binary as harness-compat.
+          shared-key: harness-compat
+          save-if: false
+      - run: cargo build --locked --bin axl
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: axl
+          path: target/debug/axl
+          retention-days: 1
+
+  eval:
+    needs: build
+    name: eval (${{ matrix.harness }})
+    runs-on: ubuntu-latest
+    # Up to 11 scenarios x 3 runs x 10 minutes, though most runs take one or two.
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        harness: [claude-code, codex]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: axl
+          path: ${{ runner.temp }}/axl
+      - name: Install ${{ matrix.harness }}
+        env:
+          HARNESS: ${{ matrix.harness }}
+        run: |
+          case $HARNESS in
+            claude-code) npm install -g @anthropic-ai/claude-code@latest ;;
+            codex) npm install -g @openai/codex@latest ;;
+          esac
+      - name: Run the eval
+        env:
+          HARNESS: ${{ matrix.harness }}
+          SCENARIO: ${{ inputs.scenario }}
+          RUNS: ${{ inputs.runs || '3' }}
+          AXL_EVAL_MAX_USD: ${{ inputs.max_usd || '5' }}
+          AXL_EVAL_REAL: "1"
+          AXL_BIN: ${{ runner.temp }}/axl/axl
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CODEX_API_KEY: ${{ secrets.CODEX_API_KEY }}
+        # 0 every run passed, 1 a run broke a rule (a warning), 2 the eval could not run.
+        run: |
+          chmod +x "$AXL_BIN"
+          # Every scenario, held out ones too: the report totals them apart.
+          if [[ -z $SCENARIO ]]; then
+            SCENARIO=$(find tests/eval/scenarios -name '*.json' -exec basename {} .json \; | sort | paste -sd, -)
+          fi
+          rc=0
+          bash tests/eval/run.sh --harness "$HARNESS" --scenario "$SCENARIO" --runs "$RUNS" \
+            --out out/eval || rc=$?
+          if ((rc == 1)); then
+            echo "::warning title=eval $HARNESS::A run broke an Axle rule; see the report"
+          fi
+          {
+            echo "### $HARNESS"
+            cat out/eval/report.md 2>/dev/null || echo "No report: the eval could not start."
+          } >>"$GITHUB_STEP_SUMMARY"
+          exit $((rc == 1 ? 0 : rc))
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: ${{ !cancelled() }}
+        with:
+          name: eval-${{ matrix.harness }}
+          path: |
+            out/eval/report.json
+            out/eval/report.md
+          retention-days: 30
+          if-no-files-found: ignore
