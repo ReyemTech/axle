@@ -403,7 +403,7 @@ through the project's `work.triggers`, so it is checked like the delivery webhoo
   `401`.
 - **Replay.** Besides the 300 s window, the `X-Axl-Delivery` id is claimed once per project
   (kept for good) before anything is created; a seen id, or one another request is applying
-  right now, is `409`. An event that fails (`500`) keeps its claim for 2 minutes, after which
+  right now, is `409`. An event that fails (`500`) or hits the hourly cap (`429`) keeps its claim for 2 minutes, after which
   a retry with the same id is applied.
 - **Limits.** Bodies over 64 KB are `413`; each hook takes 60 requests a minute on a bucket
   of its own (`429`); a project's triggers create at most 10 tasks an hour (`429`, nothing

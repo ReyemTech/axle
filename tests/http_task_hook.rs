@@ -327,10 +327,14 @@ async fn the_hourly_cap_creates_nothing_past_ten() {
     // Folding into an open task is still allowed.
     let (status, _) = a.post("d11", &opened(3, "x")).await;
     assert_eq!(status, StatusCode::OK);
-    // An hour later there is room again.
+    // An hour later there is room again, and the capped delivery can be retried.
     a.clock.advance(time::Duration::minutes(61));
-    let (status, _) = a.post("d12", &opened(10, "x")).await;
-    assert_eq!(status, StatusCode::ACCEPTED);
+    let (status, v) = a.post("d10", &opened(10, "x")).await;
+    assert_eq!(
+        (status, v["outcome"].as_str()),
+        (StatusCode::ACCEPTED, Some("created")),
+        "{v}"
+    );
 }
 
 #[tokio::test]

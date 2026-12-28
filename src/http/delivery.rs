@@ -297,13 +297,16 @@ async fn task_webhook_inner(
         .webhook(&project, delivery_id, &event)
         .await
         .map_err(|e| internal(&e))?;
-    // Finished only once the event is applied: a failed one keeps a `processing` claim,
-    // which a retry with the same id takes over after `WEBHOOK_CLAIM_STALE`.
-    state
-        .store
-        .finish_webhook_delivery(DELIVERY_FORGE, &host, delivery_id, now)
-        .await
-        .map_err(|e| internal(&e))?;
+    // Finished only once the event is applied: a failed or capped one keeps its
+    // `processing` claim, which a retry with the same id takes over after
+    // `WEBHOOK_CLAIM_STALE`.
+    if !matches!(outcome, Outcome::Capped) {
+        state
+            .store
+            .finish_webhook_delivery(DELIVERY_FORGE, &host, delivery_id, now)
+            .await
+            .map_err(|e| internal(&e))?;
+    }
     Ok(match outcome {
         Outcome::Ignored => (
             StatusCode::ACCEPTED,
