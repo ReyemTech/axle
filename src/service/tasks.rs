@@ -3618,7 +3618,8 @@ impl TaskService {
             .unwrap_or("");
         let id_in_branch = Self::check_task_short_id(branch);
         let short_task = if let Some(short) = id_in_branch {
-            self.store.task_by_short_id(project, short).await?
+            let short = format!("axl-{short}");
+            self.store.task_by_short_id(project, &short).await?
         } else {
             None
         };
