@@ -73,12 +73,22 @@ pub fn auto_check_after_push(home: &Path, cwd: &Path, axl: &Path, input: &str) {
         return;
     }
     let pid_path = check_pid_path(home, &root, &branch);
-    if let Some(pid) = std::fs::read_to_string(&pid_path)
-        .ok()
-        .and_then(|s| s.trim().parse::<i32>().ok())
-    {
+    let marker = pid_path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("check-"));
+    if let (Some(marker), Some(pid)) = (
+        marker,
+        std::fs::read_to_string(&pid_path)
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok()),
+    ) {
         // Stop the prior process group, including a `cargo test` child launched by axl.
-        let _ = unsafe { libc::kill(-pid, libc::SIGTERM) };
+        // Confirm the PID still belongs to our detached launcher before signaling: after an
+        // unclean shutdown, the kernel may reuse a stale PID for an unrelated process group.
+        if process_command(pid).is_some_and(|args| process_args_match_check(&args, marker)) {
+            let _ = unsafe { libc::kill(-pid, libc::SIGTERM) };
+        }
     }
     let Ok(log) = std::fs::OpenOptions::new()
         .create(true)
@@ -94,7 +104,7 @@ pub fn auto_check_after_push(home: &Path, cwd: &Path, axl: &Path, input: &str) {
     command
         .arg("-c")
         .arg("trap 'if [ \"$(cat \"$2\" 2>/dev/null)\" = \"$$\" ]; then rm -f \"$2\"; fi' EXIT; echo $$ > \"$2\"; \"$1\" check")
-        .arg("axl-auto-check")
+        .arg(format!("axl-auto-check-{}", marker.unwrap_or_default()))
         .arg(axl)
         .arg(&pid_path)
         .current_dir(&root)
@@ -103,6 +113,22 @@ pub fn auto_check_after_push(home: &Path, cwd: &Path, axl: &Path, input: &str) {
         .stderr(Stdio::from(err))
         .process_group(0);
     let _ = command.spawn();
+}
+
+fn process_command(pid: i32) -> Option<String> {
+    let output = Command::new("ps")
+        .args(["-ww", "-p", &pid.to_string(), "-o", "command="])
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn process_args_match_check(args: &str, marker: &str) -> bool {
+    let expected = format!("axl-auto-check-{marker}");
+    args.split_whitespace().any(|arg| arg == expected)
 }
 
 /// The process to replace is shared only by checks for this worktree and branch.
@@ -268,7 +294,7 @@ pub fn uninstall_git_guards(
 
 #[cfg(test)]
 mod auto_check_tests {
-    use super::check_pid_path;
+    use super::{check_pid_path, process_args_match_check};
     use std::path::Path;
 
     #[test]
@@ -283,5 +309,23 @@ mod auto_check_tests {
             pid,
             check_pid_path(home, Path::new("/work/other"), "fix/axl-12345678-check")
         );
+    }
+
+    #[test]
+    fn only_signals_a_process_with_the_expected_check_marker() {
+        let marker = "a1b2c3d4";
+
+        assert!(process_args_match_check(
+            "/bin/sh -c trap /axl /logs/check-a1b2c3d4.pid axl-auto-check-a1b2c3d4",
+            marker
+        ));
+        assert!(!process_args_match_check(
+            "/usr/bin/unrelated-worker axl-auto-check-a1b2c3d4",
+            marker
+        ));
+        assert!(!process_args_match_check(
+            "/bin/sh -c trap /axl /logs/check-deadbeef.pid axl-auto-check-deadbeef",
+            marker
+        ));
     }
 }

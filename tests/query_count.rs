@@ -781,7 +781,9 @@ async fn store_calls_per_route() {
     // hunks once per render (`live_branch_hunks`, one read).
     // Standing jobs 3/5: the cards' "Standing job" chips read their jobs' names once per
     // render (`list_task_standing_jobs`, one batched read, none without cards).
-    budget("board, boosted", &board_boosted, 42);
+    // The boosted request creates the UI session, and the spec-wait explanation adds one
+    // batched linked-PR read (`task_prs`) for the claimed cards.
+    budget("board, boosted", &board_boosted, 43);
     // Hiding a plan card rebuilds it, with its plan's `plan_submitted` event (one read).
     budget("snooze in place", &snooze, 6);
     budget("ack in place", &ack, 7);
