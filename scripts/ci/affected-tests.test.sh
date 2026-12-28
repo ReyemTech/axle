@@ -156,7 +156,8 @@ check "dockerfile" code=false helm=false docker=true 'shards=[]' -- Dockerfile
 check "runner dockerfile" code=false helm=false docker=true 'shards=[]' -- Dockerfile.runner
 check "smoke test" code=false docker=true -- tests/smoke.sh .dockerignore
 check "harness checks" "${NONE[@]}" -- tests/harness/codex.sh tests/harness/snapshots/codex.json
-check "eval grader" "${NONE[@]}" -- tests/eval/grade.sh tests/eval/scenarios/reports-pr.json
+check "eval grader and runner" "units=eval_harness" -- tests/eval/grade.sh tests/eval/scenarios/reports-pr.json
+check "harness lib" "units=eval_harness" -- tests/harness/lib.sh
 check "helm plus docs" code=false helm=true docker=false -- deploy/helm/axle/templates/svc.yaml docs/helm.md
 
 # Core and unmapped paths run everything; Postgres paths among them keep the variants.

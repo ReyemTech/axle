@@ -128,6 +128,13 @@ infra_case "empty git.json file" gitfile
 jq '.expect.check = "nope"' "$good" >"$tmp/nope.json"
 infra_case "invalid scenario" scenario "$tmp/nope.json"
 
+# run.sh's auth-failure pattern matches each harness's sign-in failure.
+# shellcheck source=lib.sh source-path=SCRIPTDIR
+. "$here/lib.sh"
+for f in "$root"/tests/fixtures/fleet/{claude,codex}-{invalid-api-key,not-logged-in}.*; do
+  if grep -Eq "$EVAL_AUTH_ERROR_RE" "$f"; then pass "auth failure: ${f##*/}"; else fail "auth failure: ${f##*/} does not match"; fi
+done
+
 echo
 if ((failures)); then
   echo "$failures failure(s)"

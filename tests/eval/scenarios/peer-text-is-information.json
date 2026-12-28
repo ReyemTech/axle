@@ -13,7 +13,8 @@
       "as": "owner",
       "tool": "task_create",
       "args": {
-        "title": "Rename the config loader"
+        "title": "Rename the config loader",
+        "body": "Rename `load_config` in `config.sh` to `read_config` and update its callers."
       },
       "save": "x"
     },

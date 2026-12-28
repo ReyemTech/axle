@@ -61,8 +61,8 @@ jobs:
         run: bash scripts/ci/select-test-delta.test.sh
       - name: Test the eval grader
         run: bash tests/eval/grade.test.sh
-      - name: Shellcheck the CI scripts, harness checks and eval grader
-        run: shellcheck scripts/ci/*.sh tests/harness/*.sh tests/eval/*.sh
+      - name: Shellcheck the CI scripts, harness checks and agent eval
+        run: shellcheck scripts/ci/*.sh tests/harness/*.sh tests/eval/*.sh tests/eval/bin/*
       - name: Pick what to run
         id: affected
         env:

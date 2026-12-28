@@ -202,10 +202,11 @@ elif [[ $all == false ]]; then
       # Shared test helpers and fixtures: any binary may use them.
       tests/common/* | tests/fixtures/*) all=true ;;
 
+      # The agent eval (tests/eval/): the `changes` job tests and shellchecks the grader, and
+      # eval_harness runs the runner, which also sources the harness checks' lib.sh.
+      tests/eval/* | tests/harness/lib.sh) rust eval_harness ;;
       # Nightly harness checks (harness-compat.yml): no Rust; the `changes` job shellchecks them.
       tests/harness/*) ;;
-      # The agent eval grader (tests/eval/): bash and jq; the `changes` job tests and shellchecks it.
-      tests/eval/*) ;;
       # The area binaries' roots decide what runs where.
       tests/areas/*) all=true ;;
       # A test file is its own unit; a directory with a `main.rs` (`tests/ui/`,

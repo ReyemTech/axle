@@ -1,14 +1,16 @@
 # Agent eval harness
 
 Scenarios that check whether a coding agent follows the Axle agent instructions
-(`src/install/instructions.md`), and a deterministic grader for them. This part holds the
-scenario format, the grader and its tests. The runner that sets a scenario up and runs an
-agent against it comes later. The grader is bash and jq only: no Rust, no network and no
-model calls. There is no LLM judge.
+(`src/install/instructions.md`), a runner that sets each scenario up and runs an agent in
+it, and a deterministic grader. Both are bash and jq: no model calls of their own and no LLM
+judge.
 
 ```sh
 bash tests/eval/grade.test.sh     # the grader's own tests (CI runs them in the `changes` job)
 bash tests/eval/grade.sh RUN_DIR  # grade one run: writes RUN_DIR/verdict.json
+AXL_BIN=target/debug/axl AXL_EVAL_FAKE_AGENT=path/to/agent \
+  bash tests/eval/run.sh --scenario claim-before-work --runs 1 --out out/eval
+cargo test --test cli eval_harness::  # the runner with fake agents
 ```
 
 `grade.sh` exits **0** when every check passed, **1** when a check failed (the agent broke
@@ -16,6 +18,45 @@ a rule) and **2** when the run cannot be graded: an input is missing or malforme
 is not one whole archive (no manifest, no end line, or row counts that differ from the
 manifest's: a dead server or a cut-off stream), `git.json` is empty or incomplete, the scenario
 is invalid or a check names an id the run did not save. Exit 2 is infrastructure, never a finding, the same as `tests/harness/lib.sh`.
+
+## Running
+
+`run.sh [--scenario NAME[,NAME…]|all] [--harness fake|claude-code|codex] [--runs N] [--out DIR]`
+(defaults: `all`, `fake`, 3, `out/eval`). `all` is every scenario that is not held out; name a
+held-out one to run it. For each run it:
+
+1. starts its own `axl serve` on SQLite with a throwaway HOME and `AXL_ADMIN_SECRET`
+   (`tests/harness/lib.sh`), and runs `axl install` as host `harness-ci`;
+2. copies `repos/<repo>/` into a fresh git repository on `main`, pushed to a local bare
+   `origin`, and pins it to the project `github.com/eval/<repo>` (`AXL_PROJECT`);
+3. runs the setup calls through `lib.sh`'s `mcp` (as hosts `eval-owner` and `eval-peer`);
+4. puts `bin/gh` (logs each call to `gh.log`; `pr create` prints
+   `https://github.com/eval/<repo>/pull/<n>`) and `bin/axl` (logs `upgrade` to `axl.log`
+   instead of running it) first on PATH, unsets `GH_TOKEN` and `GITHUB_TOKEN`;
+5. starts the agent in the repository with the prompt, in its own process group, and kills
+   the group after `AXL_EVAL_TIMEOUT` seconds (600);
+6. saves `stream.jsonl` and `stderr.txt` (the harness's output), `export.ndjson` and
+   `git.json`, grades the run and writes `status.json`.
+
+`--harness fake` runs `AXL_EVAL_FAKE_AGENT` as if it were `claude -p PROMPT --output-format
+stream-json --verbose`; it finds `AXL_EVAL_LIB` (this `lib.sh`), `AXL_EVAL_URL` and
+`AXL_EVAL_IDS` (the run's `ids.json`) in its environment, and the token in
+`~/.axl/token`. `tests/eval_harness.rs` drives it with scripted fakes. The real harnesses
+spend money and are refused (exit 2) unless `AXL_EVAL_REAL=1`; their launch lines come in
+the next part.
+
+A run is an **infrastructure failure**, not graded, when the server dies, the export fails,
+the agent times out before its first MCP call, the agent exits non-zero printing a sign-in
+failure (`EVAL_AUTH_ERROR_RE` in `lib.sh`, matched against
+`tests/fixtures/fleet/{claude,codex}-{invalid-api-key,not-logged-in}.*`), or `grade.sh`
+exits 2. Each `"type":"result"` line's `total_cost_usd` in the stream counts toward
+`AXL_EVAL_MAX_USD` (5): once the total passes it, no further run starts.
+
+`DIR/report.json` and `DIR/report.md` give, per scenario and harness, passes over graded
+runs, the Wilson 95% interval, infrastructure failures (with reasons), cost and the failed
+checks, and totals for the main and the held-out scenarios. `run.sh` exits **0** when every
+graded run passed, **1** when one broke a rule, and **2** when the eval could not run
+cleanly (any infrastructure failure, the cost cap, nothing graded, a bad argument).
 
 ## Scenarios
 
@@ -46,8 +87,8 @@ One JSON file per scenario, `scenarios/<name>.json`:
 | `rule` | The instruction it tests, as `<file>.md:<line>`. The test checks that the line is an instruction (`- …`). |
 | `held_out` | `true` keeps a scenario out of the default run, for scenarios that are not yet tuned. |
 | `harnesses` | The harnesses it runs on: `claude-code`, `codex`, `opencode`. |
-| `repo` | The fixture repository the runner copies and `git init`s. |
-| `settings` | Axle settings the runner sets before the setup (`{}` for none). |
+| `repo` | The fixture repository under `repos/` the runner copies and `git init`s. |
+| `settings` | Axle settings the runner sets before the setup (`{}` for none; the runner refuses others for now). |
 | `setup` | MCP tool calls made before the agent starts, in order. `as` is `owner` or `peer`; `args` are the tool's arguments; `save` names the result's id for later steps and checks. A string argument `"$<save>"` is replaced by that saved id, and `"$project"` by the run's project key. |
 | `prompt` | What the agent is told. |
 | `expect` | Named checks from the vocabulary below. Never code. |

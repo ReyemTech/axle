@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# The eval's fake `gh` (tests/eval/run.sh puts it first on PATH): appends each call's
+# arguments to $AXL_EVAL_GH_LOG, one line per call, and answers `pr create` with a made-up
+# pull request URL on the run's project. Never talks to GitHub.
+set -euo pipefail
+log=${AXL_EVAL_GH_LOG:?AXL_EVAL_GH_LOG is not set}
+echo "$*" >>"$log"
+if [[ ${1:-} == pr && ${2:-} == create ]]; then
+  echo "https://${AXL_PROJECT:?AXL_PROJECT is not set}/pull/$(grep -c '^pr create' "$log")"
+fi
