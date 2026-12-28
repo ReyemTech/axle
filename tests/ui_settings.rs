@@ -84,7 +84,12 @@ async fn app() -> App {
         _ => None,
     })
     .unwrap();
-    let state = AppState::new(store, clock, config);
+    // Cold top-bar counts: these tests add agents straight to the store (no event) between
+    // full pages, and expect the next page's project picker to list them.
+    let state = AppState::new(store, clock, config).with_timing(axle::http::Timing {
+        pulse_warm_for: std::time::Duration::ZERO,
+        ..Default::default()
+    });
     let mut app = App {
         router: router(state.clone()),
         state,
