@@ -89,7 +89,8 @@ Permissions the supply-chain steps need, all from the workflow's own `GITHUB_TOK
 secrets): `build-local-artifacts` in `release.yml` has `id-token: write` and
 `attestations: write` (dist adds them for `github-attestations = true`); the `docker.yml` job
 has `packages: write`, `id-token: write` (also used by the keyless chart signature) and
-`attestations: write`. Users verify the result
+`attestations: write`; the `crates.yml` `publish` job has `id-token: write` for crates.io
+trusted publishing. Users verify the result
 as [security.md](security.md#verifying-a-release) shows.
 
 ### Artifact Hub
@@ -326,7 +327,12 @@ Actions to full commit SHAs and keep the upstream version in a comment.
 
 - [x] `ReyemTech/homebrew-tap` already exists (it holds the stint casks). dist adds `Formula/axle.rb` next to them, so `brew install reyemtech/tap/axle` works.
 - [ ] Create a fine-grained PAT limited to `ReyemTech/homebrew-tap` with **Contents: read and write**. Save it in `ReyemTech/axle` as secret `HOMEBREW_TAP_TOKEN`. The stint repo already has a secret with this name; you can reuse the same token if it is scoped to the tap, or make it an org-level secret shared by both repos.
-- [ ] Create a crates.io API token (scope: publish-new and publish-update) and save it as secret `CARGO_REGISTRY_TOKEN`.
+- [ ] On crates.io, add a trusted publisher for `axle-mcp` (crate Settings, Trusted Publishing, GitHub): owner `ReyemTech`, repository `axle`, workflow `crates.yml`, environment empty. `crates.yml` then trades the job's OIDC token for a short-lived publish token (`rust-lang/crates-io-auth-action`); no crates.io secret is stored. Order when switching from the old API token:
+  1. Add the trusted publisher before the change that removes `secrets.CARGO_REGISTRY_TOKEN` from `crates.yml` merges.
+  2. Confirm the next release's `crates` run publishes to crates.io.
+  3. Only then delete the `CARGO_REGISTRY_TOKEN` repository secret and revoke that token on crates.io.
+
+  Rollback: if the trusted-publishing step fails, revert that `crates.yml` change (back to `CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}`, with a fresh publish-update token in that secret) and rerun the `crates` workflow for the tag.
 - [x] Set the repository variable `ARTIFACTHUB_REPOSITORY_ID` to the Artifact Hub repository ID (control panel, the `axle` repository's card) so releases push the verified-publisher metadata. See [Artifact Hub](#artifact-hub).
 - [ ] Optional ECR mirror (nothing happens until `ECR_REGISTRY` is set):
   - [ ] Create the ECR repository (`axle`, or any name you put in `ECR_REPOSITORY`).

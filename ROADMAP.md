@@ -5,7 +5,6 @@ Axle (`axl`) ships today as an MVP: the MCP server, SQLite or Postgres, the stdi
 ## 1. Release 0.1
 
 - Merge PR #1, tag `v0.1.0`, and check every channel: GitHub Release binaries, the Homebrew formula, crates.io, GHCR, and optionally ECR.
-- Switch crates.io publishing to Trusted Publishing (GitHub OIDC) and retire the `CARGO_REGISTRY_TOKEN` secret.
 - Verify the parts not yet exercised for real: a live Kubernetes install and the hooks inside a real Claude Code session.
 
 ## 2. Public HTTP API
