@@ -1580,12 +1580,16 @@ pub trait Store: Send + Sync {
     async fn adopt_orphaned(&self, a: &OrphanAdoption) -> StoreResult<Vec<TaskId>>;
     /// Reports `session` idle at `now` (its turn end was lost), guarded in one statement:
     /// only while it still reads `busy` since at or before `quiet_since` and its last tool
-    /// call is at or before `quiet_since`. Its report time becomes `now`, so an older repeat
-    /// of the busy report is refused. `false` when the guard fails.
+    /// call is at or before `quiet_since`; or while it reads `busy` since at or before
+    /// `own_quiet_since`, its own-turn report time (never set by an older client) is at or
+    /// before `own_quiet_since` and no foreground subagent (an `active` delegation with no
+    /// output path) is running. Its report time becomes `now`, so an older repeat of the busy
+    /// report is refused. `false` when the guard fails.
     async fn release_stuck_turn(
         &self,
         session: SessionId,
         quiet_since: OffsetDateTime,
+        own_quiet_since: OffsetDateTime,
         now: OffsetDateTime,
     ) -> StoreResult<bool>;
     /// `defer_wake` for every row of `rows` (distinct `(session, task)` keys), in one

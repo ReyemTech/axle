@@ -542,7 +542,11 @@ for longer than twice its project's `work.stall_minutes` (an hour by default) wi
 call in that time (the hooks report every tool the harness runs) lost its turn end (an
 interrupted turn fires no Stop hook). Axle counts it idle again,
 sends what was deferred behind it and places queued work; the harness's next real report
-wins.
+wins. A background subagent's tool calls count as tool calls there, so Axle also releases a
+turn sooner: when its busy state and the harness's own last turn report (the bridge repeats
+it every 30 seconds; subagent events never refresh it) are both more than 15 minutes old and
+no foreground subagent is running. Older clients that send no report time keep only the
+first rule.
 
 **Tasks of a session that ended move to the agent's live session.** When the session
 holding a task (`planning`, `claimed`, `blocked` or `review`) is gone or has not heartbeated

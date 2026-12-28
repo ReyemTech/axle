@@ -18,17 +18,23 @@ impl PostgresStore {
         &self,
         session: SessionId,
         quiet_since: OffsetDateTime,
+        own_quiet_since: OffsetDateTime,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
         let mut tx = self.db.write().await?;
         let done = sqlx::query(
             "UPDATE sessions SET turn_state = 'idle', turn_state_at = $2, turn_reported_at = $2
               WHERE id = $1 AND turn_state = 'busy'
-                AND turn_state_at <= $3 AND last_tool_call_at <= $3",
+                AND ((turn_state_at <= $3 AND last_tool_call_at <= $3)
+                  OR (turn_state_at <= $4 AND turn_reported_at <= $4
+                      AND NOT EXISTS (SELECT 1 FROM delegations d
+                                       WHERE d.session_id = $1 AND d.status = 'active'
+                                         AND d.output_path IS NULL)))",
         )
         .bind(session.as_uuid())
         .bind(now)
         .bind(quiet_since)
+        .bind(own_quiet_since)
         .execute(&mut *tx)
         .await?
         .rows_affected()

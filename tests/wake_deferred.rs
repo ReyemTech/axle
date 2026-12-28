@@ -1690,6 +1690,139 @@ store_matrix!(
     }
 );
 
+/// The harness's own report that `s` is busy, made at the clock's now (the bridge repeats it
+/// with this time until the next hook report).
+async fn own_busy_report(env: &Env, s: &Resolved) {
+    env.store
+        .report_turn_at(
+            s.session.id,
+            Some(TurnState::Busy),
+            None,
+            Some(env.now()),
+            env.now(),
+        )
+        .await
+        .unwrap();
+}
+
+/// A subagent `s` started: in the background with an `output_path`, else in the foreground.
+async fn delegate(env: &Env, s: &Resolved, output_path: Option<&str>) {
+    env.store
+        .record_delegation(&axle::store::DelegationDispatch {
+            session: s.session.id,
+            agent: s.agent.id,
+            project: s.agent.project_id,
+            call_id: Some("build"),
+            description: "build the task",
+            brief: "run the build",
+            model: None,
+            subagent_type: Some("general-purpose"),
+            isolation: None,
+            task_hints: &[],
+            launch: Some(axle::store::DelegationLaunch {
+                harness_agent_id: Some("sub-1"),
+                output_path,
+                completed: false,
+            }),
+            now: env.now(),
+        })
+        .await
+        .unwrap();
+}
+
+/// A busy session holding a task with one deferred wake, its own turn reported now, and a
+/// subagent started with `output_path`.
+async fn busy_with_subagent(env: &Env, output_path: Option<&str>) -> Resolved {
+    let owner = env.session_of(PA, "a").await;
+    let task = env.task(PA, "fix the build", false).await;
+    env.claim(&owner, task.id).await;
+    env.busy(&owner).await;
+    own_busy_report(env, &owner).await;
+    env.human_post(task.id, "look at this").await;
+    assert_eq!(env.pending(&owner).await.len(), 1);
+    delegate(env, &owner, output_path).await;
+    owner
+}
+
+/// `minutes` pass with a heartbeat and a (subagent's) tool call, then the ticker runs.
+async fn quiet_step(env: &Env, s: &Resolved, minutes: i64) {
+    env.clock.advance(Duration::minutes(minutes));
+    env.beat(s).await;
+    env.store
+        .touch_tool_call(s.session.id, env.now())
+        .await
+        .unwrap();
+    env.wake.tick().await.unwrap();
+}
+
+async fn turn_of(env: &Env, s: &Resolved) -> TurnState {
+    env.store
+        .get_session(s.session.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .turn_state
+}
+
+store_matrix!(
+    a_stale_busy_turn_is_released_despite_background_subagent_calls,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let owner = busy_with_subagent(&env, Some("/tmp/sub-1.output")).await;
+        // The Stop hook was lost; a background subagent keeps calling tools.
+        for _ in 0..3 {
+            quiet_step(&env, &owner, 4).await;
+            assert_eq!(
+                turn_of(&env, &owner).await,
+                TurnState::Busy,
+                "within 15 minutes"
+            );
+        }
+        quiet_step(&env, &owner, 4).await;
+        assert_eq!(turn_of(&env, &owner).await, TurnState::Idle);
+        assert!(
+            env.wakes(owner.session.id).is_empty(),
+            "not before the settle"
+        );
+        env.clock.advance(Duration::seconds(6));
+        env.beat(&owner).await;
+        env.wake.tick().await.unwrap();
+        assert!(env.pending(&owner).await.is_empty());
+        assert_eq!(env.wakes(owner.session.id).len(), 1);
+    }
+);
+
+store_matrix!(
+    a_foreground_subagent_keeps_a_quiet_turn_busy,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let owner = busy_with_subagent(&env, None).await;
+        for _ in 0..5 {
+            quiet_step(&env, &owner, 4).await;
+        }
+        assert_eq!(turn_of(&env, &owner).await, TurnState::Busy);
+        assert_eq!(env.pending(&owner).await.len(), 1);
+        assert!(env.wakes(owner.session.id).is_empty());
+    }
+);
+
+store_matrix!(
+    a_fresh_own_turn_report_keeps_a_long_turn_busy,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let owner = env.session_of(PA, "a").await;
+        env.busy(&owner).await;
+        own_busy_report(&env, &owner).await;
+        for _ in 0..8 {
+            env.clock.advance(Duration::minutes(5));
+            env.beat(&owner).await;
+            own_busy_report(&env, &owner).await;
+            env.wake.tick().await.unwrap();
+            assert_eq!(turn_of(&env, &owner).await, TurnState::Busy);
+        }
+    }
+);
+
 /// Links PR `number` of `acme/a` to `task` (held by `owner`), open at head `h<number>` with
 /// `mergeable` and CI `ci`.
 async fn open_pr(

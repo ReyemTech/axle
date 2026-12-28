@@ -2769,7 +2769,7 @@ store_matrix!(
         let quiet = now - Duration::minutes(30);
         assert!(
             !store
-                .release_stuck_turn(a.session.id, quiet, now)
+                .release_stuck_turn(a.session.id, quiet, quiet, now)
                 .await
                 .unwrap()
         );
@@ -2777,7 +2777,7 @@ store_matrix!(
         let later = T0 + Duration::minutes(60);
         assert!(
             store
-                .release_stuck_turn(a.session.id, later - Duration::minutes(30), later)
+                .release_stuck_turn(a.session.id, later - Duration::minutes(30), later, later)
                 .await
                 .unwrap()
         );
@@ -2796,9 +2796,104 @@ store_matrix!(
         // Not busy any more: nothing to release.
         assert!(
             !store
-                .release_stuck_turn(a.session.id, later, later)
+                .release_stuck_turn(a.session.id, later, later, later)
                 .await
                 .unwrap()
+        );
+    }
+);
+
+/// A session busy since `T0`, its own turn reported at `reported`, its last tool call a
+/// minute before `now`.
+async fn busy_reported_at(
+    store: &Arc<dyn Store>,
+    clock: &TestClock,
+    reported: Option<OffsetDateTime>,
+    now: OffsetDateTime,
+) -> Resolved {
+    let a = agent(store, clock).await;
+    store
+        .report_turn_at(
+            a.session.id,
+            Some(TurnState::Busy),
+            Some(WakeChannel::ClaudeSocket),
+            reported,
+            T0,
+        )
+        .await
+        .unwrap();
+    store
+        .touch_tool_call(a.session.id, now - Duration::minutes(1))
+        .await
+        .unwrap();
+    a
+}
+
+store_matrix!(
+    release_stuck_turn_honours_the_own_turn_report_time,
+    |store: Arc<dyn Store>| async move {
+        let clock = TestClock::new(T0);
+        let now = T0 + Duration::minutes(40);
+        // Today's rule never fires here: the last tool call is newer than its cutoff.
+        let quiet = now - Duration::minutes(60);
+        let own_quiet = now - Duration::minutes(15);
+        let busy = |reported| busy_reported_at(&store, &clock, reported, now);
+        let release = |a: Resolved| {
+            let store = store.clone();
+            async move {
+                store
+                    .release_stuck_turn(a.session.id, quiet, own_quiet, now)
+                    .await
+                    .unwrap()
+            }
+        };
+        // (a) An older client never reports its turn time: today's rule only.
+        assert!(!release(busy(None).await).await);
+        // (b) A fresh own-turn report keeps it busy.
+        assert!(!release(busy(Some(own_quiet + Duration::minutes(5))).await).await);
+        // (d) A foreground subagent (no output path) keeps a quiet turn busy.
+        let fg = busy(Some(T0)).await;
+        store
+            .record_delegation(&axle::store::DelegationDispatch {
+                session: fg.session.id,
+                agent: fg.agent.id,
+                project: fg.agent.project_id,
+                call_id: Some("fg"),
+                description: "build in the foreground",
+                brief: "build it",
+                model: None,
+                subagent_type: Some("general-purpose"),
+                isolation: None,
+                task_hints: &[],
+                launch: None,
+                now: T0,
+            })
+            .await
+            .unwrap();
+        assert!(!release(fg).await);
+        // (c) A quiet own turn is released, its report time set to now.
+        let a = busy(Some(T0)).await;
+        assert!(release(a.clone()).await);
+        let s = store.get_session(a.session.id).await.unwrap().unwrap();
+        assert_eq!(
+            (s.turn_state, s.turn_state_at),
+            (TurnState::Idle, Some(now))
+        );
+        store
+            .report_turn_at(
+                a.session.id,
+                Some(TurnState::Busy),
+                None,
+                Some(now - Duration::seconds(1)),
+                now,
+            )
+            .await
+            .unwrap();
+        let s = store.get_session(a.session.id).await.unwrap().unwrap();
+        assert_eq!(
+            s.turn_state,
+            TurnState::Idle,
+            "an older busy report is refused"
         );
     }
 );

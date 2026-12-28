@@ -1623,11 +1623,13 @@ impl Store for MeteredStore {
         &self,
         session: SessionId,
         quiet_since: OffsetDateTime,
+        own_quiet_since: OffsetDateTime,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
         self.timed(
             "release_stuck_turn",
-            self.inner.release_stuck_turn(session, quiet_since, now),
+            self.inner
+                .release_stuck_turn(session, quiet_since, own_quiet_since, now),
         )
         .await
     }

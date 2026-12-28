@@ -1624,9 +1624,10 @@ impl Store for PostgresStore {
         &self,
         session: SessionId,
         quiet_since: OffsetDateTime,
+        own_quiet_since: OffsetDateTime,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
-        PostgresStore::release_stuck_turn(self, session, quiet_since, now).await
+        PostgresStore::release_stuck_turn(self, session, quiet_since, own_quiet_since, now).await
     }
 
     async fn defer_wakes(&self, rows: &[super::PendingWake]) -> StoreResult<Vec<bool>> {

@@ -1194,11 +1194,12 @@ impl Store for PausingStore {
         &self,
         session: SessionId,
         quiet_since: OffsetDateTime,
+        own_quiet_since: OffsetDateTime,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
         self.before("release_stuck_turn").await;
         self.inner
-            .release_stuck_turn(session, quiet_since, now)
+            .release_stuck_turn(session, quiet_since, own_quiet_since, now)
             .await
     }
 
