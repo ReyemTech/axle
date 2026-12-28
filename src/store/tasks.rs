@@ -240,6 +240,10 @@ pub struct BlockWrite {
     pub reason: Option<String>,
     pub waiting_on: Option<WaitingOn>,
     pub unblock: Option<String>,
+    pub ask: Option<String>,
+    pub options: Option<Vec<String>>,
+    pub question_revision: Option<i64>,
+    pub question_since: Option<OffsetDateTime>,
     /// With `waiting_on: Task`: the stage the awaited task must reach (`None`: `merged`).
     /// Written whenever `waiting_on` is (`waiting_until`), and only then.
     pub until: Option<DependUntil>,
@@ -279,6 +283,20 @@ pub fn block_previous_payload(
         previous
             .and_then(|b| b.until)
             .map_or(null, |u| u.as_str().into()),
+    );
+    map.insert(
+        "previous_ask".into(),
+        previous
+            .and_then(|b| b.ask.clone())
+            .map_or(null.clone(), Into::into),
+    );
+    map.insert(
+        "previous_options".into(),
+        previous.map_or(null, |b| serde_json::json!(b.options)),
+    );
+    map.insert(
+        "previous_question_revision".into(),
+        previous.map_or(serde_json::Value::Null, |b| b.question_revision.into()),
     );
     map.into()
 }

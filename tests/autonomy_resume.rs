@@ -1158,6 +1158,10 @@ fn probe_request(
         latest_plan: None,
         archive_plans: false,
         block: Some(axle::store::BlockWrite {
+            ask: None,
+            options: None,
+            question_revision: None,
+            question_since: None,
             reason: Some("probe".into()),
             waiting_on: Some(WaitingOn::Human),
             unblock: None,

@@ -73,6 +73,7 @@ RFC 3339.
 | `GET /v1/operator/chats` | `device` | query `agent`, `before`, `limit` | `Chats`: direct human–agent messages with a `next` cursor |
 | `POST /v1/operator/tasks` | `device` | `CreateTask` | `TaskView` |
 | `POST /v1/operator/tasks/{id}/post` | `device` | `Post` | `MessageView` |
+| `POST /v1/operator/tasks/{id}/answer` | `device` | `HumanQuestionAnswer` (`revision`, `answer`, optional `note`) | `TaskView`; adds a task-thread message and resumes its owner, 409 if stale |
 | `POST /v1/operator/tasks/{id}/plan/approve` | `device` | `PlanApprove` (`plan`, `option`, `note`) | `TaskView` |
 | `POST /v1/operator/tasks/{id}/plan/changes` | `device` | `PlanChanges` (`plan`, `note`) | `TaskView` |
 | `POST /v1/operator/tasks/{id}/request/approve` | `device` | `RequestDecision` (`version`) | `TaskView` |

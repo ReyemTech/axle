@@ -319,7 +319,16 @@ macro_rules! claim_block {
             " THEN unblock_text END, ",
             "waiting_until = CASE WHEN ",
             $keep,
-            " THEN waiting_until END"
+            " THEN waiting_until END, ",
+            "block_ask = CASE WHEN ",
+            $keep,
+            " THEN block_ask END, ",
+            "block_options = CASE WHEN ",
+            $keep,
+            " THEN block_options ELSE '[]' END, ",
+            "block_question_at = CASE WHEN ",
+            $keep,
+            " THEN block_question_at END"
         )
     };
 }

@@ -490,8 +490,8 @@ pub struct TaskUpdateParams {
     /// `blocked` (needs `reason`; only when work cannot progress) or `review` (work done,
     /// awaiting the coordinator / human). Never block to hold a claim; a running subagent or
     /// open PR keeps it.
-    /// `blocked` on a task you already hold blocked updates its reason, `waiting_on` and/or
-    /// `unblock`.
+    /// `blocked` on a task you already hold blocked updates its reason, `waiting_on`,
+    /// `unblock` and/or human question.
     pub status: Option<UpdateStatusParam>,
     /// Why it is blocked, or a note for review.
     pub reason: Option<String>,
@@ -501,6 +501,10 @@ pub struct TaskUpdateParams {
     pub waiting_on: Option<WaitingOnParam>,
     /// With `status: blocked`: what would unblock it (at most 500 characters).
     pub unblock: Option<String>,
+    /// With `waiting_on: {human: true}`: the question the human should answer.
+    pub ask: Option<String>,
+    /// Optional 2–4 answer choices for `ask`.
+    pub options: Option<Vec<String>>,
     /// Total PRs that must land. Set before the first merge. Null clears it before
     /// completion or Merged. Creator or owner only.
     #[serde(default, deserialize_with = "expected_prs_edit")]
@@ -2696,6 +2700,8 @@ impl AxleMcp {
                             reason,
                             waiting_on,
                             unblock: p.unblock,
+                            ask: p.ask,
+                            options: p.options,
                             until: wait_until,
                         };
                         match link {

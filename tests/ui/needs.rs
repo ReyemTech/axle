@@ -1470,6 +1470,8 @@ async fn a_task_waiting_on_a_plan_folds_into_the_plan_card() {
             &a,
             waiting.id,
             axle::service::tasks::BlockInput {
+                ask: None,
+                options: None,
                 reason: Some("needs the monitors".into()),
                 waiting_on: Some(axle::domain::WaitingOn::Task(plan.id)),
                 unblock: None,
@@ -1507,6 +1509,8 @@ async fn a_task_waiting_on_a_human_review_folds_into_the_review_card() {
             &a,
             waiting.id,
             axle::service::tasks::BlockInput {
+                ask: None,
+                options: None,
                 reason: Some("needs the review".into()),
                 waiting_on: Some(axle::domain::WaitingOn::Task(review.id)),
                 unblock: None,
@@ -3588,6 +3592,8 @@ async fn held_blocked(app: &App, by: &Resolved, title: &str, on: Option<WaitingO
             by,
             t.id,
             BlockInput {
+                ask: None,
+                options: None,
                 reason: Some("stuck".into()),
                 waiting_on: on,
                 ..BlockInput::default()

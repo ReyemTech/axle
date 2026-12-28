@@ -1072,6 +1072,11 @@ async fn page_with(
 /// value, capitalised.
 pub(crate) fn label_of(key: &str, value: &str) -> String {
     let words = match (key, value) {
+        ("needs_you.question_stale_days", "never") => "Never",
+        ("needs_you.question_stale_days", "3") => "3 days",
+        ("needs_you.question_stale_days", "5") => "5 days",
+        ("needs_you.question_stale_days", "7") => "7 days",
+        ("needs_you.question_stale_days", "14") => "14 days",
         ("ui.default_view.page", "needs-you") => "Needs you (Overview)",
         ("ui.default_view.page", "tasks") => "Tasks (History)",
         ("ui.default_view.layout", "full") => "Full cards",

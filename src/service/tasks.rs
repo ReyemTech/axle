@@ -177,6 +177,10 @@ pub struct BlockInput {
     pub waiting_on: Option<WaitingOn>,
     /// What would unblock it (at most `UNBLOCK_MAX` characters).
     pub unblock: Option<String>,
+    /// A question for the human when waiting on them.
+    pub ask: Option<String>,
+    /// Optional choices for the question.
+    pub options: Option<Vec<String>>,
     /// With `waiting_on: Task`: the stage the awaited task must reach. `None` resolves the
     /// default (see `TaskService::default_until`); refused with any other `waiting_on`.
     pub until: Option<DependUntil>,
@@ -623,8 +627,8 @@ pub enum TaskError {
     #[error("a reason is required to block a task")]
     ReasonRequired,
     #[error(
-        "the task is already blocked: pass a new `reason`, `waiting_on` and/or `unblock` to \
-         update it"
+        "the task is already blocked: pass a new `reason`, `waiting_on`, `unblock` and/or `ask` \
+         to update it"
     )]
     NothingToUpdate,
     #[error("a task cannot wait on itself")]
@@ -2457,6 +2461,104 @@ impl TaskService {
         Ok(task)
     }
 
+    /// The human answers the current structured question. The task version is the store's
+    /// compare-and-set guard: edits, re-asks, and concurrent answers all make this write miss.
+    pub async fn answer_human_question(
+        &self,
+        id: TaskId,
+        revision: i64,
+        answer: &str,
+        note: Option<&str>,
+    ) -> Result<Task, TaskError> {
+        let answer = answer.trim();
+        if answer.is_empty() {
+            return Err(TaskError::InvalidField {
+                field: "answer",
+                reason: "a nonblank answer is required",
+            });
+        }
+        check_body(answer)?;
+        if let Some(note) = note.map(str::trim).filter(|n| !n.is_empty()) {
+            check_body(note)?;
+        }
+        let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
+        let block = task
+            .block
+            .as_ref()
+            .filter(|b| {
+                task.status == TaskStatus::Blocked
+                    && b.waiting_on == Some(WaitingOn::Human)
+                    && b.ask.is_some()
+                    && b.question_revision == revision
+            })
+            .ok_or(TaskError::RequestChanged)?;
+        if !block.options.is_empty() && !block.options.iter().any(|option| option == answer) {
+            return Err(TaskError::InvalidField {
+                field: "answer",
+                reason: "choose one of the listed options",
+            });
+        }
+        let now = self.clock.now();
+        let mut body = answer.to_string();
+        if let Some(note) = note.map(str::trim).filter(|n| !n.is_empty()) {
+            body.push_str("\n\n");
+            body.push_str(note);
+        }
+        let message = Message {
+            id: MessageId::new(),
+            project_id: Some(task.project_id),
+            from: Actor::Human,
+            to: Address::Task(id),
+            subject: Some("Answer to the human question".into()),
+            body,
+            importance: Importance::High,
+            task_id: Some(id),
+            reply_to: None,
+            created_at: now,
+            kind: MessageKind::Message,
+            options: Vec::new(),
+        };
+        let event = self.event(
+            id,
+            Actor::Human,
+            TaskEventKind::Unblocked,
+            Some(format!("The human answered question revision {revision}")),
+            Some(serde_json::json!({"question_revision": revision, "answer": answer})),
+        );
+        let req = TransitionRequest {
+            end_live_run: false,
+            task: id,
+            from: vec![TaskStatus::Blocked],
+            to: Some(TaskStatus::Claimed),
+            owner: None,
+            lease: LeaseUpdate::Set(now + task.lease_ttl.unwrap_or(self.lease_ttl())),
+            clear_owner: false,
+            now,
+            token: None,
+            event: event.clone(),
+            plan_from: None,
+            plan_to: None,
+            message: Some(message.clone()),
+            latest_plan: None,
+            archive_plans: false,
+            block: None,
+            unblock: Some(self.unblock_rule()),
+            version: Some(task.version),
+            sanctioned: None,
+            plan_only: None,
+        };
+        let done = self
+            .store
+            .transition_task(&req)
+            .await?
+            .ok_or(TaskError::RequestChanged)?;
+        self.after_transition(&done, &event, None).await;
+        self.message_created(&message).await;
+        self.wake_owner(&done.task, WakeTrigger::HumanDecision)
+            .await;
+        Ok(done.task)
+    }
+
     /// The human's approval of plan `plan` as a form or the operator API sends it: the
     /// `option` they picked (blank: none) and a `note`. An approval from a quick reply
     /// (`quick_reply`), or one carrying a note on a plan that offers options, names its
@@ -2650,6 +2752,8 @@ impl TaskService {
             caller,
             id,
             BlockInput {
+                ask: None,
+                options: None,
                 reason: Some(reason.to_string()),
                 ..BlockInput::default()
             },
@@ -2762,10 +2866,50 @@ impl TaskService {
             self.check_wait(id, target, u).await?;
         }
         let updating = current.status == TaskStatus::Blocked;
+        let ask = input.ask.map(|s| s.trim().to_string());
+        let options = input.options;
+        if let Some(question) = &ask {
+            if question.is_empty() || question.chars().count() > 500 {
+                return Err(TaskError::InvalidField {
+                    field: "ask",
+                    reason: "a nonblank question of at most 500 characters is required",
+                });
+            }
+        }
+        if options.is_some() && ask.is_none() {
+            return Err(TaskError::InvalidField {
+                field: "options",
+                reason: "options require an ask",
+            });
+        }
+        let options = options
+            .map(|items| crate::service::messages::check_options(&items))
+            .transpose()
+            .map_err(|_| TaskError::InvalidField {
+                field: "options",
+                reason: "provide 2 to 4 distinct, single-line choices of at most 80 characters",
+            })?;
+        let is_human_wait = waiting_on.as_ref().or_else(|| {
+            current
+                .block
+                .as_ref()
+                .and_then(|block| block.waiting_on.as_ref())
+        }) == Some(&WaitingOn::Human);
+        if ask.is_some() && !is_human_wait {
+            return Err(TaskError::InvalidField {
+                field: "ask",
+                reason: "questions require waiting_on: human",
+            });
+        }
         if !updating && reason.is_none() {
             return Err(TaskError::ReasonRequired);
         }
-        if updating && reason.is_none() && waiting_on.is_none() && unblock.is_none() {
+        if updating
+            && reason.is_none()
+            && waiting_on.is_none()
+            && unblock.is_none()
+            && ask.is_none()
+        {
             return Err(TaskError::NothingToUpdate);
         }
         // A new block must not strand work already in flight. Human waits remain an
@@ -2814,6 +2958,12 @@ impl TaskService {
         if let Some(u) = &unblock {
             detail.insert("unblock".into(), u.clone().into());
         }
+        if let Some(q) = &ask {
+            detail.insert("ask".into(), q.clone().into());
+        }
+        if let Some(choices) = &options {
+            detail.insert("options".into(), serde_json::json!(choices));
+        }
         // An update's previous values are read by the store under the write's lock.
         let (from, to, kind): (&[TaskStatus], _, _) = if updating {
             (&[TaskStatus::Blocked], None, TaskEventKind::BlockUpdated)
@@ -2844,6 +2994,10 @@ impl TaskService {
                         waiting_on: waiting_on.clone(),
                         unblock,
                         until,
+                        ask: ask.clone(),
+                        options: options.clone(),
+                        question_revision: ask.as_ref().map(|_| current.version.saturating_add(1)),
+                        question_since: ask.as_ref().map(|_| self.clock.now()),
                         record_previous: updating,
                     }),
                     ..Guarded::new(kind)
@@ -5128,6 +5282,10 @@ impl TaskService {
             latest_plan: None,
             archive_plans: false,
             block: Some(BlockWrite {
+                ask: None,
+                options: None,
+                question_revision: None,
+                question_since: None,
                 reason: Some(reason),
                 waiting_on: Some(WaitingOn::Human),
                 unblock: Some(unblock),

@@ -153,6 +153,11 @@ pub(super) fn block_from(row: &PgRow) -> StoreResult<Option<BlockDetail>> {
         ),
         unblock: row.try_get("unblock_text")?,
         until: until_of(row, "waiting_kind", "waiting_until")?,
+        ask: row.try_get("block_ask")?,
+        options: serde_json::from_str(row.try_get::<&str, _>("block_options")?)
+            .map_err(|e| StoreError::Corrupt(format!("block options: {e}")))?,
+        question_revision: row.try_get("block_question_revision")?,
+        question_since: row.try_get("block_question_at")?,
     }))
 }
 
@@ -287,7 +292,8 @@ macro_rules! task_cols {
          requires_plan, plan_state, done_at, acked_at, block_reason, blocked_at, waiting_kind,
          waiting_task_id, waiting_text, unblock_text, sanctioned, request_depth,
          origin_task_id, request_chain, request_dedupe_key, delivery_stage, priority,
-         waiting_until, rank, size, requirements_json, plan_only, docs, expected_prs"
+         waiting_until, rank, size, requirements_json, plan_only, docs, expected_prs,
+         block_ask, block_options, block_question_revision, block_question_at"
     };
 }
 
@@ -356,7 +362,8 @@ macro_rules! claim_gate {
 macro_rules! clear_block {
     () => {
         "block_reason = NULL, blocked_at = NULL, waiting_kind = NULL, waiting_task_id = NULL,
-         waiting_text = NULL, unblock_text = NULL, waiting_until = NULL"
+         waiting_text = NULL, unblock_text = NULL, waiting_until = NULL, block_ask = NULL,
+         block_options = '[]', block_question_at = NULL"
     };
 }
 
@@ -1770,6 +1777,13 @@ pub(super) async fn transition_in(
                                      WHEN $13 THEN $21::text ELSE waiting_until END,
                 unblock_text = CASE WHEN COALESCE($1::text, status) <> 'blocked' THEN NULL
                                     ELSE COALESCE($17::text, unblock_text) END,
+                block_ask = CASE WHEN COALESCE($1::text, status) <> 'blocked' OR ($13 AND $14 <> 'human') THEN NULL
+                                 WHEN $23 THEN $24::text ELSE block_ask END,
+                block_options = CASE WHEN COALESCE($1::text, status) <> 'blocked' OR ($13 AND $14 <> 'human') THEN '[]'
+                                     WHEN $23 THEN $25::text ELSE block_options END,
+                block_question_revision = CASE WHEN $23 THEN $26::bigint ELSE block_question_revision END,
+                block_question_at = CASE WHEN COALESCE($1::text, status) <> 'blocked' OR ($13 AND $14 <> 'human') THEN NULL
+                                         WHEN $23 THEN $27::timestamptz ELSE block_question_at END,
                 delivery_stage = COALESCE($20::text, delivery_stage),
                 plan_only = COALESCE($22::boolean, plan_only),
                 version = version + 1, updated_at = $5
@@ -1810,6 +1824,19 @@ pub(super) async fn transition_in(
     .bind(stage.map(|st| st.as_str()))
     .bind(waiting.and_then(|w| w.task()).map(|_| until.as_str()))
     .bind(req.plan_only)
+    .bind(block.question_revision.is_some())
+    .bind(&block.ask)
+    .bind(
+        block
+            .options
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| StoreError::Corrupt(e.to_string()))?
+            .unwrap_or_else(|| "[]".into()),
+    )
+    .bind(block.question_revision)
+    .bind(block.question_since)
     .fetch_optional(&mut *conn)
     .await?
     .as_ref()

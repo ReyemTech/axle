@@ -3371,6 +3371,8 @@ async fn unblock_through_delivery(store: Arc<dyn Store>, how: Finish) {
             &dx.fx.owner,
             waiter.id,
             axle::service::tasks::BlockInput {
+                ask: None,
+                options: None,
                 reason: Some("needs the target".into()),
                 waiting_on: Some(WaitingOn::Task(target.id)),
                 unblock: None,

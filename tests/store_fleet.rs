@@ -922,6 +922,8 @@ store_matrix!(
                 &harness,
                 task.id,
                 BlockInput {
+                    ask: None,
+                    options: None,
                     reason: Some("needs the api".into()),
                     waiting_on: Some(WaitingOn::Task(blocker.id)),
                     unblock: None,

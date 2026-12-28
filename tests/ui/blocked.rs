@@ -164,6 +164,90 @@ async fn blocked_on_you_is_a_needs_you_card_with_a_reply_box() {
 }
 
 #[tokio::test]
+async fn human_question_shows_choices_stale_state_and_resumes_on_answer() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let task = app.task(&infra, "Choose release", None).await;
+    app.claim(&infra, task.id).await;
+    app.state
+        .tasks
+        .block_with(
+            &infra,
+            task.id,
+            BlockInput {
+                reason: Some("Waiting for the channel".into()),
+                waiting_on: Some(WaitingOn::Human),
+                ask: Some("Which channel should I prepare?".into()),
+                options: Some(vec!["Stable".into(), "Preview".into()]),
+                ..BlockInput::default()
+            },
+        )
+        .await
+        .unwrap();
+    axle::service::settings::set(
+        &*app.state.store,
+        app.clock.now(),
+        axle::settings::SettingScope::Project(infra.agent.project_id.unwrap()),
+        "needs_you.question_stale_days",
+        &serde_json::json!("3"),
+    )
+    .await
+    .unwrap();
+    app.clock.advance(time::Duration::days(4));
+    let board = app.get("/ui/needs", Some(&cookie)).await;
+    let card = select_texts(&board, "#needs-you .need-card[data-need=blocked]");
+    assert!(
+        card.iter()
+            .any(|text| text.contains("Which channel should I prepare?"))
+    );
+    assert!(card.iter().any(|text| text.contains("stale")));
+    assert!(
+        board
+            .body
+            .contains(&format!("/ui/tasks/{}/answer", task.id))
+    );
+
+    let revision = app
+        .state
+        .store
+        .get_task(task.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .block
+        .unwrap()
+        .question_revision;
+    let csrf = csrf_of(&board);
+    let answer = app
+        .post_form(
+            &format!("/ui/tasks/{}/answer", task.id),
+            Some(&cookie),
+            &form(
+                &csrf,
+                &[
+                    ("revision", &revision.to_string()),
+                    ("answer", "Stable"),
+                    ("note", "today"),
+                    ("back", "/ui/needs"),
+                ],
+            ),
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.body);
+    assert_eq!(
+        app.state
+            .store
+            .get_task(task.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        TaskStatus::Claimed
+    );
+}
+
+#[tokio::test]
 async fn hostile_block_text_is_escaped() {
     let app = app().await;
     let cookie = app.login().await;

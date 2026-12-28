@@ -686,6 +686,8 @@ store_matrix!(an_approved_plan_survives_a_reopen, |store: Arc<
             &other,
             gated.id,
             BlockInput {
+                ask: None,
+                options: None,
                 reason: Some("waiting".into()),
                 waiting_on: Some(WaitingOn::Task(blocker.id)),
                 unblock: None,

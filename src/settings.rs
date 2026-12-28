@@ -1175,6 +1175,17 @@ pub static KEYS: [KeySpec; 84] = [
         from_file: true,
         default: || json!(6),
     },
+    KeySpec {
+        key: "needs_you.question_stale_days",
+        label: "Human questions stale after",
+        help: "Show a stale marker after this many days without an answer; never changes a task or sends a reminder.",
+        kind: Kind::Choice(&["never", "3", "5", "7", "14"]),
+        per_project: true,
+        enforced: true,
+        gated: false,
+        from_file: true,
+        default: || json!("never"),
+    },
     // Session handoff (docs/superpowers/specs/2026-12-01-session-handoff-design.md).
     // All five act: the triggers (context, task done) and the pane driver.
     KeySpec {
@@ -3429,6 +3440,14 @@ impl Effective {
             .as_i64()
             .unwrap_or(6)
             .max(0)
+    }
+
+    /// `needs_you.question_stale_days`: the visual age threshold for an unanswered human
+    /// question; `None` means never. Staleness does not change task state or send reminders.
+    pub fn question_stale_days(&self) -> Option<i64> {
+        self.value("needs_you.question_stale_days")
+            .as_str()
+            .and_then(|value| value.parse().ok())
     }
 
     /// The `handoff.*` keys.

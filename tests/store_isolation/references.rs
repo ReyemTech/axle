@@ -213,6 +213,10 @@ async fn cross_scope_reference_refused() {
                 payload: None,
             };
             wait.block = Some(BlockWrite {
+                ask: None,
+                options: None,
+                question_revision: None,
+                question_since: None,
                 reason: Some("waiting".into()),
                 waiting_on: Some(WaitingOn::Task(a_task)),
                 unblock: None,

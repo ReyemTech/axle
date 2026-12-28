@@ -401,6 +401,8 @@ store_matrix!(
                 &fx.owner,
                 parent.id,
                 BlockInput {
+                    ask: None,
+                    options: None,
                     reason: Some("needs a decision".into()),
                     waiting_on: Some(WaitingOn::Human),
                     ..BlockInput::default()

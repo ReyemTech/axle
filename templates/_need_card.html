@@ -113,15 +113,36 @@
     <a class="need-open" href="{{ n.href }}">Read the full plan</a>
   {% endif %}
   {% else if n.need.key() == "blocked" %}{% if let Some(rt) = n.reply_task %}
+    {% if let Some(question) = n.question %}
+    <p class="need-question">{{ question.ask }}</p>
+    {% if question.stale %}<span class="chip chip-stale">Waiting on an answer for a while</span>{% endif %}
+    {% if !question.options.is_empty() %}<div class="need-question-options">Choices: {% for option in question.options %}{% if !loop.first %}, {% endif %}{{ option }}{% endfor %}</div>{% endif %}
+    {% endif %}
+    {% if let Some(question) = n.question %}
+    <form class="stack need-reply" method="post" action="/ui/tasks/{{ rt }}/answer">
+      {% call ui::csrf(token) %}{% endcall %}
+      <input type="hidden" name="back" value="{{ back }}">
+      <input type="hidden" name="revision" value="{{ question.revision }}">
+      {% if !question.options.is_empty() %}
+        <label for="unblock-{{ rt }}">Choose an answer</label>
+        <select id="unblock-{{ rt }}" name="answer" required><option value="">Choose…</option>{% for option in question.options %}<option value="{{ option }}">{{ option }}</option>{% endfor %}</select>
+      {% else %}
+        <label for="unblock-{{ rt }}">Your answer</label>
+        <textarea id="unblock-{{ rt }}" name="answer" rows="2" required placeholder=" "></textarea>
+      {% endif %}
+      <button type="submit">Answer and resume the agent</button>
+    </form>
+    {% else %}
     <form class="stack need-reply" method="post" action="/ui/tasks/{{ rt }}/post">
       {% call ui::csrf(token) %}{% endcall %}
       <input type="hidden" name="back" value="{{ back }}">
       <input type="hidden" name="importance" value="high">
-      <label for="unblock-{{ rt }}">Answer in the task thread</label>
+      <label for="unblock-{{ rt }}">Reply in the task thread</label>
       <textarea id="unblock-{{ rt }}" name="body" rows="2" required placeholder=" "></textarea>
       <button type="submit">Send to the agent</button>
       <span class="hint" data-send-hint>Ctrl+Enter to send</span>
     </form>
+    {% endif %}
     <a class="need-open" href="{{ n.href }}">Open the task</a>
   {% endif %}
   {% else if n.need.key() == "no-progress" %}{% if let Some(rt) = n.reply_task %}

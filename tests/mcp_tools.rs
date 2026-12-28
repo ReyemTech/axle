@@ -1341,6 +1341,59 @@ store_matrix!(add_projects_via_mcp, |store: Arc<dyn Store>| async move {
     }
 });
 
+store_matrix!(human_question_task_update_accepts_choices, |store: Arc<
+    dyn Store,
+>| async move {
+    let server = start(store).await;
+    let agent = server.agent("mac", "claude-code").await;
+    let created = ok(
+        &agent,
+        "task_create",
+        json!({"title": "Choose a channel", "body": "", "requires_plan": false}),
+    )
+    .await;
+    let id = created["id"].as_str().unwrap();
+    ok(&agent, "task_claim", json!({"id": id})).await;
+    let (is_error, error) = call(
+        &agent,
+        "task_update",
+        json!({
+            "id": id,
+            "status": "blocked",
+            "reason": "Need a decision",
+            "waiting_on": {"human": true},
+            "ask": "Stable or preview?",
+            "options": ["Stable"]
+        }),
+    )
+    .await;
+    assert!(is_error && error.contains("2 to 4"), "{error}");
+    ok(
+        &agent,
+        "task_update",
+        json!({
+            "id": id,
+            "status": "blocked",
+            "reason": "Need a decision",
+            "waiting_on": {"human": true},
+            "ask": "Stable or preview?",
+            "options": ["Stable", "Preview"]
+        }),
+    )
+    .await;
+    let stored = server
+        .state
+        .store
+        .get_task(id.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let block = stored.block.unwrap();
+    assert_eq!(block.ask.as_deref(), Some("Stable or preview?"));
+    assert_eq!(block.options, ["Stable", "Preview"]);
+    agent.cancel().await.unwrap();
+});
+
 store_matrix!(task_list_hides_acked_and_auto_acked_done, |store: Arc<
     dyn Store,
 >| async move {

@@ -240,6 +240,10 @@ async fn transition_held(
         (
             TaskEventKind::Blocked,
             Some(BlockWrite {
+                ask: None,
+                options: None,
+                question_revision: None,
+                question_since: None,
                 reason: Some("waiting".into()),
                 ..BlockWrite::default()
             }),

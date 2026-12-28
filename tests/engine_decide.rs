@@ -1021,6 +1021,8 @@ store_matrix!(blocked_task_with_clean_pr_wakes_owner_once, |store: Arc<
             &owner,
             task,
             BlockInput {
+                ask: None,
+                options: None,
                 reason: Some("waiting for owner decision".into()),
                 waiting_on: Some(WaitingOn::Human),
                 ..Default::default()

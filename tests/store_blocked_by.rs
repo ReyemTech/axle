@@ -769,6 +769,8 @@ store_matrix!(
                 &owner,
                 waiter.id,
                 BlockInput {
+                    ask: None,
+                    options: None,
                     reason: Some("needs the API".into()),
                     waiting_on: Some(WaitingOn::Task(target.id)),
                     ..BlockInput::default()
@@ -954,6 +956,8 @@ store_matrix!(a_wait_on_a_merged_task_is_refused, |store: Arc<
             &owner,
             waiter.id,
             BlockInput {
+                ask: None,
+                options: None,
                 reason: Some("needs it".into()),
                 waiting_on: Some(WaitingOn::Task(target.id)),
                 ..BlockInput::default()
@@ -995,6 +999,8 @@ store_matrix!(
             &owner,
             waiter.id,
             BlockInput {
+                ask: None,
+                options: None,
                 reason: Some("needs it".into()),
                 waiting_on: Some(WaitingOn::Task(target.id)),
                 ..BlockInput::default()
@@ -1062,6 +1068,8 @@ async fn wait_on(env: &Env, owner: &Resolved, id: TaskId, on: TaskId) -> Result<
             owner,
             id,
             BlockInput {
+                ask: None,
+                options: None,
                 reason: Some("waiting".into()),
                 waiting_on: Some(WaitingOn::Task(on)),
                 ..BlockInput::default()

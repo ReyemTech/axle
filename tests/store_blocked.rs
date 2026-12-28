@@ -98,6 +98,8 @@ impl Env {
                 by,
                 t.id,
                 BlockInput {
+                    ask: None,
+                    options: None,
                     reason: Some("waiting".into()),
                     waiting_on: Some(on),
                     unblock: None,
@@ -134,6 +136,8 @@ store_matrix!(block_detail_is_stored_and_cleared, |store: Arc<
             &a,
             t.id,
             BlockInput {
+                ask: None,
+                options: None,
                 reason: Some("  needs the staging DB password\nsecond line ".into()),
                 waiting_on: Some(WaitingOn::External("  ops ticket OPS-12 ".into())),
                 unblock: Some("the password in the vault".into()),
@@ -186,6 +190,8 @@ store_matrix!(block_detail_is_stored_and_cleared, |store: Arc<
                 &a,
                 u.id,
                 BlockInput {
+                    ask: None,
+                    options: None,
                     reason: Some("x".into()),
                     waiting_on: None,
                     unblock: Some("u".repeat(501)),
@@ -217,6 +223,8 @@ store_matrix!(
                 &a,
                 t.id,
                 BlockInput {
+                    ask: None,
+                    options: None,
                     reason: None,
                     waiting_on: Some(WaitingOn::Human),
                     unblock: Some("paste the token in the thread".into()),
@@ -249,6 +257,8 @@ store_matrix!(
                 &a,
                 t.id,
                 BlockInput {
+                    ask: None,
+                    options: None,
                     reason: Some("needs the prod token".into()),
                     ..BlockInput::default()
                 },
@@ -340,6 +350,10 @@ store_matrix!(waits_that_could_never_end_are_refused, |store: Arc<
             latest_plan: None,
             archive_plans: false,
             block: Some(BlockWrite {
+                ask: None,
+                options: None,
+                question_revision: None,
+                question_since: None,
                 reason: Some("raw".into()),
                 waiting_on: Some(WaitingOn::Task(x.id)),
                 unblock: None,
@@ -695,6 +709,8 @@ store_matrix!(
                     &by,
                     parent.id,
                     BlockInput {
+                        ask: None,
+                        options: None,
                         reason: Some("waiting".into()),
                         waiting_on: Some(WaitingOn::Task(other.id)),
                         unblock: None,
@@ -735,6 +751,8 @@ store_matrix!(
                         &by,
                         t.id,
                         BlockInput {
+                            ask: None,
+                            options: None,
                             reason: Some(reason.into()),
                             ..BlockInput::default()
                         },

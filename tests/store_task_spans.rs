@@ -113,6 +113,8 @@ impl Fixture {
                 &self.owner,
                 task,
                 BlockInput {
+                    ask: None,
+                    options: None,
                     reason: Some("wait".into()),
                     waiting_on: Some(waiting_on),
                     ..BlockInput::default()

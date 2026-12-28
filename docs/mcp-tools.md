@@ -1105,6 +1105,8 @@ merged) changes no status.
 | `reason` | string | Why it is blocked, or a note for review. Only with `status`. |
 | `waiting_on` | object | With `status: blocked`: exactly one of `{"human": true}`, `{"task": "<id>"}` or `{"external": "<text>"}` (at most 500 characters). With `task`, `until` names the stage it must reach (`merged`, `released`, `deployed` or `done`; the default as for `related`); with anything else `until` is refused. |
 | `unblock` | string | With `status: blocked`: what would unblock it, at most 500 characters. |
+| `ask` | string | Optional question for `waiting_on: {"human": true}`; nonblank, at most 500 characters. Updating other block fields keeps it; re-asking creates a new revision. |
+| `options` | string array | Optional 2–4 distinct, single-line answers (at most 80 characters each); requires `ask`. |
 | `title` | string | New title. Creator or owner. |
 | `body` | string | New body. Creator or owner. |
 | `expected_prs` | positive integer or null | Creator or owner. Declare the total before the first PR lands. Omit to keep it or pass `null` to clear it. Changes stop at Merged or completion. |
@@ -1145,7 +1147,7 @@ then reads `…, edited by <agent>]` when someone other than the creator changed
 **Blocking.** `waiting_on` says what the task waits on: `human` puts it in the human's
 *Needs you* strip as "Blocked on you"; `task` links another task; `external` names something
 outside Axle. `status: blocked` on a task you already hold blocked updates it instead: pass
-any of `reason`, `waiting_on` and `unblock` (the rest are kept) and the history records
+any of `reason`, `waiting_on`, `unblock` or `ask` (the rest are kept) and the history records
 `block_updated` with the previous values. A task can't wait on itself, on its own parent or
 ancestor, on a done or cancelled task, on a task already at the wait's `until` stage
 (`axl-… is already released or further; nothing to wait for …`: the wait would be over before
