@@ -462,6 +462,67 @@ async fn security_alert_reconcile_catches_up_newest_open_alerts() {
 }
 
 #[tokio::test]
+async fn security_alert_reconcile_catches_up_missed_closures() {
+    let f = fixture().await;
+    axle::service::settings::set(
+        &*f.store,
+        f.clock.now(),
+        SettingScope::Project(f.project.id),
+        "work.triggers",
+        &json!({"security": {"on": "security_alert", "min_severity": "low"}}),
+    )
+    .await
+    .unwrap();
+    f.stub.get(
+        "/repos/acme/web/dependabot/alerts/12",
+        vec![
+            StubResponse::ok(json!({"number": 12, "state": "open", "security_advisory": {
+                "severity": "high", "summary": "Unsafe dependency"}})),
+            StubResponse::ok(
+                json!({"number": 12, "state": "dismissed", "security_advisory": {
+                "severity": "high", "summary": "Unsafe dependency"}}),
+            ),
+        ],
+    );
+    let hint = vec![WebhookHint::Alert {
+        kind: "dependabot".into(),
+        number: 12,
+    }];
+    assert_eq!(f.rules.observe(&repo(), &hint).await.unwrap(), 1);
+    let task = f.tasks().await.remove(0);
+    f.stub.get(
+        "/repos/acme/web/dependabot/alerts?state=open&sort=created&direction=desc&per_page=20",
+        vec![StubResponse::ok(json!([]))],
+    );
+    f.stub.get(
+        "/repos/acme/web/dependabot/alerts?state=auto_dismissed&sort=updated&direction=desc&per_page=20",
+        vec![StubResponse::ok(json!([]))],
+    );
+    f.stub.get(
+        "/repos/acme/web/dependabot/alerts?state=dismissed&sort=updated&direction=desc&per_page=20",
+        vec![StubResponse::ok(json!([{"number": 12}]))],
+    );
+    f.stub.get(
+        "/repos/acme/web/dependabot/alerts?state=fixed&sort=updated&direction=desc&per_page=20",
+        vec![StubResponse::ok(json!([]))],
+    );
+    f.stub.get(
+        "/repos/acme/web/code-scanning/alerts?state=open&sort=created&direction=desc&per_page=20",
+        vec![StubResponse::ok(json!([]))],
+    );
+    f.stub.get(
+        "/repos/acme/web/code-scanning/alerts?state=closed&sort=updated&direction=desc&per_page=20",
+        vec![StubResponse::ok(json!([]))],
+    );
+
+    assert_eq!(f.rules.reconcile().await.unwrap(), 1);
+    assert_eq!(
+        f.store.get_task(task.id).await.unwrap().unwrap().status,
+        TaskStatus::Cancelled
+    );
+}
+
+#[tokio::test]
 async fn security_alert_identity_is_scoped_to_each_rule() {
     let f = fixture().await;
     axle::service::settings::set(

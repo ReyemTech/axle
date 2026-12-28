@@ -114,17 +114,12 @@ struct RepoRow {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AlertState {
-    number: i64,
     state: String,
     severity: Option<String>,
     title: Option<String>,
 }
 
 fn alert_state(kind: &str, body: serde_json::Value) -> Result<AlertState, TaskSourceError> {
-    let number = body
-        .get("number")
-        .and_then(serde_json::Value::as_i64)
-        .ok_or_else(|| adapter("GitHub alert response has no number"))?;
     let state = body
         .get("state")
         .and_then(serde_json::Value::as_str)
@@ -162,7 +157,6 @@ fn alert_state(kind: &str, body: serde_json::Value) -> Result<AlertState, TaskSo
         )
     };
     Ok(AlertState {
-        number,
         state,
         severity,
         title,
@@ -191,6 +185,25 @@ fn alert_list_path(kind: &str) -> String {
         "code-scanning"
     };
     format!("/{endpoint}/alerts?state=open&sort=created&direction=desc&per_page=20")
+}
+
+fn closed_alert_list_paths(kind: &str) -> Vec<String> {
+    let endpoint = if kind == "dependabot" {
+        "dependabot"
+    } else {
+        "code-scanning"
+    };
+    let states: &[&str] = if kind == "dependabot" {
+        &["auto_dismissed", "dismissed", "fixed"]
+    } else {
+        &["closed"]
+    };
+    states
+        .iter()
+        .map(|state| {
+            format!("/{endpoint}/alerts?state={state}&sort=updated&direction=desc&per_page=20")
+        })
+        .collect()
 }
 
 fn alert_path(kind: &str, number: i64) -> String {
@@ -367,9 +380,14 @@ impl GithubEventRules {
                     changed += self.apply(&project, rule, &repo, branch, state).await?;
                 }
             }
-            for rule in rules.iter().filter(|r| r.on == "security_alert") {
-                for kind in ["dependabot", "code_scanning"] {
-                    let path = alert_list_path(kind);
+            let alert_rules: Vec<_> = rules.iter().filter(|r| r.on == "security_alert").collect();
+            for kind in ["dependabot", "code_scanning"] {
+                if alert_rules.is_empty() {
+                    break;
+                }
+                let paths =
+                    std::iter::once(alert_list_path(kind)).chain(closed_alert_list_paths(kind));
+                for path in paths {
                     let alerts = match self
                         .client
                         .get_fresh::<Vec<serde_json::Value>>(&repo, &path)
@@ -389,14 +407,12 @@ impl GithubEventRules {
                             continue;
                         }
                     };
-                    for alert in alerts.into_iter().take(20) {
-                        let Some(number) = alert.get("number").and_then(serde_json::Value::as_i64)
-                        else {
-                            continue;
-                        };
-                        changed += self
-                            .observe_alert(&project, rule, &repo, kind, number)
-                            .await?;
+                    for body in alerts.into_iter().take(20) {
+                        for rule in &alert_rules {
+                            changed += self
+                                .observe_alert_body(&project, rule, &repo, kind, body.clone())
+                                .await?;
+                        }
                     }
                 }
             }
@@ -591,10 +607,29 @@ impl GithubEventRules {
                 .await
                 .map_err(adapter)?,
         )?;
-        let alert = alert_state(kind, body)?;
-        if alert.number != number {
+        if body.get("number").and_then(serde_json::Value::as_i64) != Some(number) {
             return Err(adapter("GitHub returned a different alert number"));
         }
+        self.observe_alert_body(project, rule, repo, kind, body)
+            .await
+    }
+
+    /// Applies one fresh GitHub alert response to a rule.
+    async fn observe_alert_body(
+        &self,
+        project: &Project,
+        rule: &Rule,
+        repo: &RepoRef,
+        kind: &str,
+        body: serde_json::Value,
+    ) -> Result<usize, TaskSourceError> {
+        let Some(number) = body.get("number").and_then(serde_json::Value::as_i64) else {
+            return Ok(0);
+        };
+        if !matches!(kind, "dependabot" | "code_scanning") || number <= 0 {
+            return Ok(0);
+        }
+        let alert = alert_state(kind, body)?;
         let host = format!("{}/{}/{repo}/{kind}/{number}", project.id, rule.name);
         let previous = self
             .store
