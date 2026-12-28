@@ -224,6 +224,8 @@ run_one() {
       timed_out=true
       kill -TERM -- "-$AGENT_PID" 2>/dev/null || true
       sleep 2
+      # An agent that ignores or traps TERM would block the wait below: kill it.
+      kill_agent
       break
     fi
     sleep 0.2

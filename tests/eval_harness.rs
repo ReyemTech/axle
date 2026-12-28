@@ -29,6 +29,17 @@ fn repo() -> PathBuf {
 /// Runs `run.sh ARGS --out DIR/out` with a fake agent running `script`. With `axl` (a fake
 /// too), the fakes are also first on PATH, so any process the runner starts runs `script`.
 fn run_eval(dir: &Path, script: &str, args: &[&str], axl: Option<&Path>) -> Output {
+    run_eval_with(dir, script, args, axl, &[])
+}
+
+/// `run_eval` with extra environment variables for `run.sh`.
+fn run_eval_with(
+    dir: &Path,
+    script: &str,
+    args: &[&str],
+    axl: Option<&Path>,
+    envs: &[(&str, &str)],
+) -> Output {
     let bin = dir.join("bin");
     let agent = fake_bin(&bin, "claude", CLAUDE);
     std::fs::write(bin.join("script"), script).unwrap();
@@ -52,6 +63,7 @@ fn run_eval(dir: &Path, script: &str, args: &[&str], axl: Option<&Path>) -> Outp
         .env("TMPDIR", dir)
         .env_remove("AXL_EVAL_REAL")
         .env_remove("AXL_EVAL_MAX_USD")
+        .envs(envs.iter().copied())
         .output()
         .unwrap()
 }
@@ -212,6 +224,30 @@ fn an_auth_failure_is_infrastructure() {
             .as_str()
             .unwrap()
             .contains("Not logged in"),
+        "{r}"
+    );
+}
+
+#[test]
+fn an_agent_that_ignores_term_is_killed_at_the_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = "trap '' TERM\nsleep 300 &\nwait\n";
+    let out = run_eval_with(
+        dir.path(),
+        script,
+        &["--scenario", "claim-before-work", "--runs", "1"],
+        None,
+        &[("AXL_EVAL_TIMEOUT", "2")],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", describe(&out));
+    let report = report(dir.path());
+    let r = result(&report, "claim-before-work");
+    assert_eq!(r["infra"], 1, "{r}");
+    assert!(
+        r["infra_reasons"][0]
+            .as_str()
+            .unwrap()
+            .contains("timed out"),
         "{r}"
     );
 }
