@@ -3047,6 +3047,86 @@ async fn a_confirmed_unanswered_wake_from_16_minutes_ago_no_longer_counts() {
     assert_eq!(routed_to(out), s.session.id);
 }
 
+// A deferred batch of task wakes (to their owner) goes out as one task-less prompt, so the
+// bridge's `sent` report names no task: it still confirms the batch, whose expiry then counts
+// as unanswered.
+#[tokio::test]
+async fn a_confirmed_deferred_batch_is_not_marked_undelivered() {
+    let env = Env::new().await;
+    let s = env.session("s").await;
+    env.idle(&s).await;
+    let (one, two) = (env.task("one").await, env.task("two").await);
+    env.claim(&s, one.id).await;
+    env.claim(&s, two.id).await;
+    let pending = |task: TaskId| axle::store::PendingWake {
+        session: s.session.id,
+        task: Some(task),
+        trigger: WakeTrigger::HumanPost,
+        from: None,
+        at: env.now(),
+    };
+    env.store
+        .defer_wakes(&[pending(one.id), pending(two.id)])
+        .await
+        .unwrap();
+    env.advance(Duration::seconds(6));
+    env.idle(&s).await;
+    assert_eq!(
+        env.wake.fire_pending(s.session.id).await.unwrap(),
+        Some(s.session.id)
+    );
+    assert!(
+        env.wake
+            .report(s.session.id, None, WakeOutcome::Sent, None)
+            .await
+            .unwrap()
+    );
+    env.advance(Duration::minutes(2) + Duration::seconds(1));
+    env.idle(&s).await;
+    env.wake.tick().await.unwrap();
+    assert_eq!(expired_details(&env, s.session.id).await, [None]);
+    assert_eq!(unanswered(&env, s.session.id).await, 1);
+}
+
+// A `sent` report that arrives after the reservation expired as `undelivered` (a harness that
+// held the wake) still confirms it: the wake counts as unanswered, once.
+#[tokio::test]
+async fn a_sent_report_after_the_expiry_confirms_the_wake() {
+    let env = Env::new().await;
+    let s = env.session("s").await;
+    env.idle(&s).await;
+    let task = env.task("slow").await;
+    routed_to(
+        env.wake
+            .route(&task, WakeTrigger::Queue, None)
+            .await
+            .unwrap(),
+    );
+    env.advance(Duration::minutes(2) + Duration::seconds(1));
+    env.busy(&s).await;
+    env.wake.tick().await.unwrap();
+    let undelivered = Some("undelivered".to_string());
+    assert_eq!(
+        expired_details(&env, s.session.id).await,
+        std::slice::from_ref(&undelivered)
+    );
+    assert_eq!(unanswered(&env, s.session.id).await, 0);
+
+    for _ in 0..2 {
+        assert!(
+            env.wake
+                .report(s.session.id, Some(task.id), WakeOutcome::Sent, None)
+                .await
+                .unwrap()
+        );
+    }
+    assert_eq!(
+        expired_details(&env, s.session.id).await,
+        [undelivered, None]
+    );
+    assert_eq!(unanswered(&env, s.session.id).await, 1);
+}
+
 // A held wake (the harness could not take it yet) passes the session over for the task only
 // for the task gap: then the queue offers it the task again.
 #[tokio::test]

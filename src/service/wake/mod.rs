@@ -4012,6 +4012,45 @@ impl WakeService {
             }))
     }
 
+    /// A `Sent` report that came after its reservation expired as `undelivered` (a harness
+    /// that held the wake): the wake did reach the session, so a plain `expired` row is
+    /// appended for it and it counts as unanswered. The log is never rewritten.
+    async fn confirm_late(
+        &self,
+        session: SessionId,
+        task: TaskId,
+        last: &WakeAttempt,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        let expired = AttemptQuery {
+            kind: WakeKind::Wake,
+            outcome: WakeOutcome::Expired,
+            session: Some(session),
+            task: Some(task),
+            from_agent: None,
+            triggers: None,
+            since: last.at,
+            per_prompt: false,
+        };
+        let newest = self.store.wake_attempts(&expired, 1).await?;
+        if newest
+            .first()
+            .is_some_and(|e| e.detail.as_deref() == Some(UNDELIVERED))
+        {
+            self.log(Attempt {
+                trigger: last.trigger,
+                task: Some(task),
+                session: Some(session),
+                from: last.from_agent_id,
+                outcome: WakeOutcome::Expired,
+                detail: None,
+                at: now,
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
     /// Forgets the settled flushes whose time has come at `now`: the caller sends deferred
     /// wakes right after. Flushes still in the future stay.
     fn settled_flushed(&self, now: OffsetDateTime) {
@@ -4262,7 +4301,10 @@ impl WakeService {
                 }
             }
             WakeOutcome::Sent => {
-                if let Some(t) = task {
+                // A report naming no task confirms the session's newest wake, whose task (a
+                // deferred batch's) is what its expiry is checked against (`wake_reached`).
+                let last = self.store.last_wake_sent(session).await?;
+                if let Some(t) = task.or_else(|| last.as_ref().and_then(|l| l.task_id)) {
                     self.note(
                         t,
                         TaskEventKind::WakeSent,
@@ -4271,6 +4313,9 @@ impl WakeService {
                         now,
                     )
                     .await?;
+                    if let Some(last) = &last {
+                        self.confirm_late(session, t, last, now).await?;
+                    }
                 }
                 self.emit(Event::WakeResult {
                     session,
