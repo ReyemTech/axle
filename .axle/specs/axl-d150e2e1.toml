@@ -1,0 +1,21 @@
+# .axle/specs/axl-d150e2e1.toml: Webhook B, answer GitHub at once, then work in a worker
+
+[[spec]]
+name = "webhook-answers-before-any-github-call"
+run = "cargo test --test server http_forge_webhook::delivery_is_answered_before_any_github_call"
+expect = "fail"
+
+[[spec]]
+name = "queued-redelivery-is-duplicate-and-applies-once"
+run = "cargo test --test server http_forge_webhook::redelivery_of_a_queued_delivery_is_a_duplicate"
+expect = "fail"
+
+[[spec]]
+name = "queued-delivery-survives-a-dead-worker"
+run = "cargo test --test store_ship store_webhooks::queued_delivery_is_reclaimed_after_its_lease::sqlite"
+expect = "fail"
+
+[[spec]]
+name = "failed-processing-is-retried-not-lost"
+run = "cargo test --test server http_forge_webhook::a_failed_delivery_is_retried_until_it_succeeds"
+expect = "fail"
