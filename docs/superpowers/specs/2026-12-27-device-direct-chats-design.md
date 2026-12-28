@@ -1,9 +1,9 @@
 # Device-scoped direct chats
 
 Paired mobile devices need to list the history of human–agent conversations.
-`GET /v1/operator/chats` is available to device, teammate, and owner operator
-credentials and returns only the authenticated operator's direct messages
-across sessions. The inbox continues to serve its existing purpose.
+`GET /v1/operator/chats` is available to device and owner operator credentials
+and returns only the authenticated operator's direct messages across sessions.
+The inbox continues to serve its existing purpose.
 
 The response contains message ID, agent identity (ID, project ID, host, and
 harness), direction, subject, body, and creation time. The endpoint is read-only.
