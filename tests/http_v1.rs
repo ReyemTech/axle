@@ -3725,6 +3725,60 @@ async fn autonomy_status_project_filter() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+/// A queued task nobody was routed to is listed under `not_offered`, its why the
+/// `not_routed` note.
+#[tokio::test]
+async fn autonomy_not_offered_lists_a_not_routed_task() {
+    let app = app().await;
+    let token = app.token().await;
+    app.register(&token, "github.com/acme/a").await;
+    let project = app.project_id("github.com/acme/a").await;
+    let task = app
+        .state
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: project,
+                title: "nobody can take it".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tasks SET sanctioned = 1 WHERE id = ?")
+        .bind(task.id.to_string())
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let task = app.state.store.get_task(task.id).await.unwrap().unwrap();
+    // The only session has no wake channel: queued, and not routed.
+    let out = app
+        .state
+        .wake
+        .route(&task, WakeTrigger::Queue, None)
+        .await
+        .unwrap();
+    assert_eq!(out, axle::service::wake::RouteOutcome::Queued);
+    let note = axle::service::wake::current_not_routed(&*app.state.store, &task, app.clock.now())
+        .await
+        .unwrap()
+        .and_then(|e| e.note)
+        .expect("a current not_routed note");
+    let (status, body) =
+        get_json(&app, "/v1/autonomy?project=github.com/acme/a", Some(&token)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["projects"][0]["not_offered"],
+        json!([{
+            "task": task.id,
+            "short_id": axle::domain::short_id(task.id),
+            "why": note,
+        }]),
+        "{body}"
+    );
+}
+
 #[tokio::test]
 async fn autonomy_status_requires_token() {
     let app = app().await;

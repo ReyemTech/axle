@@ -98,9 +98,12 @@ minutes, and the task goes to another free session or waits for pull.
 ## A task is queued but nobody is woken
 
 Open the task: under its lease line the page shows **Not routed: …** (and `task_get` returns
-`not_routed`) when Axle woke and reserved no session for it. Axle records it once per routing
-episode, until the task is routed, claimed or released again. The payload counts why each
-session in the task's projects was passed over:
+`not_routed`) when Axle woke and reserved no session for it. The project's autonomy panel
+and `/v1/autonomy` list it under "Waiting for an agent" (`not_offered`). Axle records a new
+one only when the set of reasons changes, at most once every 5 minutes, until the task is
+routed, claimed or released again. While a session is busy the first one waits until the
+task has been queued a minute. The payload counts why each session in the task's projects
+was passed over, and names up to 6 live sessions (`sessions`: host, harness, reason):
 
 | Reason | What it means | What to do |
 |---|---|---|
@@ -111,12 +114,14 @@ session in the task's projects was passed over:
 | `creator_session` / `creator_agent` | It created or released the task, or its agent asked for it from another project. Creating it does not count once the task has been unblocked, nor does a release before that. | Expected; another session takes it. |
 | `subscription_held` | Its account is at `work.autonomy_limit_percent`. | Wait for the window, or raise the limit. |
 | `capped`, `gave_up` | Over its wake caps, or a wake for this task already failed there. | Wait; the ticker retries capped sessions. |
+| `live_claims` ("is at its build cap (3/3)") | The idle session already holds `work.max_parallel_builds` live `claimed` tasks. | Let it finish or release one, or raise `work.max_parallel_builds`. |
+| `busy` | Mid-turn, settling after a turn, or reserved for another wake. | Wait; it is offered the task when its turn ends. |
 | `turn_unknown` | The session never reported a turn. | Send it any prompt. |
 | `stale` | It stopped heartbeating. | Restart it. |
 | `held: paused` / `quiet` | Wake-ups are paused, or the project is in its quiet hours. | Resume wake-ups, or wait for the hours to end. |
 
-A busy session that can take the task counts as reserved, not as "not routed": it gets the
-task when its turn ends.
+A busy session that can take the task usually gets it when its turn ends, so with one in
+scope the first note waits a minute.
 
 ## All OpenCode chats are one session
 

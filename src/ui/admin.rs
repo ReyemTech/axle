@@ -112,7 +112,8 @@ impl AutonomyView {
         use crate::domain::{WakeTrigger, short_id};
         use crate::service::autonomy::summary::{self, State};
         let now = state.clock.now();
-        let s = state.autonomy.status(project).await?;
+        let mut s = state.autonomy.status(project).await?;
+        crate::service::wake::add_unrouted(&*state.store, project, &mut s.not_offered, now).await?;
         let mode_label = summary::mode_label(s.mode);
         let held = s.held_short().map(|r| format!("held: {r}"));
         let summary = match s.state() {

@@ -1805,8 +1805,9 @@ is read-only; there is no editor.
   - "API budget: $4.10 of $20.00 used today, $15.90 left", only while an API-key session is
     live;
   - **Holding**: every hold in words; **Nudging**: the tasks autonomy is resuming, "nudge 2
-    of 3" and when the next step is due; **Offered, not claimed yet**: open tasks pick up
-    offered that nobody claimed, with when they are offered again;
+    of 3" and when the next step is due; **Waiting for an agent**: open tasks pick up
+    offered that nobody claimed, with when they are offered again, and queued tasks that
+    were not routed, with the `not_routed` note saying why;
   - **Recent autonomous wakes**: the last five, with what started each one (resume, pick up,
     chain) and why;
   - **Turn autonomy off…**: the kill switch. It sets the project's `work.autonomy` to `off`

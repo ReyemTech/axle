@@ -2271,6 +2271,7 @@ impl AxleMcp {
                     "reasons": p.get("reasons").cloned().unwrap_or(Value::Null),
                     "held": p.get("held").cloned().unwrap_or(Value::Null),
                     "hints": p.get("hints").cloned().unwrap_or(Value::Null),
+                    "sessions": p.get("sessions").cloned().unwrap_or(Value::Null),
                 })
             }
         };

@@ -825,8 +825,10 @@ async fn store_calls_per_route() {
     // A project page reads source configuration and queued lifecycle-effect health.
     // Findings: one list read, plus one history read per listed note (none here).
     // Docs: one more list read, of the project's open docs (no bodies).
-    budget("project page", &project_page, 21);
-    budget("project page, boosted", &project_boosted, 19);
+    // Waiting for an agent: one list read of its open tasks, plus one history read per
+    // sanctioned one (none here) for a current `not_routed` note.
+    budget("project page", &project_page, 22);
+    budget("project page, boosted", &project_boosted, 20);
     // Settings: every scope's rows in one read and the projects (both cached for 30 s) and
     // the top bar, which includes the unread count (GitHub credentials moved to the Tokens
     // page). Config files: the open pending changes and the refused files, one read each.
