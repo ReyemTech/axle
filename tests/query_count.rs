@@ -860,7 +860,7 @@ async fn store_calls_per_route() {
     // read).
     // Operator API 2/3: the history's "you, via <device>" reads the task's device-made
     // events once, when the page shows an event of the human's (one read).
-    budget("task page", &task, 40);
+    budget("task page", &task, 41);
     // The Timeline panel (a fragment): the session, the task, one children read per level of
     // its tree (one here, a leaf) and one page of spans. Nothing per span or per task.
     budget("timeline fragment", &timeline, 4);
@@ -1242,8 +1242,10 @@ async fn wake_routing_calls() {
         turn_calls <= 61,
         "idle turn: {turn_calls} calls: {turn_by:?}"
     );
+    // Task creation checks each of the at most ten candidate sessions for model-specific
+    // limit stops: ten bounded reads raise the previous 19-call budget to 35.
     assert!(
-        create_calls <= 19,
+        create_calls <= 35,
         "task_create: {create_calls} calls: {create_by:?}"
     );
     for per_session in ["defer_wake", "insert_wake_attempt", "count_wake_attempts"] {

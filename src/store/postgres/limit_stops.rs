@@ -147,7 +147,8 @@ impl PostgresStore {
         id: &str,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
-        Ok(sqlx::query(
+        let mut tx = self.db.write().await?;
+        let changed = sqlx::query(
             "UPDATE limit_continuations SET cancelled_at = $1
               WHERE scope_id = $2 AND stop_id = $3 AND session_id = $4
                 AND cancelled_at IS NULL AND sent_at IS NULL
@@ -158,10 +159,12 @@ impl PostgresStore {
         .bind(id)
         .bind(session.as_uuid())
         .bind(now - time::Duration::minutes(2))
-        .execute(&mut *self.db.write().await?)
+        .execute(&mut *tx)
         .await?
         .rows_affected()
-            == 1)
+            == 1;
+        tx.commit().await?;
+        Ok(changed)
     }
 
     pub(super) async fn due_limit_continues(
@@ -192,17 +195,20 @@ impl PostgresStore {
         id: &str,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
-        Ok(sqlx::query(
+        let mut tx = self.db.write().await?;
+        let changed = sqlx::query(
             "UPDATE limit_continuations SET sent_at = $1
               WHERE scope_id = $2 AND stop_id = $3 AND cancelled_at IS NULL AND sent_at IS NULL",
         )
         .bind(now)
         .bind(self.db.scope_id().as_uuid())
         .bind(id)
-        .execute(&mut *self.db.write().await?)
+        .execute(&mut *tx)
         .await?
         .rows_affected()
-            == 1)
+            == 1;
+        tx.commit().await?;
+        Ok(changed)
     }
 
     pub(super) async fn claim_limit_continue(
@@ -210,7 +216,8 @@ impl PostgresStore {
         id: &str,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
-        Ok(sqlx::query(
+        let mut tx = self.db.write().await?;
+        let changed = sqlx::query(
             "UPDATE limit_continuations SET claimed_at = $1
               WHERE scope_id = $2 AND stop_id = $3 AND cancelled_at IS NULL AND sent_at IS NULL
                 AND (claimed_at IS NULL OR claimed_at <= $4)",
@@ -219,9 +226,11 @@ impl PostgresStore {
         .bind(self.db.scope_id().as_uuid())
         .bind(id)
         .bind(now - time::Duration::minutes(2))
-        .execute(&mut *self.db.write().await?)
+        .execute(&mut *tx)
         .await?
         .rows_affected()
-            == 1)
+            == 1;
+        tx.commit().await?;
+        Ok(changed)
     }
 }

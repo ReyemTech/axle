@@ -165,7 +165,8 @@ impl SqliteStore {
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
         let scope = self.db.scope();
-        Ok(sqlx::query(
+        let mut tx = self.db.write().await?;
+        let changed = sqlx::query(
             "UPDATE limit_continuations SET cancelled_at = ?2
               WHERE scope_id = ?1 AND stop_id = ?3 AND session_id = ?4
                 AND cancelled_at IS NULL AND sent_at IS NULL
@@ -176,10 +177,12 @@ impl SqliteStore {
         .bind(id)
         .bind(session.to_string())
         .bind(ts::enc(now - time::Duration::minutes(2)))
-        .execute(&mut *self.db.write().await?)
+        .execute(&mut *tx)
         .await?
         .rows_affected()
-            == 1)
+            == 1;
+        tx.commit().await?;
+        Ok(changed)
     }
 
     pub(super) async fn due_limit_continues(
@@ -212,17 +215,20 @@ impl SqliteStore {
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
         let scope = self.db.scope();
-        Ok(sqlx::query(
+        let mut tx = self.db.write().await?;
+        let changed = sqlx::query(
             "UPDATE limit_continuations SET sent_at = ?2
               WHERE scope_id = ?1 AND stop_id = ?3 AND cancelled_at IS NULL AND sent_at IS NULL",
         )
         .bind(scope)
         .bind(ts::enc(now))
         .bind(id)
-        .execute(&mut *self.db.write().await?)
+        .execute(&mut *tx)
         .await?
         .rows_affected()
-            == 1)
+            == 1;
+        tx.commit().await?;
+        Ok(changed)
     }
 
     pub(super) async fn claim_limit_continue(
@@ -231,7 +237,8 @@ impl SqliteStore {
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
         let scope = self.db.scope();
-        Ok(sqlx::query(
+        let mut tx = self.db.write().await?;
+        let changed = sqlx::query(
             "UPDATE limit_continuations SET claimed_at = ?2
               WHERE scope_id = ?1 AND stop_id = ?3 AND cancelled_at IS NULL AND sent_at IS NULL
                 AND (claimed_at IS NULL OR claimed_at <= ?4)",
@@ -240,9 +247,11 @@ impl SqliteStore {
         .bind(ts::enc(now))
         .bind(id)
         .bind(ts::enc(now - time::Duration::minutes(2)))
-        .execute(&mut *self.db.write().await?)
+        .execute(&mut *tx)
         .await?
         .rows_affected()
-            == 1)
+            == 1;
+        tx.commit().await?;
+        Ok(changed)
     }
 }
