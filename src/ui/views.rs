@@ -347,10 +347,18 @@ impl<'a> Labels<'a> {
             .collect())
     }
 
-    /// Reads the children of every task in `tasks` not read yet, and of their parents (a
-    /// follow-up beside a card's task, `cached_children`), and their holders' heartbeats, in
-    /// one read each, for the cards about to be built (`children`, `heartbeat`).
+    /// Reads the claimed tasks' PRs, then the children of every task in `tasks` not read yet,
+    /// and of their parents (a follow-up beside a card's task, `cached_children`), and their
+    /// holders' heartbeats, in one read each for the cards about to be built.
     pub(super) async fn prefetch_children(&mut self, tasks: &[Task]) -> StoreResult<()> {
+        let ids: Vec<TaskId> = tasks
+            .iter()
+            .filter(|task| task.status == TaskStatus::Claimed)
+            .map(|task| task.id)
+            .collect();
+        if !ids.is_empty() {
+            self.task_prs(&ids).await?;
+        }
         let missing: Vec<TaskId> = tasks
             .iter()
             .flat_map(|t| std::iter::once(t.id).chain(t.parent_id))
@@ -1188,7 +1196,8 @@ async fn card(labels: &mut Labels<'_>, ctx: CardCtx, task: &Task) -> StoreResult
             .await
             .auto_complete()
     {
-        match labels.store.task_pr(task.id).await? {
+        let prs = labels.task_prs(&[task.id]).await?;
+        match crate::store::current_pr(&prs) {
             Some(pr) if pr.state == crate::domain::PrState::Open => match pr.head_sha {
                 Some(head) => super::checks::specs_wait(labels.store, task.id, &head).await?,
                 None => None,
