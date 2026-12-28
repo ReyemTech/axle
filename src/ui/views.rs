@@ -2249,12 +2249,14 @@ async fn columns(
                     stages
                         .columns(
                             labels,
-                            ctx,
-                            compact,
-                            &urgent,
-                            &overlaps,
-                            project.is_none(),
-                            &all_settings,
+                            StageColumnsCtx {
+                                ctx,
+                                compact,
+                                urgent: &urgent,
+                                overlaps: &overlaps,
+                                show_project: project.is_none(),
+                                all_settings: &all_settings,
+                            },
                         )
                         .await?,
                 );
@@ -2511,6 +2513,15 @@ struct ShippingCtx<'a> {
     scope: Scope,
     cap: usize,
     expand: &'a Expand,
+}
+
+struct StageColumnsCtx<'a> {
+    ctx: CardCtx,
+    compact: bool,
+    urgent: &'a HashSet<TaskId>,
+    overlaps: &'a OverlapCounts,
+    show_project: bool,
+    all_settings: &'a crate::service::settings::AllEffective,
 }
 
 /// The delivery decoration of a single live card, as the board gives it: PR chip, and for a
@@ -2885,13 +2896,16 @@ impl StageBoard {
     async fn columns(
         &self,
         labels: &mut Labels<'_>,
-        ctx: CardCtx,
-        compact: bool,
-        urgent: &HashSet<TaskId>,
-        overlaps: &OverlapCounts,
-        show_project: bool,
-        all_settings: &crate::service::settings::AllEffective,
+        options: StageColumnsCtx<'_>,
     ) -> StoreResult<Vec<ColumnView>> {
+        let StageColumnsCtx {
+            ctx,
+            compact,
+            urgent,
+            overlaps,
+            show_project,
+            all_settings,
+        } = options;
         let mut out = Vec::with_capacity(self.stages.len());
         let tasks: Vec<Task> = self.placed.iter().map(|p| p.2.clone()).collect();
         labels
