@@ -199,6 +199,9 @@ const GIB: u64 = 1024 * 1024 * 1024;
 /// fail under 2 GiB.
 pub fn disk(dir: &Path) -> Check {
     let name = "disk";
+    // A relative `dir` (`CARGO_TARGET_DIR=target`) ends its ancestors at "", not the cwd.
+    let absolute = std::env::current_dir().map(|cwd| cwd.join(dir));
+    let dir = absolute.as_deref().unwrap_or(dir);
     let Some(dir) = dir.ancestors().find(|d| d.exists()) else {
         return Check::new(name, Outcome::Warn, "no folder to measure", None);
     };

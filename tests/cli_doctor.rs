@@ -148,3 +148,10 @@ fn configured_models_are_read_from_the_harness_configs() {
         Some("gpt-5")
     );
 }
+
+#[test]
+fn a_relative_missing_target_dir_measures_the_current_folder() {
+    let c = doctor::disk(std::path::Path::new("no-such-target-dir/debug"));
+    // Any outcome: only the free space decides it, not a missing folder.
+    assert!(c.detail.contains("GiB free on"), "{c:?}");
+}
