@@ -28,6 +28,59 @@ pub struct Ran {
     pub duration: Duration,
     /// The end of stdout and stderr, interleaved as written.
     pub output: String,
+    /// Explicit test counts seen anywhere in the output, before the diagnostic tail is trimmed.
+    pub test_counts: TestCounts,
+}
+
+/// Test-count evidence from Cargo's test harness output. `running` and `test result` repeat
+/// the same count, so the former wins when present; summaries are a fallback.
+#[derive(Debug, Default)]
+pub struct TestCounts {
+    running_lines: usize,
+    running_total: u64,
+    summary_lines: usize,
+    summary_total: u64,
+}
+
+impl TestCounts {
+    pub fn is_explicit_zero(&self) -> bool {
+        if self.running_lines > 0 {
+            self.running_total == 0
+        } else {
+            self.summary_lines > 0 && self.summary_total == 0
+        }
+    }
+}
+
+fn count_test_line(counts: &mut TestCounts, line: &str) {
+    let line = line.trim();
+    if let Some(rest) = line.strip_prefix("running ")
+        && let Some((number, suffix)) = rest.split_once(' ')
+        && suffix.starts_with("test")
+        && let Ok(number) = number.parse::<u64>()
+    {
+        counts.running_lines += 1;
+        counts.running_total = counts.running_total.saturating_add(number);
+        return;
+    }
+    let Some(summary) = line.strip_prefix("test result:") else {
+        return;
+    };
+    let words: Vec<&str> = summary.split_whitespace().collect();
+    let mut total = 0u64;
+    let mut has_count = false;
+    for pair in words.windows(2) {
+        if ["passed;", "failed;", "ignored;", "measured;"].contains(&pair[1])
+            && let Ok(number) = pair[0].parse::<u64>()
+        {
+            total = total.saturating_add(number);
+            has_count = true;
+        }
+    }
+    if has_count {
+        counts.summary_lines += 1;
+        counts.summary_total = counts.summary_total.saturating_add(total);
+    }
 }
 
 impl Ran {
@@ -54,6 +107,7 @@ pub async fn run(
         timed_out: false,
         duration: started.elapsed(),
         output,
+        test_counts: TestCounts::default(),
     };
     let mut cmd = tokio::process::Command::new("sh");
     cmd.arg("-c")
@@ -83,17 +137,30 @@ pub async fn run(
     // Keeps only the end of the output, so a flood cannot exhaust memory.
     let reader = tokio::spawn(async move {
         let mut buf = Vec::new();
+        let mut counts = TestCounts::default();
+        let mut line = Vec::new();
         let mut chunk = [0u8; 8192];
         while let Ok(n) = stdout.read(&mut chunk).await {
             if n == 0 {
                 break;
+            }
+            for byte in &chunk[..n] {
+                if *byte == b'\n' {
+                    count_test_line(&mut counts, &String::from_utf8_lossy(&line));
+                    line.clear();
+                } else if line.len() < 256 {
+                    line.push(*byte);
+                }
             }
             buf.extend_from_slice(&chunk[..n]);
             if buf.len() > 2 * OUTPUT_KEEP {
                 buf.drain(..buf.len() - OUTPUT_KEEP);
             }
         }
-        buf
+        if !line.is_empty() {
+            count_test_line(&mut counts, &String::from_utf8_lossy(&line));
+        }
+        (buf, counts)
     });
     let pid = child.id().and_then(|p| i32::try_from(p).ok());
     let (status, timed_out) = tokio::select! {
@@ -122,7 +189,7 @@ pub async fn run(
             std::process::exit(code);
         }
     };
-    let buf = tokio::time::timeout(DRAIN, reader)
+    let (buf, test_counts) = tokio::time::timeout(DRAIN, reader)
         .await
         .ok()
         .and_then(Result::ok)
@@ -144,6 +211,7 @@ pub async fn run(
         timed_out,
         duration: started.elapsed(),
         output,
+        test_counts,
     }
 }
 

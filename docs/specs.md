@@ -82,9 +82,18 @@ the file whose name is in the branch name (`feat/axl-1db6f3bf-x` runs `axl-1db6f
 | `xpass` | `expect = "fail"` | passes | **fails**: the mark is stale, remove it |
 | `fail` | none, or any mark when it times out | fails or times out | **fails** |
 
+For a run line that starts with `cargo test`, `axl check` reads the Cargo test harness's
+`running N tests` and `test result` counts across the whole command. If every reported binary
+ran zero tests, the spec is a hard `fail` with the reason `no tests matched`, even when it is
+marked `expect = "fail"`. A run line that starts with `cargo nextest run` gets
+`--no-tests=fail` added automatically, and an explicit nextest zero-test result is reported
+the same way. Commands with no recognized test-count output and other kinds of commands keep
+their existing exit-code behavior.
+
 `xpass` failing the check is strict xfail: a spec can only stop being marked in a diff that
 removes the mark, and a mark cannot go stale unnoticed. `axl check` never reads the test's
-output, only the exit code, so it works for any language.
+output beyond these explicit Cargo test counts and nextest's empty-selection message, so specs
+for other languages continue to work from their exit code.
 
 ## Completion
 

@@ -19,6 +19,7 @@ pub const SPECS_DIR: &str = ".axle/specs";
 pub const DEFAULT_TIMEOUT_SECS: u64 = 600;
 /// The output lines shown under a failing spec.
 const OUTPUT_LINES: usize = 20;
+const NO_TESTS_MATCHED: &str = "no tests matched";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -185,17 +186,28 @@ pub async fn check(root: &Path, specs: &[Spec]) -> Vec<SpecResult> {
     let mut stop = run::Stop::listen();
     let mut results = Vec::with_capacity(specs.len());
     for spec in specs {
+        let command = cargo_nextest_no_tests_fail(&spec.run);
         let rule = Rule {
             id: spec.name.clone(),
-            action: super::Action::Run(spec.run.clone()),
+            action: super::Action::Run(command.clone()),
             paths: None,
             unless_changed: None,
             timeout: spec.timeout,
         };
-        let ran = run::run(root, &rule, &spec.run, "", None, &mut stop).await;
-        let passed = ran.passed();
+        let mut ran = run::run(root, &rule, &command, "", None, &mut stop).await;
+        let no_tests_matched = cargo_test_command(&spec.run)
+            && (ran.test_counts.is_explicit_zero() || zero_tests_output(&ran.output));
+        if no_tests_matched {
+            if !ran.output.is_empty() {
+                ran.output.push('\n');
+            }
+            ran.output.push_str(NO_TESTS_MATCHED);
+        }
+        let passed = ran.passed() && !no_tests_matched;
         // A timeout fails whatever the mark: a hung spec must not pass as `xfail`.
-        let outcome = if ran.timed_out {
+        // Selecting zero tests is also a hard failure, never an expected failure: the
+        // command did not exercise the behaviour its spec names.
+        let outcome = if ran.timed_out || no_tests_matched {
             Outcome::Fail
         } else {
             Outcome::of(spec.expect, passed)
@@ -220,12 +232,55 @@ pub async fn check(root: &Path, specs: &[Spec]) -> Vec<SpecResult> {
     results
 }
 
+/// Nextest otherwise succeeds when a filter matches no tests. Add its built-in hard failure
+/// for direct `cargo nextest run` specs, keeping it before any `--` test-harness arguments.
+fn cargo_nextest_no_tests_fail(command: &str) -> String {
+    let Some(rest) = command.strip_prefix("cargo nextest run") else {
+        return command.to_string();
+    };
+    if !rest.is_empty() && !rest.chars().next().is_some_and(char::is_whitespace) {
+        return command.to_string();
+    }
+    let before_harness = rest.split_once(" -- ").map_or(rest, |(before, _)| before);
+    if before_harness
+        .split_whitespace()
+        .any(|arg| arg == "--no-tests=fail")
+    {
+        command.to_string()
+    } else {
+        format!("cargo nextest run --no-tests=fail{rest}")
+    }
+}
+
+/// Whether a spec directly invokes Cargo's test or nextest runner.
+fn cargo_test_command(command: &str) -> bool {
+    ["cargo test", "cargo nextest run"]
+        .into_iter()
+        .any(|prefix| {
+            command.strip_prefix(prefix).is_some_and(|rest| {
+                rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace)
+            })
+        })
+}
+
+/// Nextest says this directly when its zero-test policy is configured. Cargo test's count
+/// summaries are tracked by the streaming command reader, before its diagnostic tail is cut.
+fn zero_tests_output(output: &str) -> bool {
+    output.lines().any(|line| {
+        let line = line.trim().to_ascii_lowercase();
+        line.contains("no tests to run") || line.contains("no tests matched")
+    })
+}
+
 /// Whether any spec fails the check (`xpass` or `fail`).
 pub fn failed(results: &[SpecResult]) -> bool {
     results.iter().any(|r| r.outcome.fails())
 }
 
 fn note(r: &SpecResult) -> String {
+    if r.output.contains(NO_TESTS_MATCHED) {
+        return NO_TESTS_MATCHED.to_string();
+    }
     let why = if r.timed_out {
         "timed out".to_string()
     } else {
