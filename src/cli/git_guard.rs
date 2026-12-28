@@ -116,26 +116,6 @@ fn check_pid_path(home: &Path, root: &Path, branch: &str) -> std::path::PathBuf 
     home.join(".axl/logs").join(format!("check-{digest}.pid"))
 }
 
-#[cfg(test)]
-mod auto_check_tests {
-    use super::check_pid_path;
-    use std::path::Path;
-
-    #[test]
-    fn check_pid_path_is_shared_only_by_the_same_worktree_and_branch() {
-        let home = Path::new("/home/agent");
-        let repo = Path::new("/work/repo");
-        let pid = check_pid_path(home, repo, "fix/axl-12345678-check");
-
-        assert_eq!(pid, check_pid_path(home, repo, "fix/axl-12345678-check"));
-        assert_ne!(pid, check_pid_path(home, repo, "fix/axl-87654321-check"));
-        assert_ne!(
-            pid,
-            check_pid_path(home, Path::new("/work/other"), "fix/axl-12345678-check")
-        );
-    }
-}
-
 /// Finds a task short id at a branch-name boundary, allowing a descriptive suffix.
 fn check_task_short_id(branch: &str) -> Option<&str> {
     branch.match_indices("axl-").find_map(|(offset, _)| {
@@ -283,5 +263,25 @@ pub fn uninstall_git_guards(
     match first_problem {
         None => Ok(()),
         Some(m) => Err(usage(m)),
+    }
+}
+
+#[cfg(test)]
+mod auto_check_tests {
+    use super::check_pid_path;
+    use std::path::Path;
+
+    #[test]
+    fn check_pid_path_is_shared_only_by_the_same_worktree_and_branch() {
+        let home = Path::new("/home/agent");
+        let repo = Path::new("/work/repo");
+        let pid = check_pid_path(home, repo, "fix/axl-12345678-check");
+
+        assert_eq!(pid, check_pid_path(home, repo, "fix/axl-12345678-check"));
+        assert_ne!(pid, check_pid_path(home, repo, "fix/axl-87654321-check"));
+        assert_ne!(
+            pid,
+            check_pid_path(home, Path::new("/work/other"), "fix/axl-12345678-check")
+        );
     }
 }
