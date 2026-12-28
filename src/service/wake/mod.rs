@@ -4014,7 +4014,8 @@ impl WakeService {
 
     /// A `Sent` report that came after its reservation expired as `undelivered` (a harness
     /// that held the wake): the wake did reach the session, so a plain `expired` row is
-    /// appended for it and it counts as unanswered. The log is never rewritten.
+    /// appended for it and it counts as unanswered, unless a claim or delivery since the
+    /// expiry already answered it. The log is never rewritten.
     async fn confirm_late(
         &self,
         session: SessionId,
@@ -4033,21 +4034,35 @@ impl WakeService {
             per_prompt: false,
         };
         let newest = self.store.wake_attempts(&expired, 1).await?;
-        if newest
+        let Some(undelivered) = newest
             .first()
-            .is_some_and(|e| e.detail.as_deref() == Some(UNDELIVERED))
-        {
-            self.log(Attempt {
-                trigger: last.trigger,
-                task: Some(task),
-                session: Some(session),
-                from: last.from_agent_id,
-                outcome: WakeOutcome::Expired,
-                detail: None,
-                at: now,
-            })
-            .await?;
+            .filter(|e| e.detail.as_deref() == Some(UNDELIVERED))
+        else {
+            return Ok(());
+        };
+        // A claim or delivery since the expiry already answered the wake (`wake_caps` reads
+        // the session's newest one, any task): an expiry logged now would count it unanswered.
+        for outcome in [WakeOutcome::Claimed, WakeOutcome::Delivered] {
+            let answered = AttemptQuery {
+                outcome,
+                task: None,
+                since: undelivered.at,
+                ..expired.clone()
+            };
+            if self.store.count_wake_attempts(&answered).await? > 0 {
+                return Ok(());
+            }
         }
+        self.log(Attempt {
+            trigger: last.trigger,
+            task: Some(task),
+            session: Some(session),
+            from: last.from_agent_id,
+            outcome: WakeOutcome::Expired,
+            detail: None,
+            at: now,
+        })
+        .await?;
         Ok(())
     }
 

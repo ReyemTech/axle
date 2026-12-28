@@ -3127,6 +3127,50 @@ async fn a_sent_report_after_the_expiry_confirms_the_wake() {
     assert_eq!(unanswered(&env, s.session.id).await, 1);
 }
 
+// A claim between the undelivered expiry and the late `Sent` report already answered the
+// wake: the report must not log an unanswered expiry after the claim.
+#[tokio::test]
+async fn a_sent_report_after_a_claim_leaves_the_wake_answered() {
+    let env = Env::new().await;
+    let s = env.session("s").await;
+    env.idle(&s).await;
+    let task = env.task("claimed then sent").await;
+    routed_to(
+        env.wake
+            .route(&task, WakeTrigger::Queue, None)
+            .await
+            .unwrap(),
+    );
+    env.advance(Duration::minutes(2) + Duration::seconds(1));
+    env.busy(&s).await;
+    env.wake.tick().await.unwrap();
+    assert_eq!(
+        expired_details(&env, s.session.id).await,
+        [Some("undelivered".to_string())]
+    );
+
+    env.advance(Duration::seconds(5));
+    env.claim(&s, task.id).await;
+    env.wake.on_claimed(task.id, s.session.id).await.unwrap();
+    assert_eq!(
+        env.attempts(WakeOutcome::Claimed, Some(s.session.id)).await,
+        1
+    );
+
+    env.advance(Duration::seconds(5));
+    assert!(
+        env.wake
+            .report(s.session.id, Some(task.id), WakeOutcome::Sent, None)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        expired_details(&env, s.session.id).await,
+        [Some("undelivered".to_string())]
+    );
+    assert_eq!(unanswered(&env, s.session.id).await, 0);
+}
+
 // A held wake (the harness could not take it yet) passes the session over for the task only
 // for the task gap: then the queue offers it the task again.
 #[tokio::test]
