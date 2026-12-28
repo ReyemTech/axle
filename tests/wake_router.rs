@@ -506,6 +506,7 @@ async fn routes_least_recently_woken_first() {
                     live_since: at - Duration::seconds(90),
                     idle_before: at - Duration::seconds(5),
                     new_job: false,
+                    claim_cap: 1,
                     allow_unsanctioned: false,
                 })
                 .await
@@ -559,8 +560,11 @@ async fn skips_ineligible_leased_and_requester_sessions() {
     let free = env.session("free").await;
 
     let project = env.project(PROJECT).await;
-    let held = env.task("already held").await;
-    env.claim(&leased, held.id).await;
+    // At the default `work.max_parallel_builds` of 3.
+    for title in ["held 1", "held 2", "held 3"] {
+        let held = env.task(title).await;
+        env.claim(&leased, held.id).await;
+    }
 
     // `free` has been idle the shortest, so it is the last candidate in order.
     env.idle_for(&elsewhere, Duration::minutes(5)).await;
@@ -2602,8 +2606,10 @@ async fn route_logs_which_session_cap_skipped_a_session() {
 async fn route_logs_a_live_claim_refusal() {
     let env = Env::new().await;
     let s = env.session("s").await;
-    let held = env.task("held").await;
-    env.claim(&s, held.id).await;
+    for title in ["held 1", "held 2", "held 3"] {
+        let held = env.task(title).await;
+        env.claim(&s, held.id).await;
+    }
     env.idle(&s).await;
     let task = env.task("another").await;
     let out = env
@@ -2612,7 +2618,47 @@ async fn route_logs_a_live_claim_refusal() {
         .await
         .unwrap();
     assert_eq!(out, RouteOutcome::Queued);
-    assert_eq!(skipped_details(&env, s.session.id).await, ["live_claim"]);
+    assert_eq!(
+        skipped_details(&env, s.session.id).await,
+        ["live_claim_cap: 3/3"]
+    );
+}
+
+/// A session holding fewer live claims than `work.max_parallel_builds` (default 3) is still
+/// given queued work; at the cap it is refused.
+#[tokio::test]
+async fn routes_a_queued_task_to_a_session_under_its_claim_cap() {
+    let env = Env::new().await;
+    let s = env.session("s").await;
+    let held = env.task("held").await;
+    env.claim(&s, held.id).await;
+    env.idle(&s).await;
+    let task = env.task("second build").await;
+    let out = env
+        .wake
+        .route(&task, WakeTrigger::Queue, None)
+        .await
+        .unwrap();
+    assert_eq!(routed_to(out), s.session.id);
+
+    let env = Env::new().await;
+    let s = env.session("s").await;
+    for title in ["held 1", "held 2", "held 3"] {
+        let held = env.task(title).await;
+        env.claim(&s, held.id).await;
+    }
+    env.idle(&s).await;
+    let task = env.task("fourth build").await;
+    let out = env
+        .wake
+        .route(&task, WakeTrigger::Queue, None)
+        .await
+        .unwrap();
+    assert_eq!(out, RouteOutcome::Queued);
+    assert_eq!(
+        skipped_details(&env, s.session.id).await,
+        ["live_claim_cap: 3/3"]
+    );
 }
 
 #[tokio::test]

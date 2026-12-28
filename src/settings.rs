@@ -1074,10 +1074,11 @@ pub static KEYS: [KeySpec; 83] = [
     KeySpec {
         key: "work.max_parallel_builds",
         label: "Parallel builds",
-        help: "Most builds an agent should run at once on one machine (advisory).",
+        help: "Most builds one session is given at once, and autonomy's busy-session limit \
+               per machine.",
         kind: Kind::Int { min: 1, max: 16 },
         per_project: true,
-        enforced: false,
+        enforced: true,
         gated: false,
         from_file: true,
         default: || json!(3),
@@ -3097,7 +3098,9 @@ impl Effective {
             .or_else(|| best_planning_model(harness, reported))
     }
 
-    /// `work.max_parallel_builds`: autonomy's busy-session limit per machine.
+    /// `work.max_parallel_builds`: the most live claims and subagents one session may hold
+    /// and still be given new work (queue routing, pick up, chain), and autonomy's
+    /// busy-session limit per machine.
     pub fn max_parallel_builds(&self) -> u32 {
         self.value("work.max_parallel_builds")
             .as_u64()

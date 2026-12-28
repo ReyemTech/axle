@@ -90,6 +90,7 @@ fn reservation(session: SessionId, task: Option<TaskId>, now: OffsetDateTime) ->
         live_since: now - Duration::seconds(90),
         idle_before: now - Duration::seconds(5),
         new_job: true,
+        claim_cap: 1,
         allow_unsanctioned: false,
     }
 }
@@ -134,7 +135,10 @@ fn task_in(project: ProjectId, title: &str, sanctioned: bool) -> Task {
 }
 
 async fn insert(store: &Arc<dyn Store>, project: ProjectId, title: &str, sanctioned: bool) -> Task {
-    let task = task_in(project, title, sanctioned);
+    insert_row(store, task_in(project, title, sanctioned)).await
+}
+
+async fn insert_row(store: &Arc<dyn Store>, task: Task) -> Task {
     let event = TaskEvent {
         id: uuid::Uuid::now_v7(),
         task_id: task.id,
@@ -480,6 +484,7 @@ store_matrix!(lease_blocks_new_job_not_own_task, |store: Arc<
     );
     let own = Reservation {
         new_job: false,
+        claim_cap: 1,
         allow_unsanctioned: false,
         ..reservation(s.session.id, Some(held.id), T0)
     };
@@ -891,6 +896,77 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(new_job_reserves_below_the_claim_cap, |store: Arc<
+    dyn Store,
+>| async move {
+    let s = session(&store).await;
+    let project = s.project.as_ref().unwrap().id;
+    idle(&store, s.session.id, T0 - Duration::minutes(1), T0).await;
+    let capped = |session, task, cap| Reservation {
+        claim_cap: cap,
+        ..reservation(session, Some(task), T0)
+    };
+    for held in 1..=3 {
+        let t = insert(&store, project, "held", true).await;
+        claim(&store, &s, t.id, T0 - Duration::minutes(1)).await;
+        let offered = insert(&store, project, "offer", true).await;
+        let reserved = store
+            .reserve_session(&capped(s.session.id, offered.id, 3))
+            .await
+            .unwrap();
+        assert_eq!(reserved, held < 3, "{held} live claims under a cap of 3");
+        if reserved {
+            assert!(
+                store
+                    .clear_session_reservation(s.session.id, Some(offered.id))
+                    .await
+                    .unwrap()
+            );
+        }
+    }
+
+    // A coordinator holding the offered task's parent and grandparent, plus one other claim:
+    // only the other claim counts against a cap of 2.
+    let c = session_on(&store, "coordinator").await;
+    idle(&store, c.session.id, T0 - Duration::minutes(1), T0).await;
+    let grandparent = insert(&store, project, "grandparent", true).await;
+    let parent = insert_row(
+        &store,
+        Task {
+            parent_id: Some(grandparent.id),
+            ..task_in(project, "parent", true)
+        },
+    )
+    .await;
+    let child = insert_row(
+        &store,
+        Task {
+            parent_id: Some(parent.id),
+            ..task_in(project, "child", true)
+        },
+    )
+    .await;
+    let other = insert(&store, project, "other", true).await;
+    for t in [grandparent.id, parent.id, other.id] {
+        claim(&store, &c, t, T0 - Duration::minutes(1)).await;
+    }
+    let unrelated = insert(&store, project, "unrelated", true).await;
+    assert!(
+        !store
+            .reserve_session(&capped(c.session.id, unrelated.id, 2))
+            .await
+            .unwrap(),
+        "three live claims reach a cap of 2"
+    );
+    assert!(
+        store
+            .reserve_session(&capped(c.session.id, child.id, 2))
+            .await
+            .unwrap(),
+        "the parent and grandparent claims never count"
+    );
+});
 
 store_matrix!(
     clear_session_reservation_clears_only_its_own,

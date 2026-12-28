@@ -448,11 +448,14 @@ Axle can start a turn in an idle session instead of waiting for it to poll. Ever
 uses the same admission decision, which sends, holds with a reason, or drops an expired or
 ineligible intent. Held intents are reconsidered on each wake tick; caps and routing
 heuristics can delay claimable work but do not permanently strand it. A session is
-**free** for new work when it is live, has reported `idle` for 5 seconds, holds no lease,
-can be woken (its harness reports a wake channel), is not already reserved, is eligible for
-the task and is not the agent that asked for it. A `claimed` or `planning` lease on the
-task's parent or the parent's parent does not count: a coordinator holding its parent is
-still free for that parent's own steps. Any other held lease makes it busy. This applies to
+**free** for new work when it is live, has reported `idle` for 5 seconds, holds fewer live
+`claimed` or `planning` leases than the project's `work.max_parallel_builds` (default 3), can
+be woken (its harness reports a wake channel), is not already reserved, is eligible for the
+task and is not the agent that asked for it. An idle coordinator with one or two builds
+running in subagents can so be given a second or third; a session mid-turn never is. A lease
+on the task's parent or the parent's parent does not count: a coordinator holding its parent
+is still free for that parent's own steps. Blocked and review tasks and a submitted plan hold
+no lease. The cap is per session, not per machine. This applies to
 the router (queue, release, unblock and autonomy placements); the new-task fan-out wakes
 sessions without this check. The session that created a task remains eligible and is tried
 after other eligible sessions. Human Start now bypasses session wake caps; explicit autonomy
@@ -480,7 +483,8 @@ human-caused wake still reaches it. Steers into a busy turn do not count.
 Each session the router passes over is logged `skipped` in the wake log (`axl wake explain`) with
 why: `subscription_limit` (its account is at the limit), `unanswered` (the 3 unanswered wakes
 above), `task_gave_up` (a failed, held or refused wake about this task within the hour),
-`live_claim` (it holds a live claim on another task), or the cap that held it, such as
+`live_claim_cap: 3/3` (it already holds as many live claims as `work.max_parallel_builds`
+allows), or the cap that held it, such as
 "session cap: 1 wake per minute", "session cap: 30 wakes per hour" or "task gap: 1 wake per
 task per 5 minutes".
 
@@ -788,20 +792,23 @@ its turn ends. To start an urgent task during quiet hours, turn on "still wake a
 your own mail" in `work.quiet_hours` and press **Start now** on its task page or post in its
 thread.
 
-For pickup and chain, a session is holding work only when it owns a `claimed` task or a
-`planning` task whose lease is still live. Blocked, review, delivering, done and cancelled
-tasks do not reserve the session for new work; a claimed or planning task stops reserving it
-when its lease lapses.
+For pickup and chain, a session is held only once it owns `work.max_parallel_builds`
+(default 3) `claimed` or `planning` tasks whose lease is still live, or has that many
+subagents open: a coordinator whose builds run in background subagents keeps taking work up
+to the cap. Blocked, review, delivering, done and cancelled tasks do not count; a claimed or
+planning task stops counting when its lease lapses.
 
 **Chain** (`chain`). An agent that finished a task of the project (`done`, or `delivering`)
-in the last 10 minutes and holds nothing gets the next task in the pick order at once,
+in the last 10 minutes and holds fewer live claims than `work.max_parallel_builds` gets the next task in the pick order at once,
 without waiting out the idle minutes.
 
-**Never on a working agent.** A nudge goes only to an idle session: not mid-turn, not with a
-subagent still open, and not while its machine already runs `work.max_parallel_builds` busy
+**Never on a working agent.** A nudge goes only to an idle session: not mid-turn, not, for a
+resume nudge, with any subagent still open (a pick up or chain only waits once the session has
+`work.max_parallel_builds` subagents open), and not while its machine already runs `work.max_parallel_builds` busy
 (or just woken) sessions, counting the turns the same pass starts. It never steers a running turn.
-The wake dispatcher checks the session's active delegation again immediately before it sends,
-so a subagent started during the autonomy pass still holds the nudge. Inspect its recorded
+The wake dispatcher checks the session's active delegations again immediately before it
+sends, so a subagent started during the autonomy pass still holds the nudge (or, for a pick
+up or chain, counts toward the cap). Inspect its recorded
 state with [`delegation_list`](mcp-tools.md#delegation_list) filtered by session.
 The same check, and the spend gate below, apply to every pick up and chain.
 

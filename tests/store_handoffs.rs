@@ -968,6 +968,7 @@ store_matrix!(rekey_moves_exactly, |store: Arc<dyn Store>| async move {
                 live_since: env.now() - Duration::minutes(5),
                 idle_before: env.now(),
                 new_job: false,
+                claim_cap: 1,
                 allow_unsanctioned: false,
             })
             .await

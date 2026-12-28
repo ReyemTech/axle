@@ -9,7 +9,7 @@
 //! a live session (one batched read), and the model of unpriced API usage (one read per
 //! project that has some).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use time::{Duration, OffsetDateTime};
 
@@ -48,8 +48,8 @@ pub(super) struct World {
     pub live: Vec<(Agent, Session)>,
     /// Live sessions mid-turn or reserved for a wake, by machine.
     pub busy: HashMap<String, u32>,
-    /// Sessions with an open subagent.
-    pub subagents: HashSet<SessionId>,
+    /// Open subagents (delegations) per session.
+    pub subagents: HashMap<SessionId, u32>,
     /// Each project's own (not shared) claimed, then planning tasks.
     pub held: HashMap<ProjectId, Vec<Task>>,
 }
@@ -91,13 +91,10 @@ impl AutonomyService {
             .list_live_sessions(now - self.presence_stale)
             .await?;
         let busy = busy_of(live.iter(), now);
-        let subagents = self
-            .store
-            .open_delegations(now)
-            .await?
-            .into_iter()
-            .map(|d| d.session_id)
-            .collect();
+        let mut subagents = HashMap::new();
+        for d in self.store.open_delegations(now).await? {
+            *subagents.entry(d.session_id).or_insert(0) += 1;
+        }
         let held = self.held_tasks(only).await?;
         Ok(World {
             now,
@@ -719,8 +716,9 @@ impl GateCtx<'_> {
                 }
             };
             let busy = self.host.busy.get(&agent.host).copied().unwrap_or(0);
-            // A working subagent comes first: the stop reads it, and no other hold may hide it.
-            let target = if self.host.subagents.contains(&session.id) {
+            let subagents = self.host.subagents.get(&session.id).copied().unwrap_or(0);
+            // Subagents at the build cap come first, so no other hold may hide them.
+            let target = if subagents >= self.host.limit {
                 GateVerdict::Hold(Hold::SubagentWorking)
             } else if busy >= self.host.limit {
                 GateVerdict::Hold(Hold::HostBusy {
@@ -733,6 +731,7 @@ impl GateCtx<'_> {
             };
             gates.push(SessionGate {
                 session: session.id,
+                subagents,
                 agent: agent.id,
                 host: agent.host.clone(),
                 harness: agent.harness.clone(),

@@ -249,8 +249,8 @@ impl PostgresStore {
                 AND turn_state = 'idle' AND turn_state_at <= $5
                 AND last_heartbeat_at >= $6
                 AND (wake_until IS NULL OR wake_until <= $3)
-                AND (NOT $7 OR NOT EXISTS (
-                        SELECT 1 FROM tasks t
+                AND (NOT $7 OR $8 > (
+                        SELECT COUNT(*) FROM tasks t
                          WHERE t.owner_session_id = sessions.id
                            AND t.status IN ('planning', 'claimed')
                            AND t.lease_expires_at > $3
@@ -269,6 +269,7 @@ impl PostgresStore {
         .bind(r.idle_before)
         .bind(r.live_since)
         .bind(r.new_job)
+        .bind(i64::from(r.claim_cap.max(1)))
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;

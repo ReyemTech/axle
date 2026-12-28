@@ -1394,6 +1394,7 @@ store_matrix!(
             live_since: T0 - Duration::seconds(90),
             idle_before: T0 - Duration::seconds(5),
             new_job: false,
+            claim_cap: 1,
             allow_unsanctioned: false,
         };
         assert!(store.reserve_session(&reservation).await.unwrap());
@@ -2203,6 +2204,7 @@ store_matrix!(
                     live_since: T0 - Duration::seconds(90),
                     idle_before: T0 - Duration::seconds(5),
                     new_job: false,
+                    claim_cap: 1,
                     allow_unsanctioned: false,
                 })
                 .await

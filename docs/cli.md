@@ -412,7 +412,7 @@ axl wake explain --session <session-id>
 Reads recent retained wake attempts for a task or session in the selected project scope.
 Each row shows when the decision happened, its trigger, outcome, task/session, and the
 stable reason when the wake was held, skipped, or refused (for example, `subagent working`,
-or for a session the router passed over `unanswered`, `live_claim`, `subscription_limit` or
+or for a session the router passed over `unanswered`, `live_claim_cap: 3/3`, `subscription_limit` or
 the cap that held it; see [Concepts](concepts.md)).
 Results follow the server's wake log retention setting; this command does not change wake
 state. For the delegation record itself, use the MCP `delegation_list` tool with `session`.

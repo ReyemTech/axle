@@ -3,9 +3,7 @@
 [[spec]]
 name = "reserve-below-claim-cap"
 run = "cargo test --test store_work store_reservations::new_job_reserves_below_the_claim_cap"
-expect = "fail"
 
 [[spec]]
 name = "router-routes-under-cap"
 run = "cargo test --test wake wake_router::routes_a_queued_task_to_a_session_under_its_claim_cap"
-expect = "fail"

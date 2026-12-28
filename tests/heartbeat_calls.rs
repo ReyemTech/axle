@@ -497,6 +497,7 @@ store_matrix!(
                 live_since: now - Duration::seconds(90),
                 idle_before: now,
                 new_job: false,
+                claim_cap: 1,
                 allow_unsanctioned: false,
             })
             .await
