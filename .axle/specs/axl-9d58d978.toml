@@ -2,12 +2,12 @@
 
 [[spec]]
 name = "human-question-state-is-revisioned"
-run = "cargo test --test store_tasks --test store_needs_you human_question"
+run = "cargo test --test store_work human_question"
 expect = "fail"
 
 [[spec]]
 name = "needs-you-answers-through-operator-api"
-run = "cargo test --test http_operator human_question"
+run = "cargo test --test server human_question"
 expect = "fail"
 
 [[spec]]
@@ -17,5 +17,10 @@ expect = "fail"
 
 [[spec]]
 name = "operator-schema-includes-needs-actions"
-run = "cargo test --test http_operator openapi_lists_every_operator_route"
+run = "cargo test --test server openapi_lists_every_operator_route"
+expect = "fail"
+
+[[spec]]
+name = "mcp-task-update-accepts-human-questions"
+run = "cargo test --test server human_question_task_update_accepts_choices"
 expect = "fail"
