@@ -161,6 +161,13 @@ pub struct WakePause {
     pub paused: bool,
 }
 
+/// `GET /v1/operator/wake-pause`: whether wake-ups are paused. The pause is per scope and
+/// covers every project in it.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WakePauseState {
+    pub paused: bool,
+}
+
 /// `POST /v1/operator/settings/set`.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SettingSet {

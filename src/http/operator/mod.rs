@@ -130,6 +130,8 @@ pub fn table() -> Vec<OperatorRoute> {
             q(schema::<UsageQuery>), Usage, h::usage),
         op!(GET "/operator/stats", Teammate, "Task counts and unread mail", None, Stats,
             h::stats),
+        op!(GET "/operator/wake-pause", Teammate, "Whether wake-ups are paused", None,
+            WakePauseState, h::wake_paused),
         op!(SSE "/operator/events", Teammate,
             "The scope's public events, live; resumes after `Last-Event-ID`", PublicEvent,
             events::events),

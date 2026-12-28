@@ -623,6 +623,17 @@ pub(super) async fn needs_unhide(
 
 // ---------------------------------------------------------------- settings and autonomy
 
+pub(super) async fn wake_paused(State(state): State<AppState>) -> ApiResult<WakePauseState> {
+    let settings = state
+        .store
+        .server_settings()
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(WakePauseState {
+        paused: settings.wake_paused,
+    }))
+}
+
 pub(super) async fn wake_pause(
     State(state): State<AppState>,
     b: Result<Json<WakePause>, JsonRejection>,

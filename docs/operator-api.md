@@ -21,7 +21,7 @@ Each route takes a least role. A token below it gets 403 `{"error":"insufficient
 
 | Role | May |
 |---|---|
-| `teammate` | Read: who it is, projects, tasks, a task with its plan, history and thread, Needs you, your inbox, settings, autonomy, usage, stats. |
+| `teammate` | Read: who it is, projects, tasks, a task with its plan, history and thread, Needs you, your inbox, settings, autonomy, usage, stats, whether wake-ups are paused. |
 | `device` | Everything a teammate may, and act as you: create tasks, post, approve plans and ask for changes, approve, decline and answer work requests, start, plan, park, reprioritise, cancel and ack tasks, send and archive mail, snooze and restore Needs you cards, pause wake-ups, write and reset settings, turn a project's autonomy off or wake its waiting tasks. |
 | `owner` | Everything a device may, and list and revoke paired devices, rename and hide projects. |
 
@@ -68,6 +68,7 @@ RFC 3339.
 | `GET /v1/operator/autonomy` | `teammate` | query `project` (a key) | As [`GET /v1/autonomy`](http-api.md#get-v1autonomy) |
 | `GET /v1/operator/usage` | `teammate` | query `days` (default 7) | `Usage`: the total and by project |
 | `GET /v1/operator/stats` | `teammate` | | `Stats`: tasks by status, unread mail |
+| `GET /v1/operator/wake-pause` | `teammate` | | `WakePauseState` (`paused`): whether wake-ups are paused, for every project in the scope |
 | `GET /v1/operator/events` | `teammate` | header `Last-Event-ID` | `text/event-stream` of `PublicEvent`; see [Events](#events) |
 | `POST /v1/operator/tasks` | `device` | `CreateTask` | `TaskView` |
 | `POST /v1/operator/tasks/{id}/post` | `device` | `Post` | `MessageView` |

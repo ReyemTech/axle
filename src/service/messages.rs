@@ -597,10 +597,10 @@ impl MessageService {
             .await?)
     }
 
-    /// The wake-up kill switch (the UI's toggle, `POST /v1/operator/wake-pause`): pauses or
-    /// resumes every wake-up, notes it in the human's inbox, and on resuming places the work
-    /// that queued up meanwhile (a failed placement is logged; the ticker retries). Returns
-    /// whether it changed.
+    /// The wake-up kill switch (the UI's toggle, `POST /v1/operator/wake-pause`; a `GET` on
+    /// the same path reads it): pauses or resumes every wake-up, notes it in the human's
+    /// inbox, and on resuming places the work that queued up meanwhile (a failed placement is
+    /// logged; the ticker retries). Returns whether it changed.
     pub async fn set_wake_paused(&self, pause: bool) -> Result<bool, MessageError> {
         let mut settings = self.store.server_settings().await?;
         if settings.wake_paused == pause {
