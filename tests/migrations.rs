@@ -260,6 +260,10 @@ async fn findings_setting_contract_migration_removes_only_old_keys() {
         .run(&pool)
         .await
         .expect("previous schema");
+    let default_scope: String = sqlx::query_scalar("SELECT id FROM scopes WHERE name = 'default'")
+        .fetch_one(&pool)
+        .await
+        .expect("default scope");
     for (scope, key) in [
         ("user", "findings.embeddings_provider"),
         ("user", "findings.embeddings_endpoint"),
@@ -270,9 +274,10 @@ async fn findings_setting_contract_migration_removes_only_old_keys() {
         ("project-1", "knowledge.embeddings_model"),
     ] {
         sqlx::query(
-            "INSERT INTO settings (scope, key, value, updated_at, updated_by) \
-             VALUES (?, ?, 'null', '2026-12-27T00:00:00Z', 'test')",
+            "INSERT INTO settings (scope_id, scope, key, value, updated_at, updated_by) \
+             VALUES (?, ?, ?, 'null', '2026-12-27T00:00:00Z', 'test')",
         )
+        .bind(&default_scope)
         .bind(scope)
         .bind(key)
         .execute(&pool)
