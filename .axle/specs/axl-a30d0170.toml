@@ -1,0 +1,19 @@
+[[spec]]
+name = "no-registry-secret-in-workflows"
+run = "! grep -rn 'secrets\\.CARGO_REGISTRY_TOKEN' .github/workflows"
+expect = "fail"
+
+[[spec]]
+name = "publish-job-uses-oidc-auth-pinned-by-sha"
+run = "grep -q 'id-token: write' .github/workflows/crates.yml && grep -Eq 'uses: rust-lang/crates-io-auth-action@[0-9a-f]{40} # v1' .github/workflows/crates.yml && grep -q 'CARGO_REGISTRY_TOKEN: \\${{ steps.auth.outputs.token }}' .github/workflows/crates.yml"
+expect = "fail"
+
+[[spec]]
+name = "token-minted-after-dist-wait"
+run = "awk '/Wait for the matching dist release/{a=NR} /crates-io-auth-action@/{b=NR} /cargo publish --locked --no-verify/{c=NR} END{exit !(a&&b&&c&&a<b&&b<c)}' .github/workflows/crates.yml"
+expect = "fail"
+
+[[spec]]
+name = "docs-describe-trusted-publishing"
+run = "grep -qi 'trusted publish' docs/releasing.md && ! grep -q 'Create a crates.io API token' docs/releasing.md && ! grep -qi 'Trusted Publishing' ROADMAP.md"
+expect = "fail"
