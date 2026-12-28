@@ -7135,8 +7135,8 @@ store_matrix!(
     }
 );
 
-/// `task_propose_plan`'s opt-in to automatic approval: old callers keep working, the opt-in
-/// needs `auto_ok` and a valid reason, and the response says what actually happened.
+// `task_propose_plan`'s opt-in to automatic approval: old callers keep working, the opt-in
+// needs `auto_ok` and a valid reason, and the response says what actually happened.
 store_matrix!(plan_auto_via_mcp, |store: Arc<dyn Store>| async move {
     let server = start(store).await;
     let lead = server.agent("mac", "claude-code").await;
