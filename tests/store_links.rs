@@ -728,6 +728,8 @@ impl Env {
                 worker,
                 t,
                 BlockInput {
+                    ask: None,
+                    options: None,
                     reason: Some("needs the other one".into()),
                     waiting_on: Some(WaitingOn::Task(target)),
                     unblock: None,

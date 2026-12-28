@@ -225,6 +225,8 @@ mod stalls {
                 a,
                 task.id,
                 BlockInput {
+                    ask: None,
+                    options: None,
                     reason: Some("waiting".into()),
                     waiting_on,
                     ..BlockInput::default()

@@ -346,7 +346,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 84] = [
+pub static KEYS: [KeySpec; 85] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -1174,6 +1174,17 @@ pub static KEYS: [KeySpec; 84] = [
         gated: false,
         from_file: true,
         default: || json!(6),
+    },
+    KeySpec {
+        key: "needs_you.question_stale_days",
+        label: "Human questions stale after",
+        help: "Show a stale marker after this many days without an answer; never changes a task or sends a reminder.",
+        kind: Kind::Choice(&["never", "3", "5", "7", "14"]),
+        per_project: true,
+        enforced: true,
+        gated: false,
+        from_file: true,
+        default: || json!("never"),
     },
     // Session handoff (docs/superpowers/specs/2026-12-01-session-handoff-design.md).
     // All five act: the triggers (context, task done) and the pane driver.
@@ -3431,6 +3442,14 @@ impl Effective {
             .max(0)
     }
 
+    /// `needs_you.question_stale_days`: the visual age threshold for an unanswered human
+    /// question; `None` means never. Staleness does not change task state or send reminders.
+    pub fn question_stale_days(&self) -> Option<i64> {
+        self.value("needs_you.question_stale_days")
+            .as_str()
+            .and_then(|value| value.parse().ok())
+    }
+
     /// The `handoff.*` keys.
     pub fn handoff(&self) -> HandoffSettings {
         let flag = |key: &str, fallback: bool| self.value(key).as_bool().unwrap_or(fallback);
@@ -5623,7 +5642,7 @@ mod tests {
         let gated = KEYS.iter().filter(|s| s.gated).count();
         let never = KEYS.iter().filter(|s| !s.from_file).count();
         let plain = KEYS.iter().filter(|s| s.from_file && !s.gated).count();
-        assert_eq!((gated, never, plain), (37, 8, 39));
+        assert_eq!((gated, never, plain), (37, 8, 40));
         assert!(KEYS.iter().all(|s| s.from_file || !s.gated));
         for key in [
             "delivery.auto_merge_paused",

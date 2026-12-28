@@ -798,6 +798,11 @@ created) always show at once, and a stalled agent shows after `work.stall_minute
 extra wait. The time counts from when the problem started, so a card that shows reads how
 long it has really waited; see [Needs you](web-ui.md#decisions-and-problems).
 
+Structured questions on tasks waiting for you can be marked stale visually after
+`needs_you.question_stale_days` (per project, `3`, `5`, `7`, `14` or `never`; default `never`).
+This only marks an unanswered question in Needs you. Axle does not send a reminder or change the
+task because time passed.
+
 ### Fixed in this release
 
 These are not configurable yet:

@@ -839,6 +839,37 @@ pub async fn post_to_thread(
     Ok(see_other(&back_to(&form.back, id)))
 }
 
+#[derive(Deserialize)]
+pub struct HumanQuestionAnswerForm {
+    #[serde(default)]
+    revision: Option<i64>,
+    #[serde(default)]
+    answer: String,
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    back: String,
+}
+
+/// Answers the current structured human question and resumes its waiting owner.
+pub async fn answer_human_question(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Form(form): Form<HumanQuestionAnswerForm>,
+) -> UiResult<Response> {
+    let id = task_id(&id)?;
+    let revision = form
+        .revision
+        .ok_or_else(|| UiError::Invalid("Reload the question before answering it.".into()))?;
+    required_body(&form.answer)?;
+    state
+        .tasks
+        .answer_human_question(id, revision, &form.answer, Some(&form.note))
+        .await
+        .map_err(task_error)?;
+    Ok(see_other(&back_to(&form.back, id)))
+}
+
 pub async fn force_release(
     State(state): State<AppState>,
     Path(id): Path<String>,

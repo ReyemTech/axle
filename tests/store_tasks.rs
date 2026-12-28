@@ -3069,6 +3069,8 @@ store_matrix!(auto_parent_closing_unblocks_waiters, |store: Arc<
             &a,
             w.id,
             BlockInput {
+                ask: None,
+                options: None,
                 reason: Some("needs the api".into()),
                 waiting_on: Some(WaitingOn::Task(p)),
                 unblock: None,
@@ -3123,6 +3125,8 @@ store_matrix!(
                 &a,
                 w.id,
                 BlockInput {
+                    ask: None,
+                    options: None,
                     reason: Some("needs the api".into()),
                     waiting_on: Some(WaitingOn::Task(p)),
                     unblock: None,
@@ -4032,6 +4036,8 @@ store_matrix!(human_mark_done_unblocks_dependents, |store: Arc<
             &a,
             w.id,
             BlockInput {
+                ask: None,
+                options: None,
                 reason: Some("needs the api".into()),
                 waiting_on: Some(WaitingOn::Task(p.id)),
                 unblock: None,
@@ -4369,6 +4375,8 @@ async fn blocked_on(env: &Env, by: &Resolved, waiting_on: Option<WaitingOn>) -> 
             by,
             t.id,
             BlockInput {
+                ask: None,
+                options: None,
                 reason: Some("waiting".into()),
                 waiting_on,
                 ..BlockInput::default()
@@ -4377,6 +4385,191 @@ async fn blocked_on(env: &Env, by: &Resolved, waiting_on: Option<WaitingOn>) -> 
         .await
         .unwrap()
 }
+
+store_matrix!(
+    human_question_revision_preserves_and_replaces_state,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac", "claude-code").await;
+        let task = env.task(&a, Eligibility::default()).await;
+        claimed(env.svc.claim(&a, task.id).await.unwrap());
+        env.svc
+            .block_with(
+                &a,
+                task.id,
+                BlockInput {
+                    reason: Some("Need a decision".into()),
+                    waiting_on: Some(WaitingOn::Human),
+                    ask: Some("Which release should I prepare?".into()),
+                    options: Some(vec!["Stable".into(), "Preview".into()]),
+                    ..BlockInput::default()
+                },
+            )
+            .await
+            .unwrap();
+        let first = task_of(&env, task.id).await.block.unwrap();
+        assert_eq!(
+            first.ask.as_deref(),
+            Some("Which release should I prepare?")
+        );
+        assert_eq!(first.options, ["Stable", "Preview"]);
+        assert!(first.question_revision > 0);
+        assert_eq!(first.question_since, Some(env.clock.now()));
+
+        env.svc
+            .block_with(
+                &a,
+                task.id,
+                BlockInput {
+                    reason: Some("Still waiting".into()),
+                    ..BlockInput::default()
+                },
+            )
+            .await
+            .unwrap();
+        let preserved = task_of(&env, task.id).await.block.unwrap();
+        assert_eq!(preserved.ask, first.ask);
+        assert_eq!(preserved.options, first.options);
+        assert_eq!(preserved.question_revision, first.question_revision);
+
+        env.clock.advance(Duration::minutes(1));
+        env.svc
+            .block_with(
+                &a,
+                task.id,
+                BlockInput {
+                    ask: Some("Stable or preview?".into()),
+                    options: Some(vec!["Stable".into(), "Preview".into()]),
+                    ..BlockInput::default()
+                },
+            )
+            .await
+            .unwrap();
+        let replacement = task_of(&env, task.id).await.block.unwrap();
+        assert_eq!(replacement.ask.as_deref(), Some("Stable or preview?"));
+        assert!(replacement.question_revision > first.question_revision);
+        assert!(replacement.question_since > first.question_since);
+    }
+);
+
+store_matrix!(human_question_answer_resumes_owner_once, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session("mac", "claude-code").await;
+    let task = env.task(&a, Eligibility::default()).await;
+    claimed(env.svc.claim(&a, task.id).await.unwrap());
+    env.svc
+        .block_with(
+            &a,
+            task.id,
+            BlockInput {
+                reason: Some("Need an answer".into()),
+                waiting_on: Some(WaitingOn::Human),
+                ask: Some("Ship stable or preview?".into()),
+                options: Some(vec!["Stable".into(), "Preview".into()]),
+                ..BlockInput::default()
+            },
+        )
+        .await
+        .unwrap();
+    let blocked = task_of(&env, task.id).await;
+    let revision = blocked.block.as_ref().unwrap().question_revision;
+    let resumed = env
+        .svc
+        .answer_human_question(task.id, revision, "Stable", Some("Today"))
+        .await
+        .unwrap();
+    assert_eq!(resumed.status, TaskStatus::Claimed);
+    assert_eq!(resumed.owner_session_id, Some(a.session.id));
+    assert!(
+        resumed
+            .lease_expires_at
+            .is_some_and(|until| until > env.clock.now())
+    );
+    let thread = env.store.task_thread(task.id).await.unwrap();
+    assert!(
+        thread
+            .iter()
+            .any(|m| m.from == Actor::Human && m.body == "Stable\n\nToday")
+    );
+    assert!(matches!(
+        env.svc
+            .answer_human_question(task.id, revision, "Preview", None)
+            .await,
+        Err(TaskError::RequestChanged)
+    ));
+
+    env.svc
+        .block_with(
+            &a,
+            task.id,
+            BlockInput {
+                reason: Some("Need another decision".into()),
+                waiting_on: Some(WaitingOn::Human),
+                ask: Some("Ship the follow-up?".into()),
+                options: Some(vec!["Yes".into(), "No".into()]),
+                ..BlockInput::default()
+            },
+        )
+        .await
+        .unwrap();
+    let next_revision = task_of(&env, task.id)
+        .await
+        .block
+        .unwrap()
+        .question_revision;
+    assert!(next_revision > revision);
+    assert!(matches!(
+        env.svc
+            .answer_human_question(task.id, revision, "Yes", None)
+            .await,
+        Err(TaskError::RequestChanged)
+    ));
+});
+
+store_matrix!(
+    human_question_answer_checks_combined_body_limit,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac", "claude-code").await;
+        let task = env.task(&a, Eligibility::default()).await;
+        claimed(env.svc.claim(&a, task.id).await.unwrap());
+        env.svc
+            .block_with(
+                &a,
+                task.id,
+                BlockInput {
+                    reason: Some("Need a decision".into()),
+                    waiting_on: Some(WaitingOn::Human),
+                    ask: Some("What should I do?".into()),
+                    ..BlockInput::default()
+                },
+            )
+            .await
+            .unwrap();
+        let revision = task_of(&env, task.id)
+            .await
+            .block
+            .unwrap()
+            .question_revision;
+        let part = "x".repeat(axle::service::messages::BODY_LIMIT / 2 + 1);
+        assert!(matches!(
+            env.svc
+                .answer_human_question(task.id, revision, &part, Some(&part))
+                .await,
+            Err(TaskError::Message(
+                axle::service::messages::MessageError::BodyTooLarge { .. }
+            ))
+        ));
+        let unchanged = task_of(&env, task.id).await;
+        assert_eq!(
+            unchanged.block.unwrap().question_revision,
+            revision,
+            "rejecting an oversized answer must preserve the open question"
+        );
+    }
+);
 
 store_matrix!(stale_release_refused_when_owner_active, |store: Arc<
     dyn Store,

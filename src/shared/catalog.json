@@ -1871,6 +1871,13 @@
             "null"
           ]
         },
+        "ask": {
+          "description": "With `waiting_on: {human: true}`: the question the human should answer.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "body": {
           "description": "New body (creator or owner only).",
           "type": [
@@ -1922,6 +1929,16 @@
         "id": {
           "description": "Task id.",
           "type": "string"
+        },
+        "options": {
+          "description": "Optional 2–4 answer choices for `ask`.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         },
         "parent": {
           "description": "Move this top-level task under this parent task (id; creator or owner only). The\nparent must be open for subtasks and in the task's project or one it spans.",
@@ -2001,7 +2018,7 @@
               "type": "null"
             }
           ],
-          "description": "`blocked` (needs `reason`; only when work cannot progress) or `review` (work done,\nawaiting the coordinator / human). Never block to hold a claim; a running subagent or\nopen PR keeps it.\n`blocked` on a task you already hold blocked updates its reason, `waiting_on` and/or\n`unblock`."
+          "description": "`blocked` (needs `reason`; only when work cannot progress) or `review` (work done,\nawaiting the coordinator / human). Never block to hold a claim; a running subagent or\nopen PR keeps it.\n`blocked` on a task you already hold blocked updates its reason, `waiting_on`,\n`unblock` and/or human question."
         },
         "title": {
           "description": "New title (creator or owner only).",

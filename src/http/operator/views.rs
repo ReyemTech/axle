@@ -157,6 +157,18 @@ pub struct NeedsUnhide {
     pub key: String,
 }
 
+/// `POST /v1/operator/tasks/{id}/answer`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct HumanQuestionAnswer {
+    /// The question revision shown in Needs you.
+    pub revision: i64,
+    /// A listed choice or free text when the question has no choices.
+    pub answer: String,
+    /// Optional extra context to append to the task thread message.
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
 /// `POST /v1/operator/wake-pause`.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct WakePause {
@@ -323,6 +335,9 @@ pub struct TaskView {
     pub updated_at: String,
     pub done_at: Option<String>,
     pub acked_at: Option<String>,
+    pub ask: Option<String>,
+    pub options: Vec<String>,
+    pub question_revision: Option<i64>,
 }
 
 impl From<&Task> for TaskView {
@@ -344,6 +359,15 @@ impl From<&Task> for TaskView {
             updated_at: ts(t.updated_at),
             done_at: t.done_at.map(ts),
             acked_at: t.acked_at.map(ts),
+            ask: t.block.as_ref().and_then(|b| b.ask.clone()),
+            options: t
+                .block
+                .as_ref()
+                .map_or_else(Vec::new, |b| b.options.clone()),
+            question_revision: t
+                .block
+                .as_ref()
+                .and_then(|b| b.ask.as_ref().map(|_| b.question_revision)),
         }
     }
 }
@@ -516,6 +540,15 @@ pub struct NeedView {
     pub project_key: Option<String>,
     pub preview: Option<String>,
     pub since: String,
+    /// Human question, when this is a structured blocked task.
+    pub ask: Option<String>,
+    /// Choice labels for `ask`.
+    pub options: Vec<String>,
+    /// Current question revision for guarded answers.
+    pub question_revision: Option<i64>,
+    /// Visual stale deadline; no age-driven task change occurs.
+    pub stale_at: Option<String>,
+    pub stale: bool,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]

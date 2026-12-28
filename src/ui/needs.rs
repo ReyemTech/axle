@@ -625,6 +625,17 @@ pub struct NeedCard {
     pub fingerprint: String,
     /// The task the card is about, whose history records a hide and its undoing.
     pub about: Option<TaskId>,
+    /// A structured question attached to a human-waiting task.
+    pub question: Option<HumanQuestion>,
+}
+
+pub struct HumanQuestion {
+    pub ask: String,
+    pub options: Vec<String>,
+    pub revision: i64,
+    /// Deadline after which the card is marked stale; age never resolves it.
+    pub stale_at: Option<String>,
+    pub stale: bool,
 }
 
 impl NeedCard {
@@ -1025,6 +1036,7 @@ async fn reply_card(state: &AppState, id: &str) -> StoreResult<Option<NeedCard>>
         return Ok(None);
     }
     Ok(Some(NeedCard {
+        question: None,
         need: Need::Reply,
         class: Need::Reply.class(),
         aspect: m.importance.as_str(),
@@ -1118,6 +1130,7 @@ fn source_install_needs(
             )
         };
         cards.push(NeedCard {
+            question: None,
             need,
             class: need.class(),
             aspect: "plan-submitted",
@@ -1198,6 +1211,7 @@ async fn cards_from(
                 agent.as_deref().unwrap_or("an agent")
             );
             cards.push(NeedCard {
+                question: None,
                 need: Need::WorkRequest,
                 class: Need::WorkRequest.class(),
                 aspect: "plan-submitted",
@@ -1288,6 +1302,7 @@ async fn cards_from(
             let plan_fp =
                 fingerprint(&[&plan.as_ref().map(|p| p.id.to_string()).unwrap_or_default()]);
             cards.push(NeedCard {
+                question: None,
                 need: Need::ApprovePlan,
                 class: Need::ApprovePlan.class(),
                 aspect: "plan-submitted",
@@ -1368,6 +1383,7 @@ async fn cards_from(
                 None => None,
             };
             cards.push(NeedCard {
+                question: None,
                 need: Need::Review,
                 // A review the human asked for is a Decision; an agent's is a Problem.
                 class: if human {
@@ -1526,6 +1542,7 @@ async fn cards_from(
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| clip(&m.body).chars().take(80).collect());
             cards.push(NeedCard {
+                question: None,
                 need: Need::Reply,
                 class: Need::Reply.class(),
                 aspect: m.importance.as_str(),
@@ -1869,6 +1886,7 @@ async fn repeated_dequeue_needs(
             &latest,
         ]);
         cards.push(NeedCard {
+            question: None,
             need: Need::RepeatedDequeue,
             class: Need::RepeatedDequeue.class(),
             aspect: "review",
@@ -1987,6 +2005,7 @@ async fn fixer_needs(
             continue;
         }
         cards.push(NeedCard {
+            question: None,
             need: Need::PrFixer,
             class: Need::PrFixer.class(),
             aspect: "review",
@@ -2164,6 +2183,7 @@ async fn delivery_needs(
             pr_fp(pr)
         };
         cards.push(NeedCard {
+            question: None,
             need,
             class: need.class(),
             aspect: if need == Need::CiFailing {
@@ -2328,6 +2348,7 @@ async fn conflict_needs(
             peer_line(&base, 60)
         };
         cards.push(NeedCard {
+            question: None,
             need: Need::PrConflict,
             class: Need::PrConflict.class(),
             aspect: "blocked",
@@ -2544,6 +2565,7 @@ async fn overlap_needs(
         ]);
         let url = mine_pr.map(|p| p.url);
         cards.push(NeedCard {
+            question: None,
             need: Need::PrOverlap,
             class: Need::PrOverlap.class(),
             aspect: "blocked",
@@ -2617,6 +2639,7 @@ async fn github_app_needs(state: &AppState, now: OffsetDateTime) -> Vec<NeedCard
     };
     let aud = audience(r, state.instance_admin, &bound);
     let card = |title: String, href: String, key: String, sig: String, list| NeedCard {
+        question: None,
         need: Need::GithubApp,
         class: Need::GithubApp.class(),
         aspect: "blocked",
@@ -2716,6 +2739,7 @@ async fn config_needs(
                 at: OffsetDateTime,
                 id: uuid::Uuid,
                 config: ConfigCard| NeedCard {
+        question: None,
         need,
         class: need.class(),
         aspect: if need == Need::ConfigChange {
@@ -2863,6 +2887,7 @@ async fn sink_needs(
         let project = ProjectId::from(a.project_id);
         let id = format!("{}:{}:{}", a.project_id, a.registry_id, a.name);
         cards.push(NeedCard {
+            question: None,
             need: Need::SinkStopped,
             class: Need::SinkStopped.class(),
             aspect: "blocked",
@@ -2986,6 +3011,7 @@ async fn review_cap_needs(
     for (t, pr, cap, at) in capped {
         let number = pr.number.unwrap_or_default();
         cards.push(NeedCard {
+            question: None,
             need: Need::ReviewCap,
             class: Need::ReviewCap.class(),
             aspect: "review",
@@ -3037,6 +3063,7 @@ async fn review_cap_needs(
         let head = pr.head_sha.clone().unwrap_or_default();
         let short = &head[..head.len().min(7)];
         cards.push(NeedCard {
+            question: None,
             need: Need::ReviewRound,
             class: Need::ReviewRound.class(),
             aspect: "review",
@@ -3153,6 +3180,7 @@ async fn busy_silence_needs(
             None => None,
         };
         cards.push(NeedCard {
+            question: None,
             need: Need::BusySilence, class: Need::BusySilence.class(), aspect: "stale", title: task.title.clone(),
             href: format!("/ui/tasks/{}", task.id), project: Some(labels.project(task.project_id)),
             agent, task_title: None,
@@ -3225,6 +3253,7 @@ async fn stalled_needs(
             (None, None) => continue,
         };
         cards.push(NeedCard {
+            question: None,
             need: Need::Stalled,
             class: Need::Stalled.class(),
             aspect: "stale",
@@ -3371,6 +3400,7 @@ async fn stale_holder_needs(
         };
         let since = h.quiet_since.format(&Rfc3339).unwrap_or_default();
         cards.push(NeedCard {
+            question: None,
             need: Need::StaleHolder,
             class: Need::StaleHolder.class(),
             aspect: "stale",
@@ -3486,6 +3516,7 @@ async fn handoff_needs(
             .and_then(|r| Some((r.driver?, r.pane_id.as_deref()?)));
         let since_at = h.reset_at.unwrap_or(h.updated_at);
         cards.push(NeedCard {
+            question: None,
             need: Need::HandoffReady,
             class: Need::HandoffReady.class(),
             aspect: "plan-submitted",
@@ -3546,6 +3577,7 @@ async fn handoff_needs(
         let (harness, host) = labels.agent_parts(h.agent_id).await?;
         let since_at = h.consumed_at.unwrap_or(h.updated_at);
         cards.push(NeedCard {
+            question: None,
             need: Need::HandoffLoaded,
             class: Need::HandoffLoaded.class(),
             aspect: "plan-submitted",
@@ -3599,6 +3631,7 @@ async fn blocked_on_you(
     labels: &mut Labels<'_>,
     now: OffsetDateTime,
 ) -> StoreResult<Vec<NeedCard>> {
+    let all_settings = settings::all_effective(&*state.store).await?;
     let mut blocked: Vec<(Task, OffsetDateTime)> = labels
         .tasks_in(TaskStatus::Blocked)
         .await?
@@ -3646,6 +3679,21 @@ async fn blocked_on_you(
             Need::BlockedOnYou
         };
         cards.push(NeedCard {
+            question: block.ask.as_ref().map(|ask| {
+                let stale_at = block.question_since.and_then(|since| {
+                    all_settings
+                        .get(Some(t.project_id))
+                        .question_stale_days()
+                        .map(|days| since + time::Duration::days(days))
+                });
+                HumanQuestion {
+                    ask: ask.clone(),
+                    options: block.options.clone(),
+                    revision: block.question_revision,
+                    stale_at: stale_at.and_then(|at| at.format(&Rfc3339).ok()),
+                    stale: stale_at.is_some_and(|at| now >= at),
+                }
+            }),
             need,
             class: Class::Decision,
             aspect: "blocked",
@@ -3677,7 +3725,12 @@ async fn blocked_on_you(
             app_checklist: None,
             config: None,
             key: format!("{}:{}", need.key(), t.id),
-            fingerprint: fingerprint(&[&block.reason, &at.format(&Rfc3339).unwrap_or_default()]),
+            fingerprint: fingerprint(&[
+                &block.reason,
+                &at.format(&Rfc3339).unwrap_or_default(),
+                &block.question_revision.to_string(),
+                block.ask.as_deref().unwrap_or_default(),
+            ]),
             about: Some(t.id),
             also_unblocks: Vec::new(),
             stall_line: Some("Waits on you: never auto-released.".to_string()),
@@ -3691,6 +3744,7 @@ async fn blocked_on_you(
             priority: Some(t.priority),
         });
     }
+    cards.sort_by_key(|card| !card.question.as_ref().is_some_and(|q| q.stale));
     Ok(cards)
 }
 
@@ -3706,6 +3760,7 @@ async fn waiting_needs(
     let mut cards = Vec::new();
     for w in &snap.waiting {
         cards.push(NeedCard {
+            question: None,
             need: Need::WaitingOnAgents,
             class: Need::WaitingOnAgents.class(),
             aspect: "blocked",
@@ -3772,6 +3827,7 @@ fn fleet_card(
     about: Option<TaskId>,
 ) -> NeedCard {
     NeedCard {
+        question: None,
         need,
         class: need.class(),
         aspect: "blocked",
@@ -4020,13 +4076,32 @@ async fn planning_stops(
     let mut cards = Vec::new();
     // From the published status snapshot: no autonomy store call while it is current.
     let snap = state.autonomy.current_snapshot().await?;
+    let all_settings = settings::all_effective(&*state.store).await?;
     for n in &snap.stopped_planning {
         let agent = match n.owner_agent {
             Some(a) => Some(labels.agent_label(a).await?),
             None => None,
         };
+        let question = state.store.get_task(n.task).await?.and_then(|task| {
+            let block = task.block?;
+            let ask = block.ask?;
+            let stale_at = block.question_since.and_then(|since| {
+                all_settings
+                    .get(Some(task.project_id))
+                    .question_stale_days()
+                    .map(|days| since + time::Duration::days(days))
+            });
+            Some(HumanQuestion {
+                ask,
+                options: block.options,
+                revision: block.question_revision,
+                stale_at: stale_at.and_then(|at| at.format(&Rfc3339).ok()),
+                stale: stale_at.is_some_and(|at| now >= at),
+            })
+        });
         let at = n.next_at.unwrap_or(n.updated_at);
         cards.push(NeedCard {
+            question,
             need: Need::NoProgress,
             class: Need::NoProgress.class(),
             aspect: "planning",
@@ -4117,6 +4192,7 @@ async fn keeps_releasing(
             .and_then(|n| n.as_str())
             .map_or_else(|| "none".to_string(), clip);
         cards.push(NeedCard {
+            question: None,
             need: Need::KeepsReleasing,
             class: Need::KeepsReleasing.class(),
             aspect: "backlog",

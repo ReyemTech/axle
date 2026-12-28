@@ -296,7 +296,7 @@ async fn an_operator_login_mints_the_role_its_approval_chose() {
 
 use axle::domain::{Eligibility, Importance, SessionId, TaskId, TaskStatus};
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
-use axle::service::tasks::{Caller, NewRequest, NewTask};
+use axle::service::tasks::{BlockInput, Caller, NewRequest, NewTask};
 
 const INFRA: &str = "github.com/acme/platform-infra";
 const WEB: &str = "github.com/acme/web-app";
@@ -628,6 +628,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("post", "/v1/operator/tasks/{id}/priority", "device"),
     ("post", "/v1/operator/tasks/{id}/cancel", "device"),
     ("post", "/v1/operator/tasks/{id}/ack", "device"),
+    ("post", "/v1/operator/tasks/{id}/answer", "device"),
     ("post", "/v1/operator/messages", "device"),
     ("post", "/v1/operator/inbox/{id}/archive", "device"),
     ("post", "/v1/operator/needs/hide", "device"),
@@ -1287,6 +1288,87 @@ async fn mail_and_needs_you_act_as_the_human() {
             .iter()
             .any(|c| c["key"] == card["key"])
     );
+}
+
+#[tokio::test]
+async fn human_question_is_visible_and_answered_once_through_operator_api() {
+    let app = app().await;
+    let device = app.paired("pixel").await;
+    let owner = app.agent(INFRA, "mac").await;
+    let task = app
+        .state
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: owner.agent.project_id.unwrap(),
+                title: "Pick a release channel".into(),
+                requires_plan: Some(false),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    app.state.tasks.claim(&owner, task.id).await.unwrap();
+    app.state
+        .tasks
+        .block_with(
+            &owner,
+            task.id,
+            BlockInput {
+                reason: Some("Need a release decision".into()),
+                waiting_on: Some(axle::domain::WaitingOn::Human),
+                ask: Some("Which channel should I prepare?".into()),
+                options: Some(vec!["Stable".into(), "Preview".into()]),
+                ..BlockInput::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let (_, needs) = app
+        .call("GET", "/v1/operator/needs", Some(&device), None)
+        .await;
+    let card = needs["needs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|card| card["task_id"] == task.id.to_string())
+        .unwrap();
+    assert_eq!(card["ask"], "Which channel should I prepare?");
+    assert_eq!(card["options"], json!(["Stable", "Preview"]));
+    let revision = card["question_revision"].as_i64().unwrap();
+
+    let (status, body) = app
+        .call(
+            "POST",
+            &format!("/v1/operator/tasks/{}/answer", task.id),
+            Some(&device),
+            Some(json!({"revision": revision - 1, "answer": "Stable"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, body) = app
+        .call(
+            "POST",
+            &format!("/v1/operator/tasks/{}/answer", task.id),
+            Some(&device),
+            Some(json!({"revision": revision, "answer": "Stable", "note": "today"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "claimed");
+    assert_eq!(body["owner_agent_id"], owner.agent.id.to_string());
+
+    let (status, body) = app
+        .call(
+            "POST",
+            &format!("/v1/operator/tasks/{}/answer", task.id),
+            Some(&device),
+            Some(json!({"revision": revision, "answer": "Preview"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
 }
 
 #[tokio::test]

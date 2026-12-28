@@ -230,6 +230,8 @@ impl Env {
                 owner,
                 id,
                 BlockInput {
+                    ask: None,
+                    options: None,
                     reason: Some("waiting".into()),
                     waiting_on: Some(WaitingOn::Task(on)),
                     until,
@@ -782,6 +784,8 @@ store_matrix!(a_wait_on_a_task_waits_for_its_until, |store: Arc<
             &owner,
             again.id,
             BlockInput {
+                ask: None,
+                options: None,
                 reason: Some("x".into()),
                 waiting_on: Some(WaitingOn::Human),
                 until: Some(DependUntil::Done),

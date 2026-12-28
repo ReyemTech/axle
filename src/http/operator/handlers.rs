@@ -223,20 +223,31 @@ pub(super) async fn needs(State(state): State<AppState>) -> ApiResult<Needs> {
     Ok(Json(Needs {
         needs: cards
             .into_iter()
-            .map(|c| NeedView {
-                need: c.need.key().into(),
-                label: c.need.label().into(),
-                decision: c.class == crate::ui::needs::Class::Decision,
-                task_id: c.subject.or(c.about).map(|t| t.to_string()),
-                project_key: c.project.map(|p| p.key),
-                key: c.key,
-                fingerprint: c.fingerprint,
-                title: c.title,
-                plan_id: c.plan_id,
-                message_id: c.message_id,
-                request_version: c.request_version,
-                preview: c.preview,
-                since: c.since,
+            .map(|c| {
+                let stale = c.question.as_ref().is_some_and(|q| q.stale);
+                let question = c.question;
+                NeedView {
+                    need: c.need.key().into(),
+                    label: c.need.label().into(),
+                    decision: c.class == crate::ui::needs::Class::Decision,
+                    task_id: c.subject.or(c.about).map(|t| t.to_string()),
+                    project_key: c.project.map(|p| p.key),
+                    key: c.key,
+                    fingerprint: c.fingerprint,
+                    title: c.title,
+                    plan_id: c.plan_id,
+                    message_id: c.message_id,
+                    request_version: c.request_version,
+                    preview: c.preview,
+                    since: c.since,
+                    ask: question.as_ref().map(|q| q.ask.clone()),
+                    options: question
+                        .as_ref()
+                        .map_or_else(Vec::new, |q| q.options.clone()),
+                    question_revision: question.as_ref().map(|q| q.revision),
+                    stale_at: question.and_then(|q| q.stale_at),
+                    stale,
+                }
             })
             .collect(),
     }))
@@ -644,6 +655,21 @@ pub(super) async fn needs_unhide(
 ) -> ApiResult<Done> {
     crate::ui::actions::unhide_card(&state, &body(b)?.key).await?;
     Ok(Json(Done { ok: true }))
+}
+
+pub(super) async fn answer_human_question(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    b: Result<Json<HumanQuestionAnswer>, JsonRejection>,
+) -> ApiResult<TaskView> {
+    let id: TaskId = parse(&id, "task")?;
+    let b = body(b)?;
+    let task = state
+        .tasks
+        .answer_human_question(id, b.revision, &b.answer, b.note.as_deref())
+        .await
+        .map_err(task_err)?;
+    Ok(Json(TaskView::from(&task)))
 }
 
 // ---------------------------------------------------------------- settings and autonomy

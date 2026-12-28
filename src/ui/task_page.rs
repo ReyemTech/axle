@@ -303,6 +303,10 @@ pub struct BlockedView {
     pub waiting_text: Option<String>,
     /// Agent-written.
     pub unblock: Option<String>,
+    pub ask: Option<String>,
+    pub options: Vec<String>,
+    pub question_revision: Option<i64>,
+    pub stale: bool,
 }
 
 pub struct WaitingTask {
@@ -342,6 +346,13 @@ async fn blocked_view(
         }),
         None => None,
     };
+    let question_stale_days = crate::service::settings::effective(store, Some(task.project_id))
+        .await?
+        .question_stale_days();
+    let stale_at = block
+        .and_then(|b| b.question_since)
+        .zip(question_stale_days)
+        .map(|(since, days)| since + time::Duration::days(days));
     Ok(Some(BlockedView {
         reason: block.map(|b| b.reason.clone()),
         by: owner.map(str::to_string),
@@ -350,6 +361,10 @@ async fn blocked_view(
         waiting_task,
         waiting_text: waiting.and_then(WaitingOn::text).map(str::to_string),
         unblock: block.and_then(|b| b.unblock.clone()),
+        ask: block.and_then(|b| b.ask.clone()),
+        options: block.map_or_else(Vec::new, |b| b.options.clone()),
+        question_revision: block.and_then(|b| b.ask.as_ref().map(|_| b.question_revision)),
+        stale: stale_at.is_some_and(|at| now >= at),
     }))
 }
 

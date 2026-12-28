@@ -955,6 +955,11 @@ A card is one of:
   would unblock it (else why it is blocked) and a reply box that posts your answer into the
   task's thread, where the agent reads it. Its line "Waits on you: never auto-released." says
   that [`work.stall_release_hours`](#settings) never releases it.
+  When the agent included a structured question, the card shows its choices and an **Answer
+  and resume the agent** action. That action records one answer in the thread and resumes the
+  waiting owner; an old question revision is refused. A question past
+  `needs_you.question_stale_days` gets a stale marker and moves ahead of fresh questions. It
+  stays open until answered.
 - **No progress**: autonomy nudged the agent holding a claimed or planning task
   `work.autonomy_max_nudges` times with no progress, in Axle's words: "Axle nudged this task
   3 times with no plan submitted, status change, declared paths or push to its PR. Autonomy
@@ -2324,6 +2329,7 @@ there, so the **More…** of `review.request_as` and old bookmarks still lead to
 | `needs_you.min_importance` | high, normal, urgent | The least important mail that makes a Needs you card, by the sending project (your default for mail with no project). A question with quick replies shows whatever its importance. Axle's own notes to a task's agent (PR conflict, CI failing, back to claimed, review findings) never make a card: they stay in the thread and wake the agent. |
 | `needs_you.escalate_after_hours` | 0 to 168, default 6 (0 is at once) | Hours an agent-side problem (CI failing, PR closed unmerged, Merged elsewhere, PR conflict, PR overlap, a review of an agent's task) lasts before Needs you shows it. Decisions always show at once. See [Decisions and problems](#decisions-and-problems). |
 | `needs_you.conflict_after_hours` | 0 to 168, default 6 (0 is never) | PR conflicts and overlaps: hours a claimed or delivering task's open PR may conflict with its base, or two open PRs may change the same files, before Needs you shows **PR conflict** or **PR overlap**. Only when set for the project or as your default; otherwise they follow `needs_you.escalate_after_hours`. |
+| `needs_you.question_stale_days` | never, 3, 5, 7 or 14 days; default never | Marks an unanswered human question stale in Needs you. It does not send a reminder or resolve the task. |
 | `handoff.enabled` | off, on | [Session handoff](concepts.md#session-handoff): Axle asks a session to write a handoff and continues in a fresh one when its context fills or it finishes a task. The **Hand off** button, and an agent that starts one because you asked it to, work either way. With `handoff.on_context` it also lets an agent start one itself when its context is full. |
 | `handoff.context_percent` | 40 to 90, default 70 | How full a session's context is, in percent, before Axle asks for a handoff; below the harness's own auto-compaction. |
 | `handoff.on_context` | on, off | Ask for a handoff when the context reaches `handoff.context_percent`; with `handoff.enabled`, also let an agent start one itself for a full context (`reason: "context"`, refused below 40%). |

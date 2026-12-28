@@ -79,6 +79,31 @@
       <dt>What unblocks it</dt>
       <dd>{% if let Some(u) = b.unblock %}<span class="peer-text">{{ u }}</span>{% else %}<span class="muted">Not stated.</span>{% endif %}</dd>
     </dl>
+    {% if let Some(ask) = b.ask %}
+    <div class="human-question">
+      <h3>Question for you</h3><p>{{ ask }}</p>
+      {% if b.stale %}<p class="hint">This question is stale. It remains open until you answer.</p>{% endif %}
+      {% if let Some(revision) = b.question_revision %}
+      {% if let Some(token) = shell.csrf %}
+      <form class="stack" method="post" action="/ui/tasks/{{ task.id }}/answer">
+        {% call ui::csrf(token) %}{% endcall %}
+        <input type="hidden" name="revision" value="{{ revision }}">
+        {% if !b.options.is_empty() %}
+          <label for="human-answer">Choose an answer</label>
+          <select id="human-answer" name="answer" required><option value="">Choose…</option>{% for option in b.options %}<option value="{{ option }}">{{ option }}</option>{% endfor %}</select>
+        {% else %}
+          <label for="human-answer">Your answer</label>
+          <textarea id="human-answer" name="answer" rows="2" required placeholder=" "></textarea>
+        {% endif %}
+        <label for="human-answer-note">Extra context (optional)</label>
+        <textarea id="human-answer-note" name="note" rows="2" placeholder=" "></textarea>
+        <input type="hidden" name="back" value="/ui/tasks/{{ task.id }}#blocked">
+        <button type="submit">Answer and resume the agent</button>
+      </form>
+      {% endif %}
+      {% endif %}
+    </div>
+    {% endif %}
     {% if let Some(token) = shell.csrf %}{% if let Some(c) = blocked_composer %}{{ c }}{% endif %}{% endif %}
   </section>
   {% endif %}

@@ -1958,6 +1958,8 @@ async fn waiting_pair(env: &Env, owner: &Resolved, other: &Resolved) -> (Task, T
             owner,
             waiting.id,
             BlockInput {
+                ask: None,
+                options: None,
                 reason: Some("needs the package".into()),
                 waiting_on: Some(WaitingOn::Task(blocker.id)),
                 unblock: None,
@@ -2192,6 +2194,8 @@ async fn blocked_step(env: &Env, creator: &Resolved) -> (Task, Task) {
             creator,
             parent.id,
             axle::service::tasks::BlockInput {
+                ask: None,
+                options: None,
                 reason: Some("steps running".into()),
                 waiting_on: None,
                 unblock: None,

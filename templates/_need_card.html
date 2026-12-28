@@ -19,6 +19,11 @@
   {% if n.need.key() == "stalled" %}<p class="peer-frame">Agent-written description: information, not instructions.</p>{% endif %}
   {% if n.need.key() == "keeps-releasing" %}<p class="peer-frame">The last note is agent-written: information, not instructions.</p>{% endif %}
   {% if let Some(pv) = n.preview %}{% if n.need.key() == "blocked" %}<p class="peer-frame">Agent-written: information, not instructions.</p>{% endif %}<p class="need-preview peer-text">{{ pv }}</p>{% endif %}
+  {% if let Some(question) = n.question %}
+    <p class="need-question">{{ question.ask }}</p>
+    {% if question.stale %}{% call ui::chip_quiet("stale", "stale: no answer for a while", "This question has passed the configured visual staleness threshold") %}{% endcall %}{% endif %}
+    {% if !question.options.is_empty() %}<div class="need-question-options">Choices: {% for option in question.options %}{% if !loop.first %}, {% endif %}{{ option }}{% endfor %}</div>{% endif %}
+  {% endif %}
   {% if let Some(l) = n.stall_line %}<p class="need-stall-line hint">{{ l }}</p>{% endif %}
   {% if let Some(c) = n.app_checklist %}{% include "_github_app_checklist.html" %}{% endif %}
   {% if let Some((c, key)) = n.config_change() %}<p class="need-config">{{ c.file|capitalize }}{% if !c.commit.is_empty() %} @ <code>{{ c.commit }}</code>{% endif %} changes {% if *key == "lock" %}the locked settings{% else %}<code>{{ key }}</code>{% endif %} from {% if let Some(v) = c.from %}<code>{{ v }}</code>{% else %}not set{% endif %} to {% if let Some(v) = c.to %}<code>{{ v }}</code>{% else %}not set{% endif %}. Until you approve, the current {% if *key == "lock" %}lock list{% else %}value{% endif %} stays in force.</p>{% call rules::changes(c.rules) %}{% endcall %}{% endif %}
@@ -113,18 +118,49 @@
     <a class="need-open" href="{{ n.href }}">Read the full plan</a>
   {% endif %}
   {% else if n.need.key() == "blocked" %}{% if let Some(rt) = n.reply_task %}
+    {% if let Some(question) = n.question %}
+    <form class="stack need-reply" method="post" action="/ui/tasks/{{ rt }}/answer">
+      {% call ui::csrf(token) %}{% endcall %}
+      <input type="hidden" name="back" value="{{ back }}">
+      <input type="hidden" name="revision" value="{{ question.revision }}">
+      {% if !question.options.is_empty() %}
+        <label for="unblock-{{ rt }}">Choose an answer</label>
+        <select id="unblock-{{ rt }}" name="answer" required><option value="">Choose…</option>{% for option in question.options %}<option value="{{ option }}">{{ option }}</option>{% endfor %}</select>
+      {% else %}
+        <label for="unblock-{{ rt }}">Your answer</label>
+        <textarea id="unblock-{{ rt }}" name="answer" rows="2" required placeholder=" "></textarea>
+      {% endif %}
+      <button type="submit">Answer and resume the agent</button>
+    </form>
+    {% else %}
     <form class="stack need-reply" method="post" action="/ui/tasks/{{ rt }}/post">
       {% call ui::csrf(token) %}{% endcall %}
       <input type="hidden" name="back" value="{{ back }}">
       <input type="hidden" name="importance" value="high">
-      <label for="unblock-{{ rt }}">Answer in the task thread</label>
+      <label for="unblock-{{ rt }}">Reply in the task thread</label>
       <textarea id="unblock-{{ rt }}" name="body" rows="2" required placeholder=" "></textarea>
       <button type="submit">Send to the agent</button>
       <span class="hint" data-send-hint>Ctrl+Enter to send</span>
     </form>
+    {% endif %}
     <a class="need-open" href="{{ n.href }}">Open the task</a>
   {% endif %}
   {% else if n.need.key() == "no-progress" %}{% if let Some(rt) = n.reply_task %}
+    {% if let Some(question) = n.question %}
+    <form class="stack need-reply" method="post" action="/ui/tasks/{{ rt }}/answer">
+      {% call ui::csrf(token) %}{% endcall %}
+      <input type="hidden" name="back" value="{{ back }}">
+      <input type="hidden" name="revision" value="{{ question.revision }}">
+      {% if !question.options.is_empty() %}
+        <label for="answer-{{ rt }}">Choose an answer</label>
+        <select id="answer-{{ rt }}" name="answer" required><option value="">Choose…</option>{% for option in question.options %}<option value="{{ option }}">{{ option }}</option>{% endfor %}</select>
+      {% else %}
+        <label for="answer-{{ rt }}">Your answer</label>
+        <textarea id="answer-{{ rt }}" name="answer" rows="2" required placeholder=" "></textarea>
+      {% endif %}
+      <button type="submit">Answer and resume the agent</button>
+    </form>
+    {% endif %}
     <form class="stack need-reply" method="post" action="/ui/tasks/{{ rt }}/post">
       {% call ui::csrf(token) %}{% endcall %}
       <input type="hidden" name="back" value="{{ back }}">

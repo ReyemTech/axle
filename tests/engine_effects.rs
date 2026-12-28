@@ -243,6 +243,8 @@ store_matrix!(
                 &f.owner,
                 f.task,
                 BlockInput {
+                    ask: None,
+                    options: None,
                     reason: Some("waiting for the owner".into()),
                     waiting_on: Some(WaitingOn::Human),
                     ..Default::default()
@@ -2517,6 +2519,8 @@ store_matrix!(
                 &f.owner,
                 f.task,
                 BlockInput {
+                    ask: None,
+                    options: None,
                     reason: Some("more PRs".into()),
                     waiting_on: Some(WaitingOn::Human),
                     unblock: None,

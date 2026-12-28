@@ -356,6 +356,8 @@ store_matrix!(blocked_on_you_until_unblocked_or_moved, |store: Arc<
 >| async move {
     let f = fixture(&store).await;
     let block = |waiting_on: Option<WaitingOn>, reason: Option<&str>| BlockInput {
+        ask: None,
+        options: None,
         reason: reason.map(str::to_string),
         waiting_on,
         ..BlockInput::default()

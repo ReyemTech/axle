@@ -209,6 +209,8 @@ async fn seed_n(projects: usize) -> (Board, common::TempDb) {
                 &b,
                 t.id,
                 BlockInput {
+                    ask: None,
+                    options: None,
                     reason: Some("needs a decision".into()),
                     waiting_on: Some(WaitingOn::Human),
                     unblock: Some("pick one".into()),

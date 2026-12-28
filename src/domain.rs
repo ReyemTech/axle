@@ -1019,6 +1019,14 @@ pub struct BlockDetail {
     pub waiting_on: Option<WaitingOn>,
     /// Agent-written: what would unblock it.
     pub unblock: Option<String>,
+    /// Optional question the blocked task needs the human to answer.
+    pub ask: Option<String>,
+    /// Valid choices for `ask`, when supplied.
+    pub options: Vec<String>,
+    /// Incremented whenever the question is replaced or re-asked.
+    pub question_revision: i64,
+    /// When this revision was asked; used for visual stale state only.
+    pub question_since: Option<OffsetDateTime>,
     /// With `WaitingOn::Task`: the stage the awaited task must reach (a stored `NULL` reads
     /// as `merged`). `None` for any other wait.
     pub until: Option<DependUntil>,

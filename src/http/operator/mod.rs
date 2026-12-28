@@ -154,6 +154,8 @@ pub fn table() -> Vec<OperatorRoute> {
             "Answer a work request's requester", RequestReply, MessageView, h::reply_request),
         op!(POST "/operator/tasks/{id}/start", Device, "Start a backlog task", Empty,
             TaskView, h::start),
+        op!(POST "/operator/tasks/{id}/answer", Device, "Answer a human question and resume its owner",
+            HumanQuestionAnswer, TaskView, h::answer_human_question),
         op!(POST "/operator/tasks/{id}/plan-this", Device, "Plan a backlog task", Empty,
             TaskView, h::plan_this),
         op!(POST "/operator/tasks/{id}/backlog", Device, "Move a task to the backlog", Empty,
