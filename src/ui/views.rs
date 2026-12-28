@@ -3460,6 +3460,9 @@ async fn task_frames(state: &AppState, event: &Event) -> UiResult<Frames> {
         frames.push(("board".into(), PING.into()));
     }
     let mut labels = Labels::load(&*state.store).await?;
+    labels
+        .prefetch_children(std::slice::from_ref(&root))
+        .await?;
     let ctx = CardCtx::of(state);
     let mut card = card(&mut labels, ctx, &root).await?;
     card.blocked_by = blocked_by_one(&*state.store, &root).await?;
