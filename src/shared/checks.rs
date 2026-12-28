@@ -18,6 +18,9 @@ pub struct Reported {
     /// It timed out: a fail whatever the mark.
     #[serde(default)]
     pub timed_out: bool,
+    /// It matched no tests: a hard failure whatever the mark.
+    #[serde(default)]
+    pub no_tests_matched: bool,
     /// The last few lines of failure output, when the runner had a useful reason.
     #[serde(default)]
     pub reason: Option<String>,

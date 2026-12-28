@@ -1,0 +1,7 @@
+[[spec]]
+name = "cargo-empty-selection-is-hard-failure"
+run = "cargo test --test cli check::spec_rejects_zero_test_matches"
+
+[[spec]]
+name = "matching-tests-retain-normal-result"
+run = "cargo test --test cli check::spec_preserves_real_test_runs"

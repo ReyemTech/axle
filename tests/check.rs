@@ -94,6 +94,19 @@ fn axl(dir: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
+fn axl_with_path(dir: &Path, args: &[&str], path: &Path) -> Output {
+    let original = std::env::var_os("PATH").unwrap_or_default();
+    isolated(&mut Command::new(AXL), dir)
+        .arg("check")
+        .args(args)
+        .env(
+            "PATH",
+            format!("{}:{}", path.display(), original.to_string_lossy()),
+        )
+        .output()
+        .unwrap()
+}
+
 fn stdout(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
@@ -369,6 +382,132 @@ fn spec(name: &str, bin: &Path, mark: &str) -> String {
         "[[spec]]\nname = \"{name}\"\nrun = \"{}\"\n{mark}\n",
         bin.display()
     )
+}
+
+fn cargo_spec_repo(body: &str, run: &str, mark: &str) -> (Repo, PathBuf) {
+    let repo = spec_repo(&[]);
+    let bin = fake_bin(&repo.0.join("bin"), "cargo", body);
+    let text = format!("[[spec]]\nname = \"cargo-run\"\nrun = \"{run}\"\n{mark}\n");
+    std::fs::write(repo.0.join(".axle/specs/axl-1234abcd.toml"), text).unwrap();
+    (repo, bin)
+}
+
+#[test]
+fn spec_rejects_zero_test_matches() {
+    let (repo, _) = cargo_spec_repo(
+        "#!/bin/sh\necho 'running 0 tests'\necho 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'\nexit 0\n",
+        "cargo test missing_test",
+        "expect = \"fail\"",
+    );
+    let out = axl_with_path(&repo.0, &["--no-report"], &repo.0.join("bin"));
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    let text = stdout(&out);
+    assert!(
+        text.lines().any(|line| {
+            line.contains("cargo-run")
+                && line.contains("axl-1234abcd")
+                && line.contains("FAIL")
+                && line.contains("no tests matched")
+        }),
+        "{text}"
+    );
+    assert!(text.contains("no tests matched"), "{text}");
+    assert!(
+        !text.lines().any(|line| {
+            line.contains("cargo-run") && line.contains("axl-1234abcd") && line.contains("xfail")
+        }),
+        "{text}"
+    );
+}
+
+#[test]
+fn cargo_test_zero_match_is_rejected() {
+    let (repo, _) = cargo_spec_repo(
+        "#!/bin/sh\necho 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out'\nexit 0\n",
+        "cargo test missing_test",
+        "",
+    );
+    let out = axl_with_path(&repo.0, &["--no-report"], &repo.0.join("bin"));
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("no tests matched"),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[test]
+fn cargo_nextest_zero_match_is_rejected() {
+    let (repo, _) = cargo_spec_repo(
+        "#!/bin/sh\nprintf '<%s>\\n' \"$*\" >> \"$(dirname \"$0\")/cargo.args\"\ncase \"$*\" in\n  *'--no-tests pass'*) echo 'no tests to run'; exit 0 ;;\n  *) echo 'no tests to run'; exit 4 ;;\nesac\n",
+        "cargo nextest run -E 'test(/^missing_test$/)'",
+        "",
+    );
+    let specs = repo.0.join(".axle/specs/axl-1234abcd.toml");
+    std::fs::write(
+        specs,
+        "[[spec]]\nname = \"default-no-tests-policy\"\nrun = \"cargo nextest run -E 'test(/^missing_test$/)'\"\n\n[[spec]]\nname = \"explicit-no-tests-policy\"\nrun = \"cargo nextest run --no-tests pass -E 'test(/^missing_test$/)'\"\n",
+    )
+    .unwrap();
+    let out = axl_with_path(&repo.0, &["--no-report"], &repo.0.join("bin"));
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    let args = std::fs::read_to_string(repo.0.join("bin/cargo.args")).unwrap();
+    assert!(args.contains("<nextest run --no-tests=fail -E"), "{args}");
+    assert!(args.contains("<nextest run --no-tests pass -E"), "{args}");
+    assert!(
+        stdout(&out)
+            .contains("| `default-no-tests-policy` | `axl-1234abcd` | FAIL | no tests matched |"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(
+        stdout(&out).contains("| `explicit-no-tests-policy` | `axl-1234abcd` | pass |"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(
+        stdout(&out).contains("no tests matched"),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[test]
+fn spec_preserves_real_test_runs() {
+    let (repo, _) = cargo_spec_repo(
+        "#!/bin/sh\ncase \"$*\" in\n  *mixed*) echo 'running 0 tests'; echo 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'; echo 'running 1 test'; echo 'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out'; echo 'no tests matched'; exit 1 ;;\n  *) echo 'test log: no tests matched in a user query'; echo 'running 1 test'; echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'; exit 0 ;;\nesac\n",
+        "cargo test mixed",
+        "expect = \"fail\"",
+    );
+    let specs = repo.0.join(".axle/specs/axl-1234abcd.toml");
+    std::fs::write(
+        &specs,
+        "[[spec]]\nname = \"mixed-binaries\"\nrun = \"cargo test mixed\"\n\n[[spec]]\nname = \"passing-tests\"\nrun = \"cargo test passing\"\n\n[[spec]]\nname = \"unrelated-command\"\nrun = \"printf 'running 0 tests\\\\n'\"\n",
+    )
+    .unwrap();
+    let out = axl_with_path(&repo.0, &["--no-report"], &repo.0.join("bin"));
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(
+        stdout(&out).lines().any(|line| {
+            line.contains("mixed-binaries")
+                && line.contains("axl-1234abcd")
+                && line.contains("FAIL")
+                && line.contains("exit 1")
+                && !line.contains("no tests matched")
+        }),
+        "{}",
+        stdout(&out)
+    );
+    assert!(
+        stdout(&out).contains("| `passing-tests` | `axl-1234abcd` | pass |"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(
+        stdout(&out).contains("| `unrelated-command` | `axl-1234abcd` | pass |"),
+        "{}",
+        stdout(&out)
+    );
 }
 
 #[test]

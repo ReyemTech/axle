@@ -349,6 +349,7 @@ async fn post(
                 expect: spec.expect,
                 passed: spec.passed,
                 timed_out: spec.timed_out,
+                no_tests_matched: spec.no_tests_matched,
                 reason: (!spec.output.trim().is_empty()).then(|| spec
                     .output
                     .chars()
