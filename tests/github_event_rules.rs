@@ -112,6 +112,12 @@ impl Fixture {
             ]}))],
         );
         self.stub.get(
+            &format!("/repos/acme/web/commits/{sha}/check-suites?per_page=100"),
+            vec![StubResponse::ok(json!({"check_suites": [
+                {"status": "completed", "latest_check_runs_count": 1}
+            ]}))],
+        );
+        self.stub.get(
             &format!("/repos/acme/web/commits/{sha}/status"),
             vec![StubResponse::ok(
                 json!({"state": "pending", "statuses": [], "total_count": 0}),
@@ -291,4 +297,23 @@ async fn a_failure_on_a_later_page_of_check_runs_is_red() {
     );
     assert_eq!(f.rules.observe(&repo(), &hint()).await.unwrap(), 1);
     assert!(f.tasks().await[0].body.contains("> test"));
+}
+
+#[tokio::test]
+async fn a_suite_still_starting_keeps_the_task_open() {
+    let f = fixture().await;
+    f.head("aaaa1111", "failure");
+    f.rules.observe(&repo(), &hint()).await.unwrap();
+    let t = f.tasks().await.remove(0);
+    f.head("cccc3333", "success");
+    f.stub.get(
+        "/repos/acme/web/commits/cccc3333/check-suites?per_page=100",
+        vec![StubResponse::ok(json!({"check_suites": [
+            {"status": "completed", "latest_check_runs_count": 1},
+            {"status": "queued", "latest_check_runs_count": 2}
+        ]}))],
+    );
+    assert_eq!(f.rules.observe(&repo(), &hint()).await.unwrap(), 0);
+    let still = f.store.get_task(t.id).await.unwrap().unwrap();
+    assert_eq!(still.status, TaskStatus::Open);
 }

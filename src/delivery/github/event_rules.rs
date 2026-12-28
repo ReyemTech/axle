@@ -72,6 +72,29 @@ struct CheckRunRow {
 }
 
 #[derive(Deserialize)]
+struct CheckSuites {
+    #[serde(default)]
+    check_suites: Vec<CheckSuiteRow>,
+}
+
+#[derive(Deserialize)]
+struct CheckSuiteRow {
+    status: Option<String>,
+    /// An app's suite that never got a run stays `queued` for good; it is not waited on.
+    #[serde(default)]
+    latest_check_runs_count: u32,
+}
+
+/// Whether every suite that has runs finished: the runs listed may not be all there will be
+/// while GitHub still starts a suite's runs.
+fn suites_done(suites: &[CheckSuiteRow]) -> bool {
+    suites
+        .iter()
+        .filter(|s| s.latest_check_runs_count > 0)
+        .all(|s| s.status.as_deref() == Some("completed"))
+}
+
+#[derive(Deserialize)]
 struct CombinedStatus {
     state: Option<String>,
     #[serde(default)]
@@ -328,10 +351,28 @@ impl GithubEventRules {
                 .await
                 .map_err(adapter)?,
         )?;
-        Ok(match head_state(sha, &runs, &status) {
+        let state = match head_state(sha.clone(), &runs, &status) {
             // Unread runs may have failed: not green.
             HeadState::Green { .. } if !complete => HeadState::Pending,
             state => state,
+        };
+        if !matches!(state, HeadState::Green { .. }) {
+            return Ok(state);
+        }
+        // Green only once every suite has finished too (read only then).
+        let suites: CheckSuites = fresh(
+            self.client
+                .get_fresh(
+                    repo,
+                    &format!("/commits/{sha}/check-suites?per_page={CHECK_RUNS_PAGE}"),
+                )
+                .await
+                .map_err(adapter)?,
+        )?;
+        Ok(if suites_done(&suites.check_suites) {
+            state
+        } else {
+            HeadState::Pending
         })
     }
 
@@ -581,6 +622,20 @@ mod tests {
             head_state(sha(), &[run("completed", Some("cancelled"))], &none),
             HeadState::Green { sha: sha() }
         );
+    }
+
+    #[test]
+    fn suites_without_runs_are_not_waited_on() {
+        let suite = |status: &str, runs: u32| CheckSuiteRow {
+            status: Some(status.into()),
+            latest_check_runs_count: runs,
+        };
+        assert!(suites_done(&[suite("completed", 3), suite("queued", 0)]));
+        assert!(!suites_done(&[
+            suite("completed", 3),
+            suite("in_progress", 1)
+        ]));
+        assert!(suites_done(&[]));
     }
 
     #[test]

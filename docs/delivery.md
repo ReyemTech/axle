@@ -857,8 +857,8 @@ commands say so.
 
 A [`ci_failed` rule](configuration.md#event-triggers) in `work.triggers` watches the
 project repository's default branch. A finished `check_suite` or `check_run` delivery on that
-branch is only a hint: Axle reads the branch's current head, its check runs (one page of 100)
-and its combined status again, so a failure on an older head changes nothing. The engine's
+branch is only a hint: Axle reads the branch's current head, its check runs (up to 10 pages
+of 100) and its combined status again (and, before calling it green, its check suites), so a failure on an older head changes nothing. The engine's
 reconcile pass reads every ruled repository's default branch the same way, so a missed
 delivery is caught up.
 
@@ -866,7 +866,8 @@ delivery is caught up.
   `startup_failure`, or a failed commit status): one plan-first task under source
   `github-event`, keyed `<project>/<rule>/<repo>@<branch>`. While it is open, further failures
   do nothing, and post nothing.
-- **Green** (every check run finished, none failed, and the status, if any, is success): an
+- **Green** (every check run, on every page, finished and none failed, every check suite
+  that has runs finished, and the status, if any, is success): an
   unclaimed (open) task is cancelled with a note naming the green commit; a claimed one gets
   that note once.
 - **Pending** (something still running, or nothing reported): nothing.
