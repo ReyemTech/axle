@@ -3003,3 +3003,93 @@ store_matrix!(defer_wake_keeping_leaves_a_kept_reason, |store: Arc<
         (WakeTrigger::CiFailing, later)
     );
 });
+
+// A renewal extends only a live reservation for exactly the named task, and never shortens it.
+store_matrix!(
+    renew_reservation_guarded,
+    |store: Arc<dyn Store>| async move {
+        let clock = TestClock::new(T0);
+        let a = agent_on(&store, &clock, "a").await;
+        let b = agent_on(&store, &clock, "b").await;
+        let c = agent_on(&store, &clock, "c").await;
+        let project = a.project.as_ref().unwrap().id;
+        let mut task = task_in(project, "held", T0);
+        task.sanctioned = true;
+        insert(&store, &task).await;
+        let mut other = task_in(project, "other", T0);
+        other.sanctioned = true;
+        insert(&store, &other).await;
+        for (session, task, until) in [
+            (a.session.id, Some(task.id), T0 + Duration::minutes(2)),
+            (b.session.id, Some(other.id), T0 + Duration::minutes(1)),
+            (c.session.id, None, T0 + Duration::minutes(2)),
+        ] {
+            store
+                .report_turn(
+                    session,
+                    Some(TurnState::Idle),
+                    Some(WakeChannel::ClaudeSocket),
+                    T0 - Duration::minutes(1),
+                )
+                .await
+                .unwrap();
+            store.touch_heartbeat(session, T0).await.unwrap();
+            assert!(
+                store
+                    .reserve_session(&axle::store::Reservation {
+                        session,
+                        task,
+                        now: T0,
+                        until,
+                        live_since: T0 - Duration::seconds(90),
+                        idle_before: T0 - Duration::seconds(5),
+                        new_job: false,
+                        claim_cap: 1,
+                        allow_unsanctioned: false,
+                    })
+                    .await
+                    .unwrap()
+            );
+        }
+        let now = T0 + Duration::minutes(1);
+        let until = async |s: &Resolved| {
+            store
+                .get_session(s.session.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .wake_until
+        };
+        let renew = async |s: &Resolved, t: Option<TaskId>, to: OffsetDateTime| {
+            store
+                .renew_session_reservation(s.session.id, t, now, to)
+                .await
+                .unwrap()
+        };
+
+        assert!(renew(&a, Some(task.id), T0 + Duration::minutes(4)).await);
+        assert_eq!(until(&a).await, Some(T0 + Duration::minutes(4)));
+        // An earlier `until` matches but does not shorten it.
+        assert!(renew(&a, Some(task.id), T0 + Duration::minutes(3)).await);
+        assert_eq!(until(&a).await, Some(T0 + Duration::minutes(4)));
+        // The wrong task, or none, does not match.
+        assert!(!renew(&a, Some(other.id), T0 + Duration::minutes(5)).await);
+        assert!(!renew(&a, None, T0 + Duration::minutes(5)).await);
+        assert_eq!(until(&a).await, Some(T0 + Duration::minutes(4)));
+        // A lapsed reservation (`wake_until <= now`) is not revived.
+        assert!(!renew(&b, Some(other.id), T0 + Duration::minutes(5)).await);
+        assert_eq!(until(&b).await, Some(T0 + Duration::minutes(1)));
+        // A task-less reservation matches `None` only.
+        assert!(!renew(&c, Some(task.id), T0 + Duration::minutes(5)).await);
+        assert!(renew(&c, None, T0 + Duration::minutes(5)).await);
+        assert_eq!(until(&c).await, Some(T0 + Duration::minutes(5)));
+
+        store.expire_reservations(now).await.unwrap();
+        assert_eq!(until(&b).await, None);
+        assert_eq!(
+            store.wake_due_at(now).await.unwrap(),
+            Some(T0 + Duration::minutes(4)),
+            "the next tick is due at the renewed time"
+        );
+    }
+);

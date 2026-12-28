@@ -1185,6 +1185,19 @@ impl Store for PausingStore {
         self.inner.clear_session_reservation(session, task).await
     }
 
+    async fn renew_session_reservation(
+        &self,
+        session: SessionId,
+        task: Option<TaskId>,
+        now: OffsetDateTime,
+        until: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.before("renew_session_reservation").await;
+        self.inner
+            .renew_session_reservation(session, task, now, until)
+            .await
+    }
+
     async fn wake_due_at(&self, now: OffsetDateTime) -> StoreResult<Option<OffsetDateTime>> {
         self.before("wake_due_at").await;
         self.inner.wake_due_at(now).await

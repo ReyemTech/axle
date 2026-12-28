@@ -301,6 +301,28 @@ impl PostgresStore {
         Ok(done.rows_affected() == 1)
     }
 
+    pub(super) async fn renew_session_reservation(
+        &self,
+        session: SessionId,
+        task: Option<TaskId>,
+        now: OffsetDateTime,
+        until: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let mut tx = begin(&self.db).await?;
+        let done = sqlx::query(
+            "UPDATE sessions SET wake_until = GREATEST(wake_until, $3)
+              WHERE id = $1 AND wake_until > $2 AND wake_task_id IS NOT DISTINCT FROM $4",
+        )
+        .bind(session.as_uuid())
+        .bind(now)
+        .bind(until)
+        .bind(task.map(|t| t.as_uuid()))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(done.rows_affected() == 1)
+    }
+
     pub(super) async fn clear_task_reservations(
         &self,
         task: TaskId,

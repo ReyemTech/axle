@@ -3557,3 +3557,154 @@ async fn limit_zero_never_parks() {
     assert_ne!(env.route_again(task.id).await, RouteOutcome::Parked);
     assert_eq!(env.get(task.id).await.status, TaskStatus::Open);
 }
+
+// ---- held autonomy wakes: validation renews the reservation (axl-ea6d7276) ----
+
+/// An autonomy pickup wake for a new task sent to idle `a`, then an idle `b` that could take
+/// it; returns `(a, b, task, wake id)`.
+async fn held_pickup(env: &Env) -> (Resolved, Resolved, Task, String) {
+    let a = env.session("a").await;
+    env.idle_for(&a, Duration::minutes(20)).await;
+    let task = env.task("held pickup").await;
+    enable_pickup(env, &task).await;
+    assert_eq!(
+        routed_to(env.route_with(&task, &pickup_opts(env.now())).await),
+        a.session.id
+    );
+    let b = env.session("b").await;
+    env.idle_for(&b, Duration::minutes(20)).await;
+    let attempt = env
+        .store
+        .last_wake_sent(a.session.id)
+        .await
+        .unwrap()
+        .unwrap();
+    (a, b, task, format!("wake-{}", attempt.id))
+}
+
+impl Env {
+    async fn wake_until(&self, s: &Resolved) -> Option<OffsetDateTime> {
+        self.store
+            .get_session(s.session.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .wake_until
+    }
+
+    /// Thirty seconds on: `b` stays free, `a`'s bridge validates its held wake and a tick runs.
+    async fn hold_step(&self, a: &Resolved, b: &Resolved, wake_id: &str) -> bool {
+        self.advance(Duration::seconds(30));
+        self.idle_for(b, Duration::minutes(20)).await;
+        let valid = self
+            .wake
+            .validate_autonomy_wake(a.session.id, wake_id)
+            .await
+            .unwrap();
+        self.wake.tick().await.unwrap();
+        valid
+    }
+}
+
+#[tokio::test]
+async fn held_wake_validation_renews_reservation() {
+    let env = Env::new().await;
+    let (a, b, task, wake_id) = held_pickup(&env).await;
+    for _ in 0..12 {
+        assert!(env.hold_step(&a, &b, &wake_id).await);
+        let until = env.wake_until(&a).await.unwrap();
+        assert!(until > env.now());
+        assert_eq!(env.store.wake_due_at(env.now()).await.unwrap(), Some(until));
+        assert_eq!(env.reserved_task(&a).await, Some(task.id));
+        assert_eq!(env.reserved_task(&b).await, None);
+    }
+    assert!(expired_details(&env, a.session.id).await.is_empty());
+    assert_eq!(env.attempts(WakeOutcome::Sent, Some(b.session.id)).await, 0);
+}
+
+#[tokio::test]
+async fn held_wake_reservation_stops_at_cap() {
+    let env = Env::new().await;
+    let start = env.now();
+    let (a, b, task, wake_id) = held_pickup(&env).await;
+    let cap = start + axle::service::wake::HOLD_RESERVATION_MAX;
+    while env.hold_step(&a, &b, &wake_id).await {
+        assert!(env.now() < cap);
+        assert!(env.wake_until(&a).await.unwrap() <= cap);
+    }
+    // Refused inside the 15 s margin of the cap, and the tick right after expired it.
+    assert!(env.now() > cap - Duration::seconds(15));
+    assert_eq!(expired_details(&env, a.session.id).await.len(), 1);
+    assert_eq!(env.wake_until(&a).await, None);
+    assert_eq!(env.reserved_task(&b).await, Some(task.id));
+}
+
+#[tokio::test]
+async fn lapsed_reservation_is_not_revived_by_validate() {
+    let env = Env::new().await;
+    let (a, b, task, wake_id) = held_pickup(&env).await;
+    env.advance(axle::service::wake::RESERVATION + Duration::seconds(1));
+    env.idle_for(&b, Duration::minutes(20)).await;
+    env.wake.tick().await.unwrap();
+    assert_eq!(expired_details(&env, a.session.id).await.len(), 1);
+    assert_eq!(env.reserved_task(&b).await, Some(task.id));
+    let b_until = env.wake_until(&b).await;
+
+    assert!(
+        !env.wake
+            .validate_autonomy_wake(a.session.id, &wake_id)
+            .await
+            .unwrap()
+    );
+    assert_eq!(env.wake_until(&a).await, None);
+    assert_eq!(env.wake_until(&b).await, b_until);
+    assert_eq!(env.reserved_task(&b).await, Some(task.id));
+}
+
+#[tokio::test]
+async fn sent_after_long_hold_is_answered_not_undelivered() {
+    let env = Env::new().await;
+    let (a, b, task, wake_id) = held_pickup(&env).await;
+    for _ in 0..20 {
+        assert!(env.hold_step(&a, &b, &wake_id).await);
+    }
+    assert!(
+        env.wake
+            .report(a.session.id, Some(task.id), WakeOutcome::Sent, None)
+            .await
+            .unwrap()
+    );
+    env.advance(Duration::seconds(30));
+    env.claim(&a, task.id).await;
+    env.wake.on_claimed(task.id, a.session.id).await.unwrap();
+
+    let rows = |outcome| {
+        let store = env.store.clone();
+        let session = a.session.id;
+        async move {
+            store
+                .wake_attempts(
+                    &AttemptQuery {
+                        kind: WakeKind::Wake,
+                        outcome,
+                        session: Some(session),
+                        task: None,
+                        from_agent: None,
+                        triggers: None,
+                        since: T0 - Duration::days(1),
+                        per_prompt: false,
+                    },
+                    50,
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let sent = rows(WakeOutcome::Sent).await;
+    let claimed = rows(WakeOutcome::Claimed).await;
+    assert!(!sent.is_empty());
+    assert_eq!(claimed.len(), 1);
+    assert!(sent.iter().all(|s| s.at < claimed[0].at));
+    assert!(expired_details(&env, a.session.id).await.is_empty());
+    assert_eq!(unanswered(&env, a.session.id).await, 0);
+}

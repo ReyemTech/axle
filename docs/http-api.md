@@ -15,6 +15,7 @@ internal, it may change between releases.
 | `POST /v1/turn` | bearer token | A hook's turn report (busy or idle) |
 | `POST /v1/activity` | bearer token | A hook event: a heartbeat that renews leases, and what it says about subagents |
 | `POST /v1/wake/result` | bearer token | A bridge's report of what its adapter did with a wake |
+| `POST /v1/wake/validate` | bearer token | Whether a held autonomy wake still stands, renewing its reservation |
 | `POST /v1/receiver` | bearer token | Claim or renew a session's receiver lease (for `axl watch`) |
 | `DELETE /v1/receiver` | bearer token | Give a session's receiver lease up (`axl watch` exiting) |
 | `POST /v1/receiver/pending` | bearer token | Whether mail missed in a stream gap would wake the session (`axl watch`) |
@@ -695,6 +696,18 @@ would wake the session, `newer` undelivered direct messages are newer than `afte
 the rules say, `held` would wake it but are held for now (wake-ups paused, quiet hours, peer
 mail while the session is busy; the watcher asks again after its next renewal), and `cursor` is the newest message considered (the caller's `after`
 when there is none), which the watcher stores once it has printed.
+
+## `POST /v1/wake/validate`
+
+A bridge asks this before it delivers an autonomy wake, and every few seconds while it holds
+one (the harness was not ready). Body `{"session_id", "wake_id"}`; only the session's own
+token may ask. `200 {"valid": bool}`: `true` while `wake_id` is still the session's newest
+wake, its reservation is live and for the same task, and the task's autonomy mode is on. A
+`true` answer also renews the reservation, with one guarded write, to 2 minutes from now but
+never past 17 minutes after the wake was sent (the bridge's 15-minute hold plus one
+reservation), so a held wake keeps its task instead of losing it to another session. It
+answers `false` once less than 15 seconds of that cap remain, and never revives a
+reservation that already expired: the task may have gone to another session.
 
 ## `POST /v1/wake/pending`
 

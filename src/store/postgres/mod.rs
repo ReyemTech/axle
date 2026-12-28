@@ -1612,6 +1612,16 @@ impl Store for PostgresStore {
         PostgresStore::clear_session_reservation(self, session, task).await
     }
 
+    async fn renew_session_reservation(
+        &self,
+        session: SessionId,
+        task: Option<TaskId>,
+        now: OffsetDateTime,
+        until: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        PostgresStore::renew_session_reservation(self, session, task, now, until).await
+    }
+
     async fn clear_task_reservations(&self, task: TaskId) -> StoreResult<Vec<SessionId>> {
         PostgresStore::clear_task_reservations(self, task).await
     }

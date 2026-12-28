@@ -1562,6 +1562,16 @@ pub trait Store: Send + Sync {
         session: SessionId,
         task: Option<TaskId>,
     ) -> StoreResult<bool>;
+    /// Extends `session`'s live reservation (`wake_until > now`, for exactly `task`, `None`
+    /// meaning task-less) to `until`, with one guarded write. Never shortens a reservation and
+    /// never revives a lapsed one; `false` when the session holds no such live reservation.
+    async fn renew_session_reservation(
+        &self,
+        session: SessionId,
+        task: Option<TaskId>,
+        now: OffsetDateTime,
+        until: OffsetDateTime,
+    ) -> StoreResult<bool>;
     /// Clears every reservation with `wake_until <= now` and returns each session with the
     /// task it was reserved for.
     async fn expire_reservations(
