@@ -272,31 +272,9 @@ pub async fn status_with(
     env_usage: Option<&str>,
 ) -> StatusReport {
     let dir = AxlDir::new(&env.home);
-    let mut lines = Vec::new();
-
-    let (url, warning) = resolve_server_url_with_warning(env_url, &dir);
-    if let Some(w) = warning {
-        lines.push(line(
-            "config",
-            w.trim_start_matches("axl: ").to_string(),
-            Some(format!("fix or remove {}", dir.config_path().display())),
-        ));
-    }
-    lines.push(line("server", url.clone(), None));
+    let (mut lines, url, token) = connection_lines(env, env_url, env_token).await;
+    // Section order, not push order, decides where a row prints.
     lines.push(host_line(&dir));
-    let service = service_line(env, is_local(&url));
-    let stopped = service.as_ref().is_some_and(|l| l.fix.is_some());
-    let token = read_token(env_token, &dir);
-    let scope = crate::client::target_or_default(&dir, None).0.scope;
-    server_lines(
-        &mut lines,
-        &url,
-        scope.as_deref(),
-        token.clone(),
-        service,
-        stopped,
-    )
-    .await;
     let reachable = lines
         .iter()
         .any(|l| l.label == "reachable" && l.fix.is_none() && l.value.starts_with("yes"));
@@ -328,6 +306,40 @@ pub async fn status_with(
 
     let ok = lines.iter().all(|l| l.fix.is_none());
     StatusReport { lines, ok }
+}
+
+/// The Connection rows (`config`, `server`, `reachable`, `role`, `worker`, `token`,
+/// `version`, `service`), with the server URL and token they used. `axl doctor` shares them.
+pub(crate) async fn connection_lines(
+    env: &InstallEnv<'_>,
+    env_url: Option<&str>,
+    env_token: Option<&str>,
+) -> (Vec<StatusLine>, String, Result<String, String>) {
+    let dir = AxlDir::new(&env.home);
+    let mut lines = Vec::new();
+    let (url, warning) = resolve_server_url_with_warning(env_url, &dir);
+    if let Some(w) = warning {
+        lines.push(line(
+            "config",
+            w.trim_start_matches("axl: ").to_string(),
+            Some(format!("fix or remove {}", dir.config_path().display())),
+        ));
+    }
+    lines.push(line("server", url.clone(), None));
+    let service = service_line(env, is_local(&url));
+    let stopped = service.as_ref().is_some_and(|l| l.fix.is_some());
+    let token = read_token(env_token, &dir);
+    let scope = crate::client::target_or_default(&dir, None).0.scope;
+    server_lines(
+        &mut lines,
+        &url,
+        scope.as_deref(),
+        token.clone(),
+        service,
+        stopped,
+    )
+    .await;
+    (lines, url, token)
 }
 
 fn is_local(url: &str) -> bool {
