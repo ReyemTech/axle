@@ -30,10 +30,7 @@ pub fn auto_check_after_push(home: &Path, cwd: &Path, axl: &Path, input: &str) {
     let Ok(branch) = crate::check::git::branch(&root).ok_or(()) else {
         return;
     };
-    let Some(short) = branch.split('/').find_map(|part| {
-        let id = part.strip_prefix("axl-")?;
-        (id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit())).then_some(id)
-    }) else {
+    let Some(short) = check_task_short_id(&branch) else {
         return;
     };
     if !root
@@ -104,6 +101,22 @@ pub fn auto_check_after_push(home: &Path, cwd: &Path, axl: &Path, input: &str) {
         .stderr(Stdio::from(err))
         .process_group(0);
     let _ = command.spawn();
+}
+
+/// Finds a task short id at a branch-name boundary, allowing a descriptive suffix.
+fn check_task_short_id(branch: &str) -> Option<&str> {
+    branch.match_indices("axl-").find_map(|(offset, _)| {
+        let before = branch[..offset].chars().next_back();
+        if before.is_some_and(|c| c.is_ascii_alphanumeric()) {
+            return None;
+        }
+        let rest = branch.get(offset + 4..)?;
+        let id = rest.get(..8)?;
+        let boundary = rest.get(8..).and_then(|tail| tail.chars().next());
+        (id.bytes().all(|b| b.is_ascii_hexdigit())
+            && boundary.is_none_or(|c| matches!(c, '-' | '_' | '.' | '/')))
+        .then_some(id)
+    })
 }
 
 /// Installs (or refreshes) the guard in the repository `cwd` is in, pointing at `axl`. With
