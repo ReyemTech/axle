@@ -282,7 +282,7 @@ pub fn block_previous_payload(
         "previous_until".into(),
         previous
             .and_then(|b| b.until)
-            .map_or(null, |u| u.as_str().into()),
+            .map_or(null.clone(), |u| u.as_str().into()),
     );
     map.insert(
         "previous_ask".into(),
