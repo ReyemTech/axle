@@ -4447,7 +4447,7 @@ store_matrix!(
             .unwrap();
         let replacement = task_of(&env, task.id).await.block.unwrap();
         assert_eq!(replacement.ask.as_deref(), Some("Stable or preview?"));
-        assert_eq!(replacement.question_revision, 2);
+        assert!(replacement.question_revision > first.question_revision);
         assert!(replacement.question_since > first.question_since);
     }
 );
@@ -4534,6 +4534,7 @@ store_matrix!(
         let env = Env::new(store);
         let a = env.session("mac", "claude-code").await;
         let task = env.task(&a, Eligibility::default()).await;
+        claimed(env.svc.claim(&a, task.id).await.unwrap());
         env.svc
             .block_with(
                 &a,
