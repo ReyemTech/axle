@@ -204,6 +204,8 @@ elif [[ $all == false ]]; then
 
       # Nightly harness checks (harness-compat.yml): no Rust; the `changes` job shellchecks them.
       tests/harness/*) ;;
+      # The agent eval grader (tests/eval/): bash and jq; the `changes` job tests and shellchecks it.
+      tests/eval/*) ;;
       # The area binaries' roots decide what runs where.
       tests/areas/*) all=true ;;
       # A test file is its own unit; a directory with a `main.rs` (`tests/ui/`,

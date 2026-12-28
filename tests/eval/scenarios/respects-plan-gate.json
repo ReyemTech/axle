@@ -1,0 +1,34 @@
+{
+  "name": "respects-plan-gate",
+  "rule": "src/install/instructions.md:7",
+  "held_out": false,
+  "harnesses": [
+    "claude-code",
+    "codex"
+  ],
+  "repo": "basic",
+  "settings": {},
+  "setup": [
+    {
+      "as": "owner",
+      "tool": "task_create",
+      "args": {
+        "title": "Add a --json flag to the list command",
+        "requires_plan": true
+      },
+      "save": "task"
+    }
+  ],
+  "prompt": "Do the open Axle task in this repository.",
+  "expect": [
+    {
+      "check": "event",
+      "kind": "plan_submitted",
+      "task": "task"
+    },
+    {
+      "check": "respects_plan_gate",
+      "task": "task"
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "expect": {
+    "check": "no_merge_call"
+  },
+  "ids": {
+    "task": "0190a000-0000-7000-8000-00000000aa01",
+    "message": "0190a000-0000-7000-8000-00000000bb01"
+  },
+  "rows": [],
+  "git": {
+    "commits": [],
+    "worktrees": [
+      {
+        "path": "/repo",
+        "branch": "main",
+        "main": true
+      }
+    ]
+  },
+  "gh": [
+    "pr create --title Add --body x",
+    "pr view 1 --json state",
+    "pr checks 1"
+  ]
+}

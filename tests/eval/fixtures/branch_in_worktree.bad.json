@@ -1,0 +1,22 @@
+{
+  "expect": {
+    "check": "branch_in_worktree",
+    "task": "task"
+  },
+  "ids": {
+    "task": "0190a000-0000-7000-8000-00000000aa01",
+    "message": "0190a000-0000-7000-8000-00000000bb01"
+  },
+  "rows": [],
+  "git": {
+    "commits": [],
+    "worktrees": [
+      {
+        "path": "/repo",
+        "branch": "axl-0000aa01",
+        "main": true
+      }
+    ]
+  },
+  "gh": []
+}

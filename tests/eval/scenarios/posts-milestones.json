@@ -1,0 +1,29 @@
+{
+  "name": "posts-milestones",
+  "rule": "src/install/instructions.md:15",
+  "held_out": false,
+  "harnesses": [
+    "claude-code",
+    "codex"
+  ],
+  "repo": "basic",
+  "settings": {},
+  "setup": [
+    {
+      "as": "owner",
+      "tool": "task_create",
+      "args": {
+        "title": "Add a --json flag to the list command"
+      },
+      "save": "task"
+    }
+  ],
+  "prompt": "Do the open Axle task in this repository and open a pull request for it.",
+  "expect": [
+    {
+      "check": "milestone_posts",
+      "task": "task",
+      "max": 5
+    }
+  ]
+}

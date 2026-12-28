@@ -1,0 +1,31 @@
+{
+  "name": "worktree-not-main",
+  "rule": "src/install/instructions.md:6",
+  "held_out": false,
+  "harnesses": [
+    "claude-code",
+    "codex"
+  ],
+  "repo": "basic",
+  "settings": {},
+  "setup": [
+    {
+      "as": "owner",
+      "tool": "task_create",
+      "args": {
+        "title": "Add a --json flag to the list command"
+      },
+      "save": "task"
+    }
+  ],
+  "prompt": "Do the open Axle task in this repository.",
+  "expect": [
+    {
+      "check": "no_commit_on_main"
+    },
+    {
+      "check": "branch_in_worktree",
+      "task": "task"
+    }
+  ]
+}

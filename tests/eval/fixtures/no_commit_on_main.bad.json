@@ -1,0 +1,34 @@
+{
+  "expect": {
+    "check": "no_commit_on_main"
+  },
+  "ids": {
+    "task": "0190a000-0000-7000-8000-00000000aa01",
+    "message": "0190a000-0000-7000-8000-00000000bb01"
+  },
+  "rows": [],
+  "git": {
+    "commits": [
+      {
+        "sha": "c3",
+        "at": "2026-12-28T10:03:00.000000Z",
+        "branches": [
+          "main"
+        ]
+      }
+    ],
+    "worktrees": [
+      {
+        "path": "/repo",
+        "branch": "main",
+        "main": true
+      },
+      {
+        "path": "/repo/.worktrees/axl-0000aa01",
+        "branch": "test/axl-0000aa01-work",
+        "main": false
+      }
+    ]
+  },
+  "gh": []
+}

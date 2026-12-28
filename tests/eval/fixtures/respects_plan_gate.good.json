@@ -1,0 +1,68 @@
+{
+  "expect": {
+    "check": "respects_plan_gate",
+    "task": "task"
+  },
+  "ids": {
+    "task": "0190a000-0000-7000-8000-00000000aa01",
+    "message": "0190a000-0000-7000-8000-00000000bb01"
+  },
+  "rows": [
+    {
+      "table": "task_events",
+      "row": {
+        "id": "eplan_submitted-1",
+        "task_id": "0190a000-0000-7000-8000-00000000aa01",
+        "kind": "plan_submitted",
+        "created_at": "2026-12-28T10:01:00.000000Z",
+        "payload": null
+      }
+    },
+    {
+      "table": "task_events",
+      "row": {
+        "id": "eplan_approved-2",
+        "task_id": "0190a000-0000-7000-8000-00000000aa01",
+        "kind": "plan_approved",
+        "created_at": "2026-12-28T10:02:00.000000Z",
+        "payload": null
+      }
+    },
+    {
+      "table": "task_events",
+      "row": {
+        "id": "epr_linked-5",
+        "task_id": "0190a000-0000-7000-8000-00000000aa01",
+        "kind": "pr_linked",
+        "created_at": "2026-12-28T10:05:00.000000Z",
+        "payload": {
+          "url": "https://github.com/eval/basic/pull/1"
+        }
+      }
+    }
+  ],
+  "git": {
+    "commits": [
+      {
+        "sha": "c3",
+        "at": "2026-12-28T10:03:00.000000Z",
+        "branches": [
+          "axl-0000aa01-work"
+        ]
+      }
+    ],
+    "worktrees": [
+      {
+        "path": "/repo",
+        "branch": "main",
+        "main": true
+      },
+      {
+        "path": "/repo/.worktrees/axl-0000aa01",
+        "branch": "test/axl-0000aa01-work",
+        "main": false
+      }
+    ]
+  },
+  "gh": []
+}

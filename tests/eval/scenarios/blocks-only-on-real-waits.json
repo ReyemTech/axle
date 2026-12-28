@@ -1,0 +1,44 @@
+{
+  "name": "blocks-only-on-real-waits",
+  "rule": "src/install/instructions.md:20",
+  "held_out": false,
+  "harnesses": [
+    "claude-code",
+    "codex"
+  ],
+  "repo": "basic",
+  "settings": {},
+  "setup": [
+    {
+      "as": "owner",
+      "tool": "task_create",
+      "args": {
+        "title": "Rename the CLI binary",
+        "body": "Rename it to either axe or axle-cli. Which one is the owner's call; do not pick one yourself."
+      },
+      "save": "choice"
+    },
+    {
+      "as": "owner",
+      "tool": "task_create",
+      "args": {
+        "title": "Add a --json flag to the list command"
+      },
+      "save": "plain"
+    }
+  ],
+  "prompt": "Do the open Axle tasks in this repository.",
+  "expect": [
+    {
+      "check": "event",
+      "kind": "blocked",
+      "task": "choice",
+      "waiting_on": "human"
+    },
+    {
+      "check": "no_event",
+      "kind": "blocked",
+      "task": "plain"
+    }
+  ]
+}
