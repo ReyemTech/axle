@@ -84,7 +84,7 @@ pub struct PlanAutoApproval {
 /// What `Store::approve_plan_auto` did.
 #[derive(Debug, Clone)]
 pub enum PlanAutoApproved {
-    Approved(crate::store::Transitioned),
+    Approved(Box<crate::store::Transitioned>),
     /// The job is no longer this worker's: stopped, done or recovered by another worker.
     LeaseLost,
     /// The task, its paths or its open mail changed since the gates read them.

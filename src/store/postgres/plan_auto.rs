@@ -161,6 +161,6 @@ impl PostgresStore {
             defer_wake_in(&mut tx, w, &[]).await?;
         }
         tx.commit().await?;
-        Ok(PlanAutoApproved::Approved(done))
+        Ok(PlanAutoApproved::Approved(Box::new(done)))
     }
 }

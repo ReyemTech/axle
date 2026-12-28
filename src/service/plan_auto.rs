@@ -52,17 +52,9 @@ const MIGRATION_WORDS: &[&str] = &[
     "drop column",
 ];
 
-/// Wording that marks a new setting (matched lowercased).
-const SETTING_WORDS: &[&str] = &[
-    "new setting",
-    "a setting",
-    "new settings",
-    "settings key",
-    "setting key",
-    "keyspec",
-    "settings.rs",
-    "settings registry",
-];
+/// Wording that marks a settings change (matched lowercased). Deliberately broad: any
+/// mention of a setting or configuration key leaves the plan for manual review.
+const SETTING_WORDS: &[&str] = &["setting", "configuration key", "config key", "keyspec"];
 
 /// Wording that asks the owner for a decision (matched lowercased).
 const DECISION_WORDS: &[&str] = &[

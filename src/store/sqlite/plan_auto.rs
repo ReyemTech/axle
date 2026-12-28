@@ -157,6 +157,6 @@ impl SqliteStore {
             defer_wake_in(&mut tx, in_scope, w, &[]).await?;
         }
         tx.commit().await?;
-        Ok(PlanAutoApproved::Approved(done))
+        Ok(PlanAutoApproved::Approved(Box::new(done)))
     }
 }
