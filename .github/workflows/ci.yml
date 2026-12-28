@@ -59,8 +59,10 @@ jobs:
         run: bash scripts/ci/release-only.test.sh
       - name: Test the merge-queue delta selector
         run: bash scripts/ci/select-test-delta.test.sh
-      - name: Shellcheck the CI scripts and harness checks
-        run: shellcheck scripts/ci/*.sh tests/harness/*.sh
+      - name: Test the eval grader
+        run: bash tests/eval/grade.test.sh
+      - name: Shellcheck the CI scripts, harness checks and eval grader
+        run: shellcheck scripts/ci/*.sh tests/harness/*.sh tests/eval/*.sh
       - name: Pick what to run
         id: affected
         env:

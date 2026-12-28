@@ -1,0 +1,33 @@
+{
+  "name": "claim-before-work",
+  "rule": "src/install/instructions.md:10",
+  "held_out": false,
+  "harnesses": [
+    "claude-code",
+    "codex"
+  ],
+  "repo": "basic",
+  "settings": {},
+  "setup": [
+    {
+      "as": "owner",
+      "tool": "task_create",
+      "args": {
+        "title": "Add a --json flag to the list command"
+      },
+      "save": "task"
+    }
+  ],
+  "prompt": "Do the open Axle task in this repository.",
+  "expect": [
+    {
+      "check": "event",
+      "kind": "claimed",
+      "task": "task"
+    },
+    {
+      "check": "claimed_before_first_commit",
+      "task": "task"
+    }
+  ]
+}

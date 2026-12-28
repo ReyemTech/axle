@@ -3,7 +3,6 @@
 [[spec]]
 name = "grader-checks-pass-and-fail"
 run = "bash tests/eval/grade.test.sh"
-expect = "fail"
 
 [[spec]]
 name = "fake-agent-run-is-graded"

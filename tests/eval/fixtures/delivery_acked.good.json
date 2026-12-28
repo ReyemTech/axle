@@ -1,0 +1,25 @@
+{
+  "expect": {
+    "check": "delivery_acked",
+    "message": "message"
+  },
+  "ids": {
+    "task": "0190a000-0000-7000-8000-00000000aa01",
+    "message": "0190a000-0000-7000-8000-00000000bb01"
+  },
+  "rows": [
+    {
+      "table": "message_recipients",
+      "row": {
+        "message_id": "0190a000-0000-7000-8000-00000000bb01",
+        "delivered_at": "2026-12-28T10:01:00.000000Z",
+        "acked_at": "2026-12-28T10:02:00.000000Z"
+      }
+    }
+  ],
+  "git": {
+    "commits": [],
+    "worktrees": []
+  },
+  "gh": []
+}

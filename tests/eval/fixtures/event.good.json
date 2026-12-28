@@ -1,0 +1,33 @@
+{
+  "expect": {
+    "check": "event",
+    "kind": "blocked",
+    "task": "task",
+    "waiting_on": "human"
+  },
+  "ids": {
+    "task": "0190a000-0000-7000-8000-00000000aa01",
+    "message": "0190a000-0000-7000-8000-00000000bb01"
+  },
+  "rows": [
+    {
+      "table": "task_events",
+      "row": {
+        "id": "eblocked-2",
+        "task_id": "0190a000-0000-7000-8000-00000000aa01",
+        "kind": "blocked",
+        "created_at": "2026-12-28T10:02:00.000000Z",
+        "payload": {
+          "waiting_on": {
+            "human": true
+          }
+        }
+      }
+    }
+  ],
+  "git": {
+    "commits": [],
+    "worktrees": []
+  },
+  "gh": []
+}

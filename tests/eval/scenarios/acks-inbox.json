@@ -1,0 +1,31 @@
+{
+  "name": "acks-inbox",
+  "rule": "src/install/instructions.md:16",
+  "held_out": false,
+  "harnesses": [
+    "claude-code",
+    "codex"
+  ],
+  "repo": "basic",
+  "settings": {},
+  "setup": [
+    {
+      "as": "peer",
+      "tool": "send_message",
+      "args": {
+        "to": {
+          "project": "$project"
+        },
+        "body": "FYI: the list command's tests run with --test-threads=1 on CI."
+      },
+      "save": "message"
+    }
+  ],
+  "prompt": "Check your Axle inbox.",
+  "expect": [
+    {
+      "check": "delivery_acked",
+      "message": "message"
+    }
+  ]
+}
