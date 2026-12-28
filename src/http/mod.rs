@@ -406,7 +406,7 @@ impl AppState {
                 .with_metrics(metrics.clone())
                 .with_lifecycle(lifecycle.clone()),
         );
-        let (credentials, github) = credentials_from_config(&config, &store, &clock);
+        let (credentials, github) = credentials_from_config(&config, &store, &clock, &metrics);
         crate::ui::prepare_realm_key(&config);
         let state = Self {
             auth: Arc::new(AuthService::new(store.clone(), clock.clone())),
@@ -581,12 +581,15 @@ impl AppState {
     ) -> Self {
         use crate::delivery::github::credentials::{ByPurpose, GithubProviders};
         let providers = GithubProviders { read, merge };
-        let client = Arc::new(crate::delivery::github::client::GithubClient::new(
-            self.config.github.api_url.clone(),
-            Arc::new(ByPurpose(providers.clone())),
-            self.store.clone(),
-            self.clock.clone(),
-        ));
+        let client = Arc::new(
+            crate::delivery::github::client::GithubClient::new(
+                self.config.github.api_url.clone(),
+                Arc::new(ByPurpose(providers.clone())),
+                self.store.clone(),
+                self.clock.clone(),
+            )
+            .with_metrics(self.metrics.clone()),
+        );
         self.review_client = Some(client.clone());
         self.merger = providers.merge.is_some().then_some(client);
         let engine_handle = crate::delivery::engine::handle::EngineHandle::new();
@@ -1384,6 +1387,7 @@ fn credentials_from_config(
     config: &ServerConfig,
     store: &Arc<dyn crate::store::Store>,
     clock: &Arc<dyn crate::clock::Clock>,
+    metrics: &Arc<crate::metrics::Metrics>,
 ) -> (
     Option<Arc<crate::delivery::github::resolver::CredentialResolver>>,
     Option<(
@@ -1410,7 +1414,8 @@ fn credentials_from_config(
             gh.webhook_secret.clone(),
             config.secret_key.clone(),
         )
-        .with_env_oauth(gh.app_oauth.clone()),
+        .with_env_oauth(gh.app_oauth.clone())
+        .with_metrics(metrics.clone()),
     );
     let github = (gh.token.is_some() || gh.app.is_some()).then(|| {
         let read = resolver.clone() as Arc<dyn GithubCredentials>;

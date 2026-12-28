@@ -15,7 +15,8 @@ use axle::service::delivery::DeliveryService;
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{Caller, Completion, NewTask, TaskService};
 use axle::store::{
-    CiWrite, NewFinding, PrSnapshot, ReviewMark, ReviewMarkWrite, ReviewWrite, Store,
+    CiWrite, EngineMarkWrite, EngineSendClaim, NewFinding, PrKey, PrSnapshot, ReviewMark,
+    ReviewMarkWrite, ReviewWrite, Store,
 };
 use time::macros::datetime;
 
@@ -25,6 +26,7 @@ const T2: time::OffsetDateTime = datetime!(2026-11-28 10:05 UTC);
 
 struct Gx {
     store: Arc<dyn Store>,
+    clock: Arc<TestClock>,
     tasks: TaskService,
     delivery: DeliveryService,
     owner: Resolved,
@@ -59,6 +61,7 @@ impl Gx {
         let project = owner.project.clone().unwrap();
         Gx {
             store,
+            clock,
             tasks,
             delivery,
             owner,
@@ -215,6 +218,149 @@ store_matrix!(in_flight_selection, |store: Arc<dyn Store>| async move {
     let f = store.delivery_in_flight().await.unwrap();
     assert!(f.iter().all(|f| f.pr.number.is_some()));
     assert!(f.iter().all(|f| f.waiting_since >= T0));
+});
+
+// Every kind of row `delivery_in_flight` decides on, kept or skipped, with one expected list
+// for both backends: SQLite reads the tasks, PRs and settings in batches like Postgres, and
+// must keep the same rows with the same stages.
+store_matrix!(in_flight_same_rows_on_both_backends, |store: Arc<
+    dyn Store,
+>| async move {
+    let g = Gx::new(store.clone(), "github.com/acme/web").await;
+    g.stages(&g.project, &[DeliveryStage::InPr, DeliveryStage::Merged])
+        .await;
+    let done = |t: TaskId| {
+        let g = &g;
+        async move {
+            g.tasks
+                .complete(&g.owner, t, Completion::default())
+                .await
+                .unwrap();
+            g.delivery.mark_done(t).await.unwrap();
+        }
+    };
+    let snapshot = |n: i64, state: PrState, sha: &str| {
+        let mut s = g.snap(n, sha);
+        s.state = state;
+        s.merged_at = (state == PrState::Merged).then_some(T1);
+        s
+    };
+    let key = |n: i64| PrKey {
+        forge: "github".into(),
+        host: "github.com".into(),
+        repo_path: "acme/web".into(),
+        number: n,
+    };
+    // Kept: an active task, and a delivering one.
+    let active = g.linked(1).await;
+    let delivering = g.linked(2).await;
+    g.tasks
+        .complete(
+            &g.owner,
+            delivering.id,
+            Completion {
+                summary: "done".into(),
+                ..Completion::default()
+            },
+        )
+        .await
+        .unwrap();
+    // Skipped: a cancelled task, a done one, an active one whose PR closed unmerged.
+    let cancelled = g.linked(3).await;
+    g.tasks.cancel(Caller::Human, cancelled.id).await.unwrap();
+    done(g.linked(4).await.id).await;
+    g.linked(5).await;
+    store
+        .update_pr_snapshot(&snapshot(5, PrState::Closed, "e"), T1)
+        .await
+        .unwrap();
+    // Kept: a done task with an unfinished stage send.
+    let sending = g.linked(6).await;
+    done(sending.id).await;
+    store
+        .claim_engine_send(&EngineSendClaim {
+            key: &key(6),
+            head_sha: "f",
+            rule: "stage_merged",
+            action_kind: "stage",
+            task_id: Some(sending.id.as_uuid()),
+            send_key: "send-6",
+            lease: time::Duration::minutes(5),
+            max_attempts: 3,
+            now: T1,
+        })
+        .await
+        .unwrap();
+    // Kept: a merged PR whose auto-merge audit is pending (head compared case-blind); skipped:
+    // one already audited.
+    for (n, audited) in [(7, false), (8, true)] {
+        let t = g.linked(n).await;
+        done(t.id).await;
+        store
+            .update_pr_snapshot(&snapshot(n, PrState::Merged, "abc"), T1)
+            .await
+            .unwrap();
+        store
+            .put_engine_mark(&EngineMarkWrite {
+                key: &key(n),
+                head_sha: "ABC",
+                rule: "auto_merge_request",
+                detail: &serde_json::json!({ "audited": audited }),
+                now: T1,
+            })
+            .await
+            .unwrap();
+    }
+    // Kept: a done task whose PR closed unmerged while an open stack order still holds it.
+    let stacked = g.linked(9).await;
+    done(stacked.id).await;
+    store
+        .update_pr_snapshot(&snapshot(9, PrState::Closed, "i"), T1)
+        .await
+        .unwrap();
+    store
+        .put_engine_mark(&EngineMarkWrite {
+            key: &key(9),
+            head_sha: "stack_order",
+            rule: "stack_order:main",
+            detail: &serde_json::json!({ "task": active.id.to_string() }),
+            now: T1,
+        })
+        .await
+        .unwrap();
+    // Kept from its own stage: a done task's late link.
+    let late = g.linked(10).await;
+    done(late.id).await;
+    g.clock.advance(time::Duration::minutes(1));
+    g.delivery
+        .link_pr(
+            Caller::Human,
+            late.id,
+            "https://github.com/acme/web/pull/11",
+        )
+        .await
+        .unwrap();
+
+    let mut rows: Vec<(String, Option<i64>, Option<DeliveryStage>)> = store
+        .delivery_in_flight()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|f| (f.task.title, f.pr.number, f.task.delivery_stage))
+        .collect();
+    rows.sort_by_key(|r| r.1);
+    let row = |t: &str, n: i64, s: Option<DeliveryStage>| (t.to_string(), Some(n), s);
+    assert_eq!(
+        rows,
+        vec![
+            row("t1", 1, Some(DeliveryStage::InPr)),
+            row("t2", 2, Some(DeliveryStage::InPr)),
+            row("t6", 6, Some(DeliveryStage::InPr)),
+            row("t7", 7, Some(DeliveryStage::InPr)),
+            row("t9", 9, Some(DeliveryStage::InPr)),
+            row("t10", 11, Some(DeliveryStage::InPr)),
+        ]
+    );
 });
 
 store_matrix!(active_task_at_last_stage_stays_in_flight, |store: Arc<

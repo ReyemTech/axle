@@ -642,6 +642,94 @@ async fn github_reads_count_requests_and_304s_and_the_engine_tick_is_timed() {
     );
 }
 
+// GitHub request latency by endpoint: the client's sends under their own closed labels, the
+// engine's transport under `graphql` or `rest`, never a URL.
+#[tokio::test]
+async fn github_request_seconds_by_endpoint() {
+    let stub = GithubStub::start().await;
+    let (store, db) = common::sqlite_store().await;
+    let url = stub.url.clone();
+    let app = app_over(
+        store,
+        db,
+        &[
+            ("AXL_GITHUB_TOKEN", "t0k"),
+            ("AXL_GITHUB_API_URL", url.as_str()),
+        ],
+    );
+    let token = app.state.auth.create("test").await.unwrap().0;
+    let me = IdentityService::resolve(
+        &*app.state.store,
+        &*app.state.clock,
+        IdentityInput {
+            project_key: Some("github.com/acme/web".into()),
+            host: "mac".into(),
+            harness: "claude-code".into(),
+            session: SessionId::new(),
+            token,
+            folder: None,
+        },
+    )
+    .await
+    .unwrap();
+    app.state
+        .delivery
+        .set_stages(me.project.as_ref().unwrap(), vec![DeliveryStage::InPr])
+        .await
+        .unwrap();
+    stub.get(
+        "/repos/acme/web/pulls?per_page=1",
+        vec![StubResponse::ok(json!([]))],
+    );
+    let client = GithubClient::new(
+        stub.url.clone(),
+        Arc::new(StaticToken(Some(SecretToken::new("t0k".into())))),
+        app.state.store.clone(),
+        app.state.clock.clone(),
+    )
+    .with_metrics(app.state.metrics.clone());
+    let repo = axle::delivery::links::RepoRef::parse("acme/web").unwrap();
+    let rest_get = "axl_github_request_seconds_count{endpoint=\"rest_get\"}";
+    assert_eq!(sample(&app.body().await, rest_get), None);
+    client
+        .get::<serde_json::Value>(&repo, "/pulls?per_page=1")
+        .await
+        .unwrap();
+    let body = app.body().await;
+    assert_eq!(sample(&body, rest_get), Some(1.0));
+    assert!(
+        parse_openmetrics(&body)
+            .iter()
+            .any(|(f, ty)| f == "axl_github_request_seconds" && ty == "histogram")
+    );
+    let buckets = body
+        .lines()
+        .filter(|l| l.starts_with("axl_github_request_seconds_bucket{") && l.contains("rest_get"))
+        .count();
+    assert_eq!(buckets, 13, "the HTTP buckets and +Inf:\n{body}");
+
+    // The engine's reads go through its transport, timed as `graphql` or `rest`.
+    let engine = axle::delivery::engine::runner::Engine::from_state(&app.state).expect("engine");
+    engine.tick_once(true).await;
+    let body = app.body().await;
+    let engine_reads = ["graphql", "rest"]
+        .iter()
+        .filter_map(|e| {
+            sample(
+                &body,
+                &format!("axl_github_request_seconds_count{{endpoint=\"{e}\"}}"),
+            )
+        })
+        .sum::<f64>();
+    assert!(engine_reads >= 1.0, "{body}");
+    assert!(
+        body.lines()
+            .filter(|l| l.starts_with("axl_github_request_seconds"))
+            .all(|l| !l.contains("/repos/")),
+        "{body}"
+    );
+}
+
 #[tokio::test]
 async fn one_store_call_records_one_sample_for_its_method() {
     let app = app(&[]).await;

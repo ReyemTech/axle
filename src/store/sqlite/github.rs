@@ -1,6 +1,6 @@
 //! Delivery's GitHub source: ETags, the in-flight set, PR snapshots, CI, reviews and health.
 
-use sqlx::{Row, SqliteConnection};
+use sqlx::Row;
 use time::OffsetDateTime;
 
 use crate::domain::{
@@ -14,31 +14,11 @@ use crate::store::{
 
 use super::SqliteStore;
 use super::common::{
-    delivery_from, insert_event, insert_message, own_stage, parse_text, pr_from, prs_of, task_from,
+    delivery_from, insert_event, insert_message, parse_text, pr_from, prs_of, task_from,
     task_locked, ts, uuid_of,
 };
 use super::process_metrics::{observe_ci, observe_reviews};
 use crate::store::{LinkedRepoRow, followed_pairs, own_stages_max, stages_from_json};
-
-/// The project's stored delivery settings.
-async fn delivery_of(
-    conn: &mut SqliteConnection,
-    in_scope: &str,
-    project: ProjectId,
-) -> StoreResult<Option<ProjectDelivery>> {
-    sqlx::query(concat!(
-        "SELECT ",
-        delivery_cols!(),
-        " FROM project_delivery WHERE scope_id = ?1 AND project_id = ?2"
-    ))
-    .bind(in_scope)
-    .bind(project.to_string())
-    .fetch_optional(&mut *conn)
-    .await?
-    .as_ref()
-    .map(delivery_from)
-    .transpose()
-}
 
 impl SqliteStore {
     pub(super) async fn get_etag(&self, key: &str) -> StoreResult<Option<String>> {
@@ -182,6 +162,8 @@ impl SqliteStore {
         // Timestamps are stored fixed width (`ts::enc`), so text order is time order.
         let rows = sqlx::query(
             "SELECT t.id AS id, p.url AS url,
+                    (SELECT group_concat(s.stage) FROM task_stages s
+                      WHERE s.scope_id = ?1 AND s.task_id = t.id) AS own_stages,
                     (SELECT MAX(s.reached_at) FROM task_stages s WHERE s.scope_id = ?1
                       AND s.task_id = t.id)
                         AS waiting_since,
@@ -198,20 +180,27 @@ impl SqliteStore {
         .bind(in_scope)
         .fetch_all(&mut *conn)
         .await?;
+        drop(conn);
+        let (tasks, prs, deliveries) = self.in_flight_parts(&rows).await?;
         let mut out = Vec::new();
         for row in &rows {
             let id: TaskId = uuid_of(row.try_get("id")?)?;
             let url: &str = row.try_get("url")?;
             let waiting: Option<&str> = row.try_get("waiting_since")?;
             let merged_sha: Option<String> = row.try_get("merged_sha")?;
-            let pr = prs_of(&mut conn, in_scope, id)
-                .await?
-                .into_iter()
-                .find(|p| p.url == url);
-            let (Some(task), Some(pr)) = (task_locked(&mut conn, in_scope, id).await?, pr) else {
+            let (Some(mut task), Some(pr)) = (
+                tasks.iter().find(|task| task.id == id).cloned(),
+                prs.iter()
+                    .find(|pr| pr.task_id == id && pr.url == url)
+                    .cloned(),
+            ) else {
                 continue;
             };
-            let Some(delivery) = delivery_of(&mut conn, in_scope, task.project_id).await? else {
+            let Some(delivery) = deliveries
+                .iter()
+                .find(|d| d.project_id == task.project_id)
+                .cloned()
+            else {
                 continue;
             };
             let Some(last) = delivery.last_stage() else {
@@ -219,13 +208,12 @@ impl SqliteStore {
             };
             // The task's own stage: a done parent's `delivery_stage` can be inherited from a
             // child in another project, past its own last stage with no PR of its own merged.
-            let own = own_stage(&mut conn, in_scope, task.id).await?;
+            let own = own_stages_max(row.try_get("own_stages")?)?;
             if !late_link(&task, &pr) || own.is_some_and(|s| s >= last) {
                 continue;
             }
             // Delivery follows the late link from its own stage (`acting_stage`), so the row
             // carries that one as the task's stage.
-            let mut task = task;
             task.delivery_stage = own;
             let waiting_since = waiting.map(ts::dec).transpose()?.unwrap_or(task.updated_at);
             out.push(InFlight {
@@ -237,6 +225,38 @@ impl SqliteStore {
             });
         }
         Ok(out)
+    }
+
+    /// The tasks, their PRs and their projects' delivery settings for in-flight `rows` (an
+    /// `id` column each), in three reads instead of three per row.
+    async fn in_flight_parts(
+        &self,
+        rows: &[sqlx::sqlite::SqliteRow],
+    ) -> StoreResult<(Vec<Task>, Vec<TaskPr>, Vec<ProjectDelivery>)> {
+        let ids: Vec<TaskId> = rows
+            .iter()
+            .map(|row| uuid_of(row.try_get("id")?))
+            .collect::<StoreResult<_>>()?;
+        if ids.is_empty() {
+            return Ok((Vec::new(), Vec::new(), Vec::new()));
+        }
+        let tasks = self.get_tasks(&ids).await?;
+        let prs = self.task_prs(&ids).await?;
+        let projects: Vec<String> = tasks.iter().map(|t| t.project_id.to_string()).collect();
+        let deliveries = sqlx::query(concat!(
+            "SELECT ",
+            delivery_cols!(),
+            " FROM project_delivery
+             WHERE scope_id = ?1 AND project_id IN (SELECT value FROM json_each(?2))"
+        ))
+        .bind(self.db.scope())
+        .bind(serde_json::to_string(&projects).expect("strings serialize"))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(delivery_from)
+        .collect::<StoreResult<Vec<_>>>()?;
+        Ok((tasks, prs, deliveries))
     }
 
     pub(super) async fn followed_pr_repos(
@@ -314,6 +334,43 @@ impl SqliteStore {
         let mut conn = self.db.read().await?;
         let rows = sqlx::query(
             "SELECT t.id AS id, p.url AS url,
+                    CASE WHEN t.status = 'delivering' THEN
+                      (SELECT CASE WHEN done.kind = 'delivered' OR json_extract(done.payload, '$.delivering') IS NULL
+                         THEN done.created_at END FROM task_events done
+                        WHERE done.scope_id = ?1 AND done.task_id = t.id AND done.kind IN ('done', 'delivered')
+                        ORDER BY done.created_at DESC, done.id DESC LIMIT 1)
+                      ELSE t.done_at END AS done_cutoff,
+                    (SELECT group_concat(s.stage) FROM task_stages s
+                      WHERE s.scope_id = ?1 AND s.task_id = t.id) AS own_stages,
+                    EXISTS (SELECT 1 FROM engine_sends e
+                      WHERE e.scope_id = ?1 AND e.task_id = t.id
+                        AND e.rule IN ('stage_merged', 'release_stage', 'deploy_stage')
+                        AND e.state IN ('sending', 'failed')) AS unfinished_stage_send,
+                    (p.merged_at IS NOT NULL AND EXISTS (SELECT 1 FROM engine_marks am
+                      WHERE am.scope_id = ?1 AND lower(am.repo_path) = lower(p.repo)
+                        AND am.number = p.number AND am.rule = 'auto_merge_request'
+                        AND lower(am.head_sha) = lower(COALESCE(p.head_sha, ''))
+                        AND COALESCE(json_extract(am.detail, '$.audited'), 0) <> 1))
+                        AS pending_auto_merge_audit,
+                    EXISTS (SELECT 1 FROM engine_marks m
+                      JOIN engine_marks o ON o.scope_id = ?1
+                        AND o.forge = m.forge AND o.host = m.host
+                        AND lower(o.repo_path) = lower(m.repo_path) AND o.rule = m.rule
+                        AND o.head_sha = 'stack_order'
+                      JOIN tasks ot ON ot.scope_id = ?1
+                        AND ot.id = json_extract(o.detail, '$.task')
+                      WHERE m.scope_id = ?1 AND lower(m.repo_path) = lower(p.repo)
+                        AND m.number = p.number
+                        AND m.head_sha IN ('stack_order', 'stack_order_member')
+                        AND m.rule LIKE 'stack_order:%'
+                        AND ((m.head_sha = 'stack_order' AND o.number = m.number)
+                          OR (m.head_sha = 'stack_order_member'
+                              AND CAST(o.number AS TEXT) = CAST(
+                                  json_extract(m.detail, '$.parent') AS TEXT)))
+                        AND COALESCE(json_extract(o.detail, '$.closed'), 0) <> 1
+                        AND (ot.status NOT IN ('done', 'cancelled')
+                          OR COALESCE(json_extract(o.detail, '$.closing'), 0) = 1))
+                        AS pending_stack_order,
                     (SELECT MAX(s.reached_at) FROM task_stages s WHERE s.scope_id = ?1
                       AND s.task_id = t.id)
                         AS waiting_since,
@@ -379,81 +436,35 @@ impl SqliteStore {
         .bind(settled.map(ts::enc))
         .fetch_all(&mut *conn)
         .await?;
+        drop(conn);
+        let (tasks, prs, deliveries) = self.in_flight_parts(&rows).await?;
         let mut out = Vec::new();
         for row in &rows {
             let id: TaskId = uuid_of(row.try_get("id")?)?;
             let url: &str = row.try_get("url")?;
             let waiting: Option<&str> = row.try_get("waiting_since")?;
             let merged_sha: Option<String> = row.try_get("merged_sha")?;
-            let pr = prs_of(&mut conn, in_scope, id)
-                .await?
-                .into_iter()
-                .find(|p| p.url == url);
-            let (Some(mut task), Some(pr)) = (task_locked(&mut conn, in_scope, id).await?, pr)
-            else {
+            let (Some(mut task), Some(pr)) = (
+                tasks.iter().find(|task| task.id == id).cloned(),
+                prs.iter()
+                    .find(|pr| pr.task_id == id && pr.url == url)
+                    .cloned(),
+            ) else {
                 continue;
             };
-            let Some(delivery) = delivery_of(&mut conn, in_scope, task.project_id).await? else {
+            let Some(delivery) = deliveries
+                .iter()
+                .find(|d| d.project_id == task.project_id)
+                .cloned()
+            else {
                 continue;
             };
             let Some(last) = delivery.last_stage() else {
                 continue;
             };
-            let unfinished_stage_send: bool = sqlx::query_scalar(
-                "SELECT EXISTS (
-                    SELECT 1 FROM engine_sends e
-                     WHERE e.scope_id = ?1 AND e.task_id = ?2
-                       AND e.rule IN ('stage_merged', 'release_stage', 'deploy_stage')
-                       AND e.state IN ('sending', 'failed'))",
-            )
-            .bind(in_scope)
-            .bind(task.id.to_string())
-            .fetch_one(&mut *conn)
-            .await?;
-            let pending_stack_order: bool = sqlx::query_scalar(
-                "SELECT EXISTS (
-                    SELECT 1 FROM engine_marks m
-                    JOIN engine_marks o ON o.scope_id = ?1
-                      AND o.forge = m.forge AND o.host = m.host
-                      AND lower(o.repo_path) = lower(m.repo_path) AND o.rule = m.rule
-                      AND o.head_sha = 'stack_order'
-                    JOIN tasks ot ON ot.scope_id = ?1
-                      AND ot.id = json_extract(o.detail, '$.task')
-                     WHERE m.scope_id = ?1 AND lower(m.repo_path) = lower(?2)
-                       AND m.number = ?3
-                       AND m.head_sha IN ('stack_order', 'stack_order_member')
-                       AND m.rule LIKE 'stack_order:%'
-                       AND ((m.head_sha = 'stack_order' AND o.number = m.number)
-                         OR (m.head_sha = 'stack_order_member'
-                             AND CAST(o.number AS TEXT) = CAST(
-                                 json_extract(m.detail, '$.parent') AS TEXT)))
-                       AND COALESCE(json_extract(o.detail, '$.closed'), 0) <> 1
-                       AND (ot.status NOT IN ('done', 'cancelled')
-                         OR COALESCE(json_extract(o.detail, '$.closing'), 0) = 1))",
-            )
-            .bind(in_scope)
-            .bind(&pr.repo)
-            .bind(pr.number)
-            .fetch_one(&mut *conn)
-            .await?;
-            let pending_auto_merge_audit = if pr.merged_at.is_some() {
-                sqlx::query_scalar(
-                    "SELECT EXISTS (
-                        SELECT 1 FROM engine_marks am
-                         WHERE am.scope_id = ?1 AND lower(am.repo_path) = lower(?2)
-                           AND am.number = ?3 AND am.rule = 'auto_merge_request'
-                           AND lower(am.head_sha) = lower(?4)
-                           AND COALESCE(json_extract(am.detail, '$.audited'), 0) <> 1)",
-                )
-                .bind(in_scope)
-                .bind(&pr.repo)
-                .bind(pr.number)
-                .bind(pr.head_sha.as_deref().unwrap_or_default())
-                .fetch_one(&mut *conn)
-                .await?
-            } else {
-                false
-            };
+            let unfinished_stage_send: bool = row.try_get("unfinished_stage_send")?;
+            let pending_stack_order: bool = row.try_get("pending_stack_order")?;
+            let pending_auto_merge_audit: bool = row.try_get("pending_auto_merge_audit")?;
             if pr.state == crate::domain::PrState::Closed
                 && pr.merged_at.is_none()
                 && !pending_stack_order
@@ -474,26 +485,12 @@ impl SqliteStore {
             if !keep {
                 continue;
             }
-            let cutoff = if task.status == crate::domain::TaskStatus::Delivering {
-                sqlx::query_scalar::<_, Option<String>>(
-                    "SELECT CASE WHEN kind = 'delivered' OR json_extract(payload, '$.delivering') IS NULL THEN created_at END
-                      FROM task_events WHERE scope_id = ?1 AND task_id = ?2 AND kind IN ('done', 'delivered')
-                      ORDER BY created_at DESC, id DESC LIMIT 1",
-                )
-                .bind(in_scope)
-                .bind(task.id.to_string())
-                .fetch_one(&mut *conn)
-                .await?
-                .map(|value| ts::dec(&value))
-                .transpose()?
-            } else {
-                task.done_at
-            };
-            let late_restart =
-                cutoff.is_some_and(|done| pr.number.is_some() && pr.linked_at > done);
-            if late_restart {
-                let own = own_stage(&mut conn, in_scope, task.id).await?;
-                task.delivery_stage = own;
+            let cutoff = row
+                .try_get::<Option<&str>, _>("done_cutoff")?
+                .map(ts::dec)
+                .transpose()?;
+            if cutoff.is_some_and(|done| pr.number.is_some() && pr.linked_at > done) {
+                task.delivery_stage = own_stages_max(row.try_get("own_stages")?)?;
             }
             let waiting_since = waiting.map(ts::dec).transpose()?.unwrap_or(task.updated_at);
             out.push(InFlight {

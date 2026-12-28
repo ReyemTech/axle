@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use time::OffsetDateTime;
 
 use super::model::ForgeRepo;
-use super::queue::qualifying_repos;
+use super::queue::repo_tracked;
 use super::webhook::WebhookHint;
 use crate::store::{NewEngineWork, REPO_WORK, Store, StoreResult, WorkOrigin, WorkReason};
 
@@ -32,7 +32,7 @@ pub struct HintReport {
 /// A `Head` or `Branch` that matches nothing enqueues the repository item; so does a
 /// `Queue` that matches nothing when no `Pr` hint came with it (a merge group names the PR
 /// it was built for, so that one is read anyway). A repository the
-/// reconcile does not read (`qualifying_repos`) gets nothing.
+/// reconcile does not read (`qualifying_repos`, checked by `repo_tracked`) gets nothing.
 pub async fn enqueue_hints(
     store: &dyn Store,
     repo: &ForgeRepo,
@@ -40,11 +40,7 @@ pub async fn enqueue_hints(
     detail: Option<&str>,
     now: OffsetDateTime,
 ) -> StoreResult<HintReport> {
-    let tracked = qualifying_repos(store, &repo.host, now)
-        .await?
-        .iter()
-        .any(|r| r.forge == repo.forge && r.path.eq_ignore_ascii_case(&repo.path));
-    if !tracked {
+    if !repo_tracked(store, repo, now).await? {
         return Ok(HintReport::default());
     }
     let needs_snapshots = hints.iter().any(|h| {

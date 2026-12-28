@@ -385,6 +385,8 @@ pub struct Transport {
     /// REST answers with an ETag, for conditional requests.
     etags: Mutex<EtagCache>,
     clock: Arc<dyn Clock>,
+    /// Times each request into `axl_github_request_seconds{endpoint}`, when set.
+    pub(super) metrics: Option<Arc<crate::metrics::Metrics>>,
 }
 
 impl Transport {
@@ -415,7 +417,26 @@ impl Transport {
             token_expires: Mutex::new(HashMap::new()),
             etags: Mutex::new(EtagCache::new(ETAG_CACHE_BYTES)),
             clock,
+            metrics: None,
         }
+    }
+
+    /// Sends `req`, timed under `api`'s label (`graphql` or `rest`) when metrics are set.
+    async fn timed_send(
+        &self,
+        api: Api,
+        req: reqwest::RequestBuilder,
+    ) -> reqwest::Result<reqwest::Response> {
+        let started = std::time::Instant::now();
+        let resp = req.send().await;
+        if let Some(m) = &self.metrics {
+            let endpoint = match api {
+                Api::Graphql => "graphql",
+                Api::Rest => "rest",
+            };
+            m.github_request_seconds(endpoint, started.elapsed());
+        }
+        resp
     }
 
     /// The GitHub API base URL this transport talks to.
@@ -661,7 +682,7 @@ impl Transport {
                     request = request.header(IF_NONE_MATCH, c.etag.clone());
                     lane.state().conditional += 1;
                 }
-                let response = request.send().await.map_err(|e| {
+                let response = self.timed_send(Api::Rest, request).await.map_err(|e| {
                     if !e.is_connect() {
                         lane.charge(Api::Rest, 1);
                     }
@@ -848,7 +869,7 @@ impl Transport {
             req = req.header(IF_NONE_MATCH, c.etag.clone());
             lane.state().conditional += 1;
         }
-        let resp = req.send().await.map_err(|e| {
+        let resp = self.timed_send(api, req).await.map_err(|e| {
             // A request that may have reached GitHub (a timeout, a dropped connection) is
             // charged, so failures cannot free the share they may have spent; one that never
             // connected is not.

@@ -205,6 +205,12 @@ impl CredentialResolver {
         self
     }
 
+    /// Times App token mints into `metrics` (`axl_github_request_seconds{endpoint="app_token"}`).
+    pub fn with_metrics(mut self, metrics: Arc<crate::metrics::Metrics>) -> Self {
+        self.client.metrics = Some(metrics);
+        self
+    }
+
     pub fn with_binding(self, binding: Binding) -> Self {
         self.set_binding(binding);
         self

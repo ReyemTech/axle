@@ -91,6 +91,7 @@ on each series, including bucket boundaries.
 | `axl_account_limit_used_percent` | gauge, *leader* | `host`, `harness`, `account`, `window_minutes` | The latest use of each harness login's rate-limit window, `0`–`100`. |
 | `axl_human_unread` | gauge, *leader* | | Unread messages in the owner's inbox. |
 | `axl_github_requests_total` | counter | `result` (`sent`, `not_modified`) | Conditional GitHub reads. |
+| `axl_github_request_seconds` | histogram | `endpoint` | Time each GitHub API request took until its response headers, in the `axl_http_request_seconds` buckets. `endpoint` is a closed set named at each send site, never a URL: `graphql` and `rest` (the delivery engine's reads), `app_token` (a GitHub App installation token mint), and the GitHub client's `rest_get`, `graphql`, `close_issue`, `link_issue`, `retarget`, `labels`, `stack`, `comment`, `merge_async`, `merge_result` and `merge_sync`. |
 | `axl_github_rate_limit_remaining` | gauge | | GitHub's remaining rate limit on the last response that carried it. |
 
 ## Scraping with the prometheus-operator

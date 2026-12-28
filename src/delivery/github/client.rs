@@ -713,6 +713,21 @@ impl GithubClient {
         self
     }
 
+    /// Sends `req`, timed into `axl_github_request_seconds{endpoint}` when metrics are set.
+    /// `endpoint` comes from a closed set named at each call site, never from the URL.
+    async fn timed_send(
+        &self,
+        endpoint: &'static str,
+        req: reqwest::RequestBuilder,
+    ) -> reqwest::Result<reqwest::Response> {
+        let started = std::time::Instant::now();
+        let resp = req.send().await;
+        if let Some(m) = &self.metrics {
+            m.github_request_seconds(endpoint, started.elapsed());
+        }
+        resp
+    }
+
     fn count(&self, result: crate::metrics::GithubResult) {
         if let Some(m) = &self.metrics {
             m.github_request(result);
@@ -808,15 +823,16 @@ impl GithubClient {
             .map_err(cred_err)?
             .ok_or(GhError::NoToken)?;
         let path = format!("/repos/{}/{}/issues/{number}", repo.owner, repo.name);
-        let response = self
+        let req = self
             .http
             .patch(format!("{}{path}", self.api_url))
             .header(ACCEPT, "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
             .header(USER_AGENT, "axle")
             .header(AUTHORIZATION, format!("Bearer {}", token.expose()))
-            .json(&serde_json::json!({"state":"closed"}))
-            .send()
+            .json(&serde_json::json!({"state":"closed"}));
+        let response = self
+            .timed_send("close_issue", req)
             .await
             .map_err(|_| GhError::Unreachable)?;
         drop(token);
@@ -877,15 +893,16 @@ impl GithubClient {
             .map_err(cred_err)?
             .ok_or(GhError::NoToken)?;
         let path = format!("/repos/{}/{}/issues/{pr}", pr_repo.owner, pr_repo.name);
-        let response = self
+        let req = self
             .http
             .patch(format!("{}{path}", self.api_url))
             .header(ACCEPT, "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
             .header(USER_AGENT, "axle")
             .header(AUTHORIZATION, format!("Bearer {}", token.expose()))
-            .json(&serde_json::json!({"body":body}))
-            .send()
+            .json(&serde_json::json!({"body":body}));
+        let response = self
+            .timed_send("link_issue", req)
             .await
             .map_err(|_| GhError::Unreachable)?;
         drop(token);
@@ -1165,7 +1182,10 @@ impl GithubClient {
             .header(AUTHORIZATION, format!("Bearer {}", token.expose()))
             .json(&serde_json::json!({ "base": base }));
         drop(token);
-        let resp = req.send().await.map_err(|_| GhError::Unreachable)?;
+        let resp = self
+            .timed_send("retarget", req)
+            .await
+            .map_err(|_| GhError::Unreachable)?;
         self.read_rate(resp.headers());
         self.reject(&source, resp.status()).await;
         if resp.status().is_success() {
@@ -1472,7 +1492,10 @@ impl GithubClient {
             req = req.json(&body);
         }
         drop(token);
-        let response = req.send().await.map_err(|_| GhError::Unreachable)?;
+        let response = self
+            .timed_send("labels", req)
+            .await
+            .map_err(|_| GhError::Unreachable)?;
         self.read_rate(response.headers());
         let status = response.status();
         let headers = response.headers().clone();
@@ -1522,8 +1545,8 @@ impl GithubClient {
             req = req.json(&body);
         }
         drop(token);
-        let resp = req
-            .send()
+        let resp = self
+            .timed_send("stack", req)
             .await
             .map_err(|_| StackError::Gh(GhError::Unreachable))?;
         self.count(crate::metrics::GithubResult::Sent);
@@ -1604,7 +1627,10 @@ impl GithubClient {
             .header(AUTHORIZATION, format!("Bearer {}", token.expose()))
             .json(&serde_json::json!({ "body": body }));
         drop(token);
-        let resp = req.send().await.map_err(|_| GhError::Unreachable)?;
+        let resp = self
+            .timed_send("comment", req)
+            .await
+            .map_err(|_| GhError::Unreachable)?;
         self.read_rate(resp.headers());
         self.reject(&source, resp.status()).await;
         if resp.status().is_success() {
@@ -1661,7 +1687,10 @@ impl GithubClient {
             req = req.header(IF_NONE_MATCH, etag);
         }
         drop(token);
-        let resp = req.send().await.map_err(|_| GhError::Unreachable)?;
+        let resp = self
+            .timed_send("rest_get", req)
+            .await
+            .map_err(|_| GhError::Unreachable)?;
         let now = self.clock.now();
         self.read_rate(resp.headers());
         let status = resp.status();
@@ -1922,8 +1951,8 @@ impl GithubClient {
                 "merge_action": "default"
             }));
         drop(token);
-        let resp = req
-            .send()
+        let resp = self
+            .timed_send("merge_async", req)
             .await
             .map_err(|_| MergeRefused::Gh(GhError::Unreachable))?;
         self.count(crate::metrics::GithubResult::Sent);
@@ -2024,14 +2053,15 @@ impl GithubClient {
             "/repos/{}/{}/pulls/{number}/merge-async/{uuid}",
             repo.owner, repo.name
         );
-        let resp = self
+        let req = self
             .http
             .get(format!("{}{path}", self.api_url))
             .header(ACCEPT, "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2026-03-10")
             .header(USER_AGENT, "axle")
-            .header(AUTHORIZATION, format!("Bearer {}", token.expose()))
-            .send()
+            .header(AUTHORIZATION, format!("Bearer {}", token.expose()));
+        let resp = self
+            .timed_send("merge_result", req)
             .await
             .map_err(|_| MergeRefused::Gh(GhError::Unreachable))?;
         drop(token);
@@ -2084,7 +2114,10 @@ impl GithubClient {
             .header(AUTHORIZATION, format!("Bearer {}", token.expose()))
             .json(&serde_json::json!({ "query": query, "variables": variables }));
         drop(token);
-        let resp = req.send().await.map_err(|_| GhError::Unreachable)?;
+        let resp = self
+            .timed_send("graphql", req)
+            .await
+            .map_err(|_| GhError::Unreachable)?;
         self.count(crate::metrics::GithubResult::Sent);
         let now = self.clock.now();
         let status = resp.status();
@@ -2121,7 +2154,10 @@ impl GithubClient {
             .header(AUTHORIZATION, format!("Bearer {}", token.expose()))
             .json(&serde_json::json!({"query":query,"variables":variables}));
         drop(token);
-        let resp = req.send().await.map_err(|_| GhError::Unreachable)?;
+        let resp = self
+            .timed_send("graphql", req)
+            .await
+            .map_err(|_| GhError::Unreachable)?;
         self.count(crate::metrics::GithubResult::Sent);
         let status = resp.status();
         let headers = resp.headers().clone();
@@ -2239,8 +2275,8 @@ impl GithubClient {
             .header(AUTHORIZATION, format!("Bearer {}", token.expose()))
             .json(&serde_json::json!({ "sha": sha, "merge_method": method.as_str() }));
         drop(token);
-        let resp = req
-            .send()
+        let resp = self
+            .timed_send("merge_sync", req)
             .await
             .map_err(|_| MergeRefused::Gh(GhError::Unreachable))?;
         self.count(crate::metrics::GithubResult::Sent);

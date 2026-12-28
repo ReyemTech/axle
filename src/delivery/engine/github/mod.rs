@@ -180,6 +180,12 @@ pub struct GithubForge {
 }
 
 impl GithubForge {
+    /// Times this forge's GitHub requests into `metrics` (`axl_github_request_seconds`).
+    pub fn with_metrics(mut self, metrics: Arc<crate::metrics::Metrics>) -> Self {
+        self.transport.metrics = Some(metrics);
+        self
+    }
+
     pub fn new(
         api_url: String,
         read: Arc<dyn GithubCredentials>,

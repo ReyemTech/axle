@@ -125,6 +125,57 @@ pub async fn qualifying_repos(
         .collect())
 }
 
+/// Whether `repo` is one `qualifying_repos(store, &repo.host, now)` would list, read
+/// cheaply for a webhook: a project with stages configured for the repository answers it
+/// without `followed_pr_repos` (the in-flight query); only a repository no visible project
+/// has configured falls back to the followed PRs. Like `qualifying_repos`, which stamps the
+/// engine's one host on every path it lists, it compares paths only: a stored repo has no host.
+pub async fn repo_tracked(
+    store: &dyn Store,
+    repo: &ForgeRepo,
+    now: OffsetDateTime,
+) -> StoreResult<bool> {
+    if repo.forge != ForgeKind::Github {
+        return Ok(false);
+    }
+    let mut any = false;
+    let mut configured = Vec::new();
+    for d in store.list_project_delivery().await? {
+        if d.stages.is_empty() || !d.github_enabled {
+            continue;
+        }
+        if let Some(r) = d.repo.as_deref().and_then(RepoRef::parse) {
+            any = true;
+            if r.to_string().eq_ignore_ascii_case(&repo.path) {
+                configured.push(d.project_id);
+            }
+        }
+    }
+    // `qualifying_repos` follows no linked PR when no project qualifies.
+    if !any {
+        return Ok(false);
+    }
+    let gone: HashSet<ProjectId> = store
+        .list_projects()
+        .await?
+        .into_iter()
+        .filter(|p| p.no_longer_visible())
+        .map(|p| p.id)
+        .collect();
+    if configured.iter().any(|p| !gone.contains(p)) {
+        return Ok(true);
+    }
+    Ok(store
+        .followed_pr_repos(now - SETTLED_FOLLOW)
+        .await?
+        .into_iter()
+        .any(|(project, path)| {
+            !gone.contains(&project)
+                && RepoRef::parse(&path)
+                    .is_some_and(|r| r.to_string().eq_ignore_ascii_case(&repo.path))
+        }))
+}
+
 /// One `Reconcile` repo item per qualifying repo, `not_before = now`. How many.
 pub async fn enqueue_reconcile(
     store: &dyn Store,
