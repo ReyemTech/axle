@@ -48,8 +48,6 @@ pub const MERGE_PERMISSIONS: &[(&str, &str)] = &[
     ("pull_requests", "write"),
     // Pull-request labels are managed through Issues endpoints.
     ("issues", "write"),
-    ("vulnerability_alerts", "read"),
-    ("security_events", "read"),
 ];
 
 /// What GitHub's fine-grained token form asks for in a read token (`docs/delivery.md`, "The
@@ -63,6 +61,8 @@ pub const READ_TOKEN_PERMISSIONS: &[(&str, &str)] = &[
     ("contents", "read"),
     ("statuses", "read"),
     ("deployments", "read"),
+    ("vulnerability_alerts", "read"),
+    ("security_events", "read"),
 ];
 
 /// What GitHub's fine-grained token form asks for in a merge (write) token

@@ -414,7 +414,10 @@ async fn security_alert_is_re_read_filtered_and_closed_after_dismissal() {
     let task = f.tasks().await.remove(0);
     assert_eq!(task.title, "Review security alert");
     let refs = f.store.list_external_refs_for_task(task.id).await.unwrap();
-    assert_eq!(refs[0].host, "acme/web/dependabot/7");
+    assert_eq!(
+        refs[0].host,
+        format!("{}/security/acme/web/dependabot/7", f.project.id)
+    );
     assert!(task.requires_plan);
     assert!(task.body.contains("Unsafe dependency"));
     assert!(!task.body.contains("old data from the webhook"));
@@ -456,4 +459,57 @@ async fn security_alert_reconcile_catches_up_newest_open_alerts() {
     assert_eq!(f.rules.reconcile().await.unwrap(), 1);
     assert_eq!(f.rules.reconcile().await.unwrap(), 0);
     assert_eq!(f.tasks().await.len(), 1);
+}
+
+#[tokio::test]
+async fn security_alert_identity_is_scoped_to_each_rule() {
+    let f = fixture().await;
+    axle::service::settings::set(
+        &*f.store,
+        f.clock.now(),
+        SettingScope::Project(f.project.id),
+        "work.triggers",
+        &json!({
+            "first": {"on": "security_alert", "title": "First alert task"},
+            "second": {"on": "security_alert", "title": "Second alert task"}
+        }),
+    )
+    .await
+    .unwrap();
+    f.stub.get(
+        "/repos/acme/web/dependabot/alerts/7",
+        vec![
+            StubResponse::ok(json!({"number": 7, "state": "open", "security_advisory": {
+                "severity": "high", "summary": "Unsafe dependency"}})),
+            StubResponse::ok(json!({"number": 7, "state": "open", "security_advisory": {
+                "severity": "high", "summary": "Unsafe dependency"}})),
+        ],
+    );
+    let hint = vec![WebhookHint::Alert {
+        kind: "dependabot".into(),
+        number: 7,
+    }];
+
+    assert_eq!(f.rules.observe(&repo(), &hint).await.unwrap(), 2);
+    let tasks = f.tasks().await;
+    assert_eq!(tasks.len(), 2);
+    let mut hosts = Vec::new();
+    for task in tasks {
+        hosts.extend(
+            f.store
+                .list_external_refs_for_task(task.id)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|reference| reference.host),
+        );
+    }
+    hosts.sort();
+    assert_eq!(
+        hosts,
+        vec![
+            format!("{}/first/acme/web/dependabot/7", f.project.id),
+            format!("{}/second/acme/web/dependabot/7", f.project.id),
+        ]
+    );
 }

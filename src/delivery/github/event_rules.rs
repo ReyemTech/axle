@@ -595,7 +595,7 @@ impl GithubEventRules {
         if alert.number != number {
             return Err(adapter("GitHub returned a different alert number"));
         }
-        let host = format!("{repo}/{kind}/{number}");
+        let host = format!("{}/{}/{repo}/{kind}/{number}", project.id, rule.name);
         let previous = self
             .store
             .latest_external_ref(SOURCE, &host)

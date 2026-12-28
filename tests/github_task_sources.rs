@@ -501,6 +501,7 @@ fn task_source_permissions_and_events_are_subscribed() {
     ] {
         assert!(APP_PERMISSIONS.contains(&permission));
         assert!(READ_PERMISSIONS.contains(&permission));
+        assert!(READ_TOKEN_PERMISSIONS.contains(&permission));
     }
     assert!(READ_TOKEN_PERMISSIONS.contains(&("issues", "read")));
     assert!(READ_TOKEN_PERMISSIONS.contains(&("organization_projects", "read")));

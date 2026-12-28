@@ -1090,7 +1090,8 @@ and `create` when it hands off, also exit 3 while something is still missing.
 `--merge` the token that writes (merges, review requests, retargets). It opens GitHub's
 new-token form with the name, a 90-day expiry and the permissions Axle needs already
 filled in, the same ones as the web UI's create links: Issues, Organization projects, Pull
-requests, Contents, Commit statuses and Deployments (read) for the read token, Contents,
+requests, Contents, Commit statuses, Deployments, Dependabot alerts and Code scanning alerts
+(read) for the read token, Contents,
 Pull requests and Issues (write) for the merge token, with no Checks (GitHub's form has none for fine-grained tokens) and no
 Metadata (always granted) ([the token](delivery.md#the-token), [the merge token](delivery.md#the-merge-token);
 `--org` sets the resource owner, `--workflows` adds Workflows to a merge token). Choose the

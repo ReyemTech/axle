@@ -641,6 +641,8 @@ use, with these repository permissions, all **Read-only**:
 | Commit statuses | Legacy commit statuses on the head SHA |
 | Contents | Releases, tags, commits and compare (the releases and tags sources) |
 | Deployments | Deployments and their statuses (the deployments source) |
+| Dependabot alerts | Open Dependabot alerts for `security_alert` trigger rules |
+| Code scanning alerts | Open code scanning alerts for `security_alert` trigger rules |
 
 There is no Checks permission to add: GitHub's form has none for fine-grained tokens, which
 cannot call the Checks REST API. Axle reads check runs on the head SHA through the pull
