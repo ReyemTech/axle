@@ -1850,7 +1850,7 @@ pub(super) async fn transition_in(
                                  WHEN ?44 THEN ?45 ELSE block_ask END,
                 block_options = CASE WHEN COALESCE(?2, status) <> 'blocked' OR (?18 AND ?19 <> 'human') THEN '[]'
                                      WHEN ?44 THEN ?46 ELSE block_options END,
-                block_question_revision = CASE WHEN ?44 THEN ?47 ELSE block_question_revision END,
+                block_question_revision = CASE WHEN ?44 THEN MAX(block_question_revision + 1, ?47) ELSE block_question_revision END,
                 block_question_at = CASE WHEN COALESCE(?2, status) <> 'blocked' OR (?18 AND ?19 <> 'human') THEN NULL
                                          WHEN ?44 THEN ?48 ELSE block_question_at END,
                 delivery_stage = COALESCE(?28, delivery_stage),

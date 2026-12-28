@@ -1781,7 +1781,7 @@ pub(super) async fn transition_in(
                                  WHEN $23 THEN $24::text ELSE block_ask END,
                 block_options = CASE WHEN COALESCE($1::text, status) <> 'blocked' OR ($13 AND $14 <> 'human') THEN '[]'
                                      WHEN $23 THEN $25::text ELSE block_options END,
-                block_question_revision = CASE WHEN $23 THEN $26::bigint ELSE block_question_revision END,
+                block_question_revision = CASE WHEN $23 THEN GREATEST(block_question_revision + 1, $26::bigint) ELSE block_question_revision END,
                 block_question_at = CASE WHEN COALESCE($1::text, status) <> 'blocked' OR ($13 AND $14 <> 'human') THEN NULL
                                          WHEN $23 THEN $27::timestamptz ELSE block_question_at END,
                 delivery_stage = COALESCE($20::text, delivery_stage),

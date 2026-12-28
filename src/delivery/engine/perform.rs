@@ -602,7 +602,8 @@ impl ServicePerformer {
                     decided: *decided,
                     body,
                 };
-                d.engine_stack_order_ask(tasks, t.key, ask).await?
+                // Boxed: the task writes in this arm overflowed the debug build's stack.
+                Box::pin(d.engine_stack_order_ask(tasks, t.key, ask)).await?
             }
             ActionKind::WakeStackOrder {
                 lower,

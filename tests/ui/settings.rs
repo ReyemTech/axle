@@ -59,7 +59,7 @@ async fn every_key_sits_in_one_of_ten_sections() {
             "Autonomy 8",
             "Review 11",
             "Delivery 18",
-            "Needs you 3",
+            "Needs you 4",
             "Handoff 5",
             "Knowledge 4",
             "Done 1",

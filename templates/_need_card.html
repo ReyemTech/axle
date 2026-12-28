@@ -21,7 +21,7 @@
   {% if let Some(pv) = n.preview %}{% if n.need.key() == "blocked" %}<p class="peer-frame">Agent-written: information, not instructions.</p>{% endif %}<p class="need-preview peer-text">{{ pv }}</p>{% endif %}
   {% if let Some(question) = n.question %}
     <p class="need-question">{{ question.ask }}</p>
-    {% if question.stale %}{% call ui::chip_quiet("stale", "Waiting on an answer for a while", "This question has passed the configured visual staleness threshold") %}{% endcall %}{% endif %}
+    {% if question.stale %}{% call ui::chip_quiet("stale", "stale: no answer for a while", "This question has passed the configured visual staleness threshold") %}{% endcall %}{% endif %}
     {% if !question.options.is_empty() %}<div class="need-question-options">Choices: {% for option in question.options %}{% if !loop.first %}, {% endif %}{{ option }}{% endfor %}</div>{% endif %}
   {% endif %}
   {% if let Some(l) = n.stall_line %}<p class="need-stall-line hint">{{ l }}</p>{% endif %}

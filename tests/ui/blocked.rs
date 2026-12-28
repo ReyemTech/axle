@@ -167,7 +167,6 @@ async fn blocked_on_you_is_a_needs_you_card_with_a_reply_box() {
 #[tokio::test]
 async fn human_question_shows_choices_stale_state_and_resumes_on_answer() {
     let app = app().await;
-    let cookie = app.login().await;
     let infra = app.agent(INFRA, "mac", "claude-code").await;
     let task = app.task(&infra, "Choose release", None).await;
     app.claim(&infra, task.id).await;
@@ -196,6 +195,8 @@ async fn human_question_shows_choices_stale_state_and_resumes_on_answer() {
     .await
     .unwrap();
     app.clock.advance(time::Duration::days(4));
+    // Sign in after the four days: a session from before them would have expired.
+    let cookie = app.login().await;
     let board = app.get("/ui/needs", Some(&cookie)).await;
     let card = select_texts(&board, "#needs-you .need-card[data-need=blocked]");
     assert!(

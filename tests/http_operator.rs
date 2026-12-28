@@ -628,6 +628,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("post", "/v1/operator/tasks/{id}/priority", "device"),
     ("post", "/v1/operator/tasks/{id}/cancel", "device"),
     ("post", "/v1/operator/tasks/{id}/ack", "device"),
+    ("post", "/v1/operator/tasks/{id}/answer", "device"),
     ("post", "/v1/operator/messages", "device"),
     ("post", "/v1/operator/inbox/{id}/archive", "device"),
     ("post", "/v1/operator/needs/hide", "device"),
