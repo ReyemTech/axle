@@ -1,0 +1,26 @@
+# Given a paired device has direct messages with an agent, alongside unrelated inbox,
+# task-thread and agent-to-agent messages.
+# When the authenticated device calls GET /v1/operator/chats with optional agent and before
+# filters.
+# Then the response is read-only, contains only the documented direct-chat fields and
+# messages, enforces the device role, and appears in the OpenAPI route contract.
+[[spec]]
+name = "device-direct-chats-http"
+run = "cargo test --test server http_operator::device_direct_chats"
+
+# Given direct messages exist in both directions and across sessions, with unrelated message
+# kinds and messages outside the requested agent/cursor scope.
+# When the store-matrix direct chat query is exercised on each backend.
+# Then only scoped direct message rows are returned, newest first, and cursor pagination
+# remains bound to the same scope on SQLite and Postgres.
+[[spec]]
+name = "direct-chats-store-scope"
+run = "cargo test --test store store_chat::direct_chats"
+
+# Given the Operator API route table includes the new direct chats endpoint.
+# When the route table and generated OpenAPI parity test runs.
+# Then GET /v1/operator/chats is documented with its minimum device role, response schema,
+# pagination and scope.
+[[spec]]
+name = "operator-openapi-route"
+run = "cargo test --test server http_operator::openapi_lists_every_operator_route"

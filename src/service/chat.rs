@@ -26,7 +26,7 @@ use crate::domain::{
 use crate::events::{Event, EventBus};
 use crate::service::messages::{MessageError, MessageService, NewMessage};
 use crate::service::tasks::Caller;
-use crate::store::{ConversationItem, Store, StoreError, TaskFilter};
+use crate::store::{ConversationItem, DirectChatMessage, Store, StoreError, TaskFilter};
 
 /// Messages per page of a conversation.
 pub const PAGE: u32 = 50;
@@ -46,7 +46,7 @@ pub enum ChatError {
 }
 
 /// Which way a message went.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Direction {
     /// The human wrote it to the agent.
@@ -164,6 +164,30 @@ pub struct Conversation {
     pub messages: Vec<ChatMessage>,
     /// The cursor for the page before this one, when there is one.
     pub older: Option<MessageId>,
+}
+
+/// A read-only page of direct messages, newest first.
+#[derive(Debug)]
+pub struct DirectChatsPage {
+    pub messages: Vec<DirectChatMessage>,
+    pub next: Option<MessageId>,
+}
+
+pub async fn direct_chats(
+    store: &dyn Store,
+    agent: Option<AgentId>,
+    before: Option<MessageId>,
+    limit: Option<u32>,
+) -> Result<DirectChatsPage, StoreError> {
+    let limit = limit.unwrap_or(50).clamp(1, 100);
+    let mut messages = store.direct_chats(agent, before, limit + 1).await?;
+    let next = if messages.len() > limit as usize {
+        messages.truncate(limit as usize);
+        messages.last().map(|message| message.id)
+    } else {
+        None
+    };
+    Ok(DirectChatsPage { messages, next })
 }
 
 /// Which page of a conversation.

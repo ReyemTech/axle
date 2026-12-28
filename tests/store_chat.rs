@@ -254,3 +254,127 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(direct_chats, |store: Arc<dyn Store>| async move {
+    use axle::domain::{MessageId, MessageKind};
+
+    let env = Env::new(store);
+    let first = env.session("mac").await;
+    let other = env.session("laptop").await;
+    let older = env.to_human(&first, "from the first session", &[]).await;
+    env.clock.advance(Duration::seconds(1));
+    let outgoing = env
+        .chat
+        .send(first.agent.id, "hello", None)
+        .await
+        .unwrap()
+        .id;
+    let second = env.session("mac").await;
+    assert_eq!(first.agent.id, second.agent.id);
+    let newer = env.to_human(&second, "from the second session", &[]).await;
+    let other_agent = env.to_human(&other, "another conversation", &[]).await;
+
+    // Archived direct mail remains part of the conversation history.
+    env.msgs.ack(Caller::Human, &[older]).await.unwrap();
+
+    // These look like direct messages by address alone. Only ordinary messages, independent
+    // of any task, belong in the operator chat feed.
+    let task = TaskService::new(
+        env.store.clone(),
+        env.clock.clone(),
+        Duration::minutes(15),
+        Duration::hours(2),
+        Duration::seconds(90),
+    )
+    .create(
+        Caller::Human,
+        NewTask {
+            project_id: first.agent.project_id.unwrap(),
+            title: "Task with a thread".into(),
+            ..NewTask::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut excluded = Vec::new();
+    for (kind, task_id, to) in [
+        (MessageKind::System, None, Address::Human),
+        (MessageKind::Plan, None, Address::Human),
+        (MessageKind::Message, Some(task.id), Address::Human),
+        (MessageKind::Message, Some(task.id), Address::Task(task.id)),
+        (
+            MessageKind::Message,
+            None,
+            Address::Project(first.agent.project_id.unwrap()),
+        ),
+        (MessageKind::Message, None, Address::Agent(other.agent.id)),
+        (
+            MessageKind::Message,
+            None,
+            Address::Session(second.session.id),
+        ),
+    ] {
+        let mut message = env.store.get_message(newer).await.unwrap().unwrap();
+        message.id = MessageId::new();
+        message.kind = kind;
+        message.task_id = task_id;
+        message.to = to;
+        excluded.push(env.store.insert_message(&message, None).await.unwrap().id);
+    }
+
+    let items = env.store.direct_chats(None, None, 4).await.unwrap();
+    assert_eq!(
+        items.iter().map(|m| m.id).collect::<Vec<_>>(),
+        [other_agent, newer, outgoing, older],
+    );
+    assert!(items[1].from_agent && !items[2].from_agent && items[3].from_agent);
+    assert_eq!(items[1].agent_id, first.agent.id);
+    assert_eq!(items[1].project_id, first.agent.project_id);
+    assert_eq!(items[1].host, "mac");
+    assert_eq!(items[1].harness, "claude-code");
+
+    let agent = Some(first.agent.id);
+    let items = env.store.direct_chats(agent, Some(newer), 1).await.unwrap();
+    assert_eq!(items.iter().map(|m| m.id).collect::<Vec<_>>(), [outgoing]);
+    let items = env
+        .store
+        .direct_chats(agent, Some(outgoing), 10)
+        .await
+        .unwrap();
+    assert_eq!(items.iter().map(|m| m.id).collect::<Vec<_>>(), [older]);
+    for cursor in excluded.into_iter().chain([other_agent, MessageId::new()]) {
+        assert!(
+            env.store
+                .direct_chats(agent, Some(cursor), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+});
+
+pg_scope_matrix!(
+    direct_chats_rejects_a_cursor_from_another_scope,
+    |a: Arc<dyn Store>, b: Arc<dyn Store>| async move {
+        let local = Env::new(a);
+        let foreign = Env::new(b);
+        let agent = local.session("mac").await;
+        let other = foreign.session("mac").await;
+        let older = local.to_human(&agent, "local older", &[]).await;
+        let cursor = foreign.to_human(&other, "foreign", &[]).await;
+        let newer = local.to_human(&agent, "local newer", &[]).await;
+        let items = local.store.direct_chats(None, None, 10).await.unwrap();
+        assert_eq!(
+            items.iter().map(|m| m.id).collect::<Vec<_>>(),
+            [newer, older]
+        );
+        assert!(
+            local
+                .store
+                .direct_chats(None, Some(cursor), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+);

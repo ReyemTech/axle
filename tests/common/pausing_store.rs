@@ -1650,6 +1650,16 @@ impl Store for PausingStore {
         self.inner.conversation(agent, before, limit).await
     }
 
+    async fn direct_chats(
+        &self,
+        agent: Option<AgentId>,
+        before: Option<MessageId>,
+        limit: u32,
+    ) -> StoreResult<Vec<DirectChatMessage>> {
+        self.before("direct_chats").await;
+        self.inner.direct_chats(agent, before, limit).await
+    }
+
     async fn human_unread_counts(&self) -> StoreResult<HumanUnread> {
         self.before("human_unread_counts").await;
         self.inner.human_unread_counts().await

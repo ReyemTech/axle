@@ -12,7 +12,9 @@ use axum::{Extension, Json};
 
 use super::Operator;
 use super::views::*;
-use crate::domain::{Importance, MessageId, Priority, Project, ProjectId, TaskId, TaskStatus};
+use crate::domain::{
+    AgentId, Importance, MessageId, Priority, Project, ProjectId, TaskId, TaskStatus,
+};
 use crate::http::scope::RequestScope;
 use crate::http::{ApiError, AppState};
 use crate::service::messages::{MessageError, NewMessage};
@@ -263,6 +265,29 @@ pub(super) async fn inbox(
             .map(|i| MessageView::from(&i.message))
             .collect(),
     }))
+}
+
+pub(super) async fn chats(
+    State(state): State<AppState>,
+    Query(q): Query<ChatsQuery>,
+) -> ApiResult<Chats> {
+    let before = match q.before {
+        Some(raw) => match raw.parse::<MessageId>() {
+            Ok(id) => Some(id),
+            Err(_) => return Ok(Json(Chats::default())),
+        },
+        None => None,
+    };
+    let agent = q
+        .agent
+        .as_deref()
+        .map(str::parse::<AgentId>)
+        .transpose()
+        .map_err(|_| invalid("agent must be a UUID"))?;
+    let page = crate::service::chat::direct_chats(&*state.store, agent, before, q.limit)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(page.into()))
 }
 
 pub(super) async fn settings(

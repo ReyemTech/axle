@@ -608,6 +608,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("get", "/v1/operator/tasks/{id}", "teammate"),
     ("get", "/v1/operator/needs", "teammate"),
     ("get", "/v1/operator/inbox", "teammate"),
+    ("get", "/v1/operator/chats", "device"),
     ("get", "/v1/operator/settings", "teammate"),
     ("get", "/v1/operator/autonomy", "teammate"),
     ("get", "/v1/operator/usage", "teammate"),
@@ -707,6 +708,14 @@ async fn openapi_lists_every_operator_route() {
             .iter()
             .any(|p| p["name"] == "status" && p["in"] == "query")
     );
+
+    let chats = &doc["paths"]["/v1/operator/chats"]["get"];
+    let parameters = chats["parameters"].as_array().unwrap();
+    for name in ["agent", "before", "limit"] {
+        assert!(parameters.iter().any(|p| {
+            p["name"] == name && p["in"] == "query" && p["schema"]["description"].is_string()
+        }));
+    }
 
     // And the router serves each, and nothing else under /v1/operator.
     let owner = app.operator("desk", OperatorRole::Owner).await;
@@ -984,6 +993,170 @@ async fn work_requests_are_decided_only_as_read() {
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["status"], "cancelled");
+}
+
+#[tokio::test]
+async fn device_direct_chats() {
+    use axle::domain::{Actor, Address};
+    use axle::service::messages::NewMessage;
+
+    const PATH: &str = "/v1/operator/chats";
+    let app = app().await;
+    let device = app.paired("pixel").await;
+    let teammate = app.operator("viewer", OperatorRole::Teammate).await;
+    let owner = app.operator("desk", OperatorRole::Owner).await;
+    let (_, agent_token) = app.state.auth.create("agent-token").await.unwrap();
+    let agent = app.agent(INFRA, "mac").await;
+    let other = app.agent(WEB, "laptop").await;
+    let task = planning(&app, &agent).await;
+    let (status, outgoing) = app
+        .call(
+            "POST",
+            "/v1/operator/messages",
+            Some(&device),
+            Some(json!({"to": format!("agent:{}", agent.agent.id), "body": "hello"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{outgoing}");
+
+    for to in [
+        Address::Agent(other.agent.id),
+        Address::Task(task),
+        Address::Project(agent.project.as_ref().unwrap().id),
+    ] {
+        app.state
+            .messages
+            .send(
+                &Actor::Agent(agent.agent.id, agent.session.id),
+                NewMessage {
+                    to,
+                    subject: None,
+                    body: "unrelated".into(),
+                    importance: Importance::Normal,
+                    reply_to: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    app.state
+        .messages
+        .send(
+            &Actor::Agent(other.agent.id, other.session.id),
+            NewMessage {
+                to: Address::Human,
+                subject: None,
+                body: "another conversation".into(),
+                importance: Importance::Normal,
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap();
+    app.clock.advance(Duration::seconds(1));
+    let incoming = app
+        .state
+        .messages
+        .send(
+            &Actor::Agent(agent.agent.id, agent.session.id),
+            NewMessage {
+                to: Address::Human,
+                subject: Some("greeting".into()),
+                body: "hi there".into(),
+                importance: Importance::Normal,
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap();
+    let incoming_id = incoming.id.to_string();
+    let unread = app.state.store.human_unread_counts().await.unwrap();
+    let ids = [
+        incoming.id,
+        outgoing["id"].as_str().unwrap().parse().unwrap(),
+    ];
+    let receipts = app.state.store.message_receipts(&ids).await.unwrap();
+
+    let (status, page) = app
+        .call(
+            "GET",
+            &format!("{PATH}?agent={}&limit=0", agent.agent.id),
+            Some(&device),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let peer = json!({
+        "id": agent.agent.id,
+        "project_id": agent.agent.project_id,
+        "host": agent.agent.host,
+        "harness": agent.agent.harness,
+    });
+    assert_eq!(
+        page,
+        json!({
+            "messages": [{
+                "id": incoming_id,
+                "agent": peer,
+                "direction": "from_agent",
+                "subject": "greeting",
+                "body": "hi there",
+                "created_at": incoming.created_at.format(&time::format_description::well_known::Rfc3339).unwrap(),
+            }],
+            "next": incoming_id,
+        })
+    );
+    let (status, older) = app
+        .call(
+            "GET",
+            &format!("{PATH}?agent={}&before={incoming_id}", agent.agent.id),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{older}");
+    assert_eq!(
+        older,
+        json!({
+            "messages": [{
+                "id": outgoing["id"],
+                "agent": peer,
+                "direction": "to_agent",
+                "subject": null,
+                "body": "hello",
+                "created_at": outgoing["created_at"],
+            }],
+            "next": null,
+        })
+    );
+    for query in [
+        format!("agent={}&before={incoming_id}", other.agent.id),
+        "before=invalid".into(),
+    ] {
+        let (status, page) = app
+            .call("GET", &format!("{PATH}?{query}"), Some(&device), None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page, json!({"messages": [], "next": null}));
+    }
+    let (status, page) = app.call("GET", PATH, Some(&device), None).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["messages"].as_array().unwrap().len(), 3);
+    assert!(page["next"].is_null());
+    assert_eq!(app.state.store.human_unread_counts().await.unwrap(), unread);
+    assert_eq!(
+        app.state.store.message_receipts(&ids).await.unwrap(),
+        receipts
+    );
+
+    for (token, error) in [
+        (teammate, "insufficient_role"),
+        (agent_token, "wrong_token_kind"),
+    ] {
+        let (status, body) = app.call("GET", PATH, Some(&token), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"], error);
+    }
 }
 
 #[tokio::test]

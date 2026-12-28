@@ -135,7 +135,9 @@ pub fn table() -> Vec<OperatorRoute> {
         op!(SSE "/operator/events", Teammate,
             "The scope's public events, live; resumes after `Last-Event-ID`", PublicEvent,
             events::events),
-        // device: act as you
+        // device: direct chats and actions
+        op!(GET "/operator/chats", Device, "Read direct human–agent chats in the authenticated scope",
+            q(schema::<ChatsQuery>), Chats, h::chats),
         op!(POST "/operator/tasks", Device, "Create a task", CreateTask, TaskView,
             h::create_task),
         op!(POST "/operator/tasks/{id}/post", Device, "Post in the task's thread", Post,

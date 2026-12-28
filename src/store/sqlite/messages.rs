@@ -9,8 +9,8 @@ use crate::domain::{
     SessionId, TaskId, TokenId,
 };
 use crate::store::{
-    AttentionThresholds, ConversationItem, HumanUnread, InboxFilter, MessageReceipt,
-    PusherNoteRequest, Recipient, StoreError, StoreResult, options_from,
+    AttentionThresholds, ConversationItem, DirectChatMessage, HumanUnread, InboxFilter,
+    MessageReceipt, PusherNoteRequest, Recipient, StoreError, StoreResult, options_from,
 };
 
 use super::SqliteStore;
@@ -923,6 +923,56 @@ impl SqliteStore {
                     unread: row.try_get::<i64, _>("unread")? != 0,
                     delivered: row.try_get::<i64, _>("delivered")? != 0,
                     acked: row.try_get::<i64, _>("acked")? != 0,
+                })
+            })
+            .collect()
+    }
+
+    pub(super) async fn direct_chats(
+        &self,
+        agent: Option<AgentId>,
+        before: Option<MessageId>,
+        limit: u32,
+    ) -> StoreResult<Vec<DirectChatMessage>> {
+        // The cursor uses the same predicate as the page. An ineligible cursor yields a
+        // NULL sequence, so it cannot paginate through the scope's other messages.
+        let rows = sqlx::query(
+            "WITH direct AS NOT MATERIALIZED (
+                SELECT m.seq, m.id, m.subject, m.body, m.created_at,
+                       m.to_kind = 'human' AS from_agent,
+                       a.id AS agent_id, a.project_id, a.host, a.harness
+                  FROM messages m
+                  JOIN agents a ON a.id = COALESCE(m.from_agent_id, m.to_id) AND a.scope_id = ?1
+                 WHERE m.scope_id = ?1 AND m.kind = 'message' AND m.task_id IS NULL
+                   AND ((m.to_kind = 'human' AND m.from_agent_id IS NOT NULL
+                         AND m.from_session_id IS NOT NULL)
+                     OR (m.to_kind = 'agent' AND m.from_agent_id IS NULL
+                         AND m.from_session_id IS NULL))
+                   AND (?2 IS NULL OR a.id = ?2)
+             )
+             SELECT id, subject, body, created_at, from_agent, agent_id, project_id, host, harness
+               FROM direct
+              WHERE ?3 IS NULL OR seq < (SELECT seq FROM direct WHERE id = ?3)
+              ORDER BY seq DESC LIMIT ?4",
+        )
+        .bind(self.db.scope())
+        .bind(agent.map(|a| a.to_string()))
+        .bind(before.map(|b| b.to_string()))
+        .bind(i64::from(limit))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(DirectChatMessage {
+                    id: uuid_of(row.try_get("id")?)?,
+                    agent_id: uuid_of(row.try_get("agent_id")?)?,
+                    project_id: opt_uuid(row, "project_id")?,
+                    host: row.try_get("host")?,
+                    harness: row.try_get("harness")?,
+                    from_agent: row.try_get::<i64, _>("from_agent")? != 0,
+                    subject: row.try_get("subject")?,
+                    body: row.try_get("body")?,
+                    created_at: ts::dec(row.try_get("created_at")?)?,
                 })
             })
             .collect()

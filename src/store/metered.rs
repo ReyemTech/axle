@@ -2151,6 +2151,19 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn direct_chats(
+        &self,
+        agent: Option<AgentId>,
+        before: Option<MessageId>,
+        limit: u32,
+    ) -> StoreResult<Vec<DirectChatMessage>> {
+        self.timed(
+            "direct_chats",
+            self.inner.direct_chats(agent, before, limit),
+        )
+        .await
+    }
+
     async fn human_unread_counts(&self) -> StoreResult<crate::store::HumanUnread> {
         self.timed("human_unread_counts", self.inner.human_unread_counts())
             .await

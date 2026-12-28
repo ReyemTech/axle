@@ -2465,6 +2465,15 @@ impl Store for PostgresStore {
         PostgresStore::conversation(self, agent, before, limit).await
     }
 
+    async fn direct_chats(
+        &self,
+        agent: Option<AgentId>,
+        before: Option<MessageId>,
+        limit: u32,
+    ) -> StoreResult<Vec<super::DirectChatMessage>> {
+        PostgresStore::direct_chats(self, agent, before, limit).await
+    }
+
     async fn human_unread_counts(&self) -> StoreResult<crate::store::HumanUnread> {
         PostgresStore::human_unread_counts(self).await
     }

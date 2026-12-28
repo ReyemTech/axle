@@ -2448,6 +2448,15 @@ impl Store for SqliteStore {
         SqliteStore::conversation(self, agent, before, limit).await
     }
 
+    async fn direct_chats(
+        &self,
+        agent: Option<AgentId>,
+        before: Option<MessageId>,
+        limit: u32,
+    ) -> StoreResult<Vec<super::DirectChatMessage>> {
+        SqliteStore::direct_chats(self, agent, before, limit).await
+    }
+
     async fn human_unread_counts(&self) -> StoreResult<crate::store::HumanUnread> {
         SqliteStore::human_unread_counts(self).await
     }

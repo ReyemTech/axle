@@ -2305,6 +2305,14 @@ pub trait Store: Send + Sync {
         before: Option<MessageId>,
         limit: u32,
     ) -> StoreResult<Vec<ConversationItem>>;
+    /// Ordinary direct messages between this scope's human and its agents, newest first.
+    /// The exclusive cursor must name an eligible message in this scope and agent filter.
+    async fn direct_chats(
+        &self,
+        agent: Option<AgentId>,
+        before: Option<MessageId>,
+        limit: u32,
+    ) -> StoreResult<Vec<DirectChatMessage>>;
     /// The human's open (unarchived) mail from agents, and of it the direct mail not read
     /// yet (the Chat tab's count), in one index read of the human's open rows.
     async fn human_unread_counts(&self) -> StoreResult<HumanUnread>;
