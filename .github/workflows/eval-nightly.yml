@@ -81,8 +81,8 @@ jobs:
           HARNESS: ${{ matrix.harness }}
         run: |
           case $HARNESS in
-            claude-code) npm install -g @anthropic-ai/claude-code@latest ;;
-            codex) npm install -g @openai/codex@latest ;;
+            claude-code) npm install -g @anthropic-ai/claude-code@latest ;; # zizmor: ignore[adhoc-packages] the eval tests the latest released harness CLI
+            codex) npm install -g @openai/codex@latest ;; # zizmor: ignore[adhoc-packages] the eval tests the latest released harness CLI
           esac
       - name: Run the eval
         env:
