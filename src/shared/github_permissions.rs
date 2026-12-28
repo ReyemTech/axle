@@ -36,6 +36,8 @@ pub const READ_PERMISSIONS: &[(&str, &str)] = &[
     ("statuses", "read"),
     ("contents", "read"),
     ("deployments", "read"),
+    ("vulnerability_alerts", "read"),
+    ("security_events", "read"),
 ];
 
 /// What a credential that merges needs on each repository; an App installation's grants are
@@ -97,6 +99,8 @@ pub const APP_PERMISSIONS: &[(&str, &str)] = &[
     ("issues", "write"),
     // The `merge_group` event needs it ("Merge queues" repository permission).
     ("merge_queues", "read"),
+    ("vulnerability_alerts", "read"),
+    ("security_events", "read"),
 ];
 
 /// Workflows: write, only when the operator opts in (PRs that change workflow files).

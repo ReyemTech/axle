@@ -360,11 +360,11 @@ impl GithubEventRules {
                 };
                 read.push((repo.clone(), state));
             }
-            if !ci_rules.is_empty() {
-                if let Some((_, Some((branch, state)))) = read.iter().find(|(r, _)| *r == repo) {
-                    for rule in ci_rules {
-                        changed += self.apply(&project, rule, &repo, branch, state).await?;
-                    }
+            if !ci_rules.is_empty()
+                && let Some((_, Some((branch, state)))) = read.iter().find(|(r, _)| *r == repo)
+            {
+                for rule in ci_rules {
+                    changed += self.apply(&project, rule, &repo, branch, state).await?;
                 }
             }
             for rule in rules.iter().filter(|r| r.on == "security_alert") {
