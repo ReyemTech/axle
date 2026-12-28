@@ -94,6 +94,8 @@ pub struct AppState {
     pub forge_hook_limit: Arc<RateLimiter<String>>,
     /// The forge webhook's health counts until the `webhook-health-flush` job writes them.
     pub webhook_health: Arc<crate::service::forge_webhooks::WebhookHealthBuffer>,
+    /// Wakes this replica's `webhook-deliveries` job when a request queued a delivery.
+    pub webhook_wake: Arc<tokio::sync::Notify>,
     /// How a server that serves several scopes hands forge deliveries and install callbacks
     /// to them (`forge::ForgeScopes`); `None`: this scope only.
     pub forge_scopes: Option<Arc<dyn forge::ForgeScopes>>,
@@ -456,6 +458,7 @@ impl AppState {
             )),
             forge_hook_limit: Arc::new(RateLimiter::per_minute(forge::FORGE_HOOK_PER_MINUTE)),
             webhook_health: Arc::default(),
+            webhook_wake: Arc::default(),
             forge_scopes: None,
             engine_rules: Arc::new(crate::delivery::engine::registry::RuleRegistry::builtin()),
             action_handlers: Arc::new(crate::delivery::engine::registry::ActionHandlers::new()),

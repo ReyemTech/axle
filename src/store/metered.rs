@@ -4604,6 +4604,43 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn enqueue_webhook_delivery(&self, w: &WebhookEnqueue<'_>) -> StoreResult<bool> {
+        self.timed(
+            "enqueue_webhook_delivery",
+            self.inner.enqueue_webhook_delivery(w),
+        )
+        .await
+    }
+
+    async fn claim_webhook_deliveries(
+        &self,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> StoreResult<Vec<QueuedWebhook>> {
+        self.timed(
+            "claim_webhook_deliveries",
+            self.inner.claim_webhook_deliveries(now, limit),
+        )
+        .await
+    }
+
+    async fn settle_webhook_delivery(
+        &self,
+        forge: &str,
+        host: &str,
+        delivery_id: &str,
+        attempts: i64,
+        settle: &WebhookSettle,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "settle_webhook_delivery",
+            self.inner
+                .settle_webhook_delivery(forge, host, delivery_id, attempts, settle, now),
+        )
+        .await
+    }
+
     async fn record_webhook(&self, r: &WebhookRecord<'_>) -> StoreResult<()> {
         self.timed("record_webhook", self.inner.record_webhook(r))
             .await

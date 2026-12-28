@@ -221,6 +221,21 @@ struct EndpointLabels {
     endpoint: &'static str,
 }
 
+/// Labels of `axl_webhook_process_seconds`: how a queued forge delivery was settled, one of
+/// `done`, `retry` and `dead`.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct WebhookProcessLabels {
+    result: &'static str,
+}
+
+/// The buckets of `axl_webhook_process_seconds`, in seconds: 0.1 s to an hour (a retried
+/// delivery waits out its backoff).
+const WEBHOOK_PROCESS_BUCKETS: [f64; 8] = [0.1, 0.5, 2.5, 10.0, 30.0, 120.0, 600.0, 3600.0];
+
+fn webhook_process_histogram() -> Histogram {
+    Histogram::new(WEBHOOK_PROCESS_BUCKETS)
+}
+
 /// Labels of `axl_store_query_seconds`: the `Store` trait method's name.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct StoreLabels {
@@ -383,6 +398,7 @@ pub struct Metrics {
     github_requests: Family<GithubLabels, Counter>,
     github_rate_remaining: Family<Unlabelled, Gauge>,
     github_request_seconds: Family<EndpointLabels, Histogram, fn() -> Histogram>,
+    webhook_process_seconds: Family<WebhookProcessLabels, Histogram, fn() -> Histogram>,
     store_queries: Family<StoreLabels, Histogram, fn() -> Histogram>,
     http_requests: Family<HttpLabels, Histogram, fn() -> Histogram>,
     store_calls: Family<RouteLabels, Histogram, fn() -> Histogram>,
@@ -581,6 +597,15 @@ impl Metrics {
             "Time each GitHub API request took until its response headers, by endpoint",
             github_request_seconds.clone(),
         );
+        let webhook_process_seconds =
+            Family::<WebhookProcessLabels, Histogram, fn() -> Histogram>::new_with_constructor(
+                webhook_process_histogram,
+            );
+        registry.register(
+            "webhook_process_seconds",
+            "Time from a forge delivery's receipt to each settle of its queued work, by result",
+            webhook_process_seconds.clone(),
+        );
         let store_queries =
             Family::<StoreLabels, Histogram, fn() -> Histogram>::new_with_constructor(
                 store_query_histogram,
@@ -695,6 +720,7 @@ impl Metrics {
             github_requests,
             github_rate_remaining,
             github_request_seconds,
+            webhook_process_seconds,
             store_queries,
             http_requests,
             store_calls,
@@ -988,6 +1014,14 @@ impl Metrics {
     pub fn github_request_seconds(&self, endpoint: &'static str, took: std::time::Duration) {
         self.github_request_seconds
             .get_or_create(&EndpointLabels { endpoint })
+            .observe(took.as_secs_f64());
+    }
+
+    /// Records one settle of a queued forge delivery: `result` is `done`, `retry` or `dead`;
+    /// `took` runs from its receipt.
+    pub fn webhook_process_seconds(&self, result: &'static str, took: std::time::Duration) {
+        self.webhook_process_seconds
+            .get_or_create(&WebhookProcessLabels { result })
             .observe(took.as_secs_f64());
     }
 

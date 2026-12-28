@@ -4,7 +4,12 @@ use sqlx::Row;
 use sqlx::postgres::PgRow;
 use time::{Date, OffsetDateTime};
 
-use crate::store::{StoreResult, WEBHOOK_CLAIM_STALE, WebhookHealthRow, webhook_day};
+use uuid::Uuid;
+
+use crate::store::{
+    QueuedWebhook, StoreResult, WEBHOOK_CLAIM_STALE, WEBHOOK_LEASE, WebhookEnqueue,
+    WebhookHealthRow, WebhookSettle, webhook_day,
+};
 
 use super::PostgresStore;
 use super::common::begin;
@@ -47,6 +52,7 @@ impl PostgresStore {
              ON CONFLICT (scope_id, forge, host, delivery_id) DO UPDATE SET
                  claimed_at = excluded.claimed_at
              WHERE forge_webhook_deliveries.state = 'processing'
+               AND forge_webhook_deliveries.body IS NULL
                AND forge_webhook_deliveries.claimed_at < $5",
         )
         .bind(forge)
@@ -81,6 +87,132 @@ impl PostgresStore {
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    pub(super) async fn enqueue_webhook_delivery(
+        &self,
+        w: &WebhookEnqueue<'_>,
+    ) -> StoreResult<bool> {
+        let mut tx = begin(&self.db).await?;
+        // A queued or done id is a duplicate; only a stale legacy claim (no body) is taken
+        // over (the `WHERE` is the rule).
+        let done = sqlx::query(
+            "INSERT INTO forge_webhook_deliveries
+                 (forge, host, delivery_id, received_at, claimed_at, state, event, body,
+                  hook_project, attempts)
+             VALUES ($1, $2, $3, $4, $4, 'processing', $5, $6, $7, 0)
+             ON CONFLICT (scope_id, forge, host, delivery_id) DO UPDATE SET
+                 claimed_at = excluded.claimed_at, event = excluded.event,
+                 body = excluded.body, hook_project = excluded.hook_project, attempts = 0,
+                 lease_until = NULL, last_error = NULL
+             WHERE forge_webhook_deliveries.state = 'processing'
+               AND forge_webhook_deliveries.body IS NULL
+               AND forge_webhook_deliveries.claimed_at < $8",
+        )
+        .bind(w.forge)
+        .bind(w.host)
+        .bind(w.delivery_id)
+        .bind(w.now)
+        .bind(w.event)
+        .bind(w.body)
+        .bind(w.hook_project.map(|p| p.as_uuid()))
+        .bind(w.now - WEBHOOK_CLAIM_STALE)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(done == 1)
+    }
+
+    pub(super) async fn claim_webhook_deliveries(
+        &self,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> StoreResult<Vec<QueuedWebhook>> {
+        let mut tx = begin(&self.db).await?;
+        // `SKIP LOCKED`: concurrent workers take disjoint rows instead of waiting. The pick
+        // is a CTE so it runs once (an `IN (SELECT ... LIMIT)` may be rescanned past it).
+        let rows = sqlx::query(
+            "WITH picked AS (
+                 SELECT scope_id, forge, host, delivery_id FROM forge_webhook_deliveries
+                  WHERE scope_id = axl_current_scope() AND state = 'processing'
+                    AND body IS NOT NULL AND (lease_until IS NULL OR lease_until <= $1)
+                  ORDER BY received_at, delivery_id LIMIT $3
+                  FOR UPDATE SKIP LOCKED)
+             UPDATE forge_webhook_deliveries d
+                SET lease_until = $2, claimed_at = $1, attempts = d.attempts + 1
+               FROM picked p
+              WHERE d.scope_id = p.scope_id AND d.forge = p.forge AND d.host = p.host
+                AND d.delivery_id = p.delivery_id
+              RETURNING d.forge, d.host, d.delivery_id, d.event, d.body, d.hook_project,
+                        d.attempts, d.received_at, d.last_error",
+        )
+        .bind(now)
+        .bind(now + WEBHOOK_LEASE)
+        .bind(i64::from(limit.max(1)))
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let mut out = rows
+            .iter()
+            .map(|r| {
+                Ok(QueuedWebhook {
+                    forge: r.try_get("forge")?,
+                    host: r.try_get("host")?,
+                    delivery_id: r.try_get("delivery_id")?,
+                    event: r.try_get::<Option<String>, _>("event")?.unwrap_or_default(),
+                    body: r.try_get("body")?,
+                    hook_project: r
+                        .try_get::<Option<Uuid>, _>("hook_project")?
+                        .map(Into::into),
+                    attempts: i64::from(r.try_get::<i32, _>("attempts")?),
+                    received_at: r.try_get("received_at")?,
+                    last_error: r.try_get("last_error")?,
+                })
+            })
+            .collect::<StoreResult<Vec<_>>>()?;
+        // `RETURNING` keeps no order.
+        out.sort_by(|a, b| (a.received_at, &a.delivery_id).cmp(&(b.received_at, &b.delivery_id)));
+        Ok(out)
+    }
+
+    pub(super) async fn settle_webhook_delivery(
+        &self,
+        forge: &str,
+        host: &str,
+        delivery_id: &str,
+        attempts: i64,
+        settle: &WebhookSettle,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let (state, lease, error) = match settle {
+            WebhookSettle::Done => ("done", None, None),
+            WebhookSettle::Retry { at, error } => ("processing", Some(*at), Some(error)),
+            WebhookSettle::Dead { error } => ("done", None, Some(error)),
+        };
+        let attempts = i32::try_from(attempts).unwrap_or(i32::MAX);
+        let mut tx = begin(&self.db).await?;
+        let done = sqlx::query(
+            "UPDATE forge_webhook_deliveries
+                SET state = $5, lease_until = $6, last_error = COALESCE($7, last_error),
+                    claimed_at = $8,
+                    body = CASE WHEN $5 = 'done' THEN NULL ELSE body END
+              WHERE forge = $1 AND host = $2 AND delivery_id = $3
+                AND attempts = $4 AND state = 'processing' AND body IS NOT NULL",
+        )
+        .bind(forge)
+        .bind(host)
+        .bind(delivery_id)
+        .bind(attempts)
+        .bind(state)
+        .bind(lease)
+        .bind(error)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(done == 1)
     }
 
     pub(super) async fn add_webhook_health(&self, rows: &[WebhookHealthRow]) -> StoreResult<()> {

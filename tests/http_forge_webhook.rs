@@ -204,6 +204,30 @@ impl App {
         }
     }
 
+    /// Works the queued deliveries (the `webhook-deliveries` job's pass); how many it took.
+    async fn drain(&self) -> usize {
+        axle::http::forge::drain_webhook_deliveries(&self.state)
+            .await
+            .unwrap()
+    }
+
+    /// `(state, attempts, last_error, has a body)` of delivery `id`'s row, read raw.
+    async fn row(&self, id: &str) -> (String, i64, Option<String>, bool) {
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", self._db.path().display()))
+            .await
+            .unwrap();
+        let row: (String, i64, Option<String>, bool) = sqlx::query_as(
+            "SELECT state, attempts, last_error, body IS NOT NULL
+               FROM forge_webhook_deliveries WHERE delivery_id = ?1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        row
+    }
+
     async fn queued(&self, number: i64) -> bool {
         self.store
             .engine_work(&self.repo().key(number))
@@ -391,7 +415,9 @@ async fn pr_event_enqueues_the_pr() {
     a.auto();
     let r = send(&a, "pull_request", Some("d1"), &pr_body(7, Some(77))).await;
     assert_eq!(r.status, StatusCode::ACCEPTED);
-    assert_eq!(r.body, json!({ "outcome": "accepted", "enqueued": 1 }));
+    assert_eq!(r.body, json!({ "outcome": "queued" }));
+    assert!(!a.queued(7).await, "worked by the job, not the request");
+    assert_eq!(a.drain().await, 1);
     assert!(a.queued(7).await);
     let rows = a.health().await;
     assert_eq!(rows[0].source, "77");
@@ -442,7 +468,8 @@ async fn a_merge_the_payload_states_is_patched_not_queued() {
         "updated_at": "2026-12-09T08:59:00Z",
         "head": { "ref": "feat", "sha": "aaa" }, "base": { "ref": "main", "sha": "bbb" } });
     let r = send(&a, "pull_request", Some("d1"), &body).await;
-    assert_eq!(r.body, json!({ "outcome": "accepted", "enqueued": 0 }));
+    assert_eq!(r.body, json!({ "outcome": "queued" }));
+    a.drain().await;
     assert!(!a.queued(7).await, "the payload said it all: no read");
     let row = a.store.pr_snapshot(&key).await.unwrap().unwrap();
     assert_eq!(row.state, "merged");
@@ -455,7 +482,8 @@ async fn a_merge_the_payload_states_is_patched_not_queued() {
         b
     })
     .await;
-    assert_eq!(r.body["enqueued"], 1);
+    assert_eq!(r.body["outcome"], "queued");
+    a.drain().await;
     assert!(a.queued(8).await);
 }
 
@@ -466,7 +494,8 @@ async fn engine_off_still_queues_webhook_work_for_the_worker() {
     let a = app_on(GithubStub::start().await, &env, "acme/web").await;
     a.auto();
     let r = send(&a, "pull_request", Some("d1"), &pr_body(7, Some(77))).await;
-    assert_eq!(r.body, json!({ "outcome": "accepted", "enqueued": 1 }));
+    assert_eq!(r.body, json!({ "outcome": "queued" }));
+    a.drain().await;
     assert!(a.queued(7).await);
 }
 
@@ -501,7 +530,8 @@ async fn forged_delivery_does_not_claim_the_id() {
     .await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
     let r = send(&a, "pull_request", Some("real-id"), &pr_body(7, Some(77))).await;
-    assert_eq!(r.body["outcome"], "accepted");
+    assert_eq!(r.body["outcome"], "queued");
+    a.drain().await;
     assert!(a.queued(7).await);
 }
 
@@ -534,7 +564,10 @@ async fn untracked_repo_delivery_is_ignored() {
     let body = json!({ "number": 3, "installation": { "id": 77 },
                        "repository": { "full_name": "acme/other" } });
     let r = send(&a, "pull_request", Some("d1"), &body).await;
-    assert_eq!(r.body["outcome"], "ignored");
+    assert_eq!(r.body["outcome"], "queued");
+    a.drain().await;
+    assert_eq!(a.count(|r| r.ignored).await, 1, "the job counts it ignored");
+    assert_eq!(a.count(|r| r.accepted).await, 0);
 }
 
 #[tokio::test]
@@ -564,7 +597,8 @@ async fn redelivery_after_binding_is_accepted() {
     assert_eq!(r.body["outcome"], "unbound");
     a.bind("77", AccountStatus::Active).await;
     let r = send(&a, "pull_request", Some("d1"), &pr_body(7, Some(77))).await;
-    assert_eq!(r.body["outcome"], "accepted");
+    assert_eq!(r.body["outcome"], "queued");
+    a.drain().await;
     assert!(a.queued(7).await);
 }
 
@@ -583,7 +617,8 @@ async fn auto_binding_takes_any_installation() {
         }),
     )
     .await;
-    assert_eq!(r.body["outcome"], "accepted");
+    assert_eq!(r.body["outcome"], "queued");
+    a.drain().await;
     // No snapshot has head abc: the repo item reads every open PR.
     assert!(a.queued(REPO_WORK).await);
 }
@@ -609,7 +644,8 @@ async fn installation_event_syncs() {
         }),
     )
     .await;
-    assert_eq!(r.body["outcome"], "accepted");
+    assert_eq!(r.body["outcome"], "queued");
+    a.drain().await;
     let accounts = a
         .store
         .list_forge_accounts("github", &a.host)
@@ -653,9 +689,10 @@ async fn hook_secret_feeds_its_project_only() {
     )
     .await;
     assert_eq!(
-        r.body["outcome"], "accepted",
+        r.body["outcome"], "queued",
         "no installation needed: the hook is this scope's"
     );
+    a.drain().await;
     assert!(a.queued(5).await);
     let other =
         serde_json::to_vec(&json!({ "number": 6, "repository": { "full_name": "acme/else" } }))
@@ -669,7 +706,9 @@ async fn hook_secret_feeds_its_project_only() {
         Some(sign(secret.as_bytes(), &other)),
     )
     .await;
-    assert_eq!(r.body["outcome"], "ignored");
+    assert_eq!(r.body["outcome"], "queued");
+    a.drain().await;
+    assert!(!a.queued(6).await, "another repository: ignored");
     let sources: Vec<String> = a.health().await.into_iter().map(|r| r.source).collect();
     assert!(
         sources.contains(&format!("hook:{}", a.project.id)),
@@ -685,7 +724,8 @@ async fn accepted_delivery_emits_engine_nudge_without_rechecking_the_repo() {
     let mut events = a.state.bus.subscribe();
     let response = send(&a, "pull_request", Some("d1"), &pr_body(7, Some(77))).await;
     assert_eq!(response.status, StatusCode::ACCEPTED);
-    assert_eq!(response.body["outcome"], "accepted");
+    assert_eq!(response.body["outcome"], "queued");
+    a.drain().await;
     let event = tokio::time::timeout(std::time::Duration::from_secs(1), events.recv())
         .await
         .expect("engine nudge emitted")
@@ -756,7 +796,9 @@ async fn router_fans_out_to_bound_scope() {
         Some(sign(SECRET.as_bytes(), &bytes)),
     )
     .await;
-    assert_eq!(r.body, json!({ "outcome": "accepted", "enqueued": 1 }));
+    assert_eq!(r.body, json!({ "outcome": "queued" }));
+    assert_eq!(a.drain().await, 0, "A queued nothing");
+    assert_eq!(b.drain().await, 1);
     let key = a.repo().key(7);
     assert!(
         b.store.engine_work(&key).await.unwrap().is_some(),
@@ -1030,7 +1072,11 @@ async fn a_claim_left_processing_is_reprocessed_after_the_window() {
     assert!(!a.queued(7).await);
     a.clock.advance(time::Duration::minutes(3));
     let r = send(&a, "pull_request", Some("d1"), &pr_body(7, Some(77))).await;
-    assert_eq!(r.body["outcome"], "accepted");
+    assert_eq!(
+        r.body["outcome"], "queued",
+        "the stale legacy claim is taken over"
+    );
+    a.drain().await;
     assert!(a.queued(7).await);
     // Finished now: a later redelivery is a duplicate for good.
     a.clock.advance(time::Duration::hours(1));
@@ -1070,7 +1116,8 @@ async fn merge_group_is_verified_and_idempotent() {
 
     let r = send(&a, "merge_group", Some("mg-1"), &body).await;
     assert_eq!(r.status, StatusCode::ACCEPTED);
-    assert_eq!(r.body, json!({ "outcome": "accepted", "enqueued": 1 }));
+    assert_eq!(r.body, json!({ "outcome": "queued" }));
+    a.drain().await;
     assert!(a.queued(7).await);
     let rows = a.health().await;
     let row = rows
@@ -1136,7 +1183,8 @@ async fn installation_repositories_event_imports_and_retires_projects() {
         "repositories_added": [ { "id": 2, "full_name": "acme/api" } ]
     });
     let r = send(&a, "installation_repositories", Some("d1"), &added).await;
-    assert_eq!(r.body["outcome"], "accepted");
+    assert_eq!(r.body["outcome"], "queued");
+    a.drain().await;
     let api = format!("{}/acme/api", a.host);
     eventually(|| async { a.store.get_project_by_key(&api).await.unwrap().is_some() }).await;
     let web = a
@@ -1155,7 +1203,8 @@ async fn installation_repositories_event_imports_and_retires_projects() {
         "repositories_removed": [ { "id": 2, "full_name": "acme/api" } ]
     });
     let r = send(&a, "installation_repositories", Some("d2"), &removed).await;
-    assert_eq!(r.body["outcome"], "accepted");
+    assert_eq!(r.body["outcome"], "queued");
+    a.drain().await;
     eventually(|| async {
         a.store
             .get_project_by_key(&api)
@@ -1167,13 +1216,12 @@ async fn installation_repositories_event_imports_and_retires_projects() {
     assert_eq!(a.store.list_projects().await.unwrap().len(), before);
 }
 
-#[tokio::test]
-async fn issues_opened_with_the_any_trigger_imports_to_the_standing_job() {
+/// `a` with read and merge tokens and an `any`-trigger GitHub task source on acme/web that
+/// feeds a standing job pinned to host `mini`.
+async fn issue_intake(a: &mut App) {
     use axle::delivery::github::credentials::{PurposeTokens, SecretToken};
     use axle::store::{StandingJobDraft, StandingJobWrite, TaskSourceConfig};
 
-    let mut a = app().await;
-    a.auto();
     let creds = Arc::new(PurposeTokens {
         read: Some(SecretToken::new("ghp_read".into())),
         merge: Some(SecretToken::new("ghp_merge".into())),
@@ -1212,20 +1260,32 @@ async fn issues_opened_with_the_any_trigger_imports_to_the_standing_job() {
         })
         .await
         .unwrap();
-    a.stub.get(
-        "/repos/acme/web/issues/5",
-        vec![StubResponse::ok(json!({
-            "number": 5, "node_id": "I_5", "title": "Crash on save", "body": "Steps",
-            "labels": [], "state": "open", "created_at": "2026-12-09T09:01:00Z",
-            "html_url": "https://github.com/acme/web/issues/5"
-        }))],
-    );
-    let opened = json!({
+}
+
+fn issue_5() -> StubResponse {
+    StubResponse::ok(json!({
+        "number": 5, "node_id": "I_5", "title": "Crash on save", "body": "Steps",
+        "labels": [], "state": "open", "created_at": "2026-12-09T09:01:00Z",
+        "html_url": "https://github.com/acme/web/issues/5"
+    }))
+}
+
+fn issue_5_opened() -> Value {
+    json!({
         "action": "opened", "installation": { "id": 77 },
         "issue": { "number": 5 }, "repository": { "full_name": "acme/web" }
-    });
-    let r = send(&a, "issues", Some("d1"), &opened).await;
-    assert_eq!(r.body["outcome"], "accepted", "{:?}", r.body);
+    })
+}
+
+#[tokio::test]
+async fn issues_opened_with_the_any_trigger_imports_to_the_standing_job() {
+    let mut a = app().await;
+    a.auto();
+    issue_intake(&mut a).await;
+    a.stub.get("/repos/acme/web/issues/5", vec![issue_5()]);
+    let r = send(&a, "issues", Some("d1"), &issue_5_opened()).await;
+    assert_eq!(r.body["outcome"], "queued", "{:?}", r.body);
+    a.drain().await;
     let reference = a
         .store
         .get_external_ref("github", &a.host, "I_5")
@@ -1236,6 +1296,107 @@ async fn issues_opened_with_the_any_trigger_imports_to_the_standing_job() {
     assert_eq!(task.project_id, a.project.id);
     assert_eq!(task.eligibility.host.as_deref(), Some("mini"));
     assert!(task.body.contains("Triage within the hour."));
+}
+
+/// The request stores the delivery and answers before any GitHub call; the job's drain
+/// does the reads and the import, and counts it accepted once.
+#[tokio::test]
+async fn delivery_is_answered_before_any_github_call() {
+    let mut a = app().await;
+    a.auto();
+    issue_intake(&mut a).await;
+    a.stub.get("/repos/acme/web/issues/5", vec![issue_5()]);
+    a.stub.clear();
+    let r = send(&a, "issues", Some("d1"), &issue_5_opened()).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    assert_eq!(r.body, json!({ "outcome": "queued" }));
+    assert!(a.stub.requests().is_empty(), "{:?}", a.stub.paths());
+    assert_eq!(a.count(|r| r.accepted).await, 0, "counted by the job");
+
+    assert_eq!(a.drain().await, 1);
+    assert!(!a.stub.requests().is_empty(), "the job read the issue");
+    assert!(
+        a.store
+            .get_external_ref("github", &a.host, "I_5")
+            .await
+            .unwrap()
+            .is_some(),
+        "the issue is imported"
+    );
+    let (state, attempts, error, body) = a.row("d1").await;
+    assert_eq!(
+        (state.as_str(), attempts, error, body),
+        ("done", 1, None, false)
+    );
+    assert_eq!(a.count(|r| r.accepted).await, 1);
+    assert_eq!(a.drain().await, 0, "nothing left");
+}
+
+/// A redelivery while the first is still queued is a duplicate (even after the legacy
+/// claim window), and so is one after the job worked it: the PR is enqueued once.
+#[tokio::test]
+async fn redelivery_of_a_queued_delivery_is_a_duplicate() {
+    let a = app().await;
+    a.auto();
+    let r = send(&a, "pull_request", Some("d1"), &pr_body(7, Some(77))).await;
+    assert_eq!(r.body["outcome"], "queued");
+    a.clock.advance(time::Duration::minutes(3));
+    let r = send(&a, "pull_request", Some("d1"), &pr_body(7, Some(77))).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(
+        r.body["outcome"], "duplicate",
+        "a queued body is never taken over"
+    );
+    assert_eq!(a.drain().await, 1, "one row, worked once");
+    let r = send(&a, "pull_request", Some("d1"), &pr_body(7, Some(77))).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["outcome"], "duplicate");
+    assert_eq!(a.drain().await, 0);
+    let key = a.repo().key(7);
+    let work = a.store.list_engine_work(100).await.unwrap();
+    assert_eq!(work.iter().filter(|w| w.key == key).count(), 1, "{work:?}");
+    assert_eq!(a.count(|r| r.duplicate).await, 2);
+    assert_eq!(a.count(|r| r.accepted).await, 1);
+}
+
+/// A GitHub failure while working a queued delivery leaves it queued with its error, and a
+/// drain after the backoff works it.
+#[tokio::test]
+async fn a_failed_delivery_is_retried_until_it_succeeds() {
+    let mut a = app().await;
+    a.auto();
+    issue_intake(&mut a).await;
+    a.stub
+        .get("/repos/acme/web/issues/5", vec![StubResponse::status(500)]);
+    let r = send(&a, "issues", Some("d1"), &issue_5_opened()).await;
+    assert_eq!(r.body["outcome"], "queued");
+    assert_eq!(a.drain().await, 1);
+    let (state, attempts, error, body) = a.row("d1").await;
+    assert_eq!((state.as_str(), attempts, body), ("processing", 1, true));
+    assert!(error.is_some(), "the failure is kept");
+    assert!(
+        a.store
+            .get_external_ref("github", &a.host, "I_5")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(a.drain().await, 0, "not before its backoff");
+
+    a.stub.get("/repos/acme/web/issues/5", vec![issue_5()]);
+    a.clock
+        .advance(axle::service::effects::EffectsService::backoff(1));
+    assert_eq!(a.drain().await, 1);
+    assert!(
+        a.store
+            .get_external_ref("github", &a.host, "I_5")
+            .await
+            .unwrap()
+            .is_some(),
+        "imported on the retry"
+    );
+    let (state, attempts, _, body) = a.row("d1").await;
+    assert_eq!((state.as_str(), attempts, body), ("done", 2, false));
 }
 
 #[tokio::test]
@@ -1279,6 +1440,7 @@ async fn a_push_to_the_bound_config_branch_queues_its_sync() {
         &push("refs/heads/dev", &"d".repeat(40)),
     )
     .await;
+    a.drain().await;
     assert_eq!(pending().await, None);
     let r = send(
         &a,
@@ -1287,7 +1449,8 @@ async fn a_push_to_the_bound_config_branch_queues_its_sync() {
         &push("refs/heads/main", &"e".repeat(40)),
     )
     .await;
-    assert_eq!(r.body["outcome"], json!("accepted"));
+    assert_eq!(r.body["outcome"], json!("queued"));
+    a.drain().await;
     assert_eq!(pending().await, Some("e".repeat(40)));
 }
 
@@ -1302,6 +1465,7 @@ async fn deliveries_are_counted_in_one_write_per_flush() {
         let r = send(&a, "pull_request", Some(&id), &pr_body(n, Some(77))).await;
         assert_eq!(r.status, StatusCode::ACCEPTED);
     }
+    assert_eq!(a.drain().await, 3);
     let body = serde_json::to_vec(&pr_body(9, Some(77))).unwrap();
     let r = send_to(a.router(), URL, "pull_request", Some("d9"), &body, None).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);

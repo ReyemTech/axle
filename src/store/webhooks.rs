@@ -137,6 +137,54 @@ impl WebhookHealthRow {
 /// worker crashed or failed before `Store::finish_webhook_delivery`).
 pub const WEBHOOK_CLAIM_STALE: time::Duration = time::Duration::minutes(2);
 
+/// How long a worker holds a queued delivery it claimed (`Store::claim_webhook_deliveries`)
+/// before another may take it (the worker died).
+pub const WEBHOOK_LEASE: time::Duration = time::Duration::minutes(2);
+
+/// The attempts a queued delivery gets before it is settled dead.
+pub const WEBHOOK_MAX_ATTEMPTS: i64 = 8;
+
+/// A verified delivery to queue (`Store::enqueue_webhook_delivery`).
+#[derive(Debug, Clone)]
+pub struct WebhookEnqueue<'a> {
+    pub forge: &'a str,
+    pub host: &'a str,
+    pub delivery_id: &'a str,
+    /// The event header (`X-GitHub-Event`).
+    pub event: &'a str,
+    /// The raw body, as verified.
+    pub body: &'a [u8],
+    /// The project whose delivery-webhook secret verified it; `None`: the App's secret.
+    pub hook_project: Option<crate::domain::ProjectId>,
+    pub now: OffsetDateTime,
+}
+
+/// A queued delivery a worker claimed (`Store::claim_webhook_deliveries`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueuedWebhook {
+    pub forge: String,
+    pub host: String,
+    pub delivery_id: String,
+    pub event: String,
+    pub body: Vec<u8>,
+    pub hook_project: Option<crate::domain::ProjectId>,
+    /// This claim's attempt, from 1; the fence `Store::settle_webhook_delivery` checks.
+    pub attempts: i64,
+    pub received_at: OffsetDateTime,
+    pub last_error: Option<String>,
+}
+
+/// How a claimed delivery ended (`Store::settle_webhook_delivery`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum WebhookSettle {
+    /// Its work is done: `done`, body dropped.
+    Done,
+    /// It failed: still queued, claimable again from `at`.
+    Retry { at: OffsetDateTime, error: String },
+    /// It failed `WEBHOOK_MAX_ATTEMPTS` times: `done` with its last error, body dropped.
+    Dead { error: String },
+}
+
 /// Rows deleted per batch by `Store::prune_webhook_log`.
 pub const WEBHOOK_PRUNE_BATCH: u32 = 5_000;
 

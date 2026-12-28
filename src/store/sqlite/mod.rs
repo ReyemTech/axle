@@ -3617,6 +3617,31 @@ impl Store for SqliteStore {
         SqliteStore::finish_webhook_delivery(self, forge, host, delivery_id, now).await
     }
 
+    async fn enqueue_webhook_delivery(&self, w: &super::WebhookEnqueue<'_>) -> StoreResult<bool> {
+        SqliteStore::enqueue_webhook_delivery(self, w).await
+    }
+
+    async fn claim_webhook_deliveries(
+        &self,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> StoreResult<Vec<super::QueuedWebhook>> {
+        SqliteStore::claim_webhook_deliveries(self, now, limit).await
+    }
+
+    async fn settle_webhook_delivery(
+        &self,
+        forge: &str,
+        host: &str,
+        delivery_id: &str,
+        attempts: i64,
+        settle: &super::WebhookSettle,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        SqliteStore::settle_webhook_delivery(self, forge, host, delivery_id, attempts, settle, now)
+            .await
+    }
+
     async fn record_webhook(&self, r: &super::WebhookRecord<'_>) -> StoreResult<()> {
         SqliteStore::add_webhook_health(self, &[super::WebhookHealthRow::of(r)]).await
     }
