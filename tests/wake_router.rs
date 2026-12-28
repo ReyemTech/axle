@@ -2696,13 +2696,13 @@ async fn route_skips_a_session_that_left_three_task_wakes_unanswered() {
     let s = env.session("s").await;
     env.idle(&s).await;
     let task = env.task("nobody answers").await;
-    let rows: Vec<_> = [20, 15, 10]
+    let rows: Vec<_> = [12, 8, 4]
         .into_iter()
         .map(|m| {
             logged(
                 s.session.id,
                 Some(task.id),
-                WakeOutcome::Sent,
+                WakeOutcome::Expired,
                 env.now() - Duration::minutes(m),
             )
         })
@@ -2865,7 +2865,7 @@ async fn route_logs_subscription_limit_skips_per_session() {
     }
 }
 
-/// `session`'s unanswered task wakes this hour.
+/// `session`'s unanswered task wakes in the last 15 minutes.
 async fn unanswered(env: &Env, session: SessionId) -> u32 {
     let hour = env.now() - Duration::HOUR;
     env.store
@@ -2875,6 +2875,7 @@ async fn unanswered(env: &Env, session: SessionId) -> u32 {
             minute_since: hour,
             hour_since: hour,
             gap_since: hour,
+            unanswered_since: env.now() - Duration::minutes(15),
         })
         .await
         .unwrap()
@@ -2894,6 +2895,10 @@ async fn a_claim_after_the_reservation_expired_answers_the_wake() {
             .await
             .unwrap(),
     );
+    env.wake
+        .report(a.session.id, Some(task.id), WakeOutcome::Sent, None)
+        .await
+        .unwrap();
     env.advance(Duration::minutes(2));
     env.store
         .touch_heartbeat(a.session.id, env.now())
@@ -2914,6 +2919,170 @@ async fn a_claim_after_the_reservation_expired_answers_the_wake() {
         1
     );
     assert_eq!(unanswered(&env, a.session.id).await, 0);
+}
+
+/// Routes three new tasks to `s` in turn, each reservation left to expire (the bridge
+/// reporting each wake sent when `confirm`), with `s` busy at each tick so the queue does
+/// not place them on it again.
+async fn leave_three_wakes(env: &Env, s: &Resolved, confirm: bool) {
+    for title in ["one", "two", "three"] {
+        env.idle(s).await;
+        let task = env.task(title).await;
+        let out = env
+            .wake
+            .route(&task, WakeTrigger::Queue, None)
+            .await
+            .unwrap();
+        assert_eq!(routed_to(out), s.session.id, "{title}");
+        if confirm {
+            env.wake
+                .report(s.session.id, Some(task.id), WakeOutcome::Sent, None)
+                .await
+                .unwrap();
+        }
+        env.advance(Duration::minutes(2) + Duration::seconds(1));
+        env.busy(s).await;
+        env.wake.tick().await.unwrap();
+        assert_eq!(env.reserved_task(s).await, None, "{title} expired");
+    }
+    env.idle(s).await;
+}
+
+/// The `detail` of each `expired` wake-log row for `session`, oldest first.
+async fn expired_details(env: &Env, session: SessionId) -> Vec<Option<String>> {
+    let mut rows = env
+        .store
+        .wake_attempts(
+            &AttemptQuery {
+                kind: WakeKind::Wake,
+                outcome: WakeOutcome::Expired,
+                session: Some(session),
+                task: None,
+                from_agent: None,
+                triggers: None,
+                since: T0 - Duration::days(1),
+                per_prompt: false,
+            },
+            50,
+        )
+        .await
+        .unwrap();
+    rows.sort_by_key(|r| (r.at, r.id));
+    rows.into_iter().map(|r| r.detail).collect()
+}
+
+// Wakes the bridge never reported sent cannot have been answered: they expire as
+// `undelivered` and do not stop the router from picking the session.
+#[tokio::test]
+async fn undelivered_wakes_do_not_silence_a_session() {
+    let env = Env::new().await;
+    let s = env.session("s").await;
+    leave_three_wakes(&env, &s, false).await;
+    let undelivered = Some("undelivered".to_string());
+    assert_eq!(
+        expired_details(&env, s.session.id).await,
+        [undelivered.clone(), undelivered.clone(), undelivered]
+    );
+    assert_eq!(unanswered(&env, s.session.id).await, 0);
+    let fourth = env.task("four").await;
+    let out = env
+        .wake
+        .route(&fourth, WakeTrigger::Queue, None)
+        .await
+        .unwrap();
+    assert_eq!(routed_to(out), s.session.id);
+    assert_eq!(env.reserved_task(&s).await, Some(fourth.id));
+    assert!(
+        !skipped_details(&env, s.session.id)
+            .await
+            .contains(&"unanswered".to_string())
+    );
+}
+
+// Three wakes that reached the harness and got no claim and no turn still stop the router
+// from picking the session.
+#[tokio::test]
+async fn confirmed_unclaimed_wakes_still_silence_a_session() {
+    let env = Env::new().await;
+    let s = env.session("s").await;
+    leave_three_wakes(&env, &s, true).await;
+    assert_eq!(
+        expired_details(&env, s.session.id).await,
+        [None, None, None]
+    );
+    let fourth = env.task("four").await;
+    let out = env
+        .wake
+        .route(&fourth, WakeTrigger::Queue, None)
+        .await
+        .unwrap();
+    assert_eq!(out, RouteOutcome::Queued);
+    assert!(
+        skipped_details(&env, s.session.id)
+            .await
+            .contains(&"unanswered".to_string())
+    );
+}
+
+// The unanswered count looks back 15 minutes: once the first confirmed wake is 16 minutes
+// old, two are left and the session is picked again.
+#[tokio::test]
+async fn a_confirmed_unanswered_wake_from_16_minutes_ago_no_longer_counts() {
+    let env = Env::new().await;
+    let s = env.session("s").await;
+    let start = env.now();
+    leave_three_wakes(&env, &s, true).await;
+    assert_eq!(unanswered(&env, s.session.id).await, 3);
+    // The first reservation expired 2 minutes and a second after `start`.
+    let first_expiry = start + Duration::minutes(2) + Duration::seconds(1);
+    env.advance(first_expiry + Duration::minutes(16) - env.now());
+    env.idle(&s).await;
+    assert_eq!(unanswered(&env, s.session.id).await, 2);
+    let fourth = env.task("four").await;
+    let out = env
+        .wake
+        .route(&fourth, WakeTrigger::Queue, None)
+        .await
+        .unwrap();
+    assert_eq!(routed_to(out), s.session.id);
+}
+
+// A held wake (the harness could not take it yet) passes the session over for the task only
+// for the task gap: then the queue offers it the task again.
+#[tokio::test]
+async fn held_wake_is_retried_on_that_session_after_five_minutes() {
+    let env = Env::new().await;
+    let a = env.session("a").await;
+    env.idle(&a).await;
+    let task = env.task("held").await;
+    routed_to(
+        env.wake
+            .route(&task, WakeTrigger::Queue, None)
+            .await
+            .unwrap(),
+    );
+    env.wake
+        .report(a.session.id, Some(task.id), WakeOutcome::Held, None)
+        .await
+        .unwrap();
+    assert_eq!(env.reserved_task(&a).await, None);
+
+    env.advance(Duration::minutes(4));
+    env.idle(&a).await;
+    env.wake.tick().await.unwrap();
+    assert_eq!(env.reserved_task(&a).await, None);
+    assert_eq!(
+        skipped_details(&env, a.session.id)
+            .await
+            .last()
+            .map(String::as_str),
+        Some("task_gave_up")
+    );
+
+    env.advance(Duration::minutes(2));
+    env.idle(&a).await;
+    env.wake.tick().await.unwrap();
+    assert_eq!(env.reserved_task(&a).await, Some(task.id));
 }
 
 #[tokio::test]

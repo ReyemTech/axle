@@ -56,12 +56,13 @@ pub struct AttemptQuery {
 
 /// What `Store::wake_caps` counts for each of `sessions`, all from kind `wake` rows: the
 /// session caps' `sent` prompts (`coalesced` rows skipped) since `minute_since` and
-/// `hour_since`, and with `task`, its `sent` wakes since `gap_since` and its `failed`,
-/// `held` or `refused` ones since `hour_since` (a failure is retried after an hour, never
-/// given up on), and the `sent` wakes carrying a task and no detail (so not `coalesced`
-/// rows, nor steers of a busy session, which no turn start answers) since
-/// `hour_since` and after the session's newest `claimed` or `delivered` row. Rows older than
-/// `hour_since` are not read, so `minute_since` and `gap_since` must not be before it.
+/// `hour_since`, and with `task`, its `sent` wakes since `gap_since` and its `failed` or
+/// `refused` ones since `hour_since`, or `held` ones since `gap_since` (a failure is retried
+/// after an hour, a hold after the gap, never given up on), and the `expired` task wakes with
+/// no detail (the bridge reported them sent; an undelivered one is marked `undelivered`)
+/// since `unanswered_since` and after the session's newest `claimed` or `delivered` row.
+/// Rows older than `hour_since` are not read, so `minute_since`, `gap_since` and
+/// `unanswered_since` must not be before it.
 #[derive(Debug, Clone)]
 pub struct WakeCapQuery {
     pub sessions: Vec<SessionId>,
@@ -69,6 +70,7 @@ pub struct WakeCapQuery {
     pub minute_since: OffsetDateTime,
     pub hour_since: OffsetDateTime,
     pub gap_since: OffsetDateTime,
+    pub unanswered_since: OffsetDateTime,
 }
 
 /// One session's counts from `Store::wake_caps` (zero when it has no such rows).
@@ -78,10 +80,12 @@ pub struct WakeCaps {
     pub last_hour: u32,
     /// `sent` wakes about the query's task since `gap_since`.
     pub task_recent: u32,
-    /// `failed`, `held` or `refused` wakes about the query's task since `hour_since`.
+    /// `failed` or `refused` wakes about the query's task since `hour_since`, and `held`
+    /// ones since `gap_since`.
     pub task_gave_up: u32,
-    /// `sent` wakes carrying a task, with no detail, since `hour_since` and after the
-    /// session's newest `claimed` or `delivered` row: wakes the session left unanswered.
+    /// `expired` task wakes with no detail since `unanswered_since` and after the session's
+    /// newest `claimed` or `delivered` row: wakes that reached the harness and that the
+    /// session left unanswered.
     pub unanswered: u32,
 }
 
