@@ -933,6 +933,13 @@ store_matrix!(
         env.reading(&me, "default", &[(300, 10.0), (10080, 10.0)])
             .await;
         env.turn(&me, TurnState::Idle).await;
+        // At a build cap of 1, the one open subagent fills it.
+        env.set(
+            SettingScope::Project(project_of(&me)),
+            "work.max_parallel_builds",
+            json!(1),
+        )
+        .await;
         env.store
             .record_delegation(&DelegationDispatch {
                 session: me.session.id,

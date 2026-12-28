@@ -237,10 +237,7 @@ async fn the_page_lists_every_key_with_its_source() {
     );
     // Keys not acted on yet say so in words; the wired ones do not.
     assert_eq!(
-        page.texts(&format!(
-            "{} .setting-later",
-            row("work.max_parallel_builds")
-        )),
+        page.texts(&format!("{} .setting-later", row("work.schedules"))),
         vec!["Stored now; takes effect in a later release."]
     );
     assert!(
@@ -266,6 +263,7 @@ async fn the_page_lists_every_key_with_its_source() {
         "work.require_plan_default",
         "work.wake_on_new_task",
         "work.stall_minutes",
+        "work.max_parallel_builds",
         "done.auto_ack_days",
         "needs_you.min_importance",
         "needs_you.conflict_after_hours",
@@ -295,9 +293,8 @@ async fn the_page_lists_every_key_with_its_source() {
         )),
         vec!["6 hours"]
     );
-    // `work.max_parallel_builds` and `work.schedules` are still later; the autonomy, handoff
-    // and auto-merge keys act now.
-    assert_eq!(page.texts(".setting-later").len(), 2);
+    // `work.schedules` is still later; the autonomy, handoff and auto-merge keys act now.
+    assert_eq!(page.texts(".setting-later").len(), 1);
 
     let tab = app.get(&format!("/ui/settings?scope={project}")).await;
     assert_eq!(tab.status, StatusCode::OK);

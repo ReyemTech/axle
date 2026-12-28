@@ -733,6 +733,7 @@ async fn expire_leaves_a_newer_reservation_alone() {
                 live_since: now - time::Duration::minutes(5),
                 idle_before: now,
                 new_job: false,
+                claim_cap: 1,
                 allow_unsanctioned: false,
             })
             .await

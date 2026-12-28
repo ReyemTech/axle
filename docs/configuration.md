@@ -83,6 +83,10 @@ on the Settings page to restore the built-in text. The Done column's auto-ack is
 `done.auto_ack_days` setting; the deprecated `AXL_DONE_AUTO_ACK_DAYS` only changes its built-in
 default.
 
+`work.max_parallel_builds` (default 3) is enforced: the wake router and autonomy's pick up
+and chain give a session new work only while it holds fewer live claims (and, for autonomy,
+fewer open subagents) than this. It also caps autonomy's busy sessions per machine.
+
 **Settings are cached for up to 30 seconds.** The server keeps the settings it read for 30
 seconds (and each machine's harness limit readings for 60). A change made through the server
 (the Settings page, an autonomy kill switch) clears its cache at once, so it applies on the

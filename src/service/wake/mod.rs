@@ -124,9 +124,6 @@ pub const CAUSED_BY_OWNER: &str = "caused by the owner";
 /// The wake-log detail of a router skip: the session left `UNANSWERED_WAKES` task wakes
 /// unanswered this hour.
 const UNANSWERED: &str = "unanswered";
-/// The wake-log detail of a router skip: the session's reservation was refused because it
-/// holds a live claim on another task.
-const LIVE_CLAIM: &str = "live_claim";
 /// The window the peer-wake budgets count over.
 const PEER_WINDOW: Duration = Duration::HOUR;
 /// The triggers the peer-wake budgets count: a peer's task post and its direct message.
@@ -389,8 +386,8 @@ impl WakeService {
         let wake_paused = self.store.server_settings().await?.wake_paused;
         let quiet = self.quiet_hours_hold(project, intent.trigger).await?;
         let autonomy_off = self.autonomy_off(project, intent.trigger).await?;
-        let session_has_open_delegation = self
-            .session_has_open_delegation(session, intent.trigger, now)
+        let session_at_subagent_cap = self
+            .session_at_subagent_cap(session, intent.trigger, now, 1)
             .await?;
         let session_cap_reason = match session {
             Some(session) => self.session_cap(session, intent.trigger, now).await?,
@@ -402,7 +399,7 @@ impl WakeService {
                 now,
                 wake_paused,
                 autonomy_off,
-                session_has_open_delegation,
+                session_at_subagent_cap,
                 quiet_until: None,
                 quiet,
                 session_cap_reached: session_cap_reason.is_some(),
@@ -429,11 +426,14 @@ impl WakeService {
         ) == crate::service::autonomy::Mode::Off)
     }
 
-    async fn session_has_open_delegation(
+    /// Whether `session` has at least `cap` open subagents, for an autonomy-origin wake (never
+    /// for another). A wake about work the session holds passes 1: any subagent holds it.
+    async fn session_at_subagent_cap(
         &self,
         session: Option<SessionId>,
         trigger: WakeTrigger,
         now: OffsetDateTime,
+        cap: usize,
     ) -> StoreResult<bool> {
         if decide::origin(trigger) != decide::Origin::Autonomy {
             return Ok(false);
@@ -446,7 +446,9 @@ impl WakeService {
             .open_delegations(now)
             .await?
             .iter()
-            .any(|delegation| delegation.session_id == session))
+            .filter(|delegation| delegation.session_id == session)
+            .count()
+            >= cap.max(1))
     }
 
     async fn log_dropped_intent(
@@ -1095,7 +1097,7 @@ impl WakeService {
                 now,
                 wake_paused,
                 autonomy_off,
-                session_has_open_delegation: false,
+                session_at_subagent_cap: false,
                 quiet_until: None,
                 quiet: quiet_hours,
                 session_cap_reached: false,
@@ -1208,15 +1210,25 @@ impl WakeService {
             let wake_paused = self.store.server_settings().await?.wake_paused;
             let decision_now = self.clock.now();
             let open_delegations = self.store.open_delegations(decision_now).await?;
+            let build_cap = effective.max_parallel_builds() as usize;
             Some((
                 decision_now,
                 wake_paused,
                 autonomy_off,
                 quiet,
                 open_delegations,
+                build_cap,
             ))
         } else {
             None
+        };
+        // The most live claims a session may hold and still be given this task.
+        let claim_cap = if candidates.is_empty() {
+            1
+        } else {
+            crate::service::settings::effective(&*self.store, Some(task.project_id))
+                .await?
+                .max_parallel_builds()
         };
         for (agent, session) in candidates {
             let c = caps.get(&session.id);
@@ -1235,20 +1247,23 @@ impl WakeService {
             }
             if autonomy_origin {
                 let cap_reason = cap_hold_of(c, true, trigger);
-                let (decision_now, wake_paused, autonomy_off, quiet, delegations) =
+                let (decision_now, wake_paused, autonomy_off, quiet, delegations, build_cap) =
                     candidate_policy
                         .as_ref()
                         .expect("autonomy candidate policy was captured");
-                let has_open_delegation = delegations
+                // A new job: the session may run up to `work.max_parallel_builds` subagents.
+                let at_subagent_cap = delegations
                     .iter()
-                    .any(|delegation| delegation.session_id == session.id);
+                    .filter(|delegation| delegation.session_id == session.id)
+                    .count()
+                    >= *build_cap;
                 let decision = decide::decide_intent(
                     intent.clone(),
                     decide::Snapshot {
                         now: *decision_now,
                         wake_paused: *wake_paused,
                         autonomy_off: *autonomy_off,
-                        session_has_open_delegation: has_open_delegation,
+                        session_at_subagent_cap: at_subagent_cap,
                         quiet_until: None,
                         quiet: *quiet,
                         session_cap_reached: cap_reason.is_some(),
@@ -1325,19 +1340,21 @@ impl WakeService {
             let reservation = Reservation {
                 idle_before,
                 allow_unsanctioned: opts.allow_unsanctioned,
+                claim_cap,
                 ..self.reservation(session.id, Some(task.id), now, true)
             };
             if !self.store.reserve_session(&reservation).await? {
-                // Only the live-claim refusal is logged; the rest are races (busy, reserved
+                // Only the claim-cap refusal is logged; the rest are races (busy, reserved
                 // or the task taken meanwhile) the next tick settles.
-                if self.holds_live_claim(&agent, session.id, task, now).await? {
+                let held = self.live_claims_held(&agent, session.id, task, now).await?;
+                if held >= claim_cap.max(1) as usize {
                     self.log(Attempt {
                         trigger,
                         task: Some(task.id),
                         session: Some(session.id),
                         from: requester,
                         outcome: WakeOutcome::Skipped,
-                        detail: Some(LIVE_CLAIM.into()),
+                        detail: Some(format!("live_claim_cap: {held}/{claim_cap}")),
                         at: now,
                     })
                     .await?;
@@ -2176,8 +2193,8 @@ impl WakeService {
                         now,
                         wake_paused: true,
                         autonomy_off: self.autonomy_off(project, row.trigger).await?,
-                        session_has_open_delegation: self
-                            .session_has_open_delegation(Some(session), row.trigger, now)
+                        session_at_subagent_cap: self
+                            .session_at_subagent_cap(Some(session), row.trigger, now, 1)
                             .await?,
                         quiet_until: None,
                         quiet: false,
@@ -2291,8 +2308,8 @@ impl WakeService {
                         autonomy_off: self
                             .autonomy_off(Some(task.project_id), row.trigger)
                             .await?,
-                        session_has_open_delegation: self
-                            .session_has_open_delegation(Some(session), row.trigger, now)
+                        session_at_subagent_cap: self
+                            .session_at_subagent_cap(Some(session), row.trigger, now, 1)
                             .await?,
                         quiet_until: None,
                         quiet,
@@ -2378,8 +2395,8 @@ impl WakeService {
                         now,
                         wake_paused: false,
                         autonomy_off: self.autonomy_off(home, row.trigger).await?,
-                        session_has_open_delegation: self
-                            .session_has_open_delegation(Some(session), row.trigger, now)
+                        session_at_subagent_cap: self
+                            .session_at_subagent_cap(Some(session), row.trigger, now, 1)
                             .await?,
                         quiet_until: None,
                         quiet,
@@ -4241,6 +4258,7 @@ impl WakeService {
             live_since: now - self.presence_stale,
             idle_before: now - IDLE_SETTLE,
             new_job,
+            claim_cap: 1,
             allow_unsanctioned: false,
         }
     }
@@ -4276,8 +4294,8 @@ impl WakeService {
                 now,
                 wake_paused: paused,
                 autonomy_off: false,
-                session_has_open_delegation: self
-                    .session_has_open_delegation(session, trigger, now)
+                session_at_subagent_cap: self
+                    .session_at_subagent_cap(session, trigger, now, 1)
                     .await?,
                 quiet_until: None,
                 quiet: false,
@@ -4343,8 +4361,8 @@ impl WakeService {
                 now,
                 wake_paused: false,
                 autonomy_off: false,
-                session_has_open_delegation: self
-                    .session_has_open_delegation(session, trigger, now)
+                session_at_subagent_cap: self
+                    .session_at_subagent_cap(session, trigger, now, 1)
                     .await?,
                 quiet_until: None,
                 quiet,
@@ -4375,15 +4393,16 @@ impl WakeService {
         Ok(true)
     }
 
-    /// Whether `session` holds a live `planning` or `claimed` lease other than on `task`'s
-    /// parent or the parent's parent: the lease `reserve_session` refuses a new job for.
-    async fn holds_live_claim(
+    /// How many live `planning` or `claimed` leases `session` holds other than on `task`'s
+    /// parent or the parent's parent: what `reserve_session` counts against a new job's
+    /// `claim_cap`.
+    async fn live_claims_held(
         &self,
         agent: &crate::domain::Agent,
         session: SessionId,
         task: &Task,
         now: OffsetDateTime,
-    ) -> StoreResult<bool> {
+    ) -> StoreResult<usize> {
         let held = self
             .store
             .list_tasks(&TaskFilter {
@@ -4402,13 +4421,13 @@ impl WakeService {
             .map(|t| t.id)
             .collect();
         if live.is_empty() {
-            return Ok(false);
+            return Ok(0);
         }
         let grandparent = match task.parent_id {
             Some(p) => self.store.get_task(p).await?.and_then(|p| p.parent_id),
             None => None,
         };
-        Ok(live.iter().any(|t| Some(*t) != grandparent))
+        Ok(live.iter().filter(|t| Some(**t) != grandparent).count())
     }
 
     /// The wake-cap counts of each of `sessions` (about `task`), in one read: see

@@ -1089,6 +1089,7 @@ store_matrix!(saved_waits_while_a_wake_is_reserved, |store: Arc<
                 live_since: now - Duration::seconds(90),
                 idle_before: now,
                 new_job: false,
+                claim_cap: 1,
                 allow_unsanctioned: false,
             })
             .await
@@ -2671,6 +2672,7 @@ store_matrix!(
                     live_since: now - Duration::seconds(90),
                     idle_before: now - Duration::seconds(5),
                     new_job: false,
+                    claim_cap: 1,
                     allow_unsanctioned: false,
                 })
                 .await

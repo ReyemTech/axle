@@ -50,6 +50,7 @@ pg_scope_matrix!(
                 live_since: T0 - Duration::hours(1),
                 idle_before: T0 + Duration::hours(1),
                 new_job: false,
+                claim_cap: 1,
                 allow_unsanctioned: true,
             })
             .await

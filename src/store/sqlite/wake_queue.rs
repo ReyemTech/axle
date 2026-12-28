@@ -279,8 +279,8 @@ impl SqliteStore {
                 AND turn_state = 'idle' AND turn_state_at <= ?6
                 AND last_heartbeat_at >= ?7
                 AND (wake_until IS NULL OR wake_until <= ?8)
-                AND (NOT ?9 OR NOT EXISTS (
-                        SELECT 1 FROM tasks t
+                AND (NOT ?9 OR ?16 > (
+                        SELECT COUNT(*) FROM tasks t
                          WHERE t.scope_id = ?1 AND t.owner_session_id = sessions.id
                            AND t.status IN ('planning', 'claimed')
                            AND t.lease_expires_at > ?8
@@ -327,6 +327,7 @@ impl SqliteStore {
         .bind(r.allow_unsanctioned)
         .bind(ts::enc(r.now))
         .bind(ts::enc(r.now))
+        .bind(i64::from(r.claim_cap.max(1)))
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;

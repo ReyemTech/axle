@@ -2307,6 +2307,9 @@ store_matrix!(
     |store: Arc<dyn Store>| async move {
         let env = Env::new(store);
         let creator = env.session_of(PA, "h").await;
+        // At a build cap of 1, the one unrelated claim fills it.
+        env.setting(PA, "work.max_parallel_builds", serde_json::json!(1))
+            .await;
         let (a, _) = step_under_held_parent(&env, &creator).await;
         let other = env.human_task(PA, "unrelated").await;
         assert!(matches!(
@@ -2463,6 +2466,9 @@ store_matrix!(
         env.setting(PA, "work.wake_on_new_task", serde_json::json!(false))
             .await;
         env.setting(PA, "work.autonomy", serde_json::json!("pickup"))
+            .await;
+        // At a build cap of 1, the one delegation fills it.
+        env.setting(PA, "work.max_parallel_builds", serde_json::json!(1))
             .await;
         let task = env.human_task(PA, "pick up after delegation opens").await;
 

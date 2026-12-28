@@ -203,10 +203,12 @@ pub struct SessionGate {
     /// Its spend gate: the subscription limits of its account, or the API budget.
     pub verdict: GateVerdict,
     /// Whether an autonomous wake may go to it at all (every autonomous wake checks this):
-    /// no subagent of it still open (a worker is never cut off; checked first, so the stop
-    /// can read it), its machine under `work.max_parallel_builds` busy sessions, then its
-    /// spend gate.
+    /// fewer than `work.max_parallel_builds` subagents of it still open, its machine under
+    /// `work.max_parallel_builds` busy sessions, then its spend gate.
     pub target: GateVerdict,
+    /// Its open subagents (delegations). The resume pass holds on any one: a worker is never
+    /// nudged over or cut off.
+    pub subagents: u32,
 }
 
 /// The most open tasks pick up reads per project and pass.
@@ -215,11 +217,11 @@ const OPEN_TASKS_READ: u32 = 1000;
 const OFFER_MAX: usize = 50;
 
 /// What the target check reads about machines: busy sessions per host, the project's
-/// limit, and the sessions with a subagent still open.
+/// limit, and each session's open subagents.
 struct HostLoad {
     busy: HashMap<String, u32>,
     limit: u32,
-    subagents: HashSet<SessionId>,
+    subagents: HashMap<SessionId, u32>,
 }
 
 /// A session's account: its own, the only one seen for its host and harness, none, or
@@ -519,13 +521,13 @@ impl AutonomyService {
 
     /// The pick up pass of `project` (spec "Pick up" and "Chain"): first, in chain mode, each
     /// session that finished a task of the project within [`rules::CHAIN_WINDOW`] and holds
-    /// nothing is handed the first offered task without waiting out the idle minutes; then
-    /// the remaining offered tasks, in the pick order ([`pick::order`]), go to idle sessions
-    /// holding nothing, each idle at least the idle minutes
-    /// ([`crate::service::wake::IDLE_SETTLE`] for an urgent task). Only sessions whose target
-    /// check passes are routed to, the one with the most subscription headroom first, and
-    /// never one with its own work waiting (a deferred wake about a task it holds: finish
-    /// before start). Returns how many were routed.
+    /// fewer than `work.max_parallel_builds` live claims is handed the first offered task
+    /// without waiting out the idle minutes; then the remaining offered tasks, in the pick
+    /// order ([`pick::order`]), go to idle sessions under that cap, each idle at least the
+    /// idle minutes ([`crate::service::wake::IDLE_SETTLE`] for an urgent task). Only sessions
+    /// whose target check passes are routed to, the one with the most subscription headroom
+    /// first, and never one with its own work waiting (a deferred wake about a task it holds:
+    /// finish before start). Returns how many were routed.
     async fn pickup_pass(
         &self,
         project: &crate::domain::Project,
@@ -587,17 +589,19 @@ impl AutonomyService {
                 .collect()
         };
         allow.retain(|c| idle.contains(&c.item));
-        // A session with an unfinished task it still holds must finish that work before
+        // A session holding `work.max_parallel_builds` unfinished tasks must finish one before
         // pick up or chain. Blocked and review tasks stop holding for this purpose, and a
         // claim whose lease elapsed no longer reserves its owner.
-        let held_sessions: HashSet<SessionId> = self
-            .resume_tasks(project.id)
-            .await?
-            .into_iter()
-            .filter(|task| task.lease_expires_at.is_some_and(|until| until > now))
-            .filter_map(|task| task.owner_session_id)
-            .collect();
-        allow.retain(|c| !held_sessions.contains(&c.item));
+        let mut held_sessions: HashMap<SessionId, u32> = HashMap::new();
+        for task in self.resume_tasks(project.id).await? {
+            if let Some(owner) = task
+                .owner_session_id
+                .filter(|_| task.lease_expires_at.is_some_and(|until| until > now))
+            {
+                *held_sessions.entry(owner).or_insert(0) += 1;
+            }
+        }
+        allow.retain(|c| held_sessions.get(&c.item).copied().unwrap_or(0) < limit);
         // The most headroom first; a session with no reading (API key, say) last.
         capacity::rank(&mut allow);
         let mut allow: Vec<SessionId> = allow.into_iter().map(|c| c.item).collect();
@@ -1024,6 +1028,10 @@ impl AutonomyService {
             match decision {
                 rules::ResumeAction::Wait => {}
                 rules::ResumeAction::Nudge(n) => {
+                    if gate.subagents > 0 {
+                        count_held(held, &Hold::SubagentWorking, 1);
+                        continue;
+                    }
                     if let GateVerdict::Hold(hold) = &gate.target {
                         count_held(held, hold, 1);
                         continue;
@@ -1099,7 +1107,7 @@ impl AutonomyService {
                     }
                     // A subagent still working is delegated work, not an unanswered nudge:
                     // never block a task (and drop its lease) under a running worker.
-                    if gate.target == GateVerdict::Hold(Hold::SubagentWorking) {
+                    if gate.subagents > 0 {
                         count_held(held, &Hold::SubagentWorking, 1);
                         continue;
                     }

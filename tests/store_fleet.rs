@@ -1262,6 +1262,7 @@ store_matrix!(autonomy_queue_skips_a_reserved_task, |store| async move {
                 live_since: now - Duration::hours(1),
                 idle_before: now + Duration::seconds(1),
                 new_job: true,
+                claim_cap: 1,
                 allow_unsanctioned: true,
             })
             .await
@@ -1309,6 +1310,7 @@ store_matrix!(
                     live_since: now - Duration::hours(1),
                     idle_before: now + Duration::seconds(1),
                     new_job: true,
+                    claim_cap: 1,
                     allow_unsanctioned: true,
                 })
                 .await

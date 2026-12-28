@@ -78,8 +78,9 @@ pub struct Snapshot {
     pub now: OffsetDateTime,
     pub wake_paused: bool,
     pub autonomy_off: bool,
-    /// An active delegation belongs to the target session.
-    pub session_has_open_delegation: bool,
+    /// The target session's open subagents reach the cap that applies: any one for a wake
+    /// about work it holds, `work.max_parallel_builds` for a new job (pick up, chain).
+    pub session_at_subagent_cap: bool,
     pub quiet_until: Option<OffsetDateTime>,
     pub quiet: bool,
     pub session_cap_reached: bool,
@@ -125,7 +126,7 @@ pub fn decide(intent: Intent, snapshot: Snapshot) -> Decision {
             reason: "quiet hours",
         };
     }
-    if intent.origin == Origin::Autonomy && snapshot.session_has_open_delegation {
+    if intent.origin == Origin::Autonomy && snapshot.session_at_subagent_cap {
         return Decision::Hold {
             until: None,
             reason: "subagent working",
@@ -168,7 +169,7 @@ mod tests {
             now: OffsetDateTime::UNIX_EPOCH,
             wake_paused: false,
             autonomy_off: false,
-            session_has_open_delegation: false,
+            session_at_subagent_cap: false,
             quiet_until: None,
             quiet: false,
             session_cap_reached: false,
@@ -379,7 +380,7 @@ mod tests {
     #[test]
     fn an_open_delegation_holds_autonomy_wakes() {
         let mut snapshot = snap();
-        snapshot.session_has_open_delegation = true;
+        snapshot.session_at_subagent_cap = true;
         assert_eq!(
             decide(
                 Intent {

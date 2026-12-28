@@ -23,8 +23,8 @@ use axle::service::tasks::{Caller, ClaimOutcome, Completion, NewTask, TaskServic
 use axle::service::wake::WakeService;
 use axle::settings::SettingScope;
 use axle::store::{
-    AccountKey, AttemptQuery, CapabilityProfile, LimitReport, LimitSource, LimitWindow, NewUsage,
-    Priced, Pricer, Store, TaskSize, UsageBatch, UsageCounts,
+    AccountKey, AttemptQuery, CapabilityProfile, DelegationDispatch, LimitReport, LimitSource,
+    LimitWindow, NewUsage, Priced, Pricer, Store, TaskSize, UsageBatch, UsageCounts,
 };
 use serde_json::{Value, json};
 use time::macros::datetime;
@@ -498,22 +498,57 @@ store_matrix!(pickup_ignores_blocked_and_review_tasks, |store: Arc<
     assert_eq!(env.reserved_task(&s).await, Some(next.id));
 });
 
+/// A worker holding one live claim whose build runs in a subagent (so it is not resumed),
+/// picked up under `work.max_parallel_builds` = `cap`.
+async fn pickup_with_a_live_claim(store: Arc<dyn Store>, cap: Option<u32>) -> (Env, Resolved) {
+    let env = Env::new(store);
+    let author = env.session("author").await;
+    env.open(&author, "next up").await;
+    env.to(T0);
+    let s = env.session("worker").await;
+    let held = env.open(&s, "held work").await;
+    assert!(matches!(
+        env.tasks.claim(&s, held.id).await.unwrap(),
+        ClaimOutcome::Claimed(_)
+    ));
+    env.store
+        .record_delegation(&DelegationDispatch {
+            session: s.session.id,
+            agent: s.agent.id,
+            project: s.agent.project_id,
+            call_id: Some("build"),
+            description: "build the held task",
+            brief: "build it",
+            model: None,
+            subagent_type: Some("general-purpose"),
+            isolation: None,
+            task_hints: &[],
+            launch: None,
+            now: env.clock.now(),
+        })
+        .await
+        .unwrap();
+    env.idle(&s, 20).await;
+    env.set(&s, "work.autonomy", json!("pickup")).await;
+    if let Some(cap) = cap {
+        env.set(&s, "work.max_parallel_builds", json!(cap)).await;
+    }
+    (env, s)
+}
+
+store_matrix!(pickup_waits_for_a_live_claim_at_the_cap, |store: Arc<
+    dyn Store,
+>| async move {
+    let (env, _) = pickup_with_a_live_claim(store, Some(1)).await;
+    assert_eq!(env.tick().await.routed, 0);
+});
+
 store_matrix!(
-    pickup_waits_for_a_live_claim,
+    pickup_with_a_live_claim_below_the_cap_routes,
     |store: Arc<dyn Store>| async move {
-        let env = Env::new(store);
-        let author = env.session("author").await;
-        env.open(&author, "next up").await;
-        env.to(T0);
-        let s = env.session("worker").await;
-        let held = env.open(&s, "held work").await;
-        assert!(matches!(
-            env.tasks.claim(&s, held.id).await.unwrap(),
-            ClaimOutcome::Claimed(_)
-        ));
-        env.idle(&s, 20).await;
-        env.set(&s, "work.autonomy", json!("pickup")).await;
-        assert_eq!(env.tick().await.routed, 0);
+        let (env, s) = pickup_with_a_live_claim(store, None).await;
+        assert_eq!(env.tick().await.routed, 1);
+        assert!(env.reserved_task(&s).await.is_some());
     }
 );
 
@@ -544,6 +579,7 @@ store_matrix!(pickup_waits_for_a_live_planning_task, |store: Arc<
     assert_eq!(claimed.status, TaskStatus::Planning);
     env.idle(&s, 20).await;
     env.set(&s, "work.autonomy", json!("pickup")).await;
+    env.set(&s, "work.max_parallel_builds", json!(1)).await;
     assert_eq!(env.tick().await.routed, 0);
 });
 
@@ -624,25 +660,44 @@ store_matrix!(chain_ignores_blocked_and_review_tasks, |store: Arc<
     assert_eq!(env.reserved_task(&s).await, Some(next.id));
 });
 
+/// A worker that just finished a task and holds one live claim, chained under
+/// `work.max_parallel_builds` = `cap`.
+async fn chain_with_a_live_claim(store: Arc<dyn Store>, cap: Option<u32>) -> (Env, Resolved, Task) {
+    let env = Env::new(store);
+    let author = env.session("author").await;
+    let next = env.open(&author, "next up").await;
+    env.to(T0);
+    let s = env.session("worker").await;
+    env.set(&s, "work.autonomy", json!("chain")).await;
+    if let Some(cap) = cap {
+        env.set(&s, "work.max_parallel_builds", json!(cap)).await;
+    }
+    finish(&env, &s).await;
+    let held = env.open(&s, "held work").await;
+    assert!(matches!(
+        env.tasks.claim(&s, held.id).await.unwrap(),
+        ClaimOutcome::Claimed(_)
+    ));
+    env.idle(&s, 0).await;
+    env.clock.advance(Duration::seconds(12));
+    env.beat(&s).await;
+    (env, s, next)
+}
+
+store_matrix!(chain_waits_for_a_live_claim_at_the_cap, |store: Arc<
+    dyn Store,
+>| async move {
+    let (env, _, _) = chain_with_a_live_claim(store, Some(1)).await;
+    assert_eq!(env.tick().await.routed, 0);
+});
+
 store_matrix!(
-    chain_waits_for_a_live_claim,
+    chain_with_a_live_claim_below_the_cap_routes,
     |store: Arc<dyn Store>| async move {
-        let env = Env::new(store);
-        let author = env.session("author").await;
-        env.open(&author, "next up").await;
-        env.to(T0);
-        let s = env.session("worker").await;
-        env.set(&s, "work.autonomy", json!("chain")).await;
-        finish(&env, &s).await;
-        let held = env.open(&s, "held work").await;
-        assert!(matches!(
-            env.tasks.claim(&s, held.id).await.unwrap(),
-            ClaimOutcome::Claimed(_)
-        ));
-        env.idle(&s, 0).await;
-        env.clock.advance(Duration::seconds(12));
-        env.beat(&s).await;
-        assert_eq!(env.tick().await.routed, 0);
+        let (env, s, next) = chain_with_a_live_claim(store, None).await;
+        assert_eq!(env.tick().await.routed, 1);
+        assert_eq!(env.reserved_task(&s).await, Some(next.id));
+        assert_eq!(env.routes(next.id, WakeTrigger::AutonomyChain).await, 1);
     }
 );
 
