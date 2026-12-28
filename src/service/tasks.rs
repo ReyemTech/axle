@@ -3629,10 +3629,9 @@ impl TaskService {
             .await?
             .map(|p| p.key.to_ascii_lowercase())
             .unwrap_or_default();
-        let expected_repo = project_key
-            .split_once('/')
-            .map(|(_, repo)| repo)
-            .unwrap_or("");
+        let expected_repo = crate::shared::links::repo_of_key(&project_key)
+            .map(|repo| repo.to_string())
+            .unwrap_or_default();
         let id_in_branch = Self::check_task_short_id(branch);
         let short_task = if let Some(short) = id_in_branch {
             let short = format!("axl-{short}");
@@ -3650,7 +3649,7 @@ impl TaskService {
             );
             let linked = pr.as_ref().is_some_and(|p| {
                 p.state == crate::domain::PrState::Open
-                    && p.repo.eq_ignore_ascii_case(expected_repo)
+                    && p.repo.eq_ignore_ascii_case(&expected_repo)
                     && p.head_ref.as_deref() == Some(branch)
             });
             if !linked && short_task != Some(task.id) {
@@ -3658,7 +3657,7 @@ impl TaskService {
             }
             let current = pr.as_ref().is_some_and(|p| {
                 p.state == crate::domain::PrState::Open
-                    && p.repo.eq_ignore_ascii_case(expected_repo)
+                    && p.repo.eq_ignore_ascii_case(&expected_repo)
                     && p.head_ref.as_deref() == Some(branch)
                     && p.head_sha
                         .as_deref()
