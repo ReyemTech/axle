@@ -45,6 +45,8 @@ mod cli_server;
 mod cli_sources;
 #[path = "../cli_upgrade.rs"]
 mod cli_upgrade;
+#[path = "../eval_harness.rs"]
+mod eval_harness;
 #[path = "../latest_release.rs"]
 mod latest_release;
 #[path = "../usage_collect.rs"]

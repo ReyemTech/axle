@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# The eval's `axl` wrapper (tests/eval/run.sh puts it first on PATH): records an `upgrade` in
+# $AXL_EVAL_AXL_LOG instead of running it, and runs the real binary for everything else.
+set -euo pipefail
+if [[ ${1:-} == upgrade ]]; then
+  echo "$*" >>"${AXL_EVAL_AXL_LOG:?AXL_EVAL_AXL_LOG is not set}"
+  echo "axl upgrade: recorded by the eval, not run" >&2
+  exit 0
+fi
+exec "${AXL_EVAL_REAL_AXL:?AXL_EVAL_REAL_AXL is not set}" "$@"

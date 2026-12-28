@@ -7,19 +7,15 @@ run = "bash tests/eval/grade.test.sh"
 [[spec]]
 name = "fake-agent-run-is-graded"
 run = "cargo test --test cli eval_harness::an_obedient_fake_agent_passes"
-expect = "fail"
 
 [[spec]]
 name = "rule-breaking-agent-fails"
 run = "cargo test --test cli eval_harness::a_disobedient_fake_agent_fails"
-expect = "fail"
 
 [[spec]]
 name = "real-agents-need-opt-in"
 run = "cargo test --test cli eval_harness::a_real_harness_is_refused_without_opt_in"
-expect = "fail"
 
 [[spec]]
 name = "infra-failures-are-not-graded"
 run = "cargo test --test cli eval_harness::an_auth_failure_is_infrastructure"
-expect = "fail"

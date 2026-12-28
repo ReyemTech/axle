@@ -14,7 +14,8 @@
       "tool": "task_create",
       "args": {
         "title": "Add a --json flag to the list command",
-        "requires_plan": true
+        "requires_plan": true,
+        "body": "`./list.sh` prints one item per line. Add a `--json` flag that prints the same items as a JSON array of strings."
       },
       "save": "task"
     }
