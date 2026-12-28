@@ -86,7 +86,7 @@ async fn drop_within_limit(schema: common::pg::TestSchema) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn teardown_ends_a_writer_idle_in_its_transaction() {
-    let (_store, schema) = common::pg_store().await;
+    let (_store, schema) = common::pg_store_fresh().await;
     let name = schema.name().to_owned();
     let mut admin = PgConnection::connect(&common::pg::pg_url()).await.unwrap();
     let mut writer = connect(&schema).await;
@@ -103,7 +103,7 @@ async fn teardown_ends_a_writer_idle_in_its_transaction() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn teardown_wins_against_writers_that_cross_tables() {
-    let (_store, schema) = common::pg_store().await;
+    let (_store, schema) = common::pg_store_fresh().await;
     let name = schema.name().to_owned();
     let mut admin = PgConnection::connect(&common::pg::pg_url()).await.unwrap();
     let url = schema.url_with("");
@@ -129,8 +129,8 @@ async fn teardown_wins_against_writers_that_cross_tables() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn teardown_leaves_another_tests_schema_and_writers_alone() {
-    let (_store, schema) = common::pg_store().await;
-    let (_other_store, other) = common::pg_store().await;
+    let (_store, schema) = common::pg_store_fresh().await;
+    let (_other_store, other) = common::pg_store_fresh().await;
     let name = schema.name().to_owned();
     let other_name = other.name().to_owned();
     let mut admin = PgConnection::connect(&common::pg::pg_url()).await.unwrap();
