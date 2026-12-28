@@ -87,7 +87,10 @@ impl GithubTaskSource {
         }
     }
 
-    async fn bindings(&self) -> Result<Vec<Binding>, TaskSourceError> {
+    /// The enabled bindings of this host, only those of `only` when given: the repository
+    /// filter runs before each binding's project read, so a webhook reads one project per
+    /// binding of its repository, not one per binding of the host.
+    async fn bindings(&self, only: Option<&RepoRef>) -> Result<Vec<Binding>, TaskSourceError> {
         let configs = self
             .store
             .list_task_source_configs(SOURCE, &self.host)
@@ -100,6 +103,9 @@ impl GithubTaskSource {
             let Some(repo) = RepoRef::parse(&raw.repo) else {
                 continue;
             };
+            if only.is_some_and(|only| *only != repo) {
+                continue;
+            }
             let trigger = if let Some(label) = config.trigger.strip_prefix("label:") {
                 let label = label.trim();
                 if label.is_empty() {
@@ -482,7 +488,7 @@ impl TaskSourceAdapter for GithubTaskSource {
     }
 
     async fn reconcile(&self) -> Result<usize, TaskSourceError> {
-        let bindings = self.bindings().await?;
+        let bindings = self.bindings(None).await?;
         // Every paginated listing completes before any issue detail reads or task imports.
         let mut candidates = Vec::new();
         for binding in &bindings {
@@ -514,10 +520,9 @@ impl TaskSourceAdapter for GithubTaskSource {
         if number <= 0 {
             return Ok(0);
         }
-        let bindings = self.bindings().await?;
+        let bindings = self.bindings(Some(&repo)).await?;
         let candidates: Vec<_> = bindings
             .into_iter()
-            .filter(|binding| binding.repo == repo)
             .filter(|binding| {
                 hint.binding_id
                     .as_deref()

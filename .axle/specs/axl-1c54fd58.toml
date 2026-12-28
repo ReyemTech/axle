@@ -3,14 +3,11 @@
 [[spec]]
 name = "in-flight-same-rows-on-both-backends"
 run = "cargo test --test store_ship store_delivery_github::in_flight_same_rows_on_both_backends"
-expect = "fail"
 
 [[spec]]
 name = "github-request-seconds-by-endpoint"
 run = "cargo test --test server metrics::github_request_seconds_by_endpoint"
-expect = "fail"
 
 [[spec]]
 name = "followed-pr-repo-tracked-without-heavy-query"
 run = "cargo test --test engine engine_hints::followed_pr_repo_is_tracked_without_project_repo"
-expect = "fail"

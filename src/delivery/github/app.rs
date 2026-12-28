@@ -529,6 +529,8 @@ pub struct AppClient {
     /// Where GitHub's OAuth endpoints live (`https://github.com` for the public API, the
     /// Enterprise host for `/api/v3`, the API URL itself otherwise, such as a test stub).
     oauth_url: String,
+    /// Times token mints into `axl_github_request_seconds{endpoint="app_token"}`, when set.
+    pub(crate) metrics: Option<std::sync::Arc<crate::metrics::Metrics>>,
 }
 
 #[derive(Deserialize)]
@@ -574,6 +576,7 @@ impl AppClient {
             http,
             oauth_url: oauth_url(&api_url),
             api_url: api_url.trim_end_matches('/').to_string(),
+            metrics: None,
         }
     }
 
@@ -1156,9 +1159,14 @@ impl AppClient {
         now: OffsetDateTime,
     ) -> Result<InstallationToken, CredentialError> {
         let path = format!("/app/installations/{installation_id}/access_tokens");
-        let (status, body, headers) = self
+        let started = std::time::Instant::now();
+        let sent = self
             .send_body("POST", &path, Auth::App(app, now), body)
-            .await?;
+            .await;
+        if let Some(m) = &self.metrics {
+            m.github_request_seconds("app_token", started.elapsed());
+        }
+        let (status, body, headers) = sent?;
         let named = || (installation_id, account.to_string());
         // A rate limit is no suspension: GitHub answers both with 403 (or 429).
         if matches!(status, 403 | 429) && (rate_limited(&headers) || secondary_limit(&body)) {

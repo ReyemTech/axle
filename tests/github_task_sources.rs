@@ -831,3 +831,64 @@ async fn any_trigger_reconcile_imports_the_pages_read_when_it_hits_the_cap() {
             .is_some()
     );
 }
+
+// A webhook reads the project of each binding of its own repository only: bindings of other
+// repositories are dropped before their project is read.
+#[tokio::test]
+async fn observe_reads_only_the_hinted_repositorys_binding_projects() {
+    let stub = GithubStub::start().await;
+    stub.get(
+        "/repos/acme/web/issues/9",
+        vec![StubResponse::ok(issue_with(9, "I_9", &["axle"], "closed"))],
+    );
+    let (store, _db) = common::sqlite_store().await;
+    for (key, repo) in [
+        ("github.com/acme/web", "acme/web"),
+        ("github.com/acme/api", "acme/api"),
+        ("github.com/acme/docs", "acme/docs"),
+    ] {
+        let project = store.upsert_project(key, key, T0).await.unwrap();
+        store
+            .set_task_source_config(&TaskSourceConfig {
+                project_id: project.id,
+                source: "github".into(),
+                host: "github.com".into(),
+                external_project_id: String::new(),
+                enabled: true,
+                trigger: "label:axle".into(),
+                config_json: json!({ "repo": repo }).to_string(),
+                updated_at: T0,
+                standing_job_id: None,
+            })
+            .await
+            .unwrap();
+    }
+    let counted = common::pausing_store::PausingStore::new(store.clone());
+    let clock = Arc::new(TestClock::new(T0));
+    let tasks = Arc::new(TaskService::new(
+        store.clone(),
+        clock.clone(),
+        time::Duration::minutes(15),
+        time::Duration::hours(2),
+        time::Duration::seconds(90),
+    ));
+    let imports = Arc::new(TaskSourceService::new(store.clone(), tasks));
+    let creds = Arc::new(PurposeTokens {
+        read: Some(SecretToken::new("ghp_read".into())),
+        merge: Some(SecretToken::new("ghp_merge".into())),
+    });
+    let client = Arc::new(GithubClient::new(
+        stub.url.clone(),
+        creds,
+        store.clone(),
+        clock.clone(),
+    ));
+    let adapter = GithubTaskSource::new(counted.clone(), client, imports, clock, "github.com");
+    assert_eq!(adapter.observe(hint(9, None, "acme/web")).await.unwrap(), 0);
+    assert_eq!(counted.calls("get_project"), 1);
+    assert_eq!(
+        adapter.observe(hint(9, None, "other/web")).await.unwrap(),
+        0
+    );
+    assert_eq!(counted.calls("get_project"), 1, "no binding of other/web");
+}

@@ -22,6 +22,7 @@ const HOST: &str = "github.com";
 
 struct Fx {
     store: Arc<dyn Store>,
+    state: AppState,
     _db: common::TempDb,
 }
 
@@ -57,7 +58,11 @@ async fn fx(repos: &[&str]) -> Fx {
             .await
             .unwrap();
     }
-    Fx { store, _db: db }
+    Fx {
+        store,
+        state,
+        _db: db,
+    }
 }
 
 fn web() -> ForgeRepo {
@@ -277,4 +282,63 @@ async fn queue_hint_stays_in_its_repository() {
         .await;
     assert_eq!(f.queued().await, vec![7]);
     assert!(f.store.engine_work(&api.key(1)).await.unwrap().is_none());
+}
+
+// A repository with a configured project is tracked without the followed-PR query (the
+// in-flight scan); one only a followed PR names falls back to it, and is tracked too.
+#[tokio::test]
+async fn followed_pr_repo_is_tracked_without_project_repo() {
+    use axle::delivery::engine::queue::repo_tracked;
+    use axle::service::tasks::{Caller, NewTask};
+
+    let f = fx(&["acme/web"]).await;
+    let counted = common::pausing_store::PausingStore::new(f.store.clone());
+    assert!(repo_tracked(&*counted, &web(), T0).await.unwrap());
+    assert_eq!(counted.calls("followed_pr_repos"), 0);
+
+    // acme/web is registered without stages here: a task of acme/api links a PR there.
+    let f = fx(&["acme/api"]).await;
+    f.store
+        .upsert_project("github.com/acme/web", "web", T0)
+        .await
+        .unwrap();
+    let api = f
+        .store
+        .get_project_by_key("github.com/acme/api")
+        .await
+        .unwrap()
+        .unwrap();
+    let task = f
+        .state
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: api.id,
+                title: "cross".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    f.state
+        .delivery
+        .link_pr(Caller::Human, task.id, "https://github.com/acme/web/pull/3")
+        .await
+        .unwrap();
+    let counted = common::pausing_store::PausingStore::new(f.store.clone());
+    assert!(repo_tracked(&*counted, &web(), T0).await.unwrap());
+    assert_eq!(counted.calls("followed_pr_repos"), 1);
+    let other = ForgeRepo {
+        path: "acme/other".into(),
+        ..web()
+    };
+    assert!(!repo_tracked(&*counted, &other, T0).await.unwrap());
+    // The hint path agrees: the followed repository gets its work.
+    assert!(
+        enqueue_hints(&*f.store, &web(), &[WebhookHint::Pr(3)], None, T0)
+            .await
+            .unwrap()
+            .tracked
+    );
 }

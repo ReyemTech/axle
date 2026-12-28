@@ -214,6 +214,13 @@ struct GithubLabels {
     result: GithubResult,
 }
 
+/// Labels of `axl_github_request_seconds`: which call sent the request, from a closed set
+/// named at each send site (`graphql`, `rest`, `merge_sync`, `app_token`, ...).
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct EndpointLabels {
+    endpoint: &'static str,
+}
+
 /// Labels of `axl_store_query_seconds`: the `Store` trait method's name.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct StoreLabels {
@@ -375,6 +382,7 @@ pub struct Metrics {
     job_restarts: Family<JobLabels, Counter>,
     github_requests: Family<GithubLabels, Counter>,
     github_rate_remaining: Family<Unlabelled, Gauge>,
+    github_request_seconds: Family<EndpointLabels, Histogram, fn() -> Histogram>,
     store_queries: Family<StoreLabels, Histogram, fn() -> Histogram>,
     http_requests: Family<HttpLabels, Histogram, fn() -> Histogram>,
     store_calls: Family<RouteLabels, Histogram, fn() -> Histogram>,
@@ -564,6 +572,15 @@ impl Metrics {
             "GitHub's x-ratelimit-remaining on the GitHub client's last response that carried it",
             github_rate_remaining.clone(),
         );
+        let github_request_seconds =
+            Family::<EndpointLabels, Histogram, fn() -> Histogram>::new_with_constructor(
+                http_request_histogram,
+            );
+        registry.register(
+            "github_request_seconds",
+            "Time each GitHub API request took until its response headers, by endpoint",
+            github_request_seconds.clone(),
+        );
         let store_queries =
             Family::<StoreLabels, Histogram, fn() -> Histogram>::new_with_constructor(
                 store_query_histogram,
@@ -677,6 +694,7 @@ impl Metrics {
             job_restarts,
             github_requests,
             github_rate_remaining,
+            github_request_seconds,
             store_queries,
             http_requests,
             store_calls,
@@ -964,6 +982,13 @@ impl Metrics {
         self.github_rate_remaining
             .get_or_create(&[])
             .set(i64::from(remaining));
+    }
+
+    /// Records one GitHub API request: `endpoint` names the send site, from a closed set.
+    pub fn github_request_seconds(&self, endpoint: &'static str, took: std::time::Duration) {
+        self.github_request_seconds
+            .get_or_create(&EndpointLabels { endpoint })
+            .observe(took.as_secs_f64());
     }
 
     /// Records one `Store` call: `method` is the trait method's name.

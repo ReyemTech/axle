@@ -78,16 +78,19 @@ impl Engine {
     /// `None` without a GitHub credential (`state.github`).
     pub fn from_state(state: &AppState) -> Option<Self> {
         let github = state.github.as_ref()?;
-        let forge = Arc::new(GithubForge::new(
-            state.config.github.api_url.clone(),
-            github.read.clone(),
-            state.clock.clone(),
-            GithubForgeOptions {
-                concurrency: ENGINE_CONCURRENCY,
-                // Until the first tick reads `delivery.github_budget_percent`.
-                budget_percent: Some(crate::settings::DEFAULT_GITHUB_BUDGET_PERCENT),
-            },
-        ));
+        let forge = Arc::new(
+            GithubForge::new(
+                state.config.github.api_url.clone(),
+                github.read.clone(),
+                state.clock.clone(),
+                GithubForgeOptions {
+                    concurrency: ENGINE_CONCURRENCY,
+                    // Until the first tick reads `delivery.github_budget_percent`.
+                    budget_percent: Some(crate::settings::DEFAULT_GITHUB_BUDGET_PERCENT),
+                },
+            )
+            .with_metrics(state.metrics.clone()),
+        );
         let host = forge.host().to_string();
         state
             .engine
@@ -99,12 +102,15 @@ impl Engine {
         );
         // Writes go with the merge-purpose credential (App or token, per repo), effects
         // through the delivery service.
-        let writer = Arc::new(crate::delivery::github::client::GithubClient::new(
-            state.config.github.api_url.clone(),
-            write.clone(),
-            state.store.clone(),
-            state.clock.clone(),
-        ));
+        let writer = Arc::new(
+            crate::delivery::github::client::GithubClient::new(
+                state.config.github.api_url.clone(),
+                write.clone(),
+                state.store.clone(),
+                state.clock.clone(),
+            )
+            .with_metrics(state.metrics.clone()),
+        );
         let task_source = crate::delivery::github::task_sources::GithubTaskSource::new(
             state.store.clone(),
             writer.clone(),
