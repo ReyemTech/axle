@@ -1,0 +1,21 @@
+# .axle/specs/axl-9d58d978.toml: structured human questions and visual staleness
+
+[[spec]]
+name = "human-question-state-is-revisioned"
+run = "cargo test --test store_tasks --test store_needs_you human_question"
+expect = "fail"
+
+[[spec]]
+name = "needs-you-answers-through-operator-api"
+run = "cargo test --test http_operator human_question"
+expect = "fail"
+
+[[spec]]
+name = "stale-and-snooze-state-stays-consistent"
+run = "cargo test --test ui human_question"
+expect = "fail"
+
+[[spec]]
+name = "operator-schema-includes-needs-actions"
+run = "cargo test --test http_operator openapi_lists_every_operator_route"
+expect = "fail"
