@@ -282,7 +282,7 @@ impl SqliteStore {
                 AND (NOT ?9 OR ?16 > (
                         SELECT COUNT(*) FROM tasks t
                          WHERE t.scope_id = ?1 AND t.owner_session_id = sessions.id
-                           AND t.status IN ('planning', 'claimed')
+                           AND t.status = 'claimed'
                            AND t.lease_expires_at > ?8
                            AND t.id NOT IN (
                                SELECT p.id FROM tasks c

@@ -22,7 +22,8 @@ impl PartialEq<Option<SessionId>> for TurnReportOutcome {
 /// One guarded reservation of a session for a wake (`Store::reserve_session`). It applies
 /// only while the session is wakeable, `idle` since at or before `idle_before`, heartbeating
 /// at or after `live_since` and unreserved at `now`; with `new_job` the session must also own
-/// fewer than `claim_cap` `planning` or `claimed` tasks with a live lease, not counting the
+/// fewer than `claim_cap` `claimed` tasks with a live lease (a plan being drafted, `planning`,
+/// does not count), not counting the
 /// task's parent or the parent's parent (a coordinator holding its parent is free for that
 /// parent's own steps).
 /// Blocked, review and lapsed claims do not hold it. It sets `wake_task_id = task`,
@@ -39,9 +40,9 @@ pub struct Reservation {
     pub idle_before: OffsetDateTime,
     /// A wake for work the session does not already hold.
     pub new_job: bool,
-    /// With `new_job`: the session is refused once it holds this many live claimed or
-    /// planning leases (`work.max_parallel_builds`; 1 is "no live claim at all"). Read as
-    /// at least 1.
+    /// With `new_job`: the session is refused once it holds this many live `claimed` leases
+    /// (`work.max_parallel_builds`; 1 is "no live claim at all"); `planning` ones do not
+    /// count. Read as at least 1.
     pub claim_cap: u32,
     /// With `new_job`: the task may be unsanctioned (autonomy's pick up and chain); the rest
     /// of the routable rule (open or a lapsed claim, no other live reservation, no

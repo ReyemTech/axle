@@ -823,76 +823,111 @@ store_matrix!(
     }
 );
 
+store_matrix!(new_job_reservation_blocks_only_live_claims, |store: Arc<
+    dyn Store,
+>| async move {
+    let s = session(&store).await;
+    let project = s.project.as_ref().unwrap().id;
+    idle(&store, s.session.id, T0 - Duration::minutes(1), T0).await;
+
+    for status in [TaskStatus::Blocked, TaskStatus::Review] {
+        let held = insert(&store, project, "held without lease", true).await;
+        claim(&store, &s, held.id, T0 - Duration::minutes(1)).await;
+        transition_held(&store, &s, held.id, status, T0).await;
+        let offered = insert(&store, project, "offer", true).await;
+        assert!(
+            store
+                .reserve_session(&reservation(s.session.id, Some(offered.id), T0))
+                .await
+                .unwrap(),
+            "{status:?} task with no lease must not block a new job"
+        );
+        assert!(
+            store
+                .clear_session_reservation(s.session.id, Some(offered.id))
+                .await
+                .unwrap()
+        );
+    }
+
+    // A plan being drafted is not a build: its live lease does not block a new job.
+    let planning = insert(&store, project, "plan with live lease", true).await;
+    claim(&store, &s, planning.id, T0 - Duration::minutes(1)).await;
+    make_planning(&store, &s, planning.id, T0).await;
+    let offered = insert(&store, project, "offer beside a plan", true).await;
+    assert!(
+        store
+            .reserve_session(&reservation(s.session.id, Some(offered.id), T0))
+            .await
+            .unwrap(),
+        "a live planning task must not block a new job"
+    );
+    assert!(
+        store
+            .clear_session_reservation(s.session.id, Some(offered.id))
+            .await
+            .unwrap()
+    );
+
+    let held = insert(&store, project, "held with live lease", true).await;
+    claim(&store, &s, held.id, T0 - Duration::minutes(1)).await;
+    let offered = insert(&store, project, "offer blocked by live lease", true).await;
+    assert!(
+        !store
+            .reserve_session(&reservation(s.session.id, Some(offered.id), T0))
+            .await
+            .unwrap(),
+        "a live claimed task must block a new job"
+    );
+
+    let expired_session = session_on(&store, "expired-owner").await;
+    idle(
+        &store,
+        expired_session.session.id,
+        T0 - Duration::minutes(1),
+        T0,
+    )
+    .await;
+    let expired = insert(&store, project, "held with expired lease", true).await;
+    claim(
+        &store,
+        &expired_session,
+        expired.id,
+        T0 - Duration::minutes(16),
+    )
+    .await;
+    let offered = insert(&store, project, "offer after lease lapse", true).await;
+    assert!(
+        store
+            .reserve_session(&reservation(
+                expired_session.session.id,
+                Some(offered.id),
+                T0
+            ))
+            .await
+            .unwrap(),
+        "an expired claimed lease must not block a new job"
+    );
+});
+
+// Three plans being drafted leave a session free for a new job even at a claim cap of 1.
 store_matrix!(
-    new_job_reservation_blocks_only_live_claims_and_plans,
+    a_live_planning_lease_does_not_count_toward_the_claim_cap,
     |store: Arc<dyn Store>| async move {
         let s = session(&store).await;
         let project = s.project.as_ref().unwrap().id;
         idle(&store, s.session.id, T0 - Duration::minutes(1), T0).await;
-
-        for status in [TaskStatus::Blocked, TaskStatus::Review] {
-            let held = insert(&store, project, "held without lease", true).await;
-            claim(&store, &s, held.id, T0 - Duration::minutes(1)).await;
-            transition_held(&store, &s, held.id, status, T0).await;
-            let offered = insert(&store, project, "offer", true).await;
-            assert!(
-                store
-                    .reserve_session(&reservation(s.session.id, Some(offered.id), T0))
-                    .await
-                    .unwrap(),
-                "{status:?} task with no lease must not block a new job"
-            );
-            assert!(
-                store
-                    .clear_session_reservation(s.session.id, Some(offered.id))
-                    .await
-                    .unwrap()
-            );
+        for title in ["plan 1", "plan 2", "plan 3"] {
+            let t = insert(&store, project, title, true).await;
+            claim(&store, &s, t.id, T0 - Duration::minutes(1)).await;
+            make_planning(&store, &s, t.id, T0).await;
         }
-
-        for status in [TaskStatus::Claimed, TaskStatus::Planning] {
-            let held = insert(&store, project, "held with live lease", true).await;
-            claim(&store, &s, held.id, T0 - Duration::minutes(1)).await;
-            if status == TaskStatus::Planning {
-                make_planning(&store, &s, held.id, T0).await;
-            }
-            let offered = insert(&store, project, "offer blocked by live lease", true).await;
-            assert!(
-                !store
-                    .reserve_session(&reservation(s.session.id, Some(offered.id), T0))
-                    .await
-                    .unwrap(),
-                "live {status:?} task must block a new job"
-            );
-        }
-
-        let expired_session = session_on(&store, "expired-owner").await;
-        idle(
-            &store,
-            expired_session.session.id,
-            T0 - Duration::minutes(1),
-            T0,
-        )
-        .await;
-        let expired = insert(&store, project, "held with expired lease", true).await;
-        claim(
-            &store,
-            &expired_session,
-            expired.id,
-            T0 - Duration::minutes(16),
-        )
-        .await;
-        let offered = insert(&store, project, "offer after lease lapse", true).await;
+        let offered = insert(&store, project, "offer", true).await;
         assert!(
             store
-                .reserve_session(&reservation(
-                    expired_session.session.id,
-                    Some(offered.id),
-                    T0
-                ))
+                .reserve_session(&reservation(s.session.id, Some(offered.id), T0))
                 .await
-                .unwrap(),
-            "an expired claimed lease must not block a new job"
+                .unwrap()
         );
     }
 );

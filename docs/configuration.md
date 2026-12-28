@@ -84,8 +84,8 @@ on the Settings page to restore the built-in text. The Done column's auto-ack is
 default.
 
 `work.max_parallel_builds` (default 3) is enforced: the wake router and autonomy's pick up
-and chain give a session new work only while it holds fewer live claims (and, for autonomy,
-fewer open subagents) than this. It also caps autonomy's busy sessions per machine.
+and chain give a session new work only while it holds fewer live `claimed` leases (and, for autonomy,
+fewer open subagents) than this; a plan being drafted (`planning`) does not count. It also caps autonomy's busy sessions per machine.
 
 **Settings are cached for up to 30 seconds.** The server keeps the settings it read for 30
 seconds (and each machine's harness limit readings for 60). A change made through the server

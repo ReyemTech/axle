@@ -252,7 +252,7 @@ impl PostgresStore {
                 AND (NOT $7 OR $8 > (
                         SELECT COUNT(*) FROM tasks t
                          WHERE t.owner_session_id = sessions.id
-                           AND t.status IN ('planning', 'claimed')
+                           AND t.status = 'claimed'
                            AND t.lease_expires_at > $3
                            AND t.id NOT IN (
                                SELECT p.id FROM tasks c JOIN tasks p ON p.id = c.parent_id

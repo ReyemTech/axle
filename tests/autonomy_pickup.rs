@@ -552,12 +552,16 @@ store_matrix!(
     }
 );
 
-store_matrix!(pickup_waits_for_a_live_planning_task, |store: Arc<
+// A plan being drafted is not a build: it does not count toward `work.max_parallel_builds`.
+// The offered task is urgent and the worker idle only a minute, so resume (which waits out
+// the idle minutes) does not nudge the plan first and reserve the session.
+store_matrix!(pickup_ignores_a_live_planning_claim, |store: Arc<
     dyn Store,
 >| async move {
     let env = Env::new(store);
     let author = env.session("author").await;
-    env.open(&author, "next up").await;
+    env.to(T0 - Duration::minutes(3));
+    let hot = urgent(&env, &author, "next up").await;
     env.to(T0);
     let s = env.session("worker").await;
     let held = env
@@ -577,10 +581,12 @@ store_matrix!(pickup_waits_for_a_live_planning_task, |store: Arc<
         panic!("claim");
     };
     assert_eq!(claimed.status, TaskStatus::Planning);
-    env.idle(&s, 20).await;
+    env.idle(&s, 1).await;
     env.set(&s, "work.autonomy", json!("pickup")).await;
     env.set(&s, "work.max_parallel_builds", json!(1)).await;
-    assert_eq!(env.tick().await.routed, 0);
+    let report = env.tick().await;
+    assert_eq!((report.nudged, report.routed), (0, 1));
+    assert_eq!(env.reserved_task(&s).await, Some(hot.id));
 });
 
 // ---------------------------------------------------------------- chain

@@ -589,13 +589,14 @@ impl AutonomyService {
                 .collect()
         };
         allow.retain(|c| idle.contains(&c.item));
-        // A session holding `work.max_parallel_builds` unfinished tasks must finish one before
-        // pick up or chain. Blocked and review tasks stop holding for this purpose, and a
-        // claim whose lease elapsed no longer reserves its owner.
+        // A session holding `work.max_parallel_builds` live claims must finish one before
+        // pick up or chain. A plan being drafted (`planning`), blocked and review tasks do not
+        // hold for this purpose, and a claim whose lease elapsed no longer reserves its owner.
         let mut held_sessions: HashMap<SessionId, u32> = HashMap::new();
         for task in self.resume_tasks(project.id).await? {
             if let Some(owner) = task
                 .owner_session_id
+                .filter(|_| task.status == TaskStatus::Claimed)
                 .filter(|_| task.lease_expires_at.is_some_and(|until| until > now))
             {
                 *held_sessions.entry(owner).or_insert(0) += 1;
