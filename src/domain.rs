@@ -537,6 +537,8 @@ pub enum WakeTrigger {
     HandoffCompose,
     /// Axle starts a fresh session from the handoff it was given at SessionStart.
     HandoffContinue,
+    /// The subscription reset arrived for a session stopped by a usage limit.
+    LimitResetContinue,
     /// An open, claimable task was created in a project the session's agent works in.
     NewTask,
     /// The human's new (not a reply) direct message to the agent or one of its sessions.
@@ -553,7 +555,7 @@ pub enum WakeTrigger {
 
 impl WakeTrigger {
     /// Every trigger (a match in `every_trigger_is_listed` keeps it complete).
-    pub const ALL: [WakeTrigger; 25] = [
+    pub const ALL: [WakeTrigger; 26] = [
         WakeTrigger::HumanPost,
         WakeTrigger::HumanReply,
         WakeTrigger::HumanDecision,
@@ -579,6 +581,7 @@ impl WakeTrigger {
         WakeTrigger::PeerMessage,
         WakeTrigger::DependencyReady,
         WakeTrigger::Dequeued,
+        WakeTrigger::LimitResetContinue,
     ];
 }
 
@@ -603,6 +606,7 @@ text_enum!(WakeTrigger {
     AutonomyChain => "autonomy_chain",
     HandoffCompose => "handoff_compose",
     HandoffContinue => "handoff_continue",
+    LimitResetContinue => "limit_reset_continue",
     NewTask => "new_task",
     DirectMessage => "direct_message",
     PeerMessage => "peer_message",
@@ -2828,8 +2832,9 @@ mod handoff_tests {
                 WakeTrigger::PeerMessage => {}
                 WakeTrigger::DependencyReady => {}
                 WakeTrigger::Dequeued => {}
+                WakeTrigger::LimitResetContinue => {}
             }
         }
-        assert_eq!(WakeTrigger::ALL.len(), 25);
+        assert_eq!(WakeTrigger::ALL.len(), 26);
     }
 }

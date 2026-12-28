@@ -990,6 +990,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/tasks/{id}/children", get(views::children))
         .route("/ui/tasks/{id}/timeline", get(timeline::timeline))
         .route("/ui/tasks/{id}/post", post(actions::post_to_thread))
+        .route(
+            "/ui/tasks/{id}/limit-continue/cancel",
+            post(actions::cancel_limit_continue),
+        )
         .route("/ui/tasks/{id}/force-release", post(actions::force_release))
         .route(
             "/ui/stalls/{kind}/{id}/redispatch",

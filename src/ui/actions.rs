@@ -2090,6 +2090,38 @@ pub async fn cancel_handoff(
     })
 }
 
+#[derive(Deserialize)]
+pub struct CancelLimitContinueForm {
+    wait_id: String,
+}
+
+/// Cancels the reset continuation shown on the task held by its session.
+pub async fn cancel_limit_continue(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Form(form): Form<CancelLimitContinueForm>,
+) -> UiResult<Response> {
+    let id: TaskId = id.parse().map_err(|_| UiError::NotFound("No such task."))?;
+    let task = state
+        .store
+        .get_task(id)
+        .await?
+        .ok_or(UiError::NotFound("No such task."))?;
+    let session = task
+        .owner_session_id
+        .ok_or(UiError::Conflict("This task has no owning session.".into()))?;
+    if !state
+        .store
+        .cancel_limit_continue(session, &form.wait_id, state.clock.now())
+        .await?
+    {
+        return Err(UiError::Conflict(
+            "That continuation has already ended.".into(),
+        ));
+    }
+    Ok(see_other(&format!("/ui/tasks/{id}")))
+}
+
 /// A task or handoff page the form came from (`/ui/tasks/<id>`, `/ui/handoffs/<id>`), to go
 /// back to; anything else is not a page these actions return to.
 fn handoff_page_back(back: &str) -> Option<&str> {

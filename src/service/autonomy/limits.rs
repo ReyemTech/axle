@@ -28,6 +28,35 @@ pub fn classify(minutes: i64) -> WindowKind {
     }
 }
 
+/// Whether a recorded hard stop still applies to `model`. General windows apply to every
+/// model; a model-weekly stop applies only to its named family. Unknown model names do not
+/// accidentally inherit another model's weekly stop.
+pub fn stop_applies_to_model(
+    stop: &crate::shared::account_limits::LimitStop,
+    model: Option<&str>,
+) -> bool {
+    use crate::shared::account_limits::{LimitKind, ModelFamily};
+    if stop.kind != LimitKind::ModelWeekly {
+        return true;
+    }
+    let Some(stopped_family) = stop.model else {
+        return false;
+    };
+    let Some(model) = model.map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    let selected_family = if model.contains("opus") {
+        Some(ModelFamily::Opus)
+    } else if model.contains("sonnet") {
+        Some(ModelFamily::Sonnet)
+    } else if model.contains("haiku") {
+        Some(ModelFamily::Haiku)
+    } else {
+        None
+    };
+    selected_family == Some(stopped_family)
+}
+
 /// Whether `l` can be trusted at `now`: observed at most [`LIMIT_FRESH`] ago and, when the
 /// harness gave a reset time, before it (the window has rolled after it, and the old number
 /// says nothing about the new one).
@@ -385,6 +414,28 @@ mod tests {
         // Codex's `primary` of 10080 minutes is the weekly window, whatever its position.
         let primary = row(10080, 34.0, 0, Some(24));
         assert_eq!(classify(primary.window.minutes), WindowKind::Weekly);
+    }
+
+    #[test]
+    fn model_weekly_stop_only_holds_its_model_family() {
+        use crate::shared::account_limits::{LimitKind, LimitStop, ModelFamily};
+        let stop = LimitStop {
+            kind: LimitKind::ModelWeekly,
+            model: Some(ModelFamily::Opus),
+            resets_at: Some(NOW + Duration::hours(1)),
+        };
+        assert!(stop_applies_to_model(&stop, Some("claude-opus-4-1")));
+        assert!(!stop_applies_to_model(&stop, Some("claude-sonnet-4-5")));
+        assert!(!stop_applies_to_model(&stop, Some("unknown-model")));
+        let account_stop = LimitStop {
+            kind: LimitKind::Weekly,
+            model: None,
+            resets_at: None,
+        };
+        assert!(stop_applies_to_model(
+            &account_stop,
+            Some("claude-sonnet-4-5")
+        ));
     }
 
     #[test]

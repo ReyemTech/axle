@@ -29,6 +29,18 @@ pub enum UsageError {
 
 const REPRICE_PAGE: u32 = 500;
 
+fn limit_chain_id(
+    session: crate::domain::SessionId,
+    kind: crate::store::LimitKind,
+    model: Option<crate::store::ModelFamily>,
+) -> String {
+    use sha2::Digest;
+    let mut hash = sha2::Sha256::new();
+    hash.update(session.to_string().as_bytes());
+    hash.update(format!("{kind:?}:{model:?}").as_bytes());
+    hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// What `UsageService::reprice` did: records rewritten, and how many of those still have
 /// no price.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -150,7 +162,43 @@ impl UsageService {
             received_at: now,
             windows: valid.windows,
         };
-        Ok(self.store.record_account_limits(&report).await?)
+        let written = if report.windows.is_empty() {
+            0
+        } else {
+            self.store.record_account_limits(&report).await?
+        };
+        if let Some(stop) = valid.stop {
+            let chain_id = limit_chain_id(r.session.id, stop.kind, stop.model);
+            let chain = self
+                .store
+                .limit_waits_for_session(r.session.id)
+                .await?
+                .into_iter()
+                .filter(|wait| wait.chain_id == chain_id)
+                .map(|wait| wait.chain_count)
+                .max()
+                .unwrap_or(0);
+            let fresh = now - valid.observed_at <= time::Duration::hours(24);
+            let chain_count = chain.saturating_add(1).min(5);
+            let cooldown_until = stop.resets_at.unwrap_or(now + time::Duration::hours(5));
+            let continue_at = (fresh && chain < 5).then_some(cooldown_until);
+            let id =
+                crate::store::stop_id(r.session.id, &chain_id, stop.resets_at, valid.observed_at);
+            self.store
+                .record_limit_stop(&crate::store::LimitStopReport {
+                    id,
+                    chain_id,
+                    key: report.key,
+                    session: r.session.id,
+                    stop,
+                    observed_at: valid.observed_at,
+                    cooldown_until,
+                    continue_at,
+                    chain_count,
+                })
+                .await?;
+        }
+        Ok(written)
     }
 
     /// Prices stored records again with the current table, in pages of 500 by id: those

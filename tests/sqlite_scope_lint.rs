@@ -354,7 +354,13 @@ fn chain_binds(src: &str, lits: &[Lit], call_end: usize) -> (usize, Option<Strin
     (n, first)
 }
 
-const SCOPE_ARGS: [&str; 4] = ["in_scope", "self.db.scope()", "db.scope()", "self.1"];
+const SCOPE_ARGS: [&str; 5] = [
+    "in_scope",
+    "self.db.scope()",
+    "db.scope()",
+    "self.1",
+    "scope",
+];
 
 #[test]
 fn sqlite_sql_mentions_scope_id() {

@@ -402,6 +402,8 @@ impl PostgresStore {
                              WHERE receiver_id IS NOT NULL
                                AND (receiver_until IS NULL OR receiver_until <= $1))
                  OR EXISTS (SELECT 1 FROM sessions WHERE wake_until <= $1)
+                 OR EXISTS (SELECT 1 FROM limit_continuations c JOIN limit_stops s ON s.id = c.stop_id
+                             WHERE c.due_at <= $1 AND c.cancelled_at IS NULL AND c.sent_at IS NULL)
                  OR EXISTS (SELECT 1 FROM pending_wakes p
                              WHERE NOT EXISTS (SELECT 1 FROM effects_queue q
                                                 WHERE q.scope_id=p.scope_id AND q.id=p.effect_id

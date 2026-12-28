@@ -279,7 +279,7 @@ async fn catalogue_rls_forced() {
             let want_check = "(scope_id = axl_current_scope())";
             assert_eq!(check.as_deref(), Some(want_check), "{table}: WITH CHECK");
         }
-        assert_eq!(scoped, 108);
+        assert_eq!(scoped, 110);
         admin.close().await;
     })
     .await;
@@ -709,15 +709,17 @@ async fn archive_import_never_lowers_sequences() {
 
 /// The foreign keys to a scoped table: every one is composite (see
 /// `catalogue_fks_are_composite`). A literal, so a new one is a conscious change.
-const COMPOSITE_FKS: usize = 119;
+const COMPOSITE_FKS: usize = 122;
 
 /// The foreign keys that stay single-column: their parent is server-level.
-const SINGLE_COLUMN_FKS: [&str; 15] = [
+const SINGLE_COLUMN_FKS: [&str; 17] = [
     "enrollments_token_id_fkey",
     "fleet_nodes_token_id_fkey",
     "fleet_runs_run_token_id_fkey",
     "host_aliases_token_id_fkey",
     "host_releases_token_id_fkey",
+    "limit_continuations_scope_id_fkey",
+    "limit_stops_scope_id_fkey",
     "messages_token_id_fkey",
     "sessions_token_id_fkey",
     "task_events_token_id_fkey",

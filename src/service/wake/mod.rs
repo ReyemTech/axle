@@ -566,9 +566,12 @@ impl WakeService {
                     }
                     decide::Decision::Hold { reason, .. } => {
                         if let Some(task) = task.filter(|task| intent.task == Some(task.id)) {
-                            if intent.trigger == WakeTrigger::HandoffContinue {
-                                // The handoff ticker retries continue prompts until one is
-                                // sent or explicitly skipped, so holds leave no log row.
+                            if matches!(
+                                intent.trigger,
+                                WakeTrigger::HandoffContinue | WakeTrigger::LimitResetContinue
+                            ) {
+                                // Durable continuation rows retry held prompts, so they do
+                                // not also create generic pending wakes or retained logs.
                             } else if matches!(
                                 intent.trigger,
                                 WakeTrigger::AutonomyResume
@@ -588,8 +591,11 @@ impl WakeService {
                                 )
                                 .await?;
                             }
-                        } else if intent.trigger == WakeTrigger::HandoffContinue {
-                            // Leave retryable continue prompts out of retained wake history.
+                        } else if matches!(
+                            intent.trigger,
+                            WakeTrigger::HandoffContinue | WakeTrigger::LimitResetContinue
+                        ) {
+                            // Durable continuation rows retry; keep identity on that row.
                         } else if matches!(
                             intent.trigger,
                             WakeTrigger::Restack | WakeTrigger::HandoffCompose
@@ -655,8 +661,14 @@ impl WakeService {
                         None => None,
                     }
                 } else {
-                    self.wake_session_locked(session, intent.trigger, requester, now)
-                        .await?
+                    self.wake_session_locked(
+                        session,
+                        intent.trigger,
+                        requester,
+                        now,
+                        intent.stable_id.as_deref(),
+                    )
+                    .await?
                 };
                 Ok(SubmitOutcome::Session(sent))
             }
@@ -746,7 +758,13 @@ impl WakeService {
                         decide::Decision::Send => {}
                     }
                     if self
-                        .wake_session_locked(session, intent.trigger, requester, self.clock.now())
+                        .wake_session_locked(
+                            session,
+                            intent.trigger,
+                            requester,
+                            self.clock.now(),
+                            intent.stable_id.as_deref(),
+                        )
                         .await?
                         .is_some()
                     {
@@ -838,8 +856,14 @@ impl WakeService {
                     )
                     .await
                 } else {
-                    self.wake_session_locked(session, intent.trigger, from, now)
-                        .await
+                    self.wake_session_locked(
+                        session,
+                        intent.trigger,
+                        from,
+                        now,
+                        intent.stable_id.as_deref(),
+                    )
+                    .await
                 }
             }
             decide::Target::Agent(agent) => {
@@ -3933,6 +3957,7 @@ impl WakeService {
             // Nothing lapsed, deferred or queued: every step below would find nothing.
             return Ok(());
         }
+        let due_limit_continues = self.store.due_limit_continues(now, 100).await?;
         // Watchers that died without releasing: their `monitor` channel stops counting.
         self.store.expire_receivers(now).await?;
         // Turns whose end was lost count as idle again, so what waits on them goes out.
@@ -3940,6 +3965,22 @@ impl WakeService {
         for (session, task) in self.store.expire_reservations(now).await? {
             self.follow_up(session, task, WakeOutcome::Expired, None, now)
                 .await?;
+        }
+        for wait in due_limit_continues {
+            if !self.store.claim_limit_continue(&wait.id, now).await? {
+                continue;
+            }
+            if self
+                .wake_session_stable(
+                    wait.session,
+                    WakeTrigger::LimitResetContinue,
+                    Some(wait.id.clone()),
+                )
+                .await?
+                .is_some()
+            {
+                self.store.mark_limit_continue_sent(&wait.id, now).await?;
+            }
         }
         self.fire_all_pending().await?;
         self.place_queued().await?;
@@ -4628,6 +4669,18 @@ impl WakeService {
         trigger: WakeTrigger,
         owns_task: bool,
     ) {
+        self.request_wake_stable(session, task, trigger, owns_task, None)
+            .await;
+    }
+
+    async fn request_wake_stable(
+        &self,
+        session: SessionId,
+        task: Option<&Task>,
+        trigger: WakeTrigger,
+        owns_task: bool,
+        stable_id: Option<&str>,
+    ) {
         if self.events.is_none() {
             return;
         }
@@ -4648,13 +4701,17 @@ impl WakeService {
         if let Some(t) = task.filter(|_| owns_task) {
             text.push_str(&self.pusher_lines(t).await);
         }
+        let id = match stable_id {
+            Some(id) => Some(id.to_string()),
+            None => self.wake_id(session, trigger).await,
+        };
         self.emit(wake_event(
             session,
             task.map(|t| t.id),
             trigger,
             text,
             steer_ok(trigger, owns_task),
-            self.wake_id(session, trigger).await,
+            id,
             match task {
                 Some(t) => self.planning_model(session, t).await,
                 None => None,
@@ -4963,6 +5020,9 @@ fn reason(trigger: WakeTrigger) -> &'static str {
             "Axle needs a session handoff from you before this session is reset"
         }
         WakeTrigger::HandoffContinue => "you are continuing from a session handoff",
+        WakeTrigger::LimitResetContinue => {
+            "continue where you left off; retry with the same models, including for subagents"
+        }
         WakeTrigger::NewTask => "a new task was created in a project you work in",
         WakeTrigger::DirectMessage => {
             "the human sent you a message in Axle; call fetch_inbox and answer with send_message \
@@ -5023,7 +5083,9 @@ pub fn steer_ok(trigger: WakeTrigger, owns_task: bool) -> bool {
         | WakeTrigger::DependencyReady => false,
         // Session handoff: a compose request mid-turn would cut into running work, and a
         // continue prompt only goes to a fresh session.
-        WakeTrigger::HandoffCompose | WakeTrigger::HandoffContinue => false,
+        WakeTrigger::HandoffCompose
+        | WakeTrigger::HandoffContinue
+        | WakeTrigger::LimitResetContinue => false,
     }
 }
 

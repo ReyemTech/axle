@@ -298,6 +298,7 @@ fn rollout_limits(
             .as_str()
             .to_string(),
         plan: limits::snapshot_plan(&seen.snapshot),
+        stop: None,
         observed_at: seen.at.format(&Rfc3339).ok()?,
         windows,
     })

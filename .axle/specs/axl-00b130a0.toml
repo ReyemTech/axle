@@ -1,0 +1,19 @@
+[[spec]]
+name = "limit-sources-parse-exact-windows"
+run = "cargo test --lib usage::limits"
+expect = "fail"
+
+[[spec]]
+name = "cooldowns-are-window-scoped-and-idempotent"
+run = "cargo test --features pg-tests --test store_limits"
+expect = "fail"
+
+[[spec]]
+name = "model-headroom-and-reset-continue"
+run = "cargo test --test autonomy_resume --test autonomy_pickup --test wake_new_task --test wake_router"
+expect = "fail"
+
+[[spec]]
+name = "limit-wait-is-visible-and-cancellable"
+run = "cargo test --test ui"
+expect = "fail"

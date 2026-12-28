@@ -7,7 +7,10 @@ use std::sync::Arc;
 use axle::clock::TestClock;
 use axle::domain::SessionId;
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
-use axle::store::{AccountKey, LimitReport, LimitSource, LimitWindow, Store};
+use axle::store::{
+    AccountKey, LimitKind, LimitReport, LimitSource, LimitStop, LimitStopReport, LimitWindow,
+    ModelFamily, Store,
+};
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
 
@@ -105,6 +108,85 @@ store_matrix!(
         assert_eq!(row.session, Some(s.session.id));
         assert_eq!(row.observed_at, newer.observed_at);
         assert_eq!(row.received_at, newer.received_at);
+    }
+);
+
+store_matrix!(
+    limit_stop_is_idempotent_due_and_cancellable,
+    |store: Arc<dyn Store>| async move {
+        let s = session(&store, "mbp", "claude-code").await;
+        let reset = T0 + Duration::hours(2);
+        let report = LimitStopReport {
+            id: "stop-one".into(),
+            chain_id: "session-opus-weekly".into(),
+            key: key("mbp", "claude-code", "default"),
+            session: s.session.id,
+            stop: LimitStop {
+                kind: LimitKind::ModelWeekly,
+                model: Some(ModelFamily::Opus),
+                resets_at: Some(reset),
+            },
+            observed_at: T0,
+            cooldown_until: reset,
+            continue_at: Some(reset),
+            chain_count: 1,
+        };
+        let first = store.record_limit_stop(&report).await.unwrap();
+        let replay = store.record_limit_stop(&report).await.unwrap();
+        assert_eq!(first.id, replay.id);
+        assert_eq!(first.stop, report.stop);
+        assert_eq!(
+            store
+                .limit_waits_for_session(s.session.id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(store.due_limit_continues(T0, 10).await.unwrap().is_empty());
+        assert_eq!(store.due_limit_continues(reset, 10).await.unwrap().len(), 1);
+        assert!(
+            store
+                .cancel_limit_continue(s.session.id, "stop-one", reset - Duration::minutes(1))
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .due_limit_continues(reset, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !store
+                .cancel_limit_continue(s.session.id, "stop-one", reset)
+                .await
+                .unwrap()
+        );
+        let weekly_reset = T0 + Duration::days(7);
+        let weekly = LimitStopReport {
+            id: "stop-weekly-future".into(),
+            chain_id: "session-weekly".into(),
+            stop: LimitStop {
+                kind: LimitKind::Weekly,
+                model: None,
+                resets_at: Some(weekly_reset),
+            },
+            cooldown_until: weekly_reset,
+            continue_at: Some(weekly_reset),
+            ..report
+        };
+        store.record_limit_stop(&weekly).await.unwrap();
+        assert_eq!(
+            store
+                .due_limit_continues(weekly_reset, 10)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "a continuation scheduled from a fresh weekly stop survives beyond 24 hours"
+        );
     }
 );
 

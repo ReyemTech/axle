@@ -56,7 +56,7 @@ type Desired = (Vec<(String, Value)>, Option<&'static str>);
 /// SubagentStart and SubagentStop track delegations. Stop has a second handler, the
 /// `asyncRewake` waiter (`axl hook rewake`, 86400 s), which wakes an idle Claude Agent SDK
 /// session and exits at once anywhere else.
-const EVENTS: [(&str, Option<&str>, &[Handler]); 10] = [
+const EVENTS: [(&str, Option<&str>, &[Handler]); 11] = [
     ("SessionStart", None, &[("session-start", 5, false)]),
     (
         "UserPromptSubmit",
@@ -74,6 +74,7 @@ const EVENTS: [(&str, Option<&str>, &[Handler]); 10] = [
         None,
         &[("stop", 5, false), ("rewake", 86_400, true)],
     ),
+    ("StopFailure", None, &[("stop-failure", 5, false)]),
     (
         "Notification",
         Some("idle_prompt"),

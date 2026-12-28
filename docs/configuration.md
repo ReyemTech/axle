@@ -54,6 +54,13 @@ variables. In the Docker image, `axl` is the thin client and these commands run 
 | `AXL_WORKER_METRICS_BIND` | unset | Role `all` with the supervisor: the worker child's own metrics listener. Unset: the worker child opens none, and the web child's `/metrics` (on `AXL_METRICS_BIND`) includes the worker's series, every sample labelled `role="web"` or `role="worker"`. |
 | `AXL_UI_GALLERY` | `false` | Serves the web UI's component gallery at `/ui/components` (signed in, like every UI page): every component in every state, for reviewing a UI change. A development aid; leave it off in production. |
 
+Harness usage-limit stops are stored as normalized window kinds and reset instants; raw
+harness output is not stored. Cooldowns are independent per session/account and window, with
+a five-hour fallback when the stop has no reset. A known reset can queue a same-session
+continuation with the same model selection, including subagents. Chains stop after five
+continues, and stops older than 24 hours are not resumed. The owner can cancel a scheduled
+continuation from its wait card.
+
 GitHub tokens can be set three ways: in the server's environment (`AXL_GITHUB_TOKEN`,
 `AXL_GITHUB_MERGE_TOKEN`), with `axl github token` from the command line, or in the web UI
 under [Tokens › GitHub](web-ui.md#github-tokens) (`/ui/tokens#github-credentials`; it was

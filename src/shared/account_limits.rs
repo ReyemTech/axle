@@ -99,3 +99,65 @@ pub struct AccountLimit {
     pub observed_at: OffsetDateTime,
     pub received_at: OffsetDateTime,
 }
+
+/// A hard stop window, independent of a percentage snapshot. This identity is also the
+/// key used to deduplicate repeated stop hooks and to scope a cooldown.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitKind {
+    FiveHour,
+    Weekly,
+    ModelWeekly,
+    Credits,
+}
+
+/// Model family for a model-specific weekly window.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelFamily {
+    Opus,
+    Sonnet,
+    Haiku,
+}
+
+/// Normalized safe result of one harness limit stop. Raw harness text is never represented.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LimitStop {
+    pub kind: LimitKind,
+    pub model: Option<ModelFamily>,
+    pub resets_at: Option<OffsetDateTime>,
+}
+
+/// A stop observed by a session and ready to persist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LimitStopReport {
+    pub id: String,
+    pub chain_id: String,
+    pub key: AccountKey,
+    pub session: SessionId,
+    pub stop: LimitStop,
+    pub observed_at: OffsetDateTime,
+    pub cooldown_until: OffsetDateTime,
+    pub continue_at: Option<OffsetDateTime>,
+    pub chain_count: u8,
+}
+
+/// Safe UI and worker view of a stopped session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LimitWait {
+    pub id: String,
+    pub session: SessionId,
+    pub stop: LimitStop,
+    pub stopped_at: OffsetDateTime,
+    pub cooldown_until: OffsetDateTime,
+    pub continue_at: Option<OffsetDateTime>,
+    pub chain_id: String,
+    pub chain_count: u8,
+    pub claimed_at: Option<OffsetDateTime>,
+    pub cancelled_at: Option<OffsetDateTime>,
+    pub sent_at: Option<OffsetDateTime>,
+}

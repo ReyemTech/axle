@@ -74,6 +74,7 @@ mod handoffs;
 mod hosts;
 mod knowledge;
 pub(crate) mod leader;
+mod limit_stops;
 mod limits;
 mod links;
 mod locks;
@@ -2766,6 +2767,45 @@ impl Store for PostgresStore {
 
     async fn sweep_account_limits(&self, before: OffsetDateTime) -> StoreResult<u64> {
         PostgresStore::sweep_account_limits(self, before).await
+    }
+
+    async fn record_limit_stop(
+        &self,
+        r: &crate::store::LimitStopReport,
+    ) -> StoreResult<crate::store::LimitWait> {
+        PostgresStore::record_limit_stop(self, r).await
+    }
+
+    async fn limit_waits_for_session(
+        &self,
+        session: SessionId,
+    ) -> StoreResult<Vec<crate::store::LimitWait>> {
+        PostgresStore::limit_waits_for_session(self, session).await
+    }
+
+    async fn cancel_limit_continue(
+        &self,
+        session: SessionId,
+        id: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        PostgresStore::cancel_limit_continue(self, session, id, now).await
+    }
+
+    async fn due_limit_continues(
+        &self,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> StoreResult<Vec<crate::store::LimitWait>> {
+        PostgresStore::due_limit_continues(self, now, limit).await
+    }
+
+    async fn claim_limit_continue(&self, id: &str, now: OffsetDateTime) -> StoreResult<bool> {
+        PostgresStore::claim_limit_continue(self, id, now).await
+    }
+
+    async fn mark_limit_continue_sent(&self, id: &str, now: OffsetDateTime) -> StoreResult<bool> {
+        PostgresStore::mark_limit_continue_sent(self, id, now).await
     }
 
     // ---- metrics ----

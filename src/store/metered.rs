@@ -2604,6 +2604,32 @@ impl Store for MeteredStore {
         out
     }
 
+    async fn record_limit_stop(&self, r: &LimitStopReport) -> StoreResult<LimitWait> {
+        self.timed("record_limit_stop", self.inner.record_limit_stop(r))
+            .await
+    }
+
+    async fn limit_waits_for_session(&self, session: SessionId) -> StoreResult<Vec<LimitWait>> {
+        self.timed(
+            "limit_waits_for_session",
+            self.inner.limit_waits_for_session(session),
+        )
+        .await
+    }
+
+    async fn cancel_limit_continue(
+        &self,
+        session: SessionId,
+        id: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "cancel_limit_continue",
+            self.inner.cancel_limit_continue(session, id, now),
+        )
+        .await
+    }
+
     // ---- metrics ----
 
     async fn record_delivery_merge(&self, w: &DeliveryMergeWrite<'_>) -> StoreResult<()> {
@@ -2773,6 +2799,34 @@ impl Store for MeteredStore {
         self.clear_limits();
         self.clear_identity();
         out
+    }
+
+    async fn due_limit_continues(
+        &self,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> StoreResult<Vec<LimitWait>> {
+        self.timed(
+            "due_limit_continues",
+            self.inner.due_limit_continues(now, limit),
+        )
+        .await
+    }
+
+    async fn claim_limit_continue(&self, id: &str, now: OffsetDateTime) -> StoreResult<bool> {
+        self.timed(
+            "claim_limit_continue",
+            self.inner.claim_limit_continue(id, now),
+        )
+        .await
+    }
+
+    async fn mark_limit_continue_sent(&self, id: &str, now: OffsetDateTime) -> StoreResult<bool> {
+        self.timed(
+            "mark_limit_continue_sent",
+            self.inner.mark_limit_continue_sent(id, now),
+        )
+        .await
     }
 
     async fn get_project_delivery(

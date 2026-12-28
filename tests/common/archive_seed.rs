@@ -537,6 +537,43 @@ pub async fn seed_rest(raw: &RawDb) {
 /// Rows in the scoped tables created after the scope migrations (so not in `seed_rest`,
 /// which also runs on a database migrated only that far).
 pub async fn seed_later(raw: &RawDb) {
+    if raw.is_sqlite() {
+        raw.execute(&format!(
+            "INSERT INTO limit_stops (id, scope_id, host, harness, account_ref, session_id, \
+             window_kind, model_family, stopped_at, resets_at, cooldown_until) VALUES \
+             ('01900000-0000-7000-8000-000000002701', \
+             (SELECT id FROM scopes WHERE name = 'default'), 'mac', 'codex', 'default', \
+             '{S1}', 'weekly', '', {}, {}, {})",
+            ts(30),
+            ts(35),
+            ts(35)
+        ))
+        .await;
+        raw.execute(&format!(
+            "INSERT INTO limit_continuations (scope_id, stop_id, session_id, due_at, chain_id, chain_count) \
+             VALUES ((SELECT id FROM scopes WHERE name = 'default'), \
+             '01900000-0000-7000-8000-000000002701', '{S1}', {}, 'archive-seed', 1)",
+            ts(35)
+        ))
+        .await;
+    } else {
+        raw.execute(&format!(
+            "INSERT INTO limit_stops (id, host, harness, account_ref, session_id, \
+             window_kind, model_family, stopped_at, resets_at, cooldown_until) VALUES \
+             ('01900000-0000-7000-8000-000000002701', 'mac', 'codex', 'default', \
+             '{S1}', 'weekly', '', {}, {}, {})",
+            ts(30),
+            ts(35),
+            ts(35)
+        ))
+        .await;
+        raw.execute(&format!(
+            "INSERT INTO limit_continuations (stop_id, session_id, due_at, chain_id, chain_count) \
+             VALUES ('01900000-0000-7000-8000-000000002701', '{S1}', {}, 'archive-seed', 1)",
+            ts(35)
+        ))
+        .await;
+    }
     for s in [
         format!(
             "INSERT INTO process_observations (id, task_id, repo, pr_number, head_sha, \
