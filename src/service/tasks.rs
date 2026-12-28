@@ -2504,6 +2504,7 @@ impl TaskService {
             body.push_str("\n\n");
             body.push_str(note);
         }
+        check_body(&body)?;
         let message = Message {
             id: MessageId::new(),
             project_id: Some(task.project_id),

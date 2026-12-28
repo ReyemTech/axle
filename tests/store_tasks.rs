@@ -4528,6 +4528,48 @@ store_matrix!(human_question_answer_resumes_owner_once, |store: Arc<
     ));
 });
 
+store_matrix!(
+    human_question_answer_checks_combined_body_limit,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac", "claude-code").await;
+        let task = env.task(&a, Eligibility::default()).await;
+        env.svc
+            .block_with(
+                &a,
+                task.id,
+                BlockInput {
+                    reason: Some("Need a decision".into()),
+                    waiting_on: Some(WaitingOn::Human),
+                    ask: Some("What should I do?".into()),
+                    ..BlockInput::default()
+                },
+            )
+            .await
+            .unwrap();
+        let revision = task_of(&env, task.id)
+            .await
+            .block
+            .unwrap()
+            .question_revision;
+        let part = "x".repeat(axle::service::messages::BODY_LIMIT / 2 + 1);
+        assert!(matches!(
+            env.svc
+                .answer_human_question(task.id, revision, &part, Some(&part))
+                .await,
+            Err(TaskError::Message(
+                axle::service::messages::MessageError::BodyTooLarge { .. }
+            ))
+        ));
+        let unchanged = task_of(&env, task.id).await;
+        assert_eq!(
+            unchanged.block.unwrap().question_revision,
+            revision,
+            "rejecting an oversized answer must preserve the open question"
+        );
+    }
+);
+
 store_matrix!(stale_release_refused_when_owner_active, |store: Arc<
     dyn Store,
 >| async move {
