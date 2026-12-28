@@ -122,6 +122,7 @@ impl ScheduleService {
             canonical_url: String::new(),
             created_at: now,
             standing_job_id: None,
+            cap: None,
         };
         // The schedule's job routes the task as a task source's does; a disabled or
         // deleted job creates it with none.

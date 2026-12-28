@@ -348,3 +348,27 @@ async fn a_body_over_64_kb_is_413() {
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(a.tasks().await.len(), 1);
 }
+
+#[tokio::test]
+async fn concurrent_events_at_nine_create_only_the_tenth() {
+    let a = app().await;
+    for i in 0..9 {
+        let (status, _) = a.post(&format!("d{i}"), &opened(i, "x")).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+    let events: Vec<(String, Value)> = (100..105)
+        .map(|i| (format!("c{i}"), opened(i, "x")))
+        .collect();
+    let results = futures_util::future::join_all(events.iter().map(|(id, e)| a.post(id, e))).await;
+    let created = results
+        .iter()
+        .filter(|(s, _)| *s == StatusCode::ACCEPTED)
+        .count();
+    assert_eq!(created, 1, "{results:?}");
+    assert!(
+        results
+            .iter()
+            .all(|(s, _)| matches!(*s, StatusCode::ACCEPTED | StatusCode::TOO_MANY_REQUESTS))
+    );
+    assert_eq!(a.tasks().await.len(), 10);
+}

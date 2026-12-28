@@ -104,6 +104,7 @@ pub(crate) fn task_error(e: TaskError) -> UiError {
         | TaskError::InvalidField { .. }
         | TaskError::Paths(_)
         | TaskError::UrgentHumanOnly
+        | TaskError::SourceCapped
         | TaskError::OptionRequired
         | TaskError::Guard(_)) => UiError::Invalid(capitalise(&e.to_string())),
     }

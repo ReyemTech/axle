@@ -18,7 +18,7 @@ use crate::service::messages::MessageService;
 use crate::service::settings;
 use crate::service::task_sources::{escape_source_text, route_to_job};
 use crate::service::tasks::{NewTask, TaskService};
-use crate::store::{ExternalRefDraft, Store};
+use crate::store::{ExternalRefDraft, RefCap, Store};
 use crate::trigger::{Rule, first_webhook_match, text_at};
 
 /// The `external_refs.source` of a trigger's tasks.
@@ -101,14 +101,8 @@ impl TriggerService {
             .store
             .count_external_refs_since(SOURCE, project.id, now - Duration::hours(1))
             .await?;
-        // The count is the hour's exact window; the shared bucket, taken atomically, holds
-        // concurrent events that all read the count below the cap to the cap as well.
-        if recent >= MAX_PER_HOUR
-            || crate::http::rate_limit::SharedLimiter::per_hour("trigger_tasks", MAX_PER_HOUR)
-                .check(&*self.store, &project.id.to_string(), now)
-                .await
-                .is_err()
-        {
+        // A fast refusal; the insert counts again under the store's guard (`RefCap`).
+        if recent >= MAX_PER_HOUR {
             return Ok(Outcome::Capped);
         }
         let external_id = last.map_or_else(|| "0".to_string(), |r| r.task_id.to_string());
@@ -140,6 +134,10 @@ impl TriggerService {
                 .to_string(),
             created_at: now,
             standing_job_id: None,
+            cap: Some(RefCap {
+                max: MAX_PER_HOUR,
+                since: now - Duration::hours(1),
+            }),
         };
         let job = match &rule.job {
             Some(name) => self
@@ -151,10 +149,10 @@ impl TriggerService {
             None => None,
         };
         route_to_job(job.as_ref(), &mut new, &mut source_ref);
-        let (task, created) = self
-            .tasks
-            .create_from_source_checked(new, source_ref)
-            .await?;
+        let (task, created) = match self.tasks.create_from_source_checked(new, source_ref).await {
+            Err(crate::service::tasks::TaskError::SourceCapped) => return Ok(Outcome::Capped),
+            r => r?,
+        };
         if created {
             return Ok(Outcome::Created(task));
         }

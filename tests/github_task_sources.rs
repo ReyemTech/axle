@@ -148,6 +148,7 @@ async fn cancellation_effect_comments_with_reason_and_closes_the_issue() {
                 metadata_json: json!({"repository":"acme/web","number":9}).to_string(),
                 created_at: T0,
                 standing_job_id: None,
+                cap: None,
             },
         )
         .await

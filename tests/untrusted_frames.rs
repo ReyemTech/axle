@@ -883,6 +883,7 @@ store_matrix!(imported_task_is_framed_from_its_source, |store: Arc<
         metadata_json: "{}".into(),
         created_at: server.state.clock.now(),
         standing_job_id: None,
+        cap: None,
     };
     let new = |title: &str| axle::service::tasks::NewTask {
         project_id,

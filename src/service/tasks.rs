@@ -769,6 +769,9 @@ pub enum TaskError {
     /// An agent tried to set `urgent` or to change an `urgent` task's priority.
     #[error("only the human can set or change an urgent priority; use high, or ask the human")]
     UrgentHumanOnly,
+    /// The source's hourly cap (`ExternalRefDraft::cap`) was reached; nothing was created.
+    #[error("this source already created its tasks for this hour")]
+    SourceCapped,
     /// An approval that carries a note (or comes from a quick reply) on a plan that offers
     /// options, without naming one of them.
     #[error("nothing was approved: pick one of the options, or ask for changes")]
@@ -1777,6 +1780,7 @@ impl TaskService {
                                 self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
                             return Ok(Inserted::Existing(existing));
                         }
+                        TaskInsert::SourceCapped => return Err(TaskError::SourceCapped),
                     }
                 }
                 Some((admit, project_key)) => match self

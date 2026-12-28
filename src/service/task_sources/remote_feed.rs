@@ -265,6 +265,7 @@ impl RemoteFeedSource {
                             metadata_json: "{}".into(),
                             created_at: now,
                             standing_job_id: None,
+                            cap: None,
                         },
                     )
                     .await

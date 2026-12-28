@@ -119,6 +119,8 @@ pub enum TaskInsert {
     ProjectMismatch,
     /// Another importer already committed this external identity; no candidate task was written.
     ExistingSource(TaskId),
+    /// The source ref's cap (`ExternalRefDraft::cap`) was reached; nothing was written.
+    SourceCapped,
 }
 
 #[derive(Debug, Clone)]

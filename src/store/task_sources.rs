@@ -26,6 +26,17 @@ pub struct ExternalRefDraft {
     /// `standing_job_id` in the same transaction (not to the reference). Set by
     /// `TaskSourceService::import` from the binding; adapters leave it `None`.
     pub standing_job_id: Option<StandingJobId>,
+    /// Refuse the insert (`TaskInsert::SourceCapped`) when the project already has `max`
+    /// refs of this source created at or after `since`. Counted and inserted as one guarded
+    /// step, so concurrent inserts cannot all pass it.
+    pub cap: Option<RefCap>,
+}
+
+/// An `ExternalRefDraft`'s cap: at most `max` refs of its source in its project since `since`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefCap {
+    pub max: u32,
+    pub since: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
