@@ -260,17 +260,20 @@ async fn findings_setting_contract_migration_removes_only_old_keys() {
         .run(&pool)
         .await
         .expect("previous schema");
-    for key in [
-        "findings.embeddings_provider",
-        "findings.embeddings_endpoint",
-        "findings.embeddings_model",
-        "findings.embeddings_region",
-        "knowledge.embeddings_model",
+    for (scope, key) in [
+        ("user", "findings.embeddings_provider"),
+        ("user", "findings.embeddings_endpoint"),
+        ("user", "findings.embeddings_model"),
+        ("user", "findings.embeddings_region"),
+        ("user", "knowledge.embeddings_model"),
+        ("project-1", "findings.embeddings_model"),
+        ("project-1", "knowledge.embeddings_model"),
     ] {
         sqlx::query(
             "INSERT INTO settings (scope, key, value, updated_at, updated_by) \
-             VALUES ('user', ?, 'null', '2026-12-27T00:00:00Z', 'test')",
+             VALUES (?, ?, 'null', '2026-12-27T00:00:00Z', 'test')",
         )
+        .bind(scope)
         .bind(key)
         .execute(&pool)
         .await
@@ -283,11 +286,21 @@ async fn findings_setting_contract_migration_removes_only_old_keys() {
         .run(&pool)
         .await
         .expect("contract migration applies");
-    let keys: Vec<String> = sqlx::query_scalar("SELECT key FROM settings ORDER BY key")
-        .fetch_all(&pool)
-        .await
-        .expect("remaining settings");
-    assert_eq!(keys, ["knowledge.embeddings_model"]);
+    let keys: Vec<(String, String)> =
+        sqlx::query_as("SELECT scope, key FROM settings ORDER BY scope, key")
+            .fetch_all(&pool)
+            .await
+            .expect("remaining settings");
+    assert_eq!(
+        keys,
+        [
+            (
+                "project-1".to_string(),
+                "knowledge.embeddings_model".to_string()
+            ),
+            ("user".to_string(), "knowledge.embeddings_model".to_string()),
+        ]
+    );
 }
 
 /// A fresh scratch directory, removed on drop.
