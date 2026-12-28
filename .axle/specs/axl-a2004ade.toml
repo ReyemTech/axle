@@ -3,3 +3,23 @@
 [[spec]]
 name = "reconnect-replays-a-wake-from-the-gap"
 run = "cargo test --test client bridge::a_reconnect_replays_wakes_published_in_the_gap"
+
+[[spec]]
+name = "undelivered-wakes-do-not-silence-a-session"
+run = "cargo test --test wake wake_router::undelivered_wakes_do_not_silence_a_session"
+expect = "fail"
+
+[[spec]]
+name = "confirmed-unclaimed-wakes-still-silence-a-session"
+run = "cargo test --test wake wake_router::confirmed_unclaimed_wakes_still_silence_a_session"
+expect = "fail"
+
+[[spec]]
+name = "held-wake-is-retried-after-five-minutes"
+run = "cargo test --test wake wake_router::held_wake_is_retried_on_that_session_after_five_minutes"
+expect = "fail"
+
+[[spec]]
+name = "wake-caps-count-held-for-the-gap-and-refused-for-the-hour"
+run = "cargo test --test store store_wake::wake_caps_count_held_for_the_gap_and_refused_for_the_hour"
+expect = "fail"
