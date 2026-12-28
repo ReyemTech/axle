@@ -1,0 +1,5 @@
+rules:
+  adhoc-packages:
+    ignore:
+      # The nightly eval installs the latest released Claude Code and Codex CLIs on purpose.
+      - eval-nightly.yml
