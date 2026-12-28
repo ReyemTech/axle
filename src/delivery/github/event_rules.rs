@@ -360,15 +360,25 @@ impl GithubEventRules {
             return Ok(state);
         }
         // Green only once every suite has finished too (read only then).
-        let suites: CheckSuites = fresh(
-            self.client
-                .get_fresh(
-                    repo,
-                    &format!("/commits/{sha}/check-suites?per_page={CHECK_RUNS_PAGE}"),
-                )
-                .await
-                .map_err(adapter)?,
-        )?;
+        let Fetched::Fresh {
+            body: suites,
+            next_page,
+            ..
+        } = self
+            .client
+            .get_fresh::<CheckSuites>(
+                repo,
+                &format!("/commits/{sha}/check-suites?per_page={CHECK_RUNS_PAGE}"),
+            )
+            .await
+            .map_err(adapter)?
+        else {
+            return Err(adapter("GitHub answered 304 to a fresh read"));
+        };
+        // More than a page of suites: the unread ones may still run, so not green.
+        if next_page.is_some() {
+            return Ok(HeadState::Pending);
+        }
         Ok(if suites_done(&suites.check_suites) {
             state
         } else {
