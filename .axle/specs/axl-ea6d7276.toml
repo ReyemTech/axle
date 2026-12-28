@@ -1,0 +1,26 @@
+# .axle/specs/axl-ea6d7276.toml: renew a held wake's reservation
+
+[[spec]]
+name = "renew-reservation-guarded"
+run = "cargo test --test store store_wake::renew_reservation_guarded"
+expect = "fail"
+
+[[spec]]
+name = "held-wake-validation-renews-reservation"
+run = "cargo test --test wake wake_router::held_wake_validation_renews_reservation"
+expect = "fail"
+
+[[spec]]
+name = "held-wake-reservation-stops-at-cap"
+run = "cargo test --test wake wake_router::held_wake_reservation_stops_at_cap"
+expect = "fail"
+
+[[spec]]
+name = "lapsed-reservation-not-revived-by-validate"
+run = "cargo test --test wake wake_router::lapsed_reservation_is_not_revived_by_validate"
+expect = "fail"
+
+[[spec]]
+name = "sent-after-long-hold-is-answered"
+run = "cargo test --test wake wake_router::sent_after_long_hold_is_answered_not_undelivered"
+expect = "fail"
