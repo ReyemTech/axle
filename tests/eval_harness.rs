@@ -304,7 +304,6 @@ fn run_real(dir: &Path, harness: &str, envs: &[(&str, &str)]) -> (Output, PathBu
         ("ANTHROPIC_API_KEY", ""),
         ("CLAUDE_CODE_OAUTH_TOKEN", ""),
         ("CODEX_API_KEY", ""),
-        ("OPENAI_API_KEY", ""),
     ];
     all.extend_from_slice(envs);
     let out = run_eval_with(

@@ -19,7 +19,7 @@
 # AXL_EVAL_TIMEOUT (600 seconds per run), HARNESS_KEEP=1 (keep each run's scratch dir),
 # AXL_EVAL_CODEX_PRICES ("1.25,0.125,10": Codex's USD per million input, cached input and
 # output tokens, for its cost estimate). The real harnesses sign in with ANTHROPIC_API_KEY or
-# CLAUDE_CODE_OAUTH_TOKEN, and CODEX_API_KEY or OPENAI_API_KEY; without them, the access
+# CLAUDE_CODE_OAUTH_TOKEN, and CODEX_API_KEY (`codex exec` ignores OPENAI_API_KEY); without them, the access
 # token (never the refresh token) of the local login (~/.claude/.credentials.json,
 # ~/.codex/auth.json) is handed to the run.
 set -euo pipefail
@@ -187,7 +187,7 @@ agent_cmd() {
         echo '[sandbox_workspace_write]'
         echo 'network_access = true'
       } >"$CODEX_HOME/axl-fleet.config.toml"
-      if [[ -z ${CODEX_API_KEY:-}${OPENAI_API_KEY:-} && -f $REAL_HOME/.codex/auth.json ]]; then
+      if [[ -z ${CODEX_API_KEY:-} && -f $REAL_HOME/.codex/auth.json ]]; then
         # Without its refresh token this copy can never rotate, and so sign out, your login.
         (umask 077 && jq '.tokens.refresh_token = ""' "$REAL_HOME/.codex/auth.json" >"$CODEX_HOME/auth.json") ||
           infra "could not copy the Codex login"

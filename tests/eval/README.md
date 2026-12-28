@@ -61,7 +61,7 @@ wrote into the throwaway HOME (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`), whi
 the eval tests. The agent runs without `AXL_SESSION` (so an eval started with
 `AXL_SESSION=off`, to keep the caller off its own Axle server, still gives the agent its
 session on the run's server). They sign in with `ANTHROPIC_API_KEY` or
-`CLAUDE_CODE_OAUTH_TOKEN`, and `CODEX_API_KEY` or `OPENAI_API_KEY`; without those, the
+`CLAUDE_CODE_OAUTH_TOKEN`, and `CODEX_API_KEY` (`codex exec` ignores `OPENAI_API_KEY`); without those, the
 runner hands the run the access token of your local login (`~/.claude/.credentials.json`'s,
 as `CLAUDE_CODE_OAUTH_TOKEN`; a copy of `~/.codex/auth.json` with its refresh token blanked),
 never a refresh token, so a run can never rotate your login. On macOS Claude Code keeps its

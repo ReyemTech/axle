@@ -444,7 +444,7 @@ AXL_SESSION=off AXL_EVAL_REAL=1 AXL_BIN=target/debug/axl \
 ```
 
 It signs in with `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` (`claude setup-token`),
-and `CODEX_API_KEY` or `OPENAI_API_KEY`; without them it hands each run only the access
+and `CODEX_API_KEY` (`codex exec` ignores `OPENAI_API_KEY`); without them it hands each run only the access
 token of your local login, never its refresh token. The report is `out/.../report.md` and
 `report.json`; exit 0 every run passed, 1 one broke a rule, 2 the eval could not run.
 
