@@ -187,6 +187,8 @@ pub(super) struct Labels<'a> {
     children: HashMap<TaskId, Vec<Task>>,
     /// `task_prs`'s reads: each task's PRs in stack order (empty: none).
     prs: HashMap<TaskId, Vec<crate::domain::TaskPr>>,
+    /// Claimed-card spec waits, prefetched for each card group.
+    spec_waits: HashMap<TaskId, Option<String>>,
     /// Set by `only`: `tasks_in` reads just these tasks, one at a time (building one Needs
     /// you card, not the whole list).
     only: Option<Vec<TaskId>>,
@@ -214,6 +216,7 @@ impl<'a> Labels<'a> {
             heartbeats: HashMap::new(),
             by_status: HashMap::new(),
             prs: HashMap::new(),
+            spec_waits: HashMap::new(),
             children: HashMap::new(),
             only: None,
             only_read: None,
@@ -351,14 +354,7 @@ impl<'a> Labels<'a> {
     /// and of their parents (a follow-up beside a card's task, `cached_children`), and their
     /// holders' heartbeats, in one read each for the cards about to be built.
     pub(super) async fn prefetch_children(&mut self, tasks: &[Task]) -> StoreResult<()> {
-        let ids: Vec<TaskId> = tasks
-            .iter()
-            .filter(|task| task.status == TaskStatus::Claimed)
-            .map(|task| task.id)
-            .collect();
-        if !ids.is_empty() {
-            self.task_prs(&ids).await?;
-        }
+        self.prefetch_spec_waits(tasks).await?;
         let missing: Vec<TaskId> = tasks
             .iter()
             .flat_map(|t| std::iter::once(t.id).chain(t.parent_id))
@@ -395,6 +391,27 @@ impl<'a> Labels<'a> {
                 self.heartbeats.insert(s.id, Some(s.last_heartbeat_at));
             }
         }
+        Ok(())
+    }
+
+    /// Spec waits need the open PR head, approval history and check history. Fetch those in
+    /// batches for the claimed cards before `card` renders each one.
+    async fn prefetch_spec_waits(&mut self, tasks: &[Task]) -> StoreResult<()> {
+        let missing: Vec<Task> = tasks
+            .iter()
+            .filter(|task| {
+                task.status == TaskStatus::Claimed && !self.spec_waits.contains_key(&task.id)
+            })
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let settings = crate::service::settings::all_effective(self.store).await?;
+        let ids: Vec<TaskId> = missing.iter().map(|task| task.id).collect();
+        let prs = self.task_prs(&ids).await?;
+        let waits = super::checks::specs_waits(self.store, &missing, &prs, &settings).await?;
+        self.spec_waits.extend(waits);
         Ok(())
     }
 
@@ -1191,22 +1208,7 @@ async fn card(labels: &mut Labels<'_>, ctx: CardCtx, task: &Task) -> StoreResult
         None => None,
     };
     let (aspect, label) = state_mark(task);
-    let specs_wait = if task.status == TaskStatus::Claimed
-        && crate::service::settings::effective_or_defaults(labels.store, Some(task.project_id))
-            .await
-            .auto_complete()
-    {
-        let prs = labels.task_prs(&[task.id]).await?;
-        match crate::store::current_pr(&prs) {
-            Some(pr) if pr.state == crate::domain::PrState::Open => match pr.head_sha {
-                Some(head) => super::checks::specs_wait(labels.store, task.id, &head).await?,
-                None => None,
-            },
-            _ => None,
-        }
-    } else {
-        None
-    };
+    let specs_wait = labels.spec_waits.get(&task.id).cloned().flatten();
     Ok(CardView {
         id: task.id.to_string(),
         // A request's words are another agent's: shown defused, on one line, and cut.

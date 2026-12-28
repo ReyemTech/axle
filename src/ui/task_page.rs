@@ -1761,22 +1761,12 @@ pub(super) async fn render_task_page_with(
                         .map(|spec| (spec.name.clone(), crate::service::specs::Status::Unreported))
                         .collect()
                 });
-            let head = pr_head.or_else(|| {
-                check.as_ref().and_then(|event| {
-                    event
-                        .payload
-                        .as_ref()?
-                        .get("head")?
-                        .as_str()
-                        .map(str::to_owned)
-                })
-            });
             let pending =
                 if crate::service::settings::effective_or_defaults(store, Some(task.project_id))
                     .await
                     .auto_complete()
                 {
-                    head.as_deref().and_then(|head| {
+                    pr_head.as_deref().and_then(|head| {
                         crate::service::specs::pending_with_reason(
                             &statuses,
                             &short_id(id),
