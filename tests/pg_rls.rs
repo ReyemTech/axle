@@ -41,8 +41,8 @@ async fn exec(tx: &mut Transaction<'_, Postgres>, sql: &str) -> Result<(), sqlx:
 }
 
 /// Runs `sql` in a transaction of its own on `pool` (rolled back), with `scope` bound when
-/// given, and returns its outcome.
-async fn run(pool: &PgPool, scope: Option<&str>, sql: &str) -> Result<(), sqlx::Error> {
+/// given, and returns its outcome: the rows it returned or changed.
+async fn run(pool: &PgPool, scope: Option<&str>, sql: &str) -> Result<u64, sqlx::Error> {
     let mut tx = pool.begin().await.unwrap();
     if let Some(scope) = scope {
         exec(
@@ -52,7 +52,10 @@ async fn run(pool: &PgPool, scope: Option<&str>, sql: &str) -> Result<(), sqlx::
         .await
         .unwrap();
     }
-    let out = exec(&mut tx, sql).await;
+    let out = sqlx::query(AssertSqlSafe(sql.to_string()))
+        .execute(&mut *tx)
+        .await
+        .map(|r| r.rows_affected());
     tx.rollback().await.ok();
     out
 }
@@ -89,12 +92,22 @@ async fn rls_unset_scope_raises() {
                     .unwrap();
             }
             for sql in statements {
-                let err = run(&app, None, sql).await.expect_err(sql);
-                assert_eq!(
-                    code(&err).as_deref(),
-                    Some("42501"),
-                    "{sql} (seeded {seeded}): {err}"
-                );
+                // The policies' USING is an initplan, run when a statement reaches its first
+                // row (or starts an index scan on `scope_id`): a read, update or delete that
+                // reaches none may return nothing instead of raising. An insert always runs
+                // WITH CHECK, and any statement that reaches a row raises.
+                let may_pass = !seeded && !sql.starts_with("INSERT");
+                match run(&app, None, sql).await {
+                    Ok(rows) if may_pass => {
+                        assert_eq!(rows, u64::from(sql.contains("count(*)")), "{sql}: rows")
+                    }
+                    Ok(rows) => panic!("{sql} (seeded {seeded}) ran: {rows} rows"),
+                    Err(err) => assert_eq!(
+                        code(&err).as_deref(),
+                        Some("42501"),
+                        "{sql} (seeded {seeded}): {err}"
+                    ),
+                }
             }
             // A session-level setting emptied by an earlier transaction counts as unset.
             let err = run(
@@ -260,9 +273,11 @@ async fn catalogue_rls_forced() {
             assert!(rls, "{table}: row-level security not enabled");
             assert!(force, "{table}: row-level security not forced");
             assert_eq!(policies, 1, "{table}: policies");
-            let want = "(scope_id = axl_current_scope())";
-            assert_eq!(using.as_deref(), Some(want), "{table}: USING");
-            assert_eq!(check.as_deref(), Some(want), "{table}: WITH CHECK");
+            // USING as an initplan: the function runs once per statement, not per row.
+            let want_using = "(scope_id = ( SELECT axl_current_scope() AS axl_current_scope))";
+            assert_eq!(using.as_deref(), Some(want_using), "{table}: USING");
+            let want_check = "(scope_id = axl_current_scope())";
+            assert_eq!(check.as_deref(), Some(want_check), "{table}: WITH CHECK");
         }
         assert_eq!(scoped, 108);
         admin.close().await;
