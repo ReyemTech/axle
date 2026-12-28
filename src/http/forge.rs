@@ -509,6 +509,19 @@ async fn work(
                                 .map_err(ForgeApplyError::Source)?;
                         }
                     }
+                    // `work.triggers`' `ci_failed` rules, on a finished default-branch check.
+                    if let Some(r) = RepoRef::parse(&repo.path) {
+                        imported += crate::delivery::github::event_rules::GithubEventRules::new(
+                            t.store.clone(),
+                            client.clone(),
+                            t.tasks.clone(),
+                            t.messages.clone(),
+                            t.clock.clone(),
+                        )
+                        .observe(&r, &hints)
+                        .await
+                        .map_err(ForgeApplyError::Source)?;
+                    }
                     imported
                 } else {
                     0

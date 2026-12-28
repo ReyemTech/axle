@@ -32,6 +32,9 @@ pub enum WebhookHint {
     /// Every open change request the stored snapshots show in the merge queue of this base
     /// branch: a merge group was formed or destroyed, so their entries moved or one left.
     Queue(String),
+    /// A check suite or run on this default branch finished: `work.triggers`' `ci_failed`
+    /// rules re-read the branch's current head (`delivery::github::event_rules`).
+    DefaultBranchChecks(String),
 }
 
 /// What a delivery asks for.

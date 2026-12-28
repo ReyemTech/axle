@@ -10,6 +10,7 @@ pub use crate::shared::github_app_sync as app_sync;
 pub mod capability;
 pub mod client;
 pub mod credentials;
+pub mod event_rules;
 pub mod findings;
 pub use crate::shared::github_permissions as permissions;
 pub mod registry;

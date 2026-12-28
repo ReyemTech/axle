@@ -1,0 +1,268 @@
+//! `work.triggers`' `ci_failed` rules (`delivery::github::event_rules`) against a fake GitHub.
+
+use crate::common;
+
+use std::sync::Arc;
+
+use axle::clock::{Clock, TestClock};
+use axle::delivery::engine::webhook::WebhookHint;
+use axle::delivery::github::client::GithubClient;
+use axle::delivery::github::credentials::{PurposeTokens, SecretToken};
+use axle::delivery::github::event_rules::{GithubEventRules, SOURCE};
+use axle::delivery::links::RepoRef;
+use axle::domain::{Project, SessionId, Task, TaskStatus, short_id};
+use axle::service::identity::{IdentityInput, IdentityService};
+use axle::service::messages::MessageService;
+use axle::service::tasks::TaskService;
+use axle::settings::SettingScope;
+use axle::store::{Store, TaskFilter};
+use common::github_stub::{GithubStub, StubResponse};
+use serde_json::json;
+use time::Duration;
+use time::macros::datetime;
+
+const T0: time::OffsetDateTime = datetime!(2026-12-28 12:00 UTC);
+
+struct Fixture {
+    store: Arc<dyn Store>,
+    stub: GithubStub,
+    rules: GithubEventRules,
+    tasks: Arc<TaskService>,
+    clock: Arc<TestClock>,
+    messages: Arc<MessageService>,
+    project: Project,
+    _db: common::TempDb,
+}
+
+async fn fixture() -> Fixture {
+    let stub = GithubStub::start().await;
+    let (store, db) = common::sqlite_store().await;
+    let clock = Arc::new(TestClock::new(T0));
+    let project = store
+        .upsert_project("github.com/acme/web", "web", clock.now())
+        .await
+        .unwrap();
+    axle::service::settings::set(
+        &*store,
+        clock.now(),
+        SettingScope::Project(project.id),
+        "work.triggers",
+        &json!({"red": {"on": "ci_failed", "title": "main is red", "body": "Fix the build."}}),
+    )
+    .await
+    .unwrap();
+    let creds = Arc::new(PurposeTokens {
+        read: Some(SecretToken::new("ghp_read".into())),
+        merge: None,
+    });
+    let client = Arc::new(GithubClient::new(
+        stub.url.clone(),
+        creds,
+        store.clone(),
+        clock.clone(),
+    ));
+    let tasks = Arc::new(TaskService::new(
+        store.clone(),
+        clock.clone(),
+        Duration::minutes(15),
+        Duration::hours(2),
+        Duration::seconds(90),
+    ));
+    let messages = Arc::new(MessageService::new(store.clone(), clock.clone()));
+    let rules = GithubEventRules::new(
+        store.clone(),
+        client,
+        tasks.clone(),
+        messages.clone(),
+        clock.clone(),
+    );
+    Fixture {
+        store,
+        stub,
+        rules,
+        tasks,
+        clock,
+        messages,
+        project,
+        _db: db,
+    }
+}
+
+fn repo() -> RepoRef {
+    RepoRef::parse("acme/web").unwrap()
+}
+
+fn hint() -> Vec<WebhookHint> {
+    vec![WebhookHint::DefaultBranchChecks("main".into())]
+}
+
+impl Fixture {
+    /// `main` at `sha` with one check run that ends in `conclusion`.
+    fn head(&self, sha: &str, conclusion: &str) {
+        self.stub.get(
+            "/repos/acme/web/branches/main",
+            vec![StubResponse::ok(
+                json!({"name": "main", "commit": {"sha": sha}}),
+            )],
+        );
+        self.stub.get(
+            &format!("/repos/acme/web/commits/{sha}/check-runs?per_page=100"),
+            vec![StubResponse::ok(json!({"total_count": 1, "check_runs": [
+                {"name": "test (1/8)", "status": "completed", "conclusion": conclusion}
+            ]}))],
+        );
+        self.stub.get(
+            &format!("/repos/acme/web/commits/{sha}/status"),
+            vec![StubResponse::ok(
+                json!({"state": "pending", "statuses": [], "total_count": 0}),
+            )],
+        );
+    }
+
+    async fn tasks(&self) -> Vec<Task> {
+        self.store
+            .list_tasks(&TaskFilter {
+                project: Some(self.project.id),
+                ..TaskFilter::default()
+            })
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn red_default_branch_opens_one_task() {
+    let f = fixture().await;
+    f.head("aaaa1111", "failure");
+    assert_eq!(f.rules.observe(&repo(), &hint()).await.unwrap(), 1);
+    let first = f.tasks().await.remove(0);
+    let posts = f.messages.thread(first.id).await.unwrap().len();
+    for _ in 0..20 {
+        assert_eq!(f.rules.observe(&repo(), &hint()).await.unwrap(), 0);
+    }
+    let tasks = f.tasks().await;
+    assert_eq!(tasks.len(), 1);
+    let t = &tasks[0];
+    assert_eq!(t.title, "main is red");
+    assert!(t.body.starts_with("Fix the build.\n\n"), "{}", t.body);
+    assert!(t.body.contains("red at aaaa111"), "{}", t.body);
+    assert!(t.body.contains("> test (1/8)"), "{}", t.body);
+    let refs = f.store.list_external_refs_for_task(t.id).await.unwrap();
+    assert_eq!(refs.len(), 1);
+    assert_eq!(refs[0].source, SOURCE);
+    assert_eq!(refs[0].host, format!("{}/red/acme/web@main", f.project.id));
+    // No posts: further failures only leave the task as it is.
+    assert_eq!(f.messages.thread(t.id).await.unwrap().len(), posts);
+    // A hint without the default-branch hint reads nothing.
+    let before = f.stub.requests().len();
+    let other = vec![WebhookHint::Head("aaaa1111".into())];
+    assert_eq!(f.rules.observe(&repo(), &other).await.unwrap(), 0);
+    assert_eq!(f.stub.requests().len(), before);
+}
+
+#[tokio::test]
+async fn green_default_branch_cancels_the_unclaimed_task() {
+    let f = fixture().await;
+    f.head("aaaa1111", "failure");
+    f.rules.observe(&repo(), &hint()).await.unwrap();
+    let first = f.tasks().await.remove(0);
+    // Still running is neither red nor green.
+    f.stub.get(
+        "/repos/acme/web/branches/main",
+        vec![StubResponse::ok(json!({"commit": {"sha": "bbbb2222"}}))],
+    );
+    f.stub.get(
+        "/repos/acme/web/commits/bbbb2222/check-runs?per_page=100",
+        vec![StubResponse::ok(json!({"check_runs": [
+            {"name": "test", "status": "in_progress", "conclusion": null}
+        ]}))],
+    );
+    f.stub.get(
+        "/repos/acme/web/commits/bbbb2222/status",
+        vec![StubResponse::ok(
+            json!({"state": "pending", "statuses": []}),
+        )],
+    );
+    assert_eq!(f.rules.observe(&repo(), &hint()).await.unwrap(), 0);
+    f.head("cccc3333", "success");
+    assert_eq!(f.rules.observe(&repo(), &hint()).await.unwrap(), 1);
+    let cancelled = f.store.get_task(first.id).await.unwrap().unwrap();
+    assert_eq!(cancelled.status, TaskStatus::Cancelled);
+    let thread = f.messages.thread(first.id).await.unwrap();
+    assert!(
+        thread
+            .iter()
+            .any(|m| m.body.contains("green again at cccc333")),
+        "{thread:?}"
+    );
+    // Green again changes nothing.
+    assert_eq!(f.rules.observe(&repo(), &hint()).await.unwrap(), 0);
+    // The next red opens a new task that names the old one.
+    f.head("dddd4444", "failure");
+    assert_eq!(f.rules.observe(&repo(), &hint()).await.unwrap(), 1);
+    let tasks = f.tasks().await;
+    assert_eq!(tasks.len(), 2);
+    let second = tasks.iter().find(|t| t.id != first.id).unwrap();
+    assert!(second.body.contains(&short_id(first.id)), "{}", second.body);
+    let refs = f
+        .store
+        .list_external_refs_for_task(second.id)
+        .await
+        .unwrap();
+    assert_eq!(refs[0].external_id, first.id.to_string());
+}
+
+#[tokio::test]
+async fn green_only_notes_a_claimed_task_once() {
+    let f = fixture().await;
+    f.head("aaaa1111", "failure");
+    f.rules.observe(&repo(), &hint()).await.unwrap();
+    let t = f.tasks().await.remove(0);
+    // Claimed by an agent (into `planning`: trigger tasks need a plan).
+    let agent = IdentityService::resolve(
+        &*f.store,
+        &*f.clock,
+        IdentityInput {
+            project_key: Some("github.com/acme/web".into()),
+            host: "mac".into(),
+            harness: "codex".into(),
+            session: SessionId::new(),
+            token: common::token(&*f.store).await,
+            folder: None,
+        },
+    )
+    .await
+    .unwrap();
+    f.tasks.claim(&agent, t.id).await.unwrap();
+    let claimed = f.store.get_task(t.id).await.unwrap().unwrap().status;
+    assert_ne!(claimed, TaskStatus::Open);
+    f.head("cccc3333", "success");
+    assert_eq!(f.rules.observe(&repo(), &hint()).await.unwrap(), 1);
+    assert_eq!(f.rules.observe(&repo(), &hint()).await.unwrap(), 0);
+    let still = f.store.get_task(t.id).await.unwrap().unwrap();
+    assert_eq!(still.status, claimed);
+    let notes = f
+        .messages
+        .thread(t.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.body.contains("green again"))
+        .count();
+    assert_eq!(notes, 1);
+}
+
+#[tokio::test]
+async fn reconcile_reads_the_default_branch_of_each_ruled_repo() {
+    let f = fixture().await;
+    f.stub.get(
+        "/repos/acme/web",
+        vec![StubResponse::ok(
+            json!({"full_name": "acme/web", "default_branch": "main"}),
+        )],
+    );
+    f.head("aaaa1111", "failure");
+    assert_eq!(f.rules.reconcile().await.unwrap(), 1);
+    assert_eq!(f.rules.reconcile().await.unwrap(), 0);
+    assert_eq!(f.tasks().await.len(), 1);
+}

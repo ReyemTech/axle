@@ -27,7 +27,6 @@ run = "cargo test --test server http_task_hook::bad_signature_stale_timestamp_an
 [[spec]]
 name = "red-default-branch-opens-one-task"
 run = "cargo test --test delivery github_event_rules::red_default_branch_opens_one_task"
-expect = "fail"
 
 # Given an unclaimed main-is-red task, when the default branch head goes green, then the
 # task is cancelled with a note naming the green head, and a later red head creates a new
@@ -35,4 +34,3 @@ expect = "fail"
 [[spec]]
 name = "green-default-branch-cancels-the-unclaimed-task"
 run = "cargo test --test delivery github_event_rules::green_default_branch_cancels_the_unclaimed_task"
-expect = "fail"

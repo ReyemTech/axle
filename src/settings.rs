@@ -878,7 +878,8 @@ pub static KEYS: [KeySpec; 84] = [
                {\"name\": {\"on\", \"title\", \"body\", \"key\", \"where\", \"contains\", \
                \"pick\", \"priority\", \"job\"}}, at most 20; a name is lowercase letters, \
                digits, - and _. on: webhook (an event POSTed, signed, to the project's task \
-               hook); ci_failed and security_alert are reserved and do nothing yet. key, \
+               hook); ci_failed (the repo's default branch going red; only title, body, priority \
+               and job); security_alert is reserved and does nothing yet. key, \
                where, contains and pick take JSON pointers (/issue/id): where maps a pointer \
                to the value it must equal, contains to a substring it must hold, key says \
                which events are the same thing (one open task each; later ones post on it), \
