@@ -128,7 +128,8 @@ pub async fn qualifying_repos(
 /// Whether `repo` is one `qualifying_repos(store, &repo.host, now)` would list, read
 /// cheaply for a webhook: a project with stages configured for the repository answers it
 /// without `followed_pr_repos` (the in-flight query); only a repository no visible project
-/// has configured falls back to the followed PRs.
+/// has configured falls back to the followed PRs. Like `qualifying_repos`, which stamps the
+/// engine's one host on every path it lists, it compares paths only: a stored repo has no host.
 pub async fn repo_tracked(
     store: &dyn Store,
     repo: &ForgeRepo,
