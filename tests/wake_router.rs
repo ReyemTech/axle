@@ -146,6 +146,27 @@ impl Env {
     }
 
     async fn task_with(&self, project: ProjectId, title: &str, eligibility: Eligibility) -> Task {
+        self.task_row(project, title, eligibility, false).await
+    }
+
+    /// `who` claims a new `requires_plan` task, so it holds a live `planning` lease.
+    async fn drafting(&self, who: &Resolved, title: &str) -> Task {
+        let project = self.project(PROJECT).await;
+        let task = self
+            .task_row(project, title, Eligibility::default(), true)
+            .await;
+        let held = self.claim(who, task.id).await;
+        assert_eq!(held.status, TaskStatus::Planning);
+        held
+    }
+
+    async fn task_row(
+        &self,
+        project: ProjectId,
+        title: &str,
+        eligibility: Eligibility,
+        requires_plan: bool,
+    ) -> Task {
         let now = self.now();
         let task = Task {
             id: TaskId::new(),
@@ -167,7 +188,7 @@ impl Env {
             acked_at: None,
             version: 0,
             expected_prs: None,
-            requires_plan: false,
+            requires_plan,
             plan_state: PlanState::None,
             sanctioned: true,
             request_depth: 0,
@@ -2621,6 +2642,31 @@ async fn route_logs_a_live_claim_refusal() {
     assert_eq!(
         skipped_details(&env, s.session.id).await,
         ["live_claim_cap: 3/3"]
+    );
+}
+
+/// A session drafting three plans holds no builds: under the default
+/// `work.max_parallel_builds` (3) it is still given queued work, with no claim-cap skip.
+#[tokio::test]
+async fn routes_a_queued_task_to_a_session_drafting_plans() {
+    let env = Env::new().await;
+    let s = env.session("s").await;
+    for title in ["plan 1", "plan 2", "plan 3"] {
+        env.drafting(&s, title).await;
+    }
+    env.idle(&s).await;
+    let task = env.task("a build").await;
+    let out = env
+        .wake
+        .route(&task, WakeTrigger::Queue, None)
+        .await
+        .unwrap();
+    assert_eq!(routed_to(out), s.session.id);
+    assert!(
+        !skipped_details(&env, s.session.id)
+            .await
+            .iter()
+            .any(|d| d.starts_with("live_claim_cap"))
     );
 }
 

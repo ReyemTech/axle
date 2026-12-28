@@ -451,7 +451,8 @@ uses the same admission decision, which sends, holds with a reason, or drops an 
 ineligible intent. Held intents are reconsidered on each wake tick; caps and routing
 heuristics can delay claimable work but do not permanently strand it. A session is
 **free** for new work when it is live, has reported `idle` for 5 seconds, holds fewer live
-`claimed` or `planning` leases than the project's `work.max_parallel_builds` (default 3), can
+`claimed` leases than the project's `work.max_parallel_builds` (default 3; a plan being drafted,
+`planning`, does not count), can
 be woken (its harness reports a wake channel), is not already reserved, is eligible for the
 task and is not the agent that asked for it. An idle coordinator with one or two builds
 running in subagents can so be given a second or third; a session mid-turn never is. A lease
@@ -485,8 +486,8 @@ human-caused wake still reaches it. Steers into a busy turn do not count.
 Each session the router passes over is logged `skipped` in the wake log (`axl wake explain`) with
 why: `subscription_limit` (its account is at the limit), `unanswered` (the 3 unanswered wakes
 above), `task_gave_up` (a failed, held or refused wake about this task within the hour),
-`live_claim_cap: 3/3` (it already holds as many live claims as `work.max_parallel_builds`
-allows), or the cap that held it, such as
+`live_claim_cap: 3/3` (it already holds as many live `claimed` leases as
+`work.max_parallel_builds` allows; a plan being drafted does not count), or the cap that held it, such as
 "session cap: 1 wake per minute", "session cap: 30 wakes per hour" or "task gap: 1 wake per
 task per 5 minutes".
 
@@ -795,10 +796,10 @@ your own mail" in `work.quiet_hours` and press **Start now** on its task page or
 thread.
 
 For pickup and chain, a session is held only once it owns `work.max_parallel_builds`
-(default 3) `claimed` or `planning` tasks whose lease is still live, or has that many
-subagents open: a coordinator whose builds run in background subagents keeps taking work up
-to the cap. Blocked, review, delivering, done and cancelled tasks do not count; a claimed or
-planning task stops counting when its lease lapses.
+(default 3) `claimed` tasks whose lease is still live, or has that many subagents open: a
+coordinator whose builds run in background subagents keeps taking work up to the cap. A plan
+being drafted (`planning`), blocked, review, delivering, done and cancelled tasks do not count;
+a claimed task stops counting when its lease lapses.
 
 **Chain** (`chain`). An agent that finished a task of the project (`done`, or `delivering`)
 in the last 10 minutes and holds fewer live claims than `work.max_parallel_builds` gets the next task in the pick order at once,

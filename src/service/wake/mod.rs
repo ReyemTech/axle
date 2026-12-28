@@ -4394,9 +4394,9 @@ impl WakeService {
         Ok(true)
     }
 
-    /// How many live `planning` or `claimed` leases `session` holds other than on `task`'s
-    /// parent or the parent's parent: what `reserve_session` counts against a new job's
-    /// `claim_cap`.
+    /// How many live `claimed` leases `session` holds other than on `task`'s parent or the
+    /// parent's parent: what `reserve_session` counts against a new job's `claim_cap`. A plan
+    /// being drafted (`planning`) does not count.
     async fn live_claims_held(
         &self,
         agent: &crate::domain::Agent,
@@ -4415,7 +4415,7 @@ impl WakeService {
             .iter()
             .filter(|t| {
                 t.owner_session_id == Some(session)
-                    && matches!(t.status, TaskStatus::Planning | TaskStatus::Claimed)
+                    && t.status == TaskStatus::Claimed
                     && t.lease_expires_at.is_some_and(|l| l > now)
                     && Some(t.id) != task.parent_id
             })
