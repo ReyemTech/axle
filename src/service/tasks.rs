@@ -15,7 +15,7 @@ use crate::domain::{
     Actor, Address, AgentId, DeliveryStage, DependUntil, Eligibility, Importance, LinkKind,
     Message, MessageId, MessageKind, PlanState, PrLinkedBy, PrState, Priority, ProjectId,
     ReleaseSource, RequestState, SessionId, Task, TaskEvent, TaskEventKind, TaskId, TaskLink,
-    TaskStageRow, TaskStatus, TokenId, WaitingOn, WakeTrigger, Workspace, short_id,
+    TaskPr, TaskStageRow, TaskStatus, TokenId, WaitingOn, WakeTrigger, Workspace, short_id,
 };
 use crate::events::{Event, EventBus};
 use crate::service::announce::Notifier;
@@ -3599,13 +3599,30 @@ impl TaskService {
         if !specs.is_empty() {
             payload["specs"] = serde_json::json!(specs);
         }
-        let tasks = self
-            .store
-            .list_tasks(&TaskFilter {
-                project: Some(project),
-                ..TaskFilter::default()
-            })
-            .await?;
+        let mut tasks = Vec::new();
+        for status in [
+            TaskStatus::Planning,
+            TaskStatus::Claimed,
+            TaskStatus::Blocked,
+            TaskStatus::Review,
+            TaskStatus::Delivering,
+        ] {
+            tasks.extend(
+                self.store
+                    .list_tasks(&TaskFilter {
+                        project: Some(project),
+                        status: Some(status),
+                        ..TaskFilter::default()
+                    })
+                    .await?,
+            );
+        }
+        let task_ids: Vec<TaskId> = tasks.iter().map(|task| task.id).collect();
+        let mut prs_by_task: std::collections::HashMap<TaskId, Vec<TaskPr>> =
+            std::collections::HashMap::new();
+        for pr in self.store.task_prs(&task_ids).await? {
+            prs_by_task.entry(pr.task_id).or_default().push(pr);
+        }
         let project_key = self
             .store
             .get_project(project)
@@ -3624,17 +3641,13 @@ impl TaskService {
             None
         };
         let mut recorded = Vec::new();
-        for task in tasks.into_iter().filter(|t| {
-            matches!(
-                t.status,
-                TaskStatus::Planning
-                    | TaskStatus::Claimed
-                    | TaskStatus::Blocked
-                    | TaskStatus::Review
-                    | TaskStatus::Delivering
-            )
-        }) {
-            let pr = self.store.task_pr(task.id).await?;
+        for task in tasks {
+            let pr = crate::store::current_pr(
+                prs_by_task
+                    .get(&task.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default(),
+            );
             let linked = pr.as_ref().is_some_and(|p| {
                 p.state == crate::domain::PrState::Open
                     && p.repo.eq_ignore_ascii_case(expected_repo)
