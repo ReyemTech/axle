@@ -3000,6 +3000,7 @@ impl TaskService {
                         question_since: ask.as_ref().map(|_| self.clock.now()),
                         record_previous: updating,
                     }),
+                    version: Some(current.version),
                     ..Guarded::new(kind)
                 },
                 link,
