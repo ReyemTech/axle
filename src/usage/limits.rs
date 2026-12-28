@@ -172,7 +172,7 @@ pub fn validate(w: &WireLimits, harness: &str, now: OffsetDateTime) -> Result<Va
         stop: w
             .stop
             .as_ref()
-            .map(|stop| {
+            .map(|stop| -> Result<LimitStop, String> {
                 let resets_at = stop
                     .resets_at
                     .as_deref()

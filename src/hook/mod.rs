@@ -129,6 +129,8 @@ pub enum Event {
     UserPromptSubmit,
     PostToolUse,
     Stop,
+    /// Claude Code's failed stop event, used to report normalized limit resets.
+    StopFailure,
     /// Claude Code's `Notification`, registered for `idle_prompt` only: it reports idle and
     /// prints nothing.
     Notification,
@@ -158,6 +160,7 @@ impl Event {
             Event::UserPromptSubmit => "UserPromptSubmit",
             Event::PostToolUse => "PostToolUse",
             Event::Stop => "Stop",
+            Event::StopFailure => "StopFailure",
             Event::Notification => "Notification",
             Event::SessionEnd => "SessionEnd",
             Event::PreCompact => "PreCompact",
@@ -176,6 +179,7 @@ impl Event {
             Event::UserPromptSubmit => "user_prompt_submit",
             Event::PostToolUse => "post_tool_use",
             Event::Stop => "stop",
+            Event::StopFailure => return None,
             Event::PreCompact => "pre_compact",
             Event::PreToolUse => "pre_tool_use",
             Event::SubagentStart => "subagent_start",
@@ -924,7 +928,7 @@ pub async fn run(
         }
     };
     let limit_stop = async {
-        if event == Event::Stop && harness == Harness::ClaudeCode {
+        if matches!(event, Event::Stop | Event::StopFailure) && harness == Harness::ClaudeCode {
             report_limit_stop(harness, raw_stdin, home, env_token).await;
         }
     };
@@ -1102,6 +1106,7 @@ async fn handle(
                 },
             }
         }
+        Event::StopFailure => Output::default(),
         Event::UserPromptSubmit | Event::PostToolUse => {
             match run_mail(event, harness, stdin, home, env_token).await {
                 Ok(stdout) => Output {
@@ -3267,6 +3272,7 @@ async fn mail_inner(
     let (output, surfaced): (Option<Value>, Vec<&Item>) = match event {
         // Only UserPromptSubmit, PostToolUse and Stop get here (`handle` routes the rest).
         Event::SessionStart
+        | Event::StopFailure
         | Event::SessionEnd
         | Event::PreCompact
         | Event::PreToolUse

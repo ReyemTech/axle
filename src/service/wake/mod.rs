@@ -566,9 +566,12 @@ impl WakeService {
                     }
                     decide::Decision::Hold { reason, .. } => {
                         if let Some(task) = task.filter(|task| intent.task == Some(task.id)) {
-                            if intent.trigger == WakeTrigger::HandoffContinue {
-                                // The handoff ticker retries continue prompts until one is
-                                // sent or explicitly skipped, so holds leave no log row.
+                            if matches!(
+                                intent.trigger,
+                                WakeTrigger::HandoffContinue | WakeTrigger::LimitResetContinue
+                            ) {
+                                // Durable continuation rows retry held prompts, so they do
+                                // not also create generic pending wakes or retained logs.
                             } else if matches!(
                                 intent.trigger,
                                 WakeTrigger::AutonomyResume
@@ -588,8 +591,11 @@ impl WakeService {
                                 )
                                 .await?;
                             }
-                        } else if intent.trigger == WakeTrigger::HandoffContinue {
-                            // Leave retryable continue prompts out of retained wake history.
+                        } else if matches!(
+                            intent.trigger,
+                            WakeTrigger::HandoffContinue | WakeTrigger::LimitResetContinue
+                        ) {
+                            // Durable continuation rows retry; keep identity on that row.
                         } else if matches!(
                             intent.trigger,
                             WakeTrigger::Restack | WakeTrigger::HandoffCompose

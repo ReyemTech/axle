@@ -198,6 +198,7 @@ fn empty_home_installs_plugin() {
         ("UserPromptSubmit", "user-prompt-submit"),
         ("PostToolUse", "post-tool-use"),
         ("Stop", "stop"),
+        ("StopFailure", "stop-failure"),
         ("SessionEnd", "session-end"),
         ("PreCompact", "pre-compact"),
         ("PreToolUse", "pre-tool-use"),

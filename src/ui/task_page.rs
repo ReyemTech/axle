@@ -19,7 +19,6 @@ use super::views::{
     Labels, LeaseView, ProjectLabel, ProjectOption, UiError, UiResult, ago, html, lease_view,
     picker_over, project_options, state_mark,
 };
-use crate::clock::Clock;
 use crate::delivery::stages::{acting_stage, next_enabled_after};
 use crate::domain::{
     Actor, DeliveryStage, Message, MessageId, PlanState, ProjectId, Task, TaskEvent, TaskEventKind,

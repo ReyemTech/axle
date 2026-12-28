@@ -6,19 +6,6 @@
 pub use crate::shared::account_limits::{LimitKind, LimitStop, ModelFamily};
 use time::{OffsetDateTime, PrimitiveDateTime, Time, format_description::well_known::Rfc3339};
 
-fn model(s: &str) -> Option<ModelFamily> {
-    let s = s.to_ascii_lowercase();
-    if s.contains("opus") {
-        Some(ModelFamily::Opus)
-    } else if s.contains("sonnet") {
-        Some(ModelFamily::Sonnet)
-    } else if s.contains("haiku") {
-        Some(ModelFamily::Haiku)
-    } else {
-        None
-    }
-}
-
 fn kind(s: &str) -> Option<(LimitKind, Option<ModelFamily>)> {
     let s = s.trim().to_ascii_lowercase().replace(['-', ' '], "_");
     match s.as_str() {
@@ -187,14 +174,11 @@ pub fn named_zone_to_utc(zone: &str, local: PrimitiveDateTime) -> Option<OffsetD
             .timestamp();
         return OffsetDateTime::from_unix_timestamp(ts.as_second()).ok();
     }
-    let offset = time::UtcOffset::parse(
-        zone,
-        time::format_description::parse_borrowed::<1>(
-            "[offset_hour sign:mandatory]:[offset_minute]",
-        )
-        .ok()?,
+    let format = time::format_description::parse_borrowed::<1>(
+        "[offset_hour sign:mandatory]:[offset_minute]",
     )
     .ok()?;
+    let offset = time::UtcOffset::parse(zone, format.as_slice()).ok()?;
     Some(local.assume_offset(offset).to_offset(time::UtcOffset::UTC))
 }
 

@@ -636,22 +636,31 @@ impl WakeService {
                 SteerResult::Capped(why) => why,
                 SteerResult::Reserved | SteerResult::NotSteerable => DEFERRED_BUSY,
             };
-            self.defer_inbox(session, trigger, from, why, now).await?;
+            if trigger != WakeTrigger::LimitResetContinue {
+                self.defer_inbox(session, trigger, from, why, now).await?;
+            }
             return Ok(None);
         }
         if let Some(why) = self.unwakeable(session, now).await? {
-            // It may come back: the wake waits for its next turn end, as for an agent.
-            self.defer_inbox(session, trigger, from, why, now).await?;
+            // Generic wakes wait for the next turn end; a durable limit continuation retries
+            // from its own row so cancellation and delivery keep the same stop identity.
+            if trigger != WakeTrigger::LimitResetContinue {
+                self.defer_inbox(session, trigger, from, why, now).await?;
+            }
             return Ok(None);
         }
         if let Some(why) = self.session_cap(session, trigger, now).await? {
-            self.defer_inbox(session, trigger, from, why, now).await?;
+            if trigger != WakeTrigger::LimitResetContinue {
+                self.defer_inbox(session, trigger, from, why, now).await?;
+            }
             return Ok(None);
         }
         let reservation = self.reservation(session, None, now, false);
         if !self.store.reserve_session(&reservation).await? {
-            self.defer_inbox(session, trigger, from, DEFERRED_BUSY, now)
-                .await?;
+            if trigger != WakeTrigger::LimitResetContinue {
+                self.defer_inbox(session, trigger, from, DEFERRED_BUSY, now)
+                    .await?;
+            }
             return Ok(None);
         }
         self.log(Attempt {

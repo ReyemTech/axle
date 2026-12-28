@@ -2831,8 +2831,9 @@ mod handoff_tests {
                 WakeTrigger::PeerMessage => {}
                 WakeTrigger::DependencyReady => {}
                 WakeTrigger::Dequeued => {}
+                WakeTrigger::LimitResetContinue => {}
             }
         }
-        assert_eq!(WakeTrigger::ALL.len(), 25);
+        assert_eq!(WakeTrigger::ALL.len(), 26);
     }
 }

@@ -16,6 +16,10 @@ CREATE TABLE limit_stops (
 CREATE INDEX limit_stops_account ON limit_stops
     (scope_id, host, harness, account_ref, window_kind, model_family, cooldown_until);
 CREATE INDEX limit_stops_session ON limit_stops (scope_id, session_id, stopped_at);
+CREATE TRIGGER limit_stops_scope_required BEFORE INSERT ON limit_stops
+WHEN NEW.scope_id = '' BEGIN SELECT RAISE(ABORT, 'scope_id is required'); END;
+CREATE TRIGGER limit_stops_scope_fixed BEFORE UPDATE OF scope_id ON limit_stops
+WHEN NEW.scope_id <> OLD.scope_id BEGIN SELECT RAISE(ABORT, 'scope_id never changes'); END;
 
 CREATE TABLE limit_continuations (
     stop_id         TEXT PRIMARY KEY REFERENCES limit_stops(id) ON DELETE CASCADE,
@@ -31,3 +35,7 @@ CREATE TABLE limit_continuations (
 );
 CREATE INDEX limit_continuations_due ON limit_continuations (scope_id, due_at)
     WHERE cancelled_at IS NULL AND sent_at IS NULL;
+CREATE TRIGGER limit_continuations_scope_required BEFORE INSERT ON limit_continuations
+WHEN NEW.scope_id = '' BEGIN SELECT RAISE(ABORT, 'scope_id is required'); END;
+CREATE TRIGGER limit_continuations_scope_fixed BEFORE UPDATE OF scope_id ON limit_continuations
+WHEN NEW.scope_id <> OLD.scope_id BEGIN SELECT RAISE(ABORT, 'scope_id never changes'); END;

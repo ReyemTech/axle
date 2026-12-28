@@ -890,8 +890,14 @@ impl WakeAdapter for CodexAdapter {
             return None;
         }
         st.fresh = false;
-        let snapshot = st.snapshot.as_ref();
-        let windows = snapshot.map_or_else(Vec::new, crate::usage::limits::snapshot_windows);
+        let windows = st
+            .snapshot
+            .as_ref()
+            .map_or_else(Vec::new, crate::usage::limits::snapshot_windows);
+        let plan = st
+            .snapshot
+            .as_ref()
+            .and_then(crate::usage::limits::snapshot_plan);
         let stop = st.stop.take();
         if windows.is_empty() && stop.is_none() {
             return None;
@@ -910,7 +916,7 @@ impl WakeAdapter for CodexAdapter {
             source: crate::shared::account_limits::LimitSource::CodexAppServer
                 .as_str()
                 .into(),
-            plan: snapshot.and_then(crate::usage::limits::snapshot_plan),
+            plan,
             stop,
             observed_at: observed,
             windows,
