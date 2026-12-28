@@ -93,6 +93,66 @@ store_matrix!(
     }
 );
 
+// The buffered counts of several deliveries, written at once, are the buckets one write per
+// delivery would have left.
+store_matrix!(
+    buffered_counts_match_one_write_per_delivery,
+    |store: Arc<dyn Store>| async move {
+        let buffer = axle::service::forge_webhooks::WebhookHealthBuffer::default();
+        let deliveries = [
+            ("42", WebhookOutcome::Accepted, 0),
+            ("42", WebhookOutcome::BadSignature, 1),
+            ("42", WebhookOutcome::Duplicate, 2),
+            ("", WebhookOutcome::Parse, 3),
+            ("42", WebhookOutcome::Ignored, 4),
+        ];
+        for (source, outcome, minute) in deliveries {
+            buffer.record(&WebhookRecord {
+                forge: "github",
+                host: "github.com",
+                source,
+                event: Some("push"),
+                outcome,
+                now: T0 + Duration::minutes(minute),
+            });
+        }
+        // A bucket already holding counts is added to.
+        record(
+            &store,
+            "42",
+            WebhookOutcome::Accepted,
+            T0 - Duration::minutes(1),
+        )
+        .await;
+        buffer.flush(&*store).await.unwrap();
+        buffer.flush(&*store).await.unwrap();
+        let rows = store
+            .webhook_health("github", webhook_day(T0))
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        let (failed, ok) = (&rows[0], &rows[1]);
+        assert_eq!((failed.source.as_str(), failed.parse), ("", 1));
+        assert_eq!(failed.last_failure_reason.as_deref(), Some("parse"));
+        assert_eq!(failed.last_event, None);
+        assert_eq!(
+            (
+                ok.accepted,
+                ok.bad_signature,
+                ok.duplicate,
+                ok.ignored,
+                ok.parse
+            ),
+            (2, 1, 1, 1, 0)
+        );
+        assert_eq!(ok.last_event.as_deref(), Some("push"));
+        assert_eq!(ok.last_ok_at, Some(T0 + Duration::minutes(4)));
+        assert_eq!(ok.last_failure_at, Some(T0 + Duration::minutes(1)));
+        assert_eq!(ok.last_failure_reason.as_deref(), Some("bad_signature"));
+        assert_eq!(ok.updated_at, T0 + Duration::minutes(4));
+    }
+);
+
 store_matrix!(
     record_buckets_by_day_and_source,
     |store: Arc<dyn Store>| async move {

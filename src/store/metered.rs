@@ -4609,6 +4609,11 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn add_webhook_health(&self, rows: &[WebhookHealthRow]) -> StoreResult<()> {
+        self.timed("add_webhook_health", self.inner.add_webhook_health(rows))
+            .await
+    }
+
     async fn webhook_health(
         &self,
         forge: &str,

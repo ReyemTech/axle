@@ -14,12 +14,85 @@ use time::OffsetDateTime;
 
 use crate::clock::Clock;
 use crate::http::Shutdown;
-use crate::store::{Store, StoreResult, WEBHOOK_PRUNE_BATCH, WebhookHealthRow, webhook_day};
+use crate::store::{
+    Store, StoreResult, WEBHOOK_PRUNE_BATCH, WebhookHealthRow, WebhookRecord, webhook_day,
+};
 
 /// How recent the last verified delivery must be for webhooks to count as healthy.
 pub const WEBHOOK_HEALTHY_WINDOW: time::Duration = time::Duration::hours(24);
 /// How often the webhook log is pruned.
 pub const WEBHOOK_PRUNE_EVERY: Duration = Duration::from_secs(3600);
+
+/// How often a replica writes its buffered webhook health counts (`WebhookHealthBuffer`).
+pub const WEBHOOK_HEALTH_FLUSH_EVERY: Duration = Duration::from_secs(5);
+/// The most buckets a buffer holds while its writes fail; changes to further buckets are
+/// dropped (and logged) until a write succeeds.
+const HEALTH_BUFFER_MAX: usize = 10_000;
+
+type BucketKey = (String, String, String, time::Date);
+
+fn bucket_key(r: &WebhookHealthRow) -> BucketKey {
+    (r.forge.clone(), r.host.clone(), r.source.clone(), r.day)
+}
+
+/// A replica's webhook health counts between writes: the forge webhook counts each delivery
+/// here, in memory, and the `webhook-health-flush` job writes every bucket's change in one
+/// transaction (`Store::add_webhook_health`) every `WEBHOOK_HEALTH_FLUSH_EVERY` and once more
+/// at a graceful shutdown. So a webhook request makes no write of its own, and readers of
+/// the health buckets lag by up to one interval.
+///
+/// A failed write keeps its batch for the next one (folded with what came since, up to
+/// `HEALTH_BUFFER_MAX` buckets). Counts are not durable: a crash loses up to one interval of
+/// them, and a write that committed but reported an error is counted again.
+#[derive(Default)]
+pub struct WebhookHealthBuffer {
+    rows: std::sync::Mutex<std::collections::HashMap<BucketKey, WebhookHealthRow>>,
+}
+
+impl WebhookHealthBuffer {
+    /// Counts one delivery (see `WebhookHealthRow::of`).
+    pub fn record(&self, r: &WebhookRecord<'_>) {
+        let row = WebhookHealthRow::of(r);
+        let mut rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
+        match rows.entry(bucket_key(&row)) {
+            std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().absorb(row),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(row);
+            }
+        }
+    }
+
+    /// Writes every buffered change. On an error the batch goes back into the buffer, under
+    /// what arrived meanwhile, and the error is returned.
+    pub async fn flush(&self, store: &dyn Store) -> StoreResult<()> {
+        let batch: Vec<WebhookHealthRow> =
+            std::mem::take(&mut *self.rows.lock().unwrap_or_else(|e| e.into_inner()))
+                .into_values()
+                .collect();
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let Err(e) = store.add_webhook_health(&batch).await else {
+            return Ok(());
+        };
+        let mut rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
+        let mut dropped = 0;
+        for mut older in batch {
+            let key = bucket_key(&older);
+            if let Some(later) = rows.remove(&key) {
+                older.absorb(later);
+            } else if rows.len() >= HEALTH_BUFFER_MAX {
+                dropped += 1;
+                continue;
+            }
+            rows.insert(key, older);
+        }
+        if dropped > 0 {
+            eprintln!("axl: webhook health: {dropped} bucket(s) dropped, the buffer is full");
+        }
+        Err(e)
+    }
+}
 
 /// Deliveries per outcome.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

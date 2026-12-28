@@ -4,9 +4,7 @@ use sqlx::Row;
 use sqlx::postgres::PgRow;
 use time::{Date, OffsetDateTime};
 
-use crate::store::{
-    StoreResult, WEBHOOK_CLAIM_STALE, WebhookHealthRow, WebhookRecord, webhook_day,
-};
+use crate::store::{StoreResult, WEBHOOK_CLAIM_STALE, WebhookHealthRow, webhook_day};
 
 use super::PostgresStore;
 use super::common::begin;
@@ -85,55 +83,53 @@ impl PostgresStore {
         Ok(())
     }
 
-    pub(super) async fn record_webhook(&self, r: &WebhookRecord<'_>) -> StoreResult<()> {
-        let verified = r.outcome.verified();
-        let ok_at = verified.then_some(r.now);
-        let failure_at = (!verified).then_some(r.now);
-        let event = if verified { r.event } else { None };
-        let reason = (!verified).then(|| r.outcome.as_str());
+    pub(super) async fn add_webhook_health(&self, rows: &[WebhookHealthRow]) -> StoreResult<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
         let mut tx = begin(&self.db).await?;
-        // One upsert: the `CASE`s pick the outcome's counter; the last-* columns move only
-        // when this delivery sets them.
-        sqlx::query(
-            "INSERT INTO forge_webhook_health
-                 (forge, host, source, day, accepted, ignored, duplicate, bad_signature,
-                  unbound, parse, last_event, last_ok_at, last_failure_at, last_failure_reason,
-                  updated_at)
-             VALUES ($1, $2, $3, $4,
-                     CASE WHEN $5 = 'accepted' THEN 1 ELSE 0 END,
-                     CASE WHEN $5 = 'ignored' THEN 1 ELSE 0 END,
-                     CASE WHEN $5 = 'duplicate' THEN 1 ELSE 0 END,
-                     CASE WHEN $5 = 'bad_signature' THEN 1 ELSE 0 END,
-                     CASE WHEN $5 = 'unbound' THEN 1 ELSE 0 END,
-                     CASE WHEN $5 = 'parse' THEN 1 ELSE 0 END,
-                     $6, $7, $8, $9, $10)
-             ON CONFLICT (scope_id, forge, host, source, day) DO UPDATE SET
-                 accepted = forge_webhook_health.accepted + excluded.accepted,
-                 ignored = forge_webhook_health.ignored + excluded.ignored,
-                 duplicate = forge_webhook_health.duplicate + excluded.duplicate,
-                 bad_signature = forge_webhook_health.bad_signature + excluded.bad_signature,
-                 unbound = forge_webhook_health.unbound + excluded.unbound,
-                 parse = forge_webhook_health.parse + excluded.parse,
-                 last_event = COALESCE(excluded.last_event, forge_webhook_health.last_event),
-                 last_ok_at = COALESCE(excluded.last_ok_at, forge_webhook_health.last_ok_at),
-                 last_failure_at =
-                     COALESCE(excluded.last_failure_at, forge_webhook_health.last_failure_at),
-                 last_failure_reason = COALESCE(excluded.last_failure_reason,
-                                                forge_webhook_health.last_failure_reason),
-                 updated_at = excluded.updated_at",
-        )
-        .bind(r.forge)
-        .bind(r.host)
-        .bind(r.source)
-        .bind(webhook_day(r.now))
-        .bind(r.outcome.as_str())
-        .bind(event)
-        .bind(ok_at)
-        .bind(failure_at)
-        .bind(reason)
-        .bind(r.now)
-        .execute(&mut *tx)
-        .await?;
+        // One upsert per bucket: the counters add; the last-* columns move only when the
+        // change sets them.
+        for r in rows {
+            sqlx::query(
+                "INSERT INTO forge_webhook_health
+                     (forge, host, source, day, accepted, ignored, duplicate, bad_signature,
+                      unbound, parse, last_event, last_ok_at, last_failure_at, last_failure_reason,
+                      updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+                 ON CONFLICT (scope_id, forge, host, source, day) DO UPDATE SET
+                     accepted = forge_webhook_health.accepted + excluded.accepted,
+                     ignored = forge_webhook_health.ignored + excluded.ignored,
+                     duplicate = forge_webhook_health.duplicate + excluded.duplicate,
+                     bad_signature = forge_webhook_health.bad_signature + excluded.bad_signature,
+                     unbound = forge_webhook_health.unbound + excluded.unbound,
+                     parse = forge_webhook_health.parse + excluded.parse,
+                     last_event = COALESCE(excluded.last_event, forge_webhook_health.last_event),
+                     last_ok_at = COALESCE(excluded.last_ok_at, forge_webhook_health.last_ok_at),
+                     last_failure_at =
+                         COALESCE(excluded.last_failure_at, forge_webhook_health.last_failure_at),
+                     last_failure_reason = COALESCE(excluded.last_failure_reason,
+                                                    forge_webhook_health.last_failure_reason),
+                     updated_at = excluded.updated_at",
+            )
+            .bind(&r.forge)
+            .bind(&r.host)
+            .bind(&r.source)
+            .bind(r.day)
+            .bind(r.accepted)
+            .bind(r.ignored)
+            .bind(r.duplicate)
+            .bind(r.bad_signature)
+            .bind(r.unbound)
+            .bind(r.parse)
+            .bind(&r.last_event)
+            .bind(r.last_ok_at)
+            .bind(r.last_failure_at)
+            .bind(&r.last_failure_reason)
+            .bind(r.updated_at)
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
         Ok(())
     }

@@ -1094,6 +1094,11 @@ default, min default, idle timeout default`.
   `replicaCount`, or `autoscaling` with `worker.enabled`): each is a full server behind the
   Service and its pods spread across nodes. There is no mode that runs several servers in
   one pod. SQLite stays one replica.
+- **Per-replica limits and counts.** The forge webhook's limit (600 a minute per GitHub App
+  or per hook) is kept in each replica's memory, so N replicas take up to N × 600 a minute.
+  Its health counts (`/ui/admin`, `axl github status`) are buffered per replica and written
+  every 5 seconds and at a graceful shutdown: they lag by up to 5 seconds, and a crash loses
+  up to 5 seconds of them.
 
 The chart sets these with `server.workerThreads`, `database.poolSize`,
 `database.minConnections` and `database.idleTimeoutSeconds`; each renders only when set.

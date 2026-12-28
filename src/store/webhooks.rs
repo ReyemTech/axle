@@ -79,6 +79,51 @@ pub struct WebhookHealthRow {
     pub updated_at: OffsetDateTime,
 }
 
+impl WebhookHealthRow {
+    /// The bucket change one delivery makes (`Store::record_webhook`): its outcome's counter
+    /// at one; a verified outcome sets `last_ok_at` and `last_event`, a failure
+    /// `last_failure_at` and `last_failure_reason`.
+    pub fn of(r: &WebhookRecord<'_>) -> Self {
+        let verified = r.outcome.verified();
+        let one = |o: WebhookOutcome| i64::from(r.outcome == o);
+        Self {
+            forge: r.forge.to_string(),
+            host: r.host.to_string(),
+            source: r.source.to_string(),
+            day: webhook_day(r.now),
+            accepted: one(WebhookOutcome::Accepted),
+            ignored: one(WebhookOutcome::Ignored),
+            duplicate: one(WebhookOutcome::Duplicate),
+            bad_signature: one(WebhookOutcome::BadSignature),
+            unbound: one(WebhookOutcome::Unbound),
+            parse: one(WebhookOutcome::Parse),
+            last_event: r.event.filter(|_| verified).map(str::to_string),
+            last_ok_at: verified.then_some(r.now),
+            last_failure_at: (!verified).then_some(r.now),
+            last_failure_reason: (!verified).then(|| r.outcome.as_str().to_string()),
+            updated_at: r.now,
+        }
+    }
+
+    /// Folds `later`, a newer change to the same bucket, into this one: the counters add up
+    /// and each last-* value is `later`'s where it has one.
+    pub fn absorb(&mut self, later: Self) {
+        self.accepted += later.accepted;
+        self.ignored += later.ignored;
+        self.duplicate += later.duplicate;
+        self.bad_signature += later.bad_signature;
+        self.unbound += later.unbound;
+        self.parse += later.parse;
+        self.last_event = later.last_event.or(self.last_event.take());
+        self.last_ok_at = later.last_ok_at.or(self.last_ok_at);
+        self.last_failure_at = later.last_failure_at.or(self.last_failure_at);
+        self.last_failure_reason = later
+            .last_failure_reason
+            .or(self.last_failure_reason.take());
+        self.updated_at = self.updated_at.max(later.updated_at);
+    }
+}
+
 /// How long a `processing` delivery claim holds before a redelivery may take it over (its
 /// worker crashed or failed before `Store::finish_webhook_delivery`).
 pub const WEBHOOK_CLAIM_STALE: time::Duration = time::Duration::minutes(2);

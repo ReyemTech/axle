@@ -89,9 +89,11 @@ pub struct AppState {
     pub enroll_limit: Arc<SharedLimiter>,
     /// Per-hook limit on the signed delivery webhook (60 a minute), shared by every replica.
     pub hook_limit: Arc<SharedLimiter>,
-    /// Per-App and per-hook limit on the forge webhook (`forge::FORGE_HOOK_PER_MINUTE`),
-    /// shared by every replica.
-    pub forge_hook_limit: Arc<SharedLimiter>,
+    /// Per-App and per-hook limit on the forge webhook (`forge::FORGE_HOOK_PER_MINUTE`), in
+    /// this process's memory (per replica, so N replicas take up to N times the limit).
+    pub forge_hook_limit: Arc<RateLimiter<String>>,
+    /// The forge webhook's health counts until the `webhook-health-flush` job writes them.
+    pub webhook_health: Arc<crate::service::forge_webhooks::WebhookHealthBuffer>,
     /// How a server that serves several scopes hands forge deliveries and install callbacks
     /// to them (`forge::ForgeScopes`); `None`: this scope only.
     pub forge_scopes: Option<Arc<dyn forge::ForgeScopes>>,
@@ -452,10 +454,8 @@ impl AppState {
                 "delivery_hook",
                 delivery::HOOK_PER_MINUTE,
             )),
-            forge_hook_limit: Arc::new(SharedLimiter::per_minute(
-                "forge_hook",
-                forge::FORGE_HOOK_PER_MINUTE,
-            )),
+            forge_hook_limit: Arc::new(RateLimiter::per_minute(forge::FORGE_HOOK_PER_MINUTE)),
+            webhook_health: Arc::default(),
             forge_scopes: None,
             engine_rules: Arc::new(crate::delivery::engine::registry::RuleRegistry::builtin()),
             action_handlers: Arc::new(crate::delivery::engine::registry::ActionHandlers::new()),
