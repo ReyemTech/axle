@@ -797,6 +797,8 @@ mod tests {
             words(needed(false, CredentialKind::App)),
             READ_PERMISSIONS
                 .iter()
+                // Security alert reads are asked for but not checked: their rule is opt-in.
+                .filter(|(n, l)| Capability::from_pair(n, l).is_some())
                 .map(|(n, l)| describe(&format!("{n}={l}")))
                 .collect::<Vec<_>>()
         );
