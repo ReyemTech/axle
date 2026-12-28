@@ -68,7 +68,18 @@
             ]
          }
       ],
-      "Notification": [
+      "StopFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "{{AXL}} hook stop-failure",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Notification": [
          {
             "matcher": "idle_prompt",
             "hooks": [

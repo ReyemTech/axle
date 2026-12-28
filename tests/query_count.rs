@@ -1237,9 +1237,9 @@ async fn wake_routing_calls() {
     // per route, so a queued task keeps a held new-task announcement's trigger on retry
     // (spec 2026-12-22-wake-engine): 49 before it.
     // Fruitless rounds (`work.fruitless_release_limit`) add one read of the task's newest
-    // events per route: 55 before it.
+    // events per route: 55 before it. The due-continuation poll adds one per route: 58.
     assert!(
-        turn_calls <= 58,
+        turn_calls <= 61,
         "idle turn: {turn_calls} calls: {turn_by:?}"
     );
     assert!(

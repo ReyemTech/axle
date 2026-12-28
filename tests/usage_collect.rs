@@ -1091,6 +1091,7 @@ async fn codex_rollout_rate_limits_are_reported() {
             "source": "codex_rollout",
             "plan": "prolite",
             "observed_at": "2026-12-01T09:05:00Z",
+            "stop": null,
             "windows": [{"minutes": 10080, "used_percent": 34.0, "resets_at": "2025-12-04T09:00:00Z"}]
         })
     );

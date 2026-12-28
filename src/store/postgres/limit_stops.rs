@@ -109,8 +109,10 @@ impl PostgresStore {
             "SELECT s.id, s.session_id, s.window_kind, s.model_family, s.stopped_at, ",
             "s.resets_at, s.cooldown_until, c.due_at, c.chain_id, c.chain_count, ",
             "c.claimed_at, c.cancelled_at, c.sent_at FROM limit_stops s ",
-            "LEFT JOIN limit_continuations c ON c.stop_id = s.id WHERE s.id = $1"
+            "LEFT JOIN limit_continuations c ON c.scope_id = $1 AND c.scope_id = s.scope_id AND c.stop_id = s.id ",
+            "WHERE s.scope_id = $1 AND s.id = $2"
         ))
+        .bind(self.db.scope())
         .bind(&r.id)
         .fetch_one(&mut *tx)
         .await?;
@@ -127,9 +129,10 @@ impl PostgresStore {
             "SELECT s.id, s.session_id, s.window_kind, s.model_family, s.stopped_at, ",
             "s.resets_at, s.cooldown_until, c.due_at, c.chain_id, c.chain_count, ",
             "c.claimed_at, c.cancelled_at, c.sent_at FROM limit_stops s ",
-            "LEFT JOIN limit_continuations c ON c.stop_id = s.id ",
-            "WHERE s.session_id = $1 ORDER BY s.stopped_at DESC"
+            "LEFT JOIN limit_continuations c ON c.scope_id = $1 AND c.scope_id = s.scope_id AND c.stop_id = s.id ",
+            "WHERE s.scope_id = $1 AND s.session_id = $2 ORDER BY s.stopped_at DESC"
         ))
+        .bind(self.db.scope())
         .bind(session.as_uuid())
         .fetch_all(&mut *self.db.read().await?)
         .await?
@@ -146,11 +149,12 @@ impl PostgresStore {
     ) -> StoreResult<bool> {
         Ok(sqlx::query(
             "UPDATE limit_continuations SET cancelled_at = $1
-              WHERE stop_id = $2 AND session_id = $3
+              WHERE scope_id = $2 AND stop_id = $3 AND session_id = $4
                 AND cancelled_at IS NULL AND sent_at IS NULL
-                AND (claimed_at IS NULL OR claimed_at <= $4)",
+                AND (claimed_at IS NULL OR claimed_at <= $5)",
         )
         .bind(now)
+        .bind(self.db.scope())
         .bind(id)
         .bind(session.as_uuid())
         .bind(now - time::Duration::minutes(2))
@@ -169,10 +173,11 @@ impl PostgresStore {
             "SELECT s.id, s.session_id, s.window_kind, s.model_family, s.stopped_at, ",
             "s.resets_at, s.cooldown_until, c.due_at, c.chain_id, c.chain_count, ",
             "c.claimed_at, c.cancelled_at, c.sent_at FROM limit_stops s ",
-            "LEFT JOIN limit_continuations c ON c.stop_id = s.id ",
-            "WHERE c.due_at <= $1 AND c.cancelled_at IS NULL AND c.sent_at IS NULL ",
-            "ORDER BY c.due_at, s.id LIMIT $2"
+            "LEFT JOIN limit_continuations c ON c.scope_id = s.scope_id AND c.stop_id = s.id ",
+            "WHERE s.scope_id = $1 AND c.scope_id = $1 AND c.due_at <= $2 AND c.cancelled_at IS NULL AND c.sent_at IS NULL ",
+            "ORDER BY c.due_at, s.id LIMIT $3"
         ))
+        .bind(self.db.scope())
         .bind(now)
         .bind(i64::from(limit))
         .fetch_all(&mut *self.db.read().await?)
@@ -189,9 +194,10 @@ impl PostgresStore {
     ) -> StoreResult<bool> {
         Ok(sqlx::query(
             "UPDATE limit_continuations SET sent_at = $1
-              WHERE stop_id = $2 AND cancelled_at IS NULL AND sent_at IS NULL",
+              WHERE scope_id = $2 AND stop_id = $3 AND cancelled_at IS NULL AND sent_at IS NULL",
         )
         .bind(now)
+        .bind(self.db.scope())
         .bind(id)
         .execute(&mut *self.db.write().await?)
         .await?
@@ -206,10 +212,11 @@ impl PostgresStore {
     ) -> StoreResult<bool> {
         Ok(sqlx::query(
             "UPDATE limit_continuations SET claimed_at = $1
-              WHERE stop_id = $2 AND cancelled_at IS NULL AND sent_at IS NULL
-                AND (claimed_at IS NULL OR claimed_at <= $3)",
+              WHERE scope_id = $2 AND stop_id = $3 AND cancelled_at IS NULL AND sent_at IS NULL
+                AND (claimed_at IS NULL OR claimed_at <= $4)",
         )
         .bind(now)
+        .bind(self.db.scope())
         .bind(id)
         .bind(now - time::Duration::minutes(2))
         .execute(&mut *self.db.write().await?)

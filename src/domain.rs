@@ -555,7 +555,7 @@ pub enum WakeTrigger {
 
 impl WakeTrigger {
     /// Every trigger (a match in `every_trigger_is_listed` keeps it complete).
-    pub const ALL: [WakeTrigger; 25] = [
+    pub const ALL: [WakeTrigger; 26] = [
         WakeTrigger::HumanPost,
         WakeTrigger::HumanReply,
         WakeTrigger::HumanDecision,
@@ -581,6 +581,7 @@ impl WakeTrigger {
         WakeTrigger::PeerMessage,
         WakeTrigger::DependencyReady,
         WakeTrigger::Dequeued,
+        WakeTrigger::LimitResetContinue,
     ];
 }
 

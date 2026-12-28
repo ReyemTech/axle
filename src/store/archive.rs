@@ -623,6 +623,18 @@ pub const TABLES: &[TableSpec] = &[
         ),
     },
     TableSpec {
+        name: "limit_stops",
+        decision: Decision::Skipped(
+            "live provider cooldowns belong to the source session and expire naturally",
+        ),
+    },
+    TableSpec {
+        name: "limit_continuations",
+        decision: Decision::Skipped(
+            "pending same-session continuations belong to the source server's live session",
+        ),
+    },
+    TableSpec {
         name: "config_snapshots",
         decision: Decision::Skipped(
             "registry snapshots are tied to a forge commit and are refreshed from the source",

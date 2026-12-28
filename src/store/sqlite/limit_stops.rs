@@ -85,13 +85,13 @@ impl SqliteStore {
         let scope = self.db.scope();
         let mut tx = self.db.write().await?;
         sqlx::query(
-            "INSERT INTO limit_stops (id, scope_id, host, harness, account_ref, session_id,
+            "INSERT INTO limit_stops (scope_id, id, host, harness, account_ref, session_id,
                  window_kind, model_family, stopped_at, resets_at, cooldown_until)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT (id) DO NOTHING",
         )
-        .bind(&r.id)
         .bind(scope)
+        .bind(&r.id)
         .bind(&r.key.host)
         .bind(&r.key.harness)
         .bind(&r.key.account_ref)
@@ -109,11 +109,11 @@ impl SqliteStore {
         .await?;
         if let Some(due_at) = r.continue_at {
             sqlx::query(
-                "INSERT INTO limit_continuations (stop_id, scope_id, session_id, due_at, chain_id, chain_count)
+                "INSERT INTO limit_continuations (scope_id, stop_id, session_id, due_at, chain_id, chain_count)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (stop_id) DO NOTHING",
             )
-            .bind(&r.id)
             .bind(scope)
+            .bind(&r.id)
             .bind(r.session.to_string())
             .bind(ts::enc(due_at))
             .bind(&r.chain_id)
@@ -125,7 +125,7 @@ impl SqliteStore {
             "SELECT s.id, s.session_id, s.window_kind, s.model_family, s.stopped_at, ",
             "s.resets_at, s.cooldown_until, c.due_at, c.chain_id, c.chain_count, ",
             "c.claimed_at, c.cancelled_at, c.sent_at FROM limit_stops s ",
-            "LEFT JOIN limit_continuations c ON c.stop_id = s.id ",
+            "LEFT JOIN limit_continuations c ON c.scope_id = ?1 AND c.scope_id = s.scope_id AND c.stop_id = s.id ",
             "WHERE s.scope_id = ?1 AND s.id = ?2"
         ))
         .bind(scope)
@@ -146,7 +146,7 @@ impl SqliteStore {
             "SELECT s.id, s.session_id, s.window_kind, s.model_family, s.stopped_at, ",
             "s.resets_at, s.cooldown_until, c.due_at, c.chain_id, c.chain_count, ",
             "c.claimed_at, c.cancelled_at, c.sent_at FROM limit_stops s ",
-            "LEFT JOIN limit_continuations c ON c.stop_id = s.id ",
+            "LEFT JOIN limit_continuations c ON c.scope_id = ?1 AND c.scope_id = s.scope_id AND c.stop_id = s.id ",
             "WHERE s.scope_id = ?1 AND s.session_id = ?2 ORDER BY s.stopped_at DESC"
         ))
         .bind(scope)
@@ -166,13 +166,13 @@ impl SqliteStore {
     ) -> StoreResult<bool> {
         let scope = self.db.scope();
         Ok(sqlx::query(
-            "UPDATE limit_continuations SET cancelled_at = ?1
-              WHERE scope_id = ?2 AND stop_id = ?3 AND session_id = ?4
+            "UPDATE limit_continuations SET cancelled_at = ?2
+              WHERE scope_id = ?1 AND stop_id = ?3 AND session_id = ?4
                 AND cancelled_at IS NULL AND sent_at IS NULL
                 AND (claimed_at IS NULL OR claimed_at <= ?5)",
         )
-        .bind(ts::enc(now))
         .bind(scope)
+        .bind(ts::enc(now))
         .bind(id)
         .bind(session.to_string())
         .bind(ts::enc(now - time::Duration::minutes(2)))
@@ -192,8 +192,8 @@ impl SqliteStore {
             "SELECT s.id, s.session_id, s.window_kind, s.model_family, s.stopped_at, ",
             "s.resets_at, s.cooldown_until, c.due_at, c.chain_id, c.chain_count, ",
             "c.claimed_at, c.cancelled_at, c.sent_at FROM limit_stops s ",
-            "LEFT JOIN limit_continuations c ON c.stop_id = s.id ",
-            "WHERE s.scope_id = ?1 AND c.due_at <= ?2 AND c.cancelled_at IS NULL ",
+            "LEFT JOIN limit_continuations c ON c.scope_id = s.scope_id AND c.stop_id = s.id ",
+            "WHERE s.scope_id = ?1 AND c.scope_id = ?1 AND c.due_at <= ?2 AND c.cancelled_at IS NULL ",
             "AND c.sent_at IS NULL ORDER BY c.due_at, s.id LIMIT ?3"
         ))
         .bind(scope)
@@ -213,11 +213,11 @@ impl SqliteStore {
     ) -> StoreResult<bool> {
         let scope = self.db.scope();
         Ok(sqlx::query(
-            "UPDATE limit_continuations SET sent_at = ?1
-              WHERE scope_id = ?2 AND stop_id = ?3 AND cancelled_at IS NULL AND sent_at IS NULL",
+            "UPDATE limit_continuations SET sent_at = ?2
+              WHERE scope_id = ?1 AND stop_id = ?3 AND cancelled_at IS NULL AND sent_at IS NULL",
         )
-        .bind(ts::enc(now))
         .bind(scope)
+        .bind(ts::enc(now))
         .bind(id)
         .execute(&mut *self.db.write().await?)
         .await?
@@ -232,12 +232,12 @@ impl SqliteStore {
     ) -> StoreResult<bool> {
         let scope = self.db.scope();
         Ok(sqlx::query(
-            "UPDATE limit_continuations SET claimed_at = ?1
-              WHERE scope_id = ?2 AND stop_id = ?3 AND cancelled_at IS NULL AND sent_at IS NULL
+            "UPDATE limit_continuations SET claimed_at = ?2
+              WHERE scope_id = ?1 AND stop_id = ?3 AND cancelled_at IS NULL AND sent_at IS NULL
                 AND (claimed_at IS NULL OR claimed_at <= ?4)",
         )
-        .bind(ts::enc(now))
         .bind(scope)
+        .bind(ts::enc(now))
         .bind(id)
         .bind(ts::enc(now - time::Duration::minutes(2)))
         .execute(&mut *self.db.write().await?)

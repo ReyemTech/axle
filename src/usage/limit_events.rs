@@ -271,7 +271,7 @@ mod tests {
     fn cli_line_resolves_named_zone_for_next_local_reset() {
         let local_now = PrimitiveDateTime::new(
             Date::from_calendar_date(2026, Month::December, 28).unwrap(),
-            Time::from_hms(14, 0, 0).unwrap(),
+            Time::from_hms(16, 0, 0).unwrap(),
         );
         let parsed = parse_claude_limit_line(
             include_str!("../../tests/fixtures/claude/limit_line.txt").trim(),

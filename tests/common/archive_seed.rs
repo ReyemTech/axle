@@ -503,6 +503,43 @@ pub async fn seed_rest(raw: &RawDb) {
     } else {
         "'\\x0102'::bytea"
     };
+    let (limit_stop, limit_continue) = if raw.is_sqlite() {
+        (
+            format!(
+                "INSERT INTO limit_stops (id, scope_id, host, harness, account_ref, session_id, \
+                 window_kind, model_family, stopped_at, resets_at, cooldown_until) VALUES \
+                 ('01900000-0000-7000-8000-000000002701', \
+                 (SELECT id FROM scopes WHERE name = 'default'), 'mac', 'codex', 'default', \
+                 '{S1}', 'weekly', '', {}, {}, {})",
+                ts(30),
+                ts(35),
+                ts(35)
+            ),
+            format!(
+                "INSERT INTO limit_continuations (scope_id, stop_id, session_id, due_at, chain_id, chain_count) \
+                 VALUES ((SELECT id FROM scopes WHERE name = 'default'), \
+                 '01900000-0000-7000-8000-000000002701', '{S1}', {}, 'archive-seed', 1)",
+                ts(35)
+            ),
+        )
+    } else {
+        (
+            format!(
+                "INSERT INTO limit_stops (id, host, harness, account_ref, session_id, \
+                 window_kind, model_family, stopped_at, resets_at, cooldown_until) VALUES \
+                 ('01900000-0000-7000-8000-000000002701', 'mac', 'codex', 'default', \
+                 '{S1}', 'weekly', '', {}, {}, {})",
+                ts(30),
+                ts(35),
+                ts(35)
+            ),
+            format!(
+                "INSERT INTO limit_continuations (stop_id, session_id, due_at, chain_id, chain_count) \
+                 VALUES ('01900000-0000-7000-8000-000000002701', '{S1}', {}, 'archive-seed', 1)",
+                ts(35)
+            ),
+        )
+    };
     for s in [
         format!(
             "INSERT INTO outbox (kind, payload, created_at) VALUES ('TaskChanged', '{{}}', {})",
@@ -520,6 +557,8 @@ pub async fn seed_rest(raw: &RawDb) {
              observed_at) VALUES ('{S1}', 'mac', 'codex', 'default', {})",
             ts(30)
         ),
+        limit_stop,
+        limit_continue,
         format!(
             "INSERT INTO github_health (scope, state, since) VALUES ('token', 'ok', {})",
             ts(30)
