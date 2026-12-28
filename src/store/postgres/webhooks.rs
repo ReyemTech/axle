@@ -302,7 +302,8 @@ impl PostgresStore {
         let deliveries = sqlx::query(
             "DELETE FROM forge_webhook_deliveries WHERE ctid IN (
                  SELECT ctid FROM forge_webhook_deliveries
-                  WHERE scope_id = axl_current_scope() AND received_at < $1 LIMIT $2)",
+                  WHERE scope_id = axl_current_scope() AND received_at < $1
+                    AND (state = 'done' OR body IS NULL) LIMIT $2)",
         )
         .bind(before)
         .bind(batch)

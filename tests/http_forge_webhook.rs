@@ -1359,6 +1359,53 @@ async fn redelivery_of_a_queued_delivery_is_a_duplicate() {
     assert_eq!(a.count(|r| r.accepted).await, 1);
 }
 
+/// A drain claims only the deliveries it works at once: one behind a running batch holds no
+/// lease, so it is never left waiting out a lease another replica would take it over on.
+#[tokio::test]
+async fn a_drain_leases_only_the_deliveries_it_is_working() {
+    use axle::http::forge::DRAIN_PARALLEL;
+    let a = app().await;
+    a.auto();
+    let total = DRAIN_PARALLEL + 1;
+    for n in 1..=total {
+        let r = send(
+            &a,
+            "pull_request",
+            Some(&format!("d{n}")),
+            &pr_body(n as i64, Some(77)),
+        )
+        .await;
+        assert_eq!(r.body["outcome"], "queued");
+    }
+    let mut held = a.counted.pause_at("settle_webhook_delivery");
+    let state = a.state.clone();
+    let drain =
+        tokio::spawn(async move { axle::http::forge::drain_webhook_deliveries(&state).await });
+    held.reached().await;
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", a._db.path().display()))
+        .await
+        .unwrap();
+    let (lease, attempts): (Option<String>, i64) = sqlx::query_as(
+        "SELECT lease_until, attempts FROM forge_webhook_deliveries WHERE delivery_id = ?1",
+    )
+    .bind(format!("d{total}"))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    assert_eq!(
+        (lease, attempts),
+        (None, 0),
+        "not claimed while the batch runs"
+    );
+    held.resume();
+    assert_eq!(drain.await.unwrap().unwrap(), total);
+    for n in 1..=total {
+        let (state, attempts, _, _) = a.row(&format!("d{n}")).await;
+        assert_eq!((state.as_str(), attempts), ("done", 1), "d{n}");
+    }
+}
+
 /// A GitHub failure while working a queued delivery leaves it queued with its error, and a
 /// drain after the backoff works it.
 #[tokio::test]

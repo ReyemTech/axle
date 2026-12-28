@@ -45,11 +45,15 @@ the request.
 
 **The worker:** the `webhook-deliveries` job, `JobSpec::looping(..).per_scope()`, on every
 replica. A `Notify` on `AppState` wakes it on the receiving replica; it polls every 2 s for
-retries and other replicas' deliveries. `forge::drain_webhook_deliveries` claims batches of
-16 and works up to 4 at once: `parse`, the hook's own-repo check, `apply_facts`,
+retries and other replicas' deliveries. `forge::drain_webhook_deliveries` claims 4 at a
+time and works them at once (a claimed row is always running, never waiting out its lease
+in a batch): `parse`, the hook's own-repo check, `apply_facts`,
 `enqueue_hints`, `observe`, the config-sync queue, `EngineNudge`, then settle. A failure is
 retried after `EffectsService::backoff(attempts)` (5 s doubling to 30 min); the 8th failure,
 or a stored body that no longer parses, is dead.
+
+**Prune:** `prune_webhook_log` skips queued rows (`processing` with a body), so a delivery
+older than the retention is never dropped before it is worked.
 
 **Health:** bad signature, parse, unbound, duplicate and kind-ignored are counted in the
 request as before. A queued delivery's `accepted` or `ignored` is counted by the worker

@@ -652,3 +652,49 @@ store_matrix!(dead_delivery_is_done_with_its_error, |store: Arc<
         "a dead delivery is not taken again"
     );
 });
+
+store_matrix!(
+    prune_keeps_queued_deliveries,
+    |store: Arc<dyn Store>| async move {
+        // Queued, a dead one, a done one and a legacy claim, all past retention.
+        for id in ["queued", "dead", "done"] {
+            assert!(
+                store
+                    .enqueue_webhook_delivery(&enqueue(id, b"{}", T0))
+                    .await
+                    .unwrap()
+            );
+        }
+        for item in store.claim_webhook_deliveries(T0, 10).await.unwrap() {
+            let how = match item.delivery_id.as_str() {
+                "dead" => WebhookSettle::Dead {
+                    error: "gave up".into(),
+                },
+                "done" => WebhookSettle::Done,
+                _ => WebhookSettle::Retry {
+                    at: T0,
+                    error: "500".into(),
+                },
+            };
+            assert!(settle(&store, &item, 1, how, T0).await);
+        }
+        assert!(
+            store
+                .claim_webhook_delivery("github", "github.com", "legacy", T0)
+                .await
+                .unwrap()
+        );
+        let pruned = store
+            .prune_webhook_log(T0 + Duration::days(400), 100)
+            .await
+            .unwrap();
+        assert_eq!(pruned, 3, "everything but the queued delivery");
+        let left = store
+            .claim_webhook_deliveries(T0 + Duration::days(400), 10)
+            .await
+            .unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].delivery_id, "queued");
+        assert_eq!(left[0].body, b"{}".to_vec(), "its body kept");
+    }
+);

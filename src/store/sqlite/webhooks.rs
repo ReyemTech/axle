@@ -322,7 +322,8 @@ impl SqliteStore {
         let deliveries = sqlx::query(
             "DELETE FROM forge_webhook_deliveries WHERE scope_id = ?1 AND rowid IN (
                  SELECT rowid FROM forge_webhook_deliveries
-                  WHERE scope_id = ?1 AND received_at < ?2 LIMIT ?3)",
+                  WHERE scope_id = ?1 AND received_at < ?2
+                    AND (state = 'done' OR body IS NULL) LIMIT ?3)",
         )
         .bind(in_scope)
         .bind(ts::enc(before))

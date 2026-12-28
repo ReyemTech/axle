@@ -9,7 +9,7 @@ Design: `docs/superpowers/specs/2026-12-28-webhook-async-design.md`. Task `axl-d
 3. Store: `WebhookEnqueue`, `QueuedWebhook`, `WebhookSettle`, `WEBHOOK_LEASE`,
    `WEBHOOK_MAX_ATTEMPTS` in `src/store/webhooks.rs`; the three trait methods; bodies in
    each backend's `webhooks.rs`; delegates in each backend's `mod.rs`, `metered.rs` and
-   `tests/common/pausing_store.rs`. The legacy claim skips rows with a body.
+   `tests/common/pausing_store.rs`. The legacy claim and the log prune skip rows with a body.
 4. `store_matrix!` tests in `tests/store_webhooks.rs` (dedupe while queued and after done,
    legacy takeover, order, lease expiry and the attempts fence, retry, dead) and scope
    isolation in `tests/store_isolation/webhooks.rs`.

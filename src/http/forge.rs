@@ -553,15 +553,14 @@ async fn work(
     })
 }
 
-/// Queued deliveries one drain claims at a time.
-const DRAIN_BATCH: u32 = 16;
-/// Queued deliveries worked at once.
-const DRAIN_PARALLEL: usize = 4;
+/// Queued deliveries worked at once, and claimed at once: a claimed row is always running,
+/// never waiting out its lease behind the others in a batch.
+pub const DRAIN_PARALLEL: usize = 4;
 /// How often the `webhook-deliveries` job looks for queued deliveries without a wake.
 pub const WEBHOOK_DRAIN_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Works every queued delivery of `t`'s scope that is due (the `webhook-deliveries` job's
-/// pass, and what tests call): claims them in batches, works up to `DRAIN_PARALLEL` at once,
+/// pass, and what tests call): claims `DRAIN_PARALLEL` at a time and works them at once,
 /// and settles each (done, retried after `EffectsService::backoff`, or dead after
 /// `WEBHOOK_MAX_ATTEMPTS`). Returns how many it claimed.
 pub async fn drain_webhook_deliveries(t: &AppState) -> Result<usize, crate::store::StoreError> {
@@ -570,7 +569,7 @@ pub async fn drain_webhook_deliveries(t: &AppState) -> Result<usize, crate::stor
     loop {
         let batch = t
             .store
-            .claim_webhook_deliveries(t.clock.now(), DRAIN_BATCH)
+            .claim_webhook_deliveries(t.clock.now(), DRAIN_PARALLEL as u32)
             .await?;
         if batch.is_empty() {
             return Ok(claimed);

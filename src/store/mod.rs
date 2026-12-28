@@ -3385,6 +3385,7 @@ pub trait Store: Send + Sync {
     ) -> StoreResult<Vec<WebhookHealthRow>>;
     /// Deletes up to `batch` delivery ids received before `before` and up to `batch` buckets
     /// of days before `before`'s UTC day; how many rows went.
+    /// A queued delivery (`processing` with a body) is never pruned: its work is pending.
     async fn prune_webhook_log(&self, before: OffsetDateTime, batch: u32) -> StoreResult<u64>;
 }
 
