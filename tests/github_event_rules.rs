@@ -443,18 +443,14 @@ async fn security_alert_reconcile_catches_up_newest_open_alerts() {
     .unwrap();
     f.stub.get(
         "/repos/acme/web/dependabot/alerts?state=open&sort=created&direction=desc&per_page=20",
-        vec![StubResponse::ok(json!([{"number": 11}]))],
+        vec![StubResponse::ok(
+            json!([{"number": 11, "state": "open", "security_advisory": {
+            "severity": "high", "summary": "Unsafe dependency"}}]),
+        )],
     );
     f.stub.get(
         "/repos/acme/web/code-scanning/alerts?state=open&sort=created&direction=desc&per_page=20",
         vec![StubResponse::ok(json!([]))],
-    );
-    f.stub.get(
-        "/repos/acme/web/dependabot/alerts/11",
-        vec![StubResponse::ok(
-            json!({"number": 11, "state": "open", "security_advisory": {
-            "severity": "high", "summary": "Unsafe dependency"}}),
-        )],
     );
     assert_eq!(f.rules.reconcile().await.unwrap(), 1);
     assert_eq!(f.rules.reconcile().await.unwrap(), 0);
@@ -500,7 +496,10 @@ async fn security_alert_reconcile_catches_up_missed_closures() {
     );
     f.stub.get(
         "/repos/acme/web/dependabot/alerts?state=dismissed&sort=updated&direction=desc&per_page=20",
-        vec![StubResponse::ok(json!([{"number": 12}]))],
+        vec![StubResponse::ok(
+            json!([{"number": 12, "state": "dismissed", "security_advisory": {
+            "severity": "high", "summary": "Unsafe dependency"}}]),
+        )],
     );
     f.stub.get(
         "/repos/acme/web/dependabot/alerts?state=fixed&sort=updated&direction=desc&per_page=20",
