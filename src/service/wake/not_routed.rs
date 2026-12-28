@@ -629,7 +629,9 @@ impl WakeService {
         let passed = if held.is_some() {
             Passed::default()
         } else {
-            let passed = self.passed(task, extra, judge, now).await?;
+            // Boxed: judging every session is a large future, and routing runs it inline
+            // (a 2 MiB test thread overflowed once).
+            let passed = Box::pin(self.passed(task, extra, judge, now)).await?;
             if marks.not_routed.is_none()
                 && passed.busy > 0
                 && marks.queued_at.is_none_or(|q| now - q < BUSY_GRACE)
