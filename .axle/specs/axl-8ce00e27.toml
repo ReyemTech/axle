@@ -1,0 +1,41 @@
+# .axle/specs/axl-8ce00e27.toml: event triggers (work.triggers, signed task hook, GitHub event rules)
+
+# Given a project with a delivery hook and an `on: webhook` rule keyed on /issue/id,
+# when a correctly signed matching event is POSTed to /hooks/task/{hook_id},
+# then exactly one task is created in that project with requires_plan true, the picked
+# text inside the untrusted block, and an external ref with source `trigger`.
+[[spec]]
+name = "signed-event-creates-one-framed-plan-first-task"
+run = "cargo test --test server http_task_hook::signed_event_creates_one_framed_plan_first_task"
+expect = "fail"
+
+# Given an open task created by a trigger, when a second signed event with a new
+# delivery id and the same key arrives, then no new task is created, one framed post is
+# added to the open task, and the hook answers 200 folded.
+[[spec]]
+name = "same-key-folds-into-the-open-task"
+run = "cargo test --test server http_task_hook::same_key_folds_into_the_open_task"
+expect = "fail"
+
+# Given a project with a task hook, when an event arrives with a wrong signature, a
+# timestamp more than 300 s off, or an already applied X-Axl-Delivery id, then the hook
+# answers 401, 401 and 409 and creates no task or post.
+[[spec]]
+name = "bad-signature-stale-timestamp-and-replay-create-nothing"
+run = "cargo test --test server http_task_hook::bad_signature_stale_timestamp_and_replay_create_nothing"
+expect = "fail"
+
+# Given a `ci_failed` rule, when the default branch head goes red and 20 failure hints
+# follow, then exactly one main-is-red task with source `github-event` exists.
+[[spec]]
+name = "red-default-branch-opens-one-task"
+run = "cargo test --test delivery github_event_rules::red_default_branch_opens_one_task"
+expect = "fail"
+
+# Given an unclaimed main-is-red task, when the default branch head goes green, then the
+# task is cancelled with a note naming the green head, and a later red head creates a new
+# task that names the old one.
+[[spec]]
+name = "green-default-branch-cancels-the-unclaimed-task"
+run = "cargo test --test delivery github_event_rules::green_default_branch_cancels_the_unclaimed_task"
+expect = "fail"
