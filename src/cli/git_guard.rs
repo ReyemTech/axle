@@ -58,9 +58,10 @@ pub fn auto_check_after_push(home: &Path, cwd: &Path, axl: &Path, input: &str) {
         .lines()
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
-            let local_ref = fields.next()?;
+            let _local_ref = fields.next()?;
             let local_sha = fields.next()?;
-            (local_ref == format!("refs/heads/{branch}")).then_some(local_sha.to_ascii_lowercase())
+            let remote_ref = fields.next()?;
+            (remote_ref == format!("refs/heads/{branch}")).then_some(local_sha.to_ascii_lowercase())
         })
         .any(|sha| sha == head);
     if !pushed || head.is_empty() {
