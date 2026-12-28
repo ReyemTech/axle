@@ -4076,14 +4076,32 @@ async fn planning_stops(
     let mut cards = Vec::new();
     // From the published status snapshot: no autonomy store call while it is current.
     let snap = state.autonomy.current_snapshot().await?;
+    let all_settings = settings::all_effective(&*state.store).await?;
     for n in &snap.stopped_planning {
         let agent = match n.owner_agent {
             Some(a) => Some(labels.agent_label(a).await?),
             None => None,
         };
+        let question = state.store.get_task(n.task).await?.and_then(|task| {
+            let block = task.block?;
+            let ask = block.ask?;
+            let stale_at = block.question_since.and_then(|since| {
+                all_settings
+                    .get(Some(task.project_id))
+                    .question_stale_days()
+                    .map(|days| since + time::Duration::days(days))
+            });
+            Some(HumanQuestion {
+                ask,
+                options: block.options,
+                revision: block.question_revision,
+                stale_at: stale_at.and_then(|at| at.format(&Rfc3339).ok()),
+                stale: stale_at.is_some_and(|at| now >= at),
+            })
+        });
         let at = n.next_at.unwrap_or(n.updated_at);
         cards.push(NeedCard {
-            question: None,
+            question,
             need: Need::NoProgress,
             class: Need::NoProgress.class(),
             aspect: "planning",
