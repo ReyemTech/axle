@@ -1761,6 +1761,16 @@ pub(super) async fn render_task_page_with(
                         .map(|spec| (spec.name.clone(), crate::service::specs::Status::Unreported))
                         .collect()
                 });
+            let display_head = pr_head.clone().or_else(|| {
+                check.as_ref().and_then(|event| {
+                    event
+                        .payload
+                        .as_ref()?
+                        .get("head")?
+                        .as_str()
+                        .map(str::to_owned)
+                })
+            });
             let pending =
                 if crate::service::settings::effective_or_defaults(store, Some(task.project_id))
                     .await
@@ -1791,7 +1801,7 @@ pub(super) async fn render_task_page_with(
                         SpecResultView {
                             spec,
                             status,
-                            head: head.clone(),
+                            head: display_head.clone(),
                             at: at.as_ref().map(|stamp| Stamp {
                                 text: stamp.text.clone(),
                                 iso: stamp.iso.clone(),
