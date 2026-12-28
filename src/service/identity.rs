@@ -48,6 +48,27 @@ pub enum IdentityError {
 pub struct IdentityService;
 
 impl IdentityService {
+    /// Whether an enrolled token's machine has a registered session in `project`.
+    /// Remote-backed Git projects have no local folder route, so session enrollment is the
+    /// authorization proof for a sessionless client such as `axl check`.
+    pub async fn machine_owns_project(
+        store: &dyn Store,
+        project: ProjectId,
+        token: TokenId,
+    ) -> Result<bool, StoreError> {
+        let tokens = store.list_tokens().await?;
+        let replaced: std::collections::HashMap<_, _> = tokens
+            .iter()
+            .filter_map(|t| t.replaced_by.map(|next| (t.id, next)))
+            .collect();
+        let machine = crate::store::machine_of(token, &replaced);
+        Ok(store
+            .list_sessions(Some(project))
+            .await?
+            .iter()
+            .any(|(_, session)| crate::store::machine_of(session.token_id, &replaced) == machine))
+    }
+
     /// Creates the project, agent and session on first contact; afterwards returns the
     /// existing rows. A blank or absent project key means "no home project".
     pub async fn resolve(

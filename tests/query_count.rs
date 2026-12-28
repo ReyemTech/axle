@@ -781,7 +781,9 @@ async fn store_calls_per_route() {
     // hunks once per render (`live_branch_hunks`, one read).
     // Standing jobs 3/5: the cards' "Standing job" chips read their jobs' names once per
     // render (`list_task_standing_jobs`, one batched read, none without cards).
-    budget("board, boosted", &board_boosted, 42);
+    // The boosted request creates the UI session, and the spec-wait explanation adds one
+    // batched linked-PR read (`task_prs`) for the claimed cards.
+    budget("board, boosted", &board_boosted, 43);
     // Hiding a plan card rebuilds it, with its plan's `plan_submitted` event (one read).
     budget("snooze in place", &snooze, 6);
     budget("ack in place", &ack, 7);
@@ -810,8 +812,9 @@ async fn store_calls_per_route() {
     budget("activity finished, boosted", &finished_boosted, 4);
     // The strip's shared counts include the unread count (one read).
     // Rebases 2/5: plus the same-code chips' one `live_branch_hunks` read.
-    // Standing jobs 3/5: plus the chips' one `list_task_standing_jobs` read.
-    budget("board", &board_page, 41);
+    // Standing jobs 3/5: plus the chips' one `list_task_standing_jobs` read. Claimed cards'
+    // Claimed cards' spec waits add one batched `task_prs` read.
+    budget("board", &board_page, 43);
     // Projects: one read each for the projects, deliveries, settings, webhook health and
     // every project's App repository links (the filters), the task lists by state Home reads
     // too, and the top bar; nothing per project.

@@ -15,7 +15,7 @@ use crate::domain::{
     Actor, Address, AgentId, DeliveryStage, DependUntil, Eligibility, Importance, LinkKind,
     Message, MessageId, MessageKind, PlanState, PrLinkedBy, PrState, Priority, ProjectId,
     ReleaseSource, RequestState, SessionId, Task, TaskEvent, TaskEventKind, TaskId, TaskLink,
-    TaskStageRow, TaskStatus, TokenId, WaitingOn, WakeTrigger, Workspace, short_id,
+    TaskPr, TaskStageRow, TaskStatus, TokenId, WaitingOn, WakeTrigger, Workspace, short_id,
 };
 use crate::events::{Event, EventBus};
 use crate::service::announce::Notifier;
@@ -58,6 +58,17 @@ pub struct FilesCheck {
     /// Files left out: names no glob can hold, and any past `MAX_CHECK_FILES`.
     pub skipped: usize,
     pub overlaps: Vec<Overlap>,
+}
+
+/// The report from a machine-authenticated `/v1/checks` request with no session.
+pub struct ProjectCheck<'a> {
+    pub project: ProjectId,
+    pub branch: &'a str,
+    pub host: &'a str,
+    pub token_label: &'a str,
+    pub report: &'a crate::check::Report,
+    pub specs: &'a [crate::service::specs::Reported],
+    pub dirty: bool,
 }
 
 /// The most links one task may have (both directions count); the store enforces it.
@@ -3456,6 +3467,16 @@ impl TaskService {
             }
         })?;
         let mut payload = g::payload(&head, report, dirty);
+        payload["host"] = serde_json::json!(caller.agent.host);
+        let token_label = self
+            .store
+            .list_tokens()
+            .await?
+            .into_iter()
+            .find(|token| token.id == caller.session.token_id)
+            .map(|token| token.label)
+            .unwrap_or_else(|| "enrolled machine".into());
+        payload["token_label"] = serde_json::json!(token_label);
         if !specs.is_empty() {
             payload["specs"] = serde_json::json!(specs);
         }
@@ -3493,6 +3514,15 @@ impl TaskService {
             if !on_branch {
                 continue;
             }
+            let pr = self.store.task_pr(task.id).await?;
+            payload["current"] = serde_json::json!(pr.as_ref().is_some_and(|pr| {
+                pr.state == crate::domain::PrState::Open
+                    && pr.head_ref.as_deref() == Some(branch)
+                    && pr
+                        .head_sha
+                        .as_deref()
+                        .is_some_and(|sha| sha.eq_ignore_ascii_case(&head))
+            }));
             let event = self.event(
                 task.id,
                 actor_of(caller),
@@ -3527,6 +3557,169 @@ impl TaskService {
             recorded.push(task);
         }
         Ok(recorded)
+    }
+
+    /// Records a check made by an enrolled machine token without requiring an agent session.
+    /// Tasks are limited to this project and matched by their open PR branch or task short id.
+    pub async fn record_check_for_project(
+        &self,
+        check: ProjectCheck<'_>,
+    ) -> Result<Vec<Task>, TaskError> {
+        use crate::service::guardrails as g;
+        let ProjectCheck {
+            project,
+            branch,
+            host,
+            token_label,
+            report,
+            specs,
+            dirty,
+        } = check;
+        let branch = branch.trim();
+        if branch.is_empty() {
+            return Err(TaskError::InvalidField {
+                field: "branch",
+                reason: "is required",
+            });
+        }
+        let head = g::validate(report).map_err(|reason| TaskError::InvalidField {
+            field: "report",
+            reason,
+        })?;
+        crate::service::specs::validate_reported(specs).map_err(|reason| {
+            TaskError::InvalidField {
+                field: "specs",
+                reason,
+            }
+        })?;
+        let mut payload = g::payload(&head, report, dirty);
+        payload["run_id"] = serde_json::Value::String(Uuid::now_v7().to_string());
+        payload["host"] = serde_json::json!(host.trim());
+        payload["token_label"] = serde_json::json!(token_label.trim());
+        if !specs.is_empty() {
+            payload["specs"] = serde_json::json!(specs);
+        }
+        let mut tasks = Vec::new();
+        for status in [
+            TaskStatus::Planning,
+            TaskStatus::Claimed,
+            TaskStatus::Blocked,
+            TaskStatus::Review,
+            TaskStatus::Delivering,
+        ] {
+            tasks.extend(
+                self.store
+                    .list_tasks(&TaskFilter {
+                        project: Some(project),
+                        status: Some(status),
+                        ..TaskFilter::default()
+                    })
+                    .await?,
+            );
+        }
+        let task_ids: Vec<TaskId> = tasks.iter().map(|task| task.id).collect();
+        let mut prs_by_task: std::collections::HashMap<TaskId, Vec<TaskPr>> =
+            std::collections::HashMap::new();
+        for pr in self.store.task_prs(&task_ids).await? {
+            prs_by_task.entry(pr.task_id).or_default().push(pr);
+        }
+        let project_key = self
+            .store
+            .get_project(project)
+            .await?
+            .map(|p| p.key.to_ascii_lowercase())
+            .unwrap_or_default();
+        let expected_repo = crate::shared::links::repo_of_key(&project_key)
+            .map(|repo| repo.to_string())
+            .unwrap_or_default();
+        let id_in_branch = Self::check_task_short_id(branch);
+        let short_task = if let Some(short) = id_in_branch {
+            let short = format!("axl-{short}");
+            self.store.task_by_short_id(project, &short).await?
+        } else {
+            None
+        };
+        let mut recorded = Vec::new();
+        for task in tasks {
+            let pr = crate::store::current_pr(
+                prs_by_task
+                    .get(&task.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default(),
+            );
+            let linked = pr.as_ref().is_some_and(|p| {
+                p.state == crate::domain::PrState::Open
+                    && p.repo.eq_ignore_ascii_case(&expected_repo)
+                    && p.head_ref.as_deref() == Some(branch)
+            });
+            if !linked && short_task != Some(task.id) {
+                continue;
+            }
+            let current = pr.as_ref().is_some_and(|p| {
+                p.state == crate::domain::PrState::Open
+                    && p.repo.eq_ignore_ascii_case(&expected_repo)
+                    && p.head_ref.as_deref() == Some(branch)
+                    && p.head_sha
+                        .as_deref()
+                        .is_some_and(|sha| sha.eq_ignore_ascii_case(&head))
+            });
+            payload["current"] = serde_json::json!(current);
+            let note = format!(
+                "{} (checked by {} / {})",
+                g::note(&head, report, dirty),
+                host.trim(),
+                token_label.trim()
+            );
+            let event = self.event(
+                task.id,
+                Actor::Human,
+                TaskEventKind::Checked,
+                Some(note),
+                Some(payload.clone()),
+            );
+            self.store.append_task_event(&event).await?;
+            for (rule, reason) in g::reasons(report) {
+                let msg = Message {
+                    id: MessageId::new(),
+                    project_id: Some(task.project_id),
+                    from: Actor::Human,
+                    to: Address::Task(task.id),
+                    subject: Some(format!("guardrail override: {rule} at {}", g::short(&head))),
+                    body: format!(
+                        "Rule `{rule}` was overridden at {}: {reason}",
+                        g::short(&head)
+                    ),
+                    importance: Importance::Normal,
+                    task_id: Some(task.id),
+                    reply_to: None,
+                    created_at: self.clock.now(),
+                    kind: MessageKind::System,
+                    options: Vec::new(),
+                };
+                if let Some(stored) = self.store.insert_message_once(&msg).await? {
+                    self.message_created(&stored).await;
+                }
+            }
+            self.changed(&task, TaskEventKind::Checked).await;
+            recorded.push(task);
+        }
+        Ok(recorded)
+    }
+
+    /// A task short id may have a descriptive branch suffix, e.g. `fix/axl-1234abcd-check`.
+    fn check_task_short_id(branch: &str) -> Option<&str> {
+        branch.match_indices("axl-").find_map(|(offset, _)| {
+            let before = branch[..offset].chars().next_back();
+            if before.is_some_and(|c| c.is_ascii_alphanumeric()) {
+                return None;
+            }
+            let rest = branch.get(offset + 4..)?;
+            let id = rest.get(..8)?;
+            let boundary = rest.get(8..).and_then(|tail| tail.chars().next());
+            (id.bytes().all(|b| b.is_ascii_hexdigit())
+                && boundary.is_none_or(|c| matches!(c, '-' | '_' | '.' | '/')))
+            .then_some(id)
+        })
     }
 
     /// Changes the title and/or body (`None` keeps each). Allowed for the creating agent and

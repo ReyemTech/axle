@@ -16,6 +16,7 @@ use crate::store::{Store, StoreResult};
 /// At most this many specs on one plan.
 pub const MAX_SPECS: usize = 20;
 
+pub use crate::shared::checks::Reported;
 pub use crate::shared::text::{
     SPEC_MAX_REPORTED as MAX_REPORTED, SPEC_NAME_MAX as NAME_MAX, SPEC_TEXT_MAX as TEXT_MAX,
 };
@@ -124,23 +125,6 @@ pub fn approved(events: &[TaskEvent]) -> Option<&TaskEvent> {
 /// The longest reported `run` accepted, in characters.
 const REPORTED_RUN_MAX: usize = 2000;
 
-/// What `axl check` reported for one spec (`POST /v1/checks`'s `specs`). Its outcome is
-/// worked out here from `expect` and `passed`, never taken from the client.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Reported {
-    /// The spec file it came from: a task's short id. Absent: it counts for any task.
-    #[serde(default)]
-    pub file: Option<String>,
-    pub name: String,
-    pub run: String,
-    pub expect: Expect,
-    /// The command exited 0 within its timeout.
-    pub passed: bool,
-    /// It timed out: a fail whatever the mark.
-    #[serde(default)]
-    pub timed_out: bool,
-}
-
 /// Why posted spec results are refused (they come from the agent's machine), or `Ok`.
 pub fn validate_reported(specs: &[Reported]) -> Result<(), &'static str> {
     if specs.len() > MAX_REPORTED {
@@ -152,6 +136,9 @@ pub fn validate_reported(specs: &[Reported]) -> Result<(), &'static str> {
         }
         if s.run.chars().count() > REPORTED_RUN_MAX {
             return Err("a spec run is too long");
+        }
+        if s.reason.as_ref().is_some_and(|r| r.chars().count() > 500) {
+            return Err("a spec failure reason is too long");
         }
         if s.file
             .as_ref()
@@ -240,6 +227,39 @@ pub fn pending(statuses: &[(String, Status)], head: &str) -> Option<String> {
             crate::service::guardrails::short(head)
         )
     })
+}
+
+/// `pending`, with the reported failure explanation when a failed check supplied one.
+pub fn pending_with_reason(
+    statuses: &[(String, Status)],
+    file: &str,
+    head: &str,
+    check: Option<&TaskEvent>,
+) -> Option<String> {
+    let mut pending = pending(statuses, head)?;
+    let name = statuses.iter().find(|(_, status)| !status.ok())?.0.as_str();
+    let Some(reason) = check
+        .and_then(|check| check.payload.as_ref())
+        .and_then(|payload| payload.get("specs"))
+        .and_then(serde_json::Value::as_array)
+        .and_then(|specs| {
+            specs.iter().find(|spec| {
+                spec.get("name").and_then(serde_json::Value::as_str) == Some(name)
+                    && spec
+                        .get("file")
+                        .and_then(serde_json::Value::as_str)
+                        .is_none_or(|reported_file| reported_file == file)
+            })
+        })
+        .and_then(|spec| spec.get("reason"))
+        .and_then(serde_json::Value::as_str)
+    else {
+        return Some(pending);
+    };
+    if !reason.trim().is_empty() {
+        pending.push_str(&format!(": {}", reason.trim()));
+    }
+    Some(pending)
 }
 
 /// The task's approved specs, each with its state at `head` (empty: no approved specs).
@@ -389,6 +409,37 @@ mod tests {
             outcomes(&approved, &file, None)
                 .iter()
                 .all(|(_, s)| *s == Unreported)
+        );
+    }
+
+    #[test]
+    fn failure_reason_must_match_the_current_task_file() {
+        let task = crate::domain::TaskId::new();
+        let check = TaskEvent {
+            id: uuid::Uuid::now_v7(),
+            task_id: task,
+            at: time::OffsetDateTime::UNIX_EPOCH,
+            actor: crate::domain::Actor::Human,
+            kind: TaskEventKind::Checked,
+            note: None,
+            payload: Some(serde_json::json!({
+                "specs": [{
+                    "file": "axl-87654321",
+                    "name": "same-name",
+                    "reason": "belongs to another task"
+                }]
+            })),
+        };
+
+        let pending = pending_with_reason(
+            &[("same-name".into(), Status::Unreported)],
+            "axl-12345678",
+            &"a".repeat(40),
+            Some(&check),
+        );
+        assert_eq!(
+            pending.as_deref(),
+            Some("spec `same-name` is unreported at aaaaaaaaaaaa")
         );
     }
 }

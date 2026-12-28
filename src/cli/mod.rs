@@ -2,6 +2,7 @@
 //! `axl service`).
 
 pub mod check;
+pub(crate) mod check_client;
 pub mod codex;
 pub mod config;
 pub mod copilot;

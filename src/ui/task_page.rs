@@ -271,6 +271,8 @@ pub struct PlanView {
 /// Approved acceptance specs with their latest check report, when one exists.
 pub struct SpecsView {
     pub rows: Vec<SpecResultView>,
+    /// The first approved spec still holding auto-complete at the current PR head.
+    pub pending: Option<String>,
 }
 
 pub struct SpecResultView {
@@ -1120,7 +1122,7 @@ async fn event_view(
         } else {
             e.kind.as_str().replace('_', " ")
         },
-        actor: labels.actor_label(e.actor).await?,
+        actor: labels.task_event_actor_label(e).await?,
         at: Stamp::new(now, e.at),
         note,
         child,
@@ -1721,6 +1723,11 @@ pub(super) async fn render_task_page_with(
         if approved.is_empty() {
             None
         } else {
+            let pr_head = store
+                .task_pr(id)
+                .await?
+                .filter(|pr| pr.state == crate::domain::PrState::Open)
+                .and_then(|pr| pr.head_sha);
             let mut before = None;
             let check = loop {
                 const CHECK_PAGE_SIZE: u32 = 32;
@@ -1741,20 +1748,48 @@ pub(super) async fn render_task_page_with(
                 }
                 before = next_before;
             };
+            let check = match pr_head.as_deref() {
+                Some(head) => store.latest_check(id, head).await?,
+                None => check,
+            };
             let statuses = check
                 .as_ref()
                 .map(|event| crate::service::specs::outcomes(&approved, &short_id(id), Some(event)))
-                .unwrap_or_default();
-            let head = check.as_ref().and_then(|event| {
-                event
-                    .payload
-                    .as_ref()?
-                    .get("head")?
-                    .as_str()
-                    .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    approved
+                        .iter()
+                        .map(|spec| (spec.name.clone(), crate::service::specs::Status::Unreported))
+                        .collect()
+                });
+            let display_head = pr_head.clone().or_else(|| {
+                check.as_ref().and_then(|event| {
+                    event
+                        .payload
+                        .as_ref()?
+                        .get("head")?
+                        .as_str()
+                        .map(str::to_owned)
+                })
             });
+            let pending =
+                if crate::service::settings::effective_or_defaults(store, Some(task.project_id))
+                    .await
+                    .auto_complete()
+                {
+                    pr_head.as_deref().and_then(|head| {
+                        crate::service::specs::pending_with_reason(
+                            &statuses,
+                            &short_id(id),
+                            head,
+                            check.as_ref(),
+                        )
+                    })
+                } else {
+                    None
+                };
             let at = check.as_ref().map(|event| Stamp::new(now, event.at));
             Some(SpecsView {
+                pending,
                 rows: approved
                     .into_iter()
                     .map(|spec| {
@@ -1766,7 +1801,7 @@ pub(super) async fn render_task_page_with(
                         SpecResultView {
                             spec,
                             status,
-                            head: head.clone(),
+                            head: display_head.clone(),
                             at: at.as_ref().map(|stamp| Stamp {
                                 text: stamp.text.clone(),
                                 iso: stamp.iso.clone(),

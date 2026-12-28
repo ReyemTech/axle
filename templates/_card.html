@@ -37,6 +37,7 @@
   <h3 class="card-title"><a class="card-link" href="/ui/tasks/{{ card.id }}">{{ card.title }}</a></h3>
   {% if let Some(source) = card.source_link %}<a class="task-source-link" href="{{ source }}" rel="noopener noreferrer" target="_blank">GitHub issue<span class="visually-hidden"> for {{ card.title }}, opens in a new tab</span></a>{% endif %}
   {% if let Some(r) = card.blocked_line %}<p class="card-blocked"><span class="card-blocked-label">{% if card.blocked_on_you %}Blocked on you:{% else %}Blocked:{% endif %}</span> <span class="card-blocked-reason" title="Agent-written">{{ r }}</span></p>{% endif %}
+  {% if let Some(wait) = card.specs_wait %}<p class="card-blocked"><span class="card-blocked-label">Waiting on specs:</span> {{ wait }}; run <code>axl check</code>.</p>{% endif %}
   {% if let Some((pid, ptitle)) = card.parent %}<p class="card-parent">Subtask of <a href="/ui/tasks/{{ pid }}">{{ ptitle }}</a></p>{% endif %}
   <div class="card-meta">
     {% if card.status != "requested" %}<span class="state" data-status="{{ card.status }}" data-aspect="{{ card.aspect }}">{% call ui::state_with(card.aspect) %}<span class="status">{{ card.label }}</span>{% endcall %}{% if let Some(st) = card.stage %} <span class="stage-word">{{ st }}</span>{% endif %}</span>{% endif %}

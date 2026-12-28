@@ -1,0 +1,19 @@
+[[spec]]
+name = "check-records-by-pr-without-session"
+run = "cargo test --test store_work store_workspace::a_check_without_a_session_goes_on_the_task_of_the_branchs_pr"
+expect = "pass"
+
+[[spec]]
+name = "axl-check-posts-with-machine-token"
+run = "cargo test --test client git_guard::axl_check_without_a_session_records_on_the_branch_task"
+expect = "pass"
+
+[[spec]]
+name = "task-page-names-the-spec-wait"
+run = "cargo test --test ui tasks::the_task_page_says_which_spec_auto_complete_waits_on"
+expect = "pass"
+
+[[spec]]
+name = "push-runs-specs-detached"
+run = "cargo test --test client git_guard::a_push_runs_the_branch_specs_and_records_them"
+expect = "pass"

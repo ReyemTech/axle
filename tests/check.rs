@@ -118,7 +118,8 @@ fn a_passing_rule_gets_the_changed_files_and_exits_0() {
     assert!(text.contains("| `ok` | pass |"), "{text}");
     // No Axle session runs it: the result is not recorded, and that changes nothing.
     assert!(
-        stderr(&out).contains("axl check: not recorded (no Axle session found)"),
+        stderr(&out)
+            .contains("axl check: not recorded (no token (set AXL_TOKEN or write ~/.axl/token))"),
         "{}",
         stderr(&out)
     );
@@ -444,7 +445,8 @@ fn pass_and_xfail_exit_0() {
     // No rules file: the spec results are still posted, with an empty rules list (here no
     // Axle session runs it, so they are not recorded).
     assert!(
-        stderr(&out).contains("axl check: not recorded (no Axle session found)"),
+        stderr(&out)
+            .contains("axl check: not recorded (no token (set AXL_TOKEN or write ~/.axl/token))"),
         "{}",
         stderr(&out)
     );

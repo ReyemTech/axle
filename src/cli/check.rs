@@ -7,9 +7,9 @@
 //! itself print one line on stderr and check nothing of that kind (fail open).
 //!
 //! The result (the rules', and the specs' from the branch's own spec file) is then posted to
-//! the Axle server (`POST /v1/checks`) for the session that runs it, found like the git guard
-//! finds it; the server records it on the tasks that session holds on the branch. Recording is fail-open too: no session, no token or no
-//! server prints one line on stderr and changes nothing else.
+//! the Axle server (`POST /v1/checks`) for the local session or enrolled machine token.
+//! The server records it on the session's tasks or the repository's matching PR/task. Recording
+//! is fail-open too: no token or server prints one line on stderr and changes nothing else.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -156,10 +156,7 @@ pub async fn run(args: CheckArgs) -> ExitCode {
                 && r.run.chars().count() <= TEXT_MAX
         })
         .take(MAX_REPORTED)
-        .map(|r| check::specs::SpecResult {
-            output: String::new(),
-            ..r.clone()
-        })
+        .cloned()
         .collect();
     // With specs but no rules configured, an empty rules report carries them and the head.
     let posted = match &report {
@@ -322,7 +319,7 @@ async fn post(
     struct Reply {
         tasks: Vec<String>,
     }
-    let (client, url, token, session_id) = server()?;
+    let server = super::check_client::for_repo(root, RECORD_TIMEOUT)?;
     let branch = check::git::branch(root).ok_or("not on a branch")?;
     // The server stores neither the changed files nor rule output: a large diff must not
     // push the body past its size limit.
@@ -333,14 +330,37 @@ async fn post(
         r.note = None;
     }
     let mut body = serde_json::to_value(&slim).map_err(|e| e.to_string())?;
-    body["session_id"] = serde_json::json!(session_id);
+    if let Some(session) = server.session {
+        body["session_id"] = serde_json::json!(session);
+    }
+    body["project_key"] = serde_json::json!(server.project);
+    body["folder"] = serde_json::json!(server.folder);
+    body["host"] = serde_json::json!(server.host);
     body["branch"] = serde_json::json!(branch);
     // A run on uncommitted changes checked a tree no push carries: it never passes `head`.
     body["dirty"] = serde_json::json!(dirty);
-    body["specs"] = serde_json::json!(specs);
-    let res = client
-        .post(format!("{url}/v1/checks"))
-        .bearer_auth(token)
+    body["specs"] = serde_json::json!(
+        specs
+            .iter()
+            .map(|spec| crate::shared::checks::Reported {
+                file: Some(spec.file.clone()),
+                name: spec.name.clone(),
+                run: spec.run.clone(),
+                expect: spec.expect,
+                passed: spec.passed,
+                timed_out: spec.timed_out,
+                reason: (!spec.output.trim().is_empty()).then(|| spec
+                    .output
+                    .chars()
+                    .take(500)
+                    .collect()),
+            })
+            .collect::<Vec<_>>()
+    );
+    let res = server
+        .client
+        .post(format!("{}/v1/checks", server.url))
+        .bearer_auth(server.token)
         .json(&body)
         .send()
         .await

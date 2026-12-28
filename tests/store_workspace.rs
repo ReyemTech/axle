@@ -1008,6 +1008,117 @@ fn check_report(
 }
 
 store_matrix!(
+    a_check_without_a_session_goes_on_the_task_of_the_branchs_pr,
+    |store: Arc<dyn Store>| async move {
+        use axle::check::Status;
+        let env = Env::new(store);
+        let owner = env.session("mac").await;
+        let task = env.claimed(&owner, false).await;
+        let branch = format!("fix/{}", axle::domain::short_id(task.id));
+        let head = "a".repeat(40);
+        let report = check_report(&head, Status::Pass, None);
+        let got = env
+            .svc
+            .record_check_for_project(axle::service::tasks::ProjectCheck {
+                project: project_of(&owner),
+                branch: &branch,
+                host: "creed",
+                token_label: "creed-token",
+                report: &report,
+                specs: &[],
+                dirty: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(got.iter().map(|t| t.id).collect::<Vec<_>>(), vec![task.id]);
+        let check = env
+            .store
+            .latest_check(task.id, &head)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(check.actor, Actor::Human);
+        let payload = check.payload.unwrap();
+        assert_eq!(payload["host"], "creed");
+        assert_eq!(payload["token_label"], "creed-token");
+        assert_eq!(payload["current"], false);
+    }
+);
+
+store_matrix!(
+    a_sessionless_check_matches_a_pr_for_a_nested_project_key,
+    |store: Arc<dyn Store>| async move {
+        use axle::check::Status;
+        use axle::domain::{PrLinkedBy, PrState};
+        use axle::store::{LinkPrRequest, NewTaskPr, PrSnapshot};
+
+        let env = Env::new(store);
+        let owner = env
+            .session_in("github.com/acme/mono/web", None, "mac")
+            .await;
+        let task = env.claimed(&owner, false).await;
+        let branch = "feature/check-by-linked-pr";
+        let head = "a".repeat(40);
+        env.store
+            .link_pr(&LinkPrRequest {
+                task: task.id,
+                pr: NewTaskPr {
+                    repo: "acme/mono".into(),
+                    number: Some(123),
+                    url: "https://github.com/acme/mono/pull/123".into(),
+                    linked_by: PrLinkedBy::Agent,
+                    project_id: None,
+                },
+                actor: Actor::Agent(owner.agent.id, owner.session.id),
+                token: Some(owner.session.token_id),
+                now: T0,
+            })
+            .await
+            .unwrap();
+        env.store
+            .update_pr_snapshot(
+                &PrSnapshot {
+                    repo: "acme/mono".into(),
+                    number: 123,
+                    state: PrState::Open,
+                    title: "Nested project PR".into(),
+                    head_ref: branch.into(),
+                    head_sha: head.clone(),
+                    base_ref: "main".into(),
+                    default_branch: Some("main".into()),
+                    merged_at: None,
+                    merge_commit_sha: None,
+                    mergeable: None,
+                    opened_at: None,
+                },
+                T0,
+            )
+            .await
+            .unwrap();
+        let report = check_report(&head, Status::Pass, None);
+
+        let got = env
+            .svc
+            .record_check_for_project(axle::service::tasks::ProjectCheck {
+                project: project_of(&owner),
+                branch,
+                host: "creed",
+                token_label: "creed-token",
+                report: &report,
+                specs: &[],
+                dirty: false,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            got.iter().map(|task| task.id).collect::<Vec<_>>(),
+            vec![task.id]
+        );
+    }
+);
+
+store_matrix!(
     a_check_goes_on_held_tasks_on_its_branch_and_latest_check_reads_by_head,
     |store: Arc<dyn Store>| async move {
         use axle::check::Status;

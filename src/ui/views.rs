@@ -18,7 +18,8 @@ use super::SessionCtx;
 use crate::delivery::stages::column as stage_column;
 use crate::domain::{
     Actor, Address, Agent, AgentId, DeliveryStage, Importance, PlanState, PrState, Priority,
-    Project, ProjectId, SessionId, Task, TaskEventKind, TaskId, TaskPr, TaskStatus, short_id,
+    Project, ProjectId, SessionId, Task, TaskEvent, TaskEventKind, TaskId, TaskPr, TaskStatus,
+    short_id,
 };
 use crate::events::Event;
 use crate::http::AppState;
@@ -187,6 +188,8 @@ pub(super) struct Labels<'a> {
     children: HashMap<TaskId, Vec<Task>>,
     /// `task_prs`'s reads: each task's PRs in stack order (empty: none).
     prs: HashMap<TaskId, Vec<crate::domain::TaskPr>>,
+    /// Claimed-card spec waits, prefetched for each card group.
+    spec_waits: HashMap<TaskId, Option<String>>,
     /// Set by `only`: `tasks_in` reads just these tasks, one at a time (building one Needs
     /// you card, not the whole list).
     only: Option<Vec<TaskId>>,
@@ -214,6 +217,7 @@ impl<'a> Labels<'a> {
             heartbeats: HashMap::new(),
             by_status: HashMap::new(),
             prs: HashMap::new(),
+            spec_waits: HashMap::new(),
             children: HashMap::new(),
             only: None,
             only_read: None,
@@ -347,10 +351,19 @@ impl<'a> Labels<'a> {
             .collect())
     }
 
-    /// Reads the children of every task in `tasks` not read yet, and of their parents (a
-    /// follow-up beside a card's task, `cached_children`), and their holders' heartbeats, in
-    /// one read each, for the cards about to be built (`children`, `heartbeat`).
+    /// Reads the claimed tasks' PRs, then the children of every task in `tasks` not read yet,
+    /// and of their parents (a follow-up beside a card's task, `cached_children`), and their
+    /// holders' heartbeats, in one read each for the cards about to be built.
     pub(super) async fn prefetch_children(&mut self, tasks: &[Task]) -> StoreResult<()> {
+        self.prefetch_children_with_settings(tasks, None).await
+    }
+
+    async fn prefetch_children_with_settings(
+        &mut self,
+        tasks: &[Task],
+        settings: Option<&crate::service::settings::AllEffective>,
+    ) -> StoreResult<()> {
+        self.prefetch_spec_waits(tasks, settings).await?;
         let missing: Vec<TaskId> = tasks
             .iter()
             .flat_map(|t| std::iter::once(t.id).chain(t.parent_id))
@@ -387,6 +400,37 @@ impl<'a> Labels<'a> {
                 self.heartbeats.insert(s.id, Some(s.last_heartbeat_at));
             }
         }
+        Ok(())
+    }
+
+    /// Spec waits need the open PR head, approval history and check history. Fetch those in
+    /// batches for the claimed cards before `card` renders each one.
+    async fn prefetch_spec_waits(
+        &mut self,
+        tasks: &[Task],
+        settings: Option<&crate::service::settings::AllEffective>,
+    ) -> StoreResult<()> {
+        let missing: Vec<Task> = tasks
+            .iter()
+            .filter(|task| {
+                task.status == TaskStatus::Claimed && !self.spec_waits.contains_key(&task.id)
+            })
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let loaded_settings;
+        let settings = if let Some(settings) = settings {
+            settings
+        } else {
+            loaded_settings = crate::service::settings::all_effective(self.store).await?;
+            &loaded_settings
+        };
+        let ids: Vec<TaskId> = missing.iter().map(|task| task.id).collect();
+        let prs = self.task_prs(&ids).await?;
+        let waits = super::checks::specs_waits(self.store, &missing, &prs, settings).await?;
+        self.spec_waits.extend(waits);
         Ok(())
     }
 
@@ -495,6 +539,26 @@ impl<'a> Labels<'a> {
         }
     }
 
+    /// Sessionless `axl check` events are stored without a session actor. Keep their
+    /// machine provenance visible instead of making the human appear to have run them.
+    pub(super) async fn task_event_actor_label(
+        &mut self,
+        event: &TaskEvent,
+    ) -> StoreResult<String> {
+        if event.kind == TaskEventKind::Checked
+            && let Some(payload) = event.payload.as_ref()
+            && let (Some(host), Some(token_label)) = (
+                payload.get("host").and_then(serde_json::Value::as_str),
+                payload
+                    .get("token_label")
+                    .and_then(serde_json::Value::as_str),
+            )
+        {
+            return Ok(format!("axl check on {host} ({token_label})"));
+        }
+        self.actor_label(event.actor).await
+    }
+
     /// Who a message is addressed to, for people.
     pub(super) async fn address_label(&mut self, to: Address) -> StoreResult<String> {
         Ok(match to {
@@ -543,6 +607,8 @@ pub struct CardView {
     pub blocked_line: Option<String>,
     /// A blocked task waits on the human.
     pub blocked_on_you: bool,
+    /// The first approved spec holding auto-complete at the current PR head.
+    pub specs_wait: Option<String>,
     /// The viewer chose compact cards: one line of state, title, holder, lease and the
     /// attention chips.
     pub compact: bool,
@@ -1181,6 +1247,7 @@ async fn card(labels: &mut Labels<'_>, ctx: CardCtx, task: &Task) -> StoreResult
         None => None,
     };
     let (aspect, label) = state_mark(task);
+    let specs_wait = labels.spec_waits.get(&task.id).cloned().flatten();
     Ok(CardView {
         id: task.id.to_string(),
         // A request's words are another agent's: shown defused, on one line, and cut.
@@ -1206,6 +1273,7 @@ async fn card(labels: &mut Labels<'_>, ctx: CardCtx, task: &Task) -> StoreResult
             .block
             .as_ref()
             .is_some_and(|b| b.waiting_on == Some(crate::domain::WaitingOn::Human)),
+        specs_wait,
         compact: false,
         urgent: false,
         plan_only: task.plan_only,
@@ -2179,7 +2247,17 @@ async fn columns(
             if stage_columns {
                 out.extend(
                     stages
-                        .columns(labels, ctx, compact, &urgent, &overlaps, project.is_none())
+                        .columns(
+                            labels,
+                            StageColumnsCtx {
+                                ctx,
+                                compact,
+                                urgent: &urgent,
+                                overlaps: &overlaps,
+                                show_project: project.is_none(),
+                                all_settings: &all_settings,
+                            },
+                        )
                         .await?,
                 );
             } else {
@@ -2191,7 +2269,11 @@ async fn columns(
                     cap,
                     expand,
                 };
-                out.extend(stages.shipping(labels, ctx, shipping).await?);
+                out.extend(
+                    stages
+                        .shipping(labels, ctx, shipping, &all_settings)
+                        .await?,
+                );
             }
         }
         let mut done = None;
@@ -2267,7 +2349,9 @@ async fn columns(
         // One read of the blockers of every open card in the column.
         let blocked_by = BlockedBy::load(&*state.store, &tasks).await?;
         let mut cards = Vec::with_capacity(tasks.len());
-        labels.prefetch_children(&tasks).await?;
+        labels
+            .prefetch_children_with_settings(&tasks, Some(&all_settings))
+            .await?;
         for t in &tasks {
             let mut c = card(labels, ctx, t).await?;
             c.blocked_by = blocked_by.of(t.id);
@@ -2322,7 +2406,9 @@ async fn columns(
                 .await?;
             asks.retain(|t| t.parent_id.is_none());
             asks.sort_by_key(|t| (Reverse(t.priority.rank()), t.created_at, t.id));
-            labels.prefetch_children(&asks).await?;
+            labels
+                .prefetch_children_with_settings(&asks, Some(&all_settings))
+                .await?;
             for t in &asks {
                 requested.push(card(labels, ctx, t).await?);
             }
@@ -2427,6 +2513,15 @@ struct ShippingCtx<'a> {
     scope: Scope,
     cap: usize,
     expand: &'a Expand,
+}
+
+struct StageColumnsCtx<'a> {
+    ctx: CardCtx,
+    compact: bool,
+    urgent: &'a HashSet<TaskId>,
+    overlaps: &'a OverlapCounts,
+    show_project: bool,
+    all_settings: &'a crate::service::settings::AllEffective,
 }
 
 /// The delivery decoration of a single live card, as the board gives it: PR chip, and for a
@@ -2682,13 +2777,16 @@ impl StageBoard {
         labels: &mut Labels<'_>,
         ctx: CardCtx,
         board: ShippingCtx<'_>,
+        all_settings: &crate::service::settings::AllEffective,
     ) -> StoreResult<Option<ColumnView>> {
         if self.stages.is_empty() && self.tagged.is_empty() {
             return Ok(None);
         }
         let mut ranked = Vec::with_capacity(self.tagged.len());
         let tasks: Vec<Task> = self.tagged.iter().map(|(t, _)| t.clone()).collect();
-        labels.prefetch_children(&tasks).await?;
+        labels
+            .prefetch_children_with_settings(&tasks, Some(all_settings))
+            .await?;
         let ids: Vec<TaskId> = tasks.iter().map(|t| t.id).collect();
         let rows = if ids.is_empty() {
             Vec::new()
@@ -2798,15 +2896,21 @@ impl StageBoard {
     async fn columns(
         &self,
         labels: &mut Labels<'_>,
-        ctx: CardCtx,
-        compact: bool,
-        urgent: &HashSet<TaskId>,
-        overlaps: &OverlapCounts,
-        show_project: bool,
+        options: StageColumnsCtx<'_>,
     ) -> StoreResult<Vec<ColumnView>> {
+        let StageColumnsCtx {
+            ctx,
+            compact,
+            urgent,
+            overlaps,
+            show_project,
+            all_settings,
+        } = options;
         let mut out = Vec::with_capacity(self.stages.len());
         let tasks: Vec<Task> = self.placed.iter().map(|p| p.2.clone()).collect();
-        labels.prefetch_children(&tasks).await?;
+        labels
+            .prefetch_children_with_settings(&tasks, Some(all_settings))
+            .await?;
         for stage in &self.stages {
             let mut cards = Vec::new();
             let mut here: Vec<_> = self.placed.iter().filter(|p| p.0 == *stage).collect();
@@ -3431,6 +3535,9 @@ async fn task_frames(state: &AppState, event: &Event) -> UiResult<Frames> {
         frames.push(("board".into(), PING.into()));
     }
     let mut labels = Labels::load(&*state.store).await?;
+    labels
+        .prefetch_children(std::slice::from_ref(&root))
+        .await?;
     let ctx = CardCtx::of(state);
     let mut card = card(&mut labels, ctx, &root).await?;
     card.blocked_by = blocked_by_one(&*state.store, &root).await?;

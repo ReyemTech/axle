@@ -486,7 +486,7 @@ async fn events(
             task_title: row.task_title,
             project: labels.project(row.project_id),
             kind,
-            actor: labels.actor_label(row.event.actor).await?,
+            actor: labels.task_event_actor_label(&row.event).await?,
             at,
             ago: ago(now, row.event.at),
             note: row.event.note,

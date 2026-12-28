@@ -2061,6 +2061,122 @@ async fn task_page_shows_latest_report_for_approved_specs() {
 }
 
 #[tokio::test]
+async fn the_task_page_says_which_spec_auto_complete_waits_on() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let t = submitted_plan(&app, &a, "Spec wait").await;
+    propose_with_specs(&app, &a, t.id).await;
+    let history = app.state.store.task_events(t.id).await.unwrap();
+    let submitted = history
+        .iter()
+        .rev()
+        .find(|e| e.kind == axle::domain::TaskEventKind::PlanSubmitted)
+        .unwrap();
+    let plan: axle::domain::MessageId = submitted.payload.as_ref().unwrap()["plan"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    app.state.tasks.approve_plan(t.id, plan).await.unwrap();
+    app.state
+        .store
+        .append_task_event(&axle::domain::TaskEvent {
+            id: uuid::Uuid::new_v4(),
+            task_id: t.id,
+            at: app.state.clock.now(),
+            actor: Actor::Human,
+            kind: axle::domain::TaskEventKind::Checked,
+            note: None,
+            payload: Some(serde_json::json!({
+                "head": "0123456789abcdef0123456789abcdef01234567",
+                "dirty": false,
+                "specs": [],
+                "host": "creed",
+                "token_label": "build-token"
+            })),
+        })
+        .await
+        .unwrap();
+    let page = app.get(&format!("/ui/tasks/{}", t.id), Some(&cookie)).await;
+    let no_pr_wait = select_texts(&page, "#specs [role=status]").join(" ");
+    assert!(!no_pr_wait.contains("Waiting on spec"), "{no_pr_wait}");
+    assert!(
+        select_texts(&page, ".event-actor")
+            .iter()
+            .any(|actor| actor == "axl check on creed (build-token)"),
+        "{}",
+        select_texts(&page, ".event-actor").join(" | ")
+    );
+
+    app.state
+        .delivery
+        .link_pr(
+            Caller::Agent(&a),
+            t.id,
+            "https://github.com/acme/web-app/pull/123",
+        )
+        .await
+        .unwrap();
+    app.state
+        .store
+        .update_pr_snapshot(
+            &axle::store::PrSnapshot {
+                repo: "acme/web-app".into(),
+                number: 123,
+                state: axle::domain::PrState::Open,
+                title: "Spec wait".into(),
+                head_ref: "feature/spec-wait".into(),
+                head_sha: "0123456789abcdef0123456789abcdef01234567".into(),
+                base_ref: "main".into(),
+                default_branch: Some("main".into()),
+                merged_at: None,
+                merge_commit_sha: None,
+                mergeable: Some("clean".into()),
+                opened_at: None,
+            },
+            app.state.clock.now(),
+        )
+        .await
+        .unwrap();
+    let page = app.get(&format!("/ui/tasks/{}", t.id), Some(&cookie)).await;
+    let wait = select_texts(&page, "#specs [role=status]").join(" ");
+    assert!(
+        wait.contains("Waiting on spec `reads-bucket` is unreported at 0123456789ab"),
+        "{wait}"
+    );
+    assert!(wait.contains("axl check"), "{wait}");
+
+    app.state
+        .store
+        .update_pr_snapshot(
+            &axle::store::PrSnapshot {
+                repo: "acme/web-app".into(),
+                number: 123,
+                state: axle::domain::PrState::Closed,
+                title: "Spec wait".into(),
+                head_ref: "feature/spec-wait".into(),
+                head_sha: "0123456789abcdef0123456789abcdef01234567".into(),
+                base_ref: "main".into(),
+                default_branch: Some("main".into()),
+                merged_at: None,
+                merge_commit_sha: None,
+                mergeable: Some("clean".into()),
+                opened_at: None,
+            },
+            app.state.clock.now(),
+        )
+        .await
+        .unwrap();
+    let page = app.get(&format!("/ui/tasks/{}", t.id), Some(&cookie)).await;
+    let closed_pr_wait = select_texts(&page, "#specs [role=status]").join(" ");
+    assert!(
+        !closed_pr_wait.contains("Waiting on spec"),
+        "{closed_pr_wait}"
+    );
+}
+
+#[tokio::test]
 async fn task_history_shows_why_the_router_picked_a_session() {
     let app = app().await;
     let cookie = app.login().await;

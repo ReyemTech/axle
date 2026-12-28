@@ -119,6 +119,7 @@
   {% if let Some(report) = specs %}
   <section id="specs" class="panel" aria-label="Specs">
     <h2 class="panel-title">Specs</h2>
+    {% if let Some(wait) = report.pending %}<p class="check-flag" role="status">Waiting on {{ wait }}; run <code>axl check</code> on the branch.</p>{% endif %}
     <ul class="spec-results">
     {% for row in report.rows %}
       <li>
