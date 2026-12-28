@@ -6,6 +6,7 @@ pub mod account_limits;
 pub mod archive_format;
 pub mod backup;
 pub mod catalog;
+pub mod checks;
 pub mod context;
 pub mod fleet;
 pub mod forge;

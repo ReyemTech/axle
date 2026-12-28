@@ -16,6 +16,7 @@ use crate::store::{Store, StoreResult};
 /// At most this many specs on one plan.
 pub const MAX_SPECS: usize = 20;
 
+pub use crate::shared::checks::Reported;
 pub use crate::shared::text::{
     SPEC_MAX_REPORTED as MAX_REPORTED, SPEC_NAME_MAX as NAME_MAX, SPEC_TEXT_MAX as TEXT_MAX,
 };
@@ -123,26 +124,6 @@ pub fn approved(events: &[TaskEvent]) -> Option<&TaskEvent> {
 
 /// The longest reported `run` accepted, in characters.
 const REPORTED_RUN_MAX: usize = 2000;
-
-/// What `axl check` reported for one spec (`POST /v1/checks`'s `specs`). Its outcome is
-/// worked out here from `expect` and `passed`, never taken from the client.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Reported {
-    /// The spec file it came from: a task's short id. Absent: it counts for any task.
-    #[serde(default)]
-    pub file: Option<String>,
-    pub name: String,
-    pub run: String,
-    pub expect: Expect,
-    /// The command exited 0 within its timeout.
-    pub passed: bool,
-    /// It timed out: a fail whatever the mark.
-    #[serde(default)]
-    pub timed_out: bool,
-    /// The last few lines of failure output, when the runner had a useful reason.
-    #[serde(default)]
-    pub reason: Option<String>,
-}
 
 /// Why posted spec results are refused (they come from the agent's machine), or `Ok`.
 pub fn validate_reported(specs: &[Reported]) -> Result<(), &'static str> {

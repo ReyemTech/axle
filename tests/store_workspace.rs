@@ -1019,15 +1019,15 @@ store_matrix!(
         let report = check_report(&head, Status::Pass, None);
         let got = env
             .svc
-            .record_check_for_project(
-                project_of(&owner),
-                &branch,
-                "creed",
-                "creed-token",
-                &report,
-                &[],
-                false,
-            )
+            .record_check_for_project(axle::service::tasks::ProjectCheck {
+                project: project_of(&owner),
+                branch: &branch,
+                host: "creed",
+                token_label: "creed-token",
+                report: &report,
+                specs: &[],
+                dirty: false,
+            })
             .await
             .unwrap();
         assert_eq!(got.iter().map(|t| t.id).collect::<Vec<_>>(), vec![task.id]);

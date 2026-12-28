@@ -679,6 +679,36 @@ async fn register_returns_project_and_rejects_foreign_session() {
 }
 
 #[tokio::test]
+async fn sessionless_checks_use_remote_project_enrollment_for_authorization() {
+    let app = app().await;
+    let enrolled = app.token().await;
+    app.register(&enrolled, "github.com/acme/platform-infra")
+        .await;
+    let report = json!({
+        "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "base_ref": "origin/main",
+        "changed_files": [],
+        "rules": []
+    });
+    let mut body = json!({
+        "project_key": "github.com/acme/platform-infra",
+        "host": "mac",
+        "branch": "fix/axl-12345678-check"
+    });
+    body.as_object_mut()
+        .unwrap()
+        .extend(report.as_object().unwrap().clone());
+
+    let (status, response) = app.post(&enrolled, "/v1/checks", body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+
+    let other_machine = app.token().await;
+    let (status, response) = app.post(&other_machine, "/v1/checks", body).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{response}");
+}
+
+#[tokio::test]
 async fn event_stream_follows_a_merge_to_the_surviving_ids() {
     let app = app().await;
     let token = app.token().await;

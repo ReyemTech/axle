@@ -60,6 +60,17 @@ pub struct FilesCheck {
     pub overlaps: Vec<Overlap>,
 }
 
+/// The report from a machine-authenticated `/v1/checks` request with no session.
+pub struct ProjectCheck<'a> {
+    pub project: ProjectId,
+    pub branch: &'a str,
+    pub host: &'a str,
+    pub token_label: &'a str,
+    pub report: &'a crate::check::Report,
+    pub specs: &'a [crate::service::specs::Reported],
+    pub dirty: bool,
+}
+
 /// The most links one task may have (both directions count); the store enforces it.
 pub const MAX_LINKS: u32 = crate::store::MAX_LINKS;
 
@@ -3552,15 +3563,18 @@ impl TaskService {
     /// Tasks are limited to this project and matched by their open PR branch or task short id.
     pub async fn record_check_for_project(
         &self,
-        project: ProjectId,
-        branch: &str,
-        host: &str,
-        token_label: &str,
-        report: &crate::check::Report,
-        specs: &[crate::service::specs::Reported],
-        dirty: bool,
+        check: ProjectCheck<'_>,
     ) -> Result<Vec<Task>, TaskError> {
         use crate::service::guardrails as g;
+        let ProjectCheck {
+            project,
+            branch,
+            host,
+            token_label,
+            report,
+            specs,
+            dirty,
+        } = check;
         let branch = branch.trim();
         if branch.is_empty() {
             return Err(TaskError::InvalidField {

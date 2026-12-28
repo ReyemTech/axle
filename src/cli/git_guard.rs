@@ -9,6 +9,7 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
 use crate::client::{AxlDir, ClientError};
@@ -71,7 +72,7 @@ pub fn auto_check_after_push(home: &Path, cwd: &Path, axl: &Path, input: &str) {
     if std::fs::create_dir_all(&log_dir).is_err() {
         return;
     }
-    let pid_path = log_dir.join("check.pid");
+    let pid_path = check_pid_path(home, &root, &branch);
     if let Some(pid) = std::fs::read_to_string(&pid_path)
         .ok()
         .and_then(|s| s.trim().parse::<i32>().ok())
@@ -92,7 +93,7 @@ pub fn auto_check_after_push(home: &Path, cwd: &Path, axl: &Path, input: &str) {
     let mut command = Command::new("/bin/sh");
     command
         .arg("-c")
-        .arg("trap 'rm -f \"$2\"' EXIT; echo $$ > \"$2\"; \"$1\" check")
+        .arg("trap 'if [ \"$(cat \"$2\" 2>/dev/null)\" = \"$$\" ]; then rm -f \"$2\"; fi' EXIT; echo $$ > \"$2\"; \"$1\" check")
         .arg("axl-auto-check")
         .arg(axl)
         .arg(&pid_path)
@@ -102,6 +103,37 @@ pub fn auto_check_after_push(home: &Path, cwd: &Path, axl: &Path, input: &str) {
         .stderr(Stdio::from(err))
         .process_group(0);
     let _ = command.spawn();
+}
+
+/// The process to replace is shared only by checks for this worktree and branch.
+fn check_pid_path(home: &Path, root: &Path, branch: &str) -> std::path::PathBuf {
+    let key = format!("{}\n{branch}", root.to_string_lossy());
+    let digest = Sha256::digest(key.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join("");
+    home.join(".axl/logs").join(format!("check-{digest}.pid"))
+}
+
+#[cfg(test)]
+mod auto_check_tests {
+    use super::check_pid_path;
+    use std::path::Path;
+
+    #[test]
+    fn check_pid_path_is_shared_only_by_the_same_worktree_and_branch() {
+        let home = Path::new("/home/agent");
+        let repo = Path::new("/work/repo");
+        let pid = check_pid_path(home, repo, "fix/axl-12345678-check");
+
+        assert_eq!(pid, check_pid_path(home, repo, "fix/axl-12345678-check"));
+        assert_ne!(pid, check_pid_path(home, repo, "fix/axl-87654321-check"));
+        assert_ne!(
+            pid,
+            check_pid_path(home, Path::new("/work/other"), "fix/axl-12345678-check")
+        );
+    }
 }
 
 /// Finds a task short id at a branch-name boundary, allowing a descriptive suffix.

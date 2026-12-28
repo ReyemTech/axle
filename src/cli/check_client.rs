@@ -41,13 +41,12 @@ pub(crate) fn for_repo(root: &Path, timeout: std::time::Duration) -> Result<Chec
     } else {
         let target = client::target_for(&dir, Some(root)).map_err(|e| e.to_string())?;
         let token = client::read_token_for(env.get("AXL_TOKEN"), &dir, &target.server)?;
-        for (name, value) in [(
+        let (name, value) = (
             crate::shared::protocol::HOST_HEADER,
             client::host_from_process(),
-        )] {
-            if let Ok(value) = value.parse() {
-                headers.insert(name, value);
-            }
+        );
+        if let Ok(value) = value.parse() {
+            headers.insert(name, value);
         }
         if let Some(project) = detected.key.as_deref()
             && let Ok(value) = project.parse()
@@ -62,7 +61,7 @@ pub(crate) fn for_repo(root: &Path, timeout: std::time::Duration) -> Result<Chec
         if let Some(scope) = target.scope.as_deref()
             && let Ok(value) = scope.parse()
         {
-            headers.insert(crate::http::scope::SCOPE_HEADER, value);
+            headers.insert(crate::shared::protocol::SCOPE_HEADER, value);
         }
         (target.url, token, None)
     };

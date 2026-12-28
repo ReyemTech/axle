@@ -342,7 +342,7 @@ async fn post(
     body["specs"] = serde_json::json!(
         specs
             .iter()
-            .map(|spec| crate::service::specs::Reported {
+            .map(|spec| crate::shared::checks::Reported {
                 file: Some(spec.file.clone()),
                 name: spec.name.clone(),
                 run: spec.run.clone(),

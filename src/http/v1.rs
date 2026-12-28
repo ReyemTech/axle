@@ -2287,21 +2287,13 @@ async fn checks(
         let Some(project) = project else {
             return Ok(Json(ChecksReply { tasks: Vec::new() }));
         };
-        let Some(folder) = req.folder.as_deref() else {
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                "an enrolled machine project route is required",
-            ));
-        };
-        let owns_project = state
-            .store
-            .local_route_is_mine(&req.host, folder, token)
+        let owns_project = IdentityService::machine_owns_project(&*state.store, project.id, token)
             .await
             .map_err(ApiError::internal)?;
         if !owns_project {
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
-                "the enrolled machine does not own this project route",
+                "the enrolled machine has no registered session in this project",
             ));
         }
         let label = state
@@ -2315,15 +2307,15 @@ async fn checks(
             .unwrap_or_else(|| "enrolled machine".into());
         state
             .tasks
-            .record_check_for_project(
-                project.id,
-                &req.branch,
-                &req.host,
-                &label,
-                &req.report,
-                &req.specs,
-                req.dirty,
-            )
+            .record_check_for_project(crate::service::tasks::ProjectCheck {
+                project: project.id,
+                branch: &req.branch,
+                host: &req.host,
+                token_label: &label,
+                report: &req.report,
+                specs: &req.specs,
+                dirty: req.dirty,
+            })
             .await
     }
     .map_err(|e| match e {
