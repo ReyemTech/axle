@@ -38,7 +38,7 @@ pub async fn specs_waits(
         .filter_map(|task| {
             let pr = crate::store::current_pr(prs_by_task.get(&task.id)?)?;
             (pr.state == crate::domain::PrState::Open)
-                .then(|| pr.head_sha.as_deref())
+                .then_some(pr.head_sha.as_deref())
                 .flatten()
                 .map(|head| (task.id, head.trim().to_ascii_lowercase()))
         })
