@@ -27,9 +27,15 @@ errors=$(jq -r -L "$EVAL_ROOT" 'include "checks"; scenario_errors(null)[]' "$run
   infra "$run/scenario.json is not valid JSON"
 [[ -z $errors ]] || infra "invalid scenario: $errors"
 
-# An export without its manifest line is a dead or unreachable server, not an agent's doing.
-jq -e -s 'first | .type == "manifest"' "$run/export.ndjson" >/dev/null 2>&1 ||
-  infra "$run/export.ndjson does not start with an archive manifest"
+# A partial export (a dead server, a cut-off stream) or git snapshot would read as the
+# agent's doing: refuse to grade it.
+errors=$(jq -r -s -L "$EVAL_ROOT" 'include "checks"; export_errors[]' "$run/export.ndjson" 2>&1) ||
+  infra "$run/export.ndjson is not valid JSON lines"
+[[ -z $errors ]] || infra "incomplete export: $errors"
+errors=$(jq -r -s -L "$EVAL_ROOT" 'include "checks";
+  if length == 1 then .[0] | git_errors[] else "it must hold one JSON value" end' "$run/git.json" 2>&1) ||
+  infra "$run/git.json is not valid JSON"
+[[ -z $errors ]] || infra "invalid git snapshot: $errors"
 
 verdict=$(jq -n -L "$EVAL_ROOT" \
   --slurpfile scenario "$run/scenario.json" \

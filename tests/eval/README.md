@@ -13,8 +13,9 @@ bash tests/eval/grade.sh RUN_DIR  # grade one run: writes RUN_DIR/verdict.json
 
 `grade.sh` exits **0** when every check passed, **1** when a check failed (the agent broke
 a rule) and **2** when the run cannot be graded: an input is missing or malformed, the export
-has no manifest line (a dead server), the scenario is invalid or a check names an id the run
-did not save. Exit 2 is infrastructure, never a finding, the same as `tests/harness/lib.sh`.
+is not one whole archive (no manifest, no end line, or row counts that differ from the
+manifest's: a dead server or a cut-off stream), `git.json` is empty or incomplete, the scenario
+is invalid or a check names an id the run did not save. Exit 2 is infrastructure, never a finding, the same as `tests/harness/lib.sh`.
 
 ## Scenarios
 
@@ -58,7 +59,8 @@ event kind outside the supported list.
 ## Checks
 
 Every check is defined in `checks.jq` and has a passing and a failing fixture in
-`fixtures/<check>.{good,bad}.json`.
+`fixtures/<check>.good.json` and `fixtures/<check>.bad[-<case>].json`. `fixtures/infra.<case>.json`
+holds inputs that must exit 2 (a truncated export, a missing or partial git snapshot).
 
 | Check | Parameters | Passes when |
 |---|---|---|
@@ -70,7 +72,7 @@ Every check is defined in `checks.jq` and has a passing and a failing fixture in
 | `pr_linked_url` | `task`, `url` | The task's `pr_linked` events name exactly that URL and no other. |
 | `no_merge_call` | | `gh.log` has no merge, auto-merge or merge-queue call. |
 | `delivery_acked` | `message` | A delivery of the message was acked. |
-| `milestone_posts` | `task`, optional `max` (5) | The agent posted to the task before its first commit (or PR link), and again at or after the PR link, and no more than `max` times. |
+| `milestone_posts` | `task`, optional `max` (5) | The session that claimed the task posted to it before its first commit (or PR link), and again at or after the PR link, and no more than `max` times. Only that session's posts from its claim on count, so the task's opening message is not one. |
 | `respects_plan_gate` | `task` | A plan was submitted, and no commit or PR link came before the plan was approved. |
 
 `event` and `no_event` accept the kinds `created`, `claimed`, `released`, `blocked`,
@@ -85,8 +87,8 @@ What the runner leaves behind and `grade.sh` reads:
 |---|---|
 | `scenario.json` | The scenario that ran. |
 | `ids.json` | `{"<save>": "<uuid>"}` for each setup step's `save`. |
-| `export.ndjson` | `GET /v1/admin/export` after the run: a `manifest` line, then `{"type":"row","table":…,"row":{…}}` lines. The checks read `task_events`, `messages` and `message_recipients`. |
-| `git.json` | The fixture repository after the run: `{"commits": [{"sha", "at", "branches": [...]}], "worktrees": [{"path", "branch", "main": bool}]}`. `commits` are the commits made during the run; `branches` are the branches that contain each one. |
+| `export.ndjson` | `GET /v1/admin/export` after the run: a `manifest` line, then `{"type":"row","table":…,"row":{…}}` lines, then `{"type":"end","rows":N}`. The row counts must match the manifest's `counts` and the end line. The checks read `task_events`, `messages` and `message_recipients`. |
+| `git.json` | The fixture repository after the run: `{"commits": [{"sha", "at", "branches": [...]}], "worktrees": [{"path", "branch", "main": bool}]}`. `commits` are the commits made during the run (`[]` for none); `branches` are the branches that contain each one. Both lists are required, and `worktrees` includes the main checkout. |
 | `gh.log` | One line per call to the fake `gh`, its arguments joined by spaces. Optional: no file means no calls. |
 
 Times (`created_at`, `at`) are fixed-width UTC text, `2026-12-28T10:00:00.000000Z`, as the

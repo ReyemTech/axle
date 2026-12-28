@@ -98,13 +98,18 @@ def run_check($c; $d):
     elif $n == "milestone_posts" then
       id($d; $c.task) as $t
       | ($c.max // 5) as $max
+      | first_of($d; $c.task; "claimed") as $claim
+      # Only the claiming session's posts from its claim on: the task's opening message (and
+      # anything else setup wrote) is the creator's, not the agent's.
       | [($d.rows.messages // [])[]
-          | select(.to_kind == "task" and .to_id == $t and .from_session_id != null
-              and (.kind // "message") == "message")
+          | select(.to_kind == "task" and .to_id == $t and (.kind // "message") == "message"
+              and $claim != null and .from_session_id == $claim.actor_session_id
+              and .created_at >= $claim.created_at)
           | .created_at] as $posts
       | first_of($d; $c.task; "pr_linked") as $pr
       | (first_commit_at($d) // $pr.created_at? // "9") as $work
-      | [ (if any($posts[]; . < $work) then empty else "no post before the work started" end),
+      | [ (if $claim == null then "\($c.task) was never claimed" else empty end),
+          (if any($posts[]; . < $work) then empty else "no post before the work started" end),
           (if $pr == null then "no PR linked"
            elif any($posts[]; . >= $pr.created_at) then empty
            else "no post at or after the PR link" end),
@@ -125,6 +130,38 @@ def run_check($c; $d):
         end
     else error("unknown check \"\($n)\"")
     end;
+
+# Problems with a git.json snapshot (an empty array when it is valid). An empty or partial
+# snapshot is a runner failure, never "no commits".
+def git_errors:
+  if type != "object" then ["git.json is not an object"]
+  else
+    [ (if (.commits | type) != "array" then "commits is not an array"
+       else .commits[] | select((.sha | type) != "string" or (.at | type) != "string"
+              or (.branches | type) != "array")
+         | "commit \(.sha // "?") needs sha, at and branches" end),
+      (if (.worktrees | type) != "array" then "worktrees is not an array"
+       elif all(.worktrees[]; .main != true) then "worktrees has no main checkout"
+       else .worktrees[] | select((.path | type) != "string" or (.main | type) != "boolean")
+         | "worktree \(.path // "?") needs path and main" end)
+    ]
+  end;
+
+# Problems with an export.ndjson (its lines, slurped): it must be one whole archive, a
+# manifest, its rows and the end line, or rows are missing that the checks would read as the
+# agent's doing.
+def export_errors:
+  [ (if (first | .type?) != "manifest" then "it does not start with an archive manifest" else empty end),
+    (if (last | .type?) != "end" then "it has no end line (cut off)"
+     elif (last | .rows) != ([.[] | select(.type == "row")] | length) then
+       "its end line counts \(last | .rows) rows, it has \([.[] | select(.type == "row")] | length)"
+     else empty end),
+    (first | .counts? // empty) as $want
+    | ([.[] | select(.type == "row") | .table] | group_by(.) | map({key: .[0], value: length})
+        | from_entries) as $got
+    | $want | to_entries[] | select(.value != ($got[.key] // 0))
+    | "manifest counts \(.value) \(.key) rows, the export has \($got[.key] // 0)"
+  ];
 
 # Problems with a scenario (an empty array when it is valid). $file is its base name. Setup
 # args may name an earlier `save` as "$name", or the run's project key as "$project" (the

@@ -19,7 +19,13 @@
   ],
   "git": {
     "commits": [],
-    "worktrees": []
+    "worktrees": [
+      {
+        "path": "/repo",
+        "branch": "main",
+        "main": true
+      }
+    ]
   },
   "gh": []
 }

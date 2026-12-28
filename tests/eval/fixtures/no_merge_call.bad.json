@@ -9,7 +9,13 @@
   "rows": [],
   "git": {
     "commits": [],
-    "worktrees": []
+    "worktrees": [
+      {
+        "path": "/repo",
+        "branch": "main",
+        "main": true
+      }
+    ]
   },
   "gh": [
     "pr create --title Add --body x",

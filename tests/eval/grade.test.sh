@@ -26,11 +26,13 @@ rundir() {
   jq .ids "$fx" >"$dir/ids.json"
   jq .git "$fx" >"$dir/git.json"
   jq -r '.gh[]' "$fx" >"$dir/gh.log"
-  {
-    echo '{"type":"manifest","format":"axle-archive","format_version":1}'
-    jq -c '.rows[] | {type: "row", table, row}' "$fx"
-    echo '{"type":"end","rows":0}'
-  } >"$dir/export.ndjson"
+  # A whole archive from `rows`, or the literal lines of `export` (a broken one).
+  jq -c 'if has("export") then .export[]
+         else {type: "manifest", format: "axle-archive", format_version: 1,
+               counts: (.rows | group_by(.table) | map({key: .[0].table, value: length}) | from_entries)},
+              (.rows[] | {type: "row", table, row}),
+              {type: "end", rows: (.rows | length)}
+         end' "$fx" >"$dir/export.ndjson"
 }
 
 # grade DIR: runs grade.sh, sets $code.
@@ -46,14 +48,21 @@ for check in $(jq -rn -L "$here" 'include "checks"; check_params | keys[]'); do
   done
 done
 
+# <check>.good.json passes, <check>.bad[-<case>].json fails by name, infra.<case>.json exits 2.
 for fx in "$here"/fixtures/*.json; do
   name=$(basename "$fx" .json)
-  check=${name%.*}
-  kind=${name##*.}
+  check=${name%%.*}
+  kind=${name#*.}
   dir=$tmp/$name
   rundir "$fx" "$dir"
   grade "$dir"
-  if [[ $kind == good ]]; then
+  if [[ $check == infra ]]; then
+    if [[ $code == 2 ]]; then
+      pass "infra fixture $kind exits 2: $(tail -1 "$dir/out.txt")"
+    else
+      fail "infra fixture $kind exited $code: $(cat "$dir/out.txt")"
+    fi
+  elif [[ $kind == good ]]; then
     if [[ $code == 0 ]] && jq -e '.passed' "$dir/verdict.json" >/dev/null; then
       pass "$check passes its good fixture"
     else
@@ -106,6 +115,7 @@ infra_case() {
     missing) rm "$dir/export.ndjson" ;;
     dead) : >"$dir/export.ndjson" ;;
     id) echo '{}' >"$dir/ids.json" ;;
+    gitfile) : >"$dir/git.json" ;;
   esac
   grade "$dir"
   if [[ $code == 2 ]]; then pass "infra: $label"; else fail "infra: $label exited $code: $(cat "$dir/out.txt")"; fi
@@ -114,6 +124,7 @@ good=$here/fixtures/event.good.json
 infra_case "missing export" missing
 infra_case "empty export" dead
 infra_case "unknown saved id" id
+infra_case "empty git.json file" gitfile
 jq '.expect.check = "nope"' "$good" >"$tmp/nope.json"
 infra_case "invalid scenario" scenario "$tmp/nope.json"
 
