@@ -1,12 +1,14 @@
 //! Request rate limits (spec §7): a token bucket per key.
 //!
 //! - [`SharedLimiter`]: the unauthenticated endpoints' limits (UI login, enroll and device
-//!   login per client IP, the delivery and forge webhooks per hook), kept in the database
+//!   login per client IP, the delivery webhook per hook), kept in the database
 //!   (`rate_buckets`, `Store::take_rate_token`), so every replica draws from the same bucket.
 //! - [`RateLimiter`]: in process memory, so per replica: the per-token API limit
-//!   (`AXL_RATE_LIMIT_PER_SEC`, `AXL_RATE_LIMIT_BURST`) and an embedder's extension-route
-//!   limits. With N replicas behind a load balancer a token may reach up to N times its
-//!   limit; it bounds a runaway client, not an attacker, so it stays off the database.
+//!   (`AXL_RATE_LIMIT_PER_SEC`, `AXL_RATE_LIMIT_BURST`), the forge webhook's per-App and
+//!   per-hook limit, and an embedder's extension-route limits. With N replicas behind a load
+//!   balancer a key may reach up to N times its limit; it bounds a runaway client, not an
+//!   attacker, so it stays off the database. The forge webhook is checked before its
+//!   signature, and a database write per delivery there cost more than the limit saved.
 
 use std::collections::HashMap;
 use std::hash::Hash;

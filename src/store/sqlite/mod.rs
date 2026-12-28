@@ -3618,7 +3618,11 @@ impl Store for SqliteStore {
     }
 
     async fn record_webhook(&self, r: &super::WebhookRecord<'_>) -> StoreResult<()> {
-        SqliteStore::record_webhook(self, r).await
+        SqliteStore::add_webhook_health(self, &[super::WebhookHealthRow::of(r)]).await
+    }
+
+    async fn add_webhook_health(&self, rows: &[super::WebhookHealthRow]) -> StoreResult<()> {
+        SqliteStore::add_webhook_health(self, rows).await
     }
 
     async fn webhook_health(

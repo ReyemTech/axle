@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use axle::store::{Store, WebhookOutcome, WebhookRecord, webhook_day};
+use axle::store::{Store, WebhookHealthRow, WebhookOutcome, WebhookRecord, webhook_day};
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
 
@@ -90,6 +90,120 @@ store_matrix!(
         assert_eq!(r.last_failure_at, Some(T0 + Duration::minutes(2)));
         assert_eq!(r.last_failure_reason.as_deref(), Some("bad_signature"));
         assert_eq!(r.updated_at, T0 + Duration::minutes(3));
+    }
+);
+
+// The buffered counts of several deliveries, written at once, are the buckets one write per
+// delivery would have left.
+store_matrix!(
+    buffered_counts_match_one_write_per_delivery,
+    |store: Arc<dyn Store>| async move {
+        let buffer = axle::service::forge_webhooks::WebhookHealthBuffer::default();
+        let deliveries = [
+            ("42", WebhookOutcome::Accepted, 0),
+            ("42", WebhookOutcome::BadSignature, 1),
+            ("42", WebhookOutcome::Duplicate, 2),
+            ("", WebhookOutcome::Parse, 3),
+            ("42", WebhookOutcome::Ignored, 4),
+        ];
+        for (source, outcome, minute) in deliveries {
+            buffer.record(&WebhookRecord {
+                forge: "github",
+                host: "github.com",
+                source,
+                event: Some("push"),
+                outcome,
+                now: T0 + Duration::minutes(minute),
+            });
+        }
+        // A bucket already holding counts is added to.
+        record(
+            &store,
+            "42",
+            WebhookOutcome::Accepted,
+            T0 - Duration::minutes(1),
+        )
+        .await;
+        buffer.flush(&*store).await.unwrap();
+        buffer.flush(&*store).await.unwrap();
+        let rows = store
+            .webhook_health("github", webhook_day(T0))
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        let (failed, ok) = (&rows[0], &rows[1]);
+        assert_eq!((failed.source.as_str(), failed.parse), ("", 1));
+        assert_eq!(failed.last_failure_reason.as_deref(), Some("parse"));
+        assert_eq!(failed.last_event, None);
+        assert_eq!(
+            (
+                ok.accepted,
+                ok.bad_signature,
+                ok.duplicate,
+                ok.ignored,
+                ok.parse
+            ),
+            (2, 1, 1, 1, 0)
+        );
+        assert_eq!(ok.last_event.as_deref(), Some("push"));
+        assert_eq!(ok.last_ok_at, Some(T0 + Duration::minutes(4)));
+        assert_eq!(ok.last_failure_at, Some(T0 + Duration::minutes(1)));
+        assert_eq!(ok.last_failure_reason.as_deref(), Some("bad_signature"));
+        assert_eq!(ok.updated_at, T0 + Duration::minutes(4));
+    }
+);
+
+// Two replicas' batches for one bucket can land newest first: the counters still add, and
+// the later last-* times, with the event and reason paired with them, are kept.
+store_matrix!(
+    an_older_batch_landing_last_keeps_the_newest_times,
+    |store: Arc<dyn Store>| async move {
+        let batch = |deliveries: &[(WebhookOutcome, &'static str, i64)]| {
+            let mut rows: Option<WebhookHealthRow> = None;
+            for (outcome, event, minute) in deliveries {
+                let row = WebhookHealthRow::of(&WebhookRecord {
+                    forge: "github",
+                    host: "github.com",
+                    source: "42",
+                    event: Some(event),
+                    outcome: *outcome,
+                    now: T0 + Duration::minutes(*minute),
+                });
+                match &mut rows {
+                    Some(r) => r.absorb(row),
+                    None => rows = Some(row),
+                }
+            }
+            rows.unwrap()
+        };
+        // Folded out of order inside one batch too: the later times still win.
+        let newer = batch(&[
+            (WebhookOutcome::Accepted, "push", 10),
+            (WebhookOutcome::BadSignature, "push", 9),
+            (WebhookOutcome::Parse, "late", 3),
+            (WebhookOutcome::Ignored, "late", 4),
+        ]);
+        let older = batch(&[
+            (WebhookOutcome::Accepted, "ping", 1),
+            (WebhookOutcome::Parse, "ping", 2),
+        ]);
+        store.add_webhook_health(&[newer]).await.unwrap();
+        store.add_webhook_health(&[older]).await.unwrap();
+        let rows = store
+            .webhook_health("github", webhook_day(T0))
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let r = &rows[0];
+        assert_eq!(
+            (r.accepted, r.ignored, r.bad_signature, r.parse),
+            (2, 1, 1, 2)
+        );
+        assert_eq!(r.last_ok_at, Some(T0 + Duration::minutes(10)));
+        assert_eq!(r.last_event.as_deref(), Some("push"));
+        assert_eq!(r.last_failure_at, Some(T0 + Duration::minutes(9)));
+        assert_eq!(r.last_failure_reason.as_deref(), Some("bad_signature"));
+        assert_eq!(r.updated_at, T0 + Duration::minutes(10));
     }
 );
 

@@ -3635,7 +3635,11 @@ impl Store for PostgresStore {
     }
 
     async fn record_webhook(&self, r: &super::WebhookRecord<'_>) -> StoreResult<()> {
-        PostgresStore::record_webhook(self, r).await
+        PostgresStore::add_webhook_health(self, &[super::WebhookHealthRow::of(r)]).await
+    }
+
+    async fn add_webhook_health(&self, rows: &[super::WebhookHealthRow]) -> StoreResult<()> {
+        PostgresStore::add_webhook_health(self, rows).await
     }
 
     async fn webhook_health(

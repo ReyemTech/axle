@@ -17,6 +17,8 @@ pub(crate) const SETTINGS_CACHE: &str = "settings-cache";
 pub(crate) const GITHUB_APP_CHECKS: &str = "github-app-checks";
 /// The hourly forge webhook log prune.
 pub(crate) const FORGE_WEBHOOK_PRUNE: &str = "forge-webhook-prune";
+/// Writes the forge webhook's buffered health counts (`WebhookHealthBuffer`).
+pub(crate) const WEBHOOK_HEALTH_FLUSH: &str = "webhook-health-flush";
 /// Server-owned: the leader campaign and the scheduled work it runs while leading.
 pub(crate) const LEADER: &str = "leader";
 /// Server-owned: the metrics listener.
@@ -52,8 +54,9 @@ pub(crate) const CONFIG_SYNC: &str = "config-sync";
 pub(crate) const EVENT_SINKS: &str = "event-sinks";
 
 /// Names an extension cannot register.
-pub(crate) const RESERVED: [&str; 13] = [
+pub(crate) const RESERVED: [&str; 14] = [
     HANDOFF,
+    WEBHOOK_HEALTH_FLUSH,
     SETTINGS_CACHE,
     GITHUB_APP_CHECKS,
     FORGE_WEBHOOK_PRUNE,
@@ -145,6 +148,36 @@ impl Job for WebhookPrune {
             eprintln!("axl: webhook log prune: {e}");
         }
         Ok(())
+    }
+}
+
+/// Per scope, on every replica (each buffers the deliveries it took): writes the buffered
+/// webhook health counts every `WEBHOOK_HEALTH_FLUSH_EVERY`, and once more when the server
+/// shuts down (`Server::serve` writes again after the requests drained, for what they
+/// counted after this). A failed write is logged and kept for the next one.
+struct WebhookHealthFlush;
+
+#[async_trait::async_trait]
+impl Job for WebhookHealthFlush {
+    async fn run(&self, ctx: JobContext) -> Result<(), JobError> {
+        let Some(scope) = ctx.scope else {
+            return Ok(());
+        };
+        let s = &scope.state;
+        loop {
+            let stopping = tokio::select! {
+                () = ctx.cancel.wait() => true,
+                () = tokio::time::sleep(
+                    crate::service::forge_webhooks::WEBHOOK_HEALTH_FLUSH_EVERY,
+                ) => false,
+            };
+            if let Err(e) = s.webhook_health.flush(&*s.store).await {
+                eprintln!("axl: webhook health: {e}");
+            }
+            if stopping {
+                return Ok(());
+            }
+        }
     }
 }
 
@@ -341,6 +374,7 @@ pub(crate) async fn startup(state: &AppState) -> Startup {
             Arc::new(WebhookPrune(state.clone())),
         ));
     }
+    jobs.push(JobSpec::looping(WEBHOOK_HEALTH_FLUSH, Arc::new(WebhookHealthFlush)).per_scope());
     // Off until a provider is configured: each run reads the settings, so turning it on
     // needs no restart.
     jobs.push(

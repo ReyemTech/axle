@@ -79,6 +79,60 @@ pub struct WebhookHealthRow {
     pub updated_at: OffsetDateTime,
 }
 
+impl WebhookHealthRow {
+    /// The bucket change one delivery makes (`Store::record_webhook`): its outcome's counter
+    /// at one; a verified outcome sets `last_ok_at` and `last_event`, a failure
+    /// `last_failure_at` and `last_failure_reason`.
+    pub fn of(r: &WebhookRecord<'_>) -> Self {
+        let verified = r.outcome.verified();
+        let one = |o: WebhookOutcome| i64::from(r.outcome == o);
+        Self {
+            forge: r.forge.to_string(),
+            host: r.host.to_string(),
+            source: r.source.to_string(),
+            day: webhook_day(r.now),
+            accepted: one(WebhookOutcome::Accepted),
+            ignored: one(WebhookOutcome::Ignored),
+            duplicate: one(WebhookOutcome::Duplicate),
+            bad_signature: one(WebhookOutcome::BadSignature),
+            unbound: one(WebhookOutcome::Unbound),
+            parse: one(WebhookOutcome::Parse),
+            last_event: r.event.filter(|_| verified).map(str::to_string),
+            last_ok_at: verified.then_some(r.now),
+            last_failure_at: (!verified).then_some(r.now),
+            last_failure_reason: (!verified).then(|| r.outcome.as_str().to_string()),
+            updated_at: r.now,
+        }
+    }
+
+    /// Folds `other`, another change to the same bucket, into this one: the counters add up,
+    /// and each last-* time is the later of the two, with the event or reason paired with it
+    /// (as `Store::add_webhook_health` merges them), so the fold order does not matter.
+    pub fn absorb(&mut self, other: Self) {
+        self.accepted += other.accepted;
+        self.ignored += other.ignored;
+        self.duplicate += other.duplicate;
+        self.bad_signature += other.bad_signature;
+        self.unbound += other.unbound;
+        self.parse += other.parse;
+        // A tie goes to `other`, as the upsert lets the incoming row win one.
+        let wins = |mine: Option<OffsetDateTime>, theirs: Option<OffsetDateTime>| {
+            theirs.is_some_and(|t| mine.is_none_or(|m| t >= m))
+        };
+        if wins(self.last_ok_at, other.last_ok_at) {
+            self.last_ok_at = other.last_ok_at;
+            self.last_event = other.last_event.or(self.last_event.take());
+        }
+        if wins(self.last_failure_at, other.last_failure_at) {
+            self.last_failure_at = other.last_failure_at;
+            self.last_failure_reason = other
+                .last_failure_reason
+                .or(self.last_failure_reason.take());
+        }
+        self.updated_at = self.updated_at.max(other.updated_at);
+    }
+}
+
 /// How long a `processing` delivery claim holds before a redelivery may take it over (its
 /// worker crashed or failed before `Store::finish_webhook_delivery`).
 pub const WEBHOOK_CLAIM_STALE: time::Duration = time::Duration::minutes(2);

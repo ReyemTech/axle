@@ -250,6 +250,10 @@ pub(super) async fn webhook_block(
     use crate::service::forge_webhooks::{
         OutcomeCounts, WEBHOOK_HEALTHY_WINDOW, reconcile_interval, summarize,
     };
+    // This replica's buffered deliveries first, so its own latest ones show.
+    if let Err(e) = state.webhook_health.flush(&*state.store).await {
+        eprintln!("axl: webhook health: {e}");
+    }
     let rows = state
         .store
         .webhook_health(

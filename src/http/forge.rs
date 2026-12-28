@@ -170,33 +170,23 @@ async fn webhook_inner(
         .await
         .map_err(|_| bare(StatusCode::PAYLOAD_TOO_LARGE))?;
     let now = state.clock.now();
-    if let Err(retry) = state
-        .forge_hook_limit
-        .check(state.store.as_ref(), &limit_key, now)
-        .await
-    {
+    if let Err(retry) = state.forge_hook_limit.check(limit_key, now) {
         return Err(super::rate_limited(retry));
     }
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
     let host_ref = host.as_str();
-    let record = |source: String, event: Option<String>, outcome| async move {
-        let r = state
-            .store
-            .record_webhook(&WebhookRecord {
-                forge,
-                host: host_ref,
-                source: &source,
-                event: event.as_deref(),
-                outcome,
-                now,
-            })
-            .await;
-        if let Err(e) = r {
-            eprintln!("axl: webhook health: {e}");
-        }
+    let record = |source: String, event: Option<String>, outcome| {
+        state.webhook_health.record(&WebhookRecord {
+            forge,
+            host: host_ref,
+            source: &source,
+            event: event.as_deref(),
+            outcome,
+            now,
+        });
     };
     if !verify_signature(&secret, &bytes, header(SIGNATURE_HEADER)) {
-        record(String::new(), None, WebhookOutcome::BadSignature).await;
+        record(String::new(), None, WebhookOutcome::BadSignature);
         return Err(bare(StatusCode::UNAUTHORIZED));
     }
     let hook_source = |p: ProjectId| format!("hook:{p}");
@@ -208,7 +198,7 @@ async fn webhook_inner(
                 Verified::Hook(p) => hook_source(p),
                 Verified::App => String::new(),
             };
-            record(source, None, WebhookOutcome::Parse).await;
+            record(source, None, WebhookOutcome::Parse);
             return Err(ApiError::new(StatusCode::BAD_REQUEST, e.to_string()).into_response());
         }
     };
@@ -261,8 +251,7 @@ async fn webhook_inner(
                 source,
                 Some(delivery.event.clone()),
                 WebhookOutcome::Unbound,
-            )
-            .await;
+            );
             Applied {
                 outcome: WebhookOutcome::Unbound,
                 enqueued: 0,
@@ -465,16 +454,14 @@ async fn apply_in_scope(
             .finish_webhook_delivery(FORGE, host, id, now)
             .await?;
     }
-    t.store
-        .record_webhook(&WebhookRecord {
-            forge: FORGE,
-            host,
-            source,
-            event: Some(&delivery.event),
-            outcome: outcome.0,
-            now,
-        })
-        .await?;
+    t.webhook_health.record(&WebhookRecord {
+        forge: FORGE,
+        host,
+        source,
+        event: Some(&delivery.event),
+        outcome: outcome.0,
+        now,
+    });
     Ok(Applied {
         outcome: outcome.0,
         enqueued: outcome.1,

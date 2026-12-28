@@ -208,6 +208,10 @@ async fn status(State(state): State<AppState>) -> Response {
     if matches!(svc.resolver().app().await, Ok(Some(_))) {
         sync(&svc).await;
     }
+    // This replica's buffered deliveries first, so its own latest ones show.
+    if let Err(e) = state.webhook_health.flush(&*state.store).await {
+        eprintln!("axl: webhook health: {e}");
+    }
     match forge_status::status(&svc, &state.config, source_on(&state)).await {
         Ok(s) => Json(s).into_response(),
         Err(e) => service_error(e),

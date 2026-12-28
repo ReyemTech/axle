@@ -149,7 +149,8 @@ impl Server {
     }
 
     /// `start`, then serves `listener` until `signal` resolves (in-flight requests get
-    /// `http::SHUTDOWN_DRAIN`), then shuts the background work down (`Running::shutdown`).
+    /// `http::SHUTDOWN_DRAIN`), then shuts the background work down (`Running::shutdown`),
+    /// and last writes the webhook health the drained requests buffered.
     pub async fn serve(
         mut self,
         listener: tokio::net::TcpListener,
@@ -178,6 +179,14 @@ impl Server {
             running.shutdown().await
         };
         let (result, _report) = tokio::join!(http, jobs);
+        // Requests still draining after the flush job's last write counted their deliveries
+        // into the buffers: write those once more, now that the requests have finished.
+        for scope in self.context().scopes() {
+            let s = &scope.state;
+            if let Err(e) = s.webhook_health.flush(&*s.store).await {
+                eprintln!("axl: webhook health: {e}");
+            }
+        }
         result
     }
 }

@@ -285,9 +285,11 @@ Axle session id and server URL, never the token, and never leave the machine. `A
   `/mcp` requests at 1 MB and UI forms at 256 KB. Every list is paged.
 
 - UI login, enroll, device login and backup requests are limited to 10 a minute per client
-  IP, the delivery webhook to 60 a minute per hook and the forge webhook to 600 a minute per
-  App or hook. These buckets are kept in the database (`rate_buckets`), so every replica
-  counts against the same one; if the database cannot count a request, it is refused.
+  IP and the delivery webhook to 60 a minute per hook. These buckets are kept in the
+  database (`rate_buckets`), so every replica counts against the same one; if the database
+  cannot count a request, it is refused. The forge webhook is limited to 600 a minute per App
+  or hook in each replica's memory: with N replicas it takes up to N × 600 a minute, checked
+  before the signature (a 429 comes before a 401).
 
 The per-token limits are kept in each replica's memory: with several replicas a token can
 reach its limit on each.

@@ -695,10 +695,13 @@ What used to hold the server to one replica, and where it lives now:
   unchanged ([web UI](web-ui.md#sessions)).
 - **Login, enroll and webhook limits** (`rate_buckets`, scoped): the same token buckets as
   before (10 a minute per client IP for UI login, enroll, device login and backup; 60 a
-  minute per delivery hook; 600 a minute per forge App or hook), one row per limiter and
+  minute per delivery hook), one row per limiter and
   key, taken with one guarded upsert so concurrent requests on any replica each see the one
   before. A request that finds its bucket full deletes the limiter's buckets idle for a whole
-  refill. A store error refuses the request (429, retry after 1 second).
+  refill. A store error refuses the request (429, retry after 1 second). The forge webhook's
+  limit (600 a minute per App or hook) is kept in each replica's memory instead, so N
+  replicas take up to N × 600 a minute, and its health counts are buffered per replica and
+  written every 5 seconds (`WebhookHealthBuffer`): a crash loses up to 5 seconds of them.
 - **Wake routing and UI merges** take cluster locks (`Store::cluster_lock`) as well as
   their in-process locks. Routing that contends for one project's sessions
   (`WakeService::lock_projects`) holds a lock per project, and **Merge PR** from the task

@@ -39,6 +39,8 @@ const URL: &str = "/v1/forge/github/webhook";
 
 struct App {
     state: AppState,
+    /// The store under `state`, counting calls (`record_webhook`, `add_webhook_health`).
+    counted: Arc<common::pausing_store::PausingStore>,
     clock: Arc<TestClock>,
     store: Arc<dyn Store>,
     stub: GithubStub,
@@ -48,7 +50,9 @@ struct App {
 }
 
 async fn app_on(stub: GithubStub, env: &[(&str, &str)], repo: &str) -> App {
-    let (store, db) = common::sqlite_store().await;
+    let (inner, db) = common::sqlite_store().await;
+    let counted = common::pausing_store::PausingStore::new(inner);
+    let store: Arc<dyn Store> = counted.clone();
     let clock = Arc::new(TestClock::new(T0));
     let url = stub.url.clone();
     let env: Vec<(String, String)> = env
@@ -88,6 +92,7 @@ async fn app_on(stub: GithubStub, env: &[(&str, &str)], repo: &str) -> App {
     let host = github_host(&url);
     App {
         state,
+        counted,
         clock,
         store,
         stub,
@@ -207,7 +212,9 @@ impl App {
             .is_some()
     }
 
+    /// The health buckets, after writing the buffered counts (the job does every 5 s).
     async fn health(&self) -> Vec<WebhookHealthRow> {
+        self.state.webhook_health.flush(&*self.store).await.unwrap();
         self.store
             .webhook_health("github", webhook_day(T0))
             .await
@@ -1282,4 +1289,48 @@ async fn a_push_to_the_bound_config_branch_queues_its_sync() {
     .await;
     assert_eq!(r.body["outcome"], json!("accepted"));
     assert_eq!(pending().await, Some("e".repeat(40)));
+}
+
+// A delivery makes no health write of its own: the counts are buffered and written in one
+// transaction by the next flush. A failed flush keeps them for the one after.
+#[tokio::test]
+async fn deliveries_are_counted_in_one_write_per_flush() {
+    let a = app().await;
+    a.auto();
+    for n in 1..=3 {
+        let id = format!("d{n}");
+        let r = send(&a, "pull_request", Some(&id), &pr_body(n, Some(77))).await;
+        assert_eq!(r.status, StatusCode::ACCEPTED);
+    }
+    let body = serde_json::to_vec(&pr_body(9, Some(77))).unwrap();
+    let r = send_to(a.router(), URL, "pull_request", Some("d9"), &body, None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(a.counted.calls("record_webhook"), 0);
+    assert_eq!(a.counted.calls("add_webhook_health"), 0);
+
+    a.counted.fail_once("add_webhook_health");
+    assert!(a.state.webhook_health.flush(&*a.store).await.is_err());
+    assert_eq!(a.count(|r| r.accepted).await, 3, "kept for the next flush");
+    assert_eq!(a.count(|r| r.bad_signature).await, 1);
+    assert_eq!(a.counted.calls("add_webhook_health"), 2);
+    // Nothing left: the next flush writes nothing.
+    a.state.webhook_health.flush(&*a.store).await.unwrap();
+    assert_eq!(a.counted.calls("add_webhook_health"), 2);
+}
+
+// The limit is per replica, in memory, and still answers before the signature check.
+#[tokio::test]
+async fn the_limit_answers_429_before_the_signature() {
+    let a = app().await;
+    let body = serde_json::to_vec(&pr_body(7, Some(77))).unwrap();
+    for _ in 0..axle::http::forge::FORGE_HOOK_PER_MINUTE {
+        let r = send_to(a.router(), URL, "pull_request", None, &body, None).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    }
+    let r = send_to(a.router(), URL, "pull_request", None, &body, None).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(a.counted.calls("take_rate_token"), 0, "no database bucket");
+    a.clock.advance(time::Duration::seconds(1));
+    let r = send_to(a.router(), URL, "pull_request", None, &body, None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "refilled");
 }

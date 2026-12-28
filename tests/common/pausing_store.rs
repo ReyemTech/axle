@@ -3817,6 +3817,12 @@ impl Store for PausingStore {
         self.inner.record_webhook(r).await
     }
 
+    async fn add_webhook_health(&self, rows: &[WebhookHealthRow]) -> StoreResult<()> {
+        self.before("add_webhook_health").await;
+        self.maybe_fail("add_webhook_health")?;
+        self.inner.add_webhook_health(rows).await
+    }
+
     async fn webhook_health(
         &self,
         forge: &str,
