@@ -502,8 +502,8 @@ a `fix:` line under anything that needs attention:
 | Check | Passes when | Otherwise |
 |---|---|---|
 | `git` | `git` is on the PATH | fail |
-| each harness Axle configured or found | its CLI is on the PATH; for Claude Code `claude auth status --json` and for Codex `codex login status` exit 0 | fail with `claude auth login` / `codex login`; a Claude Code or Codex without its CLI on the PATH warns, another harness without one passes (it may run as an app) |
-| `<harness> version` | the harness CLI is at least the minimum its configured model needs (Claude Code's `model` in `~/.claude/settings.json`, Codex's in `~/.codex/config.toml`) | warn |
+| each harness Axle configured or found | its CLI is on the PATH; for Claude Code `claude auth status --json` and for Codex `codex login status` exit 0 | fail with `claude auth login` / `codex login`; a Claude Code or Codex without its CLI on the PATH fails, another harness without one passes (it may run as an app) |
+| `<harness> version` | the harness CLI is at least the minimum its configured model needs (Claude Code's `model` in `~/.claude/settings.json`, Codex's in `~/.codex/config.toml`) | warn; also warns when the CLI's version cannot be read |
 | `gh` | `gh auth status` exits 0 | fail; warn when `gh` is missing |
 | `disk` | 10 GiB or more free where `CARGO_TARGET_DIR` points, else in the current folder | warn under 10 GiB, fail under 2 GiB |
 | repository tools | the tools the current repository's root needs are on the PATH: `Cargo.toml` → `cargo`, `go.mod` → `go`, `uv.lock` → `uv`, `package.json` → `node` plus `pnpm`, `yarn`, `bun` (from the lock file) or `npm` | fail |

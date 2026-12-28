@@ -154,16 +154,14 @@ pub fn git(path_env: Option<&OsStr>) -> Check {
 pub async fn harness(h: Harness, path_env: Option<&OsStr>) -> Check {
     let name = display_name(h);
     let Some(bin) = which(path_env, h.bin()) else {
-        // Its config folder exists, so it may run as an app or IDE without the CLI; only
-        // Claude Code and Codex, which Axle launches, warn.
-        let launched = matches!(h, Harness::ClaudeCode | Harness::Codex);
-        let outcome = if launched {
-            Outcome::Warn
-        } else {
-            Outcome::Pass
-        };
         let detail = format!("configured; `{}` is not on the PATH", h.bin());
-        return Check::new(name, outcome, detail, None);
+        // Axle launches Claude Code and Codex, and their sign-in check needs the CLI. Any
+        // other harness found by its config folder may run as an app or IDE without one.
+        if matches!(h, Harness::ClaudeCode | Harness::Codex) {
+            let fix = format!("install {name}, or put `{}` on the PATH", h.bin());
+            return Check::new(name, Outcome::Fail, detail, Some(&fix));
+        }
+        return Check::new(name, Outcome::Pass, detail, None);
     };
     let login = match h {
         Harness::ClaudeCode => "claude auth login",
@@ -307,12 +305,22 @@ pub fn model_version(
         .iter()
         .filter(|(h, prefix, _)| *h == harness.name() && m.starts_with(prefix))
         .max_by_key(|(_, prefix, _)| prefix.len())?;
-    let installed = installed?;
+    let name = display_name(harness);
+    let model = model.unwrap_or("the default model");
+    let Some(installed) = installed else {
+        return Some(Check {
+            name: format!("{name} version"),
+            outcome: Outcome::Warn,
+            detail: format!(
+                "could not read `{} --version`; {model} needs {min} or newer",
+                harness.bin()
+            ),
+            fix: None,
+        });
+    };
     if installed >= *min {
         return None;
     }
-    let name = display_name(harness);
-    let model = model.unwrap_or("the default model");
     Some(Check {
         name: format!("{name} version"),
         outcome: Outcome::Warn,

@@ -129,6 +129,20 @@ fn a_model_that_needs_a_newer_cli_warns() {
     ] {
         assert_eq!(doctor::model_version(&table, h, model, Some(v)), None);
     }
+    // A version that could not be read warns instead of hiding the check.
+    let c =
+        doctor::model_version(&table, Harness::ClaudeCode, Some("claude-opus-9"), None).unwrap();
+    assert_eq!(c.outcome, Outcome::Warn);
+}
+
+#[tokio::test]
+async fn a_launched_harness_without_its_cli_fails_and_others_pass() {
+    let (_d, path) = bin_dir();
+    let c = doctor::harness(Harness::Codex, Some(&path)).await;
+    assert_eq!(c.outcome, Outcome::Fail, "{c:?}");
+    assert!(c.fix.is_some());
+    let c = doctor::harness(Harness::Gemini, Some(&path)).await;
+    assert_eq!(c.outcome, Outcome::Pass, "{c:?}");
 }
 
 #[test]
