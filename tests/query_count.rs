@@ -780,10 +780,8 @@ async fn store_calls_per_route() {
     // Rebases 2/5: the cards' "overlaps #N (same code)" chips read every live branch's
     // hunks once per render (`live_branch_hunks`, one read).
     // Standing jobs 3/5: the cards' "Standing job" chips read their jobs' names once per
-    // render (`list_task_standing_jobs`, one batched read, none without cards). The claimed
-    // cards' spec-wait explanation also reads their linked PRs once as a batch to find each
-    // open head (`task_prs`), in addition to the stage board's placement lookup.
-    budget("board, boosted", &board_boosted, 43);
+    // render (`list_task_standing_jobs`, one batched read, none without cards).
+    budget("board, boosted", &board_boosted, 42);
     // Hiding a plan card rebuilds it, with its plan's `plan_submitted` event (one read).
     budget("snooze in place", &snooze, 6);
     budget("ack in place", &ack, 7);
@@ -812,8 +810,9 @@ async fn store_calls_per_route() {
     budget("activity finished, boosted", &finished_boosted, 4);
     // The strip's shared counts include the unread count (one read).
     // Rebases 2/5: plus the same-code chips' one `live_branch_hunks` read.
-    // Standing jobs 3/5: plus the chips' one `list_task_standing_jobs` read.
-    budget("board", &board_page, 41);
+    // Standing jobs 3/5: plus the chips' one `list_task_standing_jobs` read. Claimed cards'
+    // spec waits use one batched `task_prs` read and reuse this page's settings read.
+    budget("board", &board_page, 42);
     // Projects: one read each for the projects, deliveries, settings, webhook health and
     // every project's App repository links (the filters), the task lists by state Home reads
     // too, and the top bar; nothing per project.
