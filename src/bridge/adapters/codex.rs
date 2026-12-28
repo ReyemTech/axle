@@ -61,6 +61,8 @@ const LIMIT_READ_TIMEOUT: Duration = Duration::from_secs(5);
 struct RateLimits {
     /// The merged `rateLimits` snapshot.
     snapshot: Option<Value>,
+    /// One normalized terminal stop, never its raw event payload.
+    stop: Option<crate::usage::limits::WireLimitStop>,
     /// The hashed `accountId` of the last read.
     account_ref: Option<String>,
     observed_at: Option<time::OffsetDateTime>,
@@ -480,6 +482,20 @@ impl CodexAdapter {
                     Err(_) => break,
                 };
                 track_turn(&note, &ours, &tx);
+                if let Some(stop) = crate::usage::limit_events::parse_codex_event(&note) {
+                    let resets_at = stop.resets_at.and_then(|at| {
+                        at.format(&time::format_description::well_known::Rfc3339)
+                            .ok()
+                    });
+                    let mut limits = limits.lock().expect("limits lock");
+                    limits.stop = Some(crate::usage::limits::WireLimitStop {
+                        kind: stop.kind,
+                        model: stop.model,
+                        resets_at,
+                    });
+                    limits.observed_at = Some(time::OffsetDateTime::now_utc());
+                    limits.fresh = true;
+                }
                 if note.get("method").and_then(Value::as_str) == Some("account/rateLimits/updated")
                     && let Some(update) =
                         note.pointer("/params/rateLimits").filter(|u| u.is_object())
@@ -874,9 +890,10 @@ impl WakeAdapter for CodexAdapter {
             return None;
         }
         st.fresh = false;
-        let snapshot = st.snapshot.as_ref()?;
-        let windows = crate::usage::limits::snapshot_windows(snapshot);
-        if windows.is_empty() {
+        let snapshot = st.snapshot.as_ref();
+        let windows = snapshot.map_or_else(Vec::new, crate::usage::limits::snapshot_windows);
+        let stop = st.stop.take();
+        if windows.is_empty() && stop.is_none() {
             return None;
         }
         let observed = st
@@ -893,7 +910,8 @@ impl WakeAdapter for CodexAdapter {
             source: crate::shared::account_limits::LimitSource::CodexAppServer
                 .as_str()
                 .into(),
-            plan: crate::usage::limits::snapshot_plan(snapshot),
+            plan: snapshot.and_then(crate::usage::limits::snapshot_plan),
+            stop,
             observed_at: observed,
             windows,
         })

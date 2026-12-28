@@ -923,15 +923,21 @@ pub async fn run(
             None
         }
     };
+    let limit_stop = async {
+        if event == Event::Stop && harness == Harness::ClaudeCode {
+            report_limit_stop(harness, raw_stdin, home, env_token).await;
+        }
+    };
     let activity = async {
         report_activity(harness, stdin, home, env_token, "activity", report).await;
     };
-    let (mut out, (), binding, watch, pushed) = tokio::join!(
+    let (mut out, (), binding, watch, pushed, ()) = tokio::join!(
         handle(event, harness, stdin, home, env, env_token, bound_rx),
         activity,
         codex,
         watch,
         pushed,
+        limit_stop,
     );
     for line in [watch, pushed].into_iter().flatten() {
         out.stdout = Some(match out.stdout.take() {
@@ -1267,6 +1273,54 @@ async fn report_activity(
     report_reply(harness, stdin, home, env_token, path, body)
         .await
         .0
+}
+
+/// Reports only the normalized window and reset from a Claude StopFailure/rate-limit input.
+/// The raw hook payload is never sent or persisted.
+async fn report_limit_stop(
+    harness: Harness,
+    stdin: &str,
+    home: Option<&Path>,
+    env_token: Option<&str>,
+) {
+    let (Some(home), Ok(input)) = (home, serde_json::from_str::<Value>(stdin)) else {
+        return;
+    };
+    let stop = crate::usage::limit_events::parse_claude_event(&input).or_else(|| {
+        let line = ["message", "error", "description"]
+            .into_iter()
+            .find_map(|key| input.get(key).and_then(Value::as_str))?;
+        let now = time::OffsetDateTime::now_utc();
+        let local_now = now.to_offset(crate::clock::system_local_offset(now));
+        crate::usage::limit_events::parse_claude_limit_line(
+            line,
+            time::PrimitiveDateTime::new(local_now.date(), local_now.time()),
+            crate::usage::limit_events::named_zone_to_utc,
+        )
+    });
+    let Some(stop) = stop else {
+        return;
+    };
+    let Some((_pid, info)) = find_session(home, harness) else {
+        return;
+    };
+    let (Ok(token), Ok(client)) = (token(home, env_token, &info), client(&info)) else {
+        return;
+    };
+    let resets_at = stop.resets_at.and_then(|at| {
+        at.format(&time::format_description::well_known::Rfc3339)
+            .ok()
+    });
+    let body = json!({
+        "session_id": info.session_id,
+        "harness": info.harness,
+        "account_ref": "default",
+        "source": "claude_sdk",
+        "observed_at": push::observed_now(),
+        "windows": [],
+        "stop": {"kind": stop.kind, "model": stop.model, "resets_at": resets_at}
+    });
+    let _ = budget(post_json(&client, &info, &token, "limits", &body)).await;
 }
 
 /// `report_activity`, with the server's JSON reply when it sent one (`None` for no body,

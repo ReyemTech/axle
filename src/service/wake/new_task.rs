@@ -194,11 +194,19 @@ impl WakeService {
         // The subscription gate, then the most headroom first: the first idle session in
         // this order is woken now, the others wait for it (`DEFERRED_STAGGER`).
         let headroom = self.headrooms(&sessions, now).await?;
-        if headroom.iter().any(Option::is_some) {
+        let model_holds = self.model_limit_holds(task, &sessions, now).await?;
+        let has_headroom = headroom.iter().any(Option::is_some);
+        let mut candidates = sessions
+            .into_iter()
+            .zip(headroom)
+            .zip(model_holds)
+            .filter_map(|((item, headroom), held)| (!held).then_some((item, headroom)))
+            .collect::<Vec<_>>();
+        sessions = candidates.iter().map(|(item, _)| item.clone()).collect();
+        if has_headroom {
             let limit = self.limit_percent(task).await?;
-            let all = sessions
-                .into_iter()
-                .zip(headroom)
+            let all = candidates
+                .drain(..)
                 .map(|(item, headroom)| capacity::Candidate { item, headroom })
                 .collect();
             let mut kept = capacity::gate(all, limit, trigger);
@@ -321,14 +329,44 @@ impl WakeService {
         now: OffsetDateTime,
     ) -> StoreResult<Vec<bool>> {
         let headroom = self.headrooms(sessions, now).await?;
-        if headroom.iter().all(Option::is_none) {
-            return Ok(vec![true; sessions.len()]);
-        }
-        let limit = self.limit_percent(task).await?;
+        let model_holds = self.model_limit_holds(task, sessions, now).await?;
+        let limit = if headroom.iter().any(Option::is_some) {
+            Some(self.limit_percent(task).await?)
+        } else {
+            None
+        };
         Ok(headroom
             .into_iter()
-            .map(|h| !capacity::over_limit(h, limit))
+            .zip(model_holds)
+            .map(|(h, held)| !held && limit.is_none_or(|limit| !capacity::over_limit(h, limit)))
             .collect())
+    }
+
+    /// A model-weekly stop only excludes work whose configured model belongs to the stopped
+    /// family. Other hard stop windows remain account-wide, independent of percentage
+    /// snapshots. We resolve the project model once per agent family and only read this
+    /// session's stops, so an unrelated session on the same account cannot inherit a stop.
+    async fn model_limit_holds(
+        &self,
+        task: &Task,
+        sessions: &[(Agent, Session)],
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<bool>> {
+        let mut out = Vec::with_capacity(sessions.len());
+        for (agent, session) in sessions {
+            let model =
+                crate::service::settings::planning_model(&*self.store, task.project_id, agent)
+                    .await?;
+            let waits = self.store.limit_waits_for_session(session.id).await?;
+            out.push(waits.iter().any(|wait| {
+                wait.cooldown_until > now
+                    && crate::service::autonomy::limits::stop_applies_to_model(
+                        &wait.stop,
+                        model.as_deref(),
+                    )
+            }));
+        }
+        Ok(out)
     }
 
     /// Whether the pending new-task wake `row` still waits for the session woken first: a
@@ -527,14 +565,21 @@ impl WakeService {
         session: SessionId,
         trigger: WakeTrigger,
     ) -> StoreResult<Option<SessionId>> {
+        self.wake_session_stable(session, trigger, None).await
+    }
+
+    /// Sends a session wake with a durable delivery id, so a retry after an uncertain store
+    /// write can be deduplicated by the bridge.
+    pub async fn wake_session_stable(
+        &self,
+        session: SessionId,
+        trigger: WakeTrigger,
+        stable_id: Option<String>,
+    ) -> StoreResult<Option<SessionId>> {
+        let mut intent = super::decide::WakeIntent::gate(trigger, None, Some(session));
+        intent.stable_id = stable_id;
         match self
-            .submit_intent(
-                super::decide::WakeIntent::gate(trigger, None, Some(session)),
-                None,
-                None,
-                None,
-                &super::RouteOpts::default(),
-            )
+            .submit_intent(intent, None, None, None, &super::RouteOpts::default())
             .await?
         {
             super::SubmitOutcome::Session(sent) => Ok(sent),
@@ -550,6 +595,7 @@ impl WakeService {
         trigger: WakeTrigger,
         from: Option<AgentId>,
         now: OffsetDateTime,
+        stable_id: Option<&str>,
     ) -> StoreResult<Option<SessionId>> {
         let Some(s) = self.store.get_session(session).await? else {
             return Ok(None);
@@ -619,7 +665,8 @@ impl WakeService {
         })
         .await?;
         self.store.drop_pending_wake(session, None).await?;
-        self.request_wake(session, None, trigger, false).await;
+        self.request_wake_stable(session, None, trigger, false, stable_id)
+            .await;
         Ok(Some(session))
     }
 }

@@ -2037,6 +2037,45 @@ impl Store for PausingStore {
         self.inner.sweep_account_limits(before).await
     }
 
+    async fn record_limit_stop(&self, r: &LimitStopReport) -> StoreResult<LimitWait> {
+        self.before("record_limit_stop").await;
+        self.inner.record_limit_stop(r).await
+    }
+
+    async fn limit_waits_for_session(&self, session: SessionId) -> StoreResult<Vec<LimitWait>> {
+        self.before("limit_waits_for_session").await;
+        self.inner.limit_waits_for_session(session).await
+    }
+
+    async fn cancel_limit_continue(
+        &self,
+        session: SessionId,
+        id: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.before("cancel_limit_continue").await;
+        self.inner.cancel_limit_continue(session, id, now).await
+    }
+
+    async fn due_limit_continues(
+        &self,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> StoreResult<Vec<LimitWait>> {
+        self.before("due_limit_continues").await;
+        self.inner.due_limit_continues(now, limit).await
+    }
+
+    async fn claim_limit_continue(&self, id: &str, now: OffsetDateTime) -> StoreResult<bool> {
+        self.before("claim_limit_continue").await;
+        self.inner.claim_limit_continue(id, now).await
+    }
+
+    async fn mark_limit_continue_sent(&self, id: &str, now: OffsetDateTime) -> StoreResult<bool> {
+        self.before("mark_limit_continue_sent").await;
+        self.inner.mark_limit_continue_sent(id, now).await
+    }
+
     // ---- metrics ----
 
     async fn record_delivery_merge(&self, w: &DeliveryMergeWrite<'_>) -> StoreResult<()> {

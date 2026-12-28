@@ -19,6 +19,7 @@ use super::views::{
     Labels, LeaseView, ProjectLabel, ProjectOption, UiError, UiResult, ago, html, lease_view,
     picker_over, project_options, state_mark,
 };
+use crate::clock::Clock;
 use crate::delivery::stages::{acting_stage, next_enabled_after};
 use crate::domain::{
     Actor, DeliveryStage, Message, MessageId, PlanState, ProjectId, Task, TaskEvent, TaskEventKind,
@@ -781,6 +782,7 @@ struct TaskPage {
     extension_links: Vec<ExtensionTaskLink>,
     /// Hand off / Cancel handoff beside the owner, and its session's handoff state.
     owner_handoff: Option<super::handoff::OwnerHandoff>,
+    limit_wait: Option<LimitWaitView>,
     /// The holder's agent, for "Message this agent" (`/ui/chat/{agent}`).
     chat_with: Option<String>,
     /// What the live region re-fetches: this page, with its pagination cursors.
@@ -836,6 +838,25 @@ struct TaskPage {
     parent_targets: PickerOptions,
     /// The task pickers' server search.
     task_src: String,
+}
+
+struct LimitWaitView {
+    id: String,
+    text: String,
+}
+
+fn format_reset_local(at: OffsetDateTime, offset: time::UtcOffset) -> String {
+    let local = at.to_offset(offset);
+    let day = match local.weekday() {
+        time::Weekday::Monday => "Mon",
+        time::Weekday::Tuesday => "Tue",
+        time::Weekday::Wednesday => "Wed",
+        time::Weekday::Thursday => "Thu",
+        time::Weekday::Friday => "Fri",
+        time::Weekday::Saturday => "Sat",
+        time::Weekday::Sunday => "Sun",
+    };
+    format!("{day} {:02}:{:02}", local.hour(), local.minute())
 }
 
 #[derive(Debug)]
@@ -1288,6 +1309,24 @@ pub(super) async fn render_task_page_with(
     let owner_handoff = match task.status {
         TaskStatus::Done | TaskStatus::Cancelled => None,
         _ => super::handoff::owner_handoff(state, &mut labels, &task, now).await?,
+    };
+    let limit_wait = if let Some(session) = task.owner_session_id {
+        store
+            .limit_waits_for_session(session)
+            .await?
+            .into_iter()
+            .find(|wait| {
+                wait.continue_at.is_some() && wait.cancelled_at.is_none() && wait.sent_at.is_none()
+            })
+            .map(|wait| LimitWaitView {
+                id: wait.id,
+                text: format_reset_local(
+                    wait.continue_at.unwrap(),
+                    state.clock.local_offset(wait.continue_at.unwrap()),
+                ),
+            })
+    } else {
+        None
     };
     let view = TaskView {
         id: task.id.to_string(),
@@ -1901,6 +1940,7 @@ pub(super) async fn render_task_page_with(
                 .hidden("importance", "high")
             }),
         owner_handoff,
+        limit_wait,
         chat_with: task.owner_agent_id.map(|a| a.to_string()),
         task: view,
         extension_links: crate::service::registry::approved_links(store, task.project_id.as_uuid())

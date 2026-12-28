@@ -38,6 +38,7 @@ mod handoffs;
 mod hosts;
 mod knowledge;
 mod leader;
+mod limit_stops;
 mod links;
 mod locks;
 mod messages;
@@ -90,6 +91,7 @@ pub use handoffs::*;
 pub use hosts::*;
 pub use knowledge::*;
 pub use leader::*;
+pub use limit_stops::stop_id;
 pub use links::*;
 pub use locks::*;
 pub use messages::*;
@@ -2653,6 +2655,28 @@ pub trait Store: Send + Sync {
     ) -> StoreResult<Vec<(SessionId, AccountKey)>>;
     /// Deletes rows observed before `before`; returns how many.
     async fn sweep_account_limits(&self, before: OffsetDateTime) -> StoreResult<u64>;
+    /// Records one normalized stop and its independent cooldown. Replaying the same ID is a
+    /// no-op and returns the existing wait record.
+    async fn record_limit_stop(&self, report: &LimitStopReport) -> StoreResult<LimitWait>;
+    /// Active and historical reset waits for one session, newest stop first.
+    async fn limit_waits_for_session(&self, session: SessionId) -> StoreResult<Vec<LimitWait>>;
+    /// Cancels a scheduled continuation belonging to `session`; false when missing or sent.
+    async fn cancel_limit_continue(
+        &self,
+        session: SessionId,
+        id: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// Continuations due at `now`, oldest first, excluding cancelled, sent, and stale stops.
+    async fn due_limit_continues(
+        &self,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> StoreResult<Vec<LimitWait>>;
+    /// Claims a due continuation for up to two minutes, unless it was cancelled or sent.
+    async fn claim_limit_continue(&self, id: &str, now: OffsetDateTime) -> StoreResult<bool>;
+    /// Marks a successfully routed continuation as sent, at most once.
+    async fn mark_limit_continue_sent(&self, id: &str, now: OffsetDateTime) -> StoreResult<bool>;
 
     /// One scope-bound, set-based snapshot of lifecycle, PR observations and wake activity.
     /// The completed stage durations come from the task-flow rollup (`RollupDomain::TaskFlow`).

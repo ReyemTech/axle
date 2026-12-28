@@ -1218,6 +1218,10 @@ Evidence, Related, Findings, Delegations and History follow it. The right rail k
 Dependencies, Paths and agent context together. On narrow screens the rail stacks below the
 conversation. The **Timeline** panel spans the page below both.
 
+- **Waiting: continues at &lt;time&gt;** (when the task owner has a scheduled usage-limit reset
+  continuation): the reset time in the owner's local time zone and the same-model continuation
+  note. **Cancel continuation** stops that scheduled wake and remains cancelled across restarts.
+
 - **Blocked** (while the task is blocked): why, in the agent's words (markdown rendered as
   below), who blocked it and when, **Waiting on** (you, another task with its live status, or
   something outside Axle) and **What unblocks it**. When it waits on you the panel reads

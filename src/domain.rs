@@ -537,6 +537,8 @@ pub enum WakeTrigger {
     HandoffCompose,
     /// Axle starts a fresh session from the handoff it was given at SessionStart.
     HandoffContinue,
+    /// The subscription reset arrived for a session stopped by a usage limit.
+    LimitResetContinue,
     /// An open, claimable task was created in a project the session's agent works in.
     NewTask,
     /// The human's new (not a reply) direct message to the agent or one of its sessions.
@@ -603,6 +605,7 @@ text_enum!(WakeTrigger {
     AutonomyChain => "autonomy_chain",
     HandoffCompose => "handoff_compose",
     HandoffContinue => "handoff_continue",
+    LimitResetContinue => "limit_reset_continue",
     NewTask => "new_task",
     DirectMessage => "direct_message",
     PeerMessage => "peer_message",

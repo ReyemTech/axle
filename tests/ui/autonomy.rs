@@ -7,8 +7,8 @@ use axle::clock::Clock;
 use axle::domain::{Billing, TurnState, WakeChannel};
 use axle::settings::SettingScope;
 use axle::store::{
-    AccountKey, LimitReport, LimitSource, LimitWindow, NewUsage, Priced, Pricer, UsageBatch,
-    UsageCounts,
+    AccountKey, LimitKind, LimitReport, LimitSource, LimitStop, LimitStopReport, LimitWindow,
+    ModelFamily, NewUsage, Priced, Pricer, UsageBatch, UsageCounts,
 };
 use serde_json::json;
 
@@ -353,6 +353,78 @@ async fn turn_off_sets_project_setting_and_clears_reservations() {
         .unwrap()
         .unwrap();
     assert_eq!(s.wake_until, None, "the autonomous reservation is cleared");
+}
+
+#[tokio::test]
+async fn task_page_shows_and_cancels_its_limit_continuation() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB, "mbp", "claude-code").await;
+    let task = app.task(&a, "Continue after reset", None).await;
+    app.claim(&a, task.id).await;
+    let reset = app.clock.now() + time::Duration::hours(2);
+    app.state
+        .store
+        .record_limit_stop(&LimitStopReport {
+            id: "ui-stop".into(),
+            chain_id: "ui-chain".into(),
+            key: AccountKey {
+                host: a.agent.host.clone(),
+                harness: a.agent.harness.clone(),
+                account_ref: "default".into(),
+            },
+            session: a.session.id,
+            stop: LimitStop {
+                kind: LimitKind::ModelWeekly,
+                model: Some(ModelFamily::Opus),
+                resets_at: Some(reset),
+            },
+            observed_at: app.clock.now(),
+            cooldown_until: reset,
+            continue_at: Some(reset),
+            chain_count: 1,
+        })
+        .await
+        .unwrap();
+
+    let page = app
+        .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
+        .await;
+    assert!(
+        page.text().contains("Waiting: continues at"),
+        "{}",
+        page.body
+    );
+    assert!(page.text().contains("Cancel continuation"), "{}", page.body);
+    let denied = app
+        .post_form(
+            &format!("/ui/tasks/{}/limit-continue/cancel", task.id),
+            Some(&cookie),
+            "wait_id=ui-stop",
+        )
+        .await;
+    assert_eq!(denied.status, StatusCode::FORBIDDEN);
+    let csrf = csrf_for(&app, &cookie).await;
+    let cancelled = app
+        .post_form(
+            &format!("/ui/tasks/{}/limit-continue/cancel", task.id),
+            Some(&cookie),
+            &form(&csrf, &[("wait_id", "ui-stop")]),
+        )
+        .await;
+    assert_eq!(
+        cancelled.status,
+        StatusCode::SEE_OTHER,
+        "{}",
+        cancelled.body
+    );
+    let waits = app
+        .state
+        .store
+        .limit_waits_for_session(a.session.id)
+        .await
+        .unwrap();
+    assert!(waits[0].cancelled_at.is_some());
 }
 
 // ---------------------------------------------------------------- board, card, pulse

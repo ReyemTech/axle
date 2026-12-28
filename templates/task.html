@@ -44,6 +44,17 @@
       <span class="muted">created by {{ task.created_by }} <time datetime="{{ task.created_at.iso }}" title="{{ task.created_at.text }}">{{ task.created_at.ago }}</time></span>
     </div>
     <p class="lease-summary">{{ task.lease }}</p>
+    {% if let Some(wait) = limit_wait %}
+    <section class="panel limit-wait" aria-label="Usage limit wait">
+      <p><strong>Waiting: continues at {{ wait.text }}</strong></p>
+      <p class="muted">Axle will continue this session with the same model selection, including its subagents.</p>
+      {% if let Some(token) = shell.csrf %}<form method="post" action="/ui/tasks/{{ task.id }}/limit-continue/cancel">
+        {% call ui::csrf(token) %}{% endcall %}
+        <input type="hidden" name="wait_id" value="{{ wait.id }}">
+        <button type="submit" class="secondary">Cancel continuation</button>
+      </form>{% endif %}
+    </section>
+    {% endif %}
     {% if !task.wake_reasons.is_empty() %}
     <details class="wake-explain"><summary>Wake decisions</summary><ol>
       {% for row in task.wake_reasons %}<li><time datetime="{{ row.at.iso }}" title="{{ row.at.text }}">{{ row.at.ago }}</time> · {{ row.trigger }} · {{ row.outcome }} · {{ row.reason }}</li>{% endfor %}

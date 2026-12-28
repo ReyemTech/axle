@@ -470,6 +470,9 @@ impl SqliteStore {
                              WHERE scope_id = ?1 AND receiver_id IS NOT NULL
                                AND (receiver_until IS NULL OR receiver_until <= ?2))
                  OR EXISTS (SELECT 1 FROM sessions WHERE scope_id = ?1 AND wake_until <= ?2)
+                 OR EXISTS (SELECT 1 FROM limit_continuations c JOIN limit_stops s ON s.id = c.stop_id
+                             WHERE c.scope_id = ?1 AND c.due_at <= ?2
+                               AND c.cancelled_at IS NULL AND c.sent_at IS NULL)
                  OR EXISTS (SELECT 1 FROM pending_wakes p WHERE p.scope_id = ?1
                              AND NOT EXISTS (SELECT 1 FROM effects_queue q
                                               WHERE q.scope_id = ?1 AND q.scope_id=p.scope_id AND q.id=p.effect_id

@@ -7,7 +7,7 @@ use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 
 use crate::domain::SessionId;
-use crate::shared::account_limits::{LimitSource, LimitWindow};
+use crate::shared::account_limits::{LimitKind, LimitSource, LimitStop, LimitWindow, ModelFamily};
 
 /// Windows in one reading.
 pub const MAX_WINDOWS: usize = 4;
@@ -34,9 +34,23 @@ pub struct WireLimits {
     pub source: String,
     #[serde(default)]
     pub plan: Option<String>,
+    /// A normalized terminal stop, when this report came from a limit stop event.
+    #[serde(default)]
+    pub stop: Option<WireLimitStop>,
     /// RFC 3339, the harness's own time of the reading.
     pub observed_at: String,
+    #[serde(default)]
     pub windows: Vec<WireWindow>,
+}
+
+/// A parsed limit stop. The bridge sends only this normalized shape, never raw output.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireLimitStop {
+    pub kind: LimitKind,
+    #[serde(default)]
+    pub model: Option<ModelFamily>,
+    #[serde(default)]
+    pub resets_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -57,6 +71,7 @@ pub struct ValidLimits {
     /// Clamped to the time the server received it.
     pub observed_at: OffsetDateTime,
     pub windows: Vec<LimitWindow>,
+    pub stop: Option<LimitStop>,
 }
 
 /// Whether `source` reads limits of `harness`.
@@ -116,7 +131,7 @@ pub fn validate(w: &WireLimits, harness: &str, now: OffsetDateTime) -> Result<Va
     if observed < now - MAX_AGE {
         return Err("observed_at is more than a day old".into());
     }
-    if w.windows.is_empty() {
+    if w.windows.is_empty() && w.stop.is_none() {
         return Err("no windows".into());
     }
     if w.windows.len() > MAX_WINDOWS {
@@ -154,6 +169,25 @@ pub fn validate(w: &WireLimits, harness: &str, now: OffsetDateTime) -> Result<Va
         // A harness clock ahead of the server's cannot keep a reading fresh longer.
         observed_at: observed.min(now),
         windows,
+        stop: w
+            .stop
+            .as_ref()
+            .map(|stop| {
+                let resets_at = stop
+                    .resets_at
+                    .as_deref()
+                    .map(|s| rfc3339(s, "stop.resets_at"))
+                    .transpose()?;
+                if (stop.kind == LimitKind::ModelWeekly) != stop.model.is_some() {
+                    return Err("only a model-weekly stop has a model family".into());
+                }
+                Ok(LimitStop {
+                    kind: stop.kind,
+                    model: stop.model,
+                    resets_at,
+                })
+            })
+            .transpose()?,
     })
 }
 

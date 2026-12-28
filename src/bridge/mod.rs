@@ -1497,6 +1497,7 @@ impl Bridge {
             account_ref: file.account_ref,
             source: file.source,
             plan: file.plan,
+            stop: None,
             observed_at: file.observed_at,
             windows: file.windows,
         })
