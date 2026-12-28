@@ -17,6 +17,7 @@ jobs:
     permissions:
       actions: read
       contents: read
+      id-token: write  # crates.io trusted publishing (OIDC)
     steps:
       # Push tags directly so this publisher never checks out a workflow_run ref. The gate
       # below preserves the release-success dependency before cargo publish can run.
@@ -65,8 +66,11 @@ jobs:
           done
           echo "Timed out waiting for successful dist release for $TAG at $commit" >&2
           exit 1
+      # Mint the short-lived crates.io token only after the dist release succeeded.
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
       - name: Publish to crates.io
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         # `cargo package` above already built and verified this exact commit.
         run: cargo publish --locked --no-verify
