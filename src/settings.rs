@@ -334,6 +334,8 @@ pub const WRITE_CREDENTIALS: &[&str] = &["app", "pat"];
 pub const IMPORTANCES: &[&str] = &["normal", "high", "urgent"];
 /// `work.autonomy`, each mode including the ones before it.
 pub const AUTONOMY_MODES: &[&str] = &["off", "resume", "pickup", "chain"];
+/// `work.plan_auto_approve`: whether an eligible plan stays manual or how long its veto window lasts.
+pub const PLAN_AUTO_APPROVE_MODES: &[&str] = &["off", "immediate", "5m", "15m", "1h"];
 /// `work.claim_over_limit`: what `task_claim` with `next` does for a caller at the limit.
 pub const CLAIM_OVER_LIMIT: &[&str] = &["warn", "refuse"];
 /// `handoff.driver`: the pane drivers a project allows (`none`: always ask the human).
@@ -999,6 +1001,18 @@ pub static KEYS: [KeySpec; 85] = [
                the next task as soon as it finishes one. Limits, quiet hours, plans and review \
                caps still hold.",
         kind: Kind::Choice(AUTONOMY_MODES),
+        per_project: true,
+        enforced: true,
+        gated: true,
+        from_file: true,
+        default: || json!("off"),
+    },
+    KeySpec {
+        key: "work.plan_auto_approve",
+        label: "Automatic plan approval",
+        help: "Whether eligible small plans are approved immediately or after an owner veto \
+               window. Every active choice uses the same eligibility checks.",
+        kind: Kind::Choice(PLAN_AUTO_APPROVE_MODES),
         per_project: true,
         enforced: true,
         gated: true,
@@ -2673,6 +2687,26 @@ pub struct AutonomySettings {
     pub daily_budget_usd: u32,
 }
 
+/// The owner-controlled automatic plan approval timing for one project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanAutoPolicy {
+    /// `off`, `immediate`, `5m`, `15m` or `1h`.
+    pub mode: &'static str,
+}
+
+impl PlanAutoPolicy {
+    /// The veto delay in seconds, or `None` when automatic approval is off.
+    pub fn delay_seconds(self) -> Option<u64> {
+        match self.mode {
+            "immediate" => Some(0),
+            "5m" => Some(5 * 60),
+            "15m" => Some(15 * 60),
+            "1h" => Some(60 * 60),
+            _ => None,
+        }
+    }
+}
+
 impl Effective {
     /// Resolves the owner's rows and, for a project, its rows. Rows with unknown keys or
     /// values the registry no longer accepts are ignored, and so is a project row for a key
@@ -3280,6 +3314,18 @@ impl Effective {
             busy_minutes: int("work.autonomy_busy_minutes", 15),
             limit_percent: int("work.autonomy_limit_percent", 80),
             daily_budget_usd: int("work.autonomy_daily_budget", 20),
+        }
+    }
+
+    /// The plan auto-approval timing for the resolved user or project settings.
+    pub fn plan_auto_policy(&self) -> PlanAutoPolicy {
+        let value = self.value("work.plan_auto_approve");
+        PlanAutoPolicy {
+            mode: PLAN_AUTO_APPROVE_MODES
+                .iter()
+                .copied()
+                .find(|mode| value.as_str() == Some(*mode))
+                .unwrap_or("off"),
         }
     }
 
@@ -5351,6 +5397,42 @@ mod tests {
     }
 
     #[test]
+    fn plan_auto_settings_accept_only_the_supported_modes() {
+        let key = "work.plan_auto_approve";
+        let setting = spec(key).expect("plan auto-approval setting is registered");
+        assert_eq!(setting.default_value(), json!("off"));
+        assert!(setting.per_project);
+        assert!(setting.enforced);
+        assert!(setting.gated);
+        assert!(setting.from_file);
+
+        for mode in ["off", "immediate", "5m", "15m", "1h"] {
+            assert!(check(SettingScope::User, key, &json!(mode)).is_ok(), "{mode}");
+        }
+        for mode in ["30m", "on", "OFF", "0", "2h"] {
+            assert!(check(SettingScope::User, key, &json!(mode)).is_err(), "{mode}");
+        }
+
+        for (mode, delay) in [
+            ("off", None),
+            ("immediate", Some(0)),
+            ("5m", Some(5 * 60)),
+            ("15m", Some(15 * 60)),
+            ("1h", Some(60 * 60)),
+        ] {
+            let rows = [StoredSetting {
+                key: key.into(),
+                value: json!(mode),
+                updated_at: OffsetDateTime::UNIX_EPOCH,
+                updated_by: "human".into(),
+            }];
+            let policy = Effective::resolve(&rows, None).plan_auto_policy();
+            assert_eq!(policy.mode, mode);
+            assert_eq!(policy.delay_seconds(), delay, "{mode}");
+        }
+    }
+
+    #[test]
     fn autonomy_defaults() {
         let d = Effective::defaults();
         assert_eq!(
@@ -5642,7 +5724,7 @@ mod tests {
         let gated = KEYS.iter().filter(|s| s.gated).count();
         let never = KEYS.iter().filter(|s| !s.from_file).count();
         let plain = KEYS.iter().filter(|s| s.from_file && !s.gated).count();
-        assert_eq!((gated, never, plain), (37, 8, 40));
+        assert_eq!((gated, never, plain), (38, 8, 40));
         assert!(KEYS.iter().all(|s| s.from_file || !s.gated));
         for key in [
             "delivery.auto_merge_paused",
