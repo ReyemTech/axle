@@ -1,0 +1,21 @@
+# .axle/specs/axl-ce8d6676.toml: say why a session was skipped
+
+[[spec]]
+name = "not-routed-names-a-claim-capped-session"
+run = "cargo test --test wake wake_router::not_routed_names_a_claim_capped_session"
+expect = "fail"
+
+[[spec]]
+name = "not-routed-recorded-after-a-minute-with-a-busy-session"
+run = "cargo test --test wake wake_router::not_routed_is_recorded_after_a_minute_with_a_busy_session"
+expect = "fail"
+
+[[spec]]
+name = "not-routed-recorded-once-per-reason-set"
+run = "cargo test --test wake wake_router::not_routed_is_recorded_once_per_reason_set"
+expect = "fail"
+
+[[spec]]
+name = "autonomy-not-offered-lists-a-not-routed-task"
+run = "cargo test --test server http_v1::autonomy_not_offered_lists_a_not_routed_task"
+expect = "fail"
