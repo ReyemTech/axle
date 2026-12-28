@@ -220,12 +220,15 @@ rebuild step. `tests/migrations.rs` pins this behaviour.
 - Every data table has `scope_id NOT NULL` (see `docs/architecture.md`). A Postgres migration
   that writes rows into a scoped table must set the scope for each scope it writes, e.g. a
   loop over `scopes` running `set_config('axl.scope_id', id::text, true)`: the column
-  default raises without it, and so does row-level security for reads, updates and deletes
-  (a superuser migrating is not filtered, so do not rely on that). A SQLite migration names
-  `scope_id` in every insert (the table's trigger aborts an empty one). A new scoped table,
+  default raises without it, and so does row-level security on the first row a read,
+  update or delete reaches (a superuser migrating is not filtered, so do not rely on that).
+  A SQLite migration names `scope_id` in every insert (the table's trigger aborts an empty
+  one). A new scoped table,
   or a SQLite rebuild of one, carries `scope_id` and recreates both triggers
   (`<table>_scope_required`, `<table>_scope_fixed`); on Postgres it also enables and forces
-  row-level security and adds the `axl_scope` policy. `tests/store_scope.rs` and
+  row-level security and adds the `axl_scope` policy, `USING (scope_id = (SELECT
+  axl_current_scope())) WITH CHECK (scope_id = axl_current_scope())` (the subquery runs the
+  function once per statement, not per row). `tests/store_scope.rs` and
   `tests/pg_rls.rs` fail otherwise. On Postgres a new scoped table also gets an index whose
   first column is `scope_id` (a purge and every per-scope scan go through it);
   `every_scoped_table_has_scope_index` and `purge_order_matches_catalogue` (add the table
