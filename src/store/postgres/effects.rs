@@ -80,16 +80,32 @@ impl PostgresStore {
     }
 
     pub(super) async fn claim_effects(&self, claim: EffectClaim) -> StoreResult<Vec<QueuedEffect>> {
+        self.claim_effects_where(None, claim).await
+    }
+
+    pub(super) async fn claim_effects_of_kind(
+        &self,
+        kind: &str,
+        claim: EffectClaim,
+    ) -> StoreResult<Vec<QueuedEffect>> {
+        self.claim_effects_where(Some(kind), claim).await
+    }
+
+    async fn claim_effects_where(
+        &self,
+        kind: Option<&str>,
+        claim: EffectClaim,
+    ) -> StoreResult<Vec<QueuedEffect>> {
         if claim.lease <= time::Duration::ZERO || claim.limit == 0 {
             return Err(crate::store::StoreError::Conflict(
                 "effect lease and claim limit must be positive".into(),
             ));
         }
         let mut tx = self.db.write().await?;
-        sqlx::query("UPDATE effects_queue SET state='dead',lease_token=NULL,lease_until=NULL,updated_at=$2 WHERE scope_id=$1 AND state='leased' AND lease_until<=$2 AND attempts>=max_attempts")
-            .bind(self.db.scope_id().as_uuid()).bind(claim.now).execute(&mut *tx).await?;
-        let rows = sqlx::query("WITH picked AS (SELECT id FROM effects_queue WHERE scope_id=$1 AND state IN ('pending','leased') AND next_attempt_at<=$2 AND (lease_until IS NULL OR lease_until<=$2) AND attempts<max_attempts ORDER BY next_attempt_at,id LIMIT $3 FOR UPDATE SKIP LOCKED) UPDATE effects_queue e SET state='leased',attempts=e.attempts+1,lease_token=gen_random_uuid(),lease_until=$2+$4,updated_at=$2 FROM picked WHERE e.scope_id=$1 AND e.id=picked.id RETURNING e.id,e.kind,e.effect_key,e.payload_ref,e.state,e.attempts,e.max_attempts,e.next_attempt_at,e.lease_token,e.lease_until,e.last_error_class,e.created_at,e.updated_at")
-            .bind(self.db.scope_id().as_uuid()).bind(claim.now).bind(i64::from(claim.limit)).bind(claim.lease).fetch_all(&mut *tx).await?;
+        sqlx::query("UPDATE effects_queue SET state='dead',lease_token=NULL,lease_until=NULL,updated_at=$2 WHERE scope_id=$1 AND state='leased' AND lease_until<=$2 AND attempts>=max_attempts AND ($3::text IS NULL OR kind=$3)")
+            .bind(self.db.scope_id().as_uuid()).bind(claim.now).bind(kind).execute(&mut *tx).await?;
+        let rows = sqlx::query("WITH picked AS (SELECT id FROM effects_queue WHERE scope_id=$1 AND state IN ('pending','leased') AND next_attempt_at<=$2 AND (lease_until IS NULL OR lease_until<=$2) AND attempts<max_attempts AND ($5::text IS NULL OR kind=$5) ORDER BY next_attempt_at,id LIMIT $3 FOR UPDATE SKIP LOCKED) UPDATE effects_queue e SET state='leased',attempts=e.attempts+1,lease_token=gen_random_uuid(),lease_until=$2+$4,updated_at=$2 FROM picked WHERE e.scope_id=$1 AND e.id=picked.id RETURNING e.id,e.kind,e.effect_key,e.payload_ref,e.state,e.attempts,e.max_attempts,e.next_attempt_at,e.lease_token,e.lease_until,e.last_error_class,e.created_at,e.updated_at")
+            .bind(self.db.scope_id().as_uuid()).bind(claim.now).bind(i64::from(claim.limit)).bind(claim.lease).bind(kind).fetch_all(&mut *tx).await?;
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             out.push(QueuedEffect {
@@ -147,7 +163,7 @@ impl PostgresStore {
         now: time::OffsetDateTime,
     ) -> StoreResult<bool> {
         let mut tx = self.db.write().await?;
-        let n = sqlx::query("UPDATE effects_queue q SET state='pending',attempts=0,next_attempt_at=$3,last_error_class=NULL,lease_token=NULL,lease_until=NULL,updated_at=$3 WHERE q.scope_id=$1 AND q.id=$2 AND q.state='dead' AND q.kind<>'event_sink' AND NOT (q.kind='engine_send' AND EXISTS (SELECT 1 FROM engine_sends s WHERE s.scope_id=q.scope_id AND s.send_key=q.effect_key AND s.rule='manual'))")
+        let n = sqlx::query("UPDATE effects_queue q SET state='pending',attempts=0,next_attempt_at=$3,last_error_class=NULL,lease_token=NULL,lease_until=NULL,updated_at=$3 WHERE q.scope_id=$1 AND q.id=$2 AND q.state='dead' AND q.kind NOT IN ('event_sink','plan_auto') AND NOT (q.kind='engine_send' AND EXISTS (SELECT 1 FROM engine_sends s WHERE s.scope_id=q.scope_id AND s.send_key=q.effect_key AND s.rule='manual'))")
             .bind(self.db.scope_id().as_uuid()).bind(id).bind(now).execute(&mut *tx).await?.rows_affected();
         tx.commit().await?;
         Ok(n == 1)
@@ -160,7 +176,7 @@ impl PostgresStore {
         audit: &crate::store::ExtensionAuditWrite,
     ) -> StoreResult<bool> {
         let mut tx = begin(&self.db).await?;
-        let n = sqlx::query("UPDATE effects_queue q SET state='pending',attempts=0,next_attempt_at=$2,last_error_class=NULL,lease_token=NULL,lease_until=NULL,updated_at=$2 WHERE q.scope_id=axl_current_scope() AND q.id=$1 AND q.state='dead' AND q.kind<>'event_sink' AND NOT (q.kind='engine_send' AND EXISTS (SELECT 1 FROM engine_sends s WHERE s.scope_id=q.scope_id AND s.send_key=q.effect_key AND s.rule='manual'))")
+        let n = sqlx::query("UPDATE effects_queue q SET state='pending',attempts=0,next_attempt_at=$2,last_error_class=NULL,lease_token=NULL,lease_until=NULL,updated_at=$2 WHERE q.scope_id=axl_current_scope() AND q.id=$1 AND q.state='dead' AND q.kind NOT IN ('event_sink','plan_auto') AND NOT (q.kind='engine_send' AND EXISTS (SELECT 1 FROM engine_sends s WHERE s.scope_id=q.scope_id AND s.send_key=q.effect_key AND s.rule='manual'))")
             .bind(id).bind(now).execute(&mut *tx).await?.rows_affected();
         if n == 1 {
             sqlx::query("INSERT INTO extension_audit(scope_id,id,project_id,registry_id,extension_name,action,outcome,actor,created_at) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$8)")
@@ -199,7 +215,7 @@ impl PostgresStore {
     }
 }
 
-fn effect_of(r: &sqlx::postgres::PgRow) -> StoreResult<QueuedEffect> {
+pub(super) fn effect_of(r: &sqlx::postgres::PgRow) -> StoreResult<QueuedEffect> {
     Ok(QueuedEffect {
         id: r.try_get("id")?,
         kind: r.try_get("kind")?,

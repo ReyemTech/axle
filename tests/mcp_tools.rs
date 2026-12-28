@@ -7134,3 +7134,140 @@ store_matrix!(
         }
     }
 );
+
+// `task_propose_plan`'s opt-in to automatic approval: old callers keep working, the opt-in
+// needs `auto_ok` and a valid reason, and the response says what actually happened.
+store_matrix!(plan_auto_via_mcp, |store: Arc<dyn Store>| async move {
+    let server = start(store).await;
+    let lead = server.agent("mac", "claude-code").await;
+    let project = server.project(PROJECT).await;
+    let set = |key: &'static str, value: Value| {
+        let server = &server;
+        async move {
+            server
+                .store
+                .put_setting(
+                    axle::settings::SettingScope::User,
+                    key,
+                    Some(&value),
+                    "human",
+                    server.clock.now(),
+                )
+                .await
+                .unwrap();
+        }
+    };
+    let small = || {
+        let server = &server;
+        let lead = &lead;
+        async move {
+            let t = server
+                .tasks
+                .create(
+                    axle::service::tasks::Caller::Human,
+                    axle::service::tasks::NewTask {
+                        project_id: project.id,
+                        title: "Fix the docs example".into(),
+                        requires_plan: Some(true),
+                        estimate: axle::service::sizing::NewEstimate {
+                            size: Some(axle::domain::TaskSize::S),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let id = t.id.to_string();
+            ok(lead, "task_claim", json!({"id": id})).await;
+            ok(
+                lead,
+                "task_update",
+                json!({"id": id, "paths": ["docs/cli.md"]}),
+            )
+            .await;
+            id
+        }
+    };
+    let spec = json!([{"name": "doc-example", "given": "the docs", "when": "read",
+                       "then": "the example runs", "run": "true"}]);
+
+    // Off (the default): an opted-in plan is an ordinary plan; specs and model are kept.
+    let id = small().await;
+    let off = ok(
+        &lead,
+        "task_propose_plan",
+        json!({"id": id, "plan": "Fix the example.", "model": "fable", "specs": spec,
+               "auto_ok": true, "auto_reason": "Corrects one example."}),
+    )
+    .await;
+    assert_eq!(off["auto"], "off");
+    assert_eq!(off["plan_state"], "submitted");
+    assert_eq!(off["specs"].as_array().unwrap().len(), 1, "{off}");
+    assert!(
+        off["next_step"]
+            .as_str()
+            .unwrap()
+            .contains("Wait for the human")
+    );
+
+    set("work.plan_auto_approve", json!("15m")).await;
+    set("work.plan_low", json!(["docs/**"])).await;
+    // A legacy caller (no opt-in) stays manual.
+    let id = small().await;
+    let legacy = ok(
+        &lead,
+        "task_propose_plan",
+        json!({"id": id, "plan": "Fix the example."}),
+    )
+    .await;
+    assert_eq!(legacy["auto"], "not_requested");
+    // A reason without `auto_ok` is not an opt-in; a blank or multiline one is invalid.
+    let reason_only = ok(
+        &lead,
+        "task_propose_plan",
+        json!({"id": id, "plan": "Fix the example.", "auto_reason": "Small."}),
+    )
+    .await;
+    assert_eq!(reason_only["auto"], "not_requested");
+    let bad = ok(
+        &lead,
+        "task_propose_plan",
+        json!({"id": id, "plan": "Fix the example.", "auto_ok": true, "auto_reason": "a\nb"}),
+    )
+    .await;
+    assert_eq!(bad["auto"], "manual");
+    assert!(
+        bad["auto_reasons"][0].as_str().unwrap().contains("reason"),
+        "{bad}"
+    );
+    // A valid opt-in waits out the veto window.
+    let pending = ok(
+        &lead,
+        "task_propose_plan",
+        json!({"id": id, "plan": "Fix the example.", "specs": spec,
+               "auto_ok": true, "auto_reason": "Corrects one example."}),
+    )
+    .await;
+    assert_eq!(pending["auto"], "pending", "{pending}");
+    assert_eq!(pending["auto_mode"], "15m");
+    assert_eq!(pending["auto_due"], "2026-11-27T09:15:00Z");
+    assert_eq!(pending["plan_state"], "submitted");
+    assert_eq!(pending["specs"].as_array().unwrap().len(), 1);
+    assert!(pending["next_step"].as_str().unwrap().contains("auto_due"));
+
+    // Immediate approves in the same request and says to go ahead.
+    set("work.plan_auto_approve", json!("immediate")).await;
+    let id = small().await;
+    let now = ok(
+        &lead,
+        "task_propose_plan",
+        json!({"id": id, "plan": "Fix the example.", "auto_ok": true,
+               "auto_reason": "Corrects one example."}),
+    )
+    .await;
+    assert_eq!(now["auto"], "approved", "{now}");
+    assert_eq!(now["status"], "claimed");
+    assert!(now["next_step"].as_str().unwrap().contains("go ahead"));
+    lead.cancel().await.unwrap();
+});

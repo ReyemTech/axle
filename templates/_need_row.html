@@ -1,4 +1,5 @@
 {% import "components/ui.html" as ui %}
+{% import "components/plan_auto.html" as plan_auto %}
 {#- One Needs you row with its primary action, Snooze and Dismiss: the strip's rows and Home's Needs you section. Needs `n`, `idx` (its number on the Needs you page), `csrf` and `back`. -#}
     <li class="need-row" id="need-{{ idx }}" data-need="{{ n.need.key() }}" data-importance="{{ n.importance }}" data-nav tabindex="-1">
       <span class="need-what">{% call ui::state(n.aspect, n.need.label()) %}{% endcall %}{% if n.need.key() == "reply" %} <span class="need-importance">{{ n.importance }}</span>{% endif %}</span>
@@ -21,6 +22,7 @@
         </form>
       {% endif %}{% endif %}
       {% else if n.need.key() == "plan" %}{% if let Some(tid) = n.task_id %}{% if let Some(pid) = n.plan_id %}
+        {% if let Some(a) = n.plan_auto %}{% call plan_auto::chip(a) %}{% endcall %} {% call plan_auto::stop(a, token, back) %}{% endcall %}{% endif %}
         {% if n.options.is_empty() %}
         <form method="post" action="/ui/tasks/{{ tid }}/plan/approve">
           {% call ui::csrf(token) %}{% endcall %}

@@ -112,6 +112,26 @@ macro_rules! human_open_rows {
     };
 }
 
+/// `Store::open_owner_mail` on the caller's connection.
+pub(super) async fn open_owner_mail_in(
+    conn: &mut PgConnection,
+    task: TaskId,
+) -> StoreResult<Vec<Message>> {
+    sqlx::query(concat!(
+        "SELECT ",
+        message_cols!(),
+        human_open_rows!(),
+        " AND m.task_id = $1 AND m.kind <> 'plan' AND m.from_agent_id IS NOT NULL
+         ORDER BY m.created_at, m.id"
+    ))
+    .bind(task.as_uuid())
+    .fetch_all(&mut *conn)
+    .await?
+    .iter()
+    .map(message_from)
+    .collect()
+}
+
 /// `inbox`'s rows for the human (binds as `inbox`'s; `$1`, `$2` NULL): `inbox_rows` for the
 /// human is its open rows of mail an agent sent. The rows with a sequence are walked in
 /// `message_recipients_human_open_seq` order up to the limit, then (only under a filter, as

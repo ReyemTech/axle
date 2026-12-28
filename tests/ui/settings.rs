@@ -56,7 +56,7 @@ async fn every_key_sits_in_one_of_ten_sections() {
         [
             "Interface 5",
             "Work and wake-ups 25",
-            "Autonomy 8",
+            "Autonomy 10",
             "Review 11",
             "Delivery 18",
             "Needs you 4",
@@ -77,6 +77,8 @@ async fn every_key_sits_in_one_of_ten_sections() {
         select_texts(&page, "#section-autonomy li.setting .row-key"),
         [
             "work.autonomy",
+            "work.plan_auto_approve",
+            "work.plan_low",
             "work.autonomy_idle_minutes",
             "work.autonomy_max_nudges",
             "work.autonomy_reminder_minutes",

@@ -389,6 +389,8 @@ Click **Key** for the legend.
 | Blocked by axl-1a2b3c4d +1 | The task it waits on (its short id) and how many more; its [tip](#tips) has their titles. It clears when each is done, cancelled or at its link's stage. |
 | planning | Held by an agent writing a plan; no work starts until you approve it. |
 | plan awaiting you | The plan is waiting for your Approve or Request changes; its lease does not run. |
+| Auto-approves in 12 min | [Automatic plan approval](configuration.md#automatic-plan-approval) approves this plan at the time beside it (UTC) unless you press **Stop**. Then **Auto-approval due**, and **Auto-approval overdue** a minute later, with the next try when an attempt failed. |
+| Auto-approval stopped · Needs manual review | You stopped it, or a gate failed (the plan panel lists why): approve or request changes as usual. |
 | claimed | One agent holds it under a lease. |
 | blocked | Stuck; waiting on someone. |
 | review | Finished work awaiting a check. |
@@ -950,7 +952,14 @@ A card is one of:
   approves the plan and sends your choice (and note) to the agent as the approval note.
   `Cmd+Enter` in that note box
   does nothing until you pick an option, and the server refuses an approval from it that
-  names none. Free text under **Request changes** still asks for changes.
+  names none. Free text under **Request changes** still asks for changes. Under
+  [automatic plan approval](configuration.md#automatic-plan-approval) the card (and the
+  board card in both densities, and the task page's plan panel) also shows **Auto-approves
+  in N min** with the deadline in UTC and a **Stop** button: a plain form, so it works
+  without JavaScript, and it stops only the plan you saw (a Stop for a replaced plan, or one
+  that arrives after Axle approved, changes nothing and says so on the task page). After
+  Stop, or when a gate failed, it reads **Auto-approval stopped** or **Needs manual
+  review** with the reasons, and Approve and Request changes work as usual.
 - **Blocked on you**: a blocked task whose agent said it waits on you. The card shows what
   would unblock it (else why it is blocked) and a reply box that posts your answer into the
   task's thread, where the agent reads it. Its line "Waits on you: never auto-released." says

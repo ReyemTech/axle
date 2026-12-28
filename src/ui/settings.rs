@@ -156,7 +156,12 @@ pub const SECTIONS: [(&str, &str); 10] = [
 pub fn section_of(key: &str) -> &'static str {
     match key.split_once('.').map_or(key, |(prefix, _)| prefix) {
         "ui" => "interface",
-        "work" if key.starts_with("work.autonomy") => "autonomy",
+        "work"
+            if key.starts_with("work.autonomy")
+                || matches!(key, "work.plan_auto_approve" | "work.plan_low") =>
+        {
+            "autonomy"
+        }
         "work" | "harness" | "tasks" | "fleet" => "work",
         "review" | "guardrails" => "review",
         "delivery" => "delivery",
@@ -1103,6 +1108,11 @@ pub(crate) fn label_of(key: &str, value: &str) -> String {
         ("work.autonomy", "resume") => "Resume held tasks",
         ("work.autonomy", "pickup") => "Resume and pick up",
         ("work.autonomy", "chain") => "Resume, pick up and chain",
+        ("work.plan_auto_approve", "off") => "Off: I approve every plan",
+        ("work.plan_auto_approve", "immediate") => "Immediately, no veto window",
+        ("work.plan_auto_approve", "5m") => "After 5 minutes unless I stop it",
+        ("work.plan_auto_approve", "15m") => "After 15 minutes unless I stop it",
+        ("work.plan_auto_approve", "1h") => "After 1 hour unless I stop it",
         ("work.claim_over_limit", "warn") => "Warn: claim it and say so",
         ("work.claim_over_limit", "refuse") => "Refuse: claim nothing",
         ("handoff.driver", "herdr") => "herdr",
@@ -1315,7 +1325,7 @@ pub(super) fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
             "" => "Any node".into(),
             n => n.to_string(),
         },
-        Kind::Labels => match labels_text(v) {
+        Kind::Labels | Kind::Globs => match labels_text(v) {
             t if t.is_empty() => "None".into(),
             t => t,
         },
@@ -1659,6 +1669,7 @@ fn fields(e: &EffectiveSetting, all: &[Project], custom: &Value) -> Vec<Field> {
             words: true,
             ..lines_field("value", "Labels, one per line", "arm64", v)
         }],
+        Kind::Globs => vec![lines_field("value", "Globs, one per line", "docs/**", v)],
         Kind::Instructions => vec![Field {
             name: "value".into(),
             label: "Value",
@@ -2304,6 +2315,7 @@ fn row(
                 | Kind::Schedules
                 | Kind::Triggers
                 | Kind::Labels
+                | Kind::Globs
         ),
         json: if matches!(
             e.spec.kind,
@@ -2314,6 +2326,7 @@ fn row(
                 | Kind::Schedules
                 | Kind::Triggers
                 | Kind::Labels
+                | Kind::Globs
         ) {
             serde_json::to_string_pretty(&e.value).unwrap_or_default()
         } else {
@@ -2399,6 +2412,7 @@ fn first_field(kind: Kind) -> &'static str {
         | Kind::Login
         | Kind::NodeName
         | Kind::Labels
+        | Kind::Globs
         | Kind::Instructions => "value",
         // The empty group is always there, so `s0:name` is always posted.
         Kind::Schedules => "s0:name",
@@ -2434,6 +2448,8 @@ fn form_value(key: &str, kind: Kind, form: &HashMap<String, String>) -> UiResult
         },
         Kind::Choice(_) | Kind::Login | Kind::NodeName => json!(get("value")),
         Kind::Labels => crate::settings::labels_from_lines(untrimmed(form, key, "value"))
+            .map_err(|why| UiError::Invalid(format!("Not saved: {why}.")))?,
+        Kind::Globs => crate::settings::globs_from_lines(untrimmed(form, key, "value"))
             .map_err(|why| UiError::Invalid(format!("Not saved: {why}.")))?,
         // A textarea posts its line breaks as CRLF; store them as LF.
         Kind::Text { .. } | Kind::Instructions => json!(get("value").replace("\r\n", "\n")),

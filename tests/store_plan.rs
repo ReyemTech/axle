@@ -1157,3 +1157,783 @@ async fn approval_queued_behind_a_resubmission_is_refused_on_postgres() {
     schema.drop().await;
     common::resume(outcome);
 }
+
+// ---- automatic approval of low-risk plans (`work.plan_auto_approve`) ----
+
+mod auto {
+    use super::*;
+    use axle::domain::{Message, TaskSize};
+    use axle::service::plan_auto::KIND;
+    use axle::service::sizing::NewEstimate;
+    use axle::service::tasks::{PlanAutoState, PlanAutoView};
+    use axle::settings::SettingScope;
+    use axle::store::QueuedEffect;
+    use serde_json::json;
+
+    pub const REASON: &str = "Corrects one example in docs/cli.md.";
+    pub const PLAN: &str = "Correct the `axl status` example in docs/cli.md.";
+
+    impl Env {
+        pub async fn set(&self, key: &str, value: serde_json::Value) {
+            self.store
+                .put_setting(
+                    SettingScope::User,
+                    key,
+                    Some(&value),
+                    "human",
+                    self.clock.now(),
+                )
+                .await
+                .unwrap();
+        }
+
+        /// Automatic approval at `mode`, with `docs/**` low risk for plans.
+        pub async fn auto(&self, mode: &str) {
+            self.set("work.plan_auto_approve", json!(mode)).await;
+            self.set("work.plan_low", json!(["docs/**"])).await;
+        }
+
+        /// A small owner task with the plan gate, claimed by `lead` with `paths` declared.
+        pub async fn small(&self, lead: &Resolved, paths: &[&str]) -> Task {
+            self.small_as(lead, Caller::Human, TaskSize::S, paths).await
+        }
+
+        pub async fn small_as(
+            &self,
+            lead: &Resolved,
+            by: Caller<'_>,
+            size: TaskSize,
+            paths: &[&str],
+        ) -> Task {
+            let task = self
+                .svc
+                .create(
+                    by,
+                    NewTask {
+                        project_id: project_of(lead),
+                        title: "Fix the CLI docs example".into(),
+                        body: "The status example is out of date.".into(),
+                        requires_plan: Some(true),
+                        estimate: NewEstimate {
+                            size: Some(size),
+                            ..NewEstimate::default()
+                        },
+                        ..NewTask::default()
+                    },
+                )
+                .await
+                .unwrap();
+            self.claimed(lead, &task).await;
+            if !paths.is_empty() {
+                let paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
+                self.svc.declare_paths(lead, task.id, &paths).await.unwrap();
+            }
+            self.task(&task).await
+        }
+
+        pub async fn submit(
+            &self,
+            lead: &Resolved,
+            task: &Task,
+            plan: &str,
+            reason: Option<&str>,
+        ) -> (Task, Message, PlanAutoState) {
+            self.svc
+                .propose_plan_auto(
+                    lead,
+                    task.id,
+                    plan.into(),
+                    None,
+                    None,
+                    Vec::new(),
+                    reason.map(str::to_string),
+                )
+                .await
+                .unwrap()
+        }
+
+        pub async fn job(&self, plan: &Message) -> Option<QueuedEffect> {
+            self.store
+                .effects_by_key(KIND, &[plan.id.to_string()])
+                .await
+                .unwrap()
+                .into_iter()
+                .next()
+        }
+
+        pub async fn view(&self, task: &Task) -> Option<PlanAutoView> {
+            self.svc
+                .plan_auto_views(&[task.id])
+                .await
+                .unwrap()
+                .remove(&task.id)
+                .map(|(_, v)| v)
+        }
+
+        /// Plan notifications for the human about `task`.
+        pub async fn plan_notices(&self, task: &Task) -> usize {
+            self.store
+                .task_thread(task.id)
+                .await
+                .unwrap()
+                .iter()
+                .filter(|m| m.kind == MessageKind::Plan && m.to == Address::Human)
+                .count()
+        }
+
+        pub async fn approvals(&self, task: &Task) -> usize {
+            self.kinds(task)
+                .await
+                .iter()
+                .filter(|k| **k == TaskEventKind::PlanApproved)
+                .count()
+        }
+
+        /// A thread post by `from` the owner sees (high importance on an owner task).
+        pub async fn ask(&self, from: &Resolved, task: &Task, body: &str) -> Message {
+            axle::service::messages::MessageService::new(self.store.clone(), self.clock.clone())
+                .send(
+                    &Actor::Agent(from.agent.id, from.session.id),
+                    axle::service::messages::NewMessage {
+                        to: Address::Task(task.id),
+                        subject: None,
+                        body: body.into(),
+                        importance: Importance::High,
+                        reply_to: None,
+                    },
+                )
+                .await
+                .unwrap()
+        }
+    }
+
+    pub fn manual(state: &PlanAutoState) -> Vec<String> {
+        match state {
+            PlanAutoState::Manual(r) => r.clone(),
+            other => panic!("expected Manual, got {other:?}"),
+        }
+    }
+
+    pub fn has(reasons: &[String], word: &str) -> bool {
+        reasons.iter().any(|r| r.contains(word))
+    }
+}
+
+use auto::{PLAN, REASON, has, manual};
+use axle::domain::TaskSize;
+use axle::service::tasks::{PlanAutoState, PlanAutoStop, PlanAutoView};
+
+store_matrix!(plan_auto_gates_off_is_the_default, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    env.set("work.plan_low", serde_json::json!(["docs/**"]))
+        .await;
+    let lead = env.session("mac").await;
+    let task = env.small(&lead, &["docs/cli.md"]).await;
+    let (_, plan, state) = env.submit(&lead, &task, PLAN, Some(REASON)).await;
+    assert_eq!(state, PlanAutoState::Off);
+    assert!(env.job(&plan).await.is_none(), "off queues nothing");
+    assert_eq!(env.plan_notices(&task).await, 1);
+    assert_eq!(
+        plan.subject.as_deref(),
+        Some("Plan: Fix the CLI docs example")
+    );
+    env.clock.advance(Duration::hours(2));
+    assert_eq!(env.svc.tick_plan_auto().await.unwrap(), 0);
+    let t = env.task(&task).await;
+    assert_eq!(
+        (t.status, t.plan_state),
+        (TaskStatus::Planning, PlanState::Submitted)
+    );
+});
+
+store_matrix!(plan_auto_gates_queue_at_the_chosen_time, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let lead = env.session("mac").await;
+    for (mode, minutes) in [("5m", 5), ("15m", 15), ("1h", 60)] {
+        env.auto(mode).await;
+        let task = env.small(&lead, &["docs/cli.md"]).await;
+        let (t, plan, state) = env.submit(&lead, &task, PLAN, Some(REASON)).await;
+        let due = env.clock.now() + Duration::minutes(minutes);
+        assert_eq!(
+            state,
+            PlanAutoState::Pending {
+                due,
+                mode: mode.into()
+            },
+            "{mode}"
+        );
+        assert_eq!(t.plan_state, PlanState::Submitted);
+        let job = env.job(&plan).await.expect("an eligible plan is queued");
+        assert_eq!((job.state.as_str(), job.next_attempt_at), ("pending", due));
+        assert_eq!(env.plan_notices(&task).await, 1, "{mode}: one owner notice");
+        assert!(
+            plan.subject
+                .as_deref()
+                .is_some_and(|s| s.contains("auto-approves at")),
+            "{mode}: the notice names the deadline"
+        );
+        assert!(matches!(
+            env.view(&task).await,
+            Some(PlanAutoView::Pending { due: d, retry_at: None }) if d == due
+        ));
+        let ev = env
+            .store
+            .latest_task_events(&[task.id], TaskEventKind::PlanSubmitted)
+            .await
+            .unwrap()
+            .remove(0);
+        let auto = &ev.payload.as_ref().unwrap()["auto"];
+        assert_eq!(auto["eligible"], true);
+        assert_eq!(auto["reason"], REASON);
+        assert_eq!(auto["paths"][0]["rule"], "docs/**");
+    }
+    // Immediate decides in the same request.
+    env.auto("immediate").await;
+    let task = env.small(&lead, &["docs/cli.md"]).await;
+    let (t, plan, state) = env.submit(&lead, &task, PLAN, Some(REASON)).await;
+    assert_eq!(state, PlanAutoState::Approved);
+    assert_eq!(t.status, TaskStatus::Claimed);
+    assert!(t.sanctioned);
+    assert_eq!(env.job(&plan).await.unwrap().state, "done");
+    assert_eq!(env.plan_notices(&task).await, 1);
+    assert_eq!(env.approvals(&task).await, 1);
+});
+
+store_matrix!(plan_auto_gates_each_failure_stays_manual, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    env.auto("15m").await;
+    let lead = env.session("mac").await;
+    let peer = env.session("mini").await;
+    // Not requested: the planner's silence is never a vote.
+    let task = env.small(&lead, &["docs/cli.md"]).await;
+    let (_, plan, state) = env.submit(&lead, &task, PLAN, None).await;
+    assert_eq!(state, PlanAutoState::NotRequested);
+    assert!(env.job(&plan).await.is_none());
+
+    let check = |paths: &'static [&'static str],
+                 size: TaskSize,
+                 by_agent: bool,
+                 plan: &'static str,
+                 reason: &'static str,
+                 question: bool,
+                 expect: &'static str| {
+        let env = &env;
+        let lead = &lead;
+        let peer = &peer;
+        async move {
+            let by = if by_agent {
+                Caller::Agent(peer)
+            } else {
+                Caller::Human
+            };
+            let task = env.small_as(lead, by, size, paths).await;
+            if question {
+                env.ask(lead, &task, "Should I also update the README?")
+                    .await;
+            }
+            let (_, msg, state) = env.submit(lead, &task, plan, Some(reason)).await;
+            let reasons = manual(&state);
+            assert!(has(&reasons, expect), "{expect}: {reasons:?}");
+            assert!(env.job(&msg).await.is_none(), "{expect}: nothing queued");
+            assert_eq!(env.plan_notices(&task).await, 1, "{expect}: one notice");
+            assert!(
+                matches!(env.view(&task).await, Some(PlanAutoView::Manual(r)) if has(&r, expect)),
+                "{expect}: the owner sees why"
+            );
+        }
+    };
+    check(
+        &["docs/cli.md"],
+        TaskSize::S,
+        false,
+        PLAN,
+        "",
+        false,
+        "reason is invalid",
+    )
+    .await;
+    check(
+        &["docs/cli.md"],
+        TaskSize::S,
+        false,
+        PLAN,
+        "a\nb",
+        false,
+        "reason is invalid",
+    )
+    .await;
+    check(
+        &["docs/cli.md"],
+        TaskSize::M,
+        false,
+        PLAN,
+        REASON,
+        false,
+        "XS or S",
+    )
+    .await;
+    check(
+        &["docs/cli.md"],
+        TaskSize::S,
+        true,
+        PLAN,
+        REASON,
+        false,
+        "filed directly",
+    )
+    .await;
+    check(
+        &["docs/cli.md"],
+        TaskSize::S,
+        false,
+        PLAN,
+        REASON,
+        true,
+        "open question",
+    )
+    .await;
+    check(
+        &[],
+        TaskSize::S,
+        false,
+        PLAN,
+        REASON,
+        false,
+        "declares no paths",
+    )
+    .await;
+    check(
+        &["src/lib.rs"],
+        TaskSize::S,
+        false,
+        PLAN,
+        REASON,
+        false,
+        "no explicit low-risk rule",
+    )
+    .await;
+    check(
+        &["src/store/x.rs"],
+        TaskSize::S,
+        false,
+        PLAN,
+        REASON,
+        false,
+        "high-risk",
+    )
+    .await;
+    check(
+        &["migrations/**"],
+        TaskSize::S,
+        false,
+        PLAN,
+        REASON,
+        false,
+        "migration",
+    )
+    .await;
+    check(
+        &["docs/cli.md"],
+        TaskSize::S,
+        false,
+        "Add a migration for the docs table.",
+        REASON,
+        false,
+        "migration",
+    )
+    .await;
+    check(
+        &["docs/cli.md"],
+        TaskSize::S,
+        false,
+        "Adds a setting for the example.",
+        REASON,
+        false,
+        "add a setting",
+    )
+    .await;
+    // Inferred options: lettered paths in the plan text.
+    check(
+        &["docs/cli.md"],
+        TaskSize::S,
+        false,
+        "A) Fix the example only\nB) Rewrite the page",
+        REASON,
+        false,
+        "options",
+    )
+    .await;
+
+    // A project whose merge default is low still admits no unmatched path.
+    env.set(
+        "delivery.auto_merge_tiers",
+        serde_json::json!({"high": [], "low": [], "default": "low"}),
+    )
+    .await;
+    check(
+        &["src/lib.rs"],
+        TaskSize::S,
+        false,
+        PLAN,
+        REASON,
+        false,
+        "no explicit low-risk rule",
+    )
+    .await;
+    // An explicit low tier rule counts; XS too.
+    env.set(
+        "delivery.auto_merge_tiers",
+        serde_json::json!({"high": ["src/store/**"], "low": ["src/ui/**"], "default": "low"}),
+    )
+    .await;
+    let task = env
+        .small_as(&lead, Caller::Human, TaskSize::Xs, &["src/ui/needs.rs"])
+        .await;
+    let (_, _, state) = env.submit(&lead, &task, PLAN, Some(REASON)).await;
+    assert!(matches!(state, PlanAutoState::Pending { .. }), "{state:?}");
+});
+
+store_matrix!(
+    plan_auto_races_never_early_once_and_after_restart,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store.clone());
+        env.auto("5m").await;
+        let lead = env.session("mac").await;
+        let task = env.small(&lead, &["docs/cli.md"]).await;
+        let (_, plan, _) = env.submit(&lead, &task, PLAN, Some(REASON)).await;
+        env.clock
+            .advance(Duration::minutes(5) - Duration::seconds(1));
+        assert_eq!(env.svc.tick_plan_auto().await.unwrap(), 0, "never early");
+        assert_eq!(env.task(&task).await.status, TaskStatus::Planning);
+
+        // A restart: a new service on the same database keeps the original deadline.
+        let restarted = Arc::new(TaskService::new(
+            store.clone(),
+            env.clock.clone(),
+            Duration::minutes(15),
+            Duration::hours(2),
+            Duration::seconds(90),
+        ));
+        env.clock.advance(Duration::seconds(1));
+        // Two workers at once: exactly one approves.
+        let (a, b) = tokio::join!(env.svc.tick_plan_auto(), restarted.tick_plan_auto());
+        assert_eq!(a.unwrap() + b.unwrap(), 1);
+        let t = env.task(&task).await;
+        assert_eq!(
+            (t.status, t.plan_state),
+            (TaskStatus::Claimed, PlanState::Approved)
+        );
+        assert_eq!(t.owner_session_id, Some(lead.session.id));
+        assert!(t.lease_expires_at.is_some_and(|l| l > env.clock.now()));
+        assert_eq!(env.approvals(&task).await, 1);
+        let approved = env
+            .store
+            .latest_task_events(&[task.id], TaskEventKind::PlanApproved)
+            .await
+            .unwrap()
+            .remove(0);
+        assert!(approved.note_by_axle(), "the audit is Axle's");
+        assert_eq!(approved.payload.as_ref().unwrap()["auto"]["mode"], "5m");
+        let told = env.inbox_of(&lead).await;
+        assert_eq!(
+            told.iter()
+                .filter(|m| m.body.contains("Axle auto-approved"))
+                .count(),
+            1,
+            "the builder gets one approval message"
+        );
+        env.clock.advance(Duration::minutes(5));
+        assert_eq!(env.svc.tick_plan_auto().await.unwrap(), 0, "approves once");
+        assert_eq!(env.job(&plan).await.unwrap().state, "done");
+        // A Stop after the approval explains the outcome.
+        assert_eq!(
+            env.svc.stop_plan_auto(task.id, plan.id).await.unwrap(),
+            PlanAutoStop::AlreadyApproved
+        );
+    }
+);
+
+store_matrix!(plan_auto_races_expired_lease_is_recovered, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    env.auto("5m").await;
+    let lead = env.session("mac").await;
+    let task = env.small(&lead, &["docs/cli.md"]).await;
+    let (_, plan, _) = env.submit(&lead, &task, PLAN, Some(REASON)).await;
+    env.clock.advance(Duration::minutes(5));
+    // A worker claims the job and dies before deciding.
+    let held = env
+        .store
+        .claim_effects_of_kind(
+            axle::service::plan_auto::KIND,
+            axle::store::EffectClaim {
+                now: env.clock.now(),
+                lease: axle::service::plan_auto::LEASE,
+                limit: 10,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(
+        env.svc.tick_plan_auto().await.unwrap(),
+        0,
+        "the lease is live"
+    );
+    env.clock.advance(axle::service::plan_auto::LEASE);
+    assert_eq!(env.svc.tick_plan_auto().await.unwrap(), 1, "recovered");
+    assert_eq!(env.approvals(&task).await, 1);
+    assert_eq!(env.job(&plan).await.unwrap().state, "done");
+});
+
+store_matrix!(
+    plan_auto_races_stop_and_manual_decisions_win,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        env.auto("15m").await;
+        let lead = env.session("mac").await;
+
+        // Stop before the deadline: the plan stays submitted, and a retry never rearms it.
+        let task = env.small(&lead, &["docs/cli.md"]).await;
+        let (_, plan, _) = env.submit(&lead, &task, PLAN, Some(REASON)).await;
+        assert_eq!(
+            env.svc.stop_plan_auto(task.id, plan.id).await.unwrap(),
+            PlanAutoStop::Stopped
+        );
+        assert_eq!(
+            env.svc.stop_plan_auto(task.id, plan.id).await.unwrap(),
+            PlanAutoStop::NothingPending,
+            "a second Stop is harmless"
+        );
+        let other = env.small(&lead, &["docs/cli.md"]).await;
+        assert_eq!(
+            env.svc.stop_plan_auto(other.id, plan.id).await.unwrap(),
+            PlanAutoStop::NothingPending,
+            "a Stop names its own task's plan"
+        );
+        assert_eq!(env.view(&task).await, Some(PlanAutoView::Stopped));
+        let job = env.job(&plan).await.unwrap();
+        assert!(
+            !env.store
+                .retry_dead_effect(job.id, env.clock.now())
+                .await
+                .unwrap()
+        );
+        env.clock.advance(Duration::hours(1));
+        assert_eq!(env.svc.tick_plan_auto().await.unwrap(), 0);
+        let t = env.task(&task).await;
+        assert_eq!(
+            (t.status, t.plan_state),
+            (TaskStatus::Planning, PlanState::Submitted)
+        );
+        // Manual review is still there.
+        env.svc.approve_plan(task.id, plan.id).await.unwrap();
+        assert_eq!(env.approvals(&task).await, 1);
+
+        // A manual approval, a request for changes or a cancellation committed first wins.
+        for decision in ["approve", "changes", "cancel"] {
+            let task = env.small(&lead, &["docs/cli.md"]).await;
+            let (_, plan, _) = env.submit(&lead, &task, PLAN, Some(REASON)).await;
+            match decision {
+                "approve" => {
+                    env.svc.approve_plan(task.id, plan.id).await.unwrap();
+                }
+                "changes" => {
+                    env.svc
+                        .request_plan_changes(task.id, plan.id, "shorter")
+                        .await
+                        .unwrap();
+                }
+                _ => {
+                    env.svc.cancel(Caller::Human, task.id).await.unwrap();
+                }
+            }
+            env.clock.advance(Duration::minutes(15));
+            assert_eq!(env.svc.tick_plan_auto().await.unwrap(), 0, "{decision}");
+            assert_eq!(
+                env.approvals(&task).await,
+                usize::from(decision == "approve"),
+                "{decision}"
+            );
+            assert_eq!(
+                env.job(&plan).await.unwrap().state,
+                "cancelled",
+                "{decision}"
+            );
+        }
+    }
+);
+
+store_matrix!(
+    plan_auto_races_replacement_and_changed_gates,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        env.auto("15m").await;
+        let lead = env.session("mac").await;
+
+        // A replacement gets its own fresh window and notice; the old job never approves it.
+        let task = env.small(&lead, &["docs/cli.md"]).await;
+        let (_, first, _) = env.submit(&lead, &task, PLAN, Some(REASON)).await;
+        env.clock.advance(Duration::minutes(10));
+        let (_, second, state) = env.submit(&lead, &task, PLAN, Some(REASON)).await;
+        let due = env.clock.now() + Duration::minutes(15);
+        assert!(matches!(state, PlanAutoState::Pending { due: d, .. } if d == due));
+        assert_eq!(
+            env.svc.stop_plan_auto(task.id, first.id).await.unwrap(),
+            PlanAutoStop::NothingPending,
+            "a stale Stop leaves the new plan alone"
+        );
+        env.clock.advance(Duration::minutes(5));
+        assert_eq!(env.svc.tick_plan_auto().await.unwrap(), 0);
+        assert_eq!(env.job(&first).await.unwrap().state, "cancelled");
+        assert_eq!(env.job(&second).await.unwrap().state, "pending");
+        env.clock.advance(Duration::minutes(10));
+        assert_eq!(env.svc.tick_plan_auto().await.unwrap(), 1);
+        assert_eq!(env.approvals(&task).await, 1);
+
+        // A gate that fails at the deadline leaves it manual; clearing it later rearms nothing.
+        let task = env.small(&lead, &["docs/cli.md"]).await;
+        let (_, plan, _) = env.submit(&lead, &task, PLAN, Some(REASON)).await;
+        let question = env.ask(&lead, &task, "Which wording do you prefer?").await;
+        env.clock.advance(Duration::minutes(15));
+        assert_eq!(env.svc.tick_plan_auto().await.unwrap(), 0);
+        assert!(matches!(
+            env.view(&task).await,
+            Some(PlanAutoView::Manual(r)) if has(&r, "open question")
+        ));
+        env.store
+            .ack_messages(
+                axle::store::Recipient::Human,
+                &[question.id],
+                env.clock.now(),
+            )
+            .await
+            .unwrap();
+        env.clock.advance(Duration::minutes(15));
+        assert_eq!(env.svc.tick_plan_auto().await.unwrap(), 0, "never rearmed");
+        assert_eq!(env.job(&plan).await.unwrap().state, "cancelled");
+
+        // A changed timing setting leaves it manual too.
+        let task = env.small(&lead, &["docs/cli.md"]).await;
+        env.submit(&lead, &task, PLAN, Some(REASON)).await;
+        env.set("work.plan_auto_approve", serde_json::json!("1h"))
+            .await;
+        env.clock.advance(Duration::hours(1));
+        assert_eq!(env.svc.tick_plan_auto().await.unwrap(), 0);
+        assert!(matches!(
+            env.view(&task).await,
+            Some(PlanAutoView::Manual(r)) if has(&r, "setting changed")
+        ));
+        // So does a bigger size (the task changed after submission).
+        let task = env.small(&lead, &["docs/cli.md"]).await;
+        env.submit(&lead, &task, PLAN, Some(REASON)).await;
+        axle::service::sizing::SizingService::new(env.store.clone(), env.clock.clone())
+            .revise_estimate(Caller::Human, task.id, TaskSize::L, "bigger")
+            .await
+            .unwrap();
+        env.clock.advance(Duration::hours(1));
+        assert_eq!(env.svc.tick_plan_auto().await.unwrap(), 0);
+        assert_eq!(env.task(&task).await.status, TaskStatus::Planning);
+    }
+);
+
+store_matrix!(
+    plan_auto_races_exhausted_retries_stay_manual,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        env.auto("5m").await;
+        let lead = env.session("mac").await;
+        let task = env.small(&lead, &["docs/cli.md"]).await;
+        let (_, plan, _) = env.submit(&lead, &task, PLAN, Some(REASON)).await;
+        env.clock.advance(Duration::minutes(5));
+        // Workers that die every time use up the attempts.
+        for _ in 0..axle::service::plan_auto::MAX_ATTEMPTS {
+            env.store
+                .claim_effects_of_kind(
+                    axle::service::plan_auto::KIND,
+                    axle::store::EffectClaim {
+                        now: env.clock.now(),
+                        lease: axle::service::plan_auto::LEASE,
+                        limit: 10,
+                    },
+                )
+                .await
+                .unwrap();
+            env.clock.advance(axle::service::plan_auto::LEASE);
+        }
+        assert_eq!(env.svc.tick_plan_auto().await.unwrap(), 0);
+        let job = env.job(&plan).await.unwrap();
+        assert_eq!(job.state, "dead");
+        assert!(matches!(
+            env.view(&task).await,
+            Some(PlanAutoView::Manual(_))
+        ));
+        assert!(
+            !env.store
+                .retry_dead_effect(job.id, env.clock.now())
+                .await
+                .unwrap(),
+            "an Effects retry never rearms a plan decision"
+        );
+        let t = env.task(&task).await;
+        assert_eq!(
+            (t.status, t.plan_state),
+            (TaskStatus::Planning, PlanState::Submitted)
+        );
+    }
+);
+
+store_matrix!(
+    plan_auto_races_config_file_change_mid_decision,
+    |store: Arc<dyn Store>| async move {
+        use crate::common::pausing_store::PausingStore;
+        let paused = PausingStore::new(store);
+        let env = Env::new(paused.clone());
+        env.auto("5m").await;
+        let lead = env.session("mac").await;
+        let task = env.small(&lead, &["docs/cli.md"]).await;
+        let (_, plan, _) = env.submit(&lead, &task, PLAN, Some(REASON)).await;
+        env.clock.advance(Duration::minutes(5));
+        // The decision has read the gates; an owner-approved config file lands before it commits.
+        let mut hold = paused.pause_at("approve_plan_auto");
+        let svc = env.svc.clone();
+        let tick = tokio::spawn(async move { svc.tick_plan_auto().await });
+        hold.reached().await;
+        env.clock.advance(Duration::seconds(1));
+        env.store
+            .put_config_snapshot(&axle::store::ConfigSnapshotWrite {
+                id: uuid::Uuid::now_v7(),
+                project_id: None,
+                source_id: None,
+                commit_sha: "abc123".into(),
+                path: ".axle/settings.toml".into(),
+                blob_sha: None,
+                parsed_json: Some(serde_json::json!({})),
+                errors: serde_json::json!([]),
+                state: "applied".into(),
+                created_at: env.clock.now(),
+            })
+            .await
+            .unwrap();
+        hold.resume();
+        assert_eq!(
+            tick.await.unwrap().unwrap(),
+            0,
+            "the stale policy never approves"
+        );
+        let t = env.task(&task).await;
+        assert_eq!(
+            (t.status, t.plan_state),
+            (TaskStatus::Planning, PlanState::Submitted)
+        );
+        assert_eq!(env.approvals(&task).await, 0);
+        assert_ne!(env.job(&plan).await.unwrap().state, "done");
+    }
+);

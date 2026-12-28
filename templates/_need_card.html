@@ -2,6 +2,7 @@
 {% import "components/ui.html" as ui %}
 {% import "components/specs.html" as specs %}
 {% import "components/rules.html" as rules %}
+{% import "components/plan_auto.html" as plan_auto %}
 {# One full Needs-you card (plan text, reply boxes, every action), for the Needs you page. Needs `n`, `idx`, `csrf` and `back`. Each textarea has `placeholder=" "` (shows nothing) so app.css can tell a typed draft by `:placeholder-shown` and keep its group visible when the live count reaches 0. #}
 <article class="need-card" id="need-{{ idx }}" data-need="{{ n.need.key() }}" data-importance="{{ n.importance }}" data-nav tabindex="-1">
   <p class="need-what">{% call ui::state_with(n.aspect) %}{% if let Some(h) = n.request_head %}{{ h }}{% else %}{{ n.need.label() }}{% endif %}{% endcall %}{% if n.need.key() == "reply" %} <span class="need-importance">{{ n.importance }}</span>{% endif %}</p>
@@ -83,6 +84,7 @@
     </form>
   {% endif %}
   {% else if let Some(tid) = n.task_id %}{% if let Some(pid) = n.plan_id %}
+    {% if let Some(a) = n.plan_auto %}{% call plan_auto::panel(a, token, back) %}{% endcall %}{% endif %}
     {% if !n.options.is_empty() %}
     <form class="stack quick-form plan-quick" method="post" action="/ui/tasks/{{ tid }}/plan/approve">
       <input type="hidden" name="choose" value="1">

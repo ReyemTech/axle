@@ -34,7 +34,7 @@ pub const DONE_COLUMN_LIMIT: u32 = 50;
 /// The cookie holding the viewer's card density (`compact` or `detailed`).
 pub const DENSITY_COOKIE: &str = "axl_density";
 /// Replaced with the requesting session's token after reading or rendering a cached fragment.
-const CSRF_PLACEHOLDER: &str = "__AXL_BOARD_CSRF_PLACEHOLDER__";
+pub(super) const CSRF_PLACEHOLDER: &str = "__AXL_BOARD_CSRF_PLACEHOLDER__";
 /// The overview shows agents seen within this window.
 pub const AGENT_WINDOW: Duration = Duration::hours(24);
 /// The deepest parent chain the live stream walks up to find a card.
@@ -658,6 +658,10 @@ pub struct CardView {
     /// An open task's unsatisfied `blocked-by` blockers, `(short id, title)` oldest first:
     /// the "Blocked by axl-… +N" chip, and the board's Blocked lane. Empty otherwise.
     pub blocked_by: Vec<(String, String)>,
+    /// A submitted plan's automatic approval: countdown and Stop, or why it stays manual.
+    pub plan_auto: Option<super::plan_auto::AutoChip>,
+    /// The Stop form's token: a placeholder every render path replaces with the viewer's.
+    pub csrf: &'static str,
 }
 
 /// What a delivering card in the Shipping column waits on, by the furthest stage its task has
@@ -1297,6 +1301,8 @@ async fn card(labels: &mut Labels<'_>, ctx: CardCtx, task: &Task) -> StoreResult
         followup,
         // Set by the caller: `BlockedBy` for a board, `blocked_by_one` for a single card.
         blocked_by: Vec::new(),
+        plan_auto: None,
+        csrf: CSRF_PLACEHOLDER,
     })
 }
 
@@ -1585,6 +1591,7 @@ pub(super) async fn compact(state: &AppState, headers: &HeaderMap) -> bool {
 /// themselves here on their live event, since the stream's shared render is detailed.
 pub async fn card_fragment(
     State(state): State<AppState>,
+    Extension(session): Extension<SessionCtx>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<CardQuery>,
@@ -1623,7 +1630,8 @@ pub async fn card_fragment(
         card.urgent = state.store.urgent_attention_tasks().await?.contains(&id);
         card.show_project = q.filtered.is_none();
     }
-    html(&CardFragment { card })
+    let html = CardFragment { card }.render()?;
+    Ok(Html(html.replace(CSRF_PLACEHOLDER, &session.csrf)).into_response())
 }
 
 #[derive(Deserialize)]
@@ -2526,7 +2534,31 @@ struct StageColumnsCtx<'a> {
 
 /// The delivery decoration of a single live card, as the board gives it: PR chip, and for a
 /// delivering task its stage word and "waiting for".
+/// Adds the automatic-approval chip to every card whose plan waits on the owner.
+async fn decorate_plan_auto(
+    store: &dyn Store,
+    cards: &mut [CardView],
+    now: OffsetDateTime,
+) -> StoreResult<()> {
+    let waiting: Vec<TaskId> = cards
+        .iter()
+        .filter(|c| c.aspect == "plan-submitted")
+        .filter_map(|c| c.id.parse().ok())
+        .collect();
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    let mut chips = super::plan_auto::chips(store, &waiting, now).await?;
+    for c in cards {
+        if let Ok(id) = c.id.parse::<TaskId>() {
+            c.plan_auto = chips.remove(&id);
+        }
+    }
+    Ok(())
+}
+
 async fn decorate_one(state: &AppState, card: &mut CardView, task: &Task) -> StoreResult<()> {
+    decorate_plan_auto(&*state.store, std::slice::from_mut(card), state.clock.now()).await?;
     // The whole stack, so a stuck stacked PR keeps its chip on a live refresh.
     let stack = state.store.task_prs(&[task.id]).await?;
     if !stack.is_empty() {
@@ -2999,7 +3031,7 @@ impl StageBoard {
         } else {
             self.store.engine_marks_of(&mark_keys).await?
         };
-        for c in cards {
+        for c in cards.iter_mut() {
             let Ok(id) = c.id.parse::<TaskId>() else {
                 continue;
             };
@@ -3026,7 +3058,7 @@ impl StageBoard {
                 );
             }
         }
-        Ok(())
+        decorate_plan_auto(&*self.store, cards, self.now).await
     }
 }
 
@@ -3086,7 +3118,7 @@ pub async fn board(
             .recent(recent),
         &projects,
     );
-    html(&BoardPage {
+    let page = BoardPage {
         shell,
         projects,
         new_task_picker,
@@ -3101,7 +3133,9 @@ pub async fn board(
         detailed_href: density_href("detailed"),
         compact_href: density_href("compact"),
         autonomy_chip: chip,
-    })
+    }
+    .render()?;
+    Ok(Html(page.replace(CSRF_PLACEHOLDER, &session.csrf)).into_response())
 }
 
 pub async fn board_columns(

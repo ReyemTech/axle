@@ -1,0 +1,453 @@
+//! Automatic approval of low-risk plans (`work.plan_auto_approve`).
+//!
+//! A planner may ask for it (`task_propose_plan` with `auto_ok` and a one-line
+//! `auto_reason`); Axle then checks every gate itself from durable data, never from the
+//! planner's word. An eligible submission gets one `plan_auto` row in the shared effects
+//! queue, keyed to the exact plan message, due when its veto window ends. The decision
+//! re-reads every gate, and the store approves only while the job's lease, the task's
+//! version, its declared paths and the owner's open mail are what was checked.
+//! `TaskService::tick_plan_auto` runs the due jobs (at startup, every 15 seconds and in
+//! `AppState::tick_once`).
+
+use serde::{Deserialize, Serialize};
+use time::{Duration, OffsetDateTime};
+
+use crate::delivery::engine::risk_tiers::{RiskTiers, TierGlob};
+use crate::domain::{Actor, Message, MessageKind, SessionId, Task, TaskId, TaskSize};
+use crate::service::specs::Spec;
+use crate::settings::PlanAutoPolicy;
+
+/// The effects-queue kind of a plan decision.
+pub const KIND: &str = "plan_auto";
+/// The longest `auto_reason`, in characters.
+pub const MAX_REASON: usize = 240;
+/// Decision attempts before a job is left dead (the plan stays for manual review).
+pub const MAX_ATTEMPTS: i64 = 5;
+/// How long one worker holds a claimed decision before another may recover it.
+pub const LEASE: Duration = Duration::seconds(60);
+/// How often the ticker looks for due decisions.
+pub const TICK: std::time::Duration = std::time::Duration::from_secs(15);
+/// The most decisions one pass takes.
+pub const BATCH: u32 = 100;
+/// The `last_error_class` of a job the owner stopped.
+pub const STOPPED: &str = "stopped";
+
+/// Paths no risk tier can make low risk: the schema and the settings registry.
+const FORBIDDEN: &[(&str, &str)] = &[
+    ("migrations/**", "migration"),
+    ("src/settings.rs", "setting"),
+];
+
+/// Wording that marks a migration, contract or rebuild step (matched lowercased).
+const MIGRATION_WORDS: &[&str] = &[
+    "migration",
+    "axl:contract",
+    "axl:rebuild",
+    "contract step",
+    "rebuild step",
+    "alter table",
+    "create table",
+    "drop table",
+    "add column",
+    "drop column",
+];
+
+/// Wording that marks a settings change (matched lowercased). Deliberately broad: any
+/// mention of a setting or configuration key leaves the plan for manual review.
+const SETTING_WORDS: &[&str] = &["setting", "configuration key", "config key", "keyspec"];
+
+/// Wording that asks the owner for a decision (matched lowercased).
+const DECISION_WORDS: &[&str] = &[
+    "please choose",
+    "please decide",
+    "which do you",
+    "which one",
+    "need your approval",
+    "need your decision",
+    "your call",
+    "let me know",
+];
+
+/// The job a `plan_auto` row's `payload_ref` holds: whose submission it decides, the mode it
+/// was armed under and its original deadline (retries move `next_attempt_at`, never this).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Job {
+    pub task: TaskId,
+    pub session: SessionId,
+    pub mode: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub due: OffsetDateTime,
+}
+
+/// One gate that failed: a stable code and the owner-facing reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Failure {
+    pub code: &'static str,
+    pub detail: String,
+}
+
+/// What the gates decided, with the evidence the audit records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+pub struct Verdict {
+    pub failures: Vec<Failure>,
+    /// Each declared path and the low rule that covers it.
+    pub matched: Vec<(String, String)>,
+}
+
+impl Verdict {
+    pub fn eligible(&self) -> bool {
+        self.failures.is_empty()
+    }
+
+    /// The failures, one per line, for the owner.
+    pub fn reasons(&self) -> Vec<String> {
+        self.failures.iter().map(|f| f.detail.clone()).collect()
+    }
+
+    /// The codes, comma-joined: a stopped job's `last_error_class`.
+    pub fn codes(&self) -> String {
+        let mut codes: Vec<&str> = self.failures.iter().map(|f| f.code).collect();
+        codes.dedup();
+        codes.join(",")
+    }
+}
+
+/// Everything the gates read. Gathered fresh for each check.
+pub struct Input<'a> {
+    pub task: &'a Task,
+    /// The task came from an import (an external reference other than an owner schedule).
+    pub imported: bool,
+    pub plan: &'a str,
+    /// The plan's explicit or inferred options.
+    pub options: &'a [String],
+    pub specs: &'a [Spec],
+    /// The planner's reason; `None` when it did not ask (`auto_ok` not true).
+    pub reason: Option<&'a str>,
+    /// Open questions to the owner on this task (see [`is_question`]).
+    pub open_questions: usize,
+    /// The task's declared paths (normalised).
+    pub declared: &'a [String],
+    pub tiers: &'a RiskTiers,
+    pub plan_low: &'a [String],
+}
+
+fn fail(code: &'static str, detail: impl Into<String>) -> Failure {
+    Failure {
+        code,
+        detail: detail.into(),
+    }
+}
+
+/// `auto_reason`: one nonblank line of at most [`MAX_REASON`] characters, no control or
+/// invisible characters. The trimmed reason, or why not.
+pub fn check_reason(reason: &str) -> Result<&str, &'static str> {
+    let r = reason.trim();
+    if r.is_empty() {
+        return Err("auto_reason is blank");
+    }
+    if r.chars().count() > MAX_REASON {
+        return Err("auto_reason is longer than 240 characters");
+    }
+    if r.chars().any(|c| {
+        c.is_control()
+            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+    }) {
+        return Err("auto_reason must be one line without control or invisible characters");
+    }
+    Ok(r)
+}
+
+/// Whether an open message to the owner asks them something: it offers quick replies, asks a
+/// question or uses decision wording. Plans and Axle's own notes are not questions.
+pub fn is_question(m: &Message) -> bool {
+    if m.kind == MessageKind::Plan || !matches!(m.from, Actor::Agent(..)) {
+        return false;
+    }
+    let body = m.body.to_lowercase();
+    !m.options.is_empty() || body.contains('?') || DECISION_WORDS.iter().any(|w| body.contains(w))
+}
+
+/// The veto delay of `policy`, or `None` when automatic approval is off.
+pub fn delay(policy: PlanAutoPolicy) -> Option<Duration> {
+    policy
+        .delay_seconds()
+        .map(|s| Duration::seconds(i64::try_from(s).unwrap_or(i64::MAX)))
+}
+
+fn has_wild(g: &str) -> bool {
+    g.contains(['*', '?', '[', '{'])
+}
+
+/// The segments of `g` before its first wildcard segment.
+fn literal_prefix(g: &str) -> String {
+    g.split('/')
+        .take_while(|seg| !has_wild(seg))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn under(path: &str, dir: &str) -> bool {
+    path == dir
+        || path
+            .strip_prefix(dir)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Whether low rule `low` provably covers every file declared path `p` can name: they are
+/// equal, `low` is a directory (`dir` or `dir/**`) holding `p`'s literal part, or `p` is a
+/// literal file name `low` matches. Anything else is ambiguous and stays manual.
+fn covers(low: &str, p: &str) -> bool {
+    if low == p {
+        return true;
+    }
+    let dir = if !has_wild(low) {
+        Some(low)
+    } else {
+        low.strip_suffix("/**").filter(|d| !has_wild(d))
+    };
+    let literal = if has_wild(p) {
+        literal_prefix(p)
+    } else {
+        p.to_string()
+    };
+    if let Some(dir) = dir
+        && !literal.is_empty()
+        && under(&literal, dir)
+    {
+        return true;
+    }
+    // A literal declaration also names everything beneath it; only a file name (its last
+    // segment has an extension) is safe to test against a wildcard rule.
+    !has_wild(p)
+        && p.rsplit('/').next().is_some_and(|last| last.contains('.'))
+        && TierGlob::new(low).is_match(p)
+}
+
+/// Every gate, in a stable order. A planner's vote alone never passes them.
+pub fn evaluate(i: &Input<'_>) -> Verdict {
+    let mut v = Verdict::default();
+    let t = i.task;
+    match i.reason {
+        None => v.failures.push(fail(
+            "not_requested",
+            "The planner did not request automatic approval (auto_ok with auto_reason).",
+        )),
+        Some(r) => {
+            if let Err(why) = check_reason(r) {
+                v.failures.push(fail(
+                    "reason",
+                    format!("The planner's reason is invalid: {why}."),
+                ));
+            }
+        }
+    }
+    if t.created_by != Actor::Human
+        || i.imported
+        || t.request_depth > 0
+        || t.origin_task_id.is_some()
+        || !t.request_chain.is_empty()
+        || t.request_dedupe_key.is_some()
+    {
+        v.failures.push(fail(
+            "not_owner_task",
+            "The task was not filed directly by the owner (agent, peer request or import).",
+        ));
+    }
+    if !matches!(t.size, TaskSize::Xs | TaskSize::S) {
+        v.failures
+            .push(fail("size", "The task is not sized XS or S."));
+    }
+    if !i.options.is_empty() {
+        v.failures.push(fail(
+            "options",
+            "The plan offers options for the owner to choose from.",
+        ));
+    }
+    if i.open_questions > 0 {
+        v.failures.push(fail(
+            "open_question",
+            "The task has an open question for the owner.",
+        ));
+    }
+    let mut text = format!(
+        "{}\n{}\n{}\n{}",
+        t.title,
+        t.body,
+        i.plan,
+        i.reason.unwrap_or("")
+    );
+    for s in i.specs {
+        text.push_str(&format!("\n{}\n{}\n{}\n{}", s.given, s.when, s.then, s.run));
+    }
+    let text = text.to_lowercase();
+    let mut migration = MIGRATION_WORDS.iter().any(|w| text.contains(w));
+    let mut setting = SETTING_WORDS.iter().any(|w| text.contains(w));
+    if i.declared.is_empty() {
+        v.failures.push(fail(
+            "no_paths",
+            "The task declares no paths, so its scope cannot be checked.",
+        ));
+    }
+    if let Some(why) = i.tiers.broken() {
+        v.failures.push(fail(
+            "tiers_broken",
+            format!("The risk tiers cannot be read: {why}."),
+        ));
+    }
+    let lows: Vec<&str> = i
+        .tiers
+        .low_globs()
+        .chain(i.plan_low.iter().map(String::as_str))
+        .collect();
+    for p in i.declared {
+        for (glob, what) in FORBIDDEN {
+            if crate::store::globs_overlap(p, glob) {
+                if *what == "migration" {
+                    migration = true;
+                } else {
+                    setting = true;
+                }
+            }
+        }
+        if let Some(h) = i
+            .tiers
+            .high_globs()
+            .find(|h| crate::store::globs_overlap(p, h))
+        {
+            v.failures.push(fail(
+                "path_high",
+                format!("Declared path {p} may touch high-risk files ({h})."),
+            ));
+            continue;
+        }
+        match lows.iter().find(|l| covers(l, p)) {
+            Some(l) => v.matched.push((p.clone(), (*l).to_string())),
+            None => v.failures.push(fail(
+                "path_not_low",
+                format!(
+                    "Declared path {p} has no explicit low-risk rule (the default tier never \
+                     counts)."
+                ),
+            )),
+        }
+    }
+    if migration {
+        v.failures.push(fail(
+            "migration",
+            "The plan may include a migration, contract or rebuild step.",
+        ));
+    }
+    if setting {
+        v.failures
+            .push(fail("setting", "The plan may add a setting."));
+    }
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn owner_task() -> Task {
+        use crate::domain::*;
+        let now = time::OffsetDateTime::UNIX_EPOCH;
+        Task {
+            id: TaskId::new(),
+            project_id: ProjectId::new(),
+            parent_id: None,
+            title: "Tidy".into(),
+            body: String::new(),
+            status: TaskStatus::Planning,
+            owner_session_id: None,
+            owner_agent_id: None,
+            lease_expires_at: None,
+            lease_epoch: 0,
+            lease_ttl: None,
+            eligibility: Eligibility::default(),
+            created_by: Actor::Human,
+            created_at: now,
+            updated_at: now,
+            done_at: None,
+            acked_at: None,
+            version: 1,
+            expected_prs: None,
+            requires_plan: true,
+            plan_state: PlanState::Submitted,
+            block: None,
+            delivery_stage: None,
+            sanctioned: false,
+            request_depth: 0,
+            origin_task_id: None,
+            request_chain: Vec::new(),
+            request_dedupe_key: None,
+            priority: Priority::Normal,
+            size: TaskSize::S,
+            requirements: TaskRequirements::default(),
+            rank: None,
+            plan_only: false,
+            docs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn coverage_needs_an_explicit_low_rule() {
+        assert!(covers("docs/**", "docs/cli.md"));
+        assert!(covers("docs/**", "docs/**"));
+        assert!(covers("docs/**", "docs/a/*.md"));
+        assert!(covers("docs", "docs/cli.md"));
+        assert!(covers("docs/*.md", "docs/cli.md"));
+        assert!(covers("docs/*.md", "docs/*.md"));
+        // A literal directory may hold anything; a wildcard rule cannot prove it.
+        assert!(!covers("docs/*.md", "docs"));
+        assert!(!covers("docs/*.md", "docs/**"));
+        assert!(!covers("docs/**", "doc*/x.md"));
+        assert!(!covers("docs/**", "src/lib.rs"));
+        assert!(!covers("**/*.md", "src"));
+    }
+
+    #[test]
+    fn broad_declarations_never_reach_the_registry_or_schema() {
+        use crate::delivery::engine::risk_tiers::{RiskTiers, Tier};
+        let lows = ["src/**".to_string(), "**".to_string()];
+        let tiers = RiskTiers::new::<&str>(&[], &[], Tier::Low);
+        for declared in [
+            "src/**",
+            "src",
+            "**",
+            "src/*.rs",
+            "*/settings.rs",
+            "migrations",
+        ] {
+            let task = owner_task();
+            let v = evaluate(&Input {
+                task: &task,
+                imported: false,
+                plan: "Tidy things.",
+                options: &[],
+                specs: &[],
+                reason: Some("Small tidy-up."),
+                open_questions: 0,
+                declared: &[declared.to_string()],
+                tiers: &tiers,
+                plan_low: &lows,
+            });
+            assert!(
+                v.failures
+                    .iter()
+                    .any(|f| f.code == "setting" || f.code == "migration"),
+                "{declared}: {:?}",
+                v.failures
+            );
+        }
+    }
+
+    #[test]
+    fn reasons_are_one_short_line() {
+        assert_eq!(check_reason("  Fixes a typo. "), Ok("Fixes a typo."));
+        assert!(check_reason("  ").is_err());
+        assert!(check_reason("a\nb").is_err());
+        assert!(check_reason("a\u{200b}b").is_err());
+        assert!(check_reason(&"x".repeat(241)).is_err());
+        assert!(check_reason(&"x".repeat(240)).is_ok());
+    }
+}

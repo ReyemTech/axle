@@ -1485,6 +1485,20 @@
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "auto_ok": {
+          "description": "Ask Axle to approve this plan without the owner when it is low risk. Axle checks\nevery gate itself (owner-filed XS or S task, no options or open owner question,\nevery declared path explicitly low risk, no migration or new setting) and only acts\nwhen the owner turned on `work.plan_auto_approve`. Needs `auto_reason`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "auto_reason": {
+          "description": "With `auto_ok`: one line (at most 240 characters) saying why the plan is low risk,\nshown to the owner, e.g. \"Corrects one example in docs/cli.md.\"",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "id": {
           "description": "Task id (one you hold in `planning`).",
           "type": "string"

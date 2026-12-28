@@ -838,6 +838,7 @@ impl AppState {
                             Box::pin(state.wake.clone().run_pruner(term.clone())),
                             Box::pin(state.handoff.clone().run_ticker(term.clone())),
                             Box::pin(state.autonomy.clone().run_ticker(term.clone())),
+                            Box::pin(state.tasks.clone().run_plan_auto_ticker(term.clone())),
                             Box::pin(
                                 state
                                     .autonomy
@@ -903,7 +904,8 @@ impl AppState {
     }
 
     /// One pass of every per-scope loop `axl serve` runs on a timer: wake, handoff,
-    /// autonomy, the pending merge check and recurring tasks, in that order. Every loop runs even when an earlier one fails; the first
+    /// autonomy, the pending merge check, recurring tasks and due automatic plan approvals,
+    /// in that order. Every loop runs even when an earlier one fails; the first
     /// error is returned. For an embedder that drives a scope's loops itself instead of
     /// spawning their tickers: call it at `WakeService::next_due`, and at least every
     /// `service::wake::TICK`. The handoff bus subscriber (`HandoffService::spawn_subscriber`)
@@ -925,7 +927,12 @@ impl AppState {
         .tick()
         .await
         .map(|_| ());
-        wake.and(handoff).and(autonomy).and(merges).and(schedules)
+        let plans = self.tasks.tick_plan_auto().await.map(|_| ());
+        wake.and(handoff)
+            .and(autonomy)
+            .and(merges)
+            .and(schedules)
+            .and(plans)
     }
 
     /// The owner's "Move tasks and history to it" (see `IdentityService::adopt`). A merge

@@ -1369,6 +1369,8 @@ the task becomes `claimed` once approved. See [the plan gate](concepts.md#the-pl
 | `model` | string | The model the plan was written on, as `task_claim`'s `next_step` named it; at most 100 characters, one line. Shown with the plan as "Planned on &lt;model&gt;"; without it the human sees "Model not reported" (the plan is still accepted). |
 | `specs` | object array | Acceptance specs, at most 20: `{ name, given, when, then, run }` each. `name` is 1 to 60 of `a-z`, `0-9` and `-`, unique in the plan; `given`, `when`, `then` and `run` are one line of 1 to 500 characters each. Shown to the human as a table under the plan and approved with it; a new plan replaces them. See [Acceptance specs](specs.md). |
 | `options` | string array | The paths the plan offers: 2 to 4 labels, one line and at most 80 characters each, no duplicates. Each becomes an **Approve &lt;label&gt;** button. Omitted or empty: read from the plan text (below). An invalid set is refused. |
+| `auto_ok` | boolean | Ask Axle to approve the plan without the owner when it is low risk. Takes effect only when the owner set `work.plan_auto_approve` (see below). Needs `auto_reason`. |
+| `auto_reason` | string | With `auto_ok`: why the plan is low risk, one line of at most 240 characters without control or invisible characters, shown to the owner. A missing or invalid reason leaves the plan for manual review; it never refuses the plan. |
 
 ```json
 { "id": "01a21e49-40a5-7705-a660-7c73118af37c", "plan": "1. Add a sessions table. 2. Dual-write. 3. Backfill." }
@@ -1393,8 +1395,35 @@ Labels are cut to 80 characters. So ask "which path?" in the plan rather than in
 message.
 
 Returns the task object (`plan_state: "submitted"`, `lease_expires_at: null`) plus
-`plan_message` (the plan's message id), `specs` (the plan's specs, as `task_get` lists them) and
-``next_step: "Wait for the human's decision; it arrives as a message. Do not start the work until the task is `claimed` (approved)."``
+`plan_message` (the plan's message id), `specs` (the plan's specs, as `task_get` lists them),
+`auto` and `next_step`. Without automatic approval `next_step` is
+``"Wait for the human's decision; it arrives as a message. Do not start the work until the task is `claimed` (approved)."``
+
+**Automatic approval of low-risk plans.** When the owner sets `work.plan_auto_approve`
+(`immediate`, `5m`, `15m` or `1h`; `off` by default, see
+[configuration](configuration.md#automatic-plan-approval)) and the planner sends `auto_ok`
+with a valid `auto_reason`, Axle checks every gate itself, never the planner's word:
+
+| Gate | What Axle reads |
+|---|---|
+| Owner task | The owner created it directly: no agent creator, peer request (depth, chain, origin or dedupe key) or import. |
+| Size | XS or S. |
+| No decision | No explicit or inferred `options`. |
+| No open question | No open mail to the owner on the task that asks something (quick replies, a `?` or decision wording), read or not. |
+| Declared scope | At least one declared path, each covered by an explicit `low` glob of `delivery.auto_merge_tiers` or by `work.plan_low`. The tiers' default never counts, a possible `high` match always wins, and a glob Axle cannot prove contained stays manual. |
+| No schema or settings step | No path that can touch `migrations/**` or `src/settings.rs`, and no migration, contract, rebuild or new-setting wording in the task, plan, reason or specs. |
+
+`auto` reports the outcome: `off` (the setting is off), `not_requested`, `manual` (with
+`auto_reasons`, the failed gates), `pending` (with `auto_due`, an RFC 3339 time, and
+`auto_mode`: Axle approves at that time unless the owner presses **Stop**; `next_step` says to
+wait) or `approved` (`immediate` approved it in the same request: `next_step` says to go
+ahead, or to stop for a plan-only task). The owner still gets one plan notification per
+submission, naming the deadline. At the deadline Axle reads every gate again in one
+transaction; a gate that fails, a changed `work.plan_auto_approve`, a Stop, a new plan, a
+manual decision or a cancellation leaves the plan manual (a new submission starts its own
+window). An approval sends the usual approval message (`Axle auto-approved your plan …`) and
+the builder's wake. Axle cannot prove a plan leaves nothing out: these checks are
+conservative and a false alarm only costs a manual review.
 
 Errors: `a plan can only be proposed while the task is planning (it is <status>)`,
 `a plan needs some text`, `not the owner of this task`, `options: <why>` (an invalid

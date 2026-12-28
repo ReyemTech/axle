@@ -1440,3 +1440,184 @@ async fn quiet_hours_hold_an_auto_started_request() {
     assert_eq!(env.reserved_task(&free).await, None);
     assert_eq!(env.skipped(WakeTrigger::AutoStart).await, 1);
 }
+
+// ---- automatic plan approval (`work.plan_auto_approve`) ----
+
+impl Env {
+    async fn plan_auto_settings(&self) {
+        for (key, value) in [
+            ("work.plan_auto_approve", serde_json::json!("5m")),
+            ("work.plan_low", serde_json::json!(["docs/**"])),
+        ] {
+            self.store
+                .put_setting(
+                    axle::settings::SettingScope::User,
+                    key,
+                    Some(&value),
+                    "human",
+                    self.now(),
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    /// A small owner task with the plan gate in `key`, claimed by `s` with a docs path and an
+    /// eligible plan submitted; `plan_only` sends it from the backlog first.
+    async fn auto_plan(
+        &self,
+        key: &str,
+        s: &Resolved,
+        plan_only: bool,
+    ) -> (Task, axle::domain::MessageId) {
+        let task = self
+            .human_task_with(
+                key,
+                NewTask {
+                    title: "Fix the docs example".into(),
+                    requires_plan: Some(true),
+                    backlog: plan_only,
+                    estimate: axle::service::sizing::NewEstimate {
+                        size: Some(axle::domain::TaskSize::S),
+                        ..Default::default()
+                    },
+                    ..NewTask::default()
+                },
+            )
+            .await;
+        if plan_only {
+            self.tasks.plan_this(task.id).await.unwrap();
+        }
+        self.claim(s, task.id).await;
+        self.tasks
+            .declare_paths(s, task.id, &["docs/cli.md".to_string()])
+            .await
+            .unwrap();
+        let (_, plan, state) = self
+            .tasks
+            .propose_plan_auto(
+                s,
+                task.id,
+                "Correct the example in docs/cli.md.".into(),
+                None,
+                None,
+                Vec::new(),
+                Some("Corrects one example in docs/cli.md.".into()),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(state, axle::service::tasks::PlanAutoState::Pending { .. }),
+            "{state:?}"
+        );
+        (task, plan.id)
+    }
+
+    async fn approvals_told(&self, s: &Resolved) -> usize {
+        self.messages
+            .inbox(s, InboxFilter::default())
+            .await
+            .unwrap()
+            .iter()
+            .filter(|i| i.message.body.contains("Axle auto-approved"))
+            .count()
+    }
+}
+
+#[tokio::test]
+async fn plan_auto_wakes_the_builder_once() {
+    let env = Env::new().await;
+    env.plan_auto_settings().await;
+    let a = env.session_of(PA, "a").await;
+    let (task, _) = env.auto_plan(PA, &a, false).await;
+    env.advance(Duration::minutes(5));
+    // Live and idle when the veto window ends: woken right after the approval commits.
+    env.idle(&a).await;
+    assert_eq!(env.tasks.tick_plan_auto().await.unwrap(), 1);
+    let t = env.get(task.id).await;
+    assert_eq!(t.status, TaskStatus::Claimed);
+    assert!(t.sanctioned);
+    assert_eq!(env.woken(&a, WakeTrigger::HumanDecision).await, 1);
+    // The wake ticker and later passes send nothing more.
+    env.settle(&a).await;
+    env.wake.tick().await.unwrap();
+    assert_eq!(env.tasks.tick_plan_auto().await.unwrap(), 0);
+    assert_eq!(env.woken(&a, WakeTrigger::HumanDecision).await, 1);
+    assert_eq!(env.approvals_told(&a).await, 1);
+}
+
+#[tokio::test]
+async fn plan_auto_delivery_survives_a_busy_builder_and_honors_assignment() {
+    let env = Env::new().await;
+    env.plan_auto_settings().await;
+    let a = env.session_of(PA, "a").await;
+    let (task, _) = env.auto_plan(PA, &a, false).await;
+    // The builder is busy when the approval commits: its wake waits, durably.
+    env.idle(&a).await;
+    env.busy(&a).await;
+    env.advance(Duration::minutes(5));
+    assert_eq!(env.tasks.tick_plan_auto().await.unwrap(), 1);
+    assert_eq!(env.woken(&a, WakeTrigger::HumanDecision).await, 0);
+    let pending = env.store.pending_wakes(Some(a.session.id)).await.unwrap();
+    assert_eq!(pending.len(), 1, "one pending wake with a stable key");
+    assert_eq!(pending[0].trigger, WakeTrigger::HumanDecision);
+    // A recovering worker (the wake ticker) delivers it once the builder is free.
+    env.idle(&a).await;
+    env.advance(Duration::seconds(30));
+    env.wake.tick().await.unwrap();
+    assert_eq!(env.woken(&a, WakeTrigger::HumanDecision).await, 1);
+    assert_eq!(env.approvals_told(&a).await, 1, "one approval message");
+
+    // A wake for a task no longer held is dropped, never sent.
+    let b = env.session_of(PB, "b").await;
+    let (other, _) = env.auto_plan(PB, &b, false).await;
+    env.idle(&b).await;
+    env.busy(&b).await;
+    env.advance(Duration::minutes(5));
+    assert_eq!(env.tasks.tick_plan_auto().await.unwrap(), 1);
+    env.tasks.force_release(other.id).await.unwrap();
+    env.idle(&b).await;
+    env.advance(Duration::seconds(30));
+    env.wake.tick().await.unwrap();
+    assert_eq!(env.woken(&b, WakeTrigger::HumanDecision).await, 0);
+    let _ = task;
+}
+
+#[tokio::test]
+async fn plan_auto_plan_only_and_vetoed_work_never_starts() {
+    let env = Env::new().await;
+    env.plan_auto_settings().await;
+    let a = env.session_of(PA, "a").await;
+    let (plan_only, _) = env.auto_plan(PA, &a, true).await;
+    let b = env.session_of(PB, "b").await;
+    let (vetoed, plan) = env.auto_plan(PB, &b, false).await;
+    assert_eq!(
+        env.tasks.stop_plan_auto(vetoed.id, plan).await.unwrap(),
+        axle::service::tasks::PlanAutoStop::Stopped
+    );
+    env.idle(&a).await;
+    env.idle(&b).await;
+    env.advance(Duration::minutes(5));
+    assert_eq!(
+        env.tasks.tick_plan_auto().await.unwrap(),
+        1,
+        "only the plan-only task"
+    );
+    let t = env.get(plan_only.id).await;
+    assert_eq!(t.status, TaskStatus::Backlog);
+    assert!(!t.sanctioned && t.owner_session_id.is_none());
+    let back = env
+        .store
+        .latest_task_events(&[plan_only.id], TaskEventKind::Backlogged)
+        .await
+        .unwrap()
+        .remove(0);
+    assert!(back.payload.as_ref().unwrap().get("auto").is_some());
+    let t = env.get(vetoed.id).await;
+    assert_eq!(t.status, TaskStatus::Planning);
+    assert!(!t.sanctioned);
+    env.wake.tick().await.unwrap();
+    assert_eq!(env.woken(&a, WakeTrigger::HumanDecision).await, 0);
+    assert_eq!(env.woken(&b, WakeTrigger::HumanDecision).await, 0);
+    assert!(env.store.pending_wakes(None).await.unwrap().is_empty());
+}

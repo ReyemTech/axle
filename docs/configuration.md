@@ -258,6 +258,31 @@ means a task post, push or status change during that turn. `work.autonomy_busy_m
 remains busy without tool activity. The hint clears when activity resumes or the session
 goes idle; it does not escalate to you. Both settings apply only when autonomy is enabled.
 
+<a id="automatic-plan-approval"></a>**Automatic plan approval.** `work.plan_auto_approve`
+(per project; `off`, `immediate`, `5m`, `15m` or `1h`; default `off`) lets a small,
+low-risk plan go ahead without your **Approve**. It applies only to a plan whose planner
+asked for it ([`task_propose_plan`](mcp-tools.md#task_propose_plan) with `auto_ok` and
+`auto_reason`) and that passes every gate Axle checks itself: a task you created directly
+(no agent, peer request or import), sized XS or S, with no options and no open question to
+you, at least one declared path and every declared path explicitly low risk, and no
+migration, contract, rebuild or new-setting step. With `5m`, `15m` or `1h` the plan waits
+that long with a countdown and a **Stop** button on the board, the task page and Needs you;
+`immediate` approves it right after it is saved, so there is no veto window (15 minutes is a
+good first choice). Plans submitted before you turn it on stay manual. Every submission sends
+you one plan notification, naming the deadline when one is set. At the deadline Axle reads
+every gate and this setting again in one transaction: a failed gate, a changed setting, your
+Stop, a new plan, a manual decision or a cancellation leaves the plan for manual review, and
+nothing rearms it except a new submission. The decision is a job in the shared effects queue
+(`plan_auto`), checked at startup and every 15 seconds, so a restart keeps the deadline and
+another server picks up a job whose worker died. The approval records an ordinary
+`plan_approved` event (for a plan-only task, `backlogged`) with `auto` evidence, tells the
+planner and queues the builder's wake as a pending wake, which the wake service retries under
+the usual pauses and limits. `work.plan_low` (per project, a list of globs, empty by default,
+at most 200) adds paths that count as low risk for this only; it never changes how a pull
+request is tiered. A path matching only the tiers' default never counts, a possible `high`
+match always wins, and paths under `migrations/` or `src/settings.rs` never qualify. Both keys
+are gated in config files.
+
 <a id="stale-holders"></a>**Stale holders.** `work.stall_release_hours` (per project, 0 to
 720, default 24; 0 turns it off) releases a task whose holder has gone quiet: no session of
 the holding agent made a tool call for that many hours. A worker checks every 10 minutes and

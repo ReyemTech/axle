@@ -154,6 +154,8 @@ pub enum Kind {
     NodeName,
     /// A list of fleet node labels (`["arm64", "executor:docker"]`), each one word.
     Labels,
+    /// A list of path globs, normalised as task paths are, at most `MAX_TIER_GLOBS`.
+    Globs,
 }
 
 /// One registered key.
@@ -225,6 +227,7 @@ impl KeySpec {
             Kind::Instructions => instructions(v),
             Kind::NodeName => node_name(v),
             Kind::Labels => labels(v),
+            Kind::Globs => globs(v),
         }
     }
 }
@@ -334,6 +337,8 @@ pub const WRITE_CREDENTIALS: &[&str] = &["app", "pat"];
 pub const IMPORTANCES: &[&str] = &["normal", "high", "urgent"];
 /// `work.autonomy`, each mode including the ones before it.
 pub const AUTONOMY_MODES: &[&str] = &["off", "resume", "pickup", "chain"];
+/// `work.plan_auto_approve`: whether an eligible plan stays manual or how long its veto window lasts.
+pub const PLAN_AUTO_APPROVE_MODES: &[&str] = &["off", "immediate", "5m", "15m", "1h"];
 /// `work.claim_over_limit`: what `task_claim` with `next` does for a caller at the limit.
 pub const CLAIM_OVER_LIMIT: &[&str] = &["warn", "refuse"];
 /// `handoff.driver`: the pane drivers a project allows (`none`: always ask the human).
@@ -346,7 +351,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 85] = [
+pub static KEYS: [KeySpec; 87] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -1004,6 +1009,32 @@ pub static KEYS: [KeySpec; 85] = [
         gated: true,
         from_file: true,
         default: || json!("off"),
+    },
+    KeySpec {
+        key: "work.plan_auto_approve",
+        label: "Automatic plan approval",
+        help: "Whether eligible small plans are approved immediately or after an owner veto \
+               window. Every active choice uses the same eligibility checks.",
+        kind: Kind::Choice(PLAN_AUTO_APPROVE_MODES),
+        per_project: true,
+        enforced: true,
+        gated: true,
+        from_file: true,
+        default: || json!("off"),
+    },
+    KeySpec {
+        key: "work.plan_low",
+        label: "Low-risk plan paths",
+        help: "Extra path globs that count as low risk for automatic plan approval only, one \
+               per line, at most 200. They never change how a pull request is tiered. Every \
+               declared path needs an explicit low match here or in the auto-merge risk \
+               tiers; a high-risk match always wins.",
+        kind: Kind::Globs,
+        per_project: true,
+        enforced: true,
+        gated: true,
+        from_file: true,
+        default: || json!([]),
     },
     KeySpec {
         key: "work.autonomy_idle_minutes",
@@ -2499,6 +2530,42 @@ fn labels(v: &Value) -> Result<Value, String> {
     Ok(json!(out))
 }
 
+/// `work.plan_low`: globs normalised as task paths are, duplicates dropped, order kept.
+fn globs(v: &Value) -> Result<Value, String> {
+    let list = v
+        .as_array()
+        .ok_or_else(|| "must be a list of globs".to_string())?;
+    if list.len() > MAX_TIER_GLOBS {
+        return Err(format!(
+            "may hold at most {MAX_TIER_GLOBS} globs (got {})",
+            list.len()
+        ));
+    }
+    let mut out: Vec<String> = Vec::with_capacity(list.len());
+    for g in list {
+        let g = g
+            .as_str()
+            .ok_or_else(|| format!("must hold only glob strings, not {g}"))?;
+        let normal = crate::store::normalize_paths(&[g.to_string()])
+            .map_err(|e| format!("has a bad glob: {e}"))?
+            .remove(0);
+        if !out.contains(&normal) {
+            out.push(normal);
+        }
+    }
+    Ok(json!(out))
+}
+
+/// A `Kind::Globs` value from a textarea: one glob per line, blank lines skipped.
+pub fn globs_from_lines(text: &str) -> Result<Value, String> {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    globs(&json!(lines))
+}
+
 /// `HH:MM` (24-hour) as minutes after midnight.
 pub fn parse_clock(s: &str) -> Option<u16> {
     let (h, m) = s.split_once(':')?;
@@ -2671,6 +2738,26 @@ pub struct AutonomySettings {
     pub limit_percent: u32,
     /// Whole US dollars a day for API-key sessions.
     pub daily_budget_usd: u32,
+}
+
+/// The owner-controlled automatic plan approval timing for one project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanAutoPolicy {
+    /// `off`, `immediate`, `5m`, `15m` or `1h`.
+    pub mode: &'static str,
+}
+
+impl PlanAutoPolicy {
+    /// The veto delay in seconds, or `None` when automatic approval is off.
+    pub fn delay_seconds(self) -> Option<u64> {
+        match self.mode {
+            "immediate" => Some(0),
+            "5m" => Some(5 * 60),
+            "15m" => Some(15 * 60),
+            "1h" => Some(60 * 60),
+            _ => None,
+        }
+    }
 }
 
 impl Effective {
@@ -3281,6 +3368,30 @@ impl Effective {
             limit_percent: int("work.autonomy_limit_percent", 80),
             daily_budget_usd: int("work.autonomy_daily_budget", 20),
         }
+    }
+
+    /// The plan auto-approval timing for the resolved user or project settings.
+    pub fn plan_auto_policy(&self) -> PlanAutoPolicy {
+        let value = self.value("work.plan_auto_approve");
+        PlanAutoPolicy {
+            mode: PLAN_AUTO_APPROVE_MODES
+                .iter()
+                .copied()
+                .find(|mode| value.as_str() == Some(*mode))
+                .unwrap_or("off"),
+        }
+    }
+
+    /// `work.plan_low`: the extra low-risk globs for automatic plan approval.
+    pub fn plan_low(&self) -> Vec<String> {
+        self.value("work.plan_low")
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|g| g.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// `work.autonomy_daily_budget_all` in whole US dollars: `None` when it is 0 (no
@@ -5351,6 +5462,79 @@ mod tests {
     }
 
     #[test]
+    fn plan_auto_settings_accept_only_the_supported_modes() {
+        let key = "work.plan_auto_approve";
+        let setting = spec(key).expect("plan auto-approval setting is registered");
+        assert_eq!(setting.default_value(), json!("off"));
+        assert!(setting.per_project);
+        assert!(setting.enforced);
+        assert!(setting.gated);
+        assert!(setting.from_file);
+
+        for mode in ["off", "immediate", "5m", "15m", "1h"] {
+            assert!(
+                check(SettingScope::User, key, &json!(mode)).is_ok(),
+                "{mode}"
+            );
+        }
+        for mode in ["30m", "on", "OFF", "0", "2h"] {
+            assert!(
+                check(SettingScope::User, key, &json!(mode)).is_err(),
+                "{mode}"
+            );
+        }
+
+        for (mode, delay) in [
+            ("off", None),
+            ("immediate", Some(0)),
+            ("5m", Some(5 * 60)),
+            ("15m", Some(15 * 60)),
+            ("1h", Some(60 * 60)),
+        ] {
+            let rows = [StoredSetting {
+                key: key.into(),
+                value: json!(mode),
+                updated_at: OffsetDateTime::UNIX_EPOCH,
+                updated_by: "human".into(),
+            }];
+            let policy = Effective::resolve(&rows, None).plan_auto_policy();
+            assert_eq!(policy.mode, mode);
+            assert_eq!(policy.delay_seconds(), delay, "{mode}");
+        }
+    }
+
+    #[test]
+    fn plan_low_holds_normalised_globs() {
+        let key = "work.plan_low";
+        let setting = spec(key).expect("plan_low is registered");
+        assert_eq!(setting.default_value(), json!([]));
+        assert!(setting.per_project && setting.gated && setting.from_file);
+        assert_eq!(
+            check(
+                SettingScope::User,
+                key,
+                &json!(["docs/**", "docs/**", "README.md"])
+            )
+            .unwrap()
+            .1,
+            json!(["docs/**", "README.md"])
+        );
+        assert!(check(SettingScope::User, key, &json!(["../x"])).is_err());
+        assert!(check(SettingScope::User, key, &json!("docs/**")).is_err());
+        assert_eq!(
+            globs_from_lines("docs/**\n\n  README.md \n").unwrap(),
+            json!(["docs/**", "README.md"])
+        );
+        let rows = [StoredSetting {
+            key: key.into(),
+            value: json!(["docs/**"]),
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+            updated_by: "human".into(),
+        }];
+        assert_eq!(Effective::resolve(&rows, None).plan_low(), vec!["docs/**"]);
+    }
+
+    #[test]
     fn autonomy_defaults() {
         let d = Effective::defaults();
         assert_eq!(
@@ -5642,7 +5826,7 @@ mod tests {
         let gated = KEYS.iter().filter(|s| s.gated).count();
         let never = KEYS.iter().filter(|s| !s.from_file).count();
         let plain = KEYS.iter().filter(|s| s.from_file && !s.gated).count();
-        assert_eq!((gated, never, plain), (37, 8, 40));
+        assert_eq!((gated, never, plain), (39, 8, 40));
         assert!(KEYS.iter().all(|s| s.from_file || !s.gated));
         for key in [
             "delivery.auto_merge_paused",

@@ -34,6 +34,7 @@ pub mod lifecycle;
 pub mod mcp_proxy;
 pub mod messages;
 pub(crate) mod overlap;
+pub mod plan_auto;
 pub mod plugin_asks;
 pub mod plugin_installs;
 pub mod process_metrics;
