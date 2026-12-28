@@ -3634,6 +3634,39 @@ impl Store for PostgresStore {
         PostgresStore::finish_webhook_delivery(self, forge, host, delivery_id, now).await
     }
 
+    async fn enqueue_webhook_delivery(&self, w: &super::WebhookEnqueue<'_>) -> StoreResult<bool> {
+        PostgresStore::enqueue_webhook_delivery(self, w).await
+    }
+
+    async fn claim_webhook_deliveries(
+        &self,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> StoreResult<Vec<super::QueuedWebhook>> {
+        PostgresStore::claim_webhook_deliveries(self, now, limit).await
+    }
+
+    async fn settle_webhook_delivery(
+        &self,
+        forge: &str,
+        host: &str,
+        delivery_id: &str,
+        attempts: i64,
+        settle: &super::WebhookSettle,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        PostgresStore::settle_webhook_delivery(
+            self,
+            forge,
+            host,
+            delivery_id,
+            attempts,
+            settle,
+            now,
+        )
+        .await
+    }
+
     async fn record_webhook(&self, r: &super::WebhookRecord<'_>) -> StoreResult<()> {
         PostgresStore::add_webhook_health(self, &[super::WebhookHealthRow::of(r)]).await
     }

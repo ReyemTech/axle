@@ -872,9 +872,18 @@ What each event does:
 
 A head or branch Axle has no snapshot for reads the whole repository instead. Only
 repositories of projects with delivery stages are read; a delivery for any other repository
-is ignored. A delivery GitHub sends again (same `X-GitHub-Delivery`) is applied once; if
-Axle failed while handling the first one, a redelivery two minutes or more later is handled
-again.
+is ignored. A delivery GitHub sends again (same `X-GitHub-Delivery`) is applied once.
+
+**Answered first, worked after.** Axle answers a verified delivery as soon as it is stored
+(`202 {"outcome":"queued"}`), before any GitHub call, so a slow GitHub read or a task import
+never makes GitHub time the delivery out. The `webhook-deliveries` job on each replica then
+does the work: at once on the replica that received it, otherwise within 2 seconds, up to 4
+deliveries at a time. A delivery whose work fails (GitHub answers 500, the database is
+briefly away) stays queued with its error and is tried again after a backoff (5 s, doubling,
+at most 30 min), up to 8 attempts; a replica that dies while working one leaves it to
+another replica after 2 minutes. Its accepted or ignored count is recorded when the work
+finishes, for the day it was received. `ping` and other events the engine ignores, and a
+delivery without an `X-GitHub-Delivery` id, are still handled in the request.
 
 **Hosted servers.** A delivery counts for a scope only when the App installation that sent
 it is bound to that scope; others are dropped and counted as *unbound*. `axl serve` serves
@@ -908,11 +917,13 @@ body came after it. While they are healthy the engine reconciles every
 | `429` | Over 600 requests a minute for the App or the hook |
 | `401` | Missing or wrong signature (counted as bad signature) |
 | `400` | No `X-GitHub-Event`, or a body Axle cannot read (counted as unreadable) |
-| `200` | `{"outcome":"duplicate"}`: this delivery id was applied already |
-| `202` | `{"outcome":"accepted","enqueued":N}`, `{"outcome":"ignored"}` or `{"outcome":"unbound"}` |
+| `200` | `{"outcome":"duplicate"}`: this delivery id was taken already (queued or applied) |
+| `202` | `{"outcome":"queued"}`: stored; the `webhook-deliveries` job applies it |
+| `202` | `{"outcome":"ignored"}` (`ping`, an unknown event) or `{"outcome":"unbound"}` |
+| `202` | `{"outcome":"accepted","enqueued":N}` or `{"outcome":"ignored"}`: a delivery without an `X-GitHub-Delivery` id, applied in the request |
 
-Without a GitHub credential the engine is off; deliveries are still checked and counted
-(`enqueued` is 0), so the setup can be tested before a credential is configured.
+Without a GitHub credential the engine is off; deliveries are still checked, queued and
+counted, so the setup can be tested before a credential is configured.
 
 ### What it reads
 

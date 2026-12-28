@@ -3,7 +3,10 @@
 
 use std::sync::Arc;
 
-use axle::store::{Store, WebhookHealthRow, WebhookOutcome, WebhookRecord, webhook_day};
+use axle::store::{
+    QueuedWebhook, Store, WEBHOOK_LEASE, WebhookEnqueue, WebhookHealthRow, WebhookOutcome,
+    WebhookRecord, WebhookSettle, webhook_day,
+};
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
 
@@ -414,5 +417,284 @@ store_matrix!(
                 .await
                 .unwrap()
         );
+    }
+);
+
+fn enqueue<'a>(id: &'a str, body: &'a [u8], now: OffsetDateTime) -> WebhookEnqueue<'a> {
+    WebhookEnqueue {
+        forge: "github",
+        host: "github.com",
+        delivery_id: id,
+        event: "pull_request",
+        body,
+        hook_project: None,
+        now,
+    }
+}
+
+async fn settle(
+    store: &Arc<dyn Store>,
+    item: &QueuedWebhook,
+    attempts: i64,
+    how: WebhookSettle,
+    now: OffsetDateTime,
+) -> bool {
+    store
+        .settle_webhook_delivery(
+            &item.forge,
+            &item.host,
+            &item.delivery_id,
+            attempts,
+            &how,
+            now,
+        )
+        .await
+        .unwrap()
+}
+
+store_matrix!(
+    enqueue_is_a_duplicate_while_queued_and_after_done,
+    |store: Arc<dyn Store>| async move {
+        let project = axle::domain::ProjectId::new();
+        let mut w = enqueue("d1", b"{\"a\":1}", T0);
+        w.hook_project = Some(project);
+        assert!(store.enqueue_webhook_delivery(&w).await.unwrap());
+        // Queued, even past the legacy claim window: a duplicate.
+        let later = enqueue("d1", b"{}", T0 + Duration::minutes(10));
+        assert!(!store.enqueue_webhook_delivery(&later).await.unwrap());
+        // The legacy claim does not take a queued row either.
+        assert!(
+            !store
+                .claim_webhook_delivery("github", "github.com", "d1", T0 + Duration::minutes(10))
+                .await
+                .unwrap()
+        );
+        let items = store.claim_webhook_deliveries(T0, 10).await.unwrap();
+        assert_eq!(items.len(), 1);
+        let item = &items[0];
+        assert_eq!(item.body, b"{\"a\":1}".to_vec(), "the first body kept");
+        assert_eq!(item.event, "pull_request");
+        assert_eq!(item.hook_project, Some(project));
+        assert_eq!(item.attempts, 1);
+        assert_eq!(item.received_at, T0);
+        assert!(settle(&store, item, 1, WebhookSettle::Done, T0).await);
+        assert!(!store.enqueue_webhook_delivery(&later).await.unwrap());
+        assert!(
+            store
+                .claim_webhook_deliveries(T0 + Duration::days(1), 10)
+                .await
+                .unwrap()
+                .is_empty(),
+            "done drops the body: never claimed again"
+        );
+    }
+);
+
+store_matrix!(
+    enqueue_takes_over_only_a_stale_legacy_claim,
+    |store: Arc<dyn Store>| async move {
+        assert!(
+            store
+                .claim_webhook_delivery("github", "github.com", "d1", T0)
+                .await
+                .unwrap()
+        );
+        let fresh = enqueue("d1", b"{}", T0 + Duration::minutes(1));
+        assert!(!store.enqueue_webhook_delivery(&fresh).await.unwrap());
+        let stale = enqueue("d1", b"{}", T0 + Duration::minutes(3));
+        assert!(store.enqueue_webhook_delivery(&stale).await.unwrap());
+        let items = store
+            .claim_webhook_deliveries(T0 + Duration::minutes(3), 10)
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].attempts, 1);
+        // A finished legacy claim is never taken over.
+        assert!(
+            store
+                .claim_webhook_delivery("github", "github.com", "d2", T0)
+                .await
+                .unwrap()
+        );
+        store
+            .finish_webhook_delivery("github", "github.com", "d2", T0)
+            .await
+            .unwrap();
+        let d2 = enqueue("d2", b"{}", T0 + Duration::hours(1));
+        assert!(!store.enqueue_webhook_delivery(&d2).await.unwrap());
+    }
+);
+
+store_matrix!(
+    claim_takes_the_oldest_first,
+    |store: Arc<dyn Store>| async move {
+        for (id, at) in [("c", 2), ("a", 0), ("b", 1)] {
+            let w = enqueue(id, b"{}", T0 + Duration::seconds(at));
+            assert!(store.enqueue_webhook_delivery(&w).await.unwrap());
+        }
+        let now = T0 + Duration::minutes(1);
+        let first = store.claim_webhook_deliveries(now, 2).await.unwrap();
+        let ids: Vec<&str> = first.iter().map(|i| i.delivery_id.as_str()).collect();
+        assert_eq!(ids, ["a", "b"]);
+        let rest = store.claim_webhook_deliveries(now, 2).await.unwrap();
+        let ids: Vec<&str> = rest.iter().map(|i| i.delivery_id.as_str()).collect();
+        assert_eq!(ids, ["c"], "leased rows are not claimed again");
+    }
+);
+
+store_matrix!(
+    queued_delivery_is_reclaimed_after_its_lease,
+    |store: Arc<dyn Store>| async move {
+        assert!(
+            store
+                .enqueue_webhook_delivery(&enqueue("d1", b"{\"n\":7}", T0))
+                .await
+                .unwrap()
+        );
+        let first = store.claim_webhook_deliveries(T0, 10).await.unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].attempts, 1);
+        // The first worker dies. Before its lease ends nobody else takes it.
+        let before = T0 + WEBHOOK_LEASE - Duration::seconds(1);
+        assert!(
+            store
+                .claim_webhook_deliveries(before, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let after = T0 + WEBHOOK_LEASE;
+        let second = store.claim_webhook_deliveries(after, 10).await.unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].attempts, 2);
+        assert_eq!(second[0].body, b"{\"n\":7}".to_vec());
+        // The first worker wakes up: its settle is refused.
+        assert!(!settle(&store, &first[0], 1, WebhookSettle::Done, after).await);
+        assert!(settle(&store, &second[0], 2, WebhookSettle::Done, after).await);
+    }
+);
+
+store_matrix!(
+    retry_waits_and_keeps_the_error,
+    |store: Arc<dyn Store>| async move {
+        assert!(
+            store
+                .enqueue_webhook_delivery(&enqueue("d1", b"{}", T0))
+                .await
+                .unwrap()
+        );
+        let item = store
+            .claim_webhook_deliveries(T0, 10)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(item.last_error, None);
+        let at = T0 + Duration::seconds(5);
+        let retry = WebhookSettle::Retry {
+            at,
+            error: "github: 500".into(),
+        };
+        assert!(settle(&store, &item, 1, retry, T0).await);
+        assert!(
+            store
+                .claim_webhook_deliveries(at - Duration::seconds(1), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let again = store
+            .claim_webhook_deliveries(at, 10)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(again.attempts, 2);
+        assert_eq!(again.last_error.as_deref(), Some("github: 500"));
+        assert!(
+            !store
+                .enqueue_webhook_delivery(&enqueue("d1", b"{}", at))
+                .await
+                .unwrap()
+        );
+    }
+);
+
+store_matrix!(dead_delivery_is_done_with_its_error, |store: Arc<
+    dyn Store,
+>| async move {
+    assert!(
+        store
+            .enqueue_webhook_delivery(&enqueue("d1", b"{}", T0))
+            .await
+            .unwrap()
+    );
+    let item = store
+        .claim_webhook_deliveries(T0, 10)
+        .await
+        .unwrap()
+        .remove(0);
+    let dead = WebhookSettle::Dead {
+        error: "gave up".into(),
+    };
+    assert!(settle(&store, &item, 1, dead.clone(), T0).await);
+    assert!(!settle(&store, &item, 1, dead, T0).await, "settled once");
+    assert!(
+        store
+            .claim_webhook_deliveries(T0 + Duration::days(1), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !store
+            .enqueue_webhook_delivery(&enqueue("d1", b"{}", T0 + Duration::hours(1)))
+            .await
+            .unwrap(),
+        "a dead delivery is not taken again"
+    );
+});
+
+store_matrix!(
+    prune_keeps_queued_deliveries,
+    |store: Arc<dyn Store>| async move {
+        // Queued, a dead one, a done one and a legacy claim, all past retention.
+        for id in ["queued", "dead", "done"] {
+            assert!(
+                store
+                    .enqueue_webhook_delivery(&enqueue(id, b"{}", T0))
+                    .await
+                    .unwrap()
+            );
+        }
+        for item in store.claim_webhook_deliveries(T0, 10).await.unwrap() {
+            let how = match item.delivery_id.as_str() {
+                "dead" => WebhookSettle::Dead {
+                    error: "gave up".into(),
+                },
+                "done" => WebhookSettle::Done,
+                _ => WebhookSettle::Retry {
+                    at: T0,
+                    error: "500".into(),
+                },
+            };
+            assert!(settle(&store, &item, 1, how, T0).await);
+        }
+        assert!(
+            store
+                .claim_webhook_delivery("github", "github.com", "legacy", T0)
+                .await
+                .unwrap()
+        );
+        let pruned = store
+            .prune_webhook_log(T0 + Duration::days(400), 100)
+            .await
+            .unwrap();
+        assert_eq!(pruned, 3, "everything but the queued delivery");
+        let left = store
+            .claim_webhook_deliveries(T0 + Duration::days(400), 10)
+            .await
+            .unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].delivery_id, "queued");
+        assert_eq!(left[0].body, b"{}".to_vec(), "its body kept");
     }
 );

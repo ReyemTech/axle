@@ -41,7 +41,10 @@ use crate::service::forge_credentials::{ForgeCredentialService, InstallerProof, 
 use crate::service::task_sources::{
     SourceHint, TaskSourceAdapter, TaskSourceError, TaskSourceService,
 };
-use crate::store::{AccountStatus, WebhookOutcome, WebhookRecord};
+use crate::store::{
+    AccountStatus, QueuedWebhook, WEBHOOK_MAX_ATTEMPTS, WebhookEnqueue, WebhookOutcome,
+    WebhookRecord, WebhookSettle,
+};
 
 /// The largest webhook body accepted (GitHub's push payloads stay well under it).
 pub const FORGE_HOOK_BODY_MAX: usize = 2 * 1024 * 1024;
@@ -86,13 +89,32 @@ enum Verified {
     Hook(ProjectId),
 }
 
-/// The best outcome over the target scopes and the work they enqueued.
+/// What one scope answers: an outcome it counted, or `Queued` (its worker counts it).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    Counted(WebhookOutcome),
+    Queued,
+}
+
+/// The best answer over the target scopes and the work they enqueued.
 struct Applied {
-    outcome: WebhookOutcome,
+    outcome: Answer,
     enqueued: usize,
 }
 
-fn rank(o: WebhookOutcome) -> u8 {
+impl Applied {
+    fn counted(outcome: WebhookOutcome, enqueued: usize) -> Self {
+        Self {
+            outcome: Answer::Counted(outcome),
+            enqueued,
+        }
+    }
+}
+
+fn rank(a: Answer) -> u8 {
+    let Answer::Counted(o) = a else {
+        return 4;
+    };
     match o {
         WebhookOutcome::Accepted => 4,
         WebhookOutcome::Duplicate => 3,
@@ -105,9 +127,13 @@ fn rank(o: WebhookOutcome) -> u8 {
 /// `POST /v1/forge/{forge}/webhook`. In order: an unknown forge, or no secret for this route
 /// (no App webhook secret; webhooks off or an unknown hook), is `404`; a body over 2 MiB
 /// `413`; over 600 a minute `429`; a missing or bad signature `401` (no detail); a missing
-/// event header or a body that does not parse `400`. Then each target scope applies it: a
-/// delivery id the scope took already is `200 {"outcome":"duplicate"}`; otherwise `202` with
-/// `accepted` (and how many items it enqueued), `ignored` or `unbound`.
+/// event header or a body that does not parse `400`. Then each target scope takes it: a
+/// delivery id the scope took already is `200 {"outcome":"duplicate"}`; an installation the
+/// scope does not hold `202 unbound`, an event the engine ignores (`ping`) `202 ignored`.
+/// Anything else with a delivery id is stored and answered `202 {"outcome":"queued"}` before
+/// any GitHub call; the `webhook-deliveries` job does its work (`drain_webhook_deliveries`).
+/// A delivery without an id is worked in the request: `202` with `accepted` (and how many
+/// items it enqueued) or `ignored`.
 pub async fn webhook(
     State(state): State<AppState>,
     Path(forge): Path<String>,
@@ -206,12 +232,14 @@ async fn webhook_inner(
         .map(str::trim)
         .filter(|d| !d.is_empty() && d.len() <= 200)
         .map(str::to_string);
-    let source = match verified {
-        Verified::Hook(p) => hook_source(p),
-        Verified::App => delivery
-            .installation
-            .clone()
-            .unwrap_or_else(|| "app".to_string()),
+    let source = source_of(verified, &delivery);
+    let raw = Raw {
+        event,
+        body: &bytes,
+        hook_project: match verified {
+            Verified::Hook(p) => Some(p),
+            Verified::App => None,
+        },
     };
     let targets: Vec<AppState> = match (verified, &state.forge_scopes, &delivery.installation) {
         (Verified::App, Some(scopes), Some(inst)) => {
@@ -228,6 +256,7 @@ async fn webhook_inner(
             &source,
             delivery_id.as_deref(),
             &host,
+            &raw,
         )
         .await
         .map_err(|e| internal(&e))?;
@@ -252,22 +281,39 @@ async fn webhook_inner(
                 Some(delivery.event.clone()),
                 WebhookOutcome::Unbound,
             );
-            Applied {
-                outcome: WebhookOutcome::Unbound,
-                enqueued: 0,
-            }
+            Applied::counted(WebhookOutcome::Unbound, 0)
         }
     };
-    let status = if applied.outcome == WebhookOutcome::Duplicate {
-        StatusCode::OK
-    } else {
-        StatusCode::ACCEPTED
-    };
-    Ok((
-        status,
-        Json(json!({ "outcome": applied.outcome.as_str(), "enqueued": applied.enqueued })),
-    )
-        .into_response())
+    Ok(match applied.outcome {
+        Answer::Queued => (StatusCode::ACCEPTED, Json(json!({ "outcome": "queued" }))),
+        Answer::Counted(o) => (
+            if o == WebhookOutcome::Duplicate {
+                StatusCode::OK
+            } else {
+                StatusCode::ACCEPTED
+            },
+            Json(json!({ "outcome": o.as_str(), "enqueued": applied.enqueued })),
+        ),
+    }
+    .into_response())
+}
+
+/// The health source of a verified delivery: `hook:<project>`, its installation, or `app`.
+fn source_of(verified: Verified, delivery: &WebhookDelivery) -> String {
+    match verified {
+        Verified::Hook(p) => format!("hook:{p}"),
+        Verified::App => delivery
+            .installation
+            .clone()
+            .unwrap_or_else(|| "app".to_string()),
+    }
+}
+
+/// The verified request, as a queued delivery stores it.
+struct Raw<'a> {
+    event: &'a str,
+    body: &'a [u8],
+    hook_project: Option<ProjectId>,
 }
 
 /// Whether `state`'s scope holds `installation` (call 4): always under `Binding::Auto`;
@@ -295,7 +341,8 @@ async fn bound(
 }
 
 /// One scope's handling of a verified delivery: binding (App deliveries), dedupe, then the
-/// work; every outcome is counted in this scope's health.
+/// queue (or, without a delivery id, the work itself); every outcome but `queued` is counted
+/// in this scope's health here.
 async fn apply_in_scope(
     t: &AppState,
     delivery: &WebhookDelivery,
@@ -303,23 +350,83 @@ async fn apply_in_scope(
     source: &str,
     delivery_id: Option<&str>,
     host: &str,
+    raw: &Raw<'_>,
 ) -> Result<Applied, ForgeApplyError> {
     let now = t.clock.now();
-    let mut claimed = false;
-    let outcome = 'decide: {
-        let concerns_engine = !matches!(delivery.kind, WebhookKind::Ignored);
-        if matches!(verified, Verified::App)
-            && concerns_engine
-            && !bound(t, delivery.installation.as_deref(), host).await?
-        {
-            break 'decide (WebhookOutcome::Unbound, 0);
-        }
-        if let Some(id) = delivery_id {
-            if !t.store.claim_webhook_delivery(FORGE, host, id, now).await? {
-                break 'decide (WebhookOutcome::Duplicate, 0);
+    let record = |outcome| {
+        t.webhook_health.record(&WebhookRecord {
+            forge: FORGE,
+            host,
+            source,
+            event: Some(&delivery.event),
+            outcome,
+            now,
+        });
+    };
+    let concerns_engine = !matches!(delivery.kind, WebhookKind::Ignored);
+    if matches!(verified, Verified::App)
+        && concerns_engine
+        && !bound(t, delivery.installation.as_deref(), host).await?
+    {
+        record(WebhookOutcome::Unbound);
+        return Ok(Applied::counted(WebhookOutcome::Unbound, 0));
+    }
+    let outcome = match delivery_id {
+        Some(id) if concerns_engine => {
+            let queued = t
+                .store
+                .enqueue_webhook_delivery(&WebhookEnqueue {
+                    forge: FORGE,
+                    host,
+                    delivery_id: id,
+                    event: raw.event,
+                    body: raw.body,
+                    hook_project: raw.hook_project,
+                    now,
+                })
+                .await?;
+            if !queued {
+                record(WebhookOutcome::Duplicate);
+                return Ok(Applied::counted(WebhookOutcome::Duplicate, 0));
             }
-            claimed = true;
+            t.webhook_wake.notify_one();
+            return Ok(Applied {
+                outcome: Answer::Queued,
+                enqueued: 0,
+            });
         }
+        // Nothing to do but dedupe: claimed and finished at once.
+        Some(id) => {
+            if !t.store.claim_webhook_delivery(FORGE, host, id, now).await? {
+                (WebhookOutcome::Duplicate, 0)
+            } else {
+                t.store
+                    .finish_webhook_delivery(FORGE, host, id, now)
+                    .await?;
+                (WebhookOutcome::Ignored, 0)
+            }
+        }
+        // No id to queue it under: worked here.
+        None => work(t, delivery, verified, None, host, now).await?,
+    };
+    record(outcome.0);
+    Ok(Applied::counted(outcome.0, outcome.1))
+}
+
+/// A verified delivery's work, in the request (no delivery id) or in the
+/// `webhook-deliveries` job: the payload's facts patched onto stored snapshots, engine work
+/// and task-source imports enqueued, config syncs queued, and the engine nudged. Returns
+/// the outcome to count and how many items it enqueued. `received_at` orders its patches.
+async fn work(
+    t: &AppState,
+    delivery: &WebhookDelivery,
+    verified: Verified,
+    delivery_id: Option<&str>,
+    host: &str,
+    received_at: time::OffsetDateTime,
+) -> Result<(WebhookOutcome, usize), ForgeApplyError> {
+    let now = t.clock.now();
+    Ok('work: {
         match &delivery.kind {
             WebhookKind::Ignored => (WebhookOutcome::Ignored, 0),
             WebhookKind::Installations => {
@@ -337,7 +444,7 @@ async fn apply_in_scope(
                         .and_then(|r| RepoRef::parse(&r))
                         .is_some_and(|r| r.to_string().eq_ignore_ascii_case(&repo.path));
                     if !own {
-                        break 'decide (WebhookOutcome::Ignored, 0);
+                        break 'work (WebhookOutcome::Ignored, 0);
                     }
                 }
                 let detail = match delivery_id {
@@ -355,7 +462,7 @@ async fn apply_in_scope(
                         repo,
                         event: &delivery.event,
                         delivery: delivery_id,
-                        received_at: now,
+                        received_at,
                     },
                     &delivery.facts,
                 )
@@ -433,7 +540,7 @@ async fn apply_in_scope(
                     }
                 }
                 if !r.tracked && patched.patched == 0 && source_count == 0 && !config_queued {
-                    break 'decide (WebhookOutcome::Ignored, 0);
+                    break 'work (WebhookOutcome::Ignored, 0);
                 }
                 t.bus
                     .emit(crate::events::Event::EngineNudge {
@@ -443,29 +550,120 @@ async fn apply_in_scope(
                 (WebhookOutcome::Accepted, r.enqueued + source_count)
             }
         }
-    };
-    // The work is queued (or there was none): a redelivery is a duplicate from now on. A
-    // failure before this point leaves the claim `processing`, and a redelivery after
-    // `WEBHOOK_CLAIM_STALE` takes it over; queueing again is harmless.
-    if let Some(id) = delivery_id
-        && claimed
-    {
-        t.store
-            .finish_webhook_delivery(FORGE, host, id, now)
-            .await?;
-    }
-    t.webhook_health.record(&WebhookRecord {
-        forge: FORGE,
-        host,
-        source,
-        event: Some(&delivery.event),
-        outcome: outcome.0,
-        now,
-    });
-    Ok(Applied {
-        outcome: outcome.0,
-        enqueued: outcome.1,
     })
+}
+
+/// Queued deliveries worked at once, and claimed at once: a claimed row is always running,
+/// never waiting out its lease behind the others in a batch.
+pub const DRAIN_PARALLEL: usize = 4;
+/// How often the `webhook-deliveries` job looks for queued deliveries without a wake.
+pub const WEBHOOK_DRAIN_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Works every queued delivery of `t`'s scope that is due (the `webhook-deliveries` job's
+/// pass, and what tests call): claims `DRAIN_PARALLEL` at a time and works them at once,
+/// and settles each (done, retried after `EffectsService::backoff`, or dead after
+/// `WEBHOOK_MAX_ATTEMPTS`). Returns how many it claimed.
+pub async fn drain_webhook_deliveries(t: &AppState) -> Result<usize, crate::store::StoreError> {
+    use futures_util::StreamExt;
+    let mut claimed = 0;
+    loop {
+        let batch = t
+            .store
+            .claim_webhook_deliveries(t.clock.now(), DRAIN_PARALLEL as u32)
+            .await?;
+        if batch.is_empty() {
+            return Ok(claimed);
+        }
+        claimed += batch.len();
+        futures_util::stream::iter(batch)
+            .for_each_concurrent(DRAIN_PARALLEL, |item| work_queued(t, item))
+            .await;
+    }
+}
+
+/// The longest `last_error` kept.
+const LAST_ERROR_MAX: usize = 500;
+
+/// Works one claimed delivery and settles it. Health and the metric are recorded only when
+/// the settle lands: a refused one means another worker holds the delivery now.
+async fn work_queued(t: &AppState, item: QueuedWebhook) {
+    let parsed = parse(&item.event, &item.body, &item.host);
+    let result = match &parsed {
+        Ok(delivery) => {
+            let verified = item.hook_project.map_or(Verified::App, Verified::Hook);
+            work(
+                t,
+                delivery,
+                verified,
+                Some(&item.delivery_id),
+                &item.host,
+                item.received_at,
+            )
+            .await
+            .map(|(o, _)| (o, source_of(verified, delivery)))
+            .map_err(|e| e.to_string())
+        }
+        Err(e) => Err(format!("parse: {e}")),
+    };
+    let now = t.clock.now();
+    let settle = match &result {
+        Ok(_) => WebhookSettle::Done,
+        Err(e) => {
+            let error: String = e.chars().take(LAST_ERROR_MAX).collect();
+            // A stored body that no longer parses never will.
+            if parsed.is_err() || item.attempts >= WEBHOOK_MAX_ATTEMPTS {
+                WebhookSettle::Dead { error }
+            } else {
+                WebhookSettle::Retry {
+                    at: now + crate::service::effects::EffectsService::backoff(item.attempts),
+                    error,
+                }
+            }
+        }
+    };
+    let label = match settle {
+        WebhookSettle::Done => "done",
+        WebhookSettle::Retry { .. } => "retry",
+        WebhookSettle::Dead { .. } => "dead",
+    };
+    match t
+        .store
+        .settle_webhook_delivery(
+            &item.forge,
+            &item.host,
+            &item.delivery_id,
+            item.attempts,
+            &settle,
+            now,
+        )
+        .await
+    {
+        Ok(true) => {
+            let took = std::time::Duration::try_from(now - item.received_at).unwrap_or_default();
+            t.metrics.webhook_process_seconds(label, took);
+            if let (Ok((outcome, source)), Ok(delivery)) = (&result, &parsed) {
+                t.webhook_health.record(&WebhookRecord {
+                    forge: &item.forge,
+                    host: &item.host,
+                    source,
+                    event: Some(&delivery.event),
+                    outcome: *outcome,
+                    now: item.received_at,
+                });
+            }
+            if let Err(e) = &result {
+                eprintln!(
+                    "axl: forge webhook: delivery {} ({label}, attempt {}): {e}",
+                    item.delivery_id, item.attempts
+                );
+            }
+        }
+        Ok(false) => {}
+        Err(e) => eprintln!(
+            "axl: forge webhook: settle delivery {}: {e}",
+            item.delivery_id
+        ),
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

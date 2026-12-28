@@ -19,6 +19,8 @@ pub(crate) const GITHUB_APP_CHECKS: &str = "github-app-checks";
 pub(crate) const FORGE_WEBHOOK_PRUNE: &str = "forge-webhook-prune";
 /// Writes the forge webhook's buffered health counts (`WebhookHealthBuffer`).
 pub(crate) const WEBHOOK_HEALTH_FLUSH: &str = "webhook-health-flush";
+/// Works the forge webhook's queued deliveries (`forge::drain_webhook_deliveries`).
+pub(crate) const WEBHOOK_DELIVERIES: &str = "webhook-deliveries";
 /// Server-owned: the leader campaign and the scheduled work it runs while leading.
 pub(crate) const LEADER: &str = "leader";
 /// Server-owned: the metrics listener.
@@ -54,9 +56,10 @@ pub(crate) const CONFIG_SYNC: &str = "config-sync";
 pub(crate) const EVENT_SINKS: &str = "event-sinks";
 
 /// Names an extension cannot register.
-pub(crate) const RESERVED: [&str; 14] = [
+pub(crate) const RESERVED: [&str; 15] = [
     HANDOFF,
     WEBHOOK_HEALTH_FLUSH,
+    WEBHOOK_DELIVERIES,
     SETTINGS_CACHE,
     GITHUB_APP_CHECKS,
     FORGE_WEBHOOK_PRUNE,
@@ -176,6 +179,32 @@ impl Job for WebhookHealthFlush {
             }
             if stopping {
                 return Ok(());
+            }
+        }
+    }
+}
+
+/// Per scope, on every replica: drains the scope's queued forge deliveries when a request
+/// on this replica queued one (`AppState::webhook_wake`), and every `WEBHOOK_DRAIN_POLL`
+/// for those queued elsewhere or due for a retry. Claims are leased, so replicas share the
+/// queue; a failed pass is logged and the next one tries again.
+struct WebhookDeliveries;
+
+#[async_trait::async_trait]
+impl Job for WebhookDeliveries {
+    async fn run(&self, ctx: JobContext) -> Result<(), JobError> {
+        let Some(scope) = ctx.scope else {
+            return Ok(());
+        };
+        let s = &scope.state;
+        loop {
+            if let Err(e) = crate::http::forge::drain_webhook_deliveries(s).await {
+                eprintln!("axl: forge webhook deliveries: {e}");
+            }
+            tokio::select! {
+                () = ctx.cancel.wait() => return Ok(()),
+                () = s.webhook_wake.notified() => {}
+                () = tokio::time::sleep(crate::http::forge::WEBHOOK_DRAIN_POLL) => {}
             }
         }
     }
@@ -375,6 +404,7 @@ pub(crate) async fn startup(state: &AppState) -> Startup {
         ));
     }
     jobs.push(JobSpec::looping(WEBHOOK_HEALTH_FLUSH, Arc::new(WebhookHealthFlush)).per_scope());
+    jobs.push(JobSpec::looping(WEBHOOK_DELIVERIES, Arc::new(WebhookDeliveries)).per_scope());
     // Off until a provider is configured: each run reads the settings, so turning it on
     // needs no restart.
     jobs.push(

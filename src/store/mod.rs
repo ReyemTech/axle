@@ -3076,6 +3076,29 @@ pub trait Store: Send + Sync {
         delivery_id: &str,
         now: OffsetDateTime,
     ) -> StoreResult<()>;
+    /// Queues a verified delivery on its claim row (one statement): a new id, or an id whose
+    /// legacy claim (no body) is `processing` and older than `WEBHOOK_CLAIM_STALE`, is queued
+    /// (`true`), claimable at once; a queued or `done` id is a duplicate (`false`).
+    async fn enqueue_webhook_delivery(&self, w: &WebhookEnqueue<'_>) -> StoreResult<bool>;
+    /// Claims up to `limit` queued deliveries whose lease is unset or over at `now`, oldest
+    /// first: each gets `lease_until = now + WEBHOOK_LEASE`, `claimed_at = now` and one more
+    /// attempt. Concurrent claimers never get the same row.
+    async fn claim_webhook_deliveries(
+        &self,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> StoreResult<Vec<QueuedWebhook>>;
+    /// Settles a claimed delivery, fenced on `attempts` (the claim's): `false` when it is no
+    /// longer that claim (another worker took it after the lease) or no longer queued.
+    async fn settle_webhook_delivery(
+        &self,
+        forge: &str,
+        host: &str,
+        delivery_id: &str,
+        attempts: i64,
+        settle: &WebhookSettle,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
 
     async fn put_config_snapshot(
         &self,
@@ -3362,6 +3385,7 @@ pub trait Store: Send + Sync {
     ) -> StoreResult<Vec<WebhookHealthRow>>;
     /// Deletes up to `batch` delivery ids received before `before` and up to `batch` buckets
     /// of days before `before`'s UTC day; how many rows went.
+    /// A queued delivery (`processing` with a body) is never pruned: its work is pending.
     async fn prune_webhook_log(&self, before: OffsetDateTime, batch: u32) -> StoreResult<u64>;
 }
 
