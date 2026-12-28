@@ -712,12 +712,14 @@ async fn archive_import_never_lowers_sequences() {
 const COMPOSITE_FKS: usize = 122;
 
 /// The foreign keys that stay single-column: their parent is server-level.
-const SINGLE_COLUMN_FKS: [&str; 15] = [
+const SINGLE_COLUMN_FKS: [&str; 17] = [
     "enrollments_token_id_fkey",
     "fleet_nodes_token_id_fkey",
     "fleet_runs_run_token_id_fkey",
     "host_aliases_token_id_fkey",
     "host_releases_token_id_fkey",
+    "limit_continuations_scope_id_fkey",
+    "limit_stops_scope_id_fkey",
     "messages_token_id_fkey",
     "sessions_token_id_fkey",
     "task_events_token_id_fkey",

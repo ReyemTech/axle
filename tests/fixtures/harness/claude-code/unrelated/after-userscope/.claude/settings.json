@@ -4,12 +4,7 @@
     "PostToolUse": [
       {
         "matcher": "Bash",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "rtk hook claude"
-          }
-        ]
+        "hooks": [{ "type": "command", "command": "rtk hook claude" }]
       },
       {
         "hooks": [
