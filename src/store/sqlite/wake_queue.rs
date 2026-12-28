@@ -309,7 +309,7 @@ impl SqliteStore {
                                               AND fr.status IN ('queued', 'claimed',
                                                                 'preparing', 'running'))
                            AND ",
-            blockers_clear!("t"),
+            claim_gate!("t"),
             "))"
         ))
         .bind(in_scope)
@@ -484,7 +484,7 @@ impl SqliteStore {
                                                   AND s.wake_task_id = tasks.id
                                                   AND s.wake_until > ?2)
                                AND ",
-            blockers_clear!(),
+            claim_gate!(),
             ")"
         ))
         .bind(in_scope)
@@ -508,7 +508,7 @@ impl SqliteStore {
                                   WHERE s.scope_id = ?1 AND s.wake_task_id = tasks.id
                                     AND s.wake_until > ?3)
                  AND ",
-            blockers_clear!(),
+            claim_gate!(),
             "
                ORDER BY ",
             priority_rank!(),

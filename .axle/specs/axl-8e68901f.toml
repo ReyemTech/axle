@@ -1,0 +1,9 @@
+# .axle/specs/axl-8e68901f.toml: A plan-only task is planned past its blocked-by
+
+[[spec]]
+name = "plan-only-planned-past-blocker"
+run = "cargo test --test store_work store_blocked_by::a_plan_only_task_is_planned_past_its_blocker"
+
+[[spec]]
+name = "plan-this-on-blocked-wakes-planner"
+run = "cargo test --test wake wake_new_task::plan_this_on_a_blocked_task_is_planned_while_blocked"

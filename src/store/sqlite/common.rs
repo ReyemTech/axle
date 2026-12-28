@@ -407,6 +407,18 @@ macro_rules! blockers_clear {
     };
 }
 
+/// The claim and queue gate: `blockers_clear!`, except that a `plan_only` task (the owner's
+/// Plan this) passes it, since planning does not need its blockers done; building does, and
+/// Start clears `plan_only` (axl-8e68901f).
+macro_rules! claim_gate {
+    () => {
+        claim_gate!("tasks")
+    };
+    ($t:literal) => {
+        concat!("(", $t, ".plan_only = 1 OR ", blockers_clear!($t), ")")
+    };
+}
+
 /// `SET` assignments that empty a task's block detail (a literal, so queries stay static).
 macro_rules! clear_block {
     () => {

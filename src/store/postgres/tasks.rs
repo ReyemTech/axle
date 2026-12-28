@@ -227,7 +227,7 @@ macro_rules! claimable {
              AND ",
             eligible!(),
             " AND ",
-            blockers_clear!(),
+            claim_gate!(),
             " AND ",
             requirements_clear!($agent),
             " AND ",
@@ -411,7 +411,7 @@ async fn claim_locked(
             AND (((status = 'open'
                    OR (status IN ('claimed', 'planning') AND lease_expires_at < $5))
                   AND ",
-        blockers_clear!(),
+        claim_gate!(),
         ")
                  OR (status IN ('claimed', 'planning', 'blocked', 'review') AND owner_agent_id = $3
                      AND (owner_session_id = $2

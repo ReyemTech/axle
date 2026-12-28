@@ -226,7 +226,7 @@ impl PostgresStore {
                                        AND fr.status IN ('queued', 'claimed', 'preparing',
                                                          'running'))
                     AND ",
-                blockers_clear!("t"),
+                claim_gate!("t"),
                 "
                   FOR UPDATE OF t"
             ))
@@ -415,7 +415,7 @@ impl PostgresStore {
                                                 WHERE s.wake_task_id = tasks.id
                                                   AND s.wake_until > $1)
                                AND ",
-            blockers_clear!(),
+            claim_gate!(),
             ")"
         ))
         .bind(now)
@@ -434,7 +434,7 @@ impl PostgresStore {
                  AND NOT EXISTS (SELECT 1 FROM sessions s
                                   WHERE s.wake_task_id = tasks.id AND s.wake_until > $1)
                  AND ",
-            blockers_clear!(),
+            claim_gate!(),
             "
                ORDER BY ",
             priority_rank!(),

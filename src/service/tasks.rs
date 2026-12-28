@@ -4338,15 +4338,15 @@ impl TaskService {
                 "its plan is already approved: press Start to build it",
             ));
         }
-        // A plan-only claim still waits on `blocked-by` (axl-0aa3247f): say so, not silence.
+        // A plan-only task is planned past `blocked-by` (axl-8e68901f); building still waits.
         let blockers = self.store.unsatisfied_blockers(id).await?;
         let note = if blockers.is_empty() {
             "the human wants a plan, not the work; queued for planning".to_string()
         } else {
             let ids: Vec<String> = blockers.iter().map(|b| short_id(b.id)).collect();
             format!(
-                "the human wants a plan, not the work; it waits on blocked-by {} and is \
-                 queued for planning once each is done",
+                "the human wants a plan, not the work; queued for planning now; building \
+                 waits on blocked-by {}",
                 ids.join(", ")
             )
         };

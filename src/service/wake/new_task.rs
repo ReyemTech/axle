@@ -120,8 +120,9 @@ impl WakeService {
         if !claimable(task) {
             return Ok(none);
         }
-        // Gated by an unsatisfied blocker: announced when the last one is satisfied.
-        if !self.store.unsatisfied_blockers(task.id).await?.is_empty() {
+        // Gated by an unsatisfied blocker: announced when the last one is satisfied. A
+        // plan-only task is planned past its blockers (axl-8e68901f).
+        if !task.plan_only && !self.store.unsatisfied_blockers(task.id).await?.is_empty() {
             return Ok(none);
         }
         if let Some(parent) = task.parent_id

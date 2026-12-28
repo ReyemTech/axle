@@ -2261,6 +2261,7 @@ impl WakeService {
                 // A blocker added since the announcement gates the task again: the wake is
                 // dropped, and the task is announced afresh once its blockers are satisfied.
                 if row.trigger == WakeTrigger::NewTask
+                    && !task.plan_only
                     && !self.store.unsatisfied_blockers(task.id).await?.is_empty()
                 {
                     self.settle_pending_wake_effect(
