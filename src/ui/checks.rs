@@ -11,6 +11,21 @@ use crate::http::AppState;
 use crate::service::guardrails::short;
 use crate::store::StoreResult;
 
+/// What auto-complete is waiting on at an open PR head, if approved specs remain pending.
+pub async fn specs_wait(
+    store: &dyn crate::store::Store,
+    task: crate::domain::TaskId,
+    head: &str,
+) -> StoreResult<Option<String>> {
+    let statuses = crate::service::specs::status(store, task, head).await?;
+    let check = store.latest_check(task, head).await?;
+    Ok(crate::service::specs::pending_with_reason(
+        &statuses,
+        head,
+        check.as_ref(),
+    ))
+}
+
 /// One rule's outcome in a check.
 pub struct RuleOutcome {
     pub id: String,

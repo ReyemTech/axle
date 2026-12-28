@@ -635,10 +635,12 @@ task whose short id is in the branch name (`.axle/specs/axl-1db6f3bf.toml` on
 - **Fails open.** Outside a git repository, with no rules file and no spec file for the
   branch, with an invalid rules or spec file, or on an error in `axl`, it prints one line on
   stderr, skips what it could not check and exits 0.
-- **Records the result.** It then posts the result to the Axle server for the agent session
-  that runs it, and prints one line on stderr saying which tasks it was recorded on, or why
-  not. Recording never changes the exit code, and `--no-report` skips it. Spec results are
-  not posted yet. See [Guardrails: Recording](guardrails.md#recording).
+- **Records the result.** It posts with the local Axle session when available. Otherwise it
+  uses this repository's configured server and the enrolled machine token from `~/.axl`;
+  the server records it on a task linked to the open PR branch or named by the branch's
+  `axl-xxxxxxxx` short id. It prints one line on stderr saying which task it was recorded on,
+  or why not. Recording never changes the exit code, and `--no-report` skips it. See
+  [Guardrails: Recording](guardrails.md#recording).
 
 ## `axl watch`
 

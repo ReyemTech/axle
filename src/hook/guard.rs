@@ -137,6 +137,11 @@ pub async fn pre_push(
     if branches.is_empty() {
         return Vec::new();
     }
+    if let Some(home) = home
+        && let Ok(axl) = std::env::current_exe()
+    {
+        crate::cli::git_guard::auto_check_after_push(home, cwd, &axl, refs);
+    }
     match check(cwd, home, env, true, Vec::new(), branches, remote_url).await {
         Ok(lines) => lines,
         Err(why) => vec![format!("axl guard: {why}; skipped ({PUSH_TAIL})")],

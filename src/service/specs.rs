@@ -139,6 +139,9 @@ pub struct Reported {
     /// It timed out: a fail whatever the mark.
     #[serde(default)]
     pub timed_out: bool,
+    /// The last few lines of failure output, when the runner had a useful reason.
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 /// Why posted spec results are refused (they come from the agent's machine), or `Ok`.
@@ -152,6 +155,9 @@ pub fn validate_reported(specs: &[Reported]) -> Result<(), &'static str> {
         }
         if s.run.chars().count() > REPORTED_RUN_MAX {
             return Err("a spec run is too long");
+        }
+        if s.reason.as_ref().is_some_and(|r| r.chars().count() > 500) {
+            return Err("a spec failure reason is too long");
         }
         if s.file
             .as_ref()
@@ -240,6 +246,34 @@ pub fn pending(statuses: &[(String, Status)], head: &str) -> Option<String> {
             crate::service::guardrails::short(head)
         )
     })
+}
+
+/// `pending`, with the reported failure explanation when a failed check supplied one.
+pub fn pending_with_reason(
+    statuses: &[(String, Status)],
+    head: &str,
+    check: Option<&TaskEvent>,
+) -> Option<String> {
+    let mut pending = pending(statuses, head)?;
+    let name = statuses.iter().find(|(_, status)| !status.ok())?.0.as_str();
+    let Some(reason) = check
+        .and_then(|check| check.payload.as_ref())
+        .and_then(|payload| payload.get("specs"))
+        .and_then(serde_json::Value::as_array)
+        .and_then(|specs| {
+            specs
+                .iter()
+                .find(|spec| spec.get("name").and_then(serde_json::Value::as_str) == Some(name))
+        })
+        .and_then(|spec| spec.get("reason"))
+        .and_then(serde_json::Value::as_str)
+    else {
+        return Some(pending);
+    };
+    if !reason.trim().is_empty() {
+        pending.push_str(&format!(": {}", reason.trim()));
+    }
+    Some(pending)
 }
 
 /// The task's approved specs, each with its state at `head` (empty: no approved specs).

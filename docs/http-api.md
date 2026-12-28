@@ -1161,22 +1161,27 @@ are serialized. A missing or unreadable `known_marketplaces.json` sends no repor
 
 ## `POST /v1/checks`
 
-An [`axl check`](guardrails.md) result, posted by `axl check` itself for the session that
-runs it. It is recorded as a `checked` event on every task the session holds (`planning`,
-`claimed`, `blocked`, `review` or `delivering`) whose workspace is on `branch`, or whose
-linked PR's head branch is `branch`; each overridden rule's reason also becomes a thread
-note, once per rule and head. `task_complete` reads it under `guardrails.enforce`
+An [`axl check`](guardrails.md) result. With `session_id`, it is recorded on every task the
+session holds (`planning`, `claimed`, `blocked`, `review` or `delivering`) whose workspace is
+on `branch`, or whose linked PR's head branch is `branch`. Without a session, an Agent or Run
+token must include `project_key`, `host` and optionally `folder`; the server records only on
+live tasks in that resolved project matched by an open PR head branch or `axl-xxxxxxxx` task
+short id in `branch`. Sessionless reports carry the machine host and token label. Each
+overridden rule's reason also becomes a thread note, once per rule and head. `task_complete`
+reads the result under `guardrails.enforce`
 ([`task_complete`](mcp-tools.md#task_complete)). The body is `axl check --json`'s report plus
-`session_id`, `branch` and `dirty` (optional, default `false`: the run included
+optional `session_id`, `project_key`, `folder` and `host`, plus `branch` and `dirty` (optional, default `false`: the run included
 uncommitted changes, so it is recorded but never passes `head`), and `specs` (optional):
 the [acceptance specs](specs.md#completion) of the branch's own spec file, each with `file`,
-`name`, `run`, `expect` (`pass` or `fail`), `passed` and `timed_out`. With specs and no
+`name`, `run`, `expect` (`pass` or `fail`), `passed`, `timed_out` and an optional bounded
+failure `reason`. With specs and no
 rules file, `axl check` posts an empty `rules` list. `axl check` leaves out
 `changed_files` and each rule's `output`; the server stores neither:
 
 ```json
 {
-  "session_id": "0199a000-0000-7000-8000-000000000001",
+  "project_key": "github.com/acme/platform-infra",
+  "host": "creed",
   "branch": "feat/rotate-keys",
   "head": "3f2a1c0e9b8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b",
   "base": "9c1d0e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d",
@@ -1193,8 +1198,8 @@ rules file, `axl check` posts an empty `rules` list. `axl check` leaves out
 }
 ```
 
-`200` with `{"tasks": ["axl-1a2b3c4d"]}`, the short ids it was recorded on (empty when the
-session holds no task on that branch). An empty branch, a `head` or `base` that is not a full hex
+`200` with `{"tasks": ["axl-1a2b3c4d"]}`, the short ids it was recorded on (empty when no task
+matches the session or sessionless project and branch). An empty branch, a `head` or `base` that is not a full hex
 commit id, a `base_ref` over 200 characters, more than 200 rules, an empty or over-long rule id, an `override` without a reason,
 more than 200 specs, or a spec with an empty or over-long `name` (60) or `file` (60) or a `run` over 2000 characters
 is `400`. The rule output and changed files are not stored.

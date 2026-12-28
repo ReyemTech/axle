@@ -5,7 +5,9 @@
 
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 use time::OffsetDateTime;
 
@@ -14,6 +16,94 @@ use crate::install::{EditError, GitGuardEntry, Manifest, Plan, apply, git_guard,
 
 fn usage(msg: impl Into<String>) -> ClientError {
     ClientError::Usage(msg.into())
+}
+
+/// Starts a detached, fail-open `axl check` when this push contains the local HEAD of a
+/// branch with its matching acceptance spec. A later push replaces the prior check process.
+pub fn auto_check_after_push(home: &Path, cwd: &Path, axl: &Path, input: &str) {
+    if std::env::var("AXL_NO_AUTO_CHECK").as_deref() == Ok("1") {
+        return;
+    }
+    let Ok(root) = crate::check::git::root(cwd) else {
+        return;
+    };
+    let Ok(branch) = crate::check::git::branch(&root).ok_or(()) else {
+        return;
+    };
+    let Some(short) = branch.split('/').find_map(|part| {
+        let id = part.strip_prefix("axl-")?;
+        (id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit())).then_some(id)
+    }) else {
+        return;
+    };
+    if !root
+        .join(crate::check::specs::SPECS_DIR)
+        .join(format!("axl-{short}.toml"))
+        .is_file()
+    {
+        return;
+    }
+    let Ok(head_output) = std::process::Command::new("git")
+        .arg("rev-parse")
+        .arg("HEAD")
+        .current_dir(&root)
+        .output()
+    else {
+        return;
+    };
+    if !head_output.status.success() {
+        return;
+    }
+    let head = String::from_utf8_lossy(&head_output.stdout)
+        .trim()
+        .to_ascii_lowercase();
+    let pushed = input
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let local_ref = fields.next()?;
+            let local_sha = fields.next()?;
+            (local_ref == format!("refs/heads/{branch}")).then_some(local_sha.to_ascii_lowercase())
+        })
+        .any(|sha| sha == head);
+    if !pushed || head.is_empty() {
+        return;
+    }
+    let log_dir = home.join(".axl/logs");
+    if std::fs::create_dir_all(&log_dir).is_err() {
+        return;
+    }
+    let pid_path = log_dir.join("check.pid");
+    if let Some(pid) = std::fs::read_to_string(&pid_path)
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+    {
+        // Stop the prior process group, including a `cargo test` child launched by axl.
+        let _ = unsafe { libc::kill(-pid, libc::SIGTERM) };
+    }
+    let Ok(log) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_dir.join("check.log"))
+    else {
+        return;
+    };
+    let Ok(err) = log.try_clone() else {
+        return;
+    };
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg("trap 'rm -f \"$2\"' EXIT; echo $$ > \"$2\"; \"$1\" check")
+        .arg("axl-auto-check")
+        .arg(axl)
+        .arg(&pid_path)
+        .current_dir(&root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(err))
+        .process_group(0);
+    let _ = command.spawn();
 }
 
 /// Installs (or refreshes) the guard in the repository `cwd` is in, pointing at `axl`. With

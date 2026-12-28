@@ -10,6 +10,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axle::clock::SystemClock;
 use axle::config::ServerConfig;
@@ -945,6 +946,102 @@ fn push_guard_fails_open_when_axle_is_down() {
     let lines: Vec<&str> = err.lines().filter(|l| l.starts_with("axl guard")).collect();
     assert_eq!(lines.len(), 1, "{err}");
     assert!(lines[0].contains("push continues"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn axl_check_without_a_session_records_on_the_branch_task() {
+    let (state, token, server, owner, _, _db) = live().await;
+    let task = hold(&state, owner, "sessionless check", &[]).await;
+    let short = axle::domain::short_id(task);
+    let t = Temp::new();
+    let repo = repo(&t);
+    let branch = format!("fix/{short}-check");
+    ok(&git(&repo, &t.home(), &["switch", "-qc", &branch], &[]));
+    std::fs::create_dir_all(repo.join(".axle/specs")).unwrap();
+    std::fs::write(
+        repo.join(format!(".axle/specs/{short}.toml")),
+        "[[spec]]\nname = \"machine-check\"\nrun = \"true\"\n",
+    )
+    .unwrap();
+    ok(&git(&repo, &t.home(), &["add", ".axle/specs"], &[]));
+    ok(&git(&repo, &t.home(), &["commit", "-qm", "add spec"], &[]));
+    common::bridge_config(&t.home(), &server);
+    let out = Command::new(axl())
+        .arg("check")
+        .current_dir(&repo)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", t.home())
+        .env("AXL_TOKEN", &token)
+        .env("AXL_HOST", "creed")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let event = state
+        .store
+        .latest_check(task, &git_head(&repo, &t.home()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.payload.unwrap()["host"], "creed");
+}
+
+fn git_head(repo: &Path, home: &Path) -> String {
+    String::from_utf8(git(repo, home, &["rev-parse", "HEAD"], &[]).stdout)
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_push_runs_the_branch_specs_and_records_them() {
+    let (state, token, server, owner, _, _db) = live().await;
+    let task = hold(&state, owner, "detached spec check", &[]).await;
+    let short = axle::domain::short_id(task);
+    let t = Temp::new();
+    let repo = repo(&t);
+    let branch = format!("fix/{short}-check");
+    ok(&git(&repo, &t.home(), &["switch", "-qc", &branch], &[]));
+    std::fs::create_dir_all(repo.join(".axle/specs")).unwrap();
+    std::fs::write(
+        repo.join(format!(".axle/specs/{short}.toml")),
+        "[[spec]]\nname = \"detached-check\"\nrun = \"true\"\n",
+    )
+    .unwrap();
+    ok(&git(&repo, &t.home(), &["add", ".axle/specs"], &[]));
+    ok(&git(&repo, &t.home(), &["commit", "-qm", "add spec"], &[]));
+    install(&t, &repo).unwrap();
+    bare_remote(&t, &repo);
+    common::bridge_config(&t.home(), &server);
+    let envs = [("AXL_TOKEN", token.as_str()), ("AXL_HOST", "creed")];
+    let pushed = push_spec_async(&t, &format!("HEAD:refs/heads/{branch}"), &envs).await;
+    ok(&pushed);
+    let head = git_head(&repo, &t.home());
+    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if state
+            .store
+            .latest_check(task, &head)
+            .await
+            .unwrap()
+            .is_some()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < until,
+            "detached axl check did not record"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(t.home().join(".axl/logs/check.log").is_file());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

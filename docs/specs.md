@@ -89,8 +89,11 @@ output, only the exit code, so it works for any language.
 ## Completion
 
 `axl check` posts the results of the branch's own spec file to the server with the commit it
-ran on (`POST /v1/checks`), and the server keeps them in the task's `checked` event. For a
-head, each approved spec has one status, from the newest result recorded for that head:
+ran on (`POST /v1/checks`). A local Axle session records on its held task as before. Without
+a session, the enrolled machine token records on the task linked to an open PR for the
+repository and branch, or on the task whose `axl-xxxxxxxx` short id is in that branch name.
+The event records the machine host and token label. For a head, each approved spec has one
+status, from the newest result recorded for that head:
 
 | Status | Means |
 |---|---|
@@ -106,6 +109,8 @@ head, each approved spec has one status, from the newest result recorded for tha
 [auto-complete](delivery.md#auto-complete)'s clean-PR branch, at the top PR's head. A merge
 is the owner's decision and completes the task whatever its specs show. A task without
 approved specs is not affected, and neither is one whose plan was approved before specs.
+The task page and board name the first spec still holding auto-complete at the current PR
+head and tell the owner to run `axl check` on the branch.
 
 The result is the agent's own report. The CI job below runs the same commands where nobody
 can skip them; until a repository has it, treat a status as the agent's claim.

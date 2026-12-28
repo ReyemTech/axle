@@ -6,8 +6,8 @@ a yes/no question a model reviewer answers about it ([Questions](#questions)), a
 that fails blocks until it is fixed or the agent gives a reason. The rules file is
 versioned and reviewed like the code it guards.
 
-After a run, `axl check` posts the result to the Axle server for the session that runs it
-(see [Recording](#recording)); the project's `guardrails.enforce` decides whether
+After a run, `axl check` posts the result to the Axle server for the session, or with the
+enrolled machine token when no session is available (see [Recording](#recording)); the project's `guardrails.enforce` decides whether
 `task_complete` needs a passing result.
 
 Task blocking is a separate state from a guardrail rule blocking `task_complete`. Block only
@@ -152,13 +152,17 @@ that **"yes" means the rule is broken**.
 ## Recording
 
 After it prints the result, `axl check` sends it to the Axle server
-([`POST /v1/checks`](http-api.md#post-v1checks)) for the agent session that runs it, found
-like the git guard finds it (the session file of the nearest ancestor process). The server
-records it as a `checked` event on each task that session holds on the checked-out branch,
-and posts each reason as a thread note. One line on stderr says what happened:
+([`POST /v1/checks`](http-api.md#post-v1checks)). It uses the nearest ancestor's Axle session
+when available. Without one, it resolves the repository's server and project and reads the
+machine token from `~/.axl/config.toml` and its token file. The server records the check on
+live tasks in that project whose open PR head branch matches or whose `axl-xxxxxxxx` short id
+is in the branch name. It stores the host and token label with the `checked` event and posts
+each rule override reason as a thread note. Only checks of the current PR head satisfy the
+spec gate; a later head is read separately. One line on stderr says what happened:
 
 - `axl check: recorded on axl-1a2b3c4d`;
-- `axl check: not recorded: this session holds no task on this branch`;
+- `axl check: recorded on axl-1a2b3c4d` for a linked PR or task id;
+- `axl check: not recorded: no matching open PR or task id`;
 - `axl check: not recorded (<why>)`: no session found, no token, a detached `HEAD`, or the
   server unreachable, refusing or slow (3 seconds). Recording never changes the exit code.
 
@@ -166,6 +170,10 @@ The result also carries the branch's own [acceptance spec](specs.md#completion) 
 repository with spec files and no rules file still records a result, with an empty rule
 list: with no rules nothing blocks, so it passes `guardrails.enforce`. A rules file that
 does not load is never recorded as "no rules".
+
+The installed pre-push guard starts `axl check` detached when the pushed branch names a task
+spec file and local `HEAD` equals the pushed SHA. Its output appends to `~/.axl/logs/check.log`;
+a newer push replaces the prior run. Set `AXL_NO_AUTO_CHECK=1` to skip this automatic run.
 
 The project setting `guardrails.enforce` ([configuration](configuration.md)) then decides
 what `task_complete` does when the task's pushed head has no passing or overridden result:

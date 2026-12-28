@@ -543,6 +543,8 @@ pub struct CardView {
     pub blocked_line: Option<String>,
     /// A blocked task waits on the human.
     pub blocked_on_you: bool,
+    /// The first approved spec holding auto-complete at the current PR head.
+    pub specs_wait: Option<String>,
     /// The viewer chose compact cards: one line of state, title, holder, lease and the
     /// attention chips.
     pub compact: bool,
@@ -1181,6 +1183,21 @@ async fn card(labels: &mut Labels<'_>, ctx: CardCtx, task: &Task) -> StoreResult
         None => None,
     };
     let (aspect, label) = state_mark(task);
+    let specs_wait = if task.status == TaskStatus::Claimed
+        && crate::service::settings::effective_or_defaults(labels.store, Some(task.project_id))
+            .await
+            .auto_complete()
+    {
+        match labels.store.task_pr(task.id).await? {
+            Some(pr) if pr.state == crate::domain::PrState::Open => match pr.head_sha {
+                Some(head) => super::checks::specs_wait(labels.store, task.id, &head).await?,
+                None => None,
+            },
+            _ => None,
+        }
+    } else {
+        None
+    };
     Ok(CardView {
         id: task.id.to_string(),
         // A request's words are another agent's: shown defused, on one line, and cut.
@@ -1206,6 +1223,7 @@ async fn card(labels: &mut Labels<'_>, ctx: CardCtx, task: &Task) -> StoreResult
             .block
             .as_ref()
             .is_some_and(|b| b.waiting_on == Some(crate::domain::WaitingOn::Human)),
+        specs_wait,
         compact: false,
         urgent: false,
         plan_only: task.plan_only,
