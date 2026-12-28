@@ -155,7 +155,7 @@ project's jobs, **None** by default.
 <a id="event-triggers"></a>**Event triggers turn events into plan-first tasks.** `work.triggers`
 (per project, also from [config files](#settings-from-config-files)) maps a rule name (lowercase letters,
 digits, `-` and `_`) to `{"on", "title", "body", "key", "where", "contains", "pick",
-"priority", "job"}`, at most 20 rules:
+"priority", "job", "min_severity"}`, at most 20 rules:
 
 ```json
 {"bugs": {"on": "webhook", "title": "Bug report", "body": "Triage the reported bug.",
@@ -166,8 +166,10 @@ digits, `-` and `_`) to `{"on", "title", "body", "key", "where", "contains", "pi
 
 `on: webhook` rules match events POSTed to the project's signed
 [task hook](delivery.md#task-hook); `ci_failed` rules watch the project repository's
-default branch ([red default branch](delivery.md#red-default-branch)); `security_alert` is
-accepted but does nothing yet. `title` is required for a webhook rule; `body` is optional. `key`, `where`,
+default branch ([red default branch](delivery.md#red-default-branch)); `security_alert` rules
+watch Dependabot and code scanning alerts. Their optional `min_severity` is `low`, `medium`,
+`high` or `critical` (default `low`). `title` is required for a webhook rule; `body` is
+optional. `key`, `where`,
 `contains` and `pick` take JSON pointers ([RFC 6901](https://www.rfc-editor.org/rfc/rfc6901),
 `/issue/id`), and only webhook rules have them: `where` maps a pointer to the JSON value the
 event must hold there (`7` is not `"7"`), `contains` to a substring the value there must
@@ -184,7 +186,8 @@ a post on that task (framed the same way), not a new task; once it is done or ca
 next event opens a new one. Without a `key`, the event's delivery id is the key, so each
 event is a task of its own. A project's triggers create at most 10 tasks an hour.
 
-A `ci_failed` rule takes only `title`, `body`, `priority` and `job`:
+A `ci_failed` rule takes only `title`, `body`, `priority` and `job`. A `security_alert` rule
+also accepts `min_severity`:
 
 ```json
 {"main-red": {"on": "ci_failed", "title": "main is red", "body": "Fix the build first."}}

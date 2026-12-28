@@ -5,7 +5,9 @@ use std::sync::Arc;
 use axle::clock::TestClock;
 use axle::delivery::github::client::{GhError, GithubClient};
 use axle::delivery::github::credentials::{PurposeTokens, SecretToken, TokenPurpose};
-use axle::delivery::github::permissions::{APP_EVENTS, APP_PERMISSIONS, READ_TOKEN_PERMISSIONS};
+use axle::delivery::github::permissions::{
+    APP_EVENTS, APP_PERMISSIONS, READ_PERMISSIONS, READ_TOKEN_PERMISSIONS,
+};
 use axle::delivery::github::task_sources::GithubTaskSource;
 use axle::delivery::links::RepoRef;
 use axle::domain::{Priority, ProjectId};
@@ -493,6 +495,14 @@ async fn projects_v2_missing_end_cursor_fails_closed() {
 fn task_source_permissions_and_events_are_subscribed() {
     assert!(APP_PERMISSIONS.contains(&("organization_projects", "read")));
     assert!(APP_PERMISSIONS.contains(&("issues", "write")));
+    for permission in [
+        ("vulnerability_alerts", "read"),
+        ("security_events", "read"),
+    ] {
+        assert!(APP_PERMISSIONS.contains(&permission));
+        assert!(READ_PERMISSIONS.contains(&permission));
+        assert!(READ_TOKEN_PERMISSIONS.contains(&permission));
+    }
     assert!(READ_TOKEN_PERMISSIONS.contains(&("issues", "read")));
     assert!(READ_TOKEN_PERMISSIONS.contains(&("organization_projects", "read")));
     assert!(APP_EVENTS.contains(&"issues"));

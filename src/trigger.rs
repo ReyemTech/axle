@@ -3,8 +3,7 @@
 //! `contains`, `key` and `pick` are JSON pointers (RFC 6901, `/issue/id`) read with
 //! [`serde_json::Value::pointer`]. There is no template language: the owner's title and body
 //! are used as written, and event text only ever appears framed as untrusted data.
-//! `ci_failed` rules run in `delivery::github::event_rules`; `security_alert` rules are
-//! accepted and stored but do nothing yet.
+//! `ci_failed` and `security_alert` rules run in `delivery::github::event_rules`.
 
 use serde_json::Value;
 
@@ -30,6 +29,8 @@ pub struct Rule {
     pub pick: Vec<String>,
     pub priority: Priority,
     pub job: Option<String>,
+    /// Minimum GitHub alert severity for `security_alert` rules (`low` by default).
+    pub min_severity: Option<String>,
 }
 
 /// The value at `pointer` as text: a string as it is, anything else (but null) as JSON.
@@ -81,6 +82,7 @@ mod tests {
             pick: vec![],
             priority: Priority::Normal,
             job: None,
+            min_severity: None,
         }
     }
 

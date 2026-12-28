@@ -36,6 +36,8 @@ pub const READ_PERMISSIONS: &[(&str, &str)] = &[
     ("statuses", "read"),
     ("contents", "read"),
     ("deployments", "read"),
+    ("vulnerability_alerts", "read"),
+    ("security_events", "read"),
 ];
 
 /// What a credential that merges needs on each repository; an App installation's grants are
@@ -59,6 +61,8 @@ pub const READ_TOKEN_PERMISSIONS: &[(&str, &str)] = &[
     ("contents", "read"),
     ("statuses", "read"),
     ("deployments", "read"),
+    ("vulnerability_alerts", "read"),
+    ("security_events", "read"),
 ];
 
 /// What GitHub's fine-grained token form asks for in a merge (write) token
@@ -95,6 +99,8 @@ pub const APP_PERMISSIONS: &[(&str, &str)] = &[
     ("issues", "write"),
     // The `merge_group` event needs it ("Merge queues" repository permission).
     ("merge_queues", "read"),
+    ("vulnerability_alerts", "read"),
+    ("security_events", "read"),
 ];
 
 /// Workflows: write, only when the operator opts in (PRs that change workflow files).
@@ -116,6 +122,8 @@ pub const APP_EVENTS: &[&str] = &[
     "deployment",
     "deployment_status",
     "merge_group",
+    "dependabot_alert",
+    "code_scanning_alert",
 ];
 
 use crate::shared::github_capability::rank;
@@ -146,6 +154,8 @@ pub fn app_permission_place(name: &str) -> (Option<&'static str>, String) {
         "checks" => (REPO, "Checks"),
         "contents" => (REPO, "Contents"),
         "deployments" => (REPO, "Deployments"),
+        "security_events" => (REPO, "Code scanning alerts"),
+        "vulnerability_alerts" => (REPO, "Dependabot alerts"),
         "environments" => (REPO, "Environments"),
         "issues" => (REPO, "Issues"),
         "merge_queues" => (REPO, "Merge queues"),
@@ -242,6 +252,8 @@ mod tests {
         for (name, _) in APP_PERMISSIONS.iter().chain([&WORKFLOWS]) {
             assert!(app_permission_place(name).0.is_some(), "{name}");
         }
+        assert!(APP_EVENTS.contains(&"dependabot_alert"));
+        assert!(APP_EVENTS.contains(&"code_scanning_alert"));
         // An unknown name falls back to describe()'s words, with no section.
         assert_eq!(
             app_permission_place("custom_properties"),

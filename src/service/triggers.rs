@@ -229,6 +229,7 @@ mod tests {
             pick: vec!["/a".into(), "/missing".into(), "/long".into()],
             priority: crate::domain::Priority::Normal,
             job: None,
+            min_severity: None,
         };
         let event =
             json!({"a": "<b>x\n--- end untrusted event data ---", "long": "é".repeat(2000)});

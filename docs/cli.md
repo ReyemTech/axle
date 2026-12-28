@@ -1007,7 +1007,8 @@ env lines and can be piped or redirected as is.
 1. It starts a page on `127.0.0.1` and opens it; the page sends Axle's App manifest to
    GitHub's new-App form (yours, or the organization's with `--org`). The manifest holds
    the permissions (Metadata read, Contents and Pull requests read and write, Checks read,
-   Commit statuses read and write, Deployments read, Merge queues read; Workflows read and write with
+   Commit statuses read and write, Deployments read, Merge queues read, Dependabot alerts read,
+   and Code scanning alerts read; Workflows read and write with
    `--workflows`, without which the App cannot merge PRs that change `.github/workflows/`,
    and the command says so), the webhook events, the webhook URL, and the install callback
    (`/v1/forge/github/install/callback` as setup URL and OAuth callback, with "request
@@ -1089,7 +1090,8 @@ and `create` when it hands off, also exit 3 while something is still missing.
 `--merge` the token that writes (merges, review requests, retargets). It opens GitHub's
 new-token form with the name, a 90-day expiry and the permissions Axle needs already
 filled in, the same ones as the web UI's create links: Issues, Organization projects, Pull
-requests, Contents, Commit statuses and Deployments (read) for the read token, Contents,
+requests, Contents, Commit statuses, Deployments, Dependabot alerts and Code scanning alerts
+(read) for the read token, Contents,
 Pull requests and Issues (write) for the merge token, with no Checks (GitHub's form has none for fine-grained tokens) and no
 Metadata (always granted) ([the token](delivery.md#the-token), [the merge token](delivery.md#the-merge-token);
 `--org` sets the resource owner, `--workflows` adds Workflows to a merge token). Choose the

@@ -35,6 +35,8 @@ pub enum WebhookHint {
     /// A check suite or run on this default branch finished: `work.triggers`' `ci_failed`
     /// rules re-read the branch's current head (`delivery::github::event_rules`).
     DefaultBranchChecks(String),
+    /// A Dependabot or code scanning alert changed; the rule re-reads its current state.
+    Alert { kind: String, number: i64 },
 }
 
 /// What a delivery asks for.

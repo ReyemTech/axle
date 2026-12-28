@@ -490,6 +490,26 @@ pub fn parse(event: &str, bytes: &[u8], host: &str) -> Result<WebhookDelivery, W
         });
     }
     let hints: Vec<WebhookHint> = match event {
+        "dependabot_alert" | "code_scanning_alert" => {
+            #[derive(Deserialize)]
+            struct AlertEvent {
+                alert: AlertRow,
+            }
+            #[derive(Deserialize)]
+            struct AlertRow {
+                number: i64,
+            }
+            let number = body::<AlertEvent>(bytes)?.alert.number;
+            let kind = if event == "dependabot_alert" {
+                "dependabot"
+            } else {
+                "code_scanning"
+            };
+            vec![WebhookHint::Alert {
+                kind: kind.into(),
+                number,
+            }]
+        }
         "pull_request" => {
             let e: PrEvent = body(bytes)?;
             let n = e
@@ -930,6 +950,34 @@ mod tests {
             assert_eq!(
                 hints("check_suite", suite),
                 vec![WebhookHint::Head("def".into())]
+            );
+        }
+    }
+
+    #[test]
+    fn security_alert_events_hint_the_alert_kind_and_number() {
+        for (event, kind) in [
+            ("dependabot_alert", "dependabot"),
+            ("code_scanning_alert", "code_scanning"),
+        ] {
+            let delivery = p(
+                event,
+                json!({"action": "created", "alert": {"number": 17}, "repository": repo()}),
+            )
+            .unwrap();
+            assert_eq!(
+                delivery.kind,
+                WebhookKind::Hints {
+                    repo: ForgeRepo {
+                        forge: ForgeKind::Github,
+                        host: HOST.into(),
+                        path: "acme/web".into(),
+                    },
+                    hints: vec![WebhookHint::Alert {
+                        kind: kind.into(),
+                        number: 17,
+                    }],
+                }
             );
         }
     }
