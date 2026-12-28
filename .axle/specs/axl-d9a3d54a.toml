@@ -1,0 +1,13 @@
+# .axle/specs/axl-d9a3d54a.toml: Keep the UI top-bar snapshot warm between pages
+
+[[spec]]
+name = "warm-pages-within-lowered-budgets"
+run = "cargo test --test store query_count::store_calls_per_route"
+
+[[spec]]
+name = "warm-page-shows-write-at-once"
+run = "cargo test --test ui transport::a_warm_full_page_shows_a_write_at_once"
+
+[[spec]]
+name = "page-after-post-recomputes"
+run = "cargo test --test ui transport::the_page_after_a_post_recomputes_the_counts"

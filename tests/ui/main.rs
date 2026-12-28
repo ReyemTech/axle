@@ -150,6 +150,8 @@ async fn app_on(
     configure(&mut config);
     let state = AppState::new(store, clock.clone(), config).with_timing(axle::http::Timing {
         pulse_min_gap: PULSE_GAP,
+        // Cold unless a test opts in: most write between full pages without an event.
+        pulse_warm_for: Duration::ZERO,
         ..Default::default()
     });
     App {

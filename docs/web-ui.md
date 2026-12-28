@@ -65,7 +65,11 @@ Every page, Engine and Metrics included, shares one bar. From left to right:
 - **Search or jump** (`⌘K` on a Mac, `Ctrl K` elsewhere): see [Search or jump](#search-or-jump).
 - The **Filter this page** box, and the live counts: sessions **live**, tasks **blocked**, and
   items that **need you**. The last links to the [Needs you page](#the-needs-you-page). The
-  counts are for every project, whatever the scope.
+  counts are for every project, whatever the scope. The server computes them once for every
+  open tab and keeps them current for 5 minutes after the last page you opened, so moving
+  between pages does not recount them. A change shows on the next page at once; the first
+  full page after one of your own actions always recounts. Counts that follow only the
+  clock (a session going quiet, a snooze running out) catch up within 30 seconds.
 - **Wake-ups: on** (or **Wake-ups: paused**): the wake-up kill switch. The button names the
   current state and opens a confirm that says what pausing or resuming does. While paused, no
   agent is woken and work that would have been routed waits in the queue (each attempt is
