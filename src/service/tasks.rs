@@ -2868,13 +2868,14 @@ impl TaskService {
         let updating = current.status == TaskStatus::Blocked;
         let ask = input.ask.map(|s| s.trim().to_string());
         let options = input.options;
-        if let Some(question) = &ask {
-            if question.is_empty() || question.chars().count() > 500 {
-                return Err(TaskError::InvalidField {
-                    field: "ask",
-                    reason: "a nonblank question of at most 500 characters is required",
-                });
-            }
+        if ask
+            .as_ref()
+            .is_some_and(|question| question.is_empty() || question.chars().count() > 500)
+        {
+            return Err(TaskError::InvalidField {
+                field: "ask",
+                reason: "a nonblank question of at most 500 characters is required",
+            });
         }
         if options.is_some() && ask.is_none() {
             return Err(TaskError::InvalidField {

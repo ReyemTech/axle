@@ -1,6 +1,7 @@
 //! Blocked tasks: why, what unblocks them, and blocked-on-you cards.
 
 use super::*;
+use axle::clock::Clock;
 
 #[tokio::test]
 async fn blocked_panel_says_why_and_what_unblocks_it() {
