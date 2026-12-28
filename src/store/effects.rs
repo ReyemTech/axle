@@ -66,7 +66,8 @@ pub struct StuckEffectsQuery {
 /// while the `plan_auto` job `effect` is still leased by `lease_token` (a Stop, or another
 /// worker that recovered the job, wins otherwise), the task's declared paths are exactly
 /// `declared` and its open mail to the owner is exactly `open_mail` (both what the gates
-/// read), no settings change was recorded after `settings_read_at`, and `transition`
+/// read), no settings change or config-file snapshot was recorded after
+/// `settings_read_at`, and `transition`
 /// applies (it carries the version, plan and owner guards). The job
 /// is completed, and `wake` (the builder's wake) is queued as a pending wake, in the same
 /// transaction.

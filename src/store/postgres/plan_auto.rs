@@ -151,7 +151,11 @@ impl PostgresStore {
         // shortcut: a settings write racing this statement is not locked out; the window is
         // the few statements to commit, and the next decision reads the settings again.
         let settings_changed: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM setting_events WHERE at > $1)")
+            // Config files reach the settings as appended snapshots, not setting events.
+            sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM setting_events WHERE at > $1)
+                     OR EXISTS(SELECT 1 FROM config_snapshots WHERE created_at > $1)",
+            )
                 .bind(a.settings_read_at)
                 .fetch_one(&mut *tx)
                 .await?;

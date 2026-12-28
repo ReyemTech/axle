@@ -1889,3 +1889,51 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(
+    plan_auto_races_config_file_change_mid_decision,
+    |store: Arc<dyn Store>| async move {
+        use crate::common::pausing_store::PausingStore;
+        let paused = PausingStore::new(store);
+        let env = Env::new(paused.clone());
+        env.auto("5m").await;
+        let lead = env.session("mac").await;
+        let task = env.small(&lead, &["docs/cli.md"]).await;
+        let (_, plan, _) = env.submit(&lead, &task, PLAN, Some(REASON)).await;
+        env.clock.advance(Duration::minutes(5));
+        // The decision has read the gates; an owner-approved config file lands before it commits.
+        let mut hold = paused.pause_at("approve_plan_auto");
+        let svc = env.svc.clone();
+        let tick = tokio::spawn(async move { svc.tick_plan_auto().await });
+        hold.reached().await;
+        env.clock.advance(Duration::seconds(1));
+        env.store
+            .put_config_snapshot(&axle::store::ConfigSnapshotWrite {
+                id: uuid::Uuid::now_v7(),
+                project_id: None,
+                source_id: None,
+                commit_sha: "abc123".into(),
+                path: ".axle/settings.toml".into(),
+                blob_sha: None,
+                parsed_json: Some(serde_json::json!({})),
+                errors: serde_json::json!([]),
+                state: "applied".into(),
+                created_at: env.clock.now(),
+            })
+            .await
+            .unwrap();
+        hold.resume();
+        assert_eq!(
+            tick.await.unwrap().unwrap(),
+            0,
+            "the stale policy never approves"
+        );
+        let t = env.task(&task).await;
+        assert_eq!(
+            (t.status, t.plan_state),
+            (TaskStatus::Planning, PlanState::Submitted)
+        );
+        assert_eq!(env.approvals(&task).await, 0);
+        assert_ne!(env.job(&plan).await.unwrap().state, "done");
+    }
+);

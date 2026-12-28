@@ -145,7 +145,9 @@ impl SqliteStore {
             .collect();
         mail.sort();
         let settings_changed: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM setting_events WHERE scope_id = ?1 AND at > ?2)",
+            // Config files reach the settings as appended snapshots, not setting events.
+            "SELECT EXISTS(SELECT 1 FROM setting_events WHERE scope_id = ?1 AND at > ?2)
+                 OR EXISTS(SELECT 1 FROM config_snapshots WHERE scope_id = ?1 AND created_at > ?2)",
         )
         .bind(in_scope)
         .bind(ts::enc(a.settings_read_at))
