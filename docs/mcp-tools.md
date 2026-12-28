@@ -865,13 +865,17 @@ A task with its children, progress, related tasks, history and thread.
 
 `not_routed` is `null` unless the task is waiting for someone and Axle woke and reserved no
 session for it in this routing episode. It is then
-`{ "at", "summary", "reasons", "held", "hints" }`. `summary` is the one-line note (for example
-"Not routed: no live session in github.com/acme/iac (2 live sessions on MacMini are
-registered under local/macmini/iac)"). `reasons` counts the sessions passed over by reason
-(`other_project`, `no_wake_channel`, `filtered`, `creator_session`, `creator_agent`,
-`subscription_held`, `capped`, `gave_up`, `turn_unknown`, `stale`). `held` is `paused`,
-`quiet` or `null`. `hints` lists at most 3 `{ host, project, sessions }` entries for live
-sessions registered under a `local/…` project on a host the task's projects use. See
+`{ "at", "summary", "reasons", "held", "hints", "sessions" }`. `summary` is the one-line note
+(for example "Not routed: no live session in github.com/acme/iac (2 live sessions on MacMini
+are registered under local/macmini/iac)", or with up to 6 live sessions named, "Not routed:
+1 live session in github.com/acme/a: Claude (MacMini) is at its build cap (3/3)"). `reasons`
+counts the sessions passed over by reason (`other_project`, `no_wake_channel`, `filtered`,
+`creator_session`, `creator_agent`, `subscription_held`, `busy`, `capped`, `gave_up`,
+`live_claims`, `turn_unknown`, `stale`). `held` is `paused`, `quiet` or `null`. `hints`
+lists at most 3 `{ host, project, sessions }` entries for live sessions registered under a
+`local/…` project on a host the task's projects use. `sessions` names at most 6 live
+sessions in the task's projects as `{ host, harness, reason, detail }` (`detail` is
+`"held/cap"` for `live_claims`, else `null`). See
 [Troubleshooting](troubleshooting.md#a-task-is-queued-but-nobody-is-woken).
 
 | Parameter | Type | Notes |

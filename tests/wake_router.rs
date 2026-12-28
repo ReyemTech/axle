@@ -2505,8 +2505,142 @@ async fn route_waits_when_every_session_is_held() {
         .and_then(|e| e.note.clone())
         .expect("a not_routed note");
     assert!(
-        note.contains("2 are held by the subscription limit"),
+        note.contains(
+            "Claude (a) is held by the subscription limit, Claude (b) is held by the \
+             subscription limit"
+        ),
         "{note}"
+    );
+}
+
+/// The task's `not_routed` events, oldest first.
+async fn not_routed(env: &Env, task: TaskId) -> Vec<TaskEvent> {
+    env.store
+        .task_events(task)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == TaskEventKind::NotRouted)
+        .collect()
+}
+
+/// `s` claims three tasks, reaching the default build cap of 3, and is idle.
+async fn claim_capped(env: &Env, s: &Resolved) {
+    for title in ["held 1", "held 2", "held 3"] {
+        let held = env.task(title).await;
+        env.claim(s, held.id).await;
+    }
+    env.idle(s).await;
+}
+
+/// The `(host, harness, reason)` of each session a `not_routed` event names.
+fn named(e: &TaskEvent) -> Vec<(String, String, String)> {
+    e.payload.as_ref().unwrap()["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            (
+                s["host"].as_str().unwrap().to_string(),
+                s["harness"].as_str().unwrap().to_string(),
+                s["reason"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// An idle session at its build cap is passed over as `live_claims`, not `busy`, and the
+/// `not_routed` event names it at once.
+#[tokio::test]
+async fn not_routed_names_a_claim_capped_session() {
+    let env = Env::new().await;
+    let s = env.session("MacMini").await;
+    claim_capped(&env, &s).await;
+    let task = env.task("another").await;
+    let out = env
+        .wake
+        .route(&task, WakeTrigger::Queue, None)
+        .await
+        .unwrap();
+    assert_eq!(out, RouteOutcome::Queued);
+    let events = not_routed(&env, task.id).await;
+    assert_eq!(events.len(), 1);
+    let p = events[0].payload.as_ref().unwrap();
+    assert_eq!(p["reasons"], serde_json::json!({ "live_claims": 1 }), "{p}");
+    assert_eq!(
+        named(&events[0]),
+        [("MacMini".into(), "claude-code".into(), "live_claims".into())]
+    );
+    assert_eq!(p["sessions"][0]["detail"], "3/3");
+    let note = events[0].note.as_deref().unwrap();
+    assert!(
+        note.ends_with(": Claude (MacMini) is at its build cap (3/3)"),
+        "{note}"
+    );
+}
+
+/// A busy session usually takes a queued task when its turn ends, so the first `not_routed`
+/// waits a minute; then it names the busy and the claim-capped session.
+#[tokio::test]
+async fn not_routed_is_recorded_after_a_minute_with_a_busy_session() {
+    let env = Env::new().await;
+    let a = env.session("a").await;
+    let b = env.session("b").await;
+    env.busy(&a).await;
+    claim_capped(&env, &b).await;
+    let task = env.task("queued").await;
+    let route = || env.wake.route(&task, WakeTrigger::Queue, None);
+    assert_eq!(route().await.unwrap(), RouteOutcome::Queued);
+    assert!(not_routed(&env, task.id).await.is_empty());
+
+    env.advance(Duration::seconds(60));
+    env.busy(&a).await;
+    env.idle(&b).await;
+    assert_eq!(route().await.unwrap(), RouteOutcome::Queued);
+    let events = not_routed(&env, task.id).await;
+    assert_eq!(events.len(), 1);
+    let mut names = named(&events[0]);
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            ("a".into(), "claude-code".into(), "busy".into()),
+            ("b".into(), "claude-code".into(), "live_claims".into()),
+        ]
+    );
+}
+
+/// Re-routing with the same reasons records nothing new; a changed reason set does, once
+/// the last event is five minutes old.
+#[tokio::test]
+async fn not_routed_is_recorded_once_per_reason_set() {
+    let env = Env::new().await;
+    let s = env.session("s").await;
+    claim_capped(&env, &s).await;
+    let task = env.task("queued").await;
+    for _ in 0..40 {
+        env.wake
+            .route(&task, WakeTrigger::Queue, None)
+            .await
+            .unwrap();
+        env.advance(Duration::seconds(15));
+        env.idle(&s).await;
+    }
+    assert_eq!(not_routed(&env, task.id).await.len(), 1);
+
+    for _ in 0..20 {
+        env.busy(&s).await;
+        env.wake
+            .route(&task, WakeTrigger::Queue, None)
+            .await
+            .unwrap();
+        env.advance(Duration::seconds(15));
+    }
+    let events = not_routed(&env, task.id).await;
+    assert_eq!(events.len(), 2);
+    assert_eq!(
+        events[1].payload.as_ref().unwrap()["reasons"],
+        serde_json::json!({ "busy": 1 })
     );
 }
 

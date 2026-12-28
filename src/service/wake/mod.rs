@@ -14,7 +14,7 @@ mod orphans;
 mod pending;
 
 pub use new_task::Announced;
-pub use not_routed::{Exclusion, current_not_routed};
+pub use not_routed::{Exclusion, add_unrouted, current_not_routed};
 pub use pending::PendingMail;
 
 use std::collections::HashMap;
@@ -4397,7 +4397,7 @@ impl WakeService {
     /// How many live `claimed` leases `session` holds other than on `task`'s parent or the
     /// parent's parent: what `reserve_session` counts against a new job's `claim_cap`. A plan
     /// being drafted (`planning`) does not count.
-    async fn live_claims_held(
+    pub(super) async fn live_claims_held(
         &self,
         agent: &crate::domain::Agent,
         session: SessionId,

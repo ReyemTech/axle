@@ -596,10 +596,15 @@ work goes back to that session, and so does a task it parked that the human then
 release after that excludes the releaser again.
 
 **When nobody is woken.** A routable task that woke and reserved nobody (no session woken
-now, none given a pending wake) records a `not_routed` event once per routing episode. Its
-note gives the reasons in one line, for example "Not routed: no live session in
-github.com/acme/iac (2 live sessions on MacMini are registered under local/macmini/iac)".
-The task page and `task_get` show it while the task waits. See
+now, none given a pending wake) records a `not_routed` event. Its note gives the reasons in
+one line and, for up to 6 live sessions, names each one, for example "Not routed: no live
+session in github.com/acme/iac (2 live sessions on MacMini are registered under
+local/macmini/iac)" or "Not routed: 2 live sessions in github.com/acme/axle: Claude
+(MacMini) is at its build cap (3/3), Codex (creed) is busy". While a session is busy the
+first one waits until the task has been queued a minute (that session usually takes it when
+its turn ends). After that a new one is recorded only when the set of reasons changes, and
+at most once every 5 minutes. The task page, `task_get`, `/v1/autonomy` and the project's
+autonomy panel show it while the task waits. See
 [Troubleshooting](troubleshooting.md#a-task-is-queued-but-nobody-is-woken).
 
 **Wakes the owner caused are skipped.** An agent is not woken by its own action echoed back:
@@ -747,8 +752,9 @@ need a plan are offered like any other).
 **Re-offered until claimed.** An offered task nobody claims is offered again on the nudge
 backoff: 5, 15 and 30 minutes after the offers before it, then every 60 minutes, for as long
 as it stays open. A claim stops the offers; a release or reopen starts the count again. The
-project's autonomy panel lists such tasks under "Offered, not claimed yet" with the time of
-the next offer. A task blocked by another (`blocked_by`) is not offered until its blocker
+project's autonomy panel lists such tasks under "Waiting for an agent" with the time of
+the next offer, together with queued tasks that were not routed (with their `not_routed`
+note). A task blocked by another (`blocked_by`) is not offered until its blocker
 finishes.
 
 **Pick order.** Pick up, chain and Wake now hand out work in one order, and the routed

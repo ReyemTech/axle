@@ -863,7 +863,7 @@ async fn config_validate(
 
 /// What autonomy does and why not, per project (`?project=<key>` for one): the mode, its
 /// state, holds in words, account limit readings, the API budget, the tasks it is nudging
-/// and those it stopped offering. Read-only.
+/// and those waiting for an agent (offered and unclaimed, or not routed). Read-only.
 pub(crate) async fn autonomy_get(
     State(state): State<AppState>,
     Query(q): Query<SettingsQuery>,
@@ -886,9 +886,12 @@ pub(crate) async fn autonomy_get(
     let now = state.clock.now();
     let mut out = Vec::with_capacity(projects.len());
     for p in projects {
-        let s = state
+        let mut s = state
             .autonomy
             .status(p.id)
+            .await
+            .map_err(ApiError::internal)?;
+        crate::service::wake::add_unrouted(&*state.store, p.id, &mut s.not_offered, now)
             .await
             .map_err(ApiError::internal)?;
         out.push(autonomy_json(&p, &s, now));

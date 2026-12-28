@@ -418,6 +418,10 @@ What [autonomy](concepts.md#autonomy) does in every project, or in `?project=<ke
 - `api_budget` is today's API-billed spend against `work.autonomy_daily_budget`, in
   micro-dollars; `api_budget_all` is the owner-wide one when
   `work.autonomy_daily_budget_all` is set.
+- `not_offered` lists the tasks waiting for an agent: open tasks pick up offered that nobody
+  claimed (with when they are offered again), then sanctioned queued tasks with a current
+  `not_routed` event, whose `why` is its note (for example "Not routed: 1 live session in
+  github.com/acme/a: Claude (mac) is at its build cap (3/3)").
 
 ### `GET /install.sh`
 
