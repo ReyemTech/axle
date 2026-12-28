@@ -39,6 +39,7 @@ pub const SECTIONS: &[Section] = &[
             "install",
             "login",
             "status",
+            "doctor",
             "upgrade",
             "uninstall",
             "logout",

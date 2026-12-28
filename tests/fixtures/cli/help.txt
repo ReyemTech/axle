@@ -6,6 +6,7 @@ Get started:
   install    Set up this machine: connect to a server (or run one locally), then configure every detected harness (Claude Code, Codex, OpenCode)
   login      Connect this machine to an Axle server: with a one-time code, or by approving in the browser
   status     Show whether this machine is connected: server, token, local service, each harness
+  doctor     Check this machine can do agent work: git, harness CLIs and their sign-in, gh, free disk, the current repository's tools, the server and token, and harness CLI versions (exits 1 when a check fails; warnings do not)
   upgrade    Upgrade axl the way it was installed (Homebrew, the shell installer, cargo); asks before running anything
   uninstall  Undo `axl install`: remove what it added to each harness (optionally also the local service and this machine's token)
   logout     Forget this machine's token (optionally revoking it on the server)

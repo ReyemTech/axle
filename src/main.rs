@@ -257,6 +257,10 @@ enum Command {
     },
     /// Show whether this machine is connected: server, token, local service, each harness
     Status,
+    /// Check this machine can do agent work: git, harness CLIs and their sign-in, gh, free
+    /// disk, the current repository's tools, the server and token, and harness CLI versions
+    /// (exits 1 when a check fails; warnings do not)
+    Doctor,
     /// Upgrade axl the way it was installed (Homebrew, the shell installer, cargo); asks
     /// before running anything
     Upgrade {
@@ -1135,6 +1139,7 @@ async fn run() -> ExitCode {
             .await;
         }
         Command::Status => return status().await,
+        Command::Doctor => return doctor(false).await,
         Command::Upgrade { yes, no_install } => return upgrade(yes, no_install).await,
         Command::Logout { revoke } => logout(revoke).await,
         Command::Service { command } => service(command),
@@ -2054,7 +2059,14 @@ fn uninstall_git_guard() -> ExitCode {
 
 async fn install(args: axle::cli::InstallArgs) -> ExitCode {
     let kind = axle::cli::flow::process_flow_kind(args.yes);
-    install_with_flow(args, kind).await
+    let dry_run = args.dry_run;
+    let code = install_with_flow(args, kind).await;
+    if !dry_run {
+        // Print only: a failed check never fails the install.
+        println!();
+        let _ = doctor(true).await;
+    }
+    code
 }
 
 /// `axl install` in the flow `kind` (`axl move` passes its own when it repoints).
@@ -2190,6 +2202,43 @@ async fn move_data(args: axle::cli::move_cmd::MoveArgs) -> ExitCode {
                 "Moved"
             });
             ExitCode::SUCCESS
+        }
+    }
+}
+
+/// `axl doctor`; `print_only` (after `axl install`) always exits 0.
+async fn doctor(print_only: bool) -> ExitCode {
+    let run = async {
+        let home = home_dir()?;
+        let service_home = home.clone();
+        let service =
+            move || axle::daemon::platform(&service_home, Box::new(axle::daemon::SystemRunner));
+        let mut stdout = std::io::stdout();
+        let mut env = axle::cli::InstallEnv {
+            home,
+            path_env: std::env::var_os("PATH"),
+            current_exe: std::env::current_exe()?,
+            interactive: false,
+            prompt: &axle::cli::TerminalPrompt,
+            out: &mut stdout,
+            service: &service,
+            login_hooks: axle::cli::LoginHooks::default(),
+            now: time::OffsetDateTime::now_utc(),
+        };
+        let cwd = std::env::current_dir()?;
+        let report = axle::cli::doctor::run(&mut env, &cwd, axle::cli::ui::stdout_color()).await;
+        Ok::<_, Box<dyn std::error::Error>>(report.exit_code())
+    };
+    match run.await {
+        Ok(_) if print_only => ExitCode::SUCCESS,
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("axl: {}", axle::cli::install::redact(&e.to_string()));
+            if print_only {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }

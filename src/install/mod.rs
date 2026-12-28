@@ -139,26 +139,26 @@ impl Harness {
         path_env: Option<&OsStr>,
         dsh_home_env: Option<&str>,
     ) -> bool {
-        let (dir, bin) = match self {
-            Harness::ClaudeCode => (home.join(".claude"), "claude"),
-            Harness::Codex => (home.join(".codex"), "codex"),
-            Harness::Copilot => (copilot::home_dir(home), "copilot"),
-            Harness::Opencode => (home.join(".config").join("opencode"), "opencode"),
-            Harness::Qwen => (home.join(".qwen"), "qwen"),
-            Harness::Goose => (home.join(".config").join("goose"), "goose"),
-            Harness::Deepseek => (deepseek::dsh_home(home, dsh_home_env), "dsh"),
-            Harness::Gemini => (home.join(".gemini"), "gemini"),
-            Harness::Cursor => (home.join(".cursor"), "cursor"),
-            Harness::Grok => (grok::home_dir(home), "grok"),
-            Harness::Kiro => (kiro::home_dir(home), "kiro-cli"),
-            Harness::Devin => (devin::home_dir(home), "devin"),
-            Harness::Openclaw => (openclaw::home_dir(home), "openclaw"),
+        let dir = match self {
+            Harness::ClaudeCode => home.join(".claude"),
+            Harness::Codex => home.join(".codex"),
+            Harness::Copilot => copilot::home_dir(home),
+            Harness::Opencode => home.join(".config").join("opencode"),
+            Harness::Qwen => home.join(".qwen"),
+            Harness::Goose => home.join(".config").join("goose"),
+            Harness::Deepseek => deepseek::dsh_home(home, dsh_home_env),
+            Harness::Gemini => home.join(".gemini"),
+            Harness::Cursor => home.join(".cursor"),
+            Harness::Grok => grok::home_dir(home),
+            Harness::Kiro => kiro::home_dir(home),
+            Harness::Devin => devin::home_dir(home),
+            Harness::Openclaw => openclaw::home_dir(home),
             // Agent Canvas (`agent-canvas`), the CLI (`openhands`) or the persistence folder.
             Harness::Openhands => {
                 if on_path(path_env, "agent-canvas") {
                     return true;
                 }
-                (openhands::home_dir(home), "openhands")
+                openhands::home_dir(home)
             }
             // `~/.gemini` alone is Gemini CLI's: Antigravity's own app data
             // (`~/.gemini/antigravity*`), its global config files, the App, or `agy`.
@@ -166,11 +166,33 @@ impl Harness {
                 if antigravity::present_in(home) || antigravity_app_installed(home) {
                     return true;
                 }
-                (antigravity::app_data_dir(home), "agy")
+                antigravity::app_data_dir(home)
             }
-            Harness::Hermes => (hermes::home_dir(home), "hermes"),
+            Harness::Hermes => hermes::home_dir(home),
         };
-        dir.is_dir() || on_path(path_env, bin)
+        dir.is_dir() || on_path(path_env, self.bin())
+    }
+
+    /// The harness's command-line program, as `detect` looks for it on the PATH.
+    pub fn bin(self) -> &'static str {
+        match self {
+            Harness::ClaudeCode => "claude",
+            Harness::Codex => "codex",
+            Harness::Copilot => "copilot",
+            Harness::Opencode => "opencode",
+            Harness::Qwen => "qwen",
+            Harness::Goose => "goose",
+            Harness::Deepseek => "dsh",
+            Harness::Gemini => "gemini",
+            Harness::Cursor => "cursor",
+            Harness::Grok => "grok",
+            Harness::Kiro => "kiro-cli",
+            Harness::Devin => "devin",
+            Harness::Openclaw => "openclaw",
+            Harness::Openhands => "openhands",
+            Harness::Antigravity => "agy",
+            Harness::Hermes => "hermes",
+        }
     }
 }
 

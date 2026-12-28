@@ -90,7 +90,9 @@ axl status
 ```
 
 It lists the server, the token, the local service and each harness, with a `fix:` line under
-anything that needs attention. The [CLI reference](cli.md) covers every flag, including
+anything that needs attention. `axl doctor` (also printed at the end of `axl install`) checks
+the rest of what agent work needs: git, each harness CLI and its sign-in, `gh`, free disk and
+the current repository's tools. The [CLI reference](cli.md) covers every flag, including
 `axl uninstall`. The web UI needs no sign-in on loopback; see
 [UI sign-in](configuration.md#ui-sign-in) before you expose it anywhere else.
 

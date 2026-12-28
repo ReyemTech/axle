@@ -20,6 +20,7 @@ formula carry man pages: `man axl` for the overview in the same sections, `man a
 | [`axl logout`](#axl-logout) | Forget this machine's token |
 | [`axl uninstall`](#axl-uninstall) | Undo `axl install` |
 | [`axl status`](#axl-status) | Show what is connected and what is not |
+| [`axl doctor`](#axl-doctor) | Check this machine can do agent work |
 | [`axl upgrade`](#axl-upgrade) | Upgrade `axl` the way it was installed |
 | [`axl wake explain`](#axl-wake-explain) | Read retained wake decisions and reasons |
 | [`axl service`](#axl-service) | Run the server in the background on this machine |
@@ -129,7 +130,8 @@ axl install --refresh [--dry-run]
 ```
 
 Sets up this machine in one step: gets a token (logging in first when there is none), then
-adds the bridge, hooks and a short instructions block to each harness it finds.
+adds the bridge, hooks and a short instructions block to each harness it finds. At the end
+it prints the [`axl doctor`](#axl-doctor) checks; they never fail the install.
 
 | Flag | Meaning |
 |---|---|
@@ -487,6 +489,29 @@ server, a stopped service gets `fix: axl service start`.
 The `version` line compares this `axl` with the server's. A server newer than this `axl` gets
 the fix `axl upgrade`; this `axl` below the server's minimum client version says so, also with
 `axl upgrade`.
+
+## `axl doctor`
+
+```sh
+axl doctor
+```
+
+Checks that this machine can do agent work, one `pass`, `warn` or `fail` line per check, with
+a `fix:` line under anything that needs attention:
+
+| Check | Passes when | Otherwise |
+|---|---|---|
+| `git` | `git` is on the PATH | fail |
+| each harness Axle configured or found | its CLI is on the PATH; for Claude Code `claude auth status --json` and for Codex `codex login status` exit 0 | fail with `claude auth login` / `codex login`; a Claude Code or Codex without its CLI on the PATH warns, another harness without one passes (it may run as an app) |
+| `<harness> version` | the harness CLI is at least the minimum its configured model needs (Claude Code's `model` in `~/.claude/settings.json`, Codex's in `~/.codex/config.toml`) | warn |
+| `gh` | `gh auth status` exits 0 | fail; warn when `gh` is missing |
+| `disk` | 10 GiB or more free where `CARGO_TARGET_DIR` points, else in the current folder | warn under 10 GiB, fail under 2 GiB |
+| repository tools | the tools the current repository's root needs are on the PATH: `Cargo.toml` → `cargo`, `go.mod` → `go`, `uv.lock` → `uv`, `package.json` → `node` plus `pnpm`, `yarn`, `bun` (from the lock file) or `npm` | fail |
+| `server …` | the Connection rows of [`axl status`](#axl-status): the server answers, the token is valid, and this `axl` matches the server | as `axl status` reports them |
+
+It exits 1 when any check fails and 0 otherwise; warnings do not fail it. The minimum CLI
+version per model is a small table in `src/cli/doctor.rs` (`MODEL_MIN_VERSIONS`); today it
+holds the oldest Claude Code and Codex the wake channels support, for every model.
 
 ## `axl codex`
 

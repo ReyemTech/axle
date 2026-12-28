@@ -17,6 +17,8 @@ mod cli;
 mod cli_config;
 #[path = "../cli_db.rs"]
 mod cli_db;
+#[path = "../cli_doctor.rs"]
+mod cli_doctor;
 #[path = "../cli_github.rs"]
 mod cli_github;
 #[path = "../cli_handoff_status.rs"]

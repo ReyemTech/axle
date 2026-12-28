@@ -38,6 +38,9 @@ Connect this machine to an Axle server: with a one\-time code, or by approving i
 \fBaxl\-status\fR(1)
 Show whether this machine is connected: server, token, local service, each harness
 .TP
+\fBaxl\-doctor\fR(1)
+Check this machine can do agent work: git, harness CLIs and their sign\-in, gh, free disk, the current repository's tools, the server and token, and harness CLI versions (exits 1 when a check fails; warnings do not)
+.TP
 \fBaxl\-upgrade\fR(1)
 Upgrade axl the way it was installed (Homebrew, the shell installer, cargo); asks before running anything
 .TP
