@@ -287,7 +287,7 @@ jobs:
             target/debug/axl-thin
           retention-days: 1
 
-  # `shards` is [1,2,3,4] off pull requests and for a full run; a smaller affected subset
+  # `shards` is [1,2,3,4,5,6,7,8] off pull requests and for a full run; a smaller affected subset
   # gets [1,2], and one that fits a single shard runs in `test-inline` instead.
   test:
     needs: [changes, build-tests]
@@ -310,8 +310,11 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+          --tmpfs /var/lib/postgresql/data
     env:
       AXL_TEST_PG_URL: postgres://postgres:x@localhost:5432/postgres
+      # Test databases, SQLite files and fake binaries live in RAM (/dev/shm is not noexec).
+      TMPDIR: /dev/shm
     steps:
       # Tests read fixtures and the chart from the source tree.
       - uses: actions/checkout@v4
@@ -373,8 +376,11 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+          --tmpfs /var/lib/postgresql/data
     env:
       AXL_TEST_PG_URL: postgres://postgres:x@localhost:5432/postgres
+      # Test databases, SQLite files and fake binaries live in RAM (/dev/shm is not noexec).
+      TMPDIR: /dev/shm
       # The same profile as build-tests, so this job restores the cache nightly saves.
       CARGO_PROFILE_DEV_DEBUG: "false"
       CARGO_PROFILE_DEV_STRIP: debuginfo

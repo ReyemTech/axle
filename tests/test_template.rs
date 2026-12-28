@@ -1,0 +1,154 @@
+//! The test stores' template databases (`common::sqlite_store`, `common::pg_store`): copies
+//! of one migrated database, isolated from each other, rebuilt when a migration changes.
+
+use std::sync::Arc;
+
+use axle::store::Store;
+use sqlx::Row;
+use time::macros::datetime;
+
+use crate::common;
+
+/// The default scope id of the SQLite database at `file`.
+async fn sqlite_scope(file: &common::TempDb) -> String {
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", file.path().display()))
+        .await
+        .unwrap();
+    let id: String = sqlx::query_scalar("SELECT id FROM scopes WHERE name = 'default'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    id
+}
+
+async fn project_keys(store: &Arc<dyn Store>) -> Vec<String> {
+    let mut keys: Vec<String> = store
+        .list_projects()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| p.key)
+        .collect();
+    keys.sort();
+    keys
+}
+
+/// Writes a project into `a` only and checks `b` does not see it.
+async fn assert_isolated(a: &Arc<dyn Store>, b: &Arc<dyn Store>) {
+    let before = project_keys(b).await;
+    a.upsert_project(
+        "github.com/acme/only-a",
+        "only-a",
+        datetime!(2026-12-28 9:00 UTC),
+    )
+    .await
+    .unwrap();
+    assert!(
+        project_keys(a)
+            .await
+            .contains(&"github.com/acme/only-a".to_owned())
+    );
+    assert_eq!(project_keys(b).await, before, "b sees a's write");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqlite_stores_come_from_the_template_and_are_isolated() {
+    let (a, file_a) = common::sqlite_store().await;
+    let (b, file_b) = common::sqlite_store().await;
+    assert!(common::sqlite_template().await.exists());
+    // Copies of one template share its default scope.
+    assert_eq!(sqlite_scope(&file_a).await, sqlite_scope(&file_b).await);
+    assert_isolated(&a, &b).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn template_copy_has_no_pending_migration() {
+    let (_store, file) = common::sqlite_store().await;
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", file.path().display()))
+        .await
+        .unwrap();
+    let applied: Vec<(i64, Vec<u8>)> = sqlx::query(
+        "SELECT version, checksum FROM _sqlx_migrations WHERE success ORDER BY version",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|r| (r.get(0), r.get(1)))
+    .collect();
+    pool.close().await;
+    let want: Vec<(i64, Vec<u8>)> = axle::store::migrate::SQLITE
+        .iter()
+        .filter(|m| !m.migration_type.is_down_migration())
+        .map(|m| (m.version, m.checksum.to_vec()))
+        .collect();
+    assert_eq!(applied, want);
+}
+
+#[test]
+fn hash_changes_with_migration_sql() {
+    let migrator = &*axle::store::migrate::SQLITE;
+    let hash = common::template_hash(migrator);
+    assert_eq!(hash, common::template_hash(migrator), "stable");
+    // A patched migration: same version and checksum, other SQL.
+    let last = migrator.migrations.last().unwrap().version;
+    let patch = [axle::store::migrate::Patch {
+        version: last,
+        sql: "SELECT 1;",
+    }];
+    let patched = axle::store::migrate::patched(migrator, &patch);
+    assert_ne!(common::template_hash(&patched), hash);
+    assert_ne!(
+        common::template_hash(&axle::store::migrate::POSTGRES),
+        hash,
+        "each backend has its own"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fresh_store_runs_real_migrations() {
+    let (_template_store, copy) = common::sqlite_store().await;
+    let (a, fresh) = common::sqlite_store_fresh().await;
+    let (b, _other) = common::sqlite_store_fresh().await;
+    // The migrations ran here: their scope migration chose a default scope of its own.
+    assert_ne!(sqlite_scope(&fresh).await, sqlite_scope(&copy).await);
+    assert_isolated(&a, &b).await;
+}
+
+#[cfg(feature = "pg-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_stores_come_from_the_template_and_are_isolated() {
+    let (a, schema_a) = common::pg_store().await;
+    let (b, schema_b) = common::pg_store().await;
+    let scope = |schema: &common::pg::TestSchema| {
+        let options = schema.options();
+        async move {
+            let pool = sqlx::PgPool::connect_with(options).await.unwrap();
+            let id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM scopes WHERE name = 'default'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            pool.close().await;
+            id
+        }
+    };
+    let (scope_a, scope_b) = (scope(&schema_a).await, scope(&schema_b).await);
+    let from_template = common::pg::pg_template_available().await;
+    let outcome = common::catch_body(async move {
+        if from_template {
+            assert_eq!(
+                scope_a, scope_b,
+                "copies of one template share its default scope"
+            );
+        } else {
+            // A role without CREATEDB: each store ran the migrations in a schema of its own.
+            assert_ne!(scope_a, scope_b, "the fallback migrates each store itself");
+        }
+        assert_isolated(&a, &b).await;
+    })
+    .await;
+    schema_a.drop().await;
+    schema_b.drop().await;
+    common::resume(outcome);
+}

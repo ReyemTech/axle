@@ -2,12 +2,14 @@
 //!
 //! `store_matrix!(name, |store: Arc<dyn Store>| async move { ... })` expands to a module
 //! `name` with one `#[tokio::test]` per backend:
-//! - `name::sqlite` — a fresh SQLite file in the temp dir (WAL, pooled connections, so
-//!   concurrent tests race for real), always run; the files are removed even on panic;
+//! - `name::sqlite` — a fresh SQLite file in the temp dir, copied from the migrated
+//!   template (`sqlite_store`; WAL, pooled connections, so concurrent tests race for real),
+//!   always run; the files are removed even on panic;
 //! - `name::postgres` — only with `--features pg-tests`; uses `AXL_TEST_PG_URL` and a
-//!   freshly created schema per test, dropped afterwards even when the body panics, so
-//!   tests run in parallel. The schema is migrated by the admin (superuser) role and the
-//!   store connects as `axl_test_app`, a role subject to row-level security.
+//!   database per test created from the migrated template database (`pg::pg_store`),
+//!   dropped afterwards even when the body panics, so tests run in parallel. The template
+//!   is migrated by the admin (superuser) role and the store connects as `axl_test_app`, a
+//!   role subject to row-level security.
 //!
 //! `pg_scope_matrix!(name, |a: Arc<dyn Store>, b: Arc<dyn Store>| async move { ... })` is one
 //! Postgres-only test with two scopes of one fresh schema: `a` the default scope, `b` a
@@ -544,18 +546,96 @@ impl TempDb {
 
 impl Drop for TempDb {
     fn drop(&mut self) {
-        for suffix in ["", "-wal", "-shm"] {
+        for suffix in ["", "-wal", "-shm", ".migrate.lock"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", self.0.display()));
         }
     }
 }
 
+/// A fresh SQLite store: a copy of the migrated template file (see `sqlite_template`), so
+/// every store of one test binary shares the template's default scope id. `connect` still
+/// checks the copy's applied migrations. A test that models another server, or needs the
+/// migrations to run, takes `sqlite_store_fresh`.
 pub async fn sqlite_store() -> (Arc<dyn Store>, TempDb) {
+    let file = sqlite_file();
+    std::fs::copy(sqlite_template().await, file.path()).expect("copy the sqlite template");
+    let store = SqliteStore::connect(&format!("sqlite://{}", file.path().display()))
+        .await
+        .expect("open temp-file sqlite store");
+    (Arc::new(store), file)
+}
+
+/// A fresh SQLite store that runs every migration itself, with a default scope id of its
+/// own.
+pub async fn sqlite_store_fresh() -> (Arc<dyn Store>, TempDb) {
     let file = sqlite_file();
     let store = SqliteStore::connect(&format!("sqlite://{}", file.path().display()))
         .await
         .expect("open temp-file sqlite store");
     (Arc::new(store), file)
+}
+
+/// A short hash of `migrator`'s migrations: each version, checksum and SQL. A patched
+/// migration (`store::migrate::patched`) keeps its checksum but changes its SQL, so the SQL
+/// counts too.
+pub fn template_hash(migrator: &sqlx::migrate::Migrator) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for m in migrator.iter() {
+        let sql = m.sql.as_str();
+        hash.update(m.version.to_le_bytes());
+        hash.update((m.checksum.len() as u64).to_le_bytes());
+        hash.update(&*m.checksum);
+        hash.update((sql.len() as u64).to_le_bytes());
+        hash.update(sql.as_bytes());
+    }
+    hash.finalize()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The path of the migrated SQLite template for the current migrations,
+/// `<temp>/axle-test-template-<hash>.db`, built unless it exists: a scratch file migrated by
+/// `SqliteStore::connect`, written out with `VACUUM INTO` and linked into place, so
+/// concurrent test processes never see a partial file.
+// shortcut: templates of older migration sets stay in the temp dir; delete them by hand.
+pub async fn sqlite_template() -> PathBuf {
+    let hash = template_hash(&axle::store::migrate::SQLITE);
+    let dir = std::env::temp_dir();
+    let path = dir.join(format!("axle-test-template-{hash}.db"));
+    if path.exists() {
+        return path;
+    }
+    let scratch = sqlite_file();
+    let url = format!("sqlite://{}", scratch.path().display());
+    drop(
+        SqliteStore::connect(&url)
+            .await
+            .expect("migrate the sqlite template"),
+    );
+    let tmp = dir.join(format!(
+        "axle-test-template-{hash}.{}.tmp",
+        uuid::Uuid::now_v7().simple()
+    ));
+    let mut conn = <sqlx::SqliteConnection as sqlx::Connection>::connect(&url)
+        .await
+        .expect("open the sqlite template scratch file");
+    sqlx::query("VACUUM INTO ?1")
+        .bind(tmp.to_string_lossy().into_owned())
+        .execute(&mut conn)
+        .await
+        .expect("write the sqlite template");
+    let _ = sqlx::Connection::close(conn).await;
+    // A hard link never replaces: the first process to finish wins, and every copy (this
+    // process's too) comes from its file, so all stores share one default scope id.
+    match std::fs::hard_link(&tmp, &path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => panic!("move the sqlite template into place: {e}"),
+    }
+    let _ = std::fs::remove_file(&tmp);
+    path
 }
 
 /// A path for a fresh SQLite database in the temp dir, removed on drop.
@@ -571,7 +651,8 @@ pub fn sqlite_backend(file: &TempDb) -> axle::config::Backend {
 #[cfg(feature = "pg-tests")]
 #[allow(unused_imports)]
 pub use pg::{
-    APP_ROLE, ensure_role, pg_bare_schema, pg_store, pg_two_scopes, pg_two_scopes_storage,
+    APP_ROLE, ensure_role, pg_bare_schema, pg_store, pg_store_fresh, pg_two_scopes,
+    pg_two_scopes_storage,
 };
 
 #[cfg(feature = "pg-tests")]
@@ -607,10 +688,14 @@ pub mod pg {
     }
 
     /// A per-test Postgres schema; `drop` removes it (the macro calls it whether or not the
-    /// test body panicked).
+    /// test body panicked). With `database` set, the schema is the template's
+    /// (`TEMPLATE_SCHEMA`) in a database of this test's own, and `drop` drops that database.
     pub struct TestSchema {
         admin: PgConnectOptions,
+        /// The URL of the database the schema is in.
+        url: String,
         name: String,
+        database: Option<String>,
     }
 
     impl TestSchema {
@@ -658,11 +743,12 @@ pub mod pg {
         }
 
         /// Connect options on this test's schema. Their `application_name` is the schema's
-        /// name, so `drop` finds and ends what the test left connected.
+        /// name (the database's, in a database of its own), so `drop` finds and ends what
+        /// the test left connected.
         pub fn options(&self) -> PgConnectOptions {
             self.admin
                 .clone()
-                .application_name(&self.name)
+                .application_name(self.label())
                 .options([("search_path", self.name.as_str())])
         }
 
@@ -670,8 +756,12 @@ pub mod pg {
         pub fn options_as(&self, role: &str) -> PgConnectOptions {
             self.admin
                 .clone()
-                .application_name(&self.name)
+                .application_name(self.label())
                 .options([("search_path", self.name.as_str()), ("role", role)])
+        }
+
+        fn label(&self) -> &str {
+            self.database.as_deref().unwrap_or(&self.name)
         }
 
         /// A pool of the admin role on this test's schema, with no scope set.
@@ -685,7 +775,7 @@ pub mod pg {
 
         /// `AXL_TEST_PG_URL` on this test's schema, plus `-c` options.
         pub fn url_with(&self, extra: &str) -> String {
-            let url = pg_url();
+            let url = &self.url;
             let sep = if url.contains('?') { '&' } else { '?' };
             format!("{url}{sep}options=-c%20search_path%3D{}{extra}", self.name)
         }
@@ -717,6 +807,24 @@ pub mod pg {
         /// `DROP_DEADLINE`. Only this schema's name selects backends, so another test's
         /// connections are never touched.
         pub async fn drop(self) {
+            if let Some(database) = &self.database {
+                let mut conn = PgConnection::connect(&base_pg_url())
+                    .await
+                    .expect("connect to AXL_TEST_PG_URL");
+                let sql = format!("DROP DATABASE IF EXISTS \"{database}\" WITH (FORCE)");
+                let dropping = sqlx::query(AssertSqlSafe(sql)).execute(&mut conn);
+                // DROP DATABASE waits for a checkpoint: seconds on a slow disk. Its connections
+                // are ended at once, and the server finishes the drop after this client hangs
+                // up, so the test stops waiting after a second.
+                match tokio::time::timeout(Duration::from_secs(1), dropping).await {
+                    Ok(done) => {
+                        done.unwrap_or_else(|e| panic!("drop test database {database}: {e}"));
+                        let _ = conn.close().await;
+                    }
+                    Err(_) => drop(conn),
+                }
+                return;
+            }
             let deadline = Instant::now() + DROP_DEADLINE;
             let mut backoff = Duration::from_millis(50);
             for attempt in 1.. {
@@ -866,12 +974,173 @@ pub mod pg {
             .await
             .expect("create test schema");
         pool.close().await;
-        TestSchema { admin, name }
+        TestSchema {
+            admin,
+            url,
+            name,
+            database: None,
+        }
+    }
+
+    /// The schema the template database is migrated in, and so every database made from it.
+    pub const TEMPLATE_SCHEMA: &str = "axl_test";
+
+    /// The template database for the current migrations (`axl_tmpl_<hash>`), or `None` when
+    /// the role may not create databases. Built once per server and migrations hash.
+    static PG_TEMPLATE: tokio::sync::OnceCell<Option<String>> = tokio::sync::OnceCell::const_new();
+
+    /// `AXL_TEST_PG_URL` on database `name`.
+    fn url_of(name: &str) -> String {
+        let mut url = url::Url::parse(&base_pg_url()).expect("parse AXL_TEST_PG_URL");
+        url.set_path(&format!("/{name}"));
+        url.into()
+    }
+
+    /// Builds the template database unless it is ready, under an advisory lock so concurrent
+    /// test processes build it once: created, migrated in `TEMPLATE_SCHEMA` by the admin role
+    /// with `APP_ROLE`'s grants (as `pg_store_fresh` does), then marked a template that takes
+    /// no connections. Only a marked database counts as ready; an unmarked one is a build a
+    /// killed process left, dropped and built again.
+    // shortcut: templates of older migration sets stay on the server; drop them by hand.
+    async fn pg_template() -> Option<String> {
+        let mut conn = PgConnection::connect(&base_pg_url())
+            .await
+            .expect("connect to AXL_TEST_PG_URL");
+        let may_create: bool = sqlx::query_scalar(
+            "SELECT rolcreatedb OR rolsuper FROM pg_roles WHERE rolname = current_user",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .expect("read the role's CREATEDB");
+        if !may_create {
+            let _ = conn.close().await;
+            return None;
+        }
+        let name = format!(
+            "axl_tmpl_{}",
+            crate::common::template_hash(&axle::store::migrate::POSTGRES)
+        );
+        let ready = "SELECT datistemplate FROM pg_database WHERE datname = $1";
+        let state: Option<bool> = sqlx::query_scalar(ready)
+            .bind(&name)
+            .fetch_optional(&mut conn)
+            .await
+            .expect("look up the template database");
+        if state == Some(true) {
+            let _ = conn.close().await;
+            return Some(name);
+        }
+        sqlx::query("SELECT pg_advisory_lock(hashtext($1))")
+            .bind(&name)
+            .execute(&mut conn)
+            .await
+            .expect("lock the template build");
+        let state: Option<bool> = sqlx::query_scalar(ready)
+            .bind(&name)
+            .fetch_optional(&mut conn)
+            .await
+            .expect("look up the template database");
+        if state != Some(true) {
+            let run = |sql: String| sqlx::query(AssertSqlSafe(sql));
+            run(format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"))
+                .execute(&mut conn)
+                .await
+                .expect("drop a half-built template");
+            run(format!("CREATE DATABASE \"{name}\""))
+                .execute(&mut conn)
+                .await
+                .expect("create the template database");
+            let admin = PgConnectOptions::from_str(&url_of(&name))
+                .expect("parse the template URL")
+                .options([("search_path", TEMPLATE_SCHEMA)]);
+            let admin_pool = PgPoolOptions::new()
+                .max_connections(1)
+                .connect_with(admin.clone())
+                .await
+                .expect("connect to the template database");
+            run(format!("CREATE SCHEMA {TEMPLATE_SCHEMA}"))
+                .execute(&admin_pool)
+                .await
+                .expect("create the template schema");
+            ensure_role(&admin_pool, APP_ROLE).await;
+            let runtime = PgPoolOptions::new()
+                .max_connections(1)
+                .connect_with(admin.options([("role", APP_ROLE)]))
+                .await
+                .expect("connect to the template as the test app role");
+            let store = PostgresStore::from_pools(&admin_pool, runtime.clone())
+                .await
+                .expect("migrate the template database");
+            drop(store);
+            runtime.close().await;
+            admin_pool.close().await;
+            run(format!(
+                "ALTER DATABASE \"{name}\" WITH ALLOW_CONNECTIONS false IS_TEMPLATE true"
+            ))
+            .execute(&mut conn)
+            .await
+            .expect("mark the template database");
+            sqlx::query(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1",
+            )
+            .bind(&name)
+            .execute(&mut conn)
+            .await
+            .expect("end connections to the template");
+        }
+        let _ = conn.close().await;
+        Some(name)
+    }
+
+    /// A fresh, migrated store as `APP_ROLE` in a database of its own, copied from the
+    /// template database (`pg_template`), so every store of the server shares the template's
+    /// default scope id. A role without `CREATEDB` gets `pg_store_fresh` instead. A test that
+    /// models another server, needs the migrations to run, or drives schema teardown, takes
+    /// `pg_store_fresh`.
+    /// Whether `pg_store` copies the template database (false: the role may not create
+    /// databases, and `pg_store` falls back to `pg_store_fresh`).
+    pub async fn pg_template_available() -> bool {
+        PG_TEMPLATE.get_or_init(pg_template).await.is_some()
+    }
+
+    pub async fn pg_store() -> (Arc<dyn Store>, TestSchema) {
+        let Some(template) = PG_TEMPLATE.get_or_init(pg_template).await.clone() else {
+            return pg_store_fresh().await;
+        };
+        let database = format!("axl_test_{}", uuid::Uuid::now_v7().simple());
+        let mut conn = PgConnection::connect(&base_pg_url())
+            .await
+            .expect("connect to AXL_TEST_PG_URL");
+        sqlx::query(AssertSqlSafe(format!(
+            "CREATE DATABASE \"{database}\" TEMPLATE \"{template}\""
+        )))
+        .execute(&mut conn)
+        .await
+        .expect("create the test database from the template");
+        let _ = conn.close().await;
+        let url = url_of(&database);
+        let schema = TestSchema {
+            admin: PgConnectOptions::from_str(&url).expect("parse the test database URL"),
+            url,
+            name: TEMPLATE_SCHEMA.to_owned(),
+            database: Some(database),
+        };
+        let admin = schema.admin_pool().await;
+        let runtime = PgPoolOptions::new()
+            .max_connections(8)
+            .connect_with(schema.options_as(APP_ROLE))
+            .await
+            .expect("connect as the test app role");
+        let store = PostgresStore::from_pools(&admin, runtime)
+            .await
+            .expect("check the test database's migrations");
+        admin.close().await;
+        (Arc::new(store), schema)
     }
 
     /// A fresh, migrated schema whose store runs as `APP_ROLE`: migrated by the admin role,
     /// which grants `APP_ROLE` what the server's runtime role gets.
-    pub async fn pg_store() -> (Arc<dyn Store>, TestSchema) {
+    pub async fn pg_store_fresh() -> (Arc<dyn Store>, TestSchema) {
         let schema = pg_bare_schema().await;
         let admin = schema.admin_pool().await;
         ensure_role(&admin, APP_ROLE).await;

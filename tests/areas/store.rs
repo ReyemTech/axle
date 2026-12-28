@@ -67,3 +67,5 @@ mod store_ui_sessions;
 mod store_usage;
 #[path = "../store_wake.rs"]
 mod store_wake;
+#[path = "../test_template.rs"]
+mod test_template;

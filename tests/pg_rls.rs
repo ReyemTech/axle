@@ -9,7 +9,7 @@ use axle::config::{Backend, PgUrls};
 use axle::store::{
     DEFAULT_SCOPE_NAME, Isolation, ScopeKeyKind, StoreError, open_storage, open_store,
 };
-use common::{APP_ROLE, ensure_role, pg_bare_schema, pg_store};
+use common::{APP_ROLE, ensure_role, pg_bare_schema, pg_store_fresh};
 use sqlx::{AssertSqlSafe, PgPool, Postgres, Transaction};
 use time::macros::datetime;
 
@@ -68,7 +68,7 @@ async fn pool_as(schema: &common::pg::TestSchema, role: &str) -> PgPool {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rls_unset_scope_raises() {
-    let (store, schema) = pg_store().await;
+    let (store, schema) = pg_store_fresh().await;
     let app = pool_as(&schema, APP_ROLE).await;
     let outcome = common::catch_body(async move {
         let statements = [
@@ -115,7 +115,7 @@ async fn rls_unset_scope_raises() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rls_with_check_rejects_other_scope() {
-    let (_store, schema) = pg_store().await;
+    let (_store, schema) = pg_store_fresh().await;
     let admin = schema.admin_pool().await;
     let app = pool_as(&schema, APP_ROLE).await;
     let outcome = common::catch_body(async move {
@@ -227,7 +227,7 @@ type CatalogueRow = (
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn catalogue_rls_forced() {
-    let (_store, schema) = pg_store().await;
+    let (_store, schema) = pg_store_fresh().await;
     let admin = schema.admin_pool().await;
     let outcome = common::catch_body(async move {
         let rows: Vec<CatalogueRow> = sqlx::query_as(
@@ -659,7 +659,7 @@ async fn archive_import_never_lowers_sequences() {
         seed_seqs(b.clone()).await;
 
         // An archive of low seqs from a database of its own, imported into the empty A.
-        let (source, _file) = common::sqlite_store().await;
+        let (source, _file) = common::sqlite_store_fresh().await;
         seed_seqs(source.clone()).await;
         let mut sink = VecSink::default();
         source.archive_export(&mut sink).await.unwrap();
@@ -731,7 +731,7 @@ type FkRow = (
 /// `scope_id` on both sides: then a row can only point at a parent of its own scope.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn catalogue_fks_are_composite() {
-    let (_store, schema) = pg_store().await;
+    let (_store, schema) = pg_store_fresh().await;
     let admin = schema.admin_pool().await;
     let outcome = common::catch_body(async move {
         let rows: Vec<FkRow> = sqlx::query_as(
@@ -797,7 +797,7 @@ async fn catalogue_fks_are_composite() {
 /// on `tasks` behind it; once the write ends, the same SQL succeeds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fk_add_times_out_not_blocks() {
-    let (_store, schema) = pg_store().await;
+    let (_store, schema) = pg_store_fresh().await;
     let admin = schema.admin_pool().await;
     let outcome = common::catch_body(async move {
         let swap = include_str!("../migrations/postgres/202612050230_scope_fk_swap.sql");
@@ -845,7 +845,7 @@ async fn fk_add_times_out_not_blocks() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn purge_order_matches_catalogue() {
     use axle::store::{PURGE_ORDER, PURGE_SELF_REFS};
-    let (_store, schema) = pg_store().await;
+    let (_store, schema) = pg_store_fresh().await;
     let admin = schema.admin_pool().await;
     let outcome = common::catch_body(async move {
         let mut scoped: Vec<String> = sqlx::query_scalar(
@@ -907,7 +907,7 @@ async fn purge_order_matches_catalogue() {
 /// table has one whose first column is `scope_id`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_scoped_table_has_scope_index() {
-    let (_store, schema) = pg_store().await;
+    let (_store, schema) = pg_store_fresh().await;
     let admin = schema.admin_pool().await;
     let outcome = common::catch_body(async move {
         let missing: Vec<String> = sqlx::query_scalar(

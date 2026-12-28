@@ -154,7 +154,7 @@ pg_scope_matrix!(
 
         // Another server's archive (numbered from 1) merged into B: the shift clears A's
         // numbers too, not only B's.
-        let (other, _db) = crate::common::sqlite_store().await;
+        let (other, _db) = crate::common::sqlite_store_fresh().await;
         mail_in(&other, &clock, "other", 3).await;
         let plan = ImportPlan {
             outbox_seq: 0,
@@ -201,7 +201,7 @@ pg_scope_matrix!(
         let a_max = seqs(&rows_of(&*a).await).into_iter().max().unwrap();
         let a_rows = export(&*a).await;
         // An archive from another server (its own numbering, from 1), as `axl move` brings.
-        let (other, _db) = crate::common::sqlite_store().await;
+        let (other, _db) = crate::common::sqlite_store_fresh().await;
         let (me, peer) = mail_in(&other, &clock, "other", 3).await;
         let source = rows_of(&*other).await;
         assert!(

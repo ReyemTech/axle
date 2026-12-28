@@ -1,0 +1,25 @@
+# .axle/specs/axl-083822c8.toml: CI speed
+
+[[spec]]
+name = "full-runs-use-eight-shards"
+run = "bash scripts/ci/affected-tests.test.sh"
+
+[[spec]]
+name = "sqlite-stores-from-template-isolated"
+run = "cargo nextest run -E 'binary(=store) & test(/^test_template::sqlite_stores_come_from_the_template_and_are_isolated/)'"
+
+[[spec]]
+name = "template-copy-no-pending-migration"
+run = "cargo nextest run -E 'binary(=store) & test(/^test_template::template_copy_has_no_pending_migration/)'"
+
+[[spec]]
+name = "hash-changes-with-migration-sql"
+run = "cargo nextest run -E 'binary(=store) & test(/^test_template::hash_changes_with_migration_sql/)'"
+
+[[spec]]
+name = "fresh-store-runs-real-migrations"
+run = "cargo nextest run -E 'binary(=store) & test(/^test_template::fresh_store_runs_real_migrations/)'"
+
+[[spec]]
+name = "crates-verifies-before-wait"
+run = "awk '/cargo package --locked/{a=NR} /Wait for the matching dist release/{b=NR} /cargo publish --locked --no-verify/{c=NR} END{exit !(a&&b&&c&&a<b&&b<c)}' .github/workflows/crates.yml"

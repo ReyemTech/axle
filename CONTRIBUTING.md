@@ -201,12 +201,12 @@ rules, so renaming or sharding a job never leaves a required check waiting.
 
 | Event | Lint, build, tests | MSRV, upgrade test | Helm | Docker smoke / full image | cargo-deny | CodeQL / zizmor |
 |---|---|---|---|---|---|---|
-| Pull request | Builds only the affected test binaries plus unit tests, in 1, 2 or 4 shards (one shard runs inline, without an archive); skips Postgres variants unless a Postgres path changed, and the two slow timing tests; PR-scoped Rust cache | No | If the chart changed | Smoke from the `axl` the test build already compiled when code or image paths change; no full image build | If `Cargo.toml`, `Cargo.lock` or `deny.toml` changed | No CodeQL; zizmor for `.github/**` (skips release-plz PRs) |
+| Pull request | Builds only the affected test binaries plus unit tests, in 1, 2 or 8 shards (one shard runs inline, without an archive); skips Postgres variants unless a Postgres path changed, and the two slow timing tests; PR-scoped Rust cache | No | If the chart changed | Smoke from the `axl` the test build already compiled when code or image paths change; no full image build | If `Cargo.toml`, `Cargo.lock` or `deny.toml` changed | No CodeQL; zizmor for `.github/**` (skips release-plz PRs) |
 | Pull request, docs only | Nothing (`ci-ok` passes) | No | No | No | No | No |
 | Pull request labelled `ci:full` | Everything | No | Yes | Smoke from the compiled `axl`; no full image build | Yes | The same path filters apply |
 | Merge queue | Test binaries not already passed by the matching PR CI run when the group has one PR and the trees match; otherwise everything, Postgres and slow timing tests included | Yes | Yes | Full production image build and smoke against that image | No | No merge-queue scan |
 | Push to `main` | Nothing: the queue already tested the merge commit | No | No | No | No | CodeQL and zizmor, filtered to their paths |
-| Nightly CI (on `main`) | Everything, in 4 shards; saves the Rust cache pull requests restore | Yes | Yes | Full production image build and smoke against that image | No | Weekly schedules run unfiltered |
+| Nightly CI (on `main`) | Everything, in 8 shards; saves the Rust cache pull requests restore | Yes | Yes | Full production image build and smoke against that image | No | Weekly schedules run unfiltered |
 
 A newer push to a pull request cancels its older `ci`, `zizmor` and `harness-compat` runs.
 The merge queue and nightly CI skip cargo-deny so a new advisory never blocks
@@ -276,11 +276,14 @@ archive download and extract). The script counts the test definitions (`#[test]`
 | no code change | `[]` | none |
 | under 300 tests | `[1]` | `test (inline)`: builds and runs on one runner, no archive; no Postgres service and no `pg-tests` build unless `pg=true` |
 | under 1000 tests | `[1,2]` | `build-tests` archive, then `test (1/2)`, `test (2/2)` |
-| more, or everything (always off pull requests) | `[1,2,3,4]` | `build-tests` archive, then four shards |
+| more, or everything (always off pull requests) | `[1,2,3,4,5,6,7,8]` | `build-tests` archive, then eight shards |
 
 The archive path compiles the selected area binaries once with `pg-tests` into a nextest archive
 (`build-tests`) and runs it in shards, each with its own Postgres, using the `ci` profile in
-`.config/nextest.toml`. One retry is allowed; a recovered failure remains visible in the
+`.config/nextest.toml`. The Postgres service keeps its data on a tmpfs and the tests run
+with `TMPDIR=/dev/shm`, so test databases and temp files stay in RAM. Test stores are copies
+of one migrated template database per migration set (see AGENTS.md), so a test pays for the
+migrations once per binary run, not once per test. One retry is allowed; a recovered failure remains visible in the
 nextest summary and uploaded JUnit report. Rust build caches are saved in each PR's own cache
 scope, so later pushes to that PR can reuse cached dependency artifacts without writing to
 `main`'s cache. The Docker smoke test uses the `axl` that `build-tests` or `test-inline`

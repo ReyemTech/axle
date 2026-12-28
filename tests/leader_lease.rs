@@ -467,7 +467,7 @@ mod postgres {
 
     #[tokio::test]
     async fn two_replicas_share_the_resolved_schema_lock_and_drain_on_failover() {
-        let (store, schema) = common::pg_store().await;
+        let (store, schema) = common::pg_store_fresh().await;
         let prefix = common::pg_bare_schema().await;
         let admin = schema.admin_pool().await;
         let role = common::APP_ROLE;
