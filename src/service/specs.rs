@@ -232,6 +232,7 @@ pub fn pending(statuses: &[(String, Status)], head: &str) -> Option<String> {
 /// `pending`, with the reported failure explanation when a failed check supplied one.
 pub fn pending_with_reason(
     statuses: &[(String, Status)],
+    file: &str,
     head: &str,
     check: Option<&TaskEvent>,
 ) -> Option<String> {
@@ -242,9 +243,13 @@ pub fn pending_with_reason(
         .and_then(|payload| payload.get("specs"))
         .and_then(serde_json::Value::as_array)
         .and_then(|specs| {
-            specs
-                .iter()
-                .find(|spec| spec.get("name").and_then(serde_json::Value::as_str) == Some(name))
+            specs.iter().find(|spec| {
+                spec.get("name").and_then(serde_json::Value::as_str) == Some(name)
+                    && spec
+                        .get("file")
+                        .and_then(serde_json::Value::as_str)
+                        .is_none_or(|reported_file| reported_file == file)
+            })
         })
         .and_then(|spec| spec.get("reason"))
         .and_then(serde_json::Value::as_str)
@@ -404,6 +409,37 @@ mod tests {
             outcomes(&approved, &file, None)
                 .iter()
                 .all(|(_, s)| *s == Unreported)
+        );
+    }
+
+    #[test]
+    fn failure_reason_must_match_the_current_task_file() {
+        let task = crate::domain::TaskId::new();
+        let check = TaskEvent {
+            id: uuid::Uuid::now_v7(),
+            task_id: task,
+            at: time::OffsetDateTime::UNIX_EPOCH,
+            actor: crate::domain::Actor::Human,
+            kind: TaskEventKind::Checked,
+            note: None,
+            payload: Some(serde_json::json!({
+                "specs": [{
+                    "file": "axl-87654321",
+                    "name": "same-name",
+                    "reason": "belongs to another task"
+                }]
+            })),
+        };
+
+        let pending = pending_with_reason(
+            &[("same-name".into(), Status::Unreported)],
+            "axl-12345678",
+            &"a".repeat(40),
+            Some(&check),
+        );
+        assert_eq!(
+            pending.as_deref(),
+            Some("spec `same-name` is unreported at aaaaaaaaaaaa")
         );
     }
 }

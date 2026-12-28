@@ -1777,7 +1777,12 @@ pub(super) async fn render_task_page_with(
                     .auto_complete()
                 {
                     head.as_deref().and_then(|head| {
-                        crate::service::specs::pending_with_reason(&statuses, head, check.as_ref())
+                        crate::service::specs::pending_with_reason(
+                            &statuses,
+                            &short_id(id),
+                            head,
+                            check.as_ref(),
+                        )
                     })
                 } else {
                     None

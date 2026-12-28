@@ -21,6 +21,7 @@ pub async fn specs_wait(
     let check = store.latest_check(task, head).await?;
     Ok(crate::service::specs::pending_with_reason(
         &statuses,
+        &crate::domain::short_id(task),
         head,
         check.as_ref(),
     ))
