@@ -148,7 +148,14 @@ impl PostgresStore {
             .map(|m| m.id)
             .collect();
         mail.sort();
-        if declared != a.declared || mail != a.open_mail {
+        // shortcut: a settings write racing this statement is not locked out; the window is
+        // the few statements to commit, and the next decision reads the settings again.
+        let settings_changed: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM setting_events WHERE at > $1)")
+                .bind(a.settings_read_at)
+                .fetch_one(&mut *tx)
+                .await?;
+        if settings_changed || declared != a.declared || mail != a.open_mail {
             tx.rollback().await?;
             return Ok(PlanAutoApproved::Changed);
         }

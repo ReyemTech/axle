@@ -461,6 +461,7 @@ impl TaskService {
                 .await?;
             return Ok(false);
         }
+        let settings_read_at = self.clock.now();
         let g = self.plan_auto_gather(&task).await?;
         if g.settings.plan_auto_policy().mode != job.mode {
             self.plan_auto_manual(e, "mode_changed").await?;
@@ -607,6 +608,7 @@ impl TaskService {
             transition: req,
             declared: g.declared.clone(),
             open_mail,
+            settings_read_at,
             wake: (!back).then_some(PendingWake {
                 session: job.session,
                 task: Some(task.id),

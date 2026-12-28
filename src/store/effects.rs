@@ -66,7 +66,8 @@ pub struct StuckEffectsQuery {
 /// while the `plan_auto` job `effect` is still leased by `lease_token` (a Stop, or another
 /// worker that recovered the job, wins otherwise), the task's declared paths are exactly
 /// `declared` and its open mail to the owner is exactly `open_mail` (both what the gates
-/// read), and `transition` applies (it carries the version, plan and owner guards). The job
+/// read), no settings change was recorded after `settings_read_at`, and `transition`
+/// applies (it carries the version, plan and owner guards). The job
 /// is completed, and `wake` (the builder's wake) is queued as a pending wake, in the same
 /// transaction.
 #[derive(Debug, Clone)]
@@ -79,6 +80,9 @@ pub struct PlanAutoApproval {
     /// Sorted.
     pub open_mail: Vec<crate::domain::MessageId>,
     pub wake: Option<crate::store::PendingWake>,
+    /// When the gates read the settings: a settings change recorded after it means the
+    /// policy may have changed, so the approval does not apply (`Changed`).
+    pub settings_read_at: time::OffsetDateTime,
 }
 
 /// What `Store::approve_plan_auto` did.
