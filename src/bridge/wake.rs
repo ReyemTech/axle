@@ -675,8 +675,9 @@ async fn wake_round(
     // its first, for the reconcile it owes): once one reaches the harness, the session reads
     // its whole inbox, so a reconcile has nothing to add.
     let mut mail_wakes: Vec<Option<String>> = Vec::new();
-    // After the listeners stopped for an in-place switch (`reexec`): what was published
-    // since, replayed by the server; what was already taken is skipped below by its id.
+    // After the listeners stopped for an in-place switch (`reexec`), or a stream that ended
+    // moments ago: what was published since, replayed by the server; what was already
+    // taken is skipped below by its id.
     let replay = busy.replay_for(session);
     // The session goes in a header, never the URL.
     let reply =
@@ -761,15 +762,14 @@ async fn wake_round(
                     busy.replayed(session);
                     continue;
                 }
-                // The switch gap is older than the server keeps events: what it held is
-                // gone. Durable state is what is left: the session's mail stays in its
+                // The gap is older than the server keeps events: what it held is gone. Durable state is what is left: the session's mail stays in its
                 // inbox for the next turn (the hooks show it), and its tasks are unchanged.
                 if event == REPLAY_GONE {
                     busy.replayed(session);
                     bridge.problem(
                         "wake stream: the server no longer has the events from before this \
-                         bridge switched in place; wake-ups from that gap are lost, unread \
-                         mail waits in the inbox for the next turn",
+                         stream reconnected or the bridge switched in place; wake-ups from \
+                         that gap are lost, unread mail waits in the inbox for the next turn",
                     );
                     continue;
                 }
@@ -842,11 +842,12 @@ async fn wake_round(
             (Ok(()), false)
         }
     };
-    // Events published while no stream is open are not replayed after a reconnect: the next
-    // stream reconciles from this one's last position. A switch reconciles in the next
-    // process instead.
+    // The next stream reconciles mail from this one's last position, and replays what was
+    // published while no stream was open if it reconnects soon. A switch does both in the
+    // next process instead.
     if !switched {
         busy.reconnected(session, opened_ms);
+        busy.stream_ended(session);
     }
     // Wakes already taken off the stream are still delivered (or reported) by their lanes,
     // which do not hold up the next stream.

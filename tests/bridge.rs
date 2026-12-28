@@ -3504,7 +3504,7 @@ store_matrix!(a_position_past_retention_is_reported_gone, |store: Arc<
 });
 
 /// A fake `/v1/events` whose first stream answers a replay with `ReplayGone`, then idles;
-/// later ones idle. Records what each request asked.
+/// later ones idle. Records each request's `replay_ms` (the switch's window).
 async fn fake_gone_events(asked: Asked) -> String {
     use axum::extract::Query;
     use axum::http::{HeaderMap, StatusCode};
@@ -3519,7 +3519,7 @@ async fn fake_gone_events(asked: Asked) -> String {
                     let n = {
                         let mut a = asked.lock().unwrap();
                         a.push((
-                            q.get("replay_from").or(q.get("replay_ms")).cloned(),
+                            q.get("replay_ms").cloned(),
                             q.get("session").cloned(),
                             headers
                                 .get("x-axl-session")
@@ -3544,7 +3544,8 @@ async fn fake_gone_events(asked: Asked) -> String {
 }
 
 // `ReplayGone` ends the replay for good (the bridge falls back to durable state: the inbox
-// on the next turn) instead of asking for the same lost gap again.
+// on the next turn) instead of asking for the same lost gap again. A reconnect after it
+// replays only from the position the stream reached past it.
 #[tokio::test]
 async fn a_gone_replay_is_not_asked_for_again() {
     let asked: Asked = Arc::default();
@@ -3576,6 +3577,92 @@ async fn a_gone_replay_is_not_asked_for_again() {
     for (i, a) in asked.iter().enumerate().skip(1) {
         assert_eq!(a.0, None, "request {i}: no replay again: {asked:?}");
     }
+}
+
+/// A fake `/v1/events` whose first stream reaches a position and drops. The next stream
+/// that asks for a replay from it gets the gap's wake, `ReplayDone`, and the same wake again
+/// live (a replay overlapping the live stream); every other stream idles.
+async fn fake_gap_events(asked: Asked) -> String {
+    use axum::extract::Query;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::{get, post};
+
+    let app = axum::Router::new()
+        .route(
+            "/v1/events",
+            get(
+                move |headers: HeaderMap,
+                      Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                    let n = {
+                        let mut a = asked.lock().unwrap();
+                        a.push((
+                            q.get("replay_from").cloned(),
+                            q.get("replay_ms").cloned(),
+                            Some(session_of(&headers)),
+                        ));
+                        a.len()
+                    };
+                    let data = serde_json::json!({
+                        "session": session_of(&headers), "task": null, "trigger": "queue",
+                        "text": "in the gap", "id": "wake-gap",
+                    });
+                    let wake = format!("event: WakeRequested\ndata: {data}\n\n");
+                    let body = match (n, q.get("replay_from").map(String::as_str)) {
+                        (1, _) => "event: Cursor\ndata: {\"at\": 1000}\n\n".to_string(),
+                        (2, Some("1000")) => {
+                            format!("{wake}event: ReplayDone\ndata: {{}}\n\n{wake}")
+                        }
+                        _ => ": nothing new\n\n".to_string(),
+                    };
+                    ([("content-type", "text/event-stream")], body)
+                },
+            ),
+        )
+        .route("/v1/wake/result", post(|| async { StatusCode::NO_CONTENT }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app).into_future());
+    url
+}
+
+// A stream that drops with no switch is followed by one that asks the server to replay
+// from its last position: a wake published while no stream was open reaches the harness,
+// once, also when the replay overlaps the live stream.
+#[tokio::test]
+async fn a_reconnect_replays_wakes_published_in_the_gap() {
+    let asked: Asked = Arc::default();
+    let server = fake_gap_events(asked.clone()).await;
+    let mut cfg = wake_config(&server, "tok-1");
+    cfg.heartbeat = Duration::from_millis(20);
+    let session = cfg.session_id;
+    let adapter = recording();
+    let bridge = axle::bridge::Bridge::new(cfg);
+    let looped = tokio::spawn(wake_loop(bridge, adapter.clone(), session));
+    wait_for("the gap's wake", || {
+        !adapter.pokes.lock().unwrap().is_empty()
+    })
+    .await;
+    wait_for("streams after the replay", || {
+        asked.lock().unwrap().len() >= 4
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    looped.abort();
+    assert_eq!(*adapter.pokes.lock().unwrap(), ["in the gap".to_string()]);
+    let asked = asked.lock().unwrap().clone();
+    assert_eq!(
+        asked[0].0, None,
+        "the first stream has nothing to replay: {asked:?}"
+    );
+    assert_eq!(
+        asked[1].0.as_deref(),
+        Some("1000"),
+        "from the position: {asked:?}"
+    );
+    assert!(
+        asked.iter().all(|a| a.1.is_none()),
+        "never a window: {asked:?}"
+    );
 }
 
 /// The session a bridge's `/v1/events` request names (its `X-Axl-Session` header).

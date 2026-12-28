@@ -1703,7 +1703,10 @@ live wake or reset whose `id` was already replayed. A bridge that
 [switched to a new `axl` in place](cli.md#the-bridge-switches-to-a-new-axl-in-place) asks
 from each session's last position (or, with none, for the time its listener was stopped
 plus a minute) and skips the ids it had already taken; a stream that ends before
-`ReplayDone` asks for the replay again.
+`ReplayDone` asks for the replay again. A bridge whose stream simply dropped asks the same
+from the session's last position when it reconnects within 2 minutes of the drop (a wake
+reservation's life; an older wake has been queued again already), so a wake published while
+no stream was open still arrives, once.
 
 Behind a proxy, turn off response buffering and allow long idle connections; see
 [Kubernetes](deploy/kubernetes.md#ingress).

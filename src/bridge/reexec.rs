@@ -792,6 +792,9 @@ struct BusyState {
     /// Sessions whose stream ended: the next one reconciles from its last position, else
     /// from when it opened (the server's clock, from its `Date`; a replay never uses it).
     reconnected: std::collections::HashMap<SessionId, u64>,
+    /// When a session's stream first ended (not for a switch) since its last replay: a
+    /// reconnect soon after replays the gap from the session's last position.
+    dropped: std::collections::HashMap<SessionId, SystemTime>,
     /// Each session's latest reconcile: an older one still retrying gives way to it.
     reconcile_gen: std::collections::HashMap<SessionId, u64>,
     /// The earliest position of a session's reconcile not settled yet (held mail, a failed
@@ -815,6 +818,9 @@ const SEEN_KEEP: Duration = Duration::from_secs(11 * 60);
 /// Added to a window replay (no stream position known), which the server counts back from
 /// when it reads the request: generous, for a slow request and clocks that differ.
 const REPLAY_SLACK: Duration = Duration::from_secs(60);
+/// How soon after a stream ended a reconnect still replays the gap: a wake reservation's
+/// life. An older wake has been queued again for another session already.
+const RECONNECT_REPLAY: Duration = Duration::from_secs(2 * 60);
 
 /// How far back of a stream's last position a reconcile asks about mail (an id made from
 /// that time): wide enough for clocks that differ and a position up to `CURSOR_EVERY` old.
@@ -928,24 +934,48 @@ impl Busy {
         lock(&self.0.state).replay_from
     }
 
-    /// The replay `session`'s next stream asks for after the listeners stopped, until a
-    /// stream that asked for it received the whole replay (its `ReplayDone`, or
-    /// `ReplayGone`; [`Busy::replayed`]): from the session's last stream position when it
-    /// has one, which no request latency moves; otherwise a window back to when the
-    /// listeners stopped, plus a generous `REPLAY_SLACK`.
+    /// The replay `session`'s next stream asks for, until a stream that asked for it
+    /// received the whole replay (its `ReplayDone`, or `ReplayGone`; [`Busy::replayed`]).
+    ///
+    /// After the listeners stopped for a switch: from the session's last stream position
+    /// when it has one, which no request latency moves; otherwise a window back to when the
+    /// listeners stopped, plus a generous `REPLAY_SLACK`. After a plain reconnect within
+    /// `RECONNECT_REPLAY` of the stream ending: from its last position, if it has one.
     pub fn replay_for(&self, session: SessionId) -> Option<Replay> {
-        let state = lock(&self.0.state);
-        let from = state.replay_from?;
-        if state.replayed.contains(&session) {
-            return None;
+        let mut state = lock(&self.0.state);
+        if let Some(from) = state.replay_from
+            && !state.replayed.contains(&session)
+        {
+            if let Some(at) = state.cursors.get(&session) {
+                return Some(Replay::From(*at));
+            }
+            let gap = from.elapsed().unwrap_or(Duration::ZERO) + REPLAY_SLACK;
+            return Some(Replay::Window(
+                u64::try_from(gap.as_millis()).unwrap_or(u64::MAX),
+            ));
         }
-        if let Some(at) = state.cursors.get(&session) {
-            return Some(Replay::From(*at));
+        let dropped = *state.dropped.get(&session)?;
+        let at = state.cursors.get(&session).copied();
+        match at {
+            Some(at) if dropped.elapsed().unwrap_or(Duration::ZERO) <= RECONNECT_REPLAY => {
+                Some(Replay::From(at))
+            }
+            // Too long ago, or no position: the reconcile covers mail, nothing is replayed.
+            _ => {
+                state.dropped.remove(&session);
+                None
+            }
         }
-        let gap = from.elapsed().unwrap_or(Duration::ZERO) + REPLAY_SLACK;
-        Some(Replay::Window(
-            u64::try_from(gap.as_millis()).unwrap_or(u64::MAX),
-        ))
+    }
+
+    /// `session`'s stream ended, not for a switch: a reconnect soon after replays the gap
+    /// ([`Busy::replay_for`]). Streams that keep ending before their replay is done keep
+    /// the first time, so the gap they replay stays bounded.
+    pub fn stream_ended(&self, session: SessionId) {
+        lock(&self.0.state)
+            .dropped
+            .entry(session)
+            .or_insert_with(SystemTime::now);
     }
 
     /// `session`'s stream reached the server's position `at` (a `Cursor` event).
@@ -1039,9 +1069,11 @@ impl Busy {
         *u = (*u).min(boundary);
     }
 
-    /// `session`'s stream opened with its replay: none again until the next stop.
+    /// `session`'s stream received its whole replay: none again until the next stop or drop.
     pub fn replayed(&self, session: SessionId) {
-        lock(&self.0.state).replayed.insert(session);
+        let mut state = lock(&self.0.state);
+        state.replayed.insert(session);
+        state.dropped.remove(&session);
     }
 
     /// Records a wake or reset id taken off a stream; `false` if it was seen already (a
@@ -1788,6 +1820,38 @@ mod tests {
         busy.end_switch();
         assert_eq!(busy.take_deferred(me)[0].data, "w2");
         assert!(busy.admit(me, DeferredKind::Wake, "w3".into()).is_some());
+    }
+
+    #[test]
+    fn a_reconnect_soon_after_a_drop_replays_from_the_last_position() {
+        let busy = Busy::default();
+        let (a, b) = (SessionId::new(), SessionId::new());
+        busy.cursor(a, 1_700_000_000_000);
+        assert_eq!(busy.replay_for(a), None, "the stream has not ended");
+        busy.stream_ended(a);
+        busy.stream_ended(b);
+        assert_eq!(busy.replay_for(a), Some(Replay::From(1_700_000_000_000)));
+        assert_eq!(
+            busy.replay_for(b),
+            None,
+            "no position: the reconcile covers mail"
+        );
+        busy.replayed(a);
+        assert_eq!(busy.replay_for(a), None, "once per drop");
+
+        busy.stream_ended(a);
+        lock(&busy.0.state).dropped.insert(
+            a,
+            SystemTime::now() - RECONNECT_REPLAY - Duration::from_secs(1),
+        );
+        busy.stream_ended(a);
+        assert_eq!(
+            busy.replay_for(a),
+            None,
+            "too long ago: queued again already"
+        );
+        busy.stream_ended(a);
+        assert!(busy.replay_for(a).is_some(), "a fresh drop replays again");
     }
 
     #[test]
