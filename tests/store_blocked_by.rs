@@ -323,6 +323,78 @@ store_matrix!(
     }
 );
 
+// axl-8e68901f: Plan this on a blocked backlog task plans it now; building still waits.
+store_matrix!(
+    a_plan_only_task_is_planned_past_its_blocker,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let holder = env.session("mac").await;
+        let planner = env.session("linux").await;
+        let a = env.task("migrate the orders table", &[]).await;
+        assert!(matches!(
+            env.claim(&holder, a.id).await.unwrap(),
+            ClaimOutcome::Claimed(_)
+        ));
+        let b = env
+            .tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: env.project().await,
+                    title: "read the new column".into(),
+                    body: "details".into(),
+                    backlog: true,
+                    blocked_by: vec![a.id],
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        env.tasks.plan_this(b.id).await.unwrap();
+        assert_eq!(env.unsatisfied(b.id).await, [a.id], "still blocked");
+
+        // Offered and claimed for planning past the open blocker.
+        assert_eq!(env.claimable(&planner).await, [b.id]);
+        let ClaimOutcome::Claimed(planning) = env.claim(&planner, b.id).await.unwrap() else {
+            panic!("a plan-only claim passes its blocker");
+        };
+        assert_eq!(planning.status, TaskStatus::Planning);
+
+        // Approval returns it to the backlog; after Start the blocker gates the build.
+        let (_, plan) = env
+            .tasks
+            .propose_plan(&planner, b.id, "1. read it".into(), None)
+            .await
+            .unwrap();
+        let back = env.tasks.approve_plan(b.id, plan.id).await.unwrap();
+        assert_eq!(back.status, TaskStatus::Backlog);
+        assert!(!back.plan_only);
+        env.tasks.start(b.id).await.unwrap();
+        let err = env.claim(&planner, b.id).await.unwrap_err();
+        assert_eq!(blocked_ids(&err), [short_id(a.id)]);
+        assert!(env.claimable(&planner).await.is_empty());
+
+        // Once the blocker is done, the build is claimable.
+        let t = env
+            .tasks
+            .complete(
+                &holder,
+                a.id,
+                Completion {
+                    summary: "done".into(),
+                    ..Completion::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(t.status, TaskStatus::Done);
+        assert!(matches!(
+            env.claim(&planner, b.id).await.unwrap(),
+            ClaimOutcome::Claimed(_)
+        ));
+    }
+);
+
 store_matrix!(
     a_blocker_is_satisfied_when_merged_done_or_cancelled,
     |store: Arc<dyn Store>| async move {

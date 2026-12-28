@@ -349,7 +349,11 @@ nothing else.
 1. **Plan this** moves `backlog → open` in one guarded transition and sets
    `plan_only = true`, `requires_plan = true`, `sanctioned = true`, with a `plan_requested`
    event. Sanctioned, so the wake queue places it on an idle session under the usual caps,
-   quiet hours and spend gates; it is not a Start now.
+   quiet hours and spend gates; it is not a Start now. Unsatisfied `blocked-by` links do
+   not hold it back (axl-8e68901f, reversing axl-0aa3247f for plan-only tasks): the claim,
+   the queue and the announcement gate on `plan_only OR` the blockers being clear, and the
+   `plan_requested` note names the blockers the build waits on. Start, after approval,
+   gates on the blockers as usual.
 2. An agent claims it. The claim `UPDATE` moves it to `planning` / `drafting`, as for any
    plan-gated task. To make the anti-goal a rule of the guarded SQL and not of two columns
    agreeing, the claim's `CASE` reads `plan_only` first:

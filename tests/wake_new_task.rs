@@ -2604,10 +2604,10 @@ store_matrix!(a_started_backlog_task_wakes_its_creator, |store: Arc<
     assert_eq!(reserved(&env, &maker).await, Some(parked.id));
 });
 
-// Production axl-0aa3247f: Plan this on a task blocked by another said nothing about the
-// blocker. The request says what it waits on, and is offered for planning once it is done.
+// Production axl-0aa3247f, reversed by axl-8e68901f: Plan this on a task blocked by another
+// is offered for planning at once; the request names the blocker the build waits on.
 store_matrix!(
-    plan_this_on_a_blocked_task_names_the_blocker_and_waits_for_it,
+    plan_this_on_a_blocked_task_is_planned_while_blocked,
     |store: Arc<dyn Store>| async move {
         let env = Env::new(store);
         let holder = env.session_of(PA, "h").await;
@@ -2649,11 +2649,11 @@ store_matrix!(
             env.woken(&planner, WakeTrigger::NewTask).await
                 + env.woken(&planner, WakeTrigger::Queue).await
         };
-        assert_eq!(woken(&env).await, 0);
-        finish(&env, &holder, blocker.id).await;
         env.advance(Duration::seconds(6));
         env.beat(&planner).await;
         env.wake.tick().await.unwrap();
-        assert_eq!(woken(&env).await, 1);
+        assert_eq!(woken(&env).await, 1, "woken before the blocker finishes");
+        let blocker = env.store.get_task(blocker.id).await.unwrap().unwrap();
+        assert_eq!(blocker.status, axle::domain::TaskStatus::Claimed);
     }
 );

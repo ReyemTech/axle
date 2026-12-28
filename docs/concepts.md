@@ -252,7 +252,9 @@ Only the human moves a task out, on the [Backlog page](web-ui.md#backlog) or the
   Starting one child alone also opens its backlog ancestors as containers.
 - **Plan this**: the task becomes `open`, sanctioned and **plan only**. A claim moves it to
   `planning` and never to `claimed`; approving the plan returns it to the backlog, unowned,
-  with the plan kept. A released or lapsed planning claim stays plan only.
+  with the plan kept. A released or lapsed planning claim stays plan only. A plan-only task
+  is claimed, offered and announced past its [blockers](#blocked-by-dependencies): planning
+  does not need them done, building does, so Start applies them again.
 - **Move to backlog**: an open task nobody holds, or a plan-only task being planned (which
   ends the planning claim and tells the planner), goes back to the backlog. Refused while it
   has a started subtask.
@@ -1076,7 +1078,9 @@ naming a new one replaces it and gates the task again until the blocker meets th
 (the `related` event records `until` and `previous_until`). Until every blocker is satisfied
 the task cannot be claimed (`task_claim` names the blockers), is
 left out of `task_claim next`, `available_tasks` and autonomy pick up, and is not announced to
-idle sessions. When its last blocker is satisfied, an open task gets an `unblocked` note in
+idle sessions. The exception is a **plan-only** task (the human's [Plan this](#the-backlog)):
+it is planned past its blockers, and its `plan_requested` note names the blockers its build
+waits on. When its last blocker is satisfied, an open task gets an `unblocked` note in
 its thread (its creator reads it), such as ``unblocked: blocker axl-0d189b87
 (github.com/acme/nimbus) is released as `v3.32.0` (`<url>`)``, and is announced like a new
 task. The version and URL come from the release signal: they are cut to 64 and 300

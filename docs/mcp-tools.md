@@ -634,7 +634,8 @@ sessions.
 `available_tasks` lists the tasks you could pick up now: the ones
 [`task_claim`](#task_claim) with `next: true` chooses from. They are open (or abandoned, with
 an expired lease) in your home project, their harness and host eligibility matches
-you, no unsatisfied [blocker](concepts.md#blocked-by-dependencies) gates them, and none
+you, no unsatisfied [blocker](concepts.md#blocked-by-dependencies) gates them (a task the
+human sent to **Plan this** is offered past its blockers, for planning only), and none
 requires a capability your profile declares `incapable`. You see the first 5 in
 [fit order](#task-sizing-and-fit) (highest [priority](#priority) first, then best fit for
 your capability profile, then oldest), and `available_total` counts all of them. Each item
@@ -703,7 +704,7 @@ of its thread.
 | `expected_prs` | positive integer | Total linked PRs that must land before automatic completion and Merged or later stages. Include plan-only PRs. See [delivery](delivery.md#auto-complete). |
 | `requires_plan` | boolean | Require a human-approved plan before work. Left out, the project's `work.require_plan_default` setting decides (off unless the human turned it on), except for a step: a subtask you create under a sanctioned task you hold that is past its plan gate (its plan approved, or no gate) needs no plan of its own. An explicit value always wins. |
 | `priority` | string | How soon this should be worked on: `low`, `normal` (default), `high` or `urgent`. Use this, not a `[P0]`-`[P3]` title prefix. Only the human sets or clears `urgent`: an agent asking for it is refused, see [priority](#priority). |
-| `blocked_by` | string array | Task ids this task is [blocked by](concepts.md#blocked-by-dependencies): it cannot be claimed, offered or announced until each is done, cancelled or at its link's `until` stage. The links are written with the task. At most 20; each must exist (else `linked task <id> not found`). |
+| `blocked_by` | string array | Task ids this task is [blocked by](concepts.md#blocked-by-dependencies): it cannot be claimed, offered or announced until each is done, cancelled or at its link's `until` stage (a plan-only task, sent by the human's Plan this, is planned past them; building still waits). The links are written with the task. At most 20; each must exist (else `linked task <id> not found`). |
 | `backlog` | boolean | `true` parks the task in the [backlog](concepts.md#the-backlog): nobody claims it, is woken for it or is offered it until the human presses Start. A task under a backlog parent is always created there; the response shows `status: "backlog"`. Use it to bring a roadmap in: epics as parents (with `requires_plan: false` when they have children), steps as children, the order as `blocked_by` links. |
 | `docs` | string array | Names of the project docs the task comes from, such as `.planning/ROADMAP.md`: at most 8, each one word of at most 300 characters (a leading `./` or `/` is dropped). |
 | `blocked_until` | string | The stage every `blocked_by` link waits for: `merged`, `released`, `deployed` or `done`. Left out, each link takes [its default](concepts.md#blocked-by-dependencies): `released` for a blocker in another project that publishes releases, else `merged`. The response's `blocked_until` lists `{id, until}` for each link. |
@@ -1036,7 +1037,8 @@ Errors:
 - `the task is in the backlog: only the human starts it`
 - `blocked by axl-xxxxxxxx, …: it can be claimed once each is done, cancelled or at the stage its link waits for (task_get lists them under blocked_by, with `until`)`
   (open work, or a lapsed claim, with an unsatisfied [blocker](concepts.md#blocked-by-dependencies);
-  read under the claim's lock. Taking back your own held task is not gated. The blockers are
+  read under the claim's lock. Taking back your own held task is not gated, nor is a
+  plan-only task (the human's Plan this), which is claimed for planning. The blockers are
   named by short id only; `task_get` shows their titles, framed.)
 - `reserved for fleet run run-1a2b3c4d (running on macmini); the human can cancel it`
   (a [fleet](http-api.md#fleets-v1fleet) run is queued or running for the task: only that run's
