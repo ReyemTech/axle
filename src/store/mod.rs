@@ -3350,8 +3350,9 @@ pub trait Store: Send + Sync {
     /// `last_event`, a failure sets `last_failure_at` and `last_failure_reason`.
     async fn record_webhook(&self, r: &WebhookRecord<'_>) -> StoreResult<()>;
     /// Adds each of `rows` (bucket changes, `WebhookHealthRow::of` folded with `absorb`) to
-    /// its bucket in one transaction: the counters add, each last-* column moves only where
-    /// the row sets it, `updated_at` is the row's. All of them or none.
+    /// its bucket in one transaction: the counters add; `last_ok_at` (with `last_event`),
+    /// `last_failure_at` (with `last_failure_reason`) and `updated_at` move only forward, so
+    /// batches may land in any order. All of them or none.
     async fn add_webhook_health(&self, rows: &[WebhookHealthRow]) -> StoreResult<()>;
     /// The buckets of `forge` from `since` on, by host, source and day.
     async fn webhook_health(

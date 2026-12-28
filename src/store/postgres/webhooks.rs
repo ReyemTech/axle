@@ -88,8 +88,9 @@ impl PostgresStore {
             return Ok(());
         }
         let mut tx = begin(&self.db).await?;
-        // One upsert per bucket: the counters add; the last-* columns move only when the
-        // change sets them.
+        // One upsert per bucket: the counters add; each last-* time (and the event or reason
+        // paired with it) moves only to a later one, so a batch from another replica that
+        // lands after a newer one cannot turn it back.
         for r in rows {
             sqlx::query(
                 "INSERT INTO forge_webhook_health
@@ -104,13 +105,18 @@ impl PostgresStore {
                      bad_signature = forge_webhook_health.bad_signature + excluded.bad_signature,
                      unbound = forge_webhook_health.unbound + excluded.unbound,
                      parse = forge_webhook_health.parse + excluded.parse,
-                     last_event = COALESCE(excluded.last_event, forge_webhook_health.last_event),
-                     last_ok_at = COALESCE(excluded.last_ok_at, forge_webhook_health.last_ok_at),
-                     last_failure_at =
-                         COALESCE(excluded.last_failure_at, forge_webhook_health.last_failure_at),
-                     last_failure_reason = COALESCE(excluded.last_failure_reason,
-                                                    forge_webhook_health.last_failure_reason),
-                     updated_at = excluded.updated_at",
+                     last_event = CASE WHEN (excluded.last_ok_at IS NOT NULL AND (forge_webhook_health.last_ok_at IS NULL OR excluded.last_ok_at >= forge_webhook_health.last_ok_at))
+                         THEN COALESCE(excluded.last_event, forge_webhook_health.last_event)
+                         ELSE forge_webhook_health.last_event END,
+                     last_ok_at = CASE WHEN (excluded.last_ok_at IS NOT NULL AND (forge_webhook_health.last_ok_at IS NULL OR excluded.last_ok_at >= forge_webhook_health.last_ok_at))
+                         THEN excluded.last_ok_at ELSE forge_webhook_health.last_ok_at END,
+                     last_failure_reason = CASE WHEN (excluded.last_failure_at IS NOT NULL AND (forge_webhook_health.last_failure_at IS NULL OR excluded.last_failure_at >= forge_webhook_health.last_failure_at))
+                         THEN COALESCE(excluded.last_failure_reason, forge_webhook_health.last_failure_reason)
+                         ELSE forge_webhook_health.last_failure_reason END,
+                     last_failure_at = CASE WHEN (excluded.last_failure_at IS NOT NULL AND (forge_webhook_health.last_failure_at IS NULL OR excluded.last_failure_at >= forge_webhook_health.last_failure_at))
+                         THEN excluded.last_failure_at ELSE forge_webhook_health.last_failure_at END,
+                     updated_at = CASE WHEN (excluded.updated_at IS NOT NULL AND (forge_webhook_health.updated_at IS NULL OR excluded.updated_at >= forge_webhook_health.updated_at))
+                         THEN excluded.updated_at ELSE forge_webhook_health.updated_at END",
             )
             .bind(&r.forge)
             .bind(&r.host)
