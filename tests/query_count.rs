@@ -813,8 +813,8 @@ async fn store_calls_per_route() {
     // The strip's shared counts include the unread count (one read).
     // Rebases 2/5: plus the same-code chips' one `live_branch_hunks` read.
     // Standing jobs 3/5: plus the chips' one `list_task_standing_jobs` read. Claimed cards'
-    // spec waits use one batched `task_prs` read and reuse this page's settings read.
-    budget("board", &board_page, 42);
+    // Claimed cards' spec waits add one batched `task_prs` read.
+    budget("board", &board_page, 43);
     // Projects: one read each for the projects, deliveries, settings, webhook health and
     // every project's App repository links (the filters), the task lists by state Home reads
     // too, and the top bar; nothing per project.

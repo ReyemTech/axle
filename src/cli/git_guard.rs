@@ -19,6 +19,8 @@ fn usage(msg: impl Into<String>) -> ClientError {
     ClientError::Usage(msg.into())
 }
 
+const AUTO_CHECK_SCRIPT: &str = "trap 'if [ \"$(cat \"$2\" 2>/dev/null)\" = \"$$\" ]; then rm -f \"$2\"; fi' EXIT; echo $$ > \"$2\"; \"$1\" check";
+
 /// Starts a detached, fail-open `axl check` when this push contains the local HEAD of a
 /// branch with its matching acceptance spec. A later push replaces the prior check process.
 pub fn auto_check_after_push(home: &Path, cwd: &Path, axl: &Path, input: &str) {
@@ -103,7 +105,7 @@ pub fn auto_check_after_push(home: &Path, cwd: &Path, axl: &Path, input: &str) {
     let mut command = Command::new("/bin/sh");
     command
         .arg("-c")
-        .arg("trap 'if [ \"$(cat \"$2\" 2>/dev/null)\" = \"$$\" ]; then rm -f \"$2\"; fi' EXIT; echo $$ > \"$2\"; \"$1\" check")
+        .arg(AUTO_CHECK_SCRIPT)
         .arg(format!("axl-auto-check-{}", marker.unwrap_or_default()))
         .arg(axl)
         .arg(&pid_path)
@@ -128,7 +130,13 @@ fn process_command(pid: i32) -> Option<String> {
 
 fn process_args_match_check(args: &str, marker: &str) -> bool {
     let expected = format!("axl-auto-check-{marker}");
-    args.split_whitespace().any(|arg| arg == expected)
+    args.split_once(AUTO_CHECK_SCRIPT)
+        .is_some_and(|(prefix, suffix)| {
+            prefix.ends_with(" -c ")
+                && suffix.strip_prefix(' ').is_some_and(|argv0| {
+                    argv0.starts_with(&expected) && argv0[expected.len()..].starts_with(' ')
+                })
+        })
 }
 
 /// The process to replace is shared only by checks for this worktree and branch.
@@ -316,7 +324,7 @@ mod auto_check_tests {
         let marker = "a1b2c3d4";
 
         assert!(process_args_match_check(
-            "/bin/sh -c trap /axl /logs/check-a1b2c3d4.pid axl-auto-check-a1b2c3d4",
+            "/bin/sh -c trap 'if [ \"$(cat \"$2\" 2>/dev/null)\" = \"$$\" ]; then rm -f \"$2\"; fi' EXIT; echo $$ > \"$2\"; \"$1\" check axl-auto-check-a1b2c3d4 /axl /logs/check-a1b2c3d4.pid",
             marker
         ));
         assert!(!process_args_match_check(
