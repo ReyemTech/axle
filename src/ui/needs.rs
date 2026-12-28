@@ -1299,8 +1299,7 @@ async fn cards_from(
             plans.push((t, Some(plan), at));
         }
         plans.sort_by_key(|(_, _, at)| *at);
-        let ids: Vec<TaskId> = plans.iter().map(|(t, _, _)| t.id).collect();
-        let mut auto = super::plan_auto::chips(&*state.store, &ids, now).await?;
+        let mut auto = super::plan_auto::chips_of(&*state.store, submitted.values(), now).await?;
         for (t, plan, at) in plans {
             let agent = match t.owner_agent_id {
                 Some(a) => Some(labels.agent_label(a).await?),

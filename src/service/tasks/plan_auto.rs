@@ -121,10 +121,27 @@ fn code_text(code: &str) -> &'static str {
     }
 }
 
-fn reasons_of(codes: &str) -> Vec<String> {
+/// The reasons a stopped job's `last_error_class` holds: one per line, each a reason code
+/// (mapped to words) or, for failed gates, the gate's own words (which path failed).
+fn reasons_of(stored: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for c in codes.split(',').filter(|c| !c.is_empty()) {
-        let t = code_text(c).to_string();
+    for line in stored.lines().flat_map(|l| {
+        // Older rows hold comma-joined codes.
+        if l.contains(' ') {
+            vec![l]
+        } else {
+            l.split(',').collect()
+        }
+    }) {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let t = if line.contains(' ') {
+            line.to_string()
+        } else {
+            code_text(line).to_string()
+        };
         if !out.contains(&t) {
             out.push(t);
         }
@@ -478,7 +495,9 @@ impl TaskService {
             reason.as_deref(),
         );
         if !verdict.eligible() {
-            self.plan_auto_manual(e, &verdict.codes()).await?;
+            // The gates' own words, so the owner sees which path or step failed.
+            self.plan_auto_manual(e, &verdict.reasons().join("\n"))
+                .await?;
             return Ok(false);
         }
         let Some(token) = e.lease_token else {
@@ -672,16 +691,27 @@ pub async fn plan_auto_views(
     store: &dyn crate::store::Store,
     tasks: &[TaskId],
 ) -> StoreResult<HashMap<TaskId, (MessageId, PlanAutoView)>> {
-    let mut out = HashMap::new();
     if tasks.is_empty() {
-        return Ok(out);
+        return Ok(HashMap::new());
     }
     let events = store
         .latest_task_events(tasks, TaskEventKind::PlanSubmitted)
         .await?;
-    let mut plans: Vec<(TaskId, MessageId, serde_json::Value)> = Vec::new();
+    plan_auto_views_of(store, events.iter()).await
+}
+
+/// [`plan_auto_views`] from each task's latest `plan_submitted` event, already read. Reads
+/// the queue only when a submission recorded an automatic-approval state.
+pub async fn plan_auto_views_of<'a>(
+    store: &dyn crate::store::Store,
+    events: impl IntoIterator<Item = &'a crate::domain::TaskEvent>,
+) -> StoreResult<HashMap<TaskId, (MessageId, PlanAutoView)>> {
+    let mut out = HashMap::new();
+    let mut plans: Vec<(TaskId, MessageId, &serde_json::Value)> = Vec::new();
     for ev in events {
-        let Some(p) = ev.payload else { continue };
+        let Some(p) = ev.payload.as_ref() else {
+            continue;
+        };
         if p.get("auto").is_none() {
             continue;
         }
@@ -692,6 +722,9 @@ pub async fn plan_auto_views(
         {
             plans.push((ev.task_id, plan, p));
         }
+    }
+    if plans.is_empty() {
+        return Ok(out);
     }
     let keys: Vec<String> = plans.iter().map(|(_, p, _)| p.to_string()).collect();
     let rows = store.effects_by_key(KIND, &keys).await?;

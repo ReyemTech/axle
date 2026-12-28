@@ -105,6 +105,19 @@ pub async fn chips(
         .collect())
 }
 
+/// [`chips`] from each task's latest `plan_submitted` event, already read.
+pub async fn chips_of<'a>(
+    store: &dyn crate::store::Store,
+    events: impl IntoIterator<Item = &'a crate::domain::TaskEvent>,
+    now: OffsetDateTime,
+) -> StoreResult<HashMap<TaskId, AutoChip>> {
+    Ok(crate::service::tasks::plan_auto_views_of(store, events)
+        .await?
+        .into_iter()
+        .map(|(task, (plan, view))| (task, AutoChip::of(task, plan, &view, now)))
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

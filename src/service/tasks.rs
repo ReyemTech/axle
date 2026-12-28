@@ -10,7 +10,8 @@ use uuid::Uuid;
 
 mod plan_auto;
 pub use plan_auto::{
-    PlanAutoState, PlanAutoStop, PlanAutoView, plan_auto_views, utc_minute as plan_auto_utc,
+    PlanAutoState, PlanAutoStop, PlanAutoView, plan_auto_views, plan_auto_views_of,
+    utc_minute as plan_auto_utc,
 };
 
 use crate::clock::Clock;

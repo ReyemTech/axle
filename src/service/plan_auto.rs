@@ -356,6 +356,47 @@ pub fn evaluate(i: &Input<'_>) -> Verdict {
 mod tests {
     use super::*;
 
+    fn owner_task() -> Task {
+        use crate::domain::*;
+        let now = time::OffsetDateTime::UNIX_EPOCH;
+        Task {
+            id: TaskId::new(),
+            project_id: ProjectId::new(),
+            parent_id: None,
+            title: "Tidy".into(),
+            body: String::new(),
+            status: TaskStatus::Planning,
+            owner_session_id: None,
+            owner_agent_id: None,
+            lease_expires_at: None,
+            lease_epoch: 0,
+            lease_ttl: None,
+            eligibility: Eligibility::default(),
+            created_by: Actor::Human,
+            created_at: now,
+            updated_at: now,
+            done_at: None,
+            acked_at: None,
+            version: 1,
+            expected_prs: None,
+            requires_plan: true,
+            plan_state: PlanState::Submitted,
+            block: None,
+            delivery_stage: None,
+            sanctioned: false,
+            request_depth: 0,
+            origin_task_id: None,
+            request_chain: Vec::new(),
+            request_dedupe_key: None,
+            priority: Priority::Normal,
+            size: TaskSize::S,
+            requirements: TaskRequirements::default(),
+            rank: None,
+            plan_only: false,
+            docs: Vec::new(),
+        }
+    }
+
     #[test]
     fn coverage_needs_an_explicit_low_rule() {
         assert!(covers("docs/**", "docs/cli.md"));
@@ -370,6 +411,42 @@ mod tests {
         assert!(!covers("docs/**", "doc*/x.md"));
         assert!(!covers("docs/**", "src/lib.rs"));
         assert!(!covers("**/*.md", "src"));
+    }
+
+    #[test]
+    fn broad_declarations_never_reach_the_registry_or_schema() {
+        use crate::delivery::engine::risk_tiers::{RiskTiers, Tier};
+        let lows = ["src/**".to_string(), "**".to_string()];
+        let tiers = RiskTiers::new::<&str>(&[], &[], Tier::Low);
+        for declared in [
+            "src/**",
+            "src",
+            "**",
+            "src/*.rs",
+            "*/settings.rs",
+            "migrations",
+        ] {
+            let task = owner_task();
+            let v = evaluate(&Input {
+                task: &task,
+                imported: false,
+                plan: "Tidy things.",
+                options: &[],
+                specs: &[],
+                reason: Some("Small tidy-up."),
+                open_questions: 0,
+                declared: &[declared.to_string()],
+                tiers: &tiers,
+                plan_low: &lows,
+            });
+            assert!(
+                v.failures
+                    .iter()
+                    .any(|f| f.code == "setting" || f.code == "migration"),
+                "{declared}: {:?}",
+                v.failures
+            );
+        }
     }
 
     #[test]
