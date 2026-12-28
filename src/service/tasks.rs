@@ -4455,6 +4455,23 @@ impl TaskService {
         .await
     }
 
+    /// Cancels `id` as the human only while it is still `open` at `version`, in one guarded
+    /// transition: `TaskChanged` (or `InvalidTransition`) when a claim or edit landed since
+    /// that read. For automatic cancels that must not take a task from an agent.
+    pub async fn cancel_if_unclaimed(&self, id: TaskId, version: i64) -> Result<Task, TaskError> {
+        self.unowned_transition_at(
+            id,
+            Actor::Human,
+            None,
+            &[TaskStatus::Open],
+            TaskStatus::Cancelled,
+            false,
+            TaskEventKind::Cancelled,
+            version,
+        )
+        .await
+    }
+
     /// Human only: records task `id` as `done` from `open`, `claimed`, `blocked` or `review`
     /// (a `delivering` task goes through `DeliveryService::mark_done`). The owner and lease are
     /// cleared and one `done` event "marked done by the human" (with `note` when given) is

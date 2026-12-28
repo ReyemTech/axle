@@ -30,6 +30,8 @@ struct Fixture {
     tasks: Arc<TaskService>,
     clock: Arc<TestClock>,
     messages: Arc<MessageService>,
+    /// The store under `rules`, which can hold one call (`pause_at`).
+    pausing: Arc<common::pausing_store::PausingStore>,
     project: Project,
     _db: common::TempDb,
 }
@@ -69,11 +71,19 @@ async fn fixture() -> Fixture {
         Duration::seconds(90),
     ));
     let messages = Arc::new(MessageService::new(store.clone(), clock.clone()));
+    let pausing = common::pausing_store::PausingStore::new(store.clone());
+    let held: Arc<dyn Store> = pausing.clone();
     let rules = GithubEventRules::new(
-        store.clone(),
+        held.clone(),
         client,
-        tasks.clone(),
-        messages.clone(),
+        Arc::new(TaskService::new(
+            held.clone(),
+            clock.clone(),
+            Duration::minutes(15),
+            Duration::hours(2),
+            Duration::seconds(90),
+        )),
+        Arc::new(MessageService::new(held, clock.clone())),
         clock.clone(),
     );
     Fixture {
@@ -83,6 +93,7 @@ async fn fixture() -> Fixture {
         tasks,
         clock,
         messages,
+        pausing,
         project,
         _db: db,
     }
@@ -97,6 +108,25 @@ fn hint() -> Vec<WebhookHint> {
 }
 
 impl Fixture {
+    /// An agent claims `t` (into `planning`: trigger tasks need a plan).
+    async fn claim(&self, t: &Task) {
+        let agent = IdentityService::resolve(
+            &*self.store,
+            &*self.clock,
+            IdentityInput {
+                project_key: Some("github.com/acme/web".into()),
+                host: "mac".into(),
+                harness: "codex".into(),
+                session: SessionId::new(),
+                token: common::token(&*self.store).await,
+                folder: None,
+            },
+        )
+        .await
+        .unwrap();
+        self.tasks.claim(&agent, t.id).await.unwrap();
+    }
+
     /// `main` at `sha` with one check run that ends in `conclusion`.
     fn head(&self, sha: &str, conclusion: &str) {
         self.stub.get(
@@ -225,21 +255,7 @@ async fn green_only_notes_a_claimed_task_once() {
     f.rules.observe(&repo(), &hint()).await.unwrap();
     let t = f.tasks().await.remove(0);
     // Claimed by an agent (into `planning`: trigger tasks need a plan).
-    let agent = IdentityService::resolve(
-        &*f.store,
-        &*f.clock,
-        IdentityInput {
-            project_key: Some("github.com/acme/web".into()),
-            host: "mac".into(),
-            harness: "codex".into(),
-            session: SessionId::new(),
-            token: common::token(&*f.store).await,
-            folder: None,
-        },
-    )
-    .await
-    .unwrap();
-    f.tasks.claim(&agent, t.id).await.unwrap();
+    f.claim(&t).await;
     let claimed = f.store.get_task(t.id).await.unwrap().unwrap().status;
     assert_ne!(claimed, TaskStatus::Open);
     f.head("cccc3333", "success");
@@ -316,4 +332,49 @@ async fn a_suite_still_starting_keeps_the_task_open() {
     assert_eq!(f.rules.observe(&repo(), &hint()).await.unwrap(), 0);
     let still = f.store.get_task(t.id).await.unwrap().unwrap();
     assert_eq!(still.status, TaskStatus::Open);
+}
+
+#[tokio::test]
+async fn a_claim_between_the_read_and_the_cancel_keeps_the_task() {
+    let f = fixture().await;
+    f.head("aaaa1111", "failure");
+    f.rules.observe(&repo(), &hint()).await.unwrap();
+    let t = f.tasks().await.remove(0);
+    f.head("cccc3333", "success");
+    // The cancel's transition is held until an agent has claimed the task.
+    let mut paused = f.pausing.pause_at("transition_task");
+    let claimer = async {
+        paused.reached().await;
+        f.claim(&t).await;
+        paused.resume();
+    };
+    let (r, h) = (repo(), hint());
+    let (changed, ()) = tokio::join!(f.rules.observe(&r, &h), claimer);
+    assert_eq!(changed.unwrap(), 1);
+    let still = f.store.get_task(t.id).await.unwrap().unwrap();
+    assert_ne!(still.status, TaskStatus::Cancelled);
+    assert_ne!(still.status, TaskStatus::Open);
+    let thread = f.messages.thread(t.id).await.unwrap();
+    assert!(
+        thread
+            .iter()
+            .any(|m| m.body.contains("Finish or cancel this task")),
+        "{thread:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_status_past_the_first_page_of_contexts_is_red() {
+    let f = fixture().await;
+    f.head("aaaa1111", "success");
+    // The rows shown all passed; the aggregate state covers the contexts on later pages.
+    f.stub.get(
+        "/repos/acme/web/commits/aaaa1111/status",
+        vec![StubResponse::ok(
+            json!({"state": "failure", "total_count": 31,
+            "statuses": [{"context": "ok", "state": "success"}]}),
+        )],
+    );
+    assert_eq!(f.rules.observe(&repo(), &hint()).await.unwrap(), 1);
+    assert!(f.tasks().await[0].body.contains("> commit status"));
 }

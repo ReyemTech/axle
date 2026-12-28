@@ -23,7 +23,7 @@ use crate::domain::{Project, Task, TaskStatus, short_id};
 use crate::service::messages::MessageService;
 use crate::service::settings;
 use crate::service::task_sources::{TaskSourceError, escape_source_text, route_to_job};
-use crate::service::tasks::{Caller, NewTask, TaskService};
+use crate::service::tasks::{NewTask, TaskError, TaskService};
 use crate::store::{ExternalRefDraft, Store};
 use crate::trigger::Rule;
 
@@ -136,6 +136,10 @@ fn head_state(sha: String, runs: &[CheckRunRow], status: &CombinedStatus) -> Hea
             .filter(|s| matches!(s.state.as_deref(), Some("failure" | "error")))
             .map(|s| s.context.clone()),
     );
+    // The aggregate state covers every context, also those past the first page of rows.
+    if failing.is_empty() && matches!(status.state.as_deref(), Some("failure" | "error")) {
+        failing.push("commit status".into());
+    }
     if !failing.is_empty() {
         return HeadState::Red { sha, failing };
     }
@@ -521,28 +525,35 @@ impl GithubEventRules {
     ) -> Result<usize, TaskSourceError> {
         let short = crate::shared::text::short(sha);
         let unclaimed = task.status == TaskStatus::Open;
-        let note = if unclaimed {
-            format!(
-                "The default branch {branch} of {repo} is green again at {short}; nobody had \
-                 taken this task, so it is cancelled."
-            )
+        let cancelled_note = format!(
+            "The default branch {branch} of {repo} is green again at {short}; nobody had taken \
+             this task, so it is cancelled."
+        );
+        let claimed_note = format!(
+            "The default branch {branch} of {repo} is green again at {short}. Finish or cancel \
+             this task if nothing is left to do."
+        );
+        // Cancelled only while it is still open at the version read: a claim that landed
+        // since keeps the task, which then gets the claimed task's note instead.
+        let cancelled = unclaimed
+            && match self.tasks.cancel_if_unclaimed(task.id, task.version).await {
+                Ok(_) => true,
+                Err(TaskError::TaskChanged | TaskError::InvalidTransition { .. }) => false,
+                Err(e) => return Err(e.into()),
+            };
+        let note = if cancelled {
+            cancelled_note
         } else {
-            format!(
-                "The default branch {branch} of {repo} is green again at {short}. Finish or \
-                 cancel this task if nothing is left to do."
-            )
+            claimed_note
         };
         let thread = self.messages.thread(task.id).await.map_err(adapter)?;
-        if !unclaimed && thread.iter().any(|m| m.body == note) {
+        if !cancelled && thread.iter().any(|m| m.body == note) {
             return Ok(0);
         }
         self.messages
             .task_note(task, "Default branch green", note)
             .await
             .map_err(adapter)?;
-        if unclaimed {
-            self.tasks.cancel(Caller::Human, task.id).await?;
-        }
         Ok(1)
     }
 }
@@ -631,6 +642,17 @@ mod tests {
         assert_eq!(
             head_state(sha(), &[run("completed", Some("cancelled"))], &none),
             HeadState::Green { sha: sha() }
+        );
+    }
+
+    #[test]
+    fn a_failed_aggregate_status_is_red_without_a_failed_row() {
+        assert_eq!(
+            head_state("abc".into(), &[], &status("failure", &["success"])),
+            HeadState::Red {
+                sha: "abc".into(),
+                failing: vec!["commit status".into()]
+            }
         );
     }
 
