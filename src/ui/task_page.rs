@@ -1122,7 +1122,7 @@ async fn event_view(
         } else {
             e.kind.as_str().replace('_', " ")
         },
-        actor: labels.actor_label(e.actor).await?,
+        actor: labels.task_event_actor_label(e).await?,
         at: Stamp::new(now, e.at),
         note,
         child,

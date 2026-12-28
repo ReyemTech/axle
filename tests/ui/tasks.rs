@@ -2085,11 +2085,15 @@ async fn the_task_page_says_which_spec_auto_complete_waits_on() {
             id: uuid::Uuid::new_v4(),
             task_id: t.id,
             at: app.state.clock.now(),
-            actor: Actor::Agent(a.agent.id, a.session.id),
+            actor: Actor::Human,
             kind: axle::domain::TaskEventKind::Checked,
             note: None,
             payload: Some(serde_json::json!({
-                "head": "0123456789abcdef0123456789abcdef01234567", "dirty": false, "specs": []
+                "head": "0123456789abcdef0123456789abcdef01234567",
+                "dirty": false,
+                "specs": [],
+                "host": "creed",
+                "token_label": "build-token"
             })),
         })
         .await
@@ -2097,6 +2101,13 @@ async fn the_task_page_says_which_spec_auto_complete_waits_on() {
     let page = app.get(&format!("/ui/tasks/{}", t.id), Some(&cookie)).await;
     let no_pr_wait = select_texts(&page, "#specs [role=status]").join(" ");
     assert!(!no_pr_wait.contains("Waiting on spec"), "{no_pr_wait}");
+    assert!(
+        select_texts(&page, ".event-actor")
+            .iter()
+            .any(|actor| actor == "axl check on creed (build-token)"),
+        "{}",
+        select_texts(&page, ".event-actor").join(" | ")
+    );
 
     app.state
         .delivery

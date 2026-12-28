@@ -18,7 +18,8 @@ use super::SessionCtx;
 use crate::delivery::stages::column as stage_column;
 use crate::domain::{
     Actor, Address, Agent, AgentId, DeliveryStage, Importance, PlanState, PrState, Priority,
-    Project, ProjectId, SessionId, Task, TaskEventKind, TaskId, TaskPr, TaskStatus, short_id,
+    Project, ProjectId, SessionId, Task, TaskEvent, TaskEventKind, TaskId, TaskPr, TaskStatus,
+    short_id,
 };
 use crate::events::Event;
 use crate::http::AppState;
@@ -518,6 +519,27 @@ impl<'a> Labels<'a> {
             Actor::Agent(a, _) => self.agent_label(a).await,
             Actor::Human => Ok("you".into()),
         }
+    }
+
+    /// Sessionless `axl check` events are stored without a session actor. Keep their
+    /// machine provenance visible instead of making the human appear to have run them.
+    pub(super) async fn task_event_actor_label(
+        &mut self,
+        event: &TaskEvent,
+    ) -> StoreResult<String> {
+        if event.kind == TaskEventKind::Checked {
+            if let Some(payload) = event.payload.as_ref() {
+                if let (Some(host), Some(token_label)) = (
+                    payload.get("host").and_then(serde_json::Value::as_str),
+                    payload
+                        .get("token_label")
+                        .and_then(serde_json::Value::as_str),
+                ) {
+                    return Ok(format!("axl check on {host} ({token_label})"));
+                }
+            }
+        }
+        self.actor_label(event.actor).await
     }
 
     /// Who a message is addressed to, for people.
