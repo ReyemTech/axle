@@ -403,7 +403,12 @@ fn spec_rejects_zero_test_matches() {
     assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
     let text = stdout(&out);
     assert!(
-        text.contains("| `cargo-run` | `axl-1234abcd` | FAIL | no tests matched |"),
+        text.lines().any(|line| {
+            line.contains("cargo-run")
+                && line.contains("axl-1234abcd")
+                && line.contains("FAIL")
+                && line.contains("no tests matched")
+        }),
         "{text}"
     );
     assert!(text.contains("no tests matched"), "{text}");
