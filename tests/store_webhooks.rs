@@ -176,9 +176,12 @@ store_matrix!(
             }
             rows.unwrap()
         };
+        // Folded out of order inside one batch too: the later times still win.
         let newer = batch(&[
-            (WebhookOutcome::BadSignature, "push", 9),
             (WebhookOutcome::Accepted, "push", 10),
+            (WebhookOutcome::BadSignature, "push", 9),
+            (WebhookOutcome::Parse, "late", 3),
+            (WebhookOutcome::Ignored, "late", 4),
         ]);
         let older = batch(&[
             (WebhookOutcome::Accepted, "ping", 1),
@@ -192,7 +195,10 @@ store_matrix!(
             .unwrap();
         assert_eq!(rows.len(), 1, "{rows:?}");
         let r = &rows[0];
-        assert_eq!((r.accepted, r.bad_signature, r.parse), (2, 1, 1));
+        assert_eq!(
+            (r.accepted, r.ignored, r.bad_signature, r.parse),
+            (2, 1, 1, 2)
+        );
         assert_eq!(r.last_ok_at, Some(T0 + Duration::minutes(10)));
         assert_eq!(r.last_event.as_deref(), Some("push"));
         assert_eq!(r.last_failure_at, Some(T0 + Duration::minutes(9)));

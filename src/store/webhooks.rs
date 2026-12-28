@@ -105,22 +105,31 @@ impl WebhookHealthRow {
         }
     }
 
-    /// Folds `later`, a newer change to the same bucket, into this one: the counters add up
-    /// and each last-* value is `later`'s where it has one.
-    pub fn absorb(&mut self, later: Self) {
-        self.accepted += later.accepted;
-        self.ignored += later.ignored;
-        self.duplicate += later.duplicate;
-        self.bad_signature += later.bad_signature;
-        self.unbound += later.unbound;
-        self.parse += later.parse;
-        self.last_event = later.last_event.or(self.last_event.take());
-        self.last_ok_at = later.last_ok_at.or(self.last_ok_at);
-        self.last_failure_at = later.last_failure_at.or(self.last_failure_at);
-        self.last_failure_reason = later
-            .last_failure_reason
-            .or(self.last_failure_reason.take());
-        self.updated_at = self.updated_at.max(later.updated_at);
+    /// Folds `other`, another change to the same bucket, into this one: the counters add up,
+    /// and each last-* time is the later of the two, with the event or reason paired with it
+    /// (as `Store::add_webhook_health` merges them), so the fold order does not matter.
+    pub fn absorb(&mut self, other: Self) {
+        self.accepted += other.accepted;
+        self.ignored += other.ignored;
+        self.duplicate += other.duplicate;
+        self.bad_signature += other.bad_signature;
+        self.unbound += other.unbound;
+        self.parse += other.parse;
+        // A tie goes to `other`, as the upsert lets the incoming row win one.
+        let wins = |mine: Option<OffsetDateTime>, theirs: Option<OffsetDateTime>| {
+            theirs.is_some_and(|t| mine.is_none_or(|m| t >= m))
+        };
+        if wins(self.last_ok_at, other.last_ok_at) {
+            self.last_ok_at = other.last_ok_at;
+            self.last_event = other.last_event.or(self.last_event.take());
+        }
+        if wins(self.last_failure_at, other.last_failure_at) {
+            self.last_failure_at = other.last_failure_at;
+            self.last_failure_reason = other
+                .last_failure_reason
+                .or(self.last_failure_reason.take());
+        }
+        self.updated_at = self.updated_at.max(other.updated_at);
     }
 }
 
