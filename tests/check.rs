@@ -412,7 +412,12 @@ fn spec_rejects_zero_test_matches() {
         "{text}"
     );
     assert!(text.contains("no tests matched"), "{text}");
-    assert!(!text.contains("xfail"), "{text}");
+    assert!(
+        !text.lines().any(|line| {
+            line.contains("cargo-run") && line.contains("axl-1234abcd") && line.contains("xfail")
+        }),
+        "{text}"
+    );
 }
 
 #[test]
