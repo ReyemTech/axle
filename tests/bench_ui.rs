@@ -224,3 +224,245 @@ bench_matrix!(for_you, |store: Arc<dyn axle::store::Store>,
         println!("      {m:<40} {n:>5} calls {ms:>9.1} ms");
     }
 });
+
+/// The per-row cost of the row-level security check (`axl_scope`, `scope_id =
+/// axl_current_scope()`), Postgres only. On `for_you`'s seed plus a delivery config and one
+/// agent's unread mail, it times the mail and delivery reads under four variants of the
+/// policy, each applied by the admin role and followed by `ANALYZE`:
+/// `as-migrated`; `initplan` (USING `scope_id = (SELECT axl_current_scope())`, evaluated once
+/// per statement); `sql-fn` (an inlinable `LANGUAGE sql` `axl_current_scope()` that calls a
+/// plpgsql raise helper only when no scope is bound); and `no-rls` (row-level security
+/// disabled: the floor). Each variant also prints `EXPLAIN (ANALYZE, BUFFERS)` of the human's
+/// `unread_count`.
+///
+/// ```sh
+/// AXL_TEST_PG_URL=… cargo test --release --features pg-tests --test misc bench_ui::scope_filter -- --ignored --nocapture
+/// ```
+#[cfg(feature = "pg-tests")]
+mod scope_filter {
+    use super::*;
+
+    /// Every `axl_scope` policy of this schema, as `DO` runs it with `{stmt}` per table.
+    fn each_policy(stmt: &str) -> String {
+        format!(
+            "DO $$ DECLARE t text; BEGIN
+               FOR t IN SELECT c.relname FROM pg_policy p
+                          JOIN pg_class c ON c.oid = p.polrelid
+                          JOIN pg_namespace n ON n.oid = c.relnamespace
+                         WHERE p.polname = 'axl_scope' AND n.nspname = current_schema()
+               LOOP EXECUTE format('{stmt}', t); END LOOP;
+             END $$"
+        )
+    }
+
+    const PLAIN: &str = "ALTER POLICY axl_scope ON %I USING (scope_id = axl_current_scope())";
+    const INITPLAN: &str =
+        "ALTER POLICY axl_scope ON %I USING (scope_id = (SELECT axl_current_scope()))";
+    const PLPGSQL_FN: &str = "CREATE OR REPLACE FUNCTION axl_current_scope() RETURNS uuid
+        LANGUAGE plpgsql STABLE AS $$
+        DECLARE v text := current_setting('axl.scope_id', true);
+        BEGIN
+            IF v IS NULL OR v = '' THEN
+                RAISE EXCEPTION 'axl.scope_id is not set' USING ERRCODE = '42501';
+            END IF;
+            RETURN v::uuid;
+        END $$";
+    const RAISE_HELPER: &str = "CREATE OR REPLACE FUNCTION axl_scope_unset() RETURNS text
+        LANGUAGE plpgsql STABLE AS $$
+        BEGIN RAISE EXCEPTION 'axl.scope_id is not set' USING ERRCODE = '42501'; END $$";
+    const SQL_FN: &str = "CREATE OR REPLACE FUNCTION axl_current_scope() RETURNS uuid
+        LANGUAGE sql STABLE AS $$
+        SELECT COALESCE(NULLIF(current_setting('axl.scope_id', true), ''), axl_scope_unset())::uuid
+        $$";
+    /// A copy of the Postgres `human_unread_sql` with no importance filter.
+    const HUMAN_UNREAD: &str = "SELECT COUNT(*) FROM message_recipients r
+          JOIN messages m ON m.scope_id = r.scope_id AND m.id = r.message_id
+         WHERE r.scope_id = axl_current_scope() AND r.recipient_agent_id IS NULL
+           AND r.recipient_session_id IS NULL AND r.acked_at IS NULL
+           AND m.from_agent_id IS NOT NULL";
+    /// A copy of the Postgres agent `unread_count` (`$1` agent, `$2` session, no importance
+    /// filter), its macros expanded. No explicit scope filter: only the policies scope it.
+    const AGENT_UNREAD: &str = "SELECT (SELECT COUNT(*) FROM message_recipients r
+                 JOIN messages m ON m.id = r.message_id
+                 WHERE r.acked_at IS NULL AND ((recipient_session_id IS NULL
+           AND (recipient_agent_id IS NOT DISTINCT FROM $1::uuid
+                OR recipient_agent_id IN
+                   (SELECT f.id FROM agents f WHERE f.merged_into = $1::uuid)))
+          OR (recipient_agent_id IS NULL AND recipient_session_id = $2::uuid))
+              AND (r.recipient_session_id IS NOT NULL
+                   OR m.from_agent_id IS DISTINCT FROM r.recipient_agent_id)
+              AND NOT (r.recipient_session_id IS NULL AND EXISTS (
+                  SELECT 1 FROM message_recipients r2
+                   WHERE r2.message_id = r.message_id AND r2.acked_at IS NULL
+                     AND r2.recipient_session_id IS NULL
+                     AND r2.recipient_agent_id IS DISTINCT FROM r.recipient_agent_id
+                     AND (r2.recipient_agent_id = $1::uuid
+                          OR (r.recipient_agent_id IS DISTINCT FROM $1::uuid
+                              AND r2.recipient_agent_id < r.recipient_agent_id
+                              AND r2.recipient_agent_id IN
+                                  (SELECT f.id FROM agents f WHERE f.merged_into = $1::uuid)))))
+              ) + (SELECT COUNT(*) FROM (SELECT m.* FROM agent_cursors c
+            JOIN messages m ON m.to_kind = 'project' AND m.to_id = c.project_id
+                           AND m.seq > c.acked_seq
+           WHERE c.agent_id = $1::uuid
+          UNION ALL
+          SELECT m.* FROM tasks t
+            JOIN messages m ON m.task_id = t.id AND m.to_kind = 'task'
+           WHERE t.owner_agent_id = $1::uuid
+              OR t.created_by_agent_id IS NOT DISTINCT FROM $1::uuid) m
+         WHERE m.from_agent_id IS DISTINCT FROM $1::uuid
+         AND NOT EXISTS (SELECT 1 FROM message_recipients r
+                         WHERE r.message_id = m.id AND r.recipient_session_id IS NULL
+                           AND (r.recipient_agent_id IS NOT DISTINCT FROM $1::uuid
+                                OR r.recipient_agent_id IN
+                                   (SELECT f.id FROM agents f WHERE f.merged_into = $1::uuid))))";
+
+    async fn admin_run(admin: &sqlx::PgPool, sql: &str) {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_string()))
+            .execute(admin)
+            .await
+            .unwrap_or_else(|e| panic!("bench variant step failed: {e}"));
+    }
+
+    #[ignore = "benchmark: run with --ignored --nocapture"]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn postgres() {
+        let (store, schema) = crate::common::pg_store().await;
+        let raw = crate::common::RawDb::Postgres(schema.pool().await);
+        let admin = schema.admin_pool().await;
+        // The app role with the default scope bound, as the store's reads run.
+        let app = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query(
+                        "SELECT set_config('axl.scope_id',
+                            (SELECT id::text FROM scopes WHERE name = 'default'), false)",
+                    )
+                    .execute(&mut *conn)
+                    .await?;
+                    Ok(())
+                })
+            })
+            .connect_with(schema.options_as(crate::common::APP_ROLE))
+            .await
+            .expect("connect as the app role");
+        let outcome =
+            crate::common::catch_body(body(store, raw.clone(), admin.clone(), app.clone())).await;
+        app.close().await;
+        admin.close().await;
+        raw.close().await;
+        schema.drop().await;
+        crate::common::resume(outcome);
+    }
+
+    async fn body(
+        store: Arc<dyn axle::store::Store>,
+        raw: common::RawDb,
+        admin: sqlx::PgPool,
+        app: sqlx::PgPool,
+    ) {
+        let token = common::token(&*store).await;
+        let scale = common::bench::scale() / 0.1;
+        let n = |x: f64| (x * scale) as i64;
+        let mut sizes = Sizes::at(0.0);
+        sizes.tasks = n(500.0);
+        sizes.sessions = n(600.0);
+        let seeder = Seeder::new(raw.clone(), token, sizes).await;
+        seeder.base().await;
+        seeder.tasks().await;
+        seeder.ui(1, n(150_000.0), 1).await;
+        seeder.human_unread().await;
+        // Agent 2 receives one message in thirty (`ui`'s `to`), none of them the human's.
+        let (agent, session) = (common::bench::id_of(2, 2), common::bench::id_of(3, 2));
+        raw.execute(&format!(
+            "UPDATE message_recipients SET acked_at = NULL WHERE recipient_agent_id = '{agent}'"
+        ))
+        .await;
+        raw.execute(
+            "INSERT INTO project_delivery (project_id, stages, repo, updated_at)
+             SELECT id, '[\"in_pr\",\"merged\",\"released\",\"deployed\"]', 'bench/r0', now()
+               FROM projects",
+        )
+        .await;
+        let human = axle::store::Recipient::Human;
+        let to_agent = axle::store::Recipient::Agent {
+            agent: axle::domain::AgentId::from(agent),
+            session: axle::domain::SessionId::from(session),
+        };
+        let filter = axle::store::InboxFilter {
+            limit: Some(axle::ui::activity::INBOX_LIMIT),
+            ..Default::default()
+        };
+        let variants: [(&str, Vec<String>); 4] = [
+            ("as-migrated", vec![]),
+            ("initplan", vec![each_policy(INITPLAN)]),
+            (
+                "sql-fn",
+                vec![
+                    each_policy(PLAIN),
+                    RAISE_HELPER.into(),
+                    SQL_FN.into(),
+                    // Redefining the policies invalidates cached plans that call the old function.
+                    each_policy(PLAIN),
+                ],
+            ),
+            (
+                "no-rls",
+                vec![
+                    PLPGSQL_FN.into(),
+                    each_policy("ALTER TABLE %I DISABLE ROW LEVEL SECURITY"),
+                ],
+            ),
+        ];
+        for (name, steps) in variants {
+            for step in &steps {
+                admin_run(&admin, step).await;
+            }
+            admin_run(&admin, "ANALYZE").await;
+            let label = |what: &str| format!("scope {name:<11} {what}");
+            common::bench::timed("postgres", &label("inbox(Human)"), RUNS, || {
+                let (store, filter) = (store.clone(), filter.clone());
+                async move {
+                    store
+                        .inbox(human, &filter, time::OffsetDateTime::now_utc())
+                        .await
+                        .unwrap()
+                }
+            })
+            .await;
+            let n = common::bench::timed("postgres", &label("unread_count(Human)"), RUNS, || {
+                let store = store.clone();
+                async move { store.unread_count(human, None).await.unwrap() }
+            })
+            .await;
+            let a = common::bench::timed("postgres", &label("unread_count(agent)"), RUNS, || {
+                let store = store.clone();
+                async move { store.unread_count(to_agent, None).await.unwrap() }
+            })
+            .await;
+            let f = common::bench::timed("postgres", &label("delivery_in_flight"), RUNS, || {
+                let store = store.clone();
+                async move { store.delivery_in_flight().await.unwrap().len() }
+            })
+            .await;
+            println!("      rows: human unread {n}, agent unread {a}, in flight {f}");
+            for (shape, sql, binds) in [
+                ("unread_count(Human)", HUMAN_UNREAD, false),
+                ("unread_count(agent)", AGENT_UNREAD, true),
+            ] {
+                let mut q = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
+                    "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF) {sql}"
+                )));
+                if binds {
+                    q = q.bind(agent).bind(session);
+                }
+                let plan = q.fetch_all(&app).await.expect("explain");
+                println!("      EXPLAIN {shape} [{name}]");
+                for line in plan {
+                    println!("        {line}");
+                }
+            }
+        }
+    }
+}
