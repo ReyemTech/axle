@@ -25,8 +25,8 @@ pub const WEBHOOK_PRUNE_EVERY: Duration = Duration::from_secs(3600);
 
 /// How often a replica writes its buffered webhook health counts (`WebhookHealthBuffer`).
 pub const WEBHOOK_HEALTH_FLUSH_EVERY: Duration = Duration::from_secs(5);
-/// The most buckets a buffer holds while its writes fail; changes to further buckets are
-/// dropped (and logged) until a write succeeds.
+/// The most buckets a buffer holds; changes to further buckets are dropped (and counted in
+/// the next flush's log line) until a write empties it.
 const HEALTH_BUFFER_MAX: usize = 10_000;
 
 type BucketKey = (String, String, String, time::Date);
@@ -49,6 +49,10 @@ fn bucket_key(r: &WebhookHealthRow) -> BucketKey {
 #[derive(Default)]
 pub struct WebhookHealthBuffer {
     rows: std::sync::Mutex<std::collections::HashMap<BucketKey, WebhookHealthRow>>,
+    /// Held across a flush, so two flushes never write the same bucket out of order.
+    flushing: tokio::sync::Mutex<()>,
+    /// Changes dropped because the buffer was full, since the last flush reported them.
+    dropped: std::sync::atomic::AtomicU64,
 }
 
 impl WebhookHealthBuffer {
@@ -56,8 +60,13 @@ impl WebhookHealthBuffer {
     pub fn record(&self, r: &WebhookRecord<'_>) {
         let row = WebhookHealthRow::of(r);
         let mut rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
+        let full = rows.len() >= HEALTH_BUFFER_MAX;
         match rows.entry(bucket_key(&row)) {
             std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().absorb(row),
+            std::collections::hash_map::Entry::Vacant(_) if full => {
+                self.dropped
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             std::collections::hash_map::Entry::Vacant(e) => {
                 e.insert(row);
             }
@@ -67,6 +76,11 @@ impl WebhookHealthBuffer {
     /// Writes every buffered change. On an error the batch goes back into the buffer, under
     /// what arrived meanwhile, and the error is returned.
     pub async fn flush(&self, store: &dyn Store) -> StoreResult<()> {
+        let _one_at_a_time = self.flushing.lock().await;
+        let full = self.dropped.swap(0, std::sync::atomic::Ordering::Relaxed);
+        if full > 0 {
+            eprintln!("axl: webhook health: {full} change(s) dropped, the buffer was full");
+        }
         let batch: Vec<WebhookHealthRow> =
             std::mem::take(&mut *self.rows.lock().unwrap_or_else(|e| e.into_inner()))
                 .into_values()
