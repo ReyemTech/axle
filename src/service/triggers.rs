@@ -101,7 +101,14 @@ impl TriggerService {
             .store
             .count_external_refs_since(SOURCE, project.id, now - Duration::hours(1))
             .await?;
-        if recent >= MAX_PER_HOUR {
+        // The count is the hour's exact window; the shared bucket, taken atomically, holds
+        // concurrent events that all read the count below the cap to the cap as well.
+        if recent >= MAX_PER_HOUR
+            || crate::http::rate_limit::SharedLimiter::per_hour("trigger_tasks", MAX_PER_HOUR)
+                .check(&*self.store, &project.id.to_string(), now)
+                .await
+                .is_err()
+        {
             return Ok(Outcome::Capped);
         }
         let external_id = last.map_or_else(|| "0".to_string(), |r| r.task_id.to_string());

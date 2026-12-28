@@ -103,6 +103,16 @@ impl SharedLimiter {
         }
     }
 
+    /// `per_hour` requests per hour sustained, up to `per_hour` at once (at least 1).
+    pub fn per_hour(name: &'static str, per_hour: u32) -> Self {
+        let per_hour = per_hour.max(1);
+        Self {
+            name,
+            per_sec: f64::from(per_hour) / 3600.0,
+            burst: f64::from(per_hour),
+        }
+    }
+
     /// The limiter's name (`rate_buckets.limiter`).
     pub fn name(&self) -> &'static str {
         self.name

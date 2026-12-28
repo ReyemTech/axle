@@ -407,7 +407,7 @@ through the project's `work.triggers`, so it is checked like the delivery webhoo
   a retry with the same id is applied.
 - **Limits.** Bodies over 64 KB are `413`; each hook takes 60 requests a minute on a bucket
   of its own (`429`); a project's triggers create at most 10 tasks an hour (`429`, nothing
-  created). Events for a key whose task is open become posts on it, not tasks.
+  created; a shared token bucket holds concurrent events to it too). Events for a key whose task is open become posts on it, not tasks.
 - **Framing.** Only the owner's rule text is the task's title and body. Event values reach
   the task only as the key's one-line fragment in the title (at most 60 characters,
   brackets and control characters neutralised) and as `pick`ed values inside an
