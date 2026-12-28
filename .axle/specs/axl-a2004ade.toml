@@ -1,0 +1,6 @@
+# .axle/specs/axl-a2004ade.toml: wake delivery robustness
+
+[[spec]]
+name = "reconnect-replays-a-wake-from-the-gap"
+run = "cargo test --test client bridge::a_reconnect_replays_wakes_published_in_the_gap"
+expect = "fail"
