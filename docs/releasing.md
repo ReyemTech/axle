@@ -332,7 +332,7 @@ Actions to full commit SHAs and keep the upstream version in a comment.
   2. Confirm the next release's `crates` run publishes to crates.io.
   3. Only then delete the `CARGO_REGISTRY_TOKEN` repository secret and revoke that token on crates.io.
 
-  Rollback: if the trusted-publishing step fails, revert that `crates.yml` change (back to `CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}`, with a fresh publish-update token in that secret) and rerun the `crates` workflow for the tag.
+  Rollback: if the trusted-publishing step fails, revert that `crates.yml` change (back to `CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}`; if the old token was already revoked, save a new publish-update token in that secret) and rerun the `crates` workflow for the tag.
 - [x] Set the repository variable `ARTIFACTHUB_REPOSITORY_ID` to the Artifact Hub repository ID (control panel, the `axle` repository's card) so releases push the verified-publisher metadata. See [Artifact Hub](#artifact-hub).
 - [ ] Optional ECR mirror (nothing happens until `ECR_REGISTRY` is set):
   - [ ] Create the ECR repository (`axle`, or any name you put in `ECR_REPOSITORY`).
