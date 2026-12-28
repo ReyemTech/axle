@@ -7,6 +7,27 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.3.8](https://github.com/ReyemTech/axle/compare/v0.3.7...v0.3.8) - 2026-12-28
+
+### Added
+
+- add device-scoped direct chats to the operator API
+- read the wake-up pause state from the Operator API
+- park tasks agents keep releasing without work
+- *(sources)* open a PR that bumps a config-file source's rev when its ref moves
+
+### Fixed
+
+- page the task thread back to the oldest release for a human reset
+- *(sources)* page through open PRs when looking for a bump PR
+- *(sources)* show a config source's update PR on every replica
+- *(sources)* key bump PRs by file, check the entry still follows the ref, retry cleanup
+
+### Other
+
+- Merge pull request #794 from ReyemTech/feat/axl-23e3b2a8-config-sources
+- publish the axle-runner image for k8s fleet nodes
+
 ## [0.3.7](https://github.com/ReyemTech/axle/compare/v0.3.6...v0.3.7) - 2026-12-27
 
 ### Added
