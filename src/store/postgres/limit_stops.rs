@@ -112,7 +112,7 @@ impl PostgresStore {
             "LEFT JOIN limit_continuations c ON c.scope_id = $1 AND c.scope_id = s.scope_id AND c.stop_id = s.id ",
             "WHERE s.scope_id = $1 AND s.id = $2"
         ))
-        .bind(self.db.scope())
+        .bind(self.db.scope_id().as_uuid())
         .bind(&r.id)
         .fetch_one(&mut *tx)
         .await?;
@@ -132,7 +132,7 @@ impl PostgresStore {
             "LEFT JOIN limit_continuations c ON c.scope_id = $1 AND c.scope_id = s.scope_id AND c.stop_id = s.id ",
             "WHERE s.scope_id = $1 AND s.session_id = $2 ORDER BY s.stopped_at DESC"
         ))
-        .bind(self.db.scope())
+        .bind(self.db.scope_id().as_uuid())
         .bind(session.as_uuid())
         .fetch_all(&mut *self.db.read().await?)
         .await?
@@ -154,7 +154,7 @@ impl PostgresStore {
                 AND (claimed_at IS NULL OR claimed_at <= $5)",
         )
         .bind(now)
-        .bind(self.db.scope())
+        .bind(self.db.scope_id().as_uuid())
         .bind(id)
         .bind(session.as_uuid())
         .bind(now - time::Duration::minutes(2))
@@ -177,7 +177,7 @@ impl PostgresStore {
             "WHERE s.scope_id = $1 AND c.scope_id = $1 AND c.due_at <= $2 AND c.cancelled_at IS NULL AND c.sent_at IS NULL ",
             "ORDER BY c.due_at, s.id LIMIT $3"
         ))
-        .bind(self.db.scope())
+        .bind(self.db.scope_id().as_uuid())
         .bind(now)
         .bind(i64::from(limit))
         .fetch_all(&mut *self.db.read().await?)
@@ -197,7 +197,7 @@ impl PostgresStore {
               WHERE scope_id = $2 AND stop_id = $3 AND cancelled_at IS NULL AND sent_at IS NULL",
         )
         .bind(now)
-        .bind(self.db.scope())
+        .bind(self.db.scope_id().as_uuid())
         .bind(id)
         .execute(&mut *self.db.write().await?)
         .await?
@@ -216,7 +216,7 @@ impl PostgresStore {
                 AND (claimed_at IS NULL OR claimed_at <= $4)",
         )
         .bind(now)
-        .bind(self.db.scope())
+        .bind(self.db.scope_id().as_uuid())
         .bind(id)
         .bind(now - time::Duration::minutes(2))
         .execute(&mut *self.db.write().await?)
