@@ -7,6 +7,112 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/ReyemTech/axle/compare/v0.3.8...v0.4.0) - 2026-12-28
+
+### Added
+
+- auto-approve low-risk plans after a short veto window
+- add structured needs-you answers
+- ci_failed trigger rules for a red default branch
+- work.triggers and the signed task hook
+- *(check)* show spec waits and run checks after push
+- *(check)* record checks by repository task
+- let a plan-only task be planned past its blocked-by
+- axl doctor checks harness sign-in, gh, disk, repo tools and CLI versions
+
+### Fixed
+
+- fence automatic approvals against config-file setting changes
+- refuse an automatic approval when settings changed since the gate read
+- treat any settings wording as manual and box the approval outcome
+- keep plan approval reasons and settle the stacked counts
+- count every new setting after stacking on #819
+- keep planner instructions within the session-start budget
+- release a stale busy turn after 15 quiet minutes of its own reports
+- restore structured needs-you CI updates
+- retain questions on no-progress cards
+- validate combined question answer body
+- keep question revisions unique across unblock
+- replay wakes from the gap after a wake stream reconnects
+- account for merged trigger setting in registry
+- repair needs-you question regressions
+- keep human answers visible after autonomy stops
+- resolve needs-you CI checks
+- address needs-you CI compile failures
+- guard needs-you question updates
+- guard the automatic ci_failed cancel and read the aggregate status
+- box the not-routed judge and budget its project-page read
+- call a head with more than a page of check suites pending
+- wait for every check suite before calling a head green
+- read every page of check runs before calling a head green
+- say why a queued task's sessions were skipped
+- *(usage)* persist reset continuation state
+- don't count plans being drafted toward the claim cap
+- enforce the trigger hourly cap in the task insert
+- keep a capped task hook delivery retryable
+- hold concurrent trigger events to the hourly cap
+- keep a failed task hook delivery retryable
+- *(usage)* use postgres scope id accessor
+- *(usage)* cover limit continuation CI regressions
+- *(usage)* harden reset continuation delivery
+- resume sessions after usage limit resets
+- preserve hard empty-test failures in reports
+- identify empty nextest runs by exit code
+- preserve nextest no-tests options
+- fail cargo specs with no matched tests
+- require axl 0.2.16 or newer (findings routes removed)
+- lease only running webhook deliveries and never prune queued ones
+- *(check)* match launcher command exactly
+- *(check)* validate detached process before cancellation
+- *(check)* match nested project PR repositories
+- *(ui)* collapse check actor label conditions
+- *(ui)* label sessionless check actors
+- *(ui)* use eager open PR head option
+- *(ui)* prefetch spec waits for live cards
+- *(ui)* keep historical head display without stale wait
+- *(ui)* batch spec waits and scope them to open PRs
+- *(ui)* batch PR reads for spec waits
+- *(check)* scope failure reasons to spec file
+- *(check)* preserve task id prefix for branch routing
+- *(check)* resolve CI and review findings
+- *(check)* bind reports to enrolled machine route
+- *(check)* detect pushes by remote branch ref
+- *(check)* recognize suffixed task branches
+- fail on a missing Claude Code or Codex CLI and warn on an unreadable version
+- measure the current folder's disk when the target dir is relative
+- offer queued and autonomy work to a session below its build cap
+- *(postgres)* scope findings settings cleanup under RLS
+
+### Other
+
+- Merge pull request #828 from ReyemTech/plan/axl-d1335396-auto-approve
+- count the auto-approve setting keys after restacking
+- plan auto-approve settings slice (GREEN not run)
+- match needs-you tests to version-based question revisions
+- Merge pull request #825 from ReyemTech/feat/axl-5eb2eeba-ci-failed
+- Merge pull request #823 from ReyemTech/feat/axl-7c2cb729-task-hook
+- Merge pull request #820 from ReyemTech/fix/axl-00b130a0-window-usage
+- *(usage)* update scope inventories and golden order
+- answer forge webhooks at once and work them in a job
+- *(ui)* bundle stage column render inputs
+- *(ui)* reuse board spec settings read
+- *(check)* batch task PR routing reads
+- *(check)* place PID test module after functions
+- fold buffered webhook health by time, not arrival order
+- write the webhook health drained requests counted after the last flush
+- keep the newest webhook health times whatever order batches land in
+- serialize webhook health flushes and cap new buckets too
+- flush a replica's webhook health before the owner views read it
+- keep the forge webhook's limit and health counts off the database
+- evaluate the RLS scope check once per statement
+- Merge pull request #809 from ReyemTech/fix/axl-675dfc1b-build-cap
+- Merge pull request #807 from ReyemTech/perf/axl-d9a3d54a-warm-topbar
+- Merge pull request #805 from ReyemTech/fix/axl-b3326516-remove-finding-names
+- say repo_tracked compares paths only, as qualifying_repos does
+- make the forge webhook's delivery reads cheaper
+- keep the UI top-bar snapshot warm between pages
+- [**breaking**] remove legacy finding compatibility
+
 ## [0.3.8](https://github.com/ReyemTech/axle/compare/v0.3.7...v0.3.8) - 2026-12-28
 
 ### Added
