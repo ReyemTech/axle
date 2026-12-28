@@ -1,0 +1,21 @@
+# .axle/specs/axl-c9f1415c.toml: Wake: release a stale busy turn sooner
+
+[[spec]]
+name = "stale-busy-released-despite-background-subagent-calls"
+run = "cargo test --test wake wake_deferred::a_stale_busy_turn_is_released_despite_background_subagent_calls"
+expect = "pass"
+
+[[spec]]
+name = "foreground-subagent-keeps-a-quiet-turn-busy"
+run = "cargo test --test wake wake_deferred::a_foreground_subagent_keeps_a_quiet_turn_busy"
+expect = "pass"
+
+[[spec]]
+name = "fresh-own-turn-reports-keep-a-long-turn-busy"
+run = "cargo test --test wake wake_deferred::a_fresh_own_turn_report_keeps_a_long_turn_busy"
+expect = "pass"
+
+[[spec]]
+name = "release-guard-honours-own-turn-report-time"
+run = "cargo test --test store store_wake::release_stuck_turn_honours_the_own_turn_report_time"
+expect = "pass"

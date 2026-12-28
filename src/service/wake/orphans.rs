@@ -22,6 +22,10 @@ use crate::store::{OrphanAdoption, PendingWake, StoreResult};
 
 use super::{HELD, WakeService};
 
+/// How long a busy turn may go without its own report (the bridge repeats the turn file every
+/// 30 s) before it is released despite subagent tool calls.
+pub const OWN_TURN_QUIET: Duration = Duration::minutes(15);
+
 impl WakeService {
     /// `task` as it stands after adopting it, when its owner session ended and its agent has a
     /// live session (the newest heartbeat, one with a wake channel first), or when a racing
@@ -174,7 +178,9 @@ impl WakeService {
     /// Reports idle every live session whose turn has read `busy` for longer than twice its
     /// project's `work.stall_minutes` with no tool call in that time (hooks report every
     /// harness tool use, not only Axle's): its turn end was lost. One tool call running that
-    /// long looks the same; the margin makes that rare.
+    /// long looks the same; the margin makes that rare. Subagents' tool calls count there, so
+    /// a second rule also releases a turn whose own report (the bridge repeats it every 30 s)
+    /// and state are older than [`OWN_TURN_QUIET`], unless a foreground subagent runs.
     /// Its deferred wakes go out and queued work is placed, as on any idle report. Returns
     /// the sessions released.
     pub async fn release_stuck_turns(&self) -> StoreResult<Vec<SessionId>> {
@@ -194,9 +200,10 @@ impl WakeService {
         for (agent, s) in stuck {
             let stall = Duration::minutes(2 * all.get(agent.project_id).stall_minutes());
             let quiet_since = now - stall;
-            if s.turn_state_at.is_none_or(|at| at > quiet_since)
-                || s.last_tool_call_at > quiet_since
-            {
+            let own_quiet_since = now - OWN_TURN_QUIET;
+            // The own-turn report time and delegations are checked by the guarded write.
+            let Some(at) = s.turn_state_at else { continue };
+            if at > own_quiet_since && (at > quiet_since || s.last_tool_call_at > quiet_since) {
                 continue;
             }
             // Guarded: a tool call or a new turn since the read keeps it busy. Its report time
@@ -204,7 +211,7 @@ impl WakeService {
             // refused and the harness's next real report wins.
             if self
                 .store
-                .release_stuck_turn(s.id, quiet_since, now)
+                .release_stuck_turn(s.id, quiet_since, own_quiet_since, now)
                 .await?
             {
                 released.push(s.id);

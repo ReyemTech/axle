@@ -16,18 +16,24 @@ impl SqliteStore {
         &self,
         session: SessionId,
         quiet_since: OffsetDateTime,
+        own_quiet_since: OffsetDateTime,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
         let mut tx = self.db.write().await?;
         let done = sqlx::query(
             "UPDATE sessions SET turn_state = 'idle', turn_state_at = ?3, turn_reported_at = ?3
               WHERE scope_id = ?1 AND id = ?2 AND turn_state = 'busy'
-                AND turn_state_at <= ?4 AND last_tool_call_at <= ?4",
+                AND ((turn_state_at <= ?4 AND last_tool_call_at <= ?4)
+                  OR (turn_state_at <= ?5 AND turn_reported_at <= ?5
+                      AND NOT EXISTS (SELECT 1 FROM delegations d
+                                       WHERE d.scope_id = ?1 AND d.session_id = ?2
+                                         AND d.status = 'active' AND d.output_path IS NULL)))",
         )
         .bind(self.db.scope())
         .bind(session.to_string())
         .bind(ts::enc(now))
         .bind(ts::enc(quiet_since))
+        .bind(ts::enc(own_quiet_since))
         .execute(&mut *tx)
         .await?
         .rows_affected()
