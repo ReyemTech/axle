@@ -125,6 +125,7 @@ store_matrix!(
                     metadata_json: "{}".into(),
                     created_at: clock.now(),
                     standing_job_id: None,
+                    cap: None,
                 },
             )
             .await

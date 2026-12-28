@@ -769,6 +769,9 @@ pub enum TaskError {
     /// An agent tried to set `urgent` or to change an `urgent` task's priority.
     #[error("only the human can set or change an urgent priority; use high, or ask the human")]
     UrgentHumanOnly,
+    /// The source's hourly cap (`ExternalRefDraft::cap`) was reached; nothing was created.
+    #[error("this source already created its tasks for this hour")]
+    SourceCapped,
     /// An approval that carries a note (or comes from a quick reply) on a plan that offers
     /// options, without naming one of them.
     #[error("nothing was approved: pick one of the options, or ask for changes")]
@@ -1221,10 +1224,25 @@ impl TaskService {
         new: NewTask,
         source_ref: ExternalRefDraft,
     ) -> Result<Task, TaskError> {
-        Ok(self
-            .insert(Caller::Human, new, None, None, Some(source_ref))
-            .await?
-            .task())
+        Ok(self.create_from_source_checked(new, source_ref).await?.0)
+    }
+
+    /// `create_from_source`, also saying whether this call wrote the task (`false`: the ref
+    /// was already there, and the task is the one it names).
+    pub async fn create_from_source_checked(
+        &self,
+        new: NewTask,
+        source_ref: ExternalRefDraft,
+    ) -> Result<(Task, bool), TaskError> {
+        Ok(
+            match self
+                .insert(Caller::Human, new, None, None, Some(source_ref))
+                .await?
+            {
+                Inserted::New(c) => (c.task, true),
+                Inserted::Existing(task) => (task, false),
+            },
+        )
     }
 
     /// `create`, also saying where the task went. A subtask asked for under a running task X
@@ -1762,6 +1780,7 @@ impl TaskService {
                                 self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
                             return Ok(Inserted::Existing(existing));
                         }
+                        TaskInsert::SourceCapped => return Err(TaskError::SourceCapped),
                     }
                 }
                 Some((admit, project_key)) => match self

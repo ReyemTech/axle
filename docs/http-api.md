@@ -38,6 +38,7 @@ internal, it may change between releases.
 | `POST /v1/models` | bearer token | Report the models a session's harness can run (`work.planning_model`'s "best") |
 | `POST /v1/delivery/report` | bearer token | A released or deployed signal (`axl report`) |
 | `POST /hooks/delivery/{hook_id}` | HMAC signature | A project's signed delivery webhook |
+| `POST /hooks/task/{hook_id}` | HMAC signature | An event for the project's `work.triggers` ([task hook](delivery.md#task-hook)) |
 | `POST /v1/forge/{forge}/webhook` | forge signature | A forge event for the delivery engine (`github` only) |
 | `GET /v1/forge/{forge}/install/callback` | signed `state` | Where the forge sends the browser after an App install |
 | `GET /install.sh` | none | The shell installer, with this server's address baked in |

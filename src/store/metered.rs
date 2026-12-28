@@ -588,6 +588,19 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn count_external_refs_since(
+        &self,
+        source: &str,
+        project: ProjectId,
+        since: OffsetDateTime,
+    ) -> StoreResult<u32> {
+        self.timed(
+            "count_external_refs_since",
+            self.inner.count_external_refs_since(source, project, since),
+        )
+        .await
+    }
+
     async fn list_external_refs_for_task(&self, task: TaskId) -> StoreResult<Vec<ExternalRef>> {
         self.timed(
             "list_external_refs_for_task",

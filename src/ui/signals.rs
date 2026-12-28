@@ -100,13 +100,16 @@ pub struct WebhookView {
     /// `false` without `AXL_SECRET_KEY`: the block is one sentence.
     pub enabled: bool,
     pub status: Option<HookStatusView>,
-    /// The secret, on the page that created or rotated it.
-    pub fresh: Option<(String, String)>,
+    /// The delivery URL, the task hook URL and the secret, on the page that created or
+    /// rotated it.
+    pub fresh: Option<(String, String, String)>,
 }
 
 pub struct HookStatusView {
     /// `None` without a public address: the panel says to set `AXL_PUBLIC_URL`.
     pub url: Option<String>,
+    /// `POST /hooks/task/{hook_id}`: the same hook and secret, for `work.triggers`.
+    pub task_url: Option<String>,
     pub fingerprint: String,
     pub since: Stamp,
 }
@@ -151,6 +154,7 @@ impl SignalPanel {
             .await
             .map_err(|e| UiError::Internal(e.to_string()))?
             .map(|h: HookStatus| HookStatusView {
+                task_url: h.url.as_deref().map(task_hook_url),
                 url: h.url,
                 fingerprint: h.fingerprint,
                 since: Stamp::new(now, h.rotated_at.unwrap_or(h.created_at)),
@@ -174,11 +178,16 @@ impl SignalPanel {
                 status,
                 fresh: fresh
                     .filter(|f| f.project == project.id)
-                    .map(|f| (f.url.clone(), f.secret.clone())),
+                    .map(|f| (f.url.clone(), task_hook_url(&f.url), f.secret.clone())),
             },
             signals,
         })
     }
+}
+
+/// The task hook URL of a delivery hook URL: the same hook id under `/hooks/task/`.
+fn task_hook_url(delivery_url: &str) -> String {
+    delivery_url.replacen("/hooks/delivery/", "/hooks/task/", 1)
 }
 
 fn signal_row(s: &DeliverySignal, now: OffsetDateTime) -> SignalRow {

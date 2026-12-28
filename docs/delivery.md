@@ -525,6 +525,42 @@ curl -fsS -X POST "$AXL_DELIVERY_URL" \
 The signature covers the exact bytes sent; send the body with `--data-binary` so nothing
 rewrites it.
 
+### Task hook
+
+`POST /hooks/task/<hook id>`, the same hook id and secret as the delivery webhook, turns an
+event into a task through the project's [`work.triggers`](configuration.md#event-triggers).
+The Delivery panel shows its URL as **Task hook URL** under the webhook URL. The body is any
+JSON object up to 64 KB, signed the same way; `X-Axl-Delivery` is required here (it is the
+replay guard, and the key of a rule without one). Each hook takes 60 requests a minute, on
+a bucket of its own.
+
+| Status | When |
+|---|---|
+| `202` `{"outcome":"created","task":"axl-…"}` | A rule matched and opened a plan-first task |
+| `200` `{"outcome":"folded","task":"axl-…"}` | The key's task is still open: the event is a post on it |
+| `202` `{"outcome":"ignored"}` | No `on: webhook` rule matched |
+| `429` | Over 60 a minute, or the project's triggers already created 10 tasks this hour (nothing is created; the same delivery id can be retried after 2 minutes) |
+| `409` | The `X-Axl-Delivery` id was seen before, or is being applied (a failed one can be retried after 2 minutes) |
+| `401`, empty | A missing header (`X-Axl-Delivery` included), a timestamp more than 300 s off, or a wrong signature |
+| `400` | A body that is not JSON |
+| `413` / `404` | A body over 64 KB / an unknown hook or no `AXL_SECRET_KEY` |
+
+```sh
+ts=$(date +%s)
+body='{"action":"opened","issue":{"id":42,"title":"Login is broken"}}'
+url=${AXL_DELIVERY_URL/\/hooks\/delivery\//\/hooks\/task\/}
+sig=$(printf '%s.%s' "$ts" "$body" | openssl dgst -sha256 -hmac "$AXL_DELIVERY_SECRET" -r | cut -d' ' -f1)
+curl -fsS -X POST "$url" \
+  -H 'Content-Type: application/json' \
+  -H "X-Axl-Timestamp: $ts" \
+  -H "X-Axl-Signature: sha256=$sig" \
+  -H "X-Axl-Delivery: issue-42-opened-$ts" \
+  --data-binary "$body"
+```
+
+The task is created in the hook's project and reads `[axl from trigger in <project>]` to
+agents: its picked text is data from outside, not the owner's words.
+
 ### Examples
 
 **Pulumi.** After `pulumi up` succeeds in CI:

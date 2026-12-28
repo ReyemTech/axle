@@ -166,6 +166,19 @@ impl SqliteStore {
         row.as_ref().map(external_ref_from).transpose()
     }
 
+    pub(super) async fn count_external_refs_since(
+        &self,
+        source: &str,
+        project: ProjectId,
+        since: time::OffsetDateTime,
+    ) -> StoreResult<u32> {
+        let mut conn = self.db.read().await?;
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM external_refs WHERE scope_id = ?1 AND source = ?2 AND project_id = ?3 AND created_at >= ?4")
+            .bind(self.db.scope()).bind(source).bind(project.to_string()).bind(ts::enc(since))
+            .fetch_one(&mut *conn).await?;
+        Ok(u32::try_from(n).unwrap_or(u32::MAX))
+    }
+
     pub(super) async fn list_external_refs_for_task(
         &self,
         task: TaskId,

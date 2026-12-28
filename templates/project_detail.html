@@ -165,20 +165,21 @@
   </form>
 </section>
 <section class="project-section" aria-labelledby="webhook">
-  {% call layout::section_head("webhook", "Webhook", "for released and deployed reports from axl report") %}{% endcall %}
+  {% call layout::section_head("webhook", "Webhook", "for axl report and work.triggers events") %}{% endcall %}
   <div class="delivery-webhook">
     {% if !p.signals.webhook.enabled %}
     <p class="muted">Webhooks need AXL_SECRET_KEY on the server.</p>
     {% else %}
-    {% if let Some((url, secret)) = p.signals.webhook.fresh %}
+    {% if let Some((url, task_url, secret)) = p.signals.webhook.fresh %}
     <div class="webhook-fresh" role="status">
       <p class="webhook-url">URL <code>{{ url }}</code></p>
+      <p class="webhook-url">Task hook URL <code>{{ task_url }}</code></p>
       <p class="webhook-secret">Secret <code>{{ secret }}</code></p>
       <p><strong>Copy it now; it is not shown again.</strong> Set them as <code>AXL_DELIVERY_URL</code> and <code>AXL_DELIVERY_SECRET</code> where <code>axl report</code> runs.</p>
     </div>
     {% endif %}
     {% if let Some(h) = p.signals.webhook.status %}
-    {% if p.signals.webhook.fresh.is_none() %}{% if let Some(u) = h.url %}<p class="webhook-url">URL <code>{{ u }}</code></p>{% else %}<p class="webhook-url muted">Set AXL_PUBLIC_URL to show the webhook URL.</p>{% endif %}{% endif %}
+    {% if p.signals.webhook.fresh.is_none() %}{% if let Some(u) = h.url %}<p class="webhook-url">URL <code>{{ u }}</code></p>{% if let Some(t) = h.task_url %}<p class="webhook-url">Task hook URL <code>{{ t }}</code> <span class="muted">for events that work.triggers turns into tasks; same secret</span></p>{% endif %}{% else %}<p class="webhook-url muted">Set AXL_PUBLIC_URL to show the webhook URL.</p>{% endif %}{% endif %}
     <p class="muted">Secret fingerprint <code>{{ h.fingerprint }}</code>, set <time datetime="{{ h.since.iso }}" title="{{ h.since.text }}">{{ h.since.ago }}</time>.</p>
     <div class="button-row">{% if let Some(d) = rotate %}{{ d }}{% endif %}{% if let Some(d) = delete %}{{ d }}{% endif %}</div>
     {% else %}

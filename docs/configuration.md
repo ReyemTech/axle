@@ -152,6 +152,37 @@ the task with no job. Saving refuses a name the project has no job of, and any `
 defaults (a job belongs to one project). The form shows it as **Standing job**, a choice of the
 project's jobs, **None** by default.
 
+<a id="event-triggers"></a>**Event triggers turn events into plan-first tasks.** `work.triggers`
+(per project, also from [config files](#settings-from-config-files)) maps a rule name (lowercase letters,
+digits, `-` and `_`) to `{"on", "title", "body", "key", "where", "contains", "pick",
+"priority", "job"}`, at most 20 rules:
+
+```json
+{"bugs": {"on": "webhook", "title": "Bug report", "body": "Triage the reported bug.",
+          "key": "/issue/id", "where": {"/action": "opened"},
+          "contains": {"/issue/labels": "bug"}, "pick": ["/issue/title", "/issue/url"],
+          "priority": "high"}}
+```
+
+`on: webhook` rules match events POSTed to the project's signed
+[task hook](delivery.md#task-hook); `ci_failed` and `security_alert` are accepted but do
+nothing yet. `title` is required for a webhook rule; `body` is optional. `key`, `where`,
+`contains` and `pick` take JSON pointers ([RFC 6901](https://www.rfc-editor.org/rfc/rfc6901),
+`/issue/id`), and only webhook rules have them: `where` maps a pointer to the JSON value the
+event must hold there (`7` is not `"7"`), `contains` to a substring the value there must
+contain (a non-string value is read as its JSON), and `key` must point at a value. Rules are
+tried in name order; the first whose `where`, `contains` and `key` all match wins. There is
+no template language: the task's title is your `title`, `: `, and the key's value (one line,
+at most 60 characters); its body is your `body`, then the `pick`ed values, each escaped and
+framed as untrusted data. Every trigger task needs a plan you approve. `priority` is `low`,
+`normal` (the default) or `high`, never `urgent`. `job` names a standing job of the project,
+as for [recurring tasks](#recurring-tasks).
+
+Events with the same key are one thing: while the key's latest task is open, a later event is
+a post on that task (framed the same way), not a new task; once it is done or cancelled, the
+next event opens a new one. Without a `key`, the event's delivery id is the key, so each
+event is a task of its own. A project's triggers create at most 10 tasks an hour.
+
 **Plans are written on the best model.** `work.planning_model` maps a harness to the model
 its agents write a [plan-gated](concepts.md#the-plan-gate) task's plan on, in a subagent,
 whatever model the agent itself runs: `{"claude-code": "fable", "codex": "best"}`.

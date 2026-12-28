@@ -679,6 +679,26 @@ impl PostgresStore {
         write_task_rows(&mut tx, &task, extra_projects, token, event, first_message).await?;
         insert_blocked_by(&mut tx, task.id, blocked_by, event.at).await?;
         if let Some(r) = source_ref {
+            // The lock makes the count and the insert below one step per source and
+            // project, so concurrent inserts cannot all read the count under the cap.
+            if let Some(cap) = r.cap {
+                sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+                    .bind(format!(
+                        "axl-ref-cap:{}:{}:{}",
+                        self.db.scope_id().as_uuid(),
+                        r.source,
+                        task.project_id.as_uuid()
+                    ))
+                    .execute(&mut *tx)
+                    .await?;
+                let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM external_refs WHERE scope_id=$1 AND source=$2 AND project_id=$3 AND created_at >= $4")
+                    .bind(self.db.scope_id().as_uuid()).bind(&r.source).bind(task.project_id.as_uuid()).bind(cap.since)
+                    .fetch_one(&mut *tx).await?;
+                if n >= i64::from(cap.max) {
+                    tx.rollback().await?;
+                    return Ok(TaskInsert::SourceCapped);
+                }
+            }
             let inserted = sqlx::query("INSERT INTO external_refs (scope_id,source,host,external_id,task_id,project_id,canonical_url,metadata_json,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9) ON CONFLICT (scope_id,source,host,external_id) DO NOTHING")
                 .bind(self.db.scope_id().as_uuid()).bind(&r.source).bind(&r.host).bind(&r.external_id)
                 .bind(task.id.as_uuid()).bind(task.project_id.as_uuid()).bind(&r.canonical_url)

@@ -397,6 +397,7 @@ impl RegistryService {
                 .to_string(),
             created_at: self.clock.now(),
             standing_job_id: None,
+            cap: None,
         };
         self.tasks
             .create_from_source(task, reference)

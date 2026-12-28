@@ -835,6 +835,16 @@ impl SqliteStore {
         .await?;
         insert_blocked_by(&mut tx, in_scope, task.id, blocked_by, event.at).await?;
         if let Some(r) = source_ref {
+            // SQLite has one writer, so this count and the insert below cannot race.
+            if let Some(cap) = r.cap {
+                let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM external_refs WHERE scope_id = ?1 AND source = ?2 AND project_id = ?3 AND created_at >= ?4")
+                    .bind(in_scope).bind(&r.source).bind(task.project_id.to_string()).bind(ts::enc(cap.since))
+                    .fetch_one(&mut *tx).await?;
+                if n >= i64::from(cap.max) {
+                    tx.rollback().await?;
+                    return Ok(TaskInsert::SourceCapped);
+                }
+            }
             let inserted = sqlx::query("INSERT OR IGNORE INTO external_refs (scope_id,source,host,external_id,task_id,project_id,canonical_url,metadata_json,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?9)")
                 .bind(in_scope).bind(&r.source).bind(&r.host).bind(&r.external_id).bind(task.id.to_string())
                 .bind(task.project_id.to_string()).bind(&r.canonical_url).bind(&r.metadata_json).bind(ts::enc(r.created_at))

@@ -204,3 +204,133 @@ async fn webhook_inner(
     .await
     .map_err(IntoResponse::into_response)
 }
+
+/// The largest task hook body accepted.
+pub const TASK_HOOK_BODY_MAX: usize = 64 * 1024;
+
+/// `POST /hooks/task/{hook_id}`: an event for the project's `work.triggers`, signed like the
+/// delivery hook with the same hook id and secret. Checked in order: an unknown hook (or
+/// webhooks off) is `404`; a body over 64 KB is `413`; over 60 a minute (its own bucket) is
+/// `429`; missing or garbled headers, a timestamp more than 300 s off, a bad signature or no
+/// `X-Axl-Delivery` is `401` (no body); a body that is not JSON is `400`; a delivery id
+/// already seen is `409`. Then: no matching rule is `202 {"outcome":"ignored"}`, an event for a
+/// key whose task is open is `200 {"outcome":"folded"}`, the project's hourly cap is `429`,
+/// otherwise `202 {"outcome":"created","task":"axl-…"}`.
+pub async fn task_webhook(
+    State(state): State<AppState>,
+    axum::extract::Path(hook_id): axum::extract::Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Body,
+) -> Response {
+    match task_webhook_inner(&state, &hook_id, &headers, body).await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+#[allow(clippy::result_large_err)]
+async fn task_webhook_inner(
+    state: &AppState,
+    hook_id: &str,
+    headers: &HeaderMap,
+    body: axum::body::Body,
+) -> Result<Response, Response> {
+    use crate::service::triggers::{DELIVERY_FORGE, Outcome, TriggerService};
+    let internal = |e: &dyn std::fmt::Display| ApiError::internal(e.to_string()).into_response();
+    let (project, secret) = state
+        .delivery
+        .open_hook(hook_id)
+        .await
+        .map_err(|e| internal(&e))?
+        .ok_or_else(|| bare(StatusCode::NOT_FOUND))?;
+    let bytes = axum::body::to_bytes(body, TASK_HOOK_BODY_MAX)
+        .await
+        .map_err(|_| bare(StatusCode::PAYLOAD_TOO_LARGE))?;
+    let now = state.clock.now();
+    if let Err(retry) = state
+        .hook_limit
+        .check(state.store.as_ref(), &format!("task:{hook_id}"), now)
+        .await
+    {
+        return Err(super::rate_limited(retry));
+    }
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let unauthorized = || bare(StatusCode::UNAUTHORIZED);
+    let ts: i64 = header("x-axl-timestamp")
+        .and_then(|v| v.trim().parse().ok())
+        .ok_or_else(unauthorized)?;
+    if (now.unix_timestamp() - ts).abs() > HOOK_SKEW_SECS {
+        return Err(unauthorized());
+    }
+    let signature = header("x-axl-signature").ok_or_else(unauthorized)?;
+    if !crate::delivery::seal::verify(&secret, ts, &bytes, signature) {
+        return Err(unauthorized());
+    }
+    let delivery_id = header(DELIVERY_HEADER)
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && id.len() <= 200)
+        .ok_or_else(unauthorized)?;
+    // Parsed before the id is claimed, so a garbled body does not use the id up.
+    let event: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| bad(format!("invalid event: {e}")).into_response())?;
+    let host = project.to_string();
+    if !state
+        .store
+        .claim_webhook_delivery(DELIVERY_FORGE, &host, delivery_id, now)
+        .await
+        .map_err(|e| internal(&e))?
+    {
+        return Err(conflict().into_response());
+    }
+    let project = state
+        .store
+        .get_project(project)
+        .await
+        .map_err(|e| internal(&e))?
+        .ok_or_else(|| bare(StatusCode::NOT_FOUND))?;
+    let triggers = TriggerService::new(
+        state.store.clone(),
+        state.clock.clone(),
+        state.tasks.clone(),
+        state.messages.clone(),
+    );
+    let outcome = triggers
+        .webhook(&project, delivery_id, &event)
+        .await
+        .map_err(|e| internal(&e))?;
+    // Finished only once the event is applied: a failed or capped one keeps its
+    // `processing` claim, which a retry with the same id takes over after
+    // `WEBHOOK_CLAIM_STALE`.
+    if !matches!(outcome, Outcome::Capped) {
+        state
+            .store
+            .finish_webhook_delivery(DELIVERY_FORGE, &host, delivery_id, now)
+            .await
+            .map_err(|e| internal(&e))?;
+    }
+    Ok(match outcome {
+        Outcome::Ignored => (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({"outcome": "ignored"})),
+        )
+            .into_response(),
+        Outcome::Folded(task) => (
+            StatusCode::OK,
+            Json(
+                serde_json::json!({"outcome": "folded", "task": crate::domain::short_id(task.id)}),
+            ),
+        )
+            .into_response(),
+        Outcome::Created(task) => (
+            StatusCode::ACCEPTED,
+            Json(
+                serde_json::json!({"outcome": "created", "task": crate::domain::short_id(task.id)}),
+            ),
+        )
+            .into_response(),
+        Outcome::Capped => ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "this project's triggers created their 10 tasks this hour; try again later",
+        )
+        .into_response(),
+    })
+}

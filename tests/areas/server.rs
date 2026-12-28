@@ -39,6 +39,8 @@ mod http_operator;
 mod http_sources;
 #[path = "../http_starting.rs"]
 mod http_starting;
+#[path = "../http_task_hook.rs"]
+mod http_task_hook;
 #[path = "../http_usage.rs"]
 mod http_usage;
 #[path = "../http_v1.rs"]

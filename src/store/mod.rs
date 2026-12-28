@@ -406,6 +406,13 @@ pub trait Store: Send + Sync {
         source: &str,
         host: &str,
     ) -> StoreResult<Option<ExternalRef>>;
+    /// How many refs of `source` in `project` were created at or after `since`.
+    async fn count_external_refs_since(
+        &self,
+        source: &str,
+        project: ProjectId,
+        since: OffsetDateTime,
+    ) -> StoreResult<u32>;
     async fn list_external_refs_for_task(&self, task: TaskId) -> StoreResult<Vec<ExternalRef>>;
     async fn list_external_refs_for_tasks(&self, tasks: &[TaskId])
     -> StoreResult<Vec<ExternalRef>>;

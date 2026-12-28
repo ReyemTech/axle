@@ -855,6 +855,7 @@ fn import_input(
             metadata_json: "{}".into(),
             created_at: NOW,
             standing_job_id: None,
+            cap: None,
         },
     )
 }
@@ -1397,5 +1398,139 @@ store_matrix!(
         assert_eq!(effects[0].kind, "comment_cancelled_close");
         let payload: serde_json::Value = serde_json::from_str(&effects[0].payload_json).unwrap();
         assert_eq!(payload["reason"], "not a supported request");
+    }
+);
+
+store_matrix!(
+    racing_trigger_refs_create_one_task_and_count_by_project_and_hour,
+    |store: Arc<dyn Store>| async move {
+        let project = store
+            .upsert_project("example/trigger", "Trigger", NOW)
+            .await
+            .unwrap();
+        let tasks = Arc::new(TaskService::new(
+            store.clone(),
+            Arc::new(TestClock::new(NOW)),
+            Duration::minutes(15),
+            Duration::hours(2),
+            Duration::seconds(90),
+        ));
+        let draft = |at: OffsetDateTime| ExternalRefDraft {
+            source: "trigger".into(),
+            host: format!("{}/bugs/00112233aabbccdd", project.id),
+            external_id: "0".into(),
+            canonical_url: String::new(),
+            metadata_json: "{}".into(),
+            created_at: at,
+            standing_job_id: None,
+            cap: None,
+        };
+        let new = |title: &str| NewTask {
+            project_id: project.id,
+            title: title.into(),
+            requires_plan: Some(true),
+            ..NewTask::default()
+        };
+        // Two events for the same key race to open its first task: one writes it, the
+        // other gets that task back.
+        let (a, b) = tokio::join!(
+            tasks.create_from_source_checked(new("a"), draft(NOW)),
+            tasks.create_from_source_checked(new("b"), draft(NOW)),
+        );
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!(a.0.id, b.0.id);
+        assert_eq!([a.1, b.1].iter().filter(|c| **c).count(), 1);
+        let hour_ago = NOW - Duration::hours(1);
+        assert_eq!(
+            store
+                .count_external_refs_since("trigger", project.id, hour_ago)
+                .await
+                .unwrap(),
+            1
+        );
+        // An older ref, another source or another project is not counted.
+        let mut old = draft(NOW - Duration::minutes(61));
+        old.external_id = "1".into();
+        tasks
+            .create_from_source_checked(new("old"), old)
+            .await
+            .unwrap();
+        let mut other = draft(NOW);
+        other.source = "schedule".into();
+        tasks
+            .create_from_source_checked(new("other"), other)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .count_external_refs_since("trigger", project.id, hour_ago)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .count_external_refs_since("trigger", ProjectId::new(), hour_ago)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+);
+
+store_matrix!(
+    a_capped_ref_lets_only_one_concurrent_insert_past_the_cap,
+    |store: Arc<dyn Store>| async move {
+        let project = store
+            .upsert_project("example/capped", "Capped", NOW)
+            .await
+            .unwrap();
+        let tasks = Arc::new(TaskService::new(
+            store.clone(),
+            Arc::new(TestClock::new(NOW)),
+            Duration::minutes(15),
+            Duration::hours(2),
+            Duration::seconds(90),
+        ));
+        let draft = |key: &str| ExternalRefDraft {
+            source: "trigger".into(),
+            host: format!("{}/bugs/{key}", project.id),
+            external_id: "0".into(),
+            canonical_url: String::new(),
+            metadata_json: "{}".into(),
+            created_at: NOW,
+            standing_job_id: None,
+            cap: Some(axle::store::RefCap {
+                max: 3,
+                since: NOW - Duration::hours(1),
+            }),
+        };
+        let new = || NewTask {
+            project_id: project.id,
+            title: "t".into(),
+            ..NewTask::default()
+        };
+        for key in ["a", "b"] {
+            tasks
+                .create_from_source_checked(new(), draft(key))
+                .await
+                .unwrap();
+        }
+        let results = futures_util::future::join_all(
+            ["c", "d", "e", "f"].map(|k| tasks.create_from_source_checked(new(), draft(k))),
+        )
+        .await;
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        assert!(results.iter().all(|r| matches!(
+            r,
+            Ok(_) | Err(axle::service::tasks::TaskError::SourceCapped)
+        )));
+        assert_eq!(
+            store
+                .count_external_refs_since("trigger", project.id, NOW - Duration::hours(1))
+                .await
+                .unwrap(),
+            3
+        );
     }
 );

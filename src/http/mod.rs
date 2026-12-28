@@ -1126,6 +1126,10 @@ pub(crate) fn router_with(state: AppState, extensions: Router) -> Router {
             "/hooks/delivery/{hook_id}",
             axum::routing::post(delivery::webhook),
         )
+        .route(
+            "/hooks/task/{hook_id}",
+            axum::routing::post(delivery::task_webhook),
+        )
         .nest(
             "/v1",
             v1::routes()

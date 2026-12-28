@@ -614,6 +614,7 @@ fn external_ref(
         metadata_json,
         created_at: now,
         standing_job_id: None,
+        cap: None,
     })
 }
 

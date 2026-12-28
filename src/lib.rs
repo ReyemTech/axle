@@ -51,6 +51,8 @@ pub mod store;
 #[cfg(feature = "server")]
 pub mod supervise;
 #[cfg(feature = "server")]
+pub mod trigger;
+#[cfg(feature = "server")]
 pub mod ui;
 pub mod usage;
 pub mod version;
