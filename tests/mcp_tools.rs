@@ -1382,7 +1382,6 @@ store_matrix!(human_question_task_update_accepts_choices, |store: Arc<
     )
     .await;
     let stored = server
-        .state
         .store
         .get_task(id.parse().unwrap())
         .await

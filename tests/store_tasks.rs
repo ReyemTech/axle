@@ -4497,7 +4497,7 @@ store_matrix!(human_question_answer_resumes_owner_once, |store: Arc<
         env.svc
             .answer_human_question(task.id, revision, "Preview", None)
             .await,
-        Err(crate::service::tasks::TaskError::RequestChanged)
+        Err(TaskError::RequestChanged)
     ));
 });
 
