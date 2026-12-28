@@ -780,8 +780,10 @@ async fn store_calls_per_route() {
     // Rebases 2/5: the cards' "overlaps #N (same code)" chips read every live branch's
     // hunks once per render (`live_branch_hunks`, one read).
     // Standing jobs 3/5: the cards' "Standing job" chips read their jobs' names once per
-    // render (`list_task_standing_jobs`, one batched read, none without cards).
-    budget("board, boosted", &board_boosted, 42);
+    // render (`list_task_standing_jobs`, one batched read, none without cards). The claimed
+    // cards' spec-wait explanation also reads their linked PRs once as a batch to find each
+    // open head (`task_prs`), in addition to the stage board's placement lookup.
+    budget("board, boosted", &board_boosted, 43);
     // Hiding a plan card rebuilds it, with its plan's `plan_submitted` event (one read).
     budget("snooze in place", &snooze, 6);
     budget("ack in place", &ack, 7);
