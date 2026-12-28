@@ -196,7 +196,8 @@ pub async fn check(root: &Path, specs: &[Spec]) -> Vec<SpecResult> {
         };
         let mut ran = run::run(root, &rule, &command, "", None, &mut stop).await;
         let no_tests_matched = cargo_test_command(&spec.run)
-            && (ran.test_counts.is_explicit_zero() || zero_tests_output(&ran.output));
+            && (ran.test_counts.is_explicit_zero()
+                || (cargo_nextest_command(&spec.run) && zero_tests_output(&ran.output)));
         if no_tests_matched {
             if !ran.output.is_empty() {
                 ran.output.push('\n');
@@ -244,7 +245,7 @@ fn cargo_nextest_no_tests_fail(command: &str) -> String {
     let before_harness = rest.split_once(" -- ").map_or(rest, |(before, _)| before);
     if before_harness
         .split_whitespace()
-        .any(|arg| arg == "--no-tests=fail")
+        .any(|arg| arg == "--no-tests" || arg.starts_with("--no-tests="))
     {
         command.to_string()
     } else {
@@ -254,13 +255,17 @@ fn cargo_nextest_no_tests_fail(command: &str) -> String {
 
 /// Whether a spec directly invokes Cargo's test or nextest runner.
 fn cargo_test_command(command: &str) -> bool {
-    ["cargo test", "cargo nextest run"]
-        .into_iter()
-        .any(|prefix| {
-            command.strip_prefix(prefix).is_some_and(|rest| {
-                rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace)
-            })
-        })
+    cargo_command(command, "cargo test") || cargo_nextest_command(command)
+}
+
+fn cargo_nextest_command(command: &str) -> bool {
+    cargo_command(command, "cargo nextest run")
+}
+
+fn cargo_command(command: &str, prefix: &str) -> bool {
+    command
+        .strip_prefix(prefix)
+        .is_some_and(|rest| rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace))
 }
 
 /// Nextest says this directly when its zero-test policy is configured. Cargo test's count
@@ -268,7 +273,9 @@ fn cargo_test_command(command: &str) -> bool {
 fn zero_tests_output(output: &str) -> bool {
     output.lines().any(|line| {
         let line = line.trim().to_ascii_lowercase();
-        line.contains("no tests to run") || line.contains("no tests matched")
+        let line = line.strip_prefix("error:").unwrap_or(&line).trim();
+        let line = line.trim_end_matches('.');
+        line == "no tests to run" || line == "no tests matched"
     })
 }
 

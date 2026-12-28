@@ -429,14 +429,21 @@ fn cargo_test_zero_match_is_rejected() {
 #[test]
 fn cargo_nextest_zero_match_is_rejected() {
     let (repo, _) = cargo_spec_repo(
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$(dirname \"$0\")/cargo.args\"\necho 'no tests to run'\nexit 0\n",
+        "#!/bin/sh\nprintf '<%s>\\n' \"$*\" >> \"$(dirname \"$0\")/cargo.args\"\necho 'no tests to run'\nexit 0\n",
         "cargo nextest run -E 'test(/^missing_test$/)'",
         "",
     );
+    let specs = repo.0.join(".axle/specs/axl-1234abcd.toml");
+    std::fs::write(
+        specs,
+        "[[spec]]\nname = \"default-no-tests-policy\"\nrun = \"cargo nextest run -E 'test(/^missing_test$/)'\"\n\n[[spec]]\nname = \"explicit-no-tests-policy\"\nrun = \"cargo nextest run --no-tests pass -E 'test(/^missing_test$/)'\"\n",
+    )
+    .unwrap();
     let out = axl_with_path(&repo.0, &["--no-report"], &repo.0.join("bin"));
     assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
     let args = std::fs::read_to_string(repo.0.join("bin/cargo.args")).unwrap();
-    assert!(args.lines().any(|arg| arg == "--no-tests=fail"), "{args}");
+    assert!(args.contains("<nextest run --no-tests=fail -E"), "{args}");
+    assert!(args.contains("<nextest run --no-tests pass -E"), "{args}");
     assert!(
         stdout(&out).contains("no tests matched"),
         "{}",
@@ -447,7 +454,7 @@ fn cargo_nextest_zero_match_is_rejected() {
 #[test]
 fn spec_preserves_real_test_runs() {
     let (repo, _) = cargo_spec_repo(
-        "#!/bin/sh\ncase \"$*\" in\n  *mixed*) echo 'running 0 tests'; echo 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'; echo 'running 1 test'; echo 'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out'; exit 1 ;;\n  *) echo 'running 1 test'; echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'; exit 0 ;;\nesac\n",
+        "#!/bin/sh\ncase \"$*\" in\n  *mixed*) echo 'running 0 tests'; echo 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'; echo 'running 1 test'; echo 'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out'; exit 1 ;;\n  *) echo 'test log: no tests matched in a user query'; echo 'running 1 test'; echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'; exit 0 ;;\nesac\n",
         "cargo test mixed",
         "expect = \"fail\"",
     );
