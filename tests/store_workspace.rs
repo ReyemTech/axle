@@ -1008,6 +1008,44 @@ fn check_report(
 }
 
 store_matrix!(
+    a_check_without_a_session_goes_on_the_task_of_the_branchs_pr,
+    |store: Arc<dyn Store>| async move {
+        use axle::check::Status;
+        let env = Env::new(store);
+        let owner = env.session("mac").await;
+        let task = env.claimed(&owner, false).await;
+        let branch = format!("fix/{}", axle::domain::short_id(task.id));
+        let head = "a".repeat(40);
+        let report = check_report(&head, Status::Pass, None);
+        let got = env
+            .svc
+            .record_check_for_project(
+                project_of(&owner),
+                &branch,
+                "creed",
+                "creed-token",
+                &report,
+                &[],
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(got.iter().map(|t| t.id).collect::<Vec<_>>(), vec![task.id]);
+        let check = env
+            .store
+            .latest_check(task.id, &head)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(check.actor, Actor::Human);
+        let payload = check.payload.unwrap();
+        assert_eq!(payload["host"], "creed");
+        assert_eq!(payload["token_label"], "creed-token");
+        assert_eq!(payload["current"], false);
+    }
+);
+
+store_matrix!(
     a_check_goes_on_held_tasks_on_its_branch_and_latest_check_reads_by_head,
     |store: Arc<dyn Store>| async move {
         use axle::check::Status;

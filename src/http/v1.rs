@@ -2224,8 +2224,16 @@ pub struct PushReply {
 
 #[derive(Debug, Deserialize)]
 pub struct ChecksRequest {
-    pub session_id: SessionId,
-    /// The checked branch: the result goes on the tasks the session holds on it.
+    #[serde(default)]
+    pub session_id: Option<SessionId>,
+    #[serde(default)]
+    pub project_key: Option<String>,
+    #[serde(default)]
+    pub folder: Option<String>,
+    #[serde(default)]
+    pub host: String,
+    /// The checked branch: session checks retain their old ownership routing; sessionless
+    /// checks are scoped to this project and linked PR/task branch.
     pub branch: String,
     /// The run included uncommitted changes, so it does not pass `head` (absent: clean).
     #[serde(default)]
@@ -2240,8 +2248,7 @@ pub struct ChecksRequest {
 
 #[derive(Debug, Serialize)]
 pub struct ChecksReply {
-    /// The short ids of the tasks the result was recorded on; empty when the session holds
-    /// no task on that branch.
+    /// The short ids of the tasks the result was recorded on; empty when no task matched.
     pub tasks: Vec<String>,
 }
 
@@ -2250,19 +2257,64 @@ pub struct ChecksReply {
 async fn checks(
     State(state): State<AppState>,
     Extension(AuthToken(token)): Extension<AuthToken>,
+    Extension(crate::http::AuthKind(kind)): Extension<crate::http::AuthKind>,
     Json(req): Json<ChecksRequest>,
 ) -> Result<Json<ChecksReply>, ApiError> {
-    let r = session_for(&state, token, req.session_id).await?;
-    let tasks = state
-        .tasks
-        .record_check(&r, &req.branch, &req.report, &req.specs, req.dirty)
+    let tasks = if let Some(session) = req.session_id {
+        let r = session_for(&state, token, session).await?;
+        state
+            .tasks
+            .record_check(&r, &req.branch, &req.report, &req.specs, req.dirty)
+            .await
+    } else {
+        if !matches!(
+            kind,
+            crate::domain::TokenKind::Agent | crate::domain::TokenKind::Run
+        ) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "an enrolled machine token is required",
+            ));
+        }
+        let project = IdentityService::find_project(
+            &*state.store,
+            req.project_key.as_deref(),
+            req.folder.as_deref(),
+            &req.host,
+        )
         .await
-        .map_err(|e| match e {
-            e @ crate::service::tasks::TaskError::InvalidField { .. } => {
-                ApiError::new(StatusCode::BAD_REQUEST, e.to_string())
-            }
-            e => ApiError::internal(e),
-        })?;
+        .map_err(identity_error)?;
+        let Some(project) = project else {
+            return Ok(Json(ChecksReply { tasks: Vec::new() }));
+        };
+        let label = state
+            .store
+            .list_tokens()
+            .await
+            .map_err(ApiError::internal)?
+            .into_iter()
+            .find(|t| t.id == token && t.revoked_at.is_none())
+            .map(|t| t.label)
+            .unwrap_or_else(|| "enrolled machine".into());
+        state
+            .tasks
+            .record_check_for_project(
+                project.id,
+                &req.branch,
+                &req.host,
+                &label,
+                &req.report,
+                &req.specs,
+                req.dirty,
+            )
+            .await
+    }
+    .map_err(|e| match e {
+        e @ crate::service::tasks::TaskError::InvalidField { .. } => {
+            ApiError::new(StatusCode::BAD_REQUEST, e.to_string())
+        }
+        e => ApiError::internal(e),
+    })?;
     Ok(Json(ChecksReply {
         tasks: tasks
             .iter()
