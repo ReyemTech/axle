@@ -876,10 +876,11 @@ pub static KEYS: [KeySpec; 84] = [
         label: "Event triggers",
         help: "Rules that turn an event into a plan-first task in this project. The value is \
                {\"name\": {\"on\", \"title\", \"body\", \"key\", \"where\", \"contains\", \
-               \"pick\", \"priority\", \"job\"}}, at most 20; a name is lowercase letters, \
+               \"pick\", \"priority\", \"job\", \"min_severity\"}}, at most 20; a name is lowercase letters, \
                digits, - and _. on: webhook (an event POSTed, signed, to the project's task \
                hook); ci_failed (the repo's default branch going red; only title, body, priority \
-               and job); security_alert is reserved and does nothing yet. key, \
+               and job); security_alert watches Dependabot and code scanning alerts and accepts \
+               min_severity low, medium, high or critical. key, \
                where, contains and pick take JSON pointers (/issue/id): where maps a pointer \
                to the value it must equal, contains to a substring it must hold, key says \
                which events are the same thing (one open task each; later ones post on it), \
@@ -1952,10 +1953,10 @@ fn trigger_pointer(rule: &str, what: &str, p: &Value) -> Result<String, String> 
 }
 
 /// `work.triggers`: each rule's `on` is required, and `title` for an `on: webhook` rule;
-/// `key`, `where`, `contains` and `pick` only belong to webhook rules. `priority` is never
-/// urgent.
+/// `key`, `where`, `contains` and `pick` only belong to webhook rules. `min_severity` only
+/// belongs to security alert rules. `priority` is never urgent.
 fn triggers(v: &Value) -> Result<Value, String> {
-    const COMMON: &[&str] = &["on", "title", "body", "priority", "job"];
+    const COMMON: &[&str] = &["on", "title", "body", "priority", "job", "min_severity"];
     const WEBHOOK: &[&str] = &["key", "where", "contains", "pick"];
     let o = v
         .as_object()
@@ -1984,10 +1985,11 @@ fn triggers(v: &Value) -> Result<Value, String> {
                 )
             })?;
         let webhook = on == "webhook";
-        if let Some(extra) = f
-            .keys()
-            .find(|k| !COMMON.contains(&k.as_str()) && !(webhook && WEBHOOK.contains(&k.as_str())))
-        {
+        let security_alert = on == "security_alert";
+        if let Some(extra) = f.keys().find(|k| {
+            (!COMMON.contains(&k.as_str()) && !(webhook && WEBHOOK.contains(&k.as_str())))
+                || (k.as_str() == "min_severity" && !security_alert)
+        }) {
             return Err(format!(
                 "trigger {name} has an unknown field {extra:?} for on: {on}"
             ));
@@ -2024,6 +2026,14 @@ fn triggers(v: &Value) -> Result<Value, String> {
                 .map_err(|why| format!("trigger {name} {why}"))?,
         };
         rule.insert("priority".into(), priority);
+        if security_alert {
+            let severity = match f.get("min_severity") {
+                None => json!("low"),
+                Some(_) => field(f, "min_severity", &["low", "medium", "high", "critical"])
+                    .map_err(|why| format!("trigger {name} {why}"))?,
+            };
+            rule.insert("min_severity".into(), severity);
+        }
         match f.get("job") {
             None | Some(Value::Null) => {}
             Some(j) => match j.as_str().map(str::trim) {
@@ -2946,6 +2956,7 @@ impl Effective {
                         .filter(|p| *p != crate::domain::Priority::Urgent)
                         .unwrap_or_default(),
                     job: str_at("job").map(str::to_string),
+                    min_severity: str_at("min_severity").map(str::to_string),
                 })
             })
             .collect();

@@ -1007,7 +1007,8 @@ env lines and can be piped or redirected as is.
 1. It starts a page on `127.0.0.1` and opens it; the page sends Axle's App manifest to
    GitHub's new-App form (yours, or the organization's with `--org`). The manifest holds
    the permissions (Metadata read, Contents and Pull requests read and write, Checks read,
-   Commit statuses read and write, Deployments read, Merge queues read; Workflows read and write with
+   Commit statuses read and write, Deployments read, Merge queues read, Dependabot alerts read,
+   and Code scanning alerts read; Workflows read and write with
    `--workflows`, without which the App cannot merge PRs that change `.github/workflows/`,
    and the command says so), the webhook events, the webhook URL, and the install callback
    (`/v1/forge/github/install/callback` as setup URL and OAuth callback, with "request

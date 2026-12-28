@@ -378,3 +378,82 @@ async fn a_failed_status_past_the_first_page_of_contexts_is_red() {
     assert_eq!(f.rules.observe(&repo(), &hint()).await.unwrap(), 1);
     assert!(f.tasks().await[0].body.contains("> commit status"));
 }
+
+#[tokio::test]
+async fn security_alert_is_re_read_filtered_and_closed_after_dismissal() {
+    let f = fixture().await;
+    axle::service::settings::set(
+        &*f.store,
+        f.clock.now(),
+        SettingScope::Project(f.project.id),
+        "work.triggers",
+        &json!({"security": {"on": "security_alert", "title": "Review security alert", "min_severity": "high"}}),
+    )
+    .await
+    .unwrap();
+    let hint = vec![WebhookHint::Alert {
+        kind: "dependabot".into(),
+        number: 7,
+    }];
+    f.stub.get(
+        "/repos/acme/web/dependabot/alerts/7",
+        vec![
+            StubResponse::ok(json!({"number": 7, "state": "open", "security_advisory": {
+                "severity": "medium", "summary": "old data from the webhook"}})),
+            StubResponse::ok(json!({"number": 7, "state": "open", "security_advisory": {
+                "severity": "critical", "summary": "Unsafe dependency"}})),
+            StubResponse::ok(
+                json!({"number": 7, "state": "dismissed", "security_advisory": {
+                "severity": "critical", "summary": "Unsafe dependency"}}),
+            ),
+        ],
+    );
+    assert_eq!(f.rules.observe(&repo(), &hint).await.unwrap(), 0);
+    assert!(f.tasks().await.is_empty());
+    assert_eq!(f.rules.observe(&repo(), &hint).await.unwrap(), 1);
+    let task = f.tasks().await.remove(0);
+    assert_eq!(task.title, "Review security alert");
+    let refs = f.store.list_external_refs_for_task(task.id).await.unwrap();
+    assert_eq!(refs[0].host, "acme/web/dependabot/7");
+    assert!(task.requires_plan);
+    assert!(task.body.contains("Unsafe dependency"));
+    assert!(!task.body.contains("old data from the webhook"));
+    assert_eq!(f.rules.observe(&repo(), &hint).await.unwrap(), 1);
+    assert_eq!(
+        f.store.get_task(task.id).await.unwrap().unwrap().status,
+        TaskStatus::Cancelled
+    );
+    assert_eq!(f.rules.observe(&repo(), &hint).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn security_alert_reconcile_catches_up_newest_open_alerts() {
+    let f = fixture().await;
+    axle::service::settings::set(
+        &*f.store,
+        f.clock.now(),
+        SettingScope::Project(f.project.id),
+        "work.triggers",
+        &json!({"security": {"on": "security_alert", "min_severity": "low"}}),
+    )
+    .await
+    .unwrap();
+    f.stub.get(
+        "/repos/acme/web/dependabot/alerts?state=open&sort=created&direction=desc&per_page=20",
+        vec![StubResponse::ok(json!([{"number": 11}]))],
+    );
+    f.stub.get(
+        "/repos/acme/web/code-scanning/alerts?state=open&sort=created&direction=desc&per_page=20",
+        vec![StubResponse::ok(json!([]))],
+    );
+    f.stub.get(
+        "/repos/acme/web/dependabot/alerts/11",
+        vec![StubResponse::ok(
+            json!({"number": 11, "state": "open", "security_advisory": {
+            "severity": "high", "summary": "Unsafe dependency"}}),
+        )],
+    );
+    assert_eq!(f.rules.reconcile().await.unwrap(), 1);
+    assert_eq!(f.rules.reconcile().await.unwrap(), 0);
+    assert_eq!(f.tasks().await.len(), 1);
+}

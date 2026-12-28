@@ -473,7 +473,7 @@ async fn work(
                     .cloned()
                     .collect();
                 let r = enqueue_hints(&*t.store, repo, &hints, Some(&detail), now).await?;
-                let source_count = if let Some(client) = &t.merger {
+                let mut source_count = if let Some(client) = &t.merger {
                     let source = GithubTaskSource::new(
                         t.store.clone(),
                         client.clone(),
@@ -509,23 +509,24 @@ async fn work(
                                 .map_err(ForgeApplyError::Source)?;
                         }
                     }
-                    // `work.triggers`' `ci_failed` rules, on a finished default-branch check.
-                    if let Some(r) = RepoRef::parse(&repo.path) {
-                        imported += crate::delivery::github::event_rules::GithubEventRules::new(
-                            t.store.clone(),
-                            client.clone(),
-                            t.tasks.clone(),
-                            t.messages.clone(),
-                            t.clock.clone(),
-                        )
-                        .observe(&r, &hints)
-                        .await
-                        .map_err(ForgeApplyError::Source)?;
-                    }
                     imported
                 } else {
                     0
                 };
+                // Event triggers need only the read credential; task-source lifecycle writes
+                // above retain their existing merger requirement.
+                if let (Some(client), Some(r)) = (&t.review_client, RepoRef::parse(&repo.path)) {
+                    source_count += crate::delivery::github::event_rules::GithubEventRules::new(
+                        t.store.clone(),
+                        client.clone(),
+                        t.tasks.clone(),
+                        t.messages.clone(),
+                        t.clock.clone(),
+                    )
+                    .observe(&r, &hints)
+                    .await
+                    .map_err(ForgeApplyError::Source)?;
+                }
                 // A push to the bound config repo's branch queues its sync (the binding row
                 // is the queue; the workers' config sync reads it), and a push to a project
                 // repo's default branch its `.axle/config.toml` sync.

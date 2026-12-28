@@ -79,6 +79,7 @@ pub async fn enqueue_hints(
             // never confuse an issue number with a pull request number.
             // The head hint beside it covers the engine's side.
             WebhookHint::DefaultBranchChecks(_) => {}
+            WebhookHint::Alert { .. } => {}
             WebhookHint::Issue(_) | WebhookHint::ProjectItem { .. } => {
                 numbers.insert(REPO_WORK);
             }

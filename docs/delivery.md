@@ -874,6 +874,20 @@ delivery is caught up.
 
 The next red after a closed task opens a new one whose body names the previous task.
 
+### Security alerts
+
+A [`security_alert` rule](configuration.md#event-triggers) reads Dependabot and code scanning
+alerts from the project's repository. Alert webhooks are only hints: Axle re-reads each alert
+from GitHub before applying the rule. The minimum severity filters which open alerts create a
+plan-first task; tasks are keyed by `<repo>/<kind>/<number>`. When GitHub reports the alert as
+fixed or dismissed, an unclaimed task is cancelled and a claimed task gets a note. The engine
+reconcile pass lists the newest 20 open alerts of each kind to catch up after missed events.
+
+The GitHub App needs **Dependabot alerts: read** (`vulnerability_alerts`) and **Code scanning
+alerts: read** (`security_events`), and must subscribe to the `dependabot_alert` and
+`code_scanning_alert` webhook events. Existing installations must accept the added permissions
+in GitHub; use `axl github app sync` to see what is missing.
+
 ### Webhooks
 
 GitHub can tell Axle when something changes instead of waiting for the next read. Webhooks
