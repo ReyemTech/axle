@@ -76,8 +76,8 @@ exits 2. Each `"type":"result"` line's `total_cost_usd` in the stream (Claude Co
 each `"type":"turn.completed"` line's tokens priced with `AXL_EVAL_CODEX_PRICES` (Codex
 reports no cost; default `1.25,0.125,10` USD per million input, cached input and output
 tokens, an estimate) count toward `AXL_EVAL_MAX_USD` (5): once the total passes it, no
-further run starts. `all` runs only the scenarios whose `harnesses` list the harness (the
-fake counts as `claude-code`).
+further run starts. `all` runs only the scenarios whose `harnesses` list the harness, and a
+named scenario that does not list it is refused (exit 2; the fake counts as `claude-code`).
 
 `DIR/report.json` and `DIR/report.md` give, per scenario and harness, passes over graded
 runs, the Wilson 95% interval, infrastructure failures (with reasons), cost and the failed

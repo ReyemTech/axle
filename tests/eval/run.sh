@@ -103,6 +103,8 @@ else
   IFS=, read -r -a names <<<"$scenario"
   for n in "${names[@]}"; do
     [[ -f $EVAL_ROOT/scenarios/$n.json ]] || die "no scenario $n in $EVAL_ROOT/scenarios"
+    jq -e --arg h "${harness/#fake/claude-code}" 'any(.harnesses[]; . == $h)' \
+      "$EVAL_ROOT/scenarios/$n.json" >/dev/null || die "scenario $n does not run on $harness (its harnesses)"
     scenarios+=("$EVAL_ROOT/scenarios/$n.json")
   done
 fi
