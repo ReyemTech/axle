@@ -1381,54 +1381,6 @@ impl AxleMcp {
 
     #[tool(
         description = described!(
-            "Deprecated: use `knowledge_post`. Removed in the next release."
-        ),
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = false,
-            open_world_hint = false
-        )
-    )]
-    async fn finding_post(
-        &self,
-        Extension(parts): Extension<Parts>,
-        Parameters(p): Parameters<super::knowledge::FindingPostParams>,
-    ) -> CallToolResult {
-        let me = me!(self, parts);
-        render(super::knowledge::deprecated(
-            "finding_post",
-            "knowledge_post",
-            self.knowledge_post_impl(&me, p).await,
-        ))
-    }
-
-    #[tool(
-        description = described!(
-            "Deprecated: use `knowledge_list`. Removed in the next release."
-        ),
-        annotations(
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
-    async fn finding_list(
-        &self,
-        Extension(parts): Extension<Parts>,
-        Parameters(p): Parameters<super::knowledge::FindingListParams>,
-    ) -> CallToolResult {
-        let me = me!(self, parts);
-        render(super::knowledge::deprecated(
-            "finding_list",
-            "knowledge_list",
-            self.knowledge_list_impl(&me, p).await,
-        ))
-    }
-
-    #[tool(
-        description = described!(
             "Your declared capability profile: what you are `capable` or `incapable` of \
              (capability identifiers such as `rust` or `postgres`), with optional private \
              notes. Without `capabilities` it is read; with them it is replaced (`[]` clears \

@@ -637,15 +637,9 @@ default**; nothing is installed or downloaded. Keys are owner-only settings:
 | `knowledge.embeddings_model` | the model id, or `auto`: `text-embedding-3-small` for `openai`, `amazon.titan-embed-text-v2:0` for `bedrock` (Titan and Cohere `cohere.embed-*` models work) | `auto` |
 | `knowledge.embeddings_region` | the AWS region (`bedrock` only) | `us-east-1` |
 
-**Deprecated names.** These keys were `findings.embeddings_provider`, `_endpoint`, `_model`
-and `_region`. A value stored under an old name is still read when the new key has none
-(the new key wins); the Settings page marks it "set under its old name", saving writes the
-new key, and **Reset** clears both. `settings_get` shows the new keys only. The built-in
-defaults of the provider, endpoint and model come from `AXL_KNOWLEDGE_EMBEDDINGS_PROVIDER`,
-`AXL_KNOWLEDGE_EMBEDDINGS_ENDPOINT` and `AXL_KNOWLEDGE_EMBEDDINGS_MODEL`; the old
-`AXL_FINDINGS_EMBEDDINGS_*` names are still read when the new one is unset, and the server
-logs a deprecation line at start. The old names are removed in the release after the one
-that renamed them.
+The built-in defaults of the provider, endpoint and model come from
+`AXL_KNOWLEDGE_EMBEDDINGS_PROVIDER`, `AXL_KNOWLEDGE_EMBEDDINGS_ENDPOINT` and
+`AXL_KNOWLEDGE_EMBEDDINGS_MODEL`.
 
 The provider's key is stored sealed with `AXL_SECRET_KEY`, as GitHub credentials are, and is
 never shown back, logged or put in an event. Store or replace it as the owner (the admin

@@ -1,6 +1,6 @@
 //! `knowledge_post`, `knowledge_list` and `knowledge_get`: Knowledge's tools (rules in
-//! `service::knowledge`), and the deprecated `finding_post` and `finding_list` names. A
-//! note's title, body and evidence come back framed as their author's words;
+//! `service::knowledge`). A note's title, body and evidence come back framed as their
+//! author's words;
 //! `/v1/knowledge` returns the same objects ([`finding_json`]).
 
 use schemars::JsonSchema;
@@ -136,16 +136,6 @@ async fn read_project(
         Some(n) => Ok(super::tools::project_named(&*state.store, n).await?.id),
         None => home(me),
     }
-}
-
-/// A deprecated tool name's result: the new tool's, with a `deprecated` note.
-pub(crate) fn deprecated(old: &str, new: &str, result: ToolResult) -> ToolResult {
-    result.map(|mut v| {
-        v["deprecated"] = json!(format!(
-            "{old} is now {new}; the old name is removed in the next release"
-        ));
-        v
-    })
 }
 
 impl PostInput {

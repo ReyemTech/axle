@@ -1,15 +1,12 @@
 //! `/v1/knowledge` (behind the `/v1` bearer auth): `GET` lists as `knowledge_list` does,
 //! `POST` posts as `knowledge_post` does, and `GET /v1/knowledge/summary` answers `whoami`'s
 //! `findings`, for the session the token registered (`?session=` or `X-Axl-Session`). Same
-//! objects as the tools, texts framed. The old `/v1/findings` routes are served by the same
-//! handlers with a `Deprecation: true` header for one release.
+//! objects as the tools, texts framed.
 
+use axum::Extension;
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::Response;
-use axum::routing::get;
-use axum::{Extension, Router};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -23,20 +20,6 @@ use crate::mcp::knowledge::{FindingKindParam, FindingListParams, FindingPostPara
 pub struct SessionQuery {
     #[serde(default)]
     pub session: Option<SessionId>,
-}
-
-/// `/v1/findings` and `/v1/findings/summary`, the names before Knowledge, answered with
-/// `Deprecation: true`. shortcut: removed in the release after the rename.
-pub(super) fn deprecated_routes() -> Router<AppState> {
-    async fn mark(mut res: Response) -> Response {
-        res.headers_mut()
-            .insert("deprecation", axum::http::HeaderValue::from_static("true"));
-        res
-    }
-    Router::new()
-        .route("/findings", get(list).post(post))
-        .route("/findings/summary", get(summary))
-        .layer(axum::middleware::map_response(mark))
 }
 
 /// `knowledge_list`'s parameters as a query; `paths` comma-separated.

@@ -113,10 +113,8 @@ chart's non-root user with a read-only root filesystem, and its probes are `GET 
 | `embeddings.probes.{startup,liveness,readiness}` | `10`×`60`, `10`×`3`, `5`×`3` | `periodSeconds` × `failureThreshold`; the startup probe allows 10 min for the first download. |
 
 When enabled, the chart supplies provider, endpoint and model as built-in defaults, through
-`AXL_KNOWLEDGE_EMBEDDINGS_PROVIDER`, `_ENDPOINT` and `_MODEL`. For one release it also sets the
-deprecated `AXL_FINDINGS_EMBEDDINGS_*` names, so a newer chart with an older image still wires
-TEI. They show
-as source `default` in Settings and remain editable; saved owner settings override them.
+`AXL_KNOWLEDGE_EMBEDDINGS_PROVIDER`, `_ENDPOINT` and `_MODEL`. They show as source `default`
+in Settings and remain editable; saved owner settings override them.
 The in-chart TEI endpoint requires no API key. For an external endpoint, configure any required
 key through Axle's owner settings API.
 

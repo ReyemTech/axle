@@ -2235,10 +2235,6 @@ fn row(
     } else {
         source
     };
-    let source = match e.legacy {
-        Some(old) => format!("{source}, set under its old name {old}; saving writes the new one"),
-        None => source,
-    };
     let overridden = editable
         && match scope {
             SettingScope::User => e.user.is_some(),

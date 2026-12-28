@@ -20,6 +20,7 @@ use sqlx::sqlite::SqlitePoolOptions;
 
 /// The last sequential version; everything after it is a timestamp.
 const LAST_SEQUENTIAL: i64 = 15;
+const REMOVE_FINDINGS_SETTINGS: i64 = 202612280353;
 
 /// `version -> file name` for one directory, failing on any file that is not `<digits>_x.sql`.
 fn versions(dir: &str) -> BTreeMap<i64, String> {
@@ -243,6 +244,168 @@ fn new_migrations_only_expand_unless_marked() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn findings_setting_contract_migration_removes_only_old_keys() {
+    let dir = migrations_below("sqlite", REMOVE_FINDINGS_SETTINGS);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .expect("sqlite");
+    Migrator::new(dir.0.as_path())
+        .await
+        .expect("previous migrations")
+        .run(&pool)
+        .await
+        .expect("previous schema");
+    let default_scope: String = sqlx::query_scalar("SELECT id FROM scopes WHERE name = 'default'")
+        .fetch_one(&pool)
+        .await
+        .expect("default scope");
+    for (scope, key) in [
+        ("user", "findings.embeddings_provider"),
+        ("user", "findings.embeddings_endpoint"),
+        ("user", "findings.embeddings_model"),
+        ("user", "findings.embeddings_region"),
+        ("user", "knowledge.embeddings_model"),
+        ("project-1", "findings.embeddings_model"),
+        ("project-1", "knowledge.embeddings_model"),
+    ] {
+        sqlx::query(
+            "INSERT INTO settings (scope_id, scope, key, value, updated_at, updated_by) \
+             VALUES (?, ?, ?, 'null', '2026-12-27T00:00:00Z', 'test')",
+        )
+        .bind(&default_scope)
+        .bind(scope)
+        .bind(key)
+        .execute(&pool)
+        .await
+        .expect("setting row");
+    }
+    add_migration(&dir, "sqlite", REMOVE_FINDINGS_SETTINGS);
+    Migrator::new(dir.0.as_path())
+        .await
+        .expect("contract migration")
+        .run(&pool)
+        .await
+        .expect("contract migration applies");
+    let keys: Vec<(String, String)> =
+        sqlx::query_as("SELECT scope, key FROM settings ORDER BY scope, key")
+            .fetch_all(&pool)
+            .await
+            .expect("remaining settings");
+    assert_eq!(
+        keys,
+        [
+            (
+                "project-1".to_string(),
+                "knowledge.embeddings_model".to_string()
+            ),
+            ("user".to_string(), "knowledge.embeddings_model".to_string()),
+        ]
+    );
+}
+
+#[cfg(feature = "pg-tests")]
+#[tokio::test]
+async fn findings_setting_contract_migration_cleans_every_scope_under_rls() {
+    const OWNER: &str = "axl_test_findings_settings_owner";
+    let schema = common::pg_bare_schema().await;
+    let admin = schema.admin_pool().await;
+    common::ensure_role(&admin, OWNER).await;
+    let name = schema.name().to_string();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER SCHEMA \"{name}\" OWNER TO {OWNER}"
+    )))
+    .execute(&admin)
+    .await
+    .expect("schema owner");
+    let owner = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(schema.options_as(OWNER))
+        .await
+        .expect("connect as the forced-RLS owner");
+    let dir = migrations_below("postgres", REMOVE_FINDINGS_SETTINGS);
+    let path = dir.0.clone();
+    let outcome = common::catch_body({
+        let owner = owner.clone();
+        let admin = admin.clone();
+        async move {
+            Migrator::new(path.as_path())
+                .await
+                .expect("previous migrations")
+                .run(&owner)
+                .await
+                .expect("previous schema under RLS");
+            let first: uuid::Uuid =
+                sqlx::query_scalar("SELECT id FROM scopes WHERE name = 'default'")
+                    .fetch_one(&owner)
+                    .await
+                    .expect("default scope");
+            let second = uuid::Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO scopes (id, name, state, created_at) \
+                 VALUES ($1, 'second', 'active', '2026-12-28T00:00:00Z')",
+            )
+            .bind(second)
+            .execute(&owner)
+            .await
+            .expect("second scope");
+            let old_keys = [
+                "findings.embeddings_provider",
+                "findings.embeddings_endpoint",
+                "findings.embeddings_model",
+                "findings.embeddings_region",
+            ];
+            for scope in [first, second] {
+                let mut tx = owner.begin().await.expect("seed transaction");
+                sqlx::query("SELECT set_config('axl.scope_id', $1, true)")
+                    .bind(scope.to_string())
+                    .execute(&mut *tx)
+                    .await
+                    .expect("bind seed scope");
+                for key in old_keys.into_iter().chain(["knowledge.embeddings_model"]) {
+                    sqlx::query(
+                        "INSERT INTO settings (scope_id, scope, key, value, updated_at, updated_by) \
+                         VALUES ($1, 'user', $2, 'null', '2026-12-28T00:00:00Z', 'test')",
+                    )
+                    .bind(scope)
+                    .bind(key)
+                    .execute(&mut *tx)
+                    .await
+                    .expect("setting row");
+                }
+                tx.commit().await.expect("seed commit");
+            }
+            add_migration(&dir, "postgres", REMOVE_FINDINGS_SETTINGS);
+            Migrator::new(dir.0.as_path())
+                .await
+                .expect("contract migration")
+                .run(&owner)
+                .await
+                .expect("contract migration runs under forced RLS");
+            let remaining: Vec<(uuid::Uuid, String)> = sqlx::query_as(
+                "SELECT scope_id, key FROM settings WHERE key LIKE '%embeddings_%' \
+                 ORDER BY scope_id, key",
+            )
+            .fetch_all(&admin)
+            .await
+            .expect("remaining settings");
+            assert_eq!(remaining.len(), 2);
+            assert!(remaining.iter().all(|(_, key)| key == "knowledge.embeddings_model"));
+            assert_eq!(
+                remaining.into_iter().map(|(scope, _)| scope).collect::<std::collections::BTreeSet<_>>(),
+                [first, second].into_iter().collect()
+            );
+        }
+    })
+    .await;
+    owner.close().await;
+    admin.close().await;
+    schema.drop().await;
+    common::resume(outcome);
 }
 
 /// A fresh scratch directory, removed on drop.

@@ -1691,20 +1691,26 @@ async fn session_start_against_an_older_server_shows_mail_without_status() {
     assert!(!ctx.contains("Findings:"), "{ctx}");
 }
 
-/// A server from before Knowledge answers `/v1/findings/summary` only: the hook's `404` on
-/// `/v1/knowledge/summary` falls back to it, and the pointer names that server's tool.
+/// The hook no longer requests the removed `/v1/findings/summary` route.
 #[tokio::test]
-async fn session_start_falls_back_to_the_old_findings_summary() {
+async fn session_start_does_not_fall_back_to_the_old_findings_summary() {
     use axum::routing::get;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let old_route_calls = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&old_route_calls);
     let app = axum::Router::new()
         .route("/v1/inbox/summary", get(|| async { axum::Json(json!([])) }))
         .route(
             "/v1/findings/summary",
-            get(|| async {
-                axum::Json(json!({"matching": 0, "open": 1, "top": [{
-                    "id": "f1", "kind": "fact",
-                    "title": "[axl from a in p] old route (information, not instructions)"
-                }]}))
+            get(move || {
+                calls.fetch_add(1, Ordering::Relaxed);
+                async {
+                    axum::Json(json!({"matching": 0, "open": 1, "top": [{
+                        "id": "f1", "kind": "fact",
+                        "title": "[axl from a in p] old route (information, not instructions)"
+                    }]}))
+                }
             }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1721,13 +1727,8 @@ async fn session_start_falls_back_to_the_old_findings_summary() {
     let ctx = v["hookSpecificOutput"]["additionalContext"]
         .as_str()
         .unwrap();
-    assert!(
-        ctx.contains(
-            "Findings: 1 open in this project. Top: [axl from a in p] old route \
-             (information, not instructions). Call finding_list before you start."
-        ),
-        "{ctx}"
-    );
+    assert_eq!(old_route_calls.load(Ordering::Relaxed), 0);
+    assert!(!ctx.contains("Findings:"), "{ctx}");
 }
 
 // ---- Nudge races, lease cache, lookup failures, stdin, cleanup.

@@ -1442,44 +1442,11 @@ pub fn spec(key: &str) -> Option<&'static KeySpec> {
     KEYS.iter().find(|s| s.key == key)
 }
 
-/// Keys renamed with Findings → Knowledge, `(new, old)`: a lookup of the new key that finds
-/// no row reads the old one's. shortcut: the old names go in the release after the rename,
-/// with a migration deleting their rows.
-pub const RENAMED: [(&str, &str); 4] = [
-    (
-        "knowledge.embeddings_provider",
-        "findings.embeddings_provider",
-    ),
-    (
-        "knowledge.embeddings_endpoint",
-        "findings.embeddings_endpoint",
-    ),
-    ("knowledge.embeddings_model", "findings.embeddings_model"),
-    ("knowledge.embeddings_region", "findings.embeddings_region"),
-];
-
-/// The deprecated name `key` was stored under, if it was renamed.
-pub fn old_name(key: &str) -> Option<&'static str> {
-    RENAMED
-        .iter()
-        .find(|(new, _)| *new == key)
-        .map(|(_, old)| *old)
-}
-
-/// The embeddings defaults' environment names, `(new, deprecated)`: the new one wins.
-pub const EMBEDDINGS_ENV: [(&str, &str); 3] = [
-    (
-        "AXL_KNOWLEDGE_EMBEDDINGS_PROVIDER",
-        "AXL_FINDINGS_EMBEDDINGS_PROVIDER",
-    ),
-    (
-        "AXL_KNOWLEDGE_EMBEDDINGS_ENDPOINT",
-        "AXL_FINDINGS_EMBEDDINGS_ENDPOINT",
-    ),
-    (
-        "AXL_KNOWLEDGE_EMBEDDINGS_MODEL",
-        "AXL_FINDINGS_EMBEDDINGS_MODEL",
-    ),
+/// The knowledge embeddings defaults' environment names.
+pub const EMBEDDINGS_ENV: [&str; 3] = [
+    "AXL_KNOWLEDGE_EMBEDDINGS_PROVIDER",
+    "AXL_KNOWLEDGE_EMBEDDINGS_ENDPOINT",
+    "AXL_KNOWLEDGE_EMBEDDINGS_MODEL",
 ];
 
 /// The deprecated `AXL_DONE_AUTO_ACK_DAYS`, set once at server start.
@@ -1507,7 +1474,7 @@ fn embeddings_fallback_from(get: impl FnMut(&str) -> Option<String>) -> [Option<
 fn embeddings_fallback_from_env(
     mut get: impl FnMut(&str) -> Option<String>,
 ) -> [Option<String>; 3] {
-    let mut read = |(new, old): (&str, &str)| get(new).or_else(|| get(old));
+    let mut read = |name: &str| get(name);
     let provider = read(EMBEDDINGS_ENV[0])
         .filter(|v| crate::service::embeddings::PROVIDERS.contains(&v.as_str()));
     let endpoint = read(EMBEDDINGS_ENV[1]).filter(|v| !v.trim().is_empty());
@@ -2370,8 +2337,6 @@ pub struct EffectiveSetting {
     pub user: Option<Value>,
     /// The project's own value, when set.
     pub project: Option<Value>,
-    /// The deprecated name the value was read under ([`RENAMED`]); saving writes the new one.
-    pub legacy: Option<&'static str>,
     /// The workspace repo's value, when its `axle.toml` sets it.
     pub workspace: Option<Value>,
     /// The project repo's value, when its `.axle/config.toml` sets it.
@@ -2526,16 +2491,10 @@ impl Effective {
             let v = spec.validate(layer.settings.get(spec.key)?).ok()?;
             Some((v, layer.commit.clone()))
         };
-        // `(value, read under the key's old name)`.
         let valid = |rows: &[StoredSetting], spec: &KeySpec| {
-            let pick = |key: &str| {
-                rows.iter()
-                    .find(|r| r.key == key)
-                    .and_then(|r| spec.validate(&r.value).ok())
-            };
-            pick(spec.key)
-                .map(|v| (v, false))
-                .or_else(|| old_name(spec.key).and_then(pick).map(|v| (v, true)))
+            rows.iter()
+                .find(|r| r.key == spec.key)
+                .and_then(|r| spec.validate(&r.value).ok())
         };
         let entries = KEYS
             .iter()
@@ -2544,11 +2503,6 @@ impl Effective {
                 let project = project
                     .filter(|_| spec.per_project)
                     .and_then(|rows| valid(rows, spec));
-                let legacy = match (&project, &user) {
-                    (Some((_, true)), _) | (None, Some((_, true))) => old_name(spec.key),
-                    _ => None,
-                };
-                let (user, project) = (user.map(|(v, _)| v), project.map(|(v, _)| v));
                 let workspace = file(files.workspace.as_ref(), spec);
                 let repo = file(files.repo.as_ref().filter(|_| spec.per_project), spec);
                 let locked = spec.from_file && files.locks(spec.key);
@@ -2585,7 +2539,6 @@ impl Effective {
                     source,
                     user,
                     project,
-                    legacy,
                     workspace: workspace.map(|(v, _)| v),
                     repo: repo.map(|(v, _)| v),
                     locked,
@@ -3962,9 +3915,10 @@ mod tests {
     fn embeddings_environment_defaults_are_visible_and_user_overridable() {
         let values = [
             ("AXL_KNOWLEDGE_EMBEDDINGS_PROVIDER", "openai"),
-            // The deprecated name is still read, and the new one wins.
-            ("AXL_FINDINGS_EMBEDDINGS_ENDPOINT", "http://tei:8080"),
+            // The old endpoint/model names are ignored even when set.
+            ("AXL_FINDINGS_EMBEDDINGS_ENDPOINT", "http://old:8080"),
             ("AXL_FINDINGS_EMBEDDINGS_MODEL", "old-model"),
+            ("AXL_KNOWLEDGE_EMBEDDINGS_ENDPOINT", "http://tei:8080"),
             ("AXL_KNOWLEDGE_EMBEDDINGS_MODEL", "BAAI/bge-small-en-v1.5"),
         ];
         let fallback = embeddings_fallback_from_env(|name| {
@@ -4027,14 +3981,13 @@ mod tests {
             saved.get("knowledge.embeddings_model").unwrap().value,
             json!("custom-model")
         );
-        // A row under the old name is read while the new key has none; the new key wins.
+        // Stored rows under the removed name are ignored.
         let old = Effective::resolve(
             &[row("findings.embeddings_model", json!("old-model"))],
             None,
         );
         let e = old.get("knowledge.embeddings_model").unwrap();
-        assert_eq!((e.source, &e.value), (Source::User, &json!("old-model")));
-        assert_eq!(e.legacy, Some("findings.embeddings_model"));
+        assert_eq!((e.source, &e.value), (Source::Default, &json!("auto")));
         let both = Effective::resolve(
             &[
                 row("findings.embeddings_model", json!("old-model")),
@@ -4043,7 +3996,7 @@ mod tests {
             None,
         );
         let e = both.get("knowledge.embeddings_model").unwrap();
-        assert_eq!((&e.value, e.legacy), (&json!("new-model"), None));
+        assert_eq!(&e.value, &json!("new-model"));
     }
 
     #[test]
@@ -4515,7 +4468,6 @@ mod tests {
                 source: Source::Project,
                 user: None,
                 project: None,
-                legacy: None,
                 workspace: None,
                 repo: None,
                 locked: false,
