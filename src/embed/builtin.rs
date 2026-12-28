@@ -153,7 +153,8 @@ impl Job for WebhookPrune {
 
 /// Per scope, on every replica (each buffers the deliveries it took): writes the buffered
 /// webhook health counts every `WEBHOOK_HEALTH_FLUSH_EVERY`, and once more when the server
-/// shuts down. A failed write is logged and kept for the next one.
+/// shuts down (`Server::serve` writes again after the requests drained, for what they
+/// counted after this). A failed write is logged and kept for the next one.
 struct WebhookHealthFlush;
 
 #[async_trait::async_trait]
