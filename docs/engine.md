@@ -265,8 +265,9 @@ patch**.
 
 **Webhook patches.** A `pull_request` delivery that closes, merges, reopens, pushes to,
 marks ready or draft, retargets (an edited base), or enqueues or dequeues a PR states that
-PR's state, draft flag, head and base outright. The webhook handler writes those fields onto
-the stored snapshot directly, with no forge read, and projects the PR's rows; the next rule
+PR's state, draft flag, head and base outright. The webhook's worker (the
+`webhook-deliveries` job, which works each delivery after the request has answered GitHub)
+writes those fields onto the stored snapshot directly, with no forge read, and projects the PR's rows; the next rule
 pass acts on it. A merge reaches the Merged stage without any GitHub request.
 
 Check, review and merge-group deliveries patch the one item they name, on an open PR only:

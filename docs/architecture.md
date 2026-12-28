@@ -492,7 +492,10 @@ The forge-neutral delivery engine (design:
 `docs/superpowers/specs/2026-12-09-delivery-engine-design.md`) is the one system that tracks
 delivery; it runs whenever a GitHub credential is configured (DE 8/8 removed the old GitHub
 poller). A trigger (a reconcile every `AXL_ENGINE_RECONCILE_SECS` while webhooks are healthy,
-else every `AXL_GITHUB_POLL_SECS`; a webhook; a nudge from the engine handle: **Recheck now**,
+else every `AXL_GITHUB_POLL_SECS`; a webhook, which the request stores on its
+`forge_webhook_deliveries` row and answers at once, and the `webhook-deliveries` job works
+(`forge::drain_webhook_deliveries`: leased claims, retries with backoff); a nudge from the
+engine handle: **Recheck now**,
 a UI merge) enqueues work in `engine_work`; the observer claims it, reads the forge through
 the `Forge` trait and stores neutral `PrSnapshot`s in `pr_snapshots`. Everything
 GitHub-specific (GraphQL, REST, the 20 % rate-budget cap) lives behind the adapter in
