@@ -1,0 +1,11 @@
+# .axle/specs/axl-ed6922f2.toml: the RLS scope check as a once-per-statement initplan
+
+[[spec]]
+name = "policies-use-initplan"
+run = "cargo test --features pg-tests --test store pg_rls::catalogue_rls_forced"
+expect = "fail"
+
+[[spec]]
+name = "unset-scope-never-reads-or-writes"
+run = "cargo test --features pg-tests --test store pg_rls::rls_unset_scope_raises"
+expect = "fail"
