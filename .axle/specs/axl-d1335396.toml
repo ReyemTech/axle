@@ -1,24 +1,19 @@
 [[spec]]
 name = "plan-auto-gates"
 run = "cargo test --test store_work store_plan::plan_auto_gates"
-expect = "fail"
 
 [[spec]]
 name = "plan-auto-races"
 run = "cargo test --test store_work store_plan::plan_auto_races"
-expect = "fail"
 
 [[spec]]
 name = "plan-auto-mcp"
 run = "cargo test --test server mcp_tools::plan_auto"
-expect = "fail"
 
 [[spec]]
 name = "plan-auto-ui"
 run = "cargo test --test ui plan_gate::plan_auto"
-expect = "fail"
 
 [[spec]]
 name = "plan-auto-wake"
 run = "cargo test --test wake wake_triggers::plan_auto"
-expect = "fail"

@@ -2074,7 +2074,7 @@ impl TaskEvent {
                     | K::EnvironmentDeployed
                     | K::AutonomyNudged
                     | K::StallEscalated
-            ) || (self.kind == K::Done
+            ) || (matches!(self.kind, K::Done | K::PlanApproved | K::Backlogged)
                 && self
                     .payload
                     .as_ref()

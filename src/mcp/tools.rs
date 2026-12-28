@@ -632,6 +632,14 @@ pub struct TaskProposePlanParams {
     /// it (exit 0 = holds). At most 20; shown to the human as a table under the plan and
     /// approved with it. A new plan replaces them. Optional; see docs/specs.md.
     pub specs: Option<Vec<crate::service::specs::Spec>>,
+    /// Ask Axle to approve this plan without the owner when it is low risk. Axle checks
+    /// every gate itself (owner-filed XS or S task, no options or open owner question,
+    /// every declared path explicitly low risk, no migration or new setting) and only acts
+    /// when the owner turned on `work.plan_auto_approve`. Needs `auto_reason`.
+    pub auto_ok: Option<bool>,
+    /// With `auto_ok`: one line (at most 240 characters) saying why the plan is low risk,
+    /// shown to the owner, e.g. "Corrects one example in docs/cli.md."
+    pub auto_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -2909,16 +2917,20 @@ impl AxleMcp {
 
     async fn task_propose_plan_impl(&self, me: &Resolved, p: TaskProposePlanParams) -> ToolResult {
         let id: TaskId = parse_id("task", &p.id)?;
-        let (task, plan) = self
+        // The reason travels only with an explicit opt-in; a blank one still opts in and
+        // is refused by the gates, leaving the plan manual.
+        let auto = (p.auto_ok == Some(true)).then(|| p.auto_reason.clone().unwrap_or_default());
+        let (task, plan, auto) = self
             .state
             .tasks
-            .propose_plan_on(
+            .propose_plan_auto(
                 me,
                 id,
                 p.plan,
                 p.options,
                 p.model,
                 p.specs.unwrap_or_default(),
+                auto,
             )
             .await?;
         let mut labels = self.labels();
@@ -2931,10 +2943,45 @@ impl AxleMcp {
             .await
             .map_err(ToolError::from)?;
         v["specs"] = specs_json(&mut labels, specs.first(), task.project_id).await?;
-        v["next_step"] = json!(
-            "Wait for the human's decision; it arrives as a message. Do not start the work until \
-             the task is `claimed` (approved)."
-        );
+        use crate::service::tasks::PlanAutoState;
+        let wait = "Wait for the human's decision; it arrives as a message. Do not start the work \
+                    until the task is `claimed` (approved).";
+        let (state, next) = match auto {
+            PlanAutoState::Off => ("off", wait.to_string()),
+            PlanAutoState::NotRequested => ("not_requested", wait.to_string()),
+            PlanAutoState::Manual(reasons) => {
+                v["auto_reasons"] = json!(reasons);
+                ("manual", wait.to_string())
+            }
+            PlanAutoState::Pending { due, mode } => {
+                v["auto_due"] = json!(
+                    due.format(&time::format_description::well_known::Rfc3339)
+                        .unwrap_or_default()
+                );
+                v["auto_mode"] = json!(mode);
+                (
+                    "pending",
+                    "Axle approves this plan automatically at `auto_due` unless the owner stops \
+                     it. Wait for the decision; it arrives as a message. Do not start the work \
+                     until the task is `claimed`."
+                        .to_string(),
+                )
+            }
+            PlanAutoState::Approved if task.status == crate::domain::TaskStatus::Backlog => (
+                "approved",
+                "Axle approved the plan automatically. The task is back in the backlog and no \
+                 longer yours: stop here and do not start the work."
+                    .to_string(),
+            ),
+            PlanAutoState::Approved => (
+                "approved",
+                "Axle approved the plan automatically and the task is `claimed` by you: go ahead \
+                 with the work as planned."
+                    .to_string(),
+            ),
+        };
+        v["auto"] = json!(state);
+        v["next_step"] = json!(next);
         Ok(v)
     }
 

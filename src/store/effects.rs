@@ -61,3 +61,32 @@ pub struct StuckEffectsQuery {
     pub now: OffsetDateTime,
     pub limit: u32,
 }
+
+/// An automatic plan approval (`Store::approve_plan_auto`), applied in one transaction only
+/// while the `plan_auto` job `effect` is still leased by `lease_token` (a Stop, or another
+/// worker that recovered the job, wins otherwise), the task's declared paths are exactly
+/// `declared` and its open mail to the owner is exactly `open_mail` (both what the gates
+/// read), and `transition` applies (it carries the version, plan and owner guards). The job
+/// is completed, and `wake` (the builder's wake) is queued as a pending wake, in the same
+/// transaction.
+#[derive(Debug, Clone)]
+pub struct PlanAutoApproval {
+    pub effect: Uuid,
+    pub lease_token: Uuid,
+    pub transition: crate::store::TransitionRequest,
+    /// Sorted.
+    pub declared: Vec<String>,
+    /// Sorted.
+    pub open_mail: Vec<crate::domain::MessageId>,
+    pub wake: Option<crate::store::PendingWake>,
+}
+
+/// What `Store::approve_plan_auto` did.
+#[derive(Debug, Clone)]
+pub enum PlanAutoApproved {
+    Approved(crate::store::Transitioned),
+    /// The job is no longer this worker's: stopped, done or recovered by another worker.
+    LeaseLost,
+    /// The task, its paths or its open mail changed since the gates read them.
+    Changed,
+}

@@ -22,16 +22,32 @@ impl SqliteStore {
     }
 
     pub(super) async fn claim_effects(&self, claim: EffectClaim) -> StoreResult<Vec<QueuedEffect>> {
+        self.claim_effects_where(None, claim).await
+    }
+
+    pub(super) async fn claim_effects_of_kind(
+        &self,
+        kind: &str,
+        claim: EffectClaim,
+    ) -> StoreResult<Vec<QueuedEffect>> {
+        self.claim_effects_where(Some(kind), claim).await
+    }
+
+    async fn claim_effects_where(
+        &self,
+        kind: Option<&str>,
+        claim: EffectClaim,
+    ) -> StoreResult<Vec<QueuedEffect>> {
         if claim.lease <= time::Duration::ZERO || claim.limit == 0 {
             return Err(crate::store::StoreError::Conflict(
                 "effect lease and claim limit must be positive".into(),
             ));
         }
         let mut tx = self.db.write().await?;
-        sqlx::query("UPDATE effects_queue SET state='dead',lease_token=NULL,lease_until=NULL,updated_at=?2 WHERE scope_id = ?1 AND state='leased' AND lease_until<=?2 AND attempts>=max_attempts")
-            .bind(self.db.scope()).bind(ts::enc(claim.now)).execute(&mut *tx).await?;
-        let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM effects_queue WHERE scope_id = ?1 AND state IN ('pending','leased') AND next_attempt_at<=?2 AND (lease_until IS NULL OR lease_until<=?2) AND attempts<max_attempts ORDER BY next_attempt_at,id LIMIT ?3")
-            .bind(self.db.scope()).bind(ts::enc(claim.now)).bind(i64::from(claim.limit)).fetch_all(&mut *tx).await?;
+        sqlx::query("UPDATE effects_queue SET state='dead',lease_token=NULL,lease_until=NULL,updated_at=?2 WHERE scope_id = ?1 AND state='leased' AND lease_until<=?2 AND attempts>=max_attempts AND (?3 IS NULL OR kind=?3)")
+            .bind(self.db.scope()).bind(ts::enc(claim.now)).bind(kind).execute(&mut *tx).await?;
+        let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM effects_queue WHERE scope_id = ?1 AND state IN ('pending','leased') AND next_attempt_at<=?2 AND (lease_until IS NULL OR lease_until<=?2) AND attempts<max_attempts AND (?4 IS NULL OR kind=?4) ORDER BY next_attempt_at,id LIMIT ?3")
+            .bind(self.db.scope()).bind(ts::enc(claim.now)).bind(i64::from(claim.limit)).bind(kind).fetch_all(&mut *tx).await?;
         let mut effects = Vec::with_capacity(ids.len());
         for id in ids {
             let token = uuid::Uuid::now_v7();
@@ -85,7 +101,7 @@ impl SqliteStore {
         now: time::OffsetDateTime,
     ) -> StoreResult<bool> {
         let mut tx = self.db.write().await?;
-        let n = sqlx::query("UPDATE effects_queue SET state='pending',attempts=0,next_attempt_at=?3,last_error_class=NULL,lease_token=NULL,lease_until=NULL,updated_at=?3 WHERE scope_id = ?1 AND id=?2 AND state='dead' AND kind<>'event_sink' AND NOT (kind='engine_send' AND EXISTS (SELECT 1 FROM engine_sends s WHERE s.scope_id = ?1 AND s.scope_id=effects_queue.scope_id AND s.send_key=effects_queue.effect_key AND s.rule='manual'))")
+        let n = sqlx::query("UPDATE effects_queue SET state='pending',attempts=0,next_attempt_at=?3,last_error_class=NULL,lease_token=NULL,lease_until=NULL,updated_at=?3 WHERE scope_id = ?1 AND id=?2 AND state='dead' AND kind NOT IN ('event_sink','plan_auto') AND NOT (kind='engine_send' AND EXISTS (SELECT 1 FROM engine_sends s WHERE s.scope_id = ?1 AND s.scope_id=effects_queue.scope_id AND s.send_key=effects_queue.effect_key AND s.rule='manual'))")
             .bind(self.db.scope()).bind(id.to_string()).bind(ts::enc(now)).execute(&mut *tx).await?.rows_affected();
         tx.commit().await?;
         Ok(n == 1)
@@ -98,7 +114,7 @@ impl SqliteStore {
         audit: &crate::store::ExtensionAuditWrite,
     ) -> StoreResult<bool> {
         let mut tx = self.db.write().await?;
-        let n = sqlx::query("UPDATE effects_queue SET state='pending',attempts=0,next_attempt_at=?3,last_error_class=NULL,lease_token=NULL,lease_until=NULL,updated_at=?3 WHERE scope_id = ?1 AND id=?2 AND state='dead' AND kind<>'event_sink' AND NOT (kind='engine_send' AND EXISTS (SELECT 1 FROM engine_sends s WHERE s.scope_id = ?1 AND s.scope_id=effects_queue.scope_id AND s.send_key=effects_queue.effect_key AND s.rule='manual'))")
+        let n = sqlx::query("UPDATE effects_queue SET state='pending',attempts=0,next_attempt_at=?3,last_error_class=NULL,lease_token=NULL,lease_until=NULL,updated_at=?3 WHERE scope_id = ?1 AND id=?2 AND state='dead' AND kind NOT IN ('event_sink','plan_auto') AND NOT (kind='engine_send' AND EXISTS (SELECT 1 FROM engine_sends s WHERE s.scope_id = ?1 AND s.scope_id=effects_queue.scope_id AND s.send_key=effects_queue.effect_key AND s.rule='manual'))")
             .bind(self.db.scope()).bind(id.to_string()).bind(ts::enc(now)).execute(&mut *tx).await?.rows_affected();
         if n == 1 {
             sqlx::query("INSERT INTO extension_audit(scope_id,id,project_id,registry_id,extension_name,action,outcome,actor,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)")
@@ -180,7 +196,7 @@ impl SqliteStore {
     }
 }
 
-fn effect_of(row: &sqlx::sqlite::SqliteRow) -> StoreResult<QueuedEffect> {
+pub(super) fn effect_of(row: &sqlx::sqlite::SqliteRow) -> StoreResult<QueuedEffect> {
     let parse_id = |value: String| {
         uuid::Uuid::parse_str(&value)
             .map_err(|error| crate::store::StoreError::Corrupt(error.to_string()))

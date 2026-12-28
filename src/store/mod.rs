@@ -469,6 +469,36 @@ pub trait Store: Send + Sync {
     ) -> StoreResult<bool>;
     /// Lists dead rows and effects whose retry or lease is due for attention.
     async fn list_stuck_effects(&self, query: StuckEffectsQuery) -> StoreResult<Vec<QueuedEffect>>;
+    /// `claim_effects`, for rows of `kind` only.
+    async fn claim_effects_of_kind(
+        &self,
+        kind: &str,
+        claim: EffectClaim,
+    ) -> StoreResult<Vec<QueuedEffect>>;
+    /// The rows of `kind` whose `effect_key` is one of `keys`, in any state.
+    async fn effects_by_key(&self, kind: &str, keys: &[String]) -> StoreResult<Vec<QueuedEffect>>;
+    /// Cancels the row of `kind` and `key` while it is `pending` or `leased` (a lease is
+    /// broken), recording `reason` as its `last_error_class`. `false` when it was already
+    /// done, dead or cancelled, or there is none.
+    async fn cancel_effect_by_key(
+        &self,
+        kind: &str,
+        key: &str,
+        reason: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// `transition_task`, enqueueing `effect` (`INSERT`, a duplicate key ignored) in the same
+    /// transaction when the transition applies.
+    async fn transition_task_with_effect(
+        &self,
+        req: &TransitionRequest,
+        effect: &NewQueuedEffect,
+    ) -> StoreResult<Option<Transitioned>>;
+    /// The owner's open rows of agent mail about `task`, other than plans, oldest first:
+    /// read, unread and snoozed alike (an archive closes one).
+    async fn open_owner_mail(&self, task: TaskId) -> StoreResult<Vec<Message>>;
+    /// Approves a plan automatically (see [`PlanAutoApproval`]).
+    async fn approve_plan_auto(&self, a: &PlanAutoApproval) -> StoreResult<PlanAutoApproved>;
     /// The newest task, message or linked pull-request snapshot timestamp for each project.
     async fn project_activity(&self) -> StoreResult<Vec<ProjectActivity>>;
     /// Changes only the display name; `NotFound` if the project does not exist.

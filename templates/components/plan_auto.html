@@ -1,0 +1,20 @@
+{#- A plan's automatic approval (`ui::plan_auto::AutoChip`): the chip with its absolute
+    deadline, and the Stop form (a plain POST with the session's CSRF token: no script
+    needed). Import with {% import "components/plan_auto.html" as plan_auto %}. -#}
+{% import "components/ui.html" as ui %}
+
+{% macro chip(a) -%}
+{% call ui::chip("plan-auto", a.text, a.tip()) %}{% endcall %}{% if a.pending %} <time class="plan-auto-at" datetime="{{ a.at_iso }}" data-plan-auto-due="{{ a.at_iso }}">{{ a.at }}</time>{% endif %}
+{%- endmacro %}
+
+{% macro stop(a, token, back) -%}
+{% if a.pending %}<form class="plan-auto-stop" method="post" action="/ui/tasks/{{ a.task }}/plan/stop">{% call ui::csrf(token) %}{% endcall %}<input type="hidden" name="plan" value="{{ a.plan }}"><input type="hidden" name="back" value="{{ back }}"><button type="submit" class="secondary">Stop<span class="visually-hidden"> automatic approval of this plan</span></button></form>{% endif %}
+{%- endmacro %}
+
+{% macro panel(a, token, back) -%}
+<div class="plan-auto" role="status">
+<p>{% call chip(a) %}{% endcall %}</p>
+{% if !a.detail.is_empty() %}<ul class="plan-auto-detail">{% for d in a.detail %}<li>{{ d }}</li>{% endfor %}</ul>{% endif %}
+{% call stop(a, token, back) %}{% endcall %}
+</div>
+{%- endmacro %}

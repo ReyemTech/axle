@@ -728,6 +728,62 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn claim_effects_of_kind(
+        &self,
+        kind: &str,
+        claim: crate::store::EffectClaim,
+    ) -> StoreResult<Vec<QueuedEffect>> {
+        self.timed(
+            "claim_effects_of_kind",
+            self.inner.claim_effects_of_kind(kind, claim),
+        )
+        .await
+    }
+
+    async fn effects_by_key(&self, kind: &str, keys: &[String]) -> StoreResult<Vec<QueuedEffect>> {
+        self.timed("effects_by_key", self.inner.effects_by_key(kind, keys))
+            .await
+    }
+
+    async fn cancel_effect_by_key(
+        &self,
+        kind: &str,
+        key: &str,
+        reason: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "cancel_effect_by_key",
+            self.inner.cancel_effect_by_key(kind, key, reason, now),
+        )
+        .await
+    }
+
+    async fn transition_task_with_effect(
+        &self,
+        req: &TransitionRequest,
+        effect: &crate::store::NewQueuedEffect,
+    ) -> StoreResult<Option<Transitioned>> {
+        self.timed(
+            "transition_task_with_effect",
+            self.inner.transition_task_with_effect(req, effect),
+        )
+        .await
+    }
+
+    async fn open_owner_mail(&self, task: TaskId) -> StoreResult<Vec<Message>> {
+        self.timed("open_owner_mail", self.inner.open_owner_mail(task))
+            .await
+    }
+
+    async fn approve_plan_auto(
+        &self,
+        a: &crate::store::PlanAutoApproval,
+    ) -> StoreResult<crate::store::PlanAutoApproved> {
+        self.timed("approve_plan_auto", self.inner.approve_plan_auto(a))
+            .await
+    }
+
     async fn get_project(&self, id: ProjectId) -> StoreResult<Option<Project>> {
         self.identity_read(
             "get_project",

@@ -122,6 +122,21 @@ impl RiskTiers {
         }
     }
 
+    /// The `high` globs, as written.
+    pub fn high_globs(&self) -> impl Iterator<Item = &str> {
+        self.high.iter().map(|g| g.glob.as_str())
+    }
+
+    /// The `low` globs, as written.
+    pub fn low_globs(&self) -> impl Iterator<Item = &str> {
+        self.low.iter().map(|g| g.glob.as_str())
+    }
+
+    /// Why every path is high risk regardless of the globs, when it is.
+    pub fn broken(&self) -> Option<&str> {
+        self.broken.as_deref()
+    }
+
     /// The tier of one path and the glob that decided it (`None`: the default).
     fn tier_of(&self, path: &str) -> (Tier, Option<&str>) {
         if let Some(g) = self.high.iter().find(|g| g.is_match(path)) {

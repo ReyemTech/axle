@@ -839,6 +839,10 @@ struct TaskPage {
     specs: Option<SpecsView>,
     /// A decision was refused because the plan changed.
     plan_changed: bool,
+    /// The latest plan's automatic approval, while it waits on the owner.
+    plan_auto: Option<super::plan_auto::AutoChip>,
+    /// What a late Stop found: Axle had approved already, or nothing was pending.
+    auto_outcome: Option<&'static str>,
     blocked: Option<BlockedView>,
     /// Projects that can still be added.
     addable: Vec<ProjectOption>,
@@ -1032,6 +1036,10 @@ pub struct TaskQuery {
     /// Set when a decision named a plan that had been replaced.
     #[serde(default)]
     pub plan_changed: Option<String>,
+    /// Set when a Stop on automatic approval came too late (`approved`) or found nothing
+    /// pending (`none`).
+    #[serde(default)]
+    pub auto: Option<String>,
     /// Set after **Recheck now**.
     #[serde(default)]
     pub rechecked: Option<String>,
@@ -1755,6 +1763,16 @@ pub(super) async fn render_task_page_with(
         }
         None => None,
     };
+    let plan_auto = match &plan {
+        Some(_)
+            if task.status == TaskStatus::Planning && task.plan_state == PlanState::Submitted =>
+        {
+            super::plan_auto::chips(&*state.store, &[id], now)
+                .await?
+                .remove(&id)
+        }
+        _ => None,
+    };
     let specs = if plan.is_some() {
         let approval = store
             .task_events_page(id, Some(TaskEventKind::PlanApproved), None, 1)
@@ -2006,6 +2024,14 @@ pub(super) async fn render_task_page_with(
         plan,
         specs,
         plan_changed: q.plan_changed.is_some(),
+        plan_auto,
+        auto_outcome: match q.auto.as_deref() {
+            Some("approved") => {
+                Some("Axle had already approved this plan automatically before your Stop arrived.")
+            }
+            Some(_) => Some("No automatic approval was pending for this plan."),
+            None => None,
+        },
         blocked,
         addable,
     })

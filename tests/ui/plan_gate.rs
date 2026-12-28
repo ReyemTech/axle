@@ -1086,3 +1086,301 @@ async fn plan_shows_the_model_it_was_written_on() {
         ["Planned on claude-opus-5-5"]
     );
 }
+
+// ---- automatic plan approval (`work.plan_auto_approve`) ----
+
+async fn plan_auto_on(app: &App, mode: &str) {
+    for (key, value) in [
+        ("work.plan_auto_approve", serde_json::json!(mode)),
+        ("work.plan_low", serde_json::json!(["docs/**"])),
+    ] {
+        app.state
+            .store
+            .put_setting(
+                axle::settings::SettingScope::User,
+                key,
+                Some(&value),
+                "human",
+                axle::clock::Clock::now(&*app.clock),
+            )
+            .await
+            .unwrap();
+    }
+}
+
+/// A small owner task claimed by `by` with a docs path and a plan submitted for automatic
+/// approval (`size` decides whether it is eligible).
+async fn auto_plan(app: &App, by: &Resolved, size: axle::domain::TaskSize) -> (Task, String) {
+    let task = app
+        .state
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: by.agent.project_id.unwrap(),
+                title: "Fix the docs example".into(),
+                requires_plan: Some(true),
+                estimate: axle::service::sizing::NewEstimate {
+                    size: Some(size),
+                    ..Default::default()
+                },
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    app.claim(by, task.id).await;
+    app.state
+        .tasks
+        .declare_paths(by, task.id, &["docs/cli.md".to_string()])
+        .await
+        .unwrap();
+    let (_, plan, _) = app
+        .state
+        .tasks
+        .propose_plan_auto(
+            by,
+            task.id,
+            "Correct the example in docs/cli.md.".into(),
+            None,
+            None,
+            Vec::new(),
+            Some("Corrects one example.".into()),
+        )
+        .await
+        .unwrap();
+    (task, plan.id.to_string())
+}
+
+#[tokio::test]
+async fn plan_auto_countdown_and_stop_on_every_surface() {
+    let app = app().await;
+    plan_auto_on(&app, "15m").await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let (task, plan) = auto_plan(&app, &infra, axle::domain::TaskSize::S).await;
+    let path = format!("/ui/tasks/{}", task.id);
+    let stop = format!("{path}/plan/stop");
+
+    let page = app.get(&path, Some(&cookie)).await;
+    let csrf = csrf_of(&page);
+    assert_eq!(
+        select_texts(&page, "#plan .plan-auto [data-chip=plan-auto]"),
+        ["Auto-approves in 15 min"]
+    );
+    assert!(page.text().contains("2026-"), "the absolute deadline");
+    assert!(page.text().contains(" UTC"), "in UTC");
+    assert_eq!(
+        input_value(&page, "#plan form.plan-auto-stop input[name=plan]"),
+        plan
+    );
+    assert_eq!(
+        input_value(&page, "#plan form.plan-auto-stop input[name=csrf]"),
+        csrf
+    );
+    // Manual review stays available beside Stop.
+    assert!(
+        select_texts(&page, "#plan button")
+            .iter()
+            .any(|b| b == "Approve plan")
+    );
+
+    // Both board densities, the card refresh and Needs you, each with this session's token.
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert!(board.body.contains("Auto-approves in 15 min"), "board");
+    assert!(
+        board.body.contains(&format!("action=\"{stop}\"")),
+        "board Stop"
+    );
+    assert!(!board.body.contains("__AXL_BOARD_CSRF_PLACEHOLDER__"));
+    for density in ["detailed", "compact"] {
+        let set = app
+            .get(&format!("/ui/board/density?set={density}"), Some(&cookie))
+            .await;
+        let with = format!("{cookie}; {}", cookie_pair(&set.set_cookie.unwrap()));
+        let card = app.get(&format!("{path}/card"), Some(&with)).await;
+        assert!(card.body.contains("Auto-approves in 15 min"), "{density}");
+        assert_eq!(
+            input_value(&card, "form.plan-auto-stop input[name=csrf]"),
+            csrf,
+            "{density}"
+        );
+        let columns = app.get("/ui/board/columns", Some(&with)).await;
+        assert!(
+            !columns.body.contains("__AXL_BOARD_CSRF_PLACEHOLDER__"),
+            "{density}"
+        );
+    }
+    let needs = app.get("/ui/needs", Some(&cookie)).await;
+    assert!(needs.body.contains("Auto-approves in 15 min"), "Needs you");
+    assert!(
+        needs.body.contains(&format!("action=\"{stop}\"")),
+        "Needs you Stop"
+    );
+
+    // Another owner session sees its own token, never this one's (cached fragments).
+    let other = app.login().await;
+    let theirs = app.get("/ui/board/columns", Some(&other)).await;
+    let their_csrf = csrf_of(&app.get(&path, Some(&other)).await);
+    assert_ne!(their_csrf, csrf);
+    assert!(!theirs.body.contains(&csrf));
+
+    // Due, then overdue.
+    app.clock.advance(time::Duration::minutes(15));
+    let page = app.get(&path, Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, "#plan [data-chip=plan-auto]"),
+        ["Auto-approval due"]
+    );
+    app.clock.advance(time::Duration::minutes(1));
+    let page = app.get(&path, Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, "#plan [data-chip=plan-auto]"),
+        ["Auto-approval overdue"]
+    );
+    let _ = stop;
+}
+
+#[tokio::test]
+async fn plan_auto_stop_applies_only_to_the_intended_plan() {
+    let app = app().await;
+    plan_auto_on(&app, "15m").await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let (task, plan) = auto_plan(&app, &infra, axle::domain::TaskSize::S).await;
+    let path = format!("/ui/tasks/{}", task.id);
+    let stop = format!("{path}/plan/stop");
+    let csrf = csrf_of(&app.get(&path, Some(&cookie)).await);
+
+    // No token: refused. A bad plan id: refused. Another plan: nothing pending.
+    let refused = app
+        .post_form(&stop, Some(&cookie), &format!("plan={plan}"))
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    let bad = app
+        .post_form(&stop, Some(&cookie), &form(&csrf, &[("plan", "nope")]))
+        .await;
+    assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let other = axle::domain::MessageId::new().to_string();
+    let wrong = app
+        .post_form(&stop, Some(&cookie), &form(&csrf, &[("plan", &other)]))
+        .await;
+    assert_eq!(wrong.status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        wrong.location.as_deref(),
+        Some(format!("{path}?auto=none#plan").as_str())
+    );
+    let page = app.get(&path, Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, "#plan [data-chip=plan-auto]"),
+        ["Auto-approves in 15 min"]
+    );
+
+    // The real Stop, without JavaScript: a plain POST that returns to the task.
+    let stopped = app
+        .post_form(&stop, Some(&cookie), &form(&csrf, &[("plan", &plan)]))
+        .await;
+    assert_eq!(stopped.status, StatusCode::SEE_OTHER);
+    assert_eq!(stopped.location.as_deref(), Some(path.as_str()));
+    let page = app.get(&path, Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, "#plan [data-chip=plan-auto]"),
+        ["Auto-approval stopped"]
+    );
+    assert!(page.text().contains("Review this plan manually"));
+    assert!(select_texts(&page, "#plan form.plan-auto-stop button").is_empty());
+    assert!(
+        select_texts(&page, "#plan button")
+            .iter()
+            .any(|b| b == "Approve plan")
+    );
+    // Again: says nothing was pending.
+    let again = app
+        .post_form(&stop, Some(&cookie), &form(&csrf, &[("plan", &plan)]))
+        .await;
+    let page = app
+        .get(again.location.as_deref().unwrap(), Some(&cookie))
+        .await;
+    assert!(page.text().contains("No automatic approval was pending"));
+    // Past the deadline nothing approves it; the owner still can.
+    app.clock.advance(time::Duration::hours(1));
+    assert_eq!(app.state.tasks.tick_plan_auto().await.unwrap(), 0);
+    let approved = app
+        .post_form(
+            &format!("{path}/plan/approve"),
+            Some(&cookie),
+            &form(&csrf, &[("plan", &plan)]),
+        )
+        .await;
+    assert_eq!(approved.status, StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn plan_auto_manual_retrying_and_late_stop_say_why() {
+    let app = app().await;
+    plan_auto_on(&app, "5m").await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+
+    // Ineligible: the plan panel lists why and offers no Stop.
+    let (task, _) = auto_plan(&app, &infra, axle::domain::TaskSize::M).await;
+    let page = app
+        .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
+        .await;
+    assert_eq!(
+        select_texts(&page, "#plan [data-chip=plan-auto]"),
+        ["Needs manual review"]
+    );
+    assert!(
+        select_texts(&page, "#plan .plan-auto-detail li")
+            .iter()
+            .any(|r| r.contains("XS or S"))
+    );
+    assert!(select_texts(&page, "#plan form.plan-auto-stop button").is_empty());
+
+    // A transient failure shows the next try.
+    let (task, plan) = auto_plan(&app, &infra, axle::domain::TaskSize::S).await;
+    app.clock.advance(time::Duration::minutes(5));
+    let now = axle::clock::Clock::now(&*app.clock);
+    let claimed = app
+        .state
+        .store
+        .claim_effects_of_kind(
+            axle::service::plan_auto::KIND,
+            axle::store::EffectClaim {
+                now,
+                lease: axle::service::plan_auto::LEASE,
+                limit: 10,
+            },
+        )
+        .await
+        .unwrap();
+    let job = claimed.iter().find(|e| e.effect_key == plan).unwrap();
+    axle::service::effects::EffectsService::new(app.state.store.clone())
+        .retry(job, now, "transient")
+        .await
+        .unwrap();
+    let path = format!("/ui/tasks/{}", task.id);
+    let page = app.get(&path, Some(&cookie)).await;
+    assert!(page.text().contains("next try at"), "{}", page.text());
+    assert!(!select_texts(&page, "#plan form.plan-auto-stop button").is_empty());
+
+    // Approved before the Stop arrived: the page says so.
+    app.clock.advance(time::Duration::minutes(1));
+    assert_eq!(app.state.tasks.tick_plan_auto().await.unwrap(), 1);
+    let csrf = csrf_of(&app.get(&path, Some(&cookie)).await);
+    let late = app
+        .post_form(
+            &format!("{path}/plan/stop"),
+            Some(&cookie),
+            &form(&csrf, &[("plan", &plan)]),
+        )
+        .await;
+    let page = app
+        .get(late.location.as_deref().unwrap(), Some(&cookie))
+        .await;
+    assert!(
+        page.text()
+            .contains("already approved this plan automatically")
+    );
+}

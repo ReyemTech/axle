@@ -521,6 +521,55 @@ impl Store for PausingStore {
         self.inner.list_stuck_effects(query).await
     }
 
+    async fn claim_effects_of_kind(
+        &self,
+        kind: &str,
+        claim: axle::store::EffectClaim,
+    ) -> StoreResult<Vec<QueuedEffect>> {
+        self.before("claim_effects_of_kind").await;
+        self.inner.claim_effects_of_kind(kind, claim).await
+    }
+
+    async fn effects_by_key(&self, kind: &str, keys: &[String]) -> StoreResult<Vec<QueuedEffect>> {
+        self.before("effects_by_key").await;
+        self.inner.effects_by_key(kind, keys).await
+    }
+
+    async fn cancel_effect_by_key(
+        &self,
+        kind: &str,
+        key: &str,
+        reason: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.before("cancel_effect_by_key").await;
+        self.inner
+            .cancel_effect_by_key(kind, key, reason, now)
+            .await
+    }
+
+    async fn transition_task_with_effect(
+        &self,
+        req: &TransitionRequest,
+        effect: &axle::store::NewQueuedEffect,
+    ) -> StoreResult<Option<Transitioned>> {
+        self.before("transition_task_with_effect").await;
+        self.inner.transition_task_with_effect(req, effect).await
+    }
+
+    async fn open_owner_mail(&self, task: TaskId) -> StoreResult<Vec<Message>> {
+        self.before("open_owner_mail").await;
+        self.inner.open_owner_mail(task).await
+    }
+
+    async fn approve_plan_auto(
+        &self,
+        a: &axle::store::PlanAutoApproval,
+    ) -> StoreResult<axle::store::PlanAutoApproved> {
+        self.before("approve_plan_auto").await;
+        self.inner.approve_plan_auto(a).await
+    }
+
     async fn get_project(&self, id: ProjectId) -> StoreResult<Option<Project>> {
         self.before("get_project").await;
         self.inner.get_project(id).await

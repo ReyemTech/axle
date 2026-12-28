@@ -341,6 +341,31 @@ pub async fn approve_plan(
     )
 }
 
+/// The human's Stop on a plan's pending automatic approval: it applies only to the plan
+/// the form names. A Stop that came too late (approved already) or found nothing pending
+/// returns to the task page, which says what happened.
+pub async fn stop_plan_auto(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Form(form): Form<DecisionForm>,
+) -> UiResult<Response> {
+    use crate::service::tasks::PlanAutoStop;
+    let id = task_id(&id)?;
+    let plan = plan_id(&form.plan)?;
+    match state
+        .tasks
+        .stop_plan_auto(id, plan)
+        .await
+        .map_err(task_error)?
+    {
+        PlanAutoStop::Stopped => Ok(see_other(&back_to(&form.back, id))),
+        PlanAutoStop::AlreadyApproved => {
+            Ok(see_other(&format!("/ui/tasks/{id}?auto=approved#plan")))
+        }
+        PlanAutoStop::NothingPending => Ok(see_other(&format!("/ui/tasks/{id}?auto=none#plan"))),
+    }
+}
+
 #[derive(Deserialize)]
 pub struct SourceDecisionForm {
     pub back: String,

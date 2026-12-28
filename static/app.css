@@ -2247,3 +2247,11 @@ html:not(.js) [data-js-only] { display: none; }
 .run-log { max-height: 60vh; overflow: auto; margin: 8px 0 0; padding: 8px 10px; background: var(--card); border: 1px solid var(--rule); border-radius: 4px; font: 12px/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .run-raw { margin-top: 8px; }
 .task-runs .task-run { justify-content: flex-start; gap: 4px 8px; font-size: 12.5px; }
+
+/* A plan's automatic approval: the chip, its absolute deadline and Stop (a plain form). */
+.card-plan-auto { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; margin-top: 6px; font-size: 12px; }
+.plan-auto-at { font: 12px var(--mono); color: var(--muted); }
+.plan-auto-stop { display: inline; margin: 0; }
+.plan-auto-stop button { font-size: 12px; padding: 2px 8px; }
+.plan-auto { margin: 8px 0; }
+.plan-auto-detail { margin: 4px 0 8px; padding-left: 18px; font-size: 13px; }

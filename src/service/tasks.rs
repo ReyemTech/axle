@@ -8,6 +8,11 @@ use std::sync::Arc;
 use time::Duration;
 use uuid::Uuid;
 
+mod plan_auto;
+pub use plan_auto::{
+    PlanAutoState, PlanAutoStop, PlanAutoView, plan_auto_views, utc_minute as plan_auto_utc,
+};
+
 use crate::clock::Clock;
 use crate::config::ServerConfig;
 use crate::delivery::links::{PrUrl, parse_pr_url};
@@ -2333,6 +2338,27 @@ impl TaskService {
         model: Option<String>,
         specs: Vec<crate::service::specs::Spec>,
     ) -> Result<(Task, Message), TaskError> {
+        self.propose_plan_auto(caller, id, plan, options, model, specs, None)
+            .await
+            .map(|(task, message, _)| (task, message))
+    }
+
+    /// `propose_plan_on`, with the planner's request for automatic approval: `auto` is its
+    /// `auto_reason` when it sent `auto_ok: true`. Under `work.plan_auto_approve` other than
+    /// `off`, an eligible submission (see `service::plan_auto`) is queued for approval when
+    /// its veto window ends, in the same transaction as the plan; `immediate` decides it
+    /// right after the commit. Returns what happened to the request.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn propose_plan_auto(
+        &self,
+        caller: &Resolved,
+        id: TaskId,
+        plan: String,
+        options: Option<Vec<String>>,
+        model: Option<String>,
+        specs: Vec<crate::service::specs::Spec>,
+        auto: Option<String>,
+    ) -> Result<(Task, Message, PlanAutoState), TaskError> {
         if plan.trim().is_empty() {
             return Err(TaskError::EmptyPlan);
         }
@@ -2355,12 +2381,16 @@ impl TaskService {
             None => crate::service::messages::plan_options(&plan),
         };
         let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
+        let message_id = MessageId::new();
+        let offer = self
+            .plan_auto_offer(caller, &task, message_id, &plan, &options, &specs, auto)
+            .await?;
         let message = Message {
-            id: MessageId::new(),
+            id: message_id,
             project_id: Some(task.project_id),
             from: actor_of(caller),
             to: Address::Human,
-            subject: Some(prefixed("Plan: ", &task.title)),
+            subject: Some(offer.subject(&task.title)),
             body: plan,
             importance: Importance::High,
             task_id: Some(id),
@@ -2381,16 +2411,21 @@ impl TaskService {
                     plan_to: Some(PlanState::Submitted),
                     message: Some(message.clone()),
                     archive_plans: true,
-                    payload: (model.is_some() || !specs.is_empty()).then(|| {
-                        let mut p = serde_json::json!({"plan": message.id});
-                        if let Some(m) = model {
-                            p["model"] = m.into();
-                        }
-                        if !specs.is_empty() {
-                            p["specs"] = serde_json::json!(specs);
-                        }
-                        p
-                    }),
+                    payload: (model.is_some() || !specs.is_empty() || offer.evidence.is_some())
+                        .then(|| {
+                            let mut p = serde_json::json!({"plan": message.id});
+                            if let Some(m) = model {
+                                p["model"] = m.into();
+                            }
+                            if !specs.is_empty() {
+                                p["specs"] = serde_json::json!(specs);
+                            }
+                            if let Some(e) = &offer.evidence {
+                                p["auto"] = e.clone();
+                            }
+                            p
+                        }),
+                    effect: offer.effect.clone(),
                     ..Guarded::new(TaskEventKind::PlanSubmitted)
                 },
             )
@@ -2398,7 +2433,8 @@ impl TaskService {
         match done {
             Ok(task) => {
                 self.message_created(&message).await;
-                Ok((task, message))
+                let (task, state) = self.after_plan_offer(task, &offer).await;
+                Ok((task, message, state))
             }
             Err(TaskError::InvalidTransition { from, .. }) => Err(TaskError::NotPlanning(from)),
             Err(e) => Err(e),
@@ -6421,11 +6457,11 @@ impl TaskService {
                 plan_only: None,
             };
             let applied = match link {
-                None => self
-                    .store
-                    .transition_task(&req)
-                    .await?
-                    .map(|done| (done, None)),
+                None => match &g.effect {
+                    None => self.store.transition_task(&req).await?,
+                    Some(effect) => self.store.transition_task_with_effect(&req, effect).await?,
+                }
+                .map(|done| (done, None)),
                 Some(link) => {
                     let link = LinkPrRequest {
                         now: req.now,
@@ -6820,6 +6856,8 @@ struct Guarded<'a> {
     block: Option<BlockWrite>,
     /// Required version (a decision made on a read of the task); `None` skips it.
     version: Option<i64>,
+    /// A queued effect written in the same transaction (a plan's automatic decision).
+    effect: Option<crate::store::NewQueuedEffect>,
 }
 
 impl Guarded<'_> {
@@ -6839,6 +6877,7 @@ impl Guarded<'_> {
             archive_plans: false,
             block: None,
             version: None,
+            effect: None,
         }
     }
 }

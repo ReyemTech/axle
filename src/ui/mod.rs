@@ -42,6 +42,7 @@ pub mod nav;
 pub mod needs;
 pub mod offers;
 pub mod options;
+pub mod plan_auto;
 mod process_metrics;
 pub mod projects;
 mod queue;
@@ -1019,6 +1020,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/tasks/{id}/ack", post(actions::ack_task))
         .route("/ui/done/ack", post(actions::ack_done))
         .route("/ui/tasks/{id}/plan/approve", post(actions::approve_plan))
+        .route("/ui/tasks/{id}/plan/stop", post(actions::stop_plan_auto))
         .route(
             "/ui/tasks/{id}/answer",
             post(actions::answer_human_question),
@@ -1751,6 +1753,7 @@ async fn live(
         "session"
     };
     let reload: Option<views::Frames> = Some(vec![(word.to_string(), session.csrf.clone())]);
+    let csrf = session.csrf.clone();
     let first: Vec<views::Frames> = reload
         .into_iter()
         .chain(latest.map(|p| (*p).clone()))
@@ -1798,12 +1801,18 @@ async fn live(
                 }
             },
         ))
-        .flat_map(|frames| {
-            futures_util::stream::iter(
-                frames
-                    .into_iter()
-                    .map(|(name, data)| Ok(SseEvent::default().event(name).data(data))),
-            )
+        .flat_map(move |frames| {
+            // A card's Stop form carries a placeholder token: this stream is the session's
+            // own, so its token goes in here, never into the shared render.
+            let csrf = csrf.clone();
+            futures_util::stream::iter(frames.into_iter().map(move |(name, data)| {
+                let data = if data.contains(views::CSRF_PLACEHOLDER) {
+                    data.replace(views::CSRF_PLACEHOLDER, &csrf)
+                } else {
+                    data
+                };
+                Ok(SseEvent::default().event(name).data(data))
+            }))
         });
     Sse::new(stream).keep_alive(KeepAlive::default())
 }

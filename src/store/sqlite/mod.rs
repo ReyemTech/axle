@@ -95,6 +95,7 @@ mod ui_sessions;
 #[doc(hidden)]
 pub use process_metrics::QUERIES as PROCESS_METRICS_QUERIES;
 mod ci_episodes;
+mod plan_auto;
 mod plugin_installs;
 mod projects;
 mod registry;
@@ -529,6 +530,45 @@ impl Store for SqliteStore {
         query: super::StuckEffectsQuery,
     ) -> StoreResult<Vec<super::QueuedEffect>> {
         SqliteStore::list_stuck_effects(self, query).await
+    }
+    async fn claim_effects_of_kind(
+        &self,
+        kind: &str,
+        claim: super::EffectClaim,
+    ) -> StoreResult<Vec<super::QueuedEffect>> {
+        SqliteStore::claim_effects_of_kind(self, kind, claim).await
+    }
+    async fn effects_by_key(
+        &self,
+        kind: &str,
+        keys: &[String],
+    ) -> StoreResult<Vec<super::QueuedEffect>> {
+        SqliteStore::effects_by_key(self, kind, keys).await
+    }
+    async fn cancel_effect_by_key(
+        &self,
+        kind: &str,
+        key: &str,
+        reason: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        SqliteStore::cancel_effect_by_key(self, kind, key, reason, now).await
+    }
+    async fn transition_task_with_effect(
+        &self,
+        req: &TransitionRequest,
+        effect: &super::NewQueuedEffect,
+    ) -> StoreResult<Option<Transitioned>> {
+        SqliteStore::transition_task_with_effect(self, req, effect).await
+    }
+    async fn open_owner_mail(&self, task: TaskId) -> StoreResult<Vec<Message>> {
+        SqliteStore::open_owner_mail(self, task).await
+    }
+    async fn approve_plan_auto(
+        &self,
+        a: &super::PlanAutoApproval,
+    ) -> StoreResult<super::PlanAutoApproved> {
+        SqliteStore::approve_plan_auto(self, a).await
     }
     async fn project_activity(&self) -> StoreResult<Vec<ProjectActivity>> {
         SqliteStore::project_activity(self).await
