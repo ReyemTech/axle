@@ -134,11 +134,17 @@ async fn postgres_stores_come_from_the_template_and_are_isolated() {
         }
     };
     let (scope_a, scope_b) = (scope(&schema_a).await, scope(&schema_b).await);
+    let from_template = common::pg::pg_template_available().await;
     let outcome = common::catch_body(async move {
-        assert_eq!(
-            scope_a, scope_b,
-            "copies of one template share its default scope"
-        );
+        if from_template {
+            assert_eq!(
+                scope_a, scope_b,
+                "copies of one template share its default scope"
+            );
+        } else {
+            // A role without CREATEDB: each store ran the migrations in a schema of its own.
+            assert_ne!(scope_a, scope_b, "the fallback migrates each store itself");
+        }
         assert_isolated(&a, &b).await;
     })
     .await;

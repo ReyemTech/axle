@@ -1097,6 +1097,12 @@ pub mod pg {
     /// default scope id. A role without `CREATEDB` gets `pg_store_fresh` instead. A test that
     /// models another server, needs the migrations to run, or drives schema teardown, takes
     /// `pg_store_fresh`.
+    /// Whether `pg_store` copies the template database (false: the role may not create
+    /// databases, and `pg_store` falls back to `pg_store_fresh`).
+    pub async fn pg_template_available() -> bool {
+        PG_TEMPLATE.get_or_init(pg_template).await.is_some()
+    }
+
     pub async fn pg_store() -> (Arc<dyn Store>, TestSchema) {
         let Some(template) = PG_TEMPLATE.get_or_init(pg_template).await.clone() else {
             return pg_store_fresh().await;
