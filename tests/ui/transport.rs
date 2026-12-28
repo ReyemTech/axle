@@ -1042,3 +1042,134 @@ async fn concurrent_misses_share_one_computation_of_the_counts() {
     assert_eq!(get().await.unwrap(), StatusCode::OK);
     assert_eq!(pausing.calls("human_unread_counts") - before, 2);
 }
+
+/// `app` with the shared counts kept warm between pages, as in production.
+fn warm(app: App) -> App {
+    let state = app.state.clone().with_timing(axle::http::Timing {
+        pulse_warm_for: axle::ui::transport::PULSE_WARM_FOR,
+        ..app.state.timing
+    });
+    App {
+        router: router(state.clone()),
+        state,
+        ..app
+    }
+}
+
+/// A request's own store calls (`Server-Timing`).
+fn own_calls(h: &axum::http::HeaderMap) -> u32 {
+    let t = h["server-timing"].to_str().unwrap();
+    t.split("desc=\"")
+        .nth(1)
+        .unwrap()
+        .split(' ')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_warm_full_page_shows_a_write_at_once() {
+    let app = warm(app().await);
+    let cookie = app.login().await;
+    let get = |path: &'static str| {
+        let req = Request::get(path)
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap();
+        send_full(&app, req)
+    };
+    // No tab open: the first full page computes the counts and keeps them warm.
+    let (_, page) = get("/ui/").await;
+    assert_eq!(need_of(&page.body).as_deref(), Some("0"), "{}", page.body);
+    // A write through the service publishes an event: the next full page shows it at once.
+    one_need(&app).await;
+    let (_, page) = get("/ui/").await;
+    assert_eq!(need_of(&page.body).as_deref(), Some("1"), "{}", page.body);
+    // Nothing changed since: the top bar reads the warm snapshot (only the session read).
+    let (h, pulse) = get("/ui/pulse").await;
+    assert_eq!(need_of(&pulse.body).as_deref(), Some("1"), "{}", pulse.body);
+    assert_eq!(own_calls(&h), 1);
+}
+
+#[tokio::test]
+async fn the_page_after_a_post_recomputes_the_counts() {
+    let app = warm(app().await);
+    let cookie = app.login().await;
+    one_need(&app).await;
+    let needs = app.get("/ui/needs", Some(&cookie)).await;
+    let menu = ".need-card[data-need=\"blocked\"] .need-snooze-menu";
+    let key = input_value(&needs, &format!("{menu} input[name=key]"));
+    let fingerprint = input_value(&needs, &format!("{menu} input[name=fingerprint]"));
+    let page = app.get("/ui/", Some(&cookie)).await;
+    assert_eq!(need_of(&page.body).as_deref(), Some("1"), "{}", page.body);
+    // A write straight to the store: no event, no `invalidate`.
+    app.state
+        .store
+        .set_needs_you_hide(
+            &axle::store::NeedsYouHide {
+                card_key: key,
+                fingerprint,
+                until: None,
+                created_at: app.state.clock.now(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    // Without the write cookie the warm snapshot still answers (up to `PULSE_SAFETY`) ...
+    let page = app.get("/ui/", Some(&cookie)).await;
+    assert_eq!(need_of(&page.body).as_deref(), Some("1"), "{}", page.body);
+    // ... and the full page after an owner write recomputes, then clears the cookie.
+    let wrote = format!("{}_wrote", cookie.split('=').next().unwrap());
+    let req = Request::get("/ui/")
+        .header(header::COOKIE, format!("{cookie}; {wrote}=1"))
+        .body(Body::empty())
+        .unwrap();
+    let (h, page) = send_full(&app, req).await;
+    assert_eq!(need_of(&page.body).as_deref(), Some("0"), "{}", page.body);
+    let cleared = h
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .any(|v| v.starts_with(&format!("{wrote}=;")) && v.contains("Max-Age=0"));
+    assert!(cleared, "{h:?}");
+}
+
+#[tokio::test]
+async fn a_successful_post_sets_the_write_cookie() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let page = app.get("/ui/settings", Some(&cookie)).await;
+    let body = form(
+        &csrf_of(&page),
+        &[
+            ("scope", "user"),
+            ("key", "ui.board_column_cap"),
+            ("ui.board_column_cap:value", "20"),
+        ],
+    );
+    let req = Request::post("/ui/settings/set")
+        .header(header::COOKIE, &cookie)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(body))
+        .unwrap();
+    let (h, done) = send_full(&app, req).await;
+    assert!(
+        done.status.is_redirection() || done.status.is_success(),
+        "{}",
+        done.status
+    );
+    let wrote = format!("{}_wrote=1;", cookie.split('=').next().unwrap());
+    let set = h
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap().to_string())
+        .find(|v| v.starts_with(&wrote));
+    let set = set.unwrap_or_else(|| panic!("{h:?}"));
+    assert!(
+        set.contains("Max-Age=5") && set.contains("HttpOnly") && set.contains("SameSite=Strict"),
+        "{set}"
+    );
+}

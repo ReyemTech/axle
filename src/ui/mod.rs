@@ -609,6 +609,9 @@ pub struct UiState {
     cookie: String,
     /// The one-shot cookie that shows `SESSION_REFRESHED` on the next page.
     notice_cookie: String,
+    /// The one-shot cookie a successful owner write sets: the next full page recomputes the
+    /// shared top-bar counts (a write may publish no event).
+    wrote_cookie: String,
     /// The remembered project scope's cookie (`nav`).
     pub(crate) scope_cookie: String,
     /// The top bar's counts, computed once per burst of events for every open tab.
@@ -650,6 +653,7 @@ impl UiState {
             login_limit: SharedLimiter::per_minute("ui_login", LOGIN_PER_MINUTE),
             swept: tokio::sync::OnceCell::new(),
             notice_cookie: format!("{cookie}_notice"),
+            wrote_cookie: format!("{cookie}_wrote"),
             scope_cookie: format!("{cookie}_scope"),
             cookie,
             pulse: transport::PulseHub::default(),
@@ -1375,7 +1379,9 @@ async fn require_session(State(state): State<AppState>, req: Request, next: Next
     let boost = transport::BoostFlags::of(req.headers(), req.method());
     let mut req = req;
     let mut clear_notice = None;
-    if !matches!(*req.method(), Method::GET | Method::HEAD) {
+    let mut clear_wrote = None;
+    let write = !matches!(*req.method(), Method::GET | Method::HEAD);
+    if write {
         if let Some(cookie) = new_cookie {
             // Its token belongs to a session this server does not know, so it cannot match:
             // nothing is done, and the browser retries with the fresh session.
@@ -1398,6 +1404,15 @@ async fn require_session(State(state): State<AppState>, req: Request, next: Next
         session.notice = Some(SESSION_REFRESHED);
         clear_notice = Some(ui_cookie(&state, &state.ui.notice_cookie, "", 0));
     }
+    if !write
+        && !req.headers().contains_key("hx-request")
+        && req.uri().path() != "/ui/live"
+        && cookie_value(req.headers(), &state.ui.wrote_cookie).is_some()
+    {
+        // The full page after an owner write: its counts may have changed without an event.
+        state.ui.pulse.invalidate();
+        clear_wrote = Some(ui_cookie(&state, &state.ui.wrote_cookie, "", 0));
+    }
     // A background GET (the live stream) that started a fresh session: the page that opened
     // it holds the old session's CSRF token, so `live` tells it to reload first.
     if new_cookie.is_some() && background_get(req.headers(), req.uri().path()) {
@@ -1416,7 +1431,12 @@ async fn require_session(State(state): State<AppState>, req: Request, next: Next
     } else {
         state.autonomy.changing(next.run(req)).await
     };
-    for cookie in [new_cookie, clear_notice].into_iter().flatten() {
+    let wrote = (write && (res.status().is_success() || res.status().is_redirection()))
+        .then(|| ui_cookie(&state, &state.ui.wrote_cookie, "1", 5));
+    for cookie in [new_cookie, clear_notice, clear_wrote, wrote]
+        .into_iter()
+        .flatten()
+    {
         res.headers_mut().append(header::SET_COOKIE, cookie);
     }
     transport::finish_boosted(&mut res, boost);

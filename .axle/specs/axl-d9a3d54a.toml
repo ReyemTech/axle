@@ -3,14 +3,11 @@
 [[spec]]
 name = "warm-pages-within-lowered-budgets"
 run = "cargo test --test store query_count::store_calls_per_route"
-expect = "fail"
 
 [[spec]]
 name = "warm-page-shows-write-at-once"
 run = "cargo test --test ui transport::a_warm_full_page_shows_a_write_at_once"
-expect = "fail"
 
 [[spec]]
 name = "page-after-post-recomputes"
 run = "cargo test --test ui transport::the_page_after_a_post_recomputes_the_counts"
-expect = "fail"

@@ -176,6 +176,9 @@ pub struct Timing {
     pub lease: crate::service::leader::LeaseTiming,
     /// See [`crate::ui::transport::PULSE_MIN_GAP`].
     pub pulse_min_gap: std::time::Duration,
+    /// See [`crate::ui::transport::PULSE_WARM_FOR`]; zero keeps the shared top-bar counts
+    /// current only while a `/ui/live` tab is open.
+    pub pulse_warm_for: std::time::Duration,
 }
 
 impl Default for Timing {
@@ -183,6 +186,7 @@ impl Default for Timing {
         Self {
             lease: crate::service::leader::LeaseTiming::PRODUCTION,
             pulse_min_gap: crate::ui::transport::PULSE_MIN_GAP,
+            pulse_warm_for: crate::ui::transport::PULSE_WARM_FOR,
         }
     }
 }

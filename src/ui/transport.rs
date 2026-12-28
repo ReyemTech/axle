@@ -17,6 +17,12 @@
 //!   on it). The same [`Snapshot`] answers every other request for the counts while no event
 //!   has come in since ([`snapshot`]): the top bar of a full page, the strip, an item
 //!   action's out-of-band counts.
+//!   A request that uses the counts keeps the hub computing them for
+//!   [`PULSE_WARM_FOR`] after it, tab or no tab, so the next full page reads them too. A
+//!   change that publishes no event shows at once when its handler calls
+//!   [`PulseHub::invalidate`], and on the first full page after any owner write (the session
+//!   middleware's one-shot `_wrote` cookie); anything else time-driven within
+//!   [`PULSE_SAFETY`].
 //! - **Live counters.** Every count on a page has a stable id (`components/counters.html`).
 //!   An item action answers with its page's counters out of band ([`answer_item_with_counters`]),
 //!   and a hidden sink on each page re-fetches them on every pushed pulse ([`counters`]), so a
@@ -44,6 +50,9 @@ pub const PULSE_MIN_GAP: Duration = Duration::from_secs(1);
 /// With tabs open and no event, the pulse is still recomputed this often (the live count
 /// follows heartbeats, which publish no event).
 pub const PULSE_SAFETY: Duration = Duration::from_secs(30);
+/// After a request last used the shared counts, the hub keeps them current this long even
+/// with no tab open, so the next full page reads them instead of computing its own.
+pub const PULSE_WARM_FOR: Duration = Duration::from_secs(5 * 60);
 
 fn has(headers: &HeaderMap, name: &str) -> bool {
     headers.contains_key(name)
@@ -185,6 +194,9 @@ pub struct PulseHub {
     /// The last push is older than the last event (or there was none yet).
     stale: AtomicBool,
     started: AtomicBool,
+    /// When a request last used the shared counts (`snapshot_with`): the hub keeps them
+    /// current for `Timing::pulse_warm_for` after it, tab or no tab.
+    wanted: Mutex<Option<Instant>>,
     /// The latest computation, by the hub or on demand (`snapshot`).
     latest: Mutex<Option<Arc<Snapshot>>>,
     /// Bumped by `invalidate`: a change that publishes no event (a hide).
@@ -209,6 +221,7 @@ impl Default for PulseHub {
             kick: Notify::new(),
             stale: AtomicBool::new(true),
             started: AtomicBool::new(false),
+            wanted: Mutex::new(None),
             latest: Mutex::new(None),
             generation: AtomicU64::new(0),
             flight: Mutex::new(None),
@@ -220,15 +233,43 @@ impl PulseHub {
     /// A stream's subscription and the latest push to send it first (a reconnecting tab
     /// catches up without waiting for the next event).
     pub fn subscribe(&self, state: &AppState) -> (watch::Receiver<Option<Push>>, Option<Push>) {
-        if !self.started.swap(true, Ordering::SeqCst) {
-            tokio::spawn(run(state.clone()));
-        }
+        self.start(state);
         let rx = self.tx.subscribe();
         let current = rx.borrow().clone();
         if self.stale.load(Ordering::SeqCst) {
             self.kick.notify_one();
         }
         (rx, current)
+    }
+
+    fn start(&self, state: &AppState) {
+        if !self.started.swap(true, Ordering::SeqCst) {
+            tokio::spawn(run(state.clone()));
+        }
+    }
+
+    /// Whether the hub keeps the snapshot current: a tab is open, or a request used the
+    /// counts within `Timing::pulse_warm_for`.
+    fn watched(&self, state: &AppState) -> bool {
+        self.tx.receiver_count() > 0
+            || self
+                .wanted
+                .lock()
+                .ok()
+                .and_then(|w| *w)
+                .is_some_and(|at| at.elapsed() < state.timing.pulse_warm_for)
+    }
+
+    /// A request uses the shared counts: keep them warm (start the hub, and have it compute
+    /// on the next event or `PULSE_SAFETY`). Off when `pulse_warm_for` is zero.
+    fn want(&self, state: &AppState) {
+        if state.timing.pulse_warm_for.is_zero() {
+            return;
+        }
+        if let Ok(mut w) = self.wanted.lock() {
+            *w = Some(Instant::now());
+        }
+        self.start(state);
     }
 
     /// A change Needs you shows that publishes no event (a snooze, a dismissal, undoing
@@ -242,11 +283,12 @@ impl PulseHub {
     /// The latest snapshot while nothing has changed since it began: no event published,
     /// no `invalidate`, and younger than `PULSE_SAFETY` by both the wall clock and the
     /// server's clock (grace periods, snoozes and live sessions follow time, not events).
-    /// Only while a tab is open: the hub is then recomputing it on every event and every
+    /// Only while the hub is watching (a tab is open, or a request used the counts within
+    /// `Timing::pulse_warm_for`): it is then recomputing it on every event and every
     /// `PULSE_SAFETY`, so a change that publishes no event shows within that, as the pushed
-    /// bar does. With no tab open every request computes its own.
+    /// bar does. Otherwise every request computes its own.
     pub fn fresh(&self, state: &AppState) -> Option<Arc<Snapshot>> {
-        if self.tx.receiver_count() == 0 {
+        if !self.watched(state) {
             return None;
         }
         let snap = self.latest.lock().ok()?.clone()?;
@@ -300,7 +342,10 @@ pub fn stamp(state: &AppState) -> (u64, u64) {
 /// and shared, so it must not carry an older read.
 pub async fn snapshot_with(state: &AppState, live: Option<StampedLive>) -> UiResult<Arc<Snapshot>> {
     let hub = &state.ui.pulse;
-    if let Some(snap) = hub.fresh(state) {
+    // Checked before `want` stamps it: a request after a cold spell computes its own.
+    let fresh = hub.fresh(state);
+    hub.want(state);
+    if let Some(snap) = fresh {
         return Ok(snap);
     }
     let key = (state.bus.published(), hub.generation.load(Ordering::SeqCst));
@@ -381,8 +426,8 @@ async fn run(state: AppState) {
                 Err(TryRecvError::Closed) => return,
             }
         }
-        if hub.tx.receiver_count() == 0 {
-            // Nobody is watching: the next stream to open asks for a fresh one.
+        if !hub.watched(&state) {
+            // Nobody is watching: the next stream to open (or request) asks for a fresh one.
             continue;
         }
         last = Some(Instant::now());

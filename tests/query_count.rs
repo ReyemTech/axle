@@ -76,6 +76,27 @@ async fn measure<F: std::future::Future<Output = ()>>(state: &AppState, run: F) 
     }
 }
 
+/// A full `/ui` GET on `state`: its own store calls (`Server-Timing`).
+async fn ui_on(state: &AppState, path: &str) -> Cost {
+    let req = Request::get(path)
+        .header(header::HOST, "localhost")
+        .body(Body::empty())
+        .unwrap();
+    let mut status = StatusCode::OK;
+    let mut own = None;
+    let mut cost = measure(state, async {
+        let res = router(state.clone()).oneshot(req).await.unwrap();
+        status = res.status();
+        own = server_timing_calls(&res);
+        let _ = res.into_body().collect().await.unwrap();
+    })
+    .await;
+    assert_eq!(status, StatusCode::OK, "{path}");
+    // The request's own count: background loops' calls meanwhile are not its.
+    cost.calls = own.expect("a /ui response has Server-Timing");
+    cost
+}
+
 struct Board {
     state: AppState,
     tokens: Vec<String>,
@@ -277,23 +298,7 @@ impl Board {
     }
 
     async fn ui(&self, path: &str) -> Cost {
-        let req = Request::get(path)
-            .header(header::HOST, "localhost")
-            .body(Body::empty())
-            .unwrap();
-        let mut status = StatusCode::OK;
-        let mut own = None;
-        let mut cost = measure(&self.state, async {
-            let res = router(self.state.clone()).oneshot(req).await.unwrap();
-            status = res.status();
-            own = server_timing_calls(&res);
-            let _ = res.into_body().collect().await.unwrap();
-        })
-        .await;
-        assert_eq!(status, StatusCode::OK, "{path}");
-        // The request's own count: background loops' calls meanwhile are not its.
-        cost.calls = own.expect("a /ui response has Server-Timing");
-        cost
+        ui_on(&self.state, path).await
     }
 
     async fn v1(&self, method: &str, path: &str, body: Option<serde_json::Value>) -> Cost {
@@ -451,9 +456,13 @@ async fn store_calls_per_route() {
     let (board_boosted, _) = board
         .in_session("GET", "/ui/board", &cookie, &boosted, None)
         .await;
-    // Cold: with no tab open, a request computes the counts itself (this is also what the
-    // hub computes once per burst for every open tab) ...
-    let pulse_cold = board.ui("/ui/pulse").await;
+    // Cold: with no tab open and the counts not kept warm, a request computes them itself
+    // (this is also what the hub computes once per burst for every open tab) ...
+    let cold = board.state.clone().with_timing(axle::http::Timing {
+        pulse_warm_for: std::time::Duration::ZERO,
+        ..board.state.timing
+    });
+    let pulse_cold = ui_on(&cold, "/ui/pulse").await;
     // ... and with a tab open, the hub's computation is shared while nothing changes: the
     // top bar, the strip and a full page's bar.
     let (mut tab, _) = board.state.ui.pulse.subscribe(&board.state);
@@ -591,23 +600,35 @@ async fn store_calls_per_route() {
         .await;
     assert!(ack_body.contains(r#"id="done-unseen""#), "{ack_body}");
 
-    // A hook's calls, for the first agent (its token is `tokens[0]`, host mac).
-    let me = &board.agents[0];
+    // A hook's calls, for the first agent (its token is `tokens[0]`, host mac), on a board
+    // of the same shape whose UI was never opened: on `board` the warm top-bar counts are
+    // recomputed in the background after each of these calls' events, and these costs are
+    // read from the store's totals, not from the request's own tally.
+    let (hooks, _hooks_db) = seed().await;
+    // Warm its in-process caches as `board`'s were, without warming the counts.
+    let hooks_ui = hooks.state.clone().with_timing(axle::http::Timing {
+        pulse_warm_for: std::time::Duration::ZERO,
+        ..hooks.state.timing
+    });
+    for path in ["/ui/", "/ui/board", "/ui/needs", "/ui/pulse"] {
+        ui_on(&hooks_ui, path).await;
+    }
+    let me = &hooks.agents[0];
     let heartbeat_body = json!({ "session_id": me.session.id });
-    board
+    hooks
         .v1("POST", "/v1/heartbeat", Some(heartbeat_body.clone()))
         .await;
-    let heartbeat = board
+    let heartbeat = hooks
         .v1("POST", "/v1/heartbeat", Some(heartbeat_body))
         .await;
     let inbox_path = format!("/v1/inbox/summary?session={}", me.session.id);
-    let inbox = board.v1("GET", &inbox_path, None).await;
-    let whoami_v1 = board.v1("GET", "/v1/whoami", None).await;
+    let inbox = hooks.v1("GET", &inbox_path, None).await;
+    let whoami_v1 = hooks.v1("GET", "/v1/whoami", None).await;
 
     // MCP tool calls over the real transport, for the same agent.
     let transport = StreamableHttpClientTransport::from_config(
-        StreamableHttpClientTransportConfig::with_uri(board.mcp_url.as_str())
-            .auth_header(board.tokens[0].clone())
+        StreamableHttpClientTransportConfig::with_uri(hooks.mcp_url.as_str())
+            .auth_header(hooks.tokens[0].clone())
             .custom_headers(
                 [
                     ("x-axl-project", "github.com/acme/p0"),
@@ -644,9 +665,9 @@ async fn store_calls_per_route() {
     };
     // The first call registers the session's activity (throttled after that).
     call("whoami").await;
-    let whoami = measure(&board.state, call("whoami")).await;
-    let fetch_inbox = measure(&board.state, call("fetch_inbox")).await;
-    let task_list = measure(&board.state, call("task_list")).await;
+    let whoami = measure(&hooks.state, call("whoami")).await;
+    let fetch_inbox = measure(&hooks.state, call("fetch_inbox")).await;
+    let task_list = measure(&hooks.state, call("task_list")).await;
 
     report(&[
         ("GET /ui/ (home)", &overview),
@@ -745,7 +766,10 @@ async fn store_calls_per_route() {
     // Needs you's "Event sink stopped" cards read every approval (one read; the sinks'
     // delivery rows only when one is stopped): one more call on each page whose top bar
     // computes the shared counts.
-    budget("top bar", &pulse, 37);
+    // Warm counts: the first full page keeps the shared counts current for
+    // `PULSE_WARM_FOR` with no tab open, so every later full page here reads them (none of
+    // the computed calls listed above). "top bar, computed" is what one computation costs.
+    budget("top bar", &pulse, 1);
     budget("top bar, computed", &pulse_cold, 37);
     budget("top bar, shared", &pulse_shared, 1);
     budget("strip summary, shared", &strip_shared, 1);
@@ -771,42 +795,42 @@ async fn store_calls_per_route() {
     // (`list_pinned_standing_jobs`, none without agent rows); the boosted home stays within
     // its budget. Their "skills served" lines read the sessions' served skills once
     // (`session_skills`).
-    budget("home", &overview, 56);
+    budget("home", &overview, 20);
     budget("home, boosted", &home_boosted, 20);
     budget("home attention re-fetch", &home_attention, 4);
     budget("home panel re-fetch", &home_panel, 20);
     // Activity: the top bar's counts plus one read per list; thread titles in one read.
     // Busy-silence cards add three constant reads to the shared top bar: held tasks, live
     // sessions, and open delegations.
-    budget("activity", &activity, 42);
-    budget("activity, all messages", &activity_all, 42);
+    budget("activity", &activity, 6);
+    budget("activity, all messages", &activity_all, 6);
     // The cross-replica event relay adds one outbox page read on each request.
-    budget("activity, finished", &finished, 39);
+    budget("activity, finished", &finished, 3);
     budget("activity, boosted", &activity_boosted, 7);
     budget("activity finished, boosted", &finished_boosted, 4);
     // The strip's shared counts include the unread count (one read).
     // Rebases 2/5: plus the same-code chips' one `live_branch_hunks` read.
     // Standing jobs 3/5: plus the chips' one `list_task_standing_jobs` read.
-    budget("board", &board_page, 76);
+    budget("board", &board_page, 41);
     // Projects: one read each for the projects, deliveries, settings, webhook health and
     // every project's App repository links (the filters), the task lists by state Home reads
     // too, and the top bar; nothing per project.
-    budget("projects", &projects, 48);
+    budget("projects", &projects, 12);
     budget("projects, boosted", &projects_boosted, 13);
     // A project's page: its delivery, webhook, signals, autonomy status, recent wakes and
     // App repository links ("last seen via").
     // A project page reads source configuration and queued lifecycle-effect health.
     // Findings: one list read, plus one history read per listed note (none here).
     // Docs: one more list read, of the project's open docs (no bodies).
-    budget("project page", &project_page, 57);
+    budget("project page", &project_page, 21);
     budget("project page, boosted", &project_boosted, 19);
     // Settings: every scope's rows in one read and the projects (both cached for 30 s) and
     // the top bar, which includes the unread count (GitHub credentials moved to the Tokens
     // page). Config files: the open pending changes and the refused files, one read each.
-    budget("settings", &settings, 40);
+    budget("settings", &settings, 4);
     // A project's page also lists its standing jobs and reads approvals once to
     // populate the risk-tier picker. Other settings consumers skip registry reads.
-    budget("settings, a project", &settings_project, 42);
+    budget("settings, a project", &settings_project, 6);
     assert_eq!(
         settings_project.by_method.get("extension_approvals"),
         Some(&1)
@@ -833,7 +857,7 @@ async fn store_calls_per_route() {
     // read).
     // Operator API 2/3: the history's "you, via <device>" reads the task's device-made
     // events once, when the page shows an event of the human's (one read).
-    budget("task page", &task, 76);
+    budget("task page", &task, 40);
     // The Timeline panel (a fragment): the session, the task, one children read per level of
     // its tree (one here, a leaf) and one page of spans. Nothing per span or per task.
     budget("timeline fragment", &timeline, 4);
@@ -843,7 +867,7 @@ async fn store_calls_per_route() {
     // done tasks' late links) in one read. The #489 stack adds one bounded health sample; this
     // branch adds one more bounded failed-action lookup for the label-permission notice. The
     // status line reads the engine's last stored pass (one row), credential or not.
-    budget("engine", &engine, 49);
+    budget("engine", &engine, 13);
     budget("heartbeat", &heartbeat, 4);
     budget("inbox summary", &inbox, 3);
     // whoami's findings summary: the session's reservations and two board reads. Held
