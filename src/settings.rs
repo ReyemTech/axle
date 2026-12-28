@@ -887,7 +887,7 @@ pub static KEYS: [KeySpec; 84] = [
                high. job (optional) names a standing job of the project.",
         kind: Kind::Triggers,
         per_project: true,
-        enforced: false,
+        enforced: true,
         gated: false,
         from_file: true,
         default: || json!({}),
