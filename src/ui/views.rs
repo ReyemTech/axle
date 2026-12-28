@@ -527,17 +527,16 @@ impl<'a> Labels<'a> {
         &mut self,
         event: &TaskEvent,
     ) -> StoreResult<String> {
-        if event.kind == TaskEventKind::Checked {
-            if let Some(payload) = event.payload.as_ref() {
-                if let (Some(host), Some(token_label)) = (
-                    payload.get("host").and_then(serde_json::Value::as_str),
-                    payload
-                        .get("token_label")
-                        .and_then(serde_json::Value::as_str),
-                ) {
-                    return Ok(format!("axl check on {host} ({token_label})"));
-                }
-            }
+        if event.kind == TaskEventKind::Checked
+            && let Some(payload) = event.payload.as_ref()
+            && let (Some(host), Some(token_label)) = (
+                payload.get("host").and_then(serde_json::Value::as_str),
+                payload
+                    .get("token_label")
+                    .and_then(serde_json::Value::as_str),
+            )
+        {
+            return Ok(format!("axl check on {host} ({token_label})"));
         }
         self.actor_label(event.actor).await
     }
