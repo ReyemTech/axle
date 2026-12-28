@@ -31,6 +31,8 @@ use crate::trigger::Rule;
 pub const SOURCE: &str = "github-event";
 /// The most check runs of one head read (one page).
 const CHECK_RUNS_PAGE: u32 = 100;
+/// The most pages of check runs read; a head with more is never called green.
+const CHECK_RUNS_PAGES: u32 = 10;
 /// The most failing checks a task's body names.
 const NAMED_FAILURES: usize = 10;
 
@@ -296,22 +298,41 @@ impl GithubEventRules {
                 .map_err(adapter)?,
         )?;
         let sha = head.commit.sha;
-        let runs: CheckRuns = fresh(
-            self.client
-                .get_fresh(
+        let mut runs = Vec::new();
+        let mut page = 1;
+        let complete = loop {
+            let read = self
+                .client
+                .get_fresh::<CheckRuns>(
                     repo,
-                    &format!("/commits/{sha}/check-runs?per_page={CHECK_RUNS_PAGE}"),
+                    &format!("/commits/{sha}/check-runs?per_page={CHECK_RUNS_PAGE}&page={page}"),
                 )
                 .await
-                .map_err(adapter)?,
-        )?;
+                .map_err(adapter)?;
+            let Fetched::Fresh {
+                body, next_page, ..
+            } = read
+            else {
+                return Err(adapter("GitHub answered 304 to a fresh read"));
+            };
+            runs.extend(body.check_runs);
+            match next_page {
+                None => break true,
+                Some(next) if next > page && page < CHECK_RUNS_PAGES => page = next,
+                Some(_) => break false,
+            }
+        };
         let status: CombinedStatus = fresh(
             self.client
                 .get_fresh(repo, &format!("/commits/{sha}/status"))
                 .await
                 .map_err(adapter)?,
         )?;
-        Ok(head_state(sha, &runs.check_runs, &status))
+        Ok(match head_state(sha, &runs, &status) {
+            // Unread runs may have failed: not green.
+            HeadState::Green { .. } if !complete => HeadState::Pending,
+            state => state,
+        })
     }
 
     /// One rule against the head's state; how many tasks it opened, cancelled or noted.

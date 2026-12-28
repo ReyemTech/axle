@@ -106,7 +106,7 @@ impl Fixture {
             )],
         );
         self.stub.get(
-            &format!("/repos/acme/web/commits/{sha}/check-runs?per_page=100"),
+            &format!("/repos/acme/web/commits/{sha}/check-runs?per_page=100&page=1"),
             vec![StubResponse::ok(json!({"total_count": 1, "check_runs": [
                 {"name": "test (1/8)", "status": "completed", "conclusion": conclusion}
             ]}))],
@@ -172,7 +172,7 @@ async fn green_default_branch_cancels_the_unclaimed_task() {
         vec![StubResponse::ok(json!({"commit": {"sha": "bbbb2222"}}))],
     );
     f.stub.get(
-        "/repos/acme/web/commits/bbbb2222/check-runs?per_page=100",
+        "/repos/acme/web/commits/bbbb2222/check-runs?per_page=100&page=1",
         vec![StubResponse::ok(json!({"check_runs": [
             {"name": "test", "status": "in_progress", "conclusion": null}
         ]}))],
@@ -265,4 +265,30 @@ async fn reconcile_reads_the_default_branch_of_each_ruled_repo() {
     assert_eq!(f.rules.reconcile().await.unwrap(), 1);
     assert_eq!(f.rules.reconcile().await.unwrap(), 0);
     assert_eq!(f.tasks().await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_failure_on_a_later_page_of_check_runs_is_red() {
+    let f = fixture().await;
+    f.head("aaaa1111", "success");
+    f.stub.get(
+        "/repos/acme/web/commits/aaaa1111/check-runs?per_page=100&page=1",
+        vec![
+            StubResponse::ok(json!({"check_runs": [
+                {"name": "lint", "status": "completed", "conclusion": "success"}
+            ]}))
+            .header(
+                "link",
+                "<https://api.github.com/repos/acme/web/commits/aaaa1111/check-runs?per_page=100&page=2>; rel=\"next\"",
+            ),
+        ],
+    );
+    f.stub.get(
+        "/repos/acme/web/commits/aaaa1111/check-runs?per_page=100&page=2",
+        vec![StubResponse::ok(json!({"check_runs": [
+            {"name": "test", "status": "completed", "conclusion": "failure"}
+        ]}))],
+    );
+    assert_eq!(f.rules.observe(&repo(), &hint()).await.unwrap(), 1);
+    assert!(f.tasks().await[0].body.contains("> test"));
 }
