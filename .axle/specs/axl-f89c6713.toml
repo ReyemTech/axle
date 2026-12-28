@@ -1,0 +1,21 @@
+# .axle/specs/axl-f89c6713.toml: what counts toward the claim cap
+
+[[spec]]
+name = "planning-lease-does-not-count-toward-claim-cap"
+run = "cargo test --test store_work store_reservations::a_live_planning_lease_does_not_count_toward_the_claim_cap::sqlite"
+expect = "fail"
+
+[[spec]]
+name = "claimed-leases-still-cap-a-session"
+run = "cargo test --test wake wake_router::route_logs_a_live_claim_refusal"
+expect = "fail"
+
+[[spec]]
+name = "router-offers-work-to-a-session-drafting-plans"
+run = "cargo test --test wake wake_router::routes_a_queued_task_to_a_session_drafting_plans"
+expect = "fail"
+
+[[spec]]
+name = "pickup-ignores-live-planning-claims"
+run = "cargo test --test wake autonomy_pickup::pickup_ignores_a_live_planning_claim::sqlite"
+expect = "fail"
