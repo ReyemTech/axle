@@ -429,7 +429,7 @@ fn cargo_test_zero_match_is_rejected() {
 #[test]
 fn cargo_nextest_zero_match_is_rejected() {
     let (repo, _) = cargo_spec_repo(
-        "#!/bin/sh\nprintf '<%s>\\n' \"$*\" >> \"$(dirname \"$0\")/cargo.args\"\necho 'no tests to run'\nexit 0\n",
+        "#!/bin/sh\nprintf '<%s>\\n' \"$*\" >> \"$(dirname \"$0\")/cargo.args\"\ncase \"$*\" in\n  *'--no-tests pass'*) echo 'no tests to run'; exit 0 ;;\n  *) echo 'no tests to run'; exit 4 ;;\nesac\n",
         "cargo nextest run -E 'test(/^missing_test$/)'",
         "",
     );
@@ -444,6 +444,17 @@ fn cargo_nextest_zero_match_is_rejected() {
     let args = std::fs::read_to_string(repo.0.join("bin/cargo.args")).unwrap();
     assert!(args.contains("<nextest run --no-tests=fail -E"), "{args}");
     assert!(args.contains("<nextest run --no-tests pass -E"), "{args}");
+    assert!(
+        stdout(&out)
+            .contains("| `default-no-tests-policy` | `axl-1234abcd` | FAIL | no tests matched |"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(
+        stdout(&out).contains("| `explicit-no-tests-policy` | `axl-1234abcd` | pass |"),
+        "{}",
+        stdout(&out)
+    );
     assert!(
         stdout(&out).contains("no tests matched"),
         "{}",

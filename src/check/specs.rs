@@ -195,9 +195,9 @@ pub async fn check(root: &Path, specs: &[Spec]) -> Vec<SpecResult> {
             timeout: spec.timeout,
         };
         let mut ran = run::run(root, &rule, &command, "", None, &mut stop).await;
+        let is_nextest = cargo_nextest_command(&spec.run);
         let no_tests_matched = cargo_test_command(&spec.run)
-            && (ran.test_counts.is_explicit_zero()
-                || (cargo_nextest_command(&spec.run) && zero_tests_output(&ran.output)));
+            && (ran.test_counts.is_explicit_zero() || (is_nextest && ran.exit_code == Some(4)));
         if no_tests_matched {
             if !ran.output.is_empty() {
                 ran.output.push('\n');
@@ -266,17 +266,6 @@ fn cargo_command(command: &str, prefix: &str) -> bool {
     command
         .strip_prefix(prefix)
         .is_some_and(|rest| rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace))
-}
-
-/// Nextest says this directly when its zero-test policy is configured. Cargo test's count
-/// summaries are tracked by the streaming command reader, before its diagnostic tail is cut.
-fn zero_tests_output(output: &str) -> bool {
-    output.lines().any(|line| {
-        let line = line.trim().to_ascii_lowercase();
-        let line = line.strip_prefix("error:").unwrap_or(&line).trim();
-        let line = line.trim_end_matches('.');
-        line == "no tests to run" || line == "no tests matched"
-    })
 }
 
 /// Whether any spec fails the check (`xpass` or `fail`).

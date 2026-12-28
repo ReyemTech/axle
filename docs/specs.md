@@ -86,9 +86,10 @@ For a run line that starts with `cargo test`, `axl check` reads the Cargo test h
 `running N tests` and `test result` counts across the whole command. If every reported binary
 ran zero tests, the spec is a hard `fail` with the reason `no tests matched`, even when it is
 marked `expect = "fail"`. A run line that starts with `cargo nextest run` gets
-`--no-tests=fail` added automatically, and an explicit nextest zero-test result is reported
-the same way. Commands with no recognized test-count output and other kinds of commands keep
-their existing exit-code behavior.
+`--no-tests=fail` added automatically when it has no `--no-tests` option already. Nextest's
+fail policy exits with its no-tests code, which `axl check` reports the same way. A spec's
+explicit nextest policy stays in effect. Commands with no recognized test-count output and
+other kinds of commands keep their existing exit-code behavior.
 
 `xpass` failing the check is strict xfail: a spec can only stop being marked in a diff that
 removes the mark, and a mark cannot go stale unnoticed. `axl check` never reads the test's
