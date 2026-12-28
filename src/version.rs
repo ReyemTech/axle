@@ -12,7 +12,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The oldest client version this server accepts. Bump it by hand in the change that ships
 /// a protocol break; a client below it gets 426 on `/v1` and `/mcp`.
-pub const MIN_CLIENT: &str = "0.1.0";
+/// 0.2.16: 0.4.0 removed `/v1/findings`; older hooks still call `findings/summary`.
+pub const MIN_CLIENT: &str = "0.2.16";
 
 /// Sent by the server on every response.
 pub const SERVER_VERSION_HEADER: &str = "x-axl-server-version";
