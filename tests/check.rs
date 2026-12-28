@@ -470,21 +470,26 @@ fn cargo_nextest_zero_match_is_rejected() {
 #[test]
 fn spec_preserves_real_test_runs() {
     let (repo, _) = cargo_spec_repo(
-        "#!/bin/sh\ncase \"$*\" in\n  *mixed*) echo 'running 0 tests'; echo 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'; echo 'running 1 test'; echo 'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out'; exit 1 ;;\n  *) echo 'test log: no tests matched in a user query'; echo 'running 1 test'; echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'; exit 0 ;;\nesac\n",
+        "#!/bin/sh\ncase \"$*\" in\n  *mixed*) echo 'running 0 tests'; echo 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'; echo 'running 1 test'; echo 'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out'; echo 'no tests matched'; exit 1 ;;\n  *) echo 'test log: no tests matched in a user query'; echo 'running 1 test'; echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'; exit 0 ;;\nesac\n",
         "cargo test mixed",
         "expect = \"fail\"",
     );
     let specs = repo.0.join(".axle/specs/axl-1234abcd.toml");
     std::fs::write(
         &specs,
-        "[[spec]]\nname = \"mixed-binaries\"\nrun = \"cargo test mixed\"\nexpect = \"fail\"\n\n[[spec]]\nname = \"passing-tests\"\nrun = \"cargo test passing\"\n\n[[spec]]\nname = \"unrelated-command\"\nrun = \"printf 'running 0 tests\\\\n'\"\n",
+        "[[spec]]\nname = \"mixed-binaries\"\nrun = \"cargo test mixed\"\n\n[[spec]]\nname = \"passing-tests\"\nrun = \"cargo test passing\"\n\n[[spec]]\nname = \"unrelated-command\"\nrun = \"printf 'running 0 tests\\\\n'\"\n",
     )
     .unwrap();
     let out = axl_with_path(&repo.0, &["--no-report"], &repo.0.join("bin"));
-    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
     assert!(
-        stdout(&out)
-            .contains("| `mixed-binaries` | `axl-1234abcd` | xfail | fails as marked (exit 1) |"),
+        stdout(&out).lines().any(|line| {
+            line.contains("mixed-binaries")
+                && line.contains("axl-1234abcd")
+                && line.contains("FAIL")
+                && line.contains("exit 1")
+                && !line.contains("no tests matched")
+        }),
         "{}",
         stdout(&out)
     );

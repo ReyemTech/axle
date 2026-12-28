@@ -113,6 +113,9 @@ pub struct SpecResult {
     pub exit_code: Option<i32>,
     pub timed_out: bool,
     pub duration_ms: u64,
+    /// Internal classification for the table note; the appended output marker is reported.
+    #[serde(skip)]
+    pub no_tests_matched: bool,
     /// The end of the command's output, for a spec that failed the check.
     pub output: String,
 }
@@ -196,6 +199,7 @@ pub async fn check(root: &Path, specs: &[Spec]) -> Vec<SpecResult> {
         };
         let mut ran = run::run(root, &rule, &command, "", None, &mut stop).await;
         let is_nextest = cargo_nextest_command(&spec.run);
+        // cargo-nextest documents exit 4 as NO_TESTS_RUN (103 is an archive-creation error).
         let no_tests_matched = cargo_test_command(&spec.run)
             && (ran.test_counts.is_explicit_zero() || (is_nextest && ran.exit_code == Some(4)));
         if no_tests_matched {
@@ -223,6 +227,7 @@ pub async fn check(root: &Path, specs: &[Spec]) -> Vec<SpecResult> {
             exit_code: ran.exit_code,
             timed_out: ran.timed_out,
             duration_ms: ran.duration.as_millis().try_into().unwrap_or(u64::MAX),
+            no_tests_matched,
             output: if outcome == Outcome::Fail {
                 ran.output
             } else {
@@ -274,7 +279,7 @@ pub fn failed(results: &[SpecResult]) -> bool {
 }
 
 fn note(r: &SpecResult) -> String {
-    if r.output.contains(NO_TESTS_MATCHED) {
+    if r.no_tests_matched {
         return NO_TESTS_MATCHED.to_string();
     }
     let why = if r.timed_out {

@@ -205,7 +205,7 @@ pub fn outcomes(approved: &[Spec], file: &str, check: Option<&TaskEvent>) -> Vec
             let status = match r {
                 None => Status::Unreported,
                 Some(r) if r.run.trim() != spec.run.trim() => Status::Drift,
-                Some(r) if r.timed_out => Status::Fail,
+                Some(r) if r.timed_out || r.no_tests_matched => Status::Fail,
                 Some(r) => match (r.expect, r.passed) {
                     (Expect::Pass, true) => Status::Pass,
                     (Expect::Pass, false) => Status::Fail,
@@ -365,12 +365,15 @@ mod tests {
             spec("c"),
             spec("d"),
             spec("e"),
+            spec("zero-tests"),
             drifted,
             spec("gone"),
         ];
         let r = |name: &str, expect: &str, passed: bool| serde_json::json!({"name": name, "run": " cargo test ", "expect": expect, "passed": passed});
         let mut timed_out = r("e", "fail", false);
         timed_out["timed_out"] = serde_json::json!(true);
+        let mut zero_tests = r("zero-tests", "fail", false);
+        zero_tests["no_tests_matched"] = serde_json::json!(true);
         let mut other_file = r("gone", "pass", true);
         other_file["file"] = serde_json::json!("axl-00000000");
         let check = |dirty: bool| TaskEvent {
@@ -383,7 +386,7 @@ mod tests {
             payload: Some(serde_json::json!({
                 "dirty": dirty,
                 "specs": [r("a", "pass", true), r("b", "fail", false), r("c", "fail", true),
-                          r("d", "pass", false), timed_out, r("drifted", "pass", true), other_file],
+                          r("d", "pass", false), timed_out, zero_tests, r("drifted", "pass", true), other_file],
             })),
         };
         let file = crate::domain::short_id(task);
@@ -392,7 +395,10 @@ mod tests {
             .map(|(_, s)| s)
             .collect();
         use Status::*;
-        assert_eq!(got, [Pass, Xfail, Xpass, Fail, Fail, Drift, Unreported]);
+        assert_eq!(
+            got,
+            [Pass, Xfail, Xpass, Fail, Fail, Fail, Drift, Unreported]
+        );
         let statuses = outcomes(&approved, &file, Some(&check(false)));
         assert_eq!(
             pending(&statuses, &"f".repeat(40)).as_deref(),
