@@ -1,0 +1,19 @@
+[[spec]]
+name = "cargo-zero-tests-fails-even-when-expected-to-fail"
+run = "cargo nextest run --no-tests=fail --test cli -E 'test(/^check::zero_matched_tests_is_a_hard_failure_even_when_expected_to_fail/)'"
+expect = "fail"
+
+[[spec]]
+name = "cargo-test-zero-match-is-rejected"
+run = "cargo nextest run --no-tests=fail --test cli -E 'test(/^check::cargo_test_zero_match_is_rejected/)'"
+expect = "fail"
+
+[[spec]]
+name = "cargo-nextest-zero-match-is-rejected"
+run = "cargo nextest run --no-tests=fail --test cli -E 'test(/^check::cargo_nextest_zero_match_is_rejected/)'"
+expect = "fail"
+
+[[spec]]
+name = "nonempty-cargo-output-keeps-existing-result"
+run = "cargo nextest run --no-tests=fail --test cli -E 'test(/^check::nonempty_cargo_output_keeps_existing_result/)'"
+expect = "fail"
