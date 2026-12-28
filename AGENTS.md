@@ -49,7 +49,7 @@ with its macros) instead of `mod common;`. `scripts/ci/test-units.sh` lists whic
 holds which file.
 
 nextest runs each test in its own process, four at a time (`[profile.default]` in
-`.config/nextest.toml`); CI runs the same suite with `--profile ci` in four shards. Under
+`.config/nextest.toml`); CI runs the same suite with `--profile ci` in eight shards. Under
 nextest each slot's Postgres tests use their own database, `axl_nextest_<slot>`
 (created on first use, kept; a role without `CREATEDB` keeps the configured one), because
 the migrator's advisory lock is per database.
@@ -74,8 +74,19 @@ ends. Cap each wait (about 9 minutes) and recheck, rather than looping forever.
 
 Store tests are written once with `store_matrix!(name, |store| async move { … })`
 (`tests/common/mod.rs`), which expands to `name::sqlite` (always) and `name::postgres` (only
-with `--features pg-tests`, a fresh schema per test). New store behaviour gets a
+with `--features pg-tests`, a fresh database per test). New store behaviour gets a
 `store_matrix!` test, never a SQLite-only one.
+
+Test stores come from template databases, so a test does not run the migrations itself.
+`sqlite_store()` copies `<temp>/axle-test-template-<hash>.db`, and `pg_store()` creates a
+database of its own `TEMPLATE axl_tmpl_<hash>` (dropped `WITH (FORCE)` afterwards; a role
+without `CREATEDB` falls back to a schema per test). `<hash>` covers every migration's
+version, checksum and SQL (`common::template_hash`), so a changed migration builds a new
+template. Every copy shares the template's default scope id: a test that models another
+server, needs distinct scope ids or exercises the migrations takes `sqlite_store_fresh()` /
+`pg_store_fresh()`, which migrate from scratch, or `pg_bare_schema()` / `sqlite_file()`.
+Old templates are not cleaned up; delete stale `axle-test-template-*` files or `axl_tmpl_*`
+databases by hand.
 
 Fake executables that tests spawn (`codex`, `curl`, shims) go through
 `tests/common/fake_bin.rs` (`fake_bin(dir, name, body)`), never `fs::write` plus `chmod`:
