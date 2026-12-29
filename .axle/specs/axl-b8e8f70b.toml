@@ -17,4 +17,3 @@ run = "cargo test --test cli usage_collect::subagent_records_carry_task_hint"
 [[spec]]
 name = "usage-page-feature-and-unattributed"
 run = "cargo test --test ui ui_usage::group_by_feature_and_unattributed_total"
-expect = "fail"

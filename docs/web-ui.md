@@ -851,7 +851,9 @@ rule; its Project filter shows the current scope and can be overridden in the UR
   multiple selects. **Model** takes a model id and **Task id** a task id (its subtasks are
   included) or `none` for usage on no task. A value that names nothing gives an empty
   table ("No usage matches."); only a malformed date is an error ("Dates are YYYY-MM-DD.").
-- **Group by**: project (the default), task, agent, harness, host, model or day.
+- **Group by**: project (the default), task, feature, agent, harness, host, model or day.
+  **Feature** folds each task's row into its root parent task, so a feature's subtasks add
+  up to one row (requests count once per subtask).
 
 The page shows, top to bottom:
 
@@ -859,7 +861,9 @@ The page shows, top to bottom:
    cost**, and how much of it was on a subscription or unknown billing ("Of which
    subscription (est.)"). Numbers are compact (`1.24M`); hover for the exact value. A cost
    is "no price" when no model in the selection is in the price table, and a lower bound,
-   "≥ $X (some models unpriced)", when only some are.
+   "≥ $X (some models unpriced)", when only some are. **Unattributed (no task)** is the cost
+   of the usage on no task ([Usage per task](concepts.md#usage-per-task)), linking to the same
+   view with `task=none`; it is hidden while **Task id** is set.
 2. **Last 12 months**: a heatmap of tokens per UTC day over the last 53 weeks, ending
    with the current week (weeks start on Monday; columns are weeks, rows are weekdays, with
    month labels above and Mon/Wed/Fri beside). It ignores **Range** but follows every other

@@ -296,9 +296,11 @@ fn span(range: Range, q: &UsageQuery, now: OffsetDateTime) -> UiResult<Span> {
 
 // ---------------------------------------------------------------- filters
 
-const GROUPS: [(UsageGroup, &str, &str); 7] = [
+const GROUPS: [(UsageGroup, &str, &str); 8] = [
     (UsageGroup::Project, "project", "Project"),
     (UsageGroup::Task, "task", "Task"),
+    // Task rows folded into their root parent ([`fold_features`]).
+    (UsageGroup::Task, "feature", "Feature"),
     (UsageGroup::Agent, "agent", "Agent"),
     (UsageGroup::Harness, "harness", "Harness"),
     (UsageGroup::Host, "host", "Host"),
@@ -374,6 +376,13 @@ pub struct BreakdownRow {
     pub cost_exact: String,
     pub share: String,
     pub share_text: String,
+}
+
+pub struct Unattributed {
+    pub cost: String,
+    pub tokens: Amount,
+    /// This view with `task=none`.
+    pub href: String,
 }
 
 pub struct TimeRow {
@@ -583,6 +592,8 @@ struct UsagePage {
     totals: Totals,
     share_header: &'static str,
     rows: Vec<BreakdownRow>,
+    /// Usage on no task in this view; `None` when a task filter is set.
+    unattributed: Option<Unattributed>,
     hourly: bool,
     days: Vec<TimeRow>,
     heat: Heatmap,
@@ -637,6 +648,54 @@ async fn name(
         },
         _ => plain(key, false),
     })
+}
+
+/// Task rows folded into their root parent task: one row per feature, its sums added up.
+/// "No task" stays its own row. `requests` and `sessions` add up per subtask, so a record
+/// split between two subtasks of one feature counts twice there.
+async fn fold_features(
+    store: &dyn crate::store::Store,
+    rows: Vec<UsageRow>,
+) -> UiResult<Vec<UsageRow>> {
+    let mut roots: std::collections::HashMap<TaskId, TaskId> = std::collections::HashMap::new();
+    let mut out: Vec<UsageRow> = Vec::new();
+    for r in rows {
+        let key = match r.key.as_deref().and_then(|k| k.parse::<TaskId>().ok()) {
+            Some(id) => {
+                let mut root = id;
+                // Bounded: a parent chain is short, and a cycle would be a broken store.
+                for _ in 0..32 {
+                    if let Some(&known) = roots.get(&root) {
+                        root = known;
+                        break;
+                    }
+                    match store.get_task(root).await?.and_then(|t| t.parent_id) {
+                        Some(parent) => root = parent,
+                        None => break,
+                    }
+                }
+                roots.insert(id, root);
+                Some(root.to_string())
+            }
+            None => r.key.clone(),
+        };
+        match out.iter_mut().find(|o| o.key == key) {
+            Some(o) => {
+                o.requests += r.requests;
+                o.sessions += r.sessions;
+                o.input += r.input;
+                o.output += r.output;
+                o.cache_write += r.cache_write;
+                o.cache_read += r.cache_read;
+                o.cost_micros += r.cost_micros;
+                o.unpriced += r.unpriced;
+                o.estimated += r.estimated;
+                o.estimated_cost_micros += r.estimated_cost_micros;
+            }
+            None => out.push(UsageRow { key, ..r }),
+        }
+    }
+    Ok(out)
 }
 
 /// Usage by cost, rows without any priced record last, then by tokens.
@@ -786,8 +845,13 @@ pub async fn usage_page(
     // The heatmap ignores the range: the last 53 weeks, through today, with the other filters.
     // Each day is the whole UTC day, as the From/To range its cell links to counts it.
     let (heat_first, _) = heat_days(now.date());
-    // The four sums are independent reads, so they run at once.
-    let (total, mut rows, time, heat_rows) = if matches {
+    // Usage on no task, unless a task filter already narrows the view.
+    let unattributed_filter = filter.task.is_none().then(|| UsageFilter {
+        task: Some(TaskScope::NoTask),
+        ..filter.clone()
+    });
+    // The sums are independent reads, so they run at once.
+    let (total, mut rows, time, heat_rows, unattributed) = if matches {
         let over = if hourly {
             UsageGroup::Hour
         } else {
@@ -798,21 +862,37 @@ pub async fn usage_page(
             to: now.date().next_day().map(midnight),
             ..filter.clone()
         };
-        let (total, rows, time, heat) = tokio::try_join!(
+        let (total, rows, time, heat, unattributed) = tokio::try_join!(
             state.usage.summary(&filter, UsageGroup::Total),
             state.usage.summary(&filter, group),
             state.usage.summary(&filter, over),
             state.usage.summary(&heat_filter, UsageGroup::Day),
+            async {
+                match &unattributed_filter {
+                    Some(f) => state.usage.summary(f, UsageGroup::Total).await,
+                    None => Ok(Vec::new()),
+                }
+            },
         )?;
         (
             total.into_iter().next().unwrap_or_default(),
             rows,
             time,
             heat,
+            unattributed.into_iter().next(),
         )
     } else {
-        (UsageRow::default(), Vec::new(), Vec::new(), Vec::new())
+        (
+            UsageRow::default(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
     };
+    if group_value == "feature" {
+        rows = fold_features(&*state.store, rows).await?;
+    }
     // The filters in the form's order; a repeated filter repeats its key.
     let lists =
         |k: &'static str, vs: &[String]| vs.iter().map(|v| (k, v.clone())).collect::<Vec<_>>();
@@ -837,6 +917,28 @@ pub async fn usage_page(
         .collect();
     rows.retain(|r| r.requests > 0);
     sort_rows(&mut rows);
+    let range_value = Range::ALL
+        .iter()
+        .find(|(r, _, _)| *r == range)
+        .map_or("7d", |(_, v, _)| v);
+    // The same view, narrowed to usage on no task.
+    let unattributed = unattributed.map(|u| {
+        let mut pairs: Vec<(&str, String)> = vec![("range", range_value.to_string())];
+        if range == Range::Custom {
+            pairs.push(("from", span.from_day.clone()));
+            pairs.push(("to", span.to_day.clone()));
+        }
+        pairs.extend(heat_link.iter().filter(|(k, _)| *k != "task").cloned());
+        pairs.push(("task", "none".into()));
+        Unattributed {
+            cost: cost_text(&u),
+            tokens: amount(tokens(&u)),
+            href: format!(
+                "/ui/usage?{}",
+                serde_urlencoded::to_string(&pairs).unwrap_or_default()
+            ),
+        }
+    });
 
     let by_cost = total.cost_micros > 0.0;
     let mut labels = Labels::load(&*state.store).await?;
@@ -921,10 +1023,6 @@ pub async fn usage_page(
         &q.harness,
     );
     let hosts = value_opts(listed.iter().map(|a| a.host.clone()).collect(), &q.host);
-    let range_value = Range::ALL
-        .iter()
-        .find(|(r, _, _)| *r == range)
-        .map_or("7d", |(_, v, _)| v);
 
     let shell = Shell::load(&state, &session, Nav::Usage).await?;
     let recent = super::views::recent_projects(&state, &shell, labels.projects.values()).await?;
@@ -978,6 +1076,7 @@ pub async fn usage_page(
             "Share of tokens"
         },
         rows: breakdown,
+        unattributed,
         hourly,
         days: time_rows(&time, hourly.then_some(now), span.first, span.last),
         heat: heatmap(&heat_rows, now.date(), &heat_link),

@@ -314,6 +314,84 @@ async fn group_by_task_shows_no_task() {
 }
 
 #[tokio::test]
+async fn group_by_feature_and_unattributed_total() {
+    let app = app().await;
+    let a = app
+        .agent("github.com/acme/infra", "mac", "claude-code")
+        .await;
+    let b = app
+        .agent("github.com/acme/infra", "linux", "claude-code")
+        .await;
+    let c = app
+        .agent("github.com/acme/infra", "pi", "claude-code")
+        .await;
+    let parent = app.task(&a, "Feature X").await;
+    let sub = |title: &'static str| NewTask {
+        project_id: a.agent.project_id.unwrap(),
+        title: title.into(),
+        body: "body".into(),
+        parent_id: Some(parent.id),
+        ..NewTask::default()
+    };
+    let one = app
+        .state
+        .tasks
+        .create(Caller::Agent(&a), sub("Part one"))
+        .await
+        .unwrap();
+    let two = app
+        .state
+        .tasks
+        .create(Caller::Agent(&a), sub("Part two"))
+        .await
+        .unwrap();
+    app.claim(&a, &one).await;
+    app.claim(&b, &two).await;
+    let at = "2026-11-27T09:00:00Z";
+    // $2.00 + $1.00 on the feature, $4.00 on no task (input at $4/M).
+    app.report(&a, "f1", "claude-opus-5-5", "api", (500_000, 0), at)
+        .await;
+    app.report(&b, "f2", "claude-opus-5-5", "api", (250_000, 0), at)
+        .await;
+    app.report(&c, "n1", "claude-opus-5-5", "api", (1_000_000, 0), at)
+        .await;
+
+    let page = app.get("/ui/usage?group=feature").await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let rows = page.table();
+    let names: Vec<&str> = rows.iter().map(|r| r[0].as_str()).collect();
+    assert_eq!(names, ["no task", "Feature X"], "{rows:?}");
+    assert!(rows[1].iter().any(|c| c == "$3.00"), "{rows:?}");
+    let link = format!("table.usage-table a[href=\"/ui/tasks/{}\"]", parent.id);
+    assert_eq!(page.texts(&link), ["Feature X"]);
+
+    let (text, _) = total(&page, "unattributed");
+    assert_eq!(text, "$4.00");
+    let html = page.html();
+    let sel = Selector::parse("dl.usage-totals [data-total=unattributed] a").unwrap();
+    let href = html
+        .select(&sel)
+        .next()
+        .unwrap()
+        .value()
+        .attr("href")
+        .unwrap();
+    assert!(
+        href.contains("task=none") && href.contains("group=feature"),
+        "{href}"
+    );
+    let narrowed = app.get(href).await;
+    let names: Vec<String> = narrowed.table().into_iter().map(|r| r[0].clone()).collect();
+    assert_eq!(names, ["no task"]);
+    // A task filter hides the counter: the view is already narrowed.
+    assert!(
+        narrowed
+            .texts("dl.usage-totals [data-total=unattributed]")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn unknown_model_shows_no_price_last() {
     let app = app().await;
     let a = app
