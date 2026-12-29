@@ -1774,6 +1774,71 @@ store_matrix!(
 );
 
 store_matrix!(
+    stalled_reservation_holder_cannot_open_a_round_over_its_reclaimed_slot,
+    |store| async move {
+        use axle::service::delivery::followup::FollowupKind;
+
+        let pausing = common::pausing_store::PausingStore::new(store);
+        let f = fx(pausing.clone()).await;
+        f.project(&failing(HEAD)).await;
+        let key = snap(HEAD).key();
+        let pr = f.store.task_pr(f.task).await.unwrap().unwrap();
+        let opened = |marks: &[axle::store::EngineMark]| {
+            marks
+                .iter()
+                .filter(|m| {
+                    (m.rule == FollowupKind::Ci.rule() || m.rule == FollowupKind::Conflict.rule())
+                        && m.head_sha.starts_with("round:")
+                        && !m.head_sha.contains(":create")
+                })
+                .count()
+        };
+        let before = opened(&f.store.engine_marks(&key).await.unwrap());
+
+        // A reserves the next slot, then stalls before it writes its round.
+        let mut held = pausing.pause_at("put_engine_mark_capped");
+        let a = {
+            let (delivery, key, pr) = (f.delivery.clone(), key.clone(), pr.clone());
+            let marks = f.store.engine_marks(&key).await.unwrap();
+            tokio::spawn(async move {
+                delivery
+                    .claim_round(&key, &marks, FollowupKind::Ci, &pr, serde_json::json!({}))
+                    .await
+                    .unwrap()
+            })
+        };
+        held.reached().await;
+
+        // A's reservation goes stale; B reclaims the slot and opens its round.
+        f.advance(Duration::minutes(10)).await;
+        let marks = f.store.engine_marks(&key).await.unwrap();
+        let b = f
+            .delivery
+            .claim_round(
+                &key,
+                &marks,
+                FollowupKind::Conflict,
+                &pr,
+                serde_json::json!({}),
+            )
+            .await
+            .unwrap();
+        assert!(b.is_some(), "the stale slot is reclaimed");
+
+        held.resume();
+        assert!(
+            a.await.unwrap().is_none(),
+            "the stalled holder's round is fenced"
+        );
+        assert_eq!(
+            opened(&f.store.engine_marks(&key).await.unwrap()),
+            before + 1,
+            "one round per slot"
+        );
+    }
+);
+
+store_matrix!(
     ended_pr_settles_round_even_when_takeover_pause_is_active,
     |store| async move {
         let f = fx(store).await;

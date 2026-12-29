@@ -21,6 +21,8 @@ use super::common::{begin, parse_text, scope_lock};
 
 /// Serializes `mark_pr_gone` with `clear_found_prs` within a scope.
 const PR_GONE_LOCK: i32 = 0x6178_6c67; // "axlg"
+/// Serializes `put_engine_mark_capped`'s count and insert within a scope.
+const ROUND_CAP_LOCK: i32 = 0x6178_6c62; // "axlb"
 
 macro_rules! work_cols {
     () => {
@@ -1118,6 +1120,44 @@ impl PostgresStore {
         .bind(m.rule)
         .bind(m.detail)
         .bind(m.now)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(n == 1)
+    }
+
+    pub(super) async fn put_engine_mark_capped(
+        &self,
+        m: &EngineMarkWrite<'_>,
+        rules: &[&str],
+        cap: i64,
+    ) -> StoreResult<bool> {
+        let mut tx = begin(&self.db).await?;
+        // Without the lock two READ COMMITTED inserts of different rules both count below
+        // the cap; under it each statement's snapshot sees the other's committed round.
+        scope_lock(&mut tx, ROUND_CAP_LOCK).await?;
+        let n = sqlx::query(
+            "INSERT INTO engine_marks
+                 (id, forge, host, repo_path, number, head_sha, rule, detail, created_at)
+             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9
+              WHERE (SELECT count(*) FROM engine_marks
+                      WHERE forge = $2 AND host = $3 AND repo_path = $4 AND number = $5
+                        AND rule = ANY($10)
+                        AND head_sha LIKE 'round:%' AND head_sha NOT LIKE '%:create%') < $11
+             ON CONFLICT (scope_id, forge, host, repo_path, number, head_sha, rule) DO NOTHING",
+        )
+        .bind(Uuid::now_v7())
+        .bind(&m.key.forge)
+        .bind(&m.key.host)
+        .bind(&m.key.repo_path)
+        .bind(m.key.number)
+        .bind(m.head_sha)
+        .bind(m.rule)
+        .bind(m.detail)
+        .bind(m.now)
+        .bind(rules)
+        .bind(cap)
         .execute(&mut *tx)
         .await?
         .rows_affected();

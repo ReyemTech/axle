@@ -3320,6 +3320,15 @@ impl Store for SqliteStore {
         SqliteStore::put_engine_mark(self, m).await
     }
 
+    async fn put_engine_mark_capped(
+        &self,
+        m: &super::EngineMarkWrite<'_>,
+        rules: &[&str],
+        cap: i64,
+    ) -> StoreResult<bool> {
+        SqliteStore::put_engine_mark_capped(self, m, rules, cap).await
+    }
+
     async fn update_engine_mark(&self, m: &super::EngineMarkWrite<'_>) -> StoreResult<bool> {
         SqliteStore::update_engine_mark(self, m).await
     }

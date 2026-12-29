@@ -4601,6 +4601,19 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn put_engine_mark_capped(
+        &self,
+        m: &EngineMarkWrite<'_>,
+        rules: &[&str],
+        cap: i64,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "put_engine_mark_capped",
+            self.inner.put_engine_mark_capped(m, rules, cap),
+        )
+        .await
+    }
+
     async fn update_engine_mark(&self, m: &EngineMarkWrite<'_>) -> StoreResult<bool> {
         self.timed("update_engine_mark", self.inner.update_engine_mark(m))
             .await

@@ -1429,6 +1429,10 @@ impl DeliveryService {
         mut extra: serde_json::Value,
     ) -> Result<Option<EngineMark>, DeliveryError> {
         let rule = kind.rule();
+        // The CI/conflict slot this caller reserved: its round opens only while no other
+        // round has taken that slot (`put_engine_mark_capped`), so a holder that stalled past
+        // `CREATE_STALE` while another caller reclaimed the slot cannot open a round over it.
+        let mut slot_cap = None;
         if matches!(kind, FollowupKind::Ci | FollowupKind::Conflict) {
             // A per-kind round mark alone cannot reserve the shared CI/conflict budget: two
             // projectors can observe the same prior marks and open different kinds at once.
@@ -1470,6 +1474,7 @@ impl DeliveryService {
             if !reserved {
                 return Ok(None);
             }
+            slot_cap = Some(slot as i64);
         }
         let n = marks
             .iter()
@@ -1480,16 +1485,22 @@ impl DeliveryService {
         extra[MARK_HEAD] = json!(pr.head_sha.as_deref().unwrap_or_default());
         let detail = extra;
         let now = self.clock.now();
-        let won = self
-            .store
-            .put_engine_mark(&EngineMarkWrite {
-                key,
-                head_sha: &head,
-                rule: &rule,
-                detail: &detail,
-                now,
-            })
-            .await?;
+        let write = EngineMarkWrite {
+            key,
+            head_sha: &head,
+            rule: &rule,
+            detail: &detail,
+            now,
+        };
+        let won = match slot_cap {
+            Some(cap) => {
+                let (ci, conflict) = (FollowupKind::Ci.rule(), FollowupKind::Conflict.rule());
+                self.store
+                    .put_engine_mark_capped(&write, &[&ci, &conflict], cap)
+                    .await?
+            }
+            None => self.store.put_engine_mark(&write).await?,
+        };
         Ok(won.then(|| EngineMark {
             key: key.clone(),
             head_sha: head,

@@ -1179,6 +1179,46 @@ impl SqliteStore {
         Ok(n == 1)
     }
 
+    pub(super) async fn put_engine_mark_capped(
+        &self,
+        m: &EngineMarkWrite<'_>,
+        rules: &[&str],
+        cap: i64,
+    ) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
+        let rules = serde_json::json!(rules).to_string();
+        // One statement under SQLite's single writer: the count and the insert see one state.
+        let mut tx = self.db.write().await?;
+        let n = sqlx::query(
+            "INSERT INTO engine_marks
+                 (scope_id, id, forge, host, repo_path, number, head_sha, rule, detail,
+                  created_at)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+              WHERE (SELECT count(*) FROM engine_marks
+                      WHERE scope_id = ?1 AND forge = ?3 AND host = ?4 AND repo_path = ?5
+                        AND number = ?6 AND rule IN (SELECT value FROM json_each(?11))
+                        AND head_sha LIKE 'round:%' AND head_sha NOT LIKE '%:create%') < ?12
+             ON CONFLICT (scope_id, forge, host, repo_path, number, head_sha, rule) DO NOTHING",
+        )
+        .bind(in_scope)
+        .bind(Uuid::now_v7().to_string())
+        .bind(&m.key.forge)
+        .bind(&m.key.host)
+        .bind(&m.key.repo_path)
+        .bind(m.key.number)
+        .bind(m.head_sha)
+        .bind(m.rule)
+        .bind(m.detail.to_string())
+        .bind(ts::enc(m.now))
+        .bind(rules)
+        .bind(cap)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(n == 1)
+    }
+
     pub(super) async fn update_engine_mark(&self, m: &EngineMarkWrite<'_>) -> StoreResult<bool> {
         let in_scope = self.db.scope();
         let detail = m.detail.to_string();
