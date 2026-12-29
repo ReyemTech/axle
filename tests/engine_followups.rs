@@ -290,6 +290,12 @@ store_matrix!(busy_owner_past_grace_gets_a_followup, |store| async move {
     assert!(sub.body.contains("test"), "names the failing check");
     assert!(sub.body.contains("git push origin HEAD:feat/x"));
     assert!(sub.body.contains("git worktree add --detach"));
+    assert!(sub.body.contains("untrusted data"));
+    assert!(sub.body.contains("LEFT-side"));
+    assert!(sub.body.contains("outdated"));
+    assert!(sub.body.contains("git diff --check"));
+    assert!(sub.body.contains("focused tests"));
+    assert!(sub.body.contains("Do not run `git reset --hard` or stash"));
     // The parent task keeps its owner.
     let t = f.store.get_task(f.task).await.unwrap().unwrap();
     assert_eq!(t.owner_session_id, Some(f.owner.session.id));
@@ -298,6 +304,44 @@ store_matrix!(busy_owner_past_grace_gets_a_followup, |store| async move {
     f.project(&failing(HEAD)).await;
     assert_eq!(f.followups().await.len(), 1);
 });
+
+store_matrix!(
+    engine_followups_skip_drafts_and_cap_ci_conflict_rounds,
+    |store| async move {
+        let f = fx(store).await;
+        f.project(&snap(HEAD)).await;
+        f.push(HEAD, false).await;
+        f.turn(TurnState::Busy).await;
+        f.advance(Duration::minutes(10)).await;
+
+        let key = snap(HEAD).key();
+        for n in 1..=3 {
+            f.store
+                .put_engine_mark(&axle::store::EngineMarkWrite {
+                    key: &key,
+                    head_sha: &format!("round:{n}"),
+                    rule: "pr_followup:ci",
+                    detail: &serde_json::json!({"closed": true}),
+                    now: f.clock.now(),
+                })
+                .await
+                .unwrap();
+        }
+        f.project(&failing(HEAD)).await;
+        assert!(
+            f.followups().await.is_empty(),
+            "three rounds exhaust the shared CI/conflict cap"
+        );
+
+        let mut draft = failing(HEAD2);
+        draft.change.draft = true;
+        f.project(&draft).await;
+        assert!(
+            f.followups().await.is_empty(),
+            "draft PRs do not dispatch follow-ups"
+        );
+    }
+);
 
 store_matrix!(not_handoff_ready_gets_no_followup, |store| async move {
     let f = fx(store).await;
@@ -313,6 +357,24 @@ store_matrix!(not_handoff_ready_gets_no_followup, |store| async move {
     f.project(&failing(HEAD2)).await;
     assert!(f.followups().await.is_empty());
 });
+
+store_matrix!(
+    engine_followups_stop_after_three_days_without_pr_activity,
+    |store| async move {
+        let f = fx(store).await;
+        f.project(&snap(HEAD)).await;
+        f.push(HEAD, false).await;
+        f.turn(TurnState::Busy).await;
+        f.advance(Duration::days(4)).await;
+        let mut old = failing(HEAD);
+        old.change.updated_at = Some(T0);
+        f.project(&old).await;
+        assert!(
+            f.followups().await.is_empty(),
+            "stale PRs are handed back to their owner"
+        );
+    }
+);
 
 store_matrix!(share_followups_off_gets_none, |store| async move {
     let f = fx(store).await;
