@@ -525,6 +525,7 @@ is not available: it runs `codex app-server --listen ws://127.0.0.1:<free port>`
 for both. The prompt uses the `harness.codex.opening_prompt` setting and falls back to Axle's
 built-in start instructions. A prompt of your own or any subcommand (`resume`, `fork`, `exec`, …) skips the opening prompt, since Codex takes one prompt. Flags and the current
 working directory pass through to Codex; only `-c`/`--config` flags also go to the app-server.
+The app-server's log (stderr) is appended to `~/.axl/logs/codex-app-server.log`, not the terminal.
 It refuses to run under Conductor or T3 Code, whose own app-server owns the thread. Exits
 with the TUI's exit code. See
 [Codex: waking an idle session](harnesses/codex.md#waking-an-idle-session).

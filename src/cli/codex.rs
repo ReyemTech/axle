@@ -184,6 +184,22 @@ fn free_port() -> std::io::Result<u16> {
     Ok(l.local_addr()?.port())
 }
 
+/// Where the app-server's stderr goes: `<logs_dir>/codex-app-server.log`, appended, so its
+/// tracing lines never draw over the TUI. Falls back to null (and no path) if it cannot open.
+fn app_server_stderr(logs_dir: &Path) -> (std::process::Stdio, Option<PathBuf>) {
+    let path = logs_dir.join("codex-app-server.log");
+    let file = std::fs::create_dir_all(logs_dir).and_then(|()| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+    });
+    match file {
+        Ok(f) => (f.into(), Some(path)),
+        Err(_) => (std::process::Stdio::null(), None),
+    }
+}
+
 /// Runs the launcher with the process's environment.
 pub async fn run(args: Vec<String>, path_env: Option<OsString>) -> ExitCode {
     if let Some(why) = refusal(embedding::from_process()) {
@@ -211,18 +227,26 @@ async fn launch(bin: &Path, args: &[String], opening_prompt: &str) -> Result<Exi
     let url = format!("ws://127.0.0.1:{port}");
     let plan = launch_plan(args, &url, opening_prompt);
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let (stderr, log) = match std::env::var_os("HOME") {
+        Some(home) => app_server_stderr(&AxlDir::new(Path::new(&home)).logs_dir()),
+        None => (std::process::Stdio::null(), None),
+    };
     let mut server = tokio::process::Command::new(bin)
         .args(&plan.server)
         .env(CODEX_APP_SERVER_ENV, &url)
         .current_dir(&cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
+        .stderr(stderr)
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("cannot start {} app-server: {e}", bin.display()))?;
     if let Err(e) = wait_ready(port, &mut server).await {
         let _ = server.kill().await;
-        return Err(e);
+        return Err(match log {
+            Some(path) => format!("{e}; see {}", path.display()),
+            None => e,
+        });
     }
     let status = tokio::process::Command::new(bin)
         .args(&plan.tui)
@@ -358,5 +382,35 @@ mod tests {
         );
         assert!(refusal(Some(EmbeddingHost::T3)).unwrap().contains("T3"));
         assert_eq!(refusal(None), None);
+    }
+
+    #[test]
+    fn app_server_stderr_lands_in_the_log_file() {
+        let root = tempfile::tempdir().unwrap();
+        let logs = root.path().join("logs");
+        for line in ["first", "second"] {
+            let (stderr, path) = app_server_stderr(&logs);
+            assert_eq!(
+                path.as_deref(),
+                Some(logs.join("codex-app-server.log").as_path())
+            );
+            let status = std::process::Command::new("sh")
+                .args(["-c", &format!("echo {line} >&2")])
+                .stderr(stderr)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let log = std::fs::read_to_string(logs.join("codex-app-server.log")).unwrap();
+        assert_eq!(log, "first\nsecond\n", "appended, not truncated");
+    }
+
+    #[test]
+    fn app_server_stderr_falls_back_to_null() {
+        let root = tempfile::tempdir().unwrap();
+        let blocker = root.path().join("file");
+        std::fs::write(&blocker, "").unwrap();
+        let (_, path) = app_server_stderr(&blocker.join("logs"));
+        assert_eq!(path, None);
     }
 }
