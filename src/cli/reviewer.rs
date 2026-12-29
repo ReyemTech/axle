@@ -257,7 +257,10 @@ async fn review(
         })?;
     let tree = Worktree::add(
         &checkout,
-        &env.scratch.join(format!("axl-review-{}", job.id)),
+        // Per process too: another worker that took this job over after a lapsed lease must
+        // never remove this one's worktree.
+        &env.scratch
+            .join(format!("axl-review-{}-{}", job.id, std::process::id())),
         job,
     )
     .await?;

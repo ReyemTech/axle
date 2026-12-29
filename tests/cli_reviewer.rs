@@ -190,7 +190,7 @@ async fn reviews_one_job_and_posts_its_receipt() {
     assert!(bin.join("saw_head").exists(), "codex ran on the head");
     let cwd = PathBuf::from(std::fs::read_to_string(bin.join("cwd")).unwrap().trim());
     assert!(
-        cwd.ends_with(format!("axl-review-{id}")),
+        cwd.ends_with(format!("axl-review-{id}-{}", std::process::id())),
         "{}",
         cwd.display()
     );
