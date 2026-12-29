@@ -128,8 +128,8 @@
   {% call layout::table("Steps per feature against cycle time", "feature-steps") %}
       <thead><tr><th scope="col">Steps</th><th scope="col" class="num">Features</th><th scope="col" class="num">Cycle time p50</th><th scope="col" class="num">Cycle time p90</th></tr></thead>
       <tbody>
-        {% for (label, s) in feature_steps.label_list.iter().zip(v.step_buckets.iter()) %}
-        <tr><th scope="row">{{ label }}</th><td class="num">{{ s.samples }}</td><td class="num">{{ self.wait(s.p50) }}</td><td class="num">{{ self.wait(s.p90) }}</td></tr>
+        {% for ((label, s), count) in feature_steps.label_list.iter().zip(v.step_buckets.iter()).zip(v.step_features.iter()) %}
+        <tr><th scope="row">{{ label }}</th><td class="num">{{ count }}</td><td class="num">{{ self.wait(s.p50) }}</td><td class="num">{{ self.wait(s.p90) }}</td></tr>
         {% endfor %}
       </tbody>
   {% endcall %}

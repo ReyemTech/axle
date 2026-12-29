@@ -379,6 +379,19 @@ fn step_bucket(steps: i64) -> usize {
     }
 }
 
+/// Per `STEP_BUCKETS` bucket: the cycle times of its features (a feature never claimed has
+/// none) and how many features it holds, claimed or not.
+pub fn step_rows(features: &[FeatureReport]) -> (Vec<Spread>, Vec<i64>) {
+    let mut cycles = vec![Vec::new(); STEP_BUCKETS.len()];
+    let mut counts = vec![0; STEP_BUCKETS.len()];
+    for f in features {
+        let b = step_bucket(f.steps);
+        cycles[b].extend(f.cycle_seconds);
+        counts[b] += 1;
+    }
+    (cycles.into_iter().map(Spread::of).collect(), counts)
+}
+
 /// The index of the trailing period `at` falls in (0 is the latest), counted in `len`
 /// periods back from `until`; `None` outside the `n` periods.
 fn trailing(at: OffsetDateTime, until: OffsetDateTime, len: Duration, n: i64) -> Option<usize> {
@@ -398,8 +411,11 @@ pub struct VelocityReport {
     pub by_type: Vec<(&'static str, i64)>,
     /// Features done per trailing week, oldest first.
     pub feature_weeks: Vec<FeatureWeek>,
-    /// Per `STEP_BUCKETS` bucket: the features and their cycle times.
+    /// Per `STEP_BUCKETS` bucket: the features' cycle times (features never claimed are
+    /// left out of the percentiles) ...
     pub step_buckets: Vec<Spread>,
+    /// ... and every feature done, claimed or not.
+    pub step_features: Vec<i64>,
     /// The cycle times of the features done in the previous window.
     pub previous_cycle_seconds: Spread,
     /// Releases per trailing week, oldest first.
@@ -465,10 +481,9 @@ pub async fn velocity_report(
     let week = Duration::weeks(1);
     let mut feature_cycles = vec![Vec::new(); weeks as usize];
     let mut feature_weeks = vec![FeatureWeek::default(); weeks as usize];
-    let mut step_cycles = vec![Vec::new(); STEP_BUCKETS.len()];
+    let (step_buckets, step_features) = step_rows(&features);
     for f in &features {
         let cycle = f.cycle_seconds;
-        step_cycles[step_bucket(f.steps)].extend(cycle);
         if let Some(i) = trailing(f.done_at, filter.until, week, weeks) {
             feature_cycles[i].extend(cycle);
             let t = &mut feature_weeks[i].time;
@@ -524,7 +539,8 @@ pub async fn velocity_report(
             })
             .collect(),
         feature_weeks,
-        step_buckets: step_cycles.into_iter().map(Spread::of).collect(),
+        step_buckets,
+        step_features,
         previous_cycle_seconds: Spread::of(before.iter().filter_map(|f| f.cycle_seconds).collect()),
         release_weeks,
         queue_weeks,
@@ -570,6 +586,27 @@ mod tests {
         assert_eq!(step_bucket(4), 3);
         assert_eq!(reason_words(Some("FAILED_CHECKS")), "failed checks");
         assert_eq!(reason_words(None), "no reason given");
+    }
+
+    #[test]
+    fn step_rows_count_features_never_claimed() {
+        let feature = |steps, cycle_seconds| FeatureReport {
+            task_id: TaskId::from(uuid::Uuid::now_v7()),
+            project_id: ProjectId::from(uuid::Uuid::now_v7()),
+            title: "f".into(),
+            done_at: time::macros::datetime!(2026-12-09 0:00 UTC),
+            cycle_seconds,
+            steps,
+            time: FeatureTime::default(),
+        };
+        // Two features with 1 step, one never claimed (no cycle time), one with 3.
+        let (spreads, counts) =
+            step_rows(&[feature(1, Some(3_600)), feature(1, None), feature(3, None)]);
+        assert_eq!(counts, [0, 2, 0, 1, 0]);
+        assert_eq!(spreads[1].samples, 1, "the unclaimed one has no cycle time");
+        assert_eq!(spreads[1].p50, Some(3_600));
+        assert_eq!(spreads[3].samples, 0);
+        assert_eq!(spreads[3].p50, None);
     }
 
     #[test]

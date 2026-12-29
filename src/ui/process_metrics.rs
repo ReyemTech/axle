@@ -709,7 +709,7 @@ impl MetricsPage {
         let r = &self.velocity.releases;
         self.percent(
             &(r.lag_seconds.samples > 0)
-                .then(|| r.lag_over_day as f64 / r.lag_seconds.samples as f64),
+                .then_some(r.lag_over_day as f64 / r.lag_seconds.samples as f64),
         )
     }
 
