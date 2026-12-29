@@ -1169,6 +1169,7 @@ fn probe_request(
             until: None,
         }),
         unblock: None,
+        lease_epoch: None,
         version: Some(t.version),
         sanctioned: None,
         plan_only: None,

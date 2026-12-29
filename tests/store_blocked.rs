@@ -361,6 +361,7 @@ store_matrix!(waits_that_could_never_end_are_refused, |store: Arc<
                 until: None,
             }),
             unblock: None,
+            lease_epoch: None,
             version: None,
             sanctioned: None,
             plan_only: None,

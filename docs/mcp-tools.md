@@ -993,6 +993,10 @@ already hold renews it; claiming your own blocked task resumes it. See
 Pass exactly one of `id` or `next: true`. Returns the task object plus `branch_hint`, the
 task's short id (`axl-xxxxxxxx`): put it in the branch name, and `fit`, how the task's
 requirements match your capability profile (see [task sizing and fit](#task-sizing-and-fit)).
+When the task's workspace is available on the current host, the result also includes a
+best-effort `stale_base` snapshot: whether the checkout is based on the default branch or a
+stacked PR, the number of commits behind, and up to five recent missing subjects. More than
+20 commits behind sets its warning flag. Missing or unavailable Git data never fails a claim.
 `next` keeps its order (priority, then oldest); fit does not change which task it claims. For a plan-gated task the
 status is `planning` and the result adds `next_step`:
 

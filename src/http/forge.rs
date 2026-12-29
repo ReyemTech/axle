@@ -472,6 +472,12 @@ async fn work(
                     if let Fact::Group(g) = fact {
                         record_group(&*t.store, &repo.path, g, received_at).await?;
                     }
+                    if let Fact::Push(push) = fact {
+                        crate::service::delivery::followup::pause_after_external_user_push(
+                            &*t.store, repo, push, now,
+                        )
+                        .await?;
+                    }
                 }
                 let hints: Vec<WebhookHint> = hints
                     .iter()

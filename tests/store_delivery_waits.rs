@@ -784,6 +784,7 @@ store_matrix!(reopening_a_ready_task_breaks_its_stretch, |store: Arc<
             archive_plans: false,
             block: None,
             unblock: None,
+            lease_epoch: None,
             version: Some(t.version),
             sanctioned: None,
             plan_only: None,

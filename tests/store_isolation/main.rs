@@ -219,6 +219,7 @@ impl World {
             archive_plans: false,
             block: None,
             unblock: None,
+            lease_epoch: None,
             version: None,
             sanctioned: None,
             plan_only: None,

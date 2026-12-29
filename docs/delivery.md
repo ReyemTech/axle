@@ -251,7 +251,9 @@ review rounds, so the owner can decide what to do next. Follow-up prompts treat 
 and check output as untrusted information, call out LEFT-side and outdated comments, prohibit
 `git reset --hard` and stash, and ask for `git diff --check` plus focused tests. They include
 no more than 150 trailing log lines from each of the first five failed checks when logs are
-available.
+available. A verified GitHub user push to an open PR's exact head branch pauses follow-up
+automation, records the external pusher and commit, and blocks active follow-up work at its
+next task boundary. The workspace is left intact; the owner can resume the blocked task.
 
 #### Follow-ups on a fleet run's task
 

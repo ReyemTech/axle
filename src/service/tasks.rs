@@ -2336,6 +2336,7 @@ impl TaskService {
                 target: TaskStatus::Claimed,
                 to: None,
                 lease: LeaseUpdate::Set(until),
+                lease_epoch: Some(task.lease_epoch),
                 plan_from: Some(&LEASED_PLAN_STATES),
                 ..Guarded::new(TaskEventKind::Renewed)
             },
@@ -2447,6 +2448,7 @@ impl TaskService {
                     plan_to: Some(PlanState::Submitted),
                     message: Some(message.clone()),
                     archive_plans: true,
+                    lease_epoch: Some(task.lease_epoch),
                     payload: (model.is_some() || !specs.is_empty() || offer.evidence.is_some())
                         .then(|| {
                             let mut p = serde_json::json!({"plan": message.id});
@@ -2806,6 +2808,7 @@ impl TaskService {
                     note,
                     plan_to: Some(PlanState::None),
                     version: Some(current.version),
+                    lease_epoch: Some(current.lease_epoch),
                     ..Guarded::new(TaskEventKind::Released)
                 },
             )
@@ -3075,6 +3078,7 @@ impl TaskService {
                         record_previous: updating,
                     }),
                     version: ask.as_ref().map(|_| current.version),
+                    lease_epoch: Some(current.lease_epoch),
                     ..Guarded::new(kind)
                 },
                 link,
@@ -3382,6 +3386,7 @@ impl TaskService {
                     archive_plans: false,
                     block: None,
                     unblock: Some(self.unblock_rule()),
+                    lease_epoch: Some(task.lease_epoch),
                     version: None,
                     sanctioned: None,
                     plan_only: None,
@@ -4837,6 +4842,7 @@ impl TaskService {
             archive_plans: false,
             block: None,
             unblock: None,
+            lease_epoch: None,
             version: Some(task.version),
             sanctioned: Some(true),
             plan_only: Some(true),
@@ -5057,6 +5063,7 @@ impl TaskService {
             archive_plans: true,
             block: None,
             unblock: None,
+            lease_epoch: None,
             version: Some(task.version),
             sanctioned: Some(false),
             plan_only: Some(false),
@@ -5187,6 +5194,7 @@ impl TaskService {
         };
         let req = TransitionRequest {
             owner: Some(owner),
+            lease_epoch: None,
             version: Some(task.version),
             event: self.event(
                 task.id,
@@ -5290,6 +5298,7 @@ impl TaskService {
             lease: LeaseUpdate::Keep,
             plan_to: None,
             unblock: None,
+            lease_epoch: None,
             version: Some(task.version),
             event: self.event(
                 task.id,
@@ -5405,6 +5414,7 @@ impl TaskService {
                 record_previous: false,
             }),
             unblock: Some(self.unblock_rule()),
+            lease_epoch: None,
             version: Some(version),
             sanctioned: None,
             plan_only: None,
@@ -6141,6 +6151,7 @@ impl TaskService {
             // Declining the last open child can finish a parent Axle created (or a
             // `delivering` parent) as `done`, which unblocks its waiters.
             unblock: Some(self.unblock_rule()),
+            lease_epoch: None,
             version: Some(version),
             sanctioned,
             plan_only: None,
@@ -6499,6 +6510,12 @@ impl TaskService {
         link: Option<&LinkPrRequest>,
     ) -> Result<PrChange, TaskError> {
         let session = caller.session.id;
+        // Read the claim generation once before the guarded retries. A stale session write
+        // then cannot silently adopt a newer same-session claim generation on retry.
+        let lease_epoch = match g.lease_epoch {
+            Some(epoch) => Some(epoch),
+            None => self.store.get_task(id).await?.map(|task| task.lease_epoch),
+        };
         for _ in 0..MAX_GUARD_RETRIES {
             let req = TransitionRequest {
                 end_live_run: false,
@@ -6525,6 +6542,7 @@ impl TaskService {
                 block: g.block.clone(),
                 // Always: a cancel can finish a `delivering` parent, which unblocks its waiters.
                 unblock: Some(self.unblock_rule()),
+                lease_epoch,
                 version: g.version,
                 sanctioned: None,
                 plan_only: None,
@@ -6678,6 +6696,7 @@ impl TaskService {
                 archive_plans: true,
                 block: None,
                 unblock: None,
+                lease_epoch: None,
                 version: back.then_some(current.version),
                 // Approving the plan is the human saying go: the task's children route. Not
                 // for a plan-only task: the approval does not start it.
@@ -6790,6 +6809,7 @@ impl TaskService {
         version: i64,
     ) -> Result<Task, TaskError> {
         let req = TransitionRequest {
+            lease_epoch: None,
             version: Some(version),
             ..self.unowned_request(id, actor, token, from, to, clear_owner, kind, None)
         };
@@ -6844,6 +6864,7 @@ impl TaskService {
             block: None,
             // A cancel can finish a `delivering` parent, which unblocks its waiters.
             unblock: Some(self.unblock_rule()),
+            lease_epoch: None,
             version: None,
             sanctioned: None,
             plan_only: None,
@@ -6931,6 +6952,8 @@ struct Guarded<'a> {
     version: Option<i64>,
     /// A queued effect written in the same transaction (a plan's automatic decision).
     effect: Option<crate::store::NewQueuedEffect>,
+    /// Required claim generation, for writes based on an observed lease.
+    lease_epoch: Option<i64>,
 }
 
 impl Guarded<'_> {
@@ -6951,6 +6974,7 @@ impl Guarded<'_> {
             block: None,
             version: None,
             effect: None,
+            lease_epoch: None,
         }
     }
 }

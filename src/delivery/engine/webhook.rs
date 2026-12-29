@@ -99,6 +99,8 @@ pub enum Fact {
     Review(ReviewFact),
     /// A merge group formed or destroyed for a change request (`merge_group`).
     Group(GroupFact),
+    /// A verified push event, kept outside PR snapshot patching.
+    Push(PushFact),
 }
 
 impl Fact {
@@ -108,9 +110,18 @@ impl Fact {
             Self::Pr(f) => Some(f.number),
             Self::Review(f) => Some(f.number),
             Self::Group(f) => Some(f.number),
-            Self::Check(_) => None,
+            Self::Check(_) | Self::Push(_) => None,
         }
     }
+}
+
+/// A push's branch and new head, plus the authenticated forge sender when present.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushFact {
+    pub branch: String,
+    pub after: String,
+    pub sender_login: Option<String>,
+    pub sender_kind: Option<String>,
 }
 
 /// A check's state at commit `head_sha`, as a payload states it.

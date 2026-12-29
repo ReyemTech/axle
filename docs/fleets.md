@@ -154,6 +154,10 @@ node's (`run_lost`) is stopped with `SIGTERM` to its whole process group, then `
 after 10 seconds. When the daemon itself stops, its runs stop with it; Axle then retries
 them once their lease lapses.
 
+A lost run may be re-queued up to the project's `fleet.max_retries`, with a hard limit of
+three total attempts in one retry chain. Agent-reported failed results do not start a retry
+chain; only a lost lease is retried.
+
 ## Executors: local, Docker, Kubernetes or a recipe
 
 `executor` in `node.toml` says where a node runs each run:

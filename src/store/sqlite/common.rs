@@ -1870,6 +1870,7 @@ pub(super) async fn transition_in(
                           WHERE p.scope_id = ?1 AND p.task_id = tasks.id AND p.kind = 'plan'
                           ORDER BY p.seq DESC LIMIT 1))
             AND (?38 IS NULL OR version = ?39)
+            AND (?49 IS NULL OR lease_epoch = ?49)
           RETURNING ",
         task_cols!()
     ))
@@ -1929,6 +1930,7 @@ pub(super) async fn transition_in(
     )
     .bind(block.question_revision)
     .bind(block.question_since.map(ts::enc))
+    .bind(req.lease_epoch)
     .fetch_optional(&mut *conn)
     .await?
     .as_ref()

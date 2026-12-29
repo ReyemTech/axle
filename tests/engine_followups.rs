@@ -1585,3 +1585,97 @@ store_matrix!(
         assert_eq!(f.drain(&reviewed()).await, (1, 0));
     }
 );
+
+store_matrix!(
+    external_user_push_pauses_followup_until_owner_resumes,
+    |store| async move {
+        let f = fx(store).await;
+        f.project(&snap(HEAD)).await;
+        f.push(HEAD, false).await;
+        f.turn(TurnState::Busy).await;
+        f.advance(Duration::minutes(10)).await;
+        let repo = ForgeRepo {
+            forge: ForgeKind::Github,
+            host: "github.com".into(),
+            path: "acme/web".into(),
+        };
+        let fact = axle::delivery::engine::webhook::PushFact {
+            branch: "feat/x".into(),
+            after: HEAD2.into(),
+            sender_login: Some("octocat".into()),
+            sender_kind: Some("User".into()),
+        };
+        assert_eq!(
+            axle::service::delivery::followup::pause_after_external_user_push(
+                &*f.store,
+                &repo,
+                &fact,
+                f.clock.now(),
+            )
+            .await
+            .unwrap(),
+            1
+        );
+
+        f.project(&failing(HEAD2)).await;
+        assert!(f.followups().await.is_empty());
+        let paused = f.store.get_task(f.task).await.unwrap().unwrap();
+        assert_eq!(paused.status, TaskStatus::Blocked);
+        assert_eq!(
+            paused.block.unwrap().waiting_on,
+            Some(axle::domain::WaitingOn::Human)
+        );
+        let thread = f.store.task_thread(f.task).await.unwrap();
+        assert!(
+            thread
+                .iter()
+                .any(|m| m.body.contains("external user push by octocat"))
+        );
+
+        let resumed = f.tasks.claim(&f.owner, f.task).await.unwrap();
+        assert!(matches!(
+            resumed,
+            axle::service::tasks::ClaimOutcome::Claimed(_)
+        ));
+        f.project(&failing(HEAD2)).await;
+        assert_eq!(
+            f.followups().await.len(),
+            1,
+            "owner resume clears the pause"
+        );
+    }
+);
+
+store_matrix!(
+    github_bot_push_does_not_pause_followups,
+    |store| async move {
+        let f = fx(store).await;
+        f.project(&snap(HEAD)).await;
+        let repo = ForgeRepo {
+            forge: ForgeKind::Github,
+            host: "github.com".into(),
+            path: "acme/web".into(),
+        };
+        let bot = axle::delivery::engine::webhook::PushFact {
+            branch: "feat/x".into(),
+            after: HEAD2.into(),
+            sender_login: Some("axle[bot]".into()),
+            sender_kind: Some("Bot".into()),
+        };
+        assert_eq!(
+            axle::service::delivery::followup::pause_after_external_user_push(
+                &*f.store,
+                &repo,
+                &bot,
+                f.clock.now(),
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.store.get_task(f.task).await.unwrap().unwrap().status,
+            TaskStatus::Claimed
+        );
+    }
+);

@@ -678,7 +678,7 @@ Fleet runs read these settings (Settings page, **Work and wake-ups** section):
 | `fleet.labels` | A list of labels, default `[]`, per project | Labels a node must carry to run the project's runs, such as `["arm64", "executor:docker"]`. Labels typed into the form win. |
 | `fleet.auto_dispatch` | `true` or `false`, default `false`, per project | When autonomy (`pickup` or `chain`) offers a sitting task and no idle session can take it, queue a fleet run on `fleet.default_harness` instead. Autonomy's own gates still apply; see [Automatic dispatch](fleets.md#automatic-dispatch). |
 | `fleet.max_runtime_minutes` | 10 to 1440, default 120, per project | A run past it is stopped as `timed_out` (not retried). Its run token expires 15 minutes later. |
-| `fleet.max_retries` | 0 to 5, default 1, per project | How often a `lost` run (its node stopped heartbeating for 2 minutes) is queued again. |
+| `fleet.max_retries` | 0 to 5, default 1, per project | How often a `lost` run (its node stopped heartbeating for 2 minutes) is queued again, capped at two retries (three attempts total) per chain. |
 | `fleet.unclaimed_alert_minutes` | 1 to 1440, default 10, per project | How long a queued run waits for a node before Needs you says why. |
 | `fleet.keep_workdir_hours` | 0 to 720, default 24 | How long a node keeps a finished run's clone. |
 | `fleet.log_retention_days` | 1 to 365, default 14 | How long run logs are kept; the scheduler prunes them hourly. |

@@ -264,6 +264,9 @@ pub fn apply_fact(
     delivery: Option<&str>,
     received_at: OffsetDateTime,
 ) -> PatchOutcome {
+    if matches!(fact, Fact::Push(_)) {
+        return PatchOutcome::Ignored("push fact is handled by its delivery");
+    }
     if let Fact::Pr(f) = fact {
         return apply(s, f, event, delivery, received_at);
     }
@@ -287,6 +290,7 @@ pub fn apply_fact(
             Err(why) => return PatchOutcome::Ignored(why),
         },
         Fact::Pr(_) => unreachable!("handled above"),
+        Fact::Push(_) => unreachable!("handled above"),
     };
     for f in written.iter() {
         s.fresh.insert(f, received_at);

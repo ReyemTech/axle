@@ -5145,6 +5145,7 @@ async fn to_delivering(env: &Env, t: &Task, by: &Resolved) -> Task {
             archive_plans: false,
             block: None,
             unblock: None,
+            lease_epoch: None,
             version: Some(t.version),
             sanctioned: None,
             plan_only: None,
@@ -5314,3 +5315,107 @@ store_matrix!(duplicate_candidates_scope_and_caps, |store: Arc<
         ("recent done", TaskStatus::Done, None)
     );
 });
+
+store_matrix!(
+    store_tasks_rejects_superseded_same_session_lease_writes,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let agent = env.session("same-host", "claude-code").await;
+        let open = env.task(&agent, Eligibility::default()).await;
+        let first = match env.svc.claim(&agent, open.id).await.unwrap() {
+            ClaimOutcome::Claimed(task) => task,
+            other => panic!("expected first claim, got {other:?}"),
+        };
+        let second = match env.svc.claim(&agent, open.id).await.unwrap() {
+            ClaimOutcome::Claimed(task) => task,
+            other => panic!("expected same-session reclaim, got {other:?}"),
+        };
+        assert!(second.lease_epoch > first.lease_epoch);
+
+        let request = |epoch: i64, event_kind| axle::store::TransitionRequest {
+            end_live_run: false,
+            task: open.id,
+            from: vec![TaskStatus::Claimed],
+            to: None,
+            owner: Some(agent.session.id),
+            lease: axle::store::LeaseUpdate::Set(env.clock.now() + Duration::minutes(5)),
+            clear_owner: false,
+            now: env.clock.now(),
+            token: Some(agent.session.token_id),
+            event: TaskEvent {
+                id: uuid::Uuid::now_v7(),
+                task_id: open.id,
+                at: env.clock.now(),
+                actor: Actor::Agent(agent.agent.id, agent.session.id),
+                kind: event_kind,
+                note: None,
+                payload: None,
+            },
+            plan_from: None,
+            plan_to: None,
+            message: None,
+            latest_plan: None,
+            archive_plans: false,
+            block: None,
+            unblock: None,
+            version: None,
+            lease_epoch: Some(epoch),
+            sanctioned: None,
+            plan_only: None,
+        };
+        assert!(
+            env.store
+                .transition_task(&request(first.lease_epoch, TaskEventKind::Renewed))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            env.store
+                .transition_task(&request(second.lease_epoch, TaskEventKind::Renewed))
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // A lease-free ownerless transition remains valid without an epoch.
+        let current = env.store.get_task(open.id).await.unwrap().unwrap();
+        let now = env.clock.now();
+        let closed = env
+            .store
+            .transition_task(&axle::store::TransitionRequest {
+                end_live_run: false,
+                task: current.id,
+                from: vec![TaskStatus::Claimed],
+                to: Some(TaskStatus::Open),
+                owner: None,
+                lease: axle::store::LeaseUpdate::Clear,
+                clear_owner: true,
+                now,
+                token: None,
+                event: TaskEvent {
+                    id: uuid::Uuid::now_v7(),
+                    task_id: current.id,
+                    at: now,
+                    actor: Actor::Human,
+                    kind: TaskEventKind::Released,
+                    note: None,
+                    payload: None,
+                },
+                plan_from: None,
+                plan_to: None,
+                message: None,
+                latest_plan: None,
+                archive_plans: false,
+                block: None,
+                unblock: None,
+                version: None,
+                lease_epoch: None,
+                sanctioned: None,
+                plan_only: None,
+            })
+            .await
+            .unwrap();
+        assert!(closed.is_some());
+    }
+);

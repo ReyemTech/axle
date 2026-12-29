@@ -504,6 +504,7 @@ fn transition(id: TaskId, version: Option<i64>, sanctioned: Option<bool>) -> Tra
         latest_plan: None,
         archive_plans: false,
         version,
+        lease_epoch: None,
         sanctioned,
         block: None,
         unblock: None,

@@ -1799,6 +1799,7 @@ pub(super) async fn transition_in(
             AND ($10::text[] IS NULL OR plan_state = ANY($10::text[]))
             AND ($11::bigint IS NULL OR version = $11)
             AND ($19::bigint IS NULL OR version = $19)
+            AND ($28::bigint IS NULL OR lease_epoch = $28)
           RETURNING ",
         task_cols!()
     ))
@@ -1837,6 +1838,7 @@ pub(super) async fn transition_in(
     )
     .bind(block.question_revision)
     .bind(block.question_since)
+    .bind(req.lease_epoch)
     .fetch_optional(&mut *conn)
     .await?
     .as_ref()

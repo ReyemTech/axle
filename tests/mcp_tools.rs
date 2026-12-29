@@ -7272,3 +7272,93 @@ store_matrix!(plan_auto_via_mcp, |store: Arc<dyn Store>| async move {
     assert!(now["next_step"].as_str().unwrap().contains("go ahead"));
     lead.cancel().await.unwrap();
 });
+
+store_matrix!(
+    mcp_tools_claim_reports_best_effort_stale_base,
+    |store: Arc<dyn Store>| async move {
+        let server = start(store).await;
+        let agent = server.agent("mac", "claude-code").await;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(path)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Test Agent"]);
+        git(&["config", "user.email", "agent@example.invalid"]);
+        std::fs::write(path.join("base.txt"), "common\n").unwrap();
+        git(&["add", "base.txt"]);
+        git(&["commit", "-m", "common base"]);
+        git(&["branch", "feature"]);
+        for n in 1..=21 {
+            std::fs::write(path.join("base.txt"), format!("main {n}\n")).unwrap();
+            git(&["commit", "-am", &format!("main change {n}")]);
+        }
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ]);
+        git(&["checkout", "feature"]);
+        std::fs::write(path.join("feature.txt"), "feature\n").unwrap();
+        git(&["add", "feature.txt"]);
+        git(&["commit", "-m", "feature change"]);
+
+        let created = ok(
+            &agent,
+            "task_create",
+            json!({"title": "Check stale base", "body": ""}),
+        )
+        .await;
+        let id = created["id"].as_str().unwrap();
+        ok(
+            &agent,
+            "task_update",
+            json!({"id": id, "workspace": {"path": path.to_string_lossy(), "branch": "feature"}}),
+        )
+        .await;
+        let claimed = ok(&agent, "task_claim", json!({"id": id})).await;
+        assert_eq!(claimed["stale_base"]["available"], true, "{claimed}");
+        assert_eq!(claimed["stale_base"]["source"], "default", "{claimed}");
+        assert_eq!(claimed["stale_base"]["base"], "main", "{claimed}");
+        assert_eq!(claimed["stale_base"]["behind_commits"], 21, "{claimed}");
+        assert_eq!(claimed["stale_base"]["warning"], true, "{claimed}");
+        assert_eq!(
+            claimed["stale_base"]["recent_subjects"]
+                .as_array()
+                .unwrap()
+                .len(),
+            5
+        );
+        agent.cancel().await.unwrap();
+    }
+);
+
+store_matrix!(
+    mcp_tools_claim_succeeds_without_stale_base_data,
+    |store: Arc<dyn Store>| async move {
+        let server = start(store).await;
+        let agent = server.agent("mac", "claude-code").await;
+        let created = ok(
+            &agent,
+            "task_create",
+            json!({"title": "No local checkout", "body": ""}),
+        )
+        .await;
+        let claimed = ok(&agent, "task_claim", json!({"id": created["id"]})).await;
+        assert_eq!(claimed["stale_base"]["available"], false, "{claimed}");
+        agent.cancel().await.unwrap();
+    }
+);
+
