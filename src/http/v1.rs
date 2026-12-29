@@ -87,6 +87,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/knowledge/summary", get(super::knowledge::summary))
         .merge(super::sizing::routes())
+        .merge(super::review_jobs::routes())
 }
 
 #[derive(Debug, Deserialize)]

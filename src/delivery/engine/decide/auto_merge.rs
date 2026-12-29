@@ -1146,6 +1146,14 @@ fn clean_review(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Opti
     if let Some(r) = clean_on(&s.change.head_sha) {
         return Some((format!("clean {name} round on {}", short(&r.sha)), false));
     }
+    // A clean local receipt on the head (`local_review`): never carried, each head gets
+    // its own job.
+    if let Some(kind) = crate::delivery::engine::local_review::clean_on(marks, &s.change.head_sha) {
+        return Some((
+            format!("clean local {kind} review on {}", short(&s.change.head_sha)),
+            false,
+        ));
+    }
     let from = super::review_round::carried_to(s, marks, &rounds)?
         .detail
         .get(super::review_round::CARRIED_FROM)?

@@ -16,6 +16,7 @@ pub mod github;
 pub mod handle;
 pub mod hints;
 pub mod labels;
+pub mod local_review;
 pub mod log;
 pub mod merge_queue;
 pub mod merges;

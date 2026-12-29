@@ -1156,8 +1156,10 @@ the engine finishes work its agent left `claimed`:
   **current head** (merged PRs count as done, closed unmerged ones are ignored): CI is `passing`; the
   head was reviewed (a review left on that commit by someone other than the PR's author, a
   bot's receipt for a clean round on it in the conversation, such as Codex's "Reviewed
-  commit" comment, or a review [carried forward](#review-rounds-and-findings) to it after a
-  rebase-only push; Codex's summary counts only when its round had no findings, and a
+  commit" comment, a review [carried forward](#review-rounds-and-findings) to it after a
+  rebase-only push, or, under `review.source` `local` or `either`, a clean
+  [local review receipt](http-api.md#local-reviewer-v1review-jobs) on it, which also answers
+  a review request made before it; Codex's summary counts only when its round had no findings, and a
   review request still unanswered on the head keeps it pending; Axle's own request for an
   earlier head, which its attribution line names, does not, unless that head had the same
   patch and was not reviewed since); no reviewer's latest
@@ -1386,7 +1388,8 @@ sends nothing. Once those decisions look right, set it to `on`. `delivery.auto_m
 subtasks; the PR is open, not a draft, at the head Axle's row shows and not removed from the
 merge queue at that head (for any reason GitHub gives); the configured reviewer (`review.reviewer_login`) has a clean round
 on that head, or one [carried](#review-rounds-and-findings) to it by a rebase-only push (the
-same patch), and the PR is otherwise
+same patch), or (under `review.source` `local` or `either`) a clean local review receipt on
+that head, and the PR is otherwise
 clean (no unresolved threads, whatever head they were raised on: a clean round on a newer
 head does not settle an older thread; no change request, no unanswered request); CI is green; no
 "main is red" hold and main is not red; every changed path is low risk under

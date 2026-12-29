@@ -244,6 +244,8 @@ pub const CURRENCIES: &[&str] = &["USD"];
 pub const SEVERITIES: &[&str] = &["P1", "P2", "P3"];
 /// `review.local_reviewer`: `auto` picks the other vendor first.
 pub const LOCAL_REVIEWERS: &[&str] = &["auto", "codex", "claude"];
+/// `review.source`: where a PR's review proof may come from.
+pub const REVIEW_SOURCES: &[&str] = &["github", "local", "either"];
 /// `guardrails.enforce`: what `task_complete` does without a passing `axl check` result.
 pub const GUARDRAIL_MODES: &[&str] = &["off", "warn", "block"];
 /// `review.request_as`: who posts Axle's review request.
@@ -351,7 +353,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 87] = [
+pub static KEYS: [KeySpec; 88] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -543,6 +545,21 @@ pub static KEYS: [KeySpec; 87] = [
         gated: true,
         from_file: true,
         default: || json!("auto"),
+    },
+    KeySpec {
+        key: "review.source",
+        label: "Review source",
+        help: "Where a pull request's review may come from. github: only the reviewer account's \
+               rounds on GitHub. local: Axle queues a review job for each head at once, and an \
+               axl reviewer worker on another machine runs it and posts a receipt. either: \
+               the reviewer account first, then a review job when it has not reviewed the head \
+               within the first round wait.",
+        kind: Kind::Choice(REVIEW_SOURCES),
+        per_project: true,
+        enforced: true,
+        gated: true,
+        from_file: true,
+        default: || json!("github"),
     },
     KeySpec {
         key: "guardrails.enforce",
@@ -3514,6 +3531,16 @@ impl Effective {
             .unwrap_or("auto")
     }
 
+    /// `review.source`: `github`, `local` or `either`.
+    pub fn review_source(&self) -> &'static str {
+        let v = self.value("review.source");
+        REVIEW_SOURCES
+            .iter()
+            .copied()
+            .find(|r| v.as_str() == Some(*r))
+            .unwrap_or("github")
+    }
+
     /// `guardrails.enforce`: `off`, `warn` or `block`.
     pub fn guardrails_enforce(&self) -> &'static str {
         let v = self.value("guardrails.enforce");
@@ -5843,7 +5870,7 @@ mod tests {
         let gated = KEYS.iter().filter(|s| s.gated).count();
         let never = KEYS.iter().filter(|s| !s.from_file).count();
         let plain = KEYS.iter().filter(|s| s.from_file && !s.gated).count();
-        assert_eq!((gated, never, plain), (39, 8, 40));
+        assert_eq!((gated, never, plain), (40, 8, 40));
         assert!(KEYS.iter().all(|s| s.from_file || !s.gated));
         for key in [
             "delivery.auto_merge_paused",

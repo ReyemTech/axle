@@ -1880,7 +1880,8 @@ impl RulePass {
         );
         // A zero cap means review requests are disabled. The review-round rule records that
         // setting as a skip, while auto-complete still checks for an eligible clean review.
-        let max = if settings.review_request_as() == "none" {
+        // `review.source = local`: the local reviewer answers, so Axle asks no one on GitHub.
+        let max = if settings.review_request_as() == "none" || settings.review_source() == "local" {
             0
         } else {
             settings.review_max_rounds()
@@ -2120,6 +2121,23 @@ impl RulePass {
             &snap,
             reviewer,
             &mut marks,
+            now,
+            &self.log,
+        )
+        .await;
+        super::local_review::record(
+            &*self.store,
+            &key,
+            f.task.id,
+            &snap,
+            &super::local_review::Settings {
+                source: super::local_review::Source::from_word(settings.review_source()),
+                local_reviewer: settings.review_local_reviewer(),
+                wait: settings.review_first_round_wait(),
+            },
+            reviewer,
+            &mut marks,
+            self.live,
             now,
             &self.log,
         )

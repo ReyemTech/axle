@@ -165,7 +165,8 @@ pub fn unclean(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Optio
             head.to_ascii_lowercase().starts_with(&sha)
         }
     });
-    if !(by_review || by_round || carried) {
+    let by_local = crate::delivery::engine::local_review::clean_on(marks, head).is_some();
+    if !(by_review || by_round || carried || by_local) {
         return Some(format!("PR #{n} has no review on head {}", short(head)));
     }
     None
