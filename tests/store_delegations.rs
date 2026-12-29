@@ -174,6 +174,78 @@ fn project_of(r: &Resolved) -> ProjectId {
 }
 
 store_matrix!(
+    store_delegations_agent_task_nesting_defaults_to_four_and_owner_can_raise_it,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let by = env.session("nesting-agent").await;
+        let project = project_of(&by);
+        let mut parent = env.claimed(&by).await;
+        for depth in 1..=4 {
+            let child = env
+                .svc
+                .create(
+                    Caller::Agent(&by),
+                    NewTask {
+                        project_id: project,
+                        parent_id: Some(parent.id),
+                        title: format!("depth {depth}"),
+                        requires_plan: Some(false),
+                        ..NewTask::default()
+                    },
+                )
+                .await
+                .unwrap();
+            parent = match env.svc.claim(&by, child.id).await.unwrap() {
+                ClaimOutcome::Claimed(task) => task,
+                other => panic!("expected claimed child, got {other:?}"),
+            };
+        }
+
+        let over = env
+            .svc
+            .create(
+                Caller::Agent(&by),
+                NewTask {
+                    project_id: project,
+                    parent_id: Some(parent.id),
+                    title: "depth 5".into(),
+                    requires_plan: Some(false),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            over,
+            axle::service::tasks::TaskError::TaskNestingLimit(4)
+        ));
+
+        axle::service::settings::set(
+            &*env.store,
+            env.clock.now(),
+            axle::settings::SettingScope::Project(project),
+            "work.task_nesting_limit",
+            &serde_json::json!(5),
+        )
+        .await
+        .unwrap();
+        env.svc
+            .create(
+                Caller::Agent(&by),
+                NewTask {
+                    project_id: project,
+                    parent_id: Some(parent.id),
+                    title: "depth 5 after owner setting".into(),
+                    requires_plan: Some(false),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+);
+
+store_matrix!(
     a_dispatch_links_the_task_its_brief_names_that_the_agent_owns,
     |store: Arc<dyn Store>| async move {
         let env = Env::new(store);

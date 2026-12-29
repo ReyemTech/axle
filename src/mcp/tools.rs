@@ -956,7 +956,9 @@ impl AxleMcp {
              says what each waits for). `possible_duplicates` lists look-alike tasks of the \
              project; it only warns: if one really is the same work, link it with `related` kind \
              `duplicate`. `size` (`XS`..`XL`, default `M`) with `estimate_rationale` estimates \
-             the work; `requirements` lists the capabilities it needs."
+             the work; `requirements` lists the capabilities it needs. Agent-created child \
+             tasks may nest through `work.task_nesting_limit` (4 by default); ask the owner to \
+             raise the project setting when deeper nesting is needed."
         ),
         annotations(
             read_only_hint = false,

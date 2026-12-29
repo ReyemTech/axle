@@ -750,6 +750,36 @@ impl SqliteStore {
             extras.push(live_project(&mut tx, in_scope, *p).await?);
         }
         let extra_projects = extras.as_slice();
+        if matches!(task.created_by, Actor::Agent(_, _))
+            && let Some(parent) = task.parent_id
+        {
+            let configured: Option<String> = sqlx::query_scalar(
+                "SELECT value FROM settings WHERE scope = ?1 AND key = 'work.task_nesting_limit'",
+            )
+            .bind(task.project_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
+            let limit = configured
+                .as_deref()
+                .and_then(|v| serde_json::from_str::<u32>(v).ok())
+                .unwrap_or(4);
+            let depth: i64 = sqlx::query_scalar(
+                "WITH RECURSIVE up(id, parent_id, depth) AS (
+                     SELECT id, parent_id, 0 FROM tasks WHERE scope_id = ?1 AND id = ?2
+                     UNION ALL
+                     SELECT p.id, p.parent_id, up.depth + 1 FROM tasks p JOIN up ON p.id = up.parent_id
+                      WHERE p.scope_id = ?1)
+                 SELECT COALESCE(MAX(depth), 0) FROM up",
+            )
+            .bind(in_scope)
+            .bind(parent.to_string())
+            .fetch_one(&mut *tx)
+            .await?;
+            if u32::try_from(depth.saturating_add(1)).unwrap_or(u32::MAX) > limit {
+                tx.commit().await?;
+                return Ok(TaskInsert::TooDeep);
+            }
+        }
         let mut sanctioned = task.sanctioned;
         if let Some(parent) = task.parent_id {
             // The parent's status and the covering rule, read under the write lock.
@@ -916,6 +946,34 @@ impl SqliteStore {
             tx.commit().await?;
             return Ok(None);
         };
+        if matches!(req.child.created_by, Actor::Agent(_, _)) {
+            let configured: Option<String> = sqlx::query_scalar(
+                "SELECT value FROM settings WHERE scope = ?1 AND key = 'work.task_nesting_limit'",
+            )
+            .bind(req.child.project_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
+            let limit = configured
+                .as_deref()
+                .and_then(|v| serde_json::from_str::<u32>(v).ok())
+                .unwrap_or(4);
+            let depth: i64 = sqlx::query_scalar(
+                "WITH RECURSIVE up(id, parent_id, depth) AS (
+                     SELECT id, parent_id, 0 FROM tasks WHERE scope_id = ?1 AND id = ?2
+                     UNION ALL
+                     SELECT p.id, p.parent_id, up.depth + 1 FROM tasks p JOIN up ON p.id = up.parent_id
+                      WHERE p.scope_id = ?1)
+                 SELECT COALESCE(MAX(depth), 0) FROM up",
+            )
+            .bind(in_scope)
+            .bind(running.id.to_string())
+            .fetch_one(&mut *tx)
+            .await?;
+            if u32::try_from(depth.saturating_add(1)).unwrap_or(u32::MAX) > limit {
+                tx.commit().await?;
+                return Ok(None);
+            }
+        }
         // The new parent is held by the running task's holder, as read here; project, creator
         // and chain ids resolve through merges, under the write lock.
         let (parent, child, claimed) = parent_above_rows(req, &running);

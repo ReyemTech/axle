@@ -841,6 +841,10 @@ or offline for `work.followup_owner_grace` minutes (per project, 1 to 240, defau
 owner is still noted and woken; an idle owner gets no subtask. See
 [Follow-ups any agent can claim](delivery.md#follow-ups-any-agent-can-claim).
 
+`work.task_nesting_limit` (per project, 1 to 16, default 4) limits the depth of agent-created
+task trees. Only the owner may raise it. Harness subagent delegations are separate and are
+not counted against this task nesting limit.
+
 **Needs you stays for what you can act on.** Axle's own notes to a task's agent (its PR
 conflicts with the base, CI fails, a review sends it back to claimed) stay in the task's thread
 and wake the agent; they never make a Needs you card, whatever

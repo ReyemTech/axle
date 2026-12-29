@@ -693,6 +693,10 @@ appear.
 Create an open task, or a parked one with `backlog: true`. Its body becomes the first message
 of its thread.
 
+Agent-created child tasks may nest through the project's `work.task_nesting_limit` (four by
+default). A deeper task is refused with an owner-setting hint. The owner can raise the limit
+in project Settings; harness subagent delegations do not count as task children.
+
 | Parameter | Type | Notes |
 |---|---|---|
 | `title` | string, required | At most 200 characters. |

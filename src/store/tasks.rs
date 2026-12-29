@@ -121,6 +121,8 @@ pub enum TaskInsert {
     ExistingSource(TaskId),
     /// The source ref's cap (`ExternalRefDraft::cap`) was reached; nothing was written.
     SourceCapped,
+    /// An agent-created child would exceed the project's owner-configured nesting limit.
+    TooDeep,
 }
 
 #[derive(Debug, Clone)]

@@ -610,6 +610,32 @@ impl PostgresStore {
             // FOR SHARE holds off a concurrent claim moving the parent into `planning`, and a
             // release, force-release or cancel that would end the covering rule.
             task_lock(&mut tx).await?;
+            if matches!(task.created_by, Actor::Agent(_, _)) {
+                let configured: Option<String> = sqlx::query_scalar(
+                    "SELECT value #>> '{}' FROM settings WHERE scope = $1 AND key = 'work.task_nesting_limit'",
+                )
+                .bind(task.project_id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?;
+                let limit = configured
+                    .as_deref()
+                    .and_then(|v| serde_json::from_str::<u32>(v).ok())
+                    .unwrap_or(4);
+                let depth: i64 = sqlx::query_scalar(
+                    "WITH RECURSIVE up(id, parent_id, depth) AS (
+                         SELECT id, parent_id, 0 FROM tasks WHERE id = $1
+                         UNION ALL
+                         SELECT p.id, p.parent_id, up.depth + 1 FROM tasks p JOIN up ON p.id = up.parent_id)
+                     SELECT COALESCE(MAX(depth), 0) FROM up",
+                )
+                .bind(parent.as_uuid())
+                .fetch_one(&mut *tx)
+                .await?;
+                if u32::try_from(depth.saturating_add(1)).unwrap_or(u32::MAX) > limit {
+                    tx.commit().await?;
+                    return Ok(TaskInsert::TooDeep);
+                }
+            }
             let row: Option<(String, bool)> = sqlx::query_as(
                 "SELECT CASE WHEN plan_only AND status = 'open' THEN 'backlog' ELSE status END,
                         COALESCE(sanctioned AND (NOT requires_plan OR plan_state = 'approved')
@@ -773,6 +799,32 @@ impl PostgresStore {
             tx.commit().await?;
             return Ok(None);
         };
+        if matches!(req.child.created_by, Actor::Agent(_, _)) {
+            let configured: Option<String> = sqlx::query_scalar(
+                "SELECT value #>> '{}' FROM settings WHERE scope = $1 AND key = 'work.task_nesting_limit'",
+            )
+            .bind(req.child.project_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
+            let limit = configured
+                .as_deref()
+                .and_then(|v| serde_json::from_str::<u32>(v).ok())
+                .unwrap_or(4);
+            let depth: i64 = sqlx::query_scalar(
+                "WITH RECURSIVE up(id, parent_id, depth) AS (
+                     SELECT id, parent_id, 0 FROM tasks WHERE id = $1
+                     UNION ALL
+                     SELECT p.id, p.parent_id, up.depth + 1 FROM tasks p JOIN up ON p.id = up.parent_id)
+                 SELECT COALESCE(MAX(depth), 0) FROM up",
+            )
+            .bind(running.id.as_uuid())
+            .fetch_one(&mut *tx)
+            .await?;
+            if u32::try_from(depth.saturating_add(1)).unwrap_or(u32::MAX) > limit {
+                tx.commit().await?;
+                return Ok(None);
+            }
+        }
         // The new parent is held by the running task's holder, as read here; project, creator
         // and chain ids resolve through merges, under `MERGE_LOCK`.
         let (parent, child, claimed) = parent_above_rows(req, &running);

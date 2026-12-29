@@ -691,6 +691,10 @@ pub enum TaskError {
     },
     #[error("child tasks belong to one project")]
     ChildExtraProjects,
+    #[error(
+        "agents may create task trees only through depth {0}; ask the owner to raise `work.task_nesting_limit`"
+    )]
+    TaskNestingLimit(u32),
     #[error("a child task's project must be its parent's project or one the parent spans")]
     ChildProjectMismatch,
     #[error("{}", plan_hint(*.0))]
@@ -1500,6 +1504,24 @@ impl TaskService {
         Ok(self.store.get_project(id).await?.map_or(id, |p| p.id))
     }
 
+    /// Number of child edges from the root to `id`.
+    async fn task_depth(&self, id: TaskId) -> Result<u32, TaskError> {
+        let mut depth = 0u32;
+        let mut current = Some(id);
+        while let Some(task) = current {
+            let row = self
+                .store
+                .get_task(task)
+                .await?
+                .ok_or(TaskError::NotFound)?;
+            current = row.parent_id;
+            if current.is_some() {
+                depth = depth.saturating_add(1);
+            }
+        }
+        Ok(depth)
+    }
+
     async fn insert(
         &self,
         by: Caller<'_>,
@@ -1550,12 +1572,10 @@ impl TaskService {
         // below, once the parent is read); this is the value it falls back to when the store
         // finds the cover gone under its lock.
         let asked_plan = new.requires_plan;
-        let project_default = match asked_plan {
-            Some(v) => v,
-            None => crate::service::settings::effective(&*self.store, Some(new.project_id))
-                .await?
-                .require_plan_default(),
-        };
+        let project_settings =
+            crate::service::settings::effective(&*self.store, Some(new.project_id)).await?;
+        let project_default = asked_plan.unwrap_or_else(|| project_settings.require_plan_default());
+        let task_nesting_limit = project_settings.task_nesting_limit();
         let uncovered_plan = self.lifecycle.requires_plan(
             new.project_id,
             &crate::service::lifecycle::PlanGateInput::new(asked_plan, project_default),
@@ -1611,6 +1631,11 @@ impl TaskService {
                         continue;
                     }
                     checked => checked?,
+                }
+                if matches!(&by, Caller::Agent(_))
+                    && self.task_depth(p.id).await? >= task_nesting_limit
+                {
+                    return Err(TaskError::TaskNestingLimit(task_nesting_limit));
                 }
                 // Nothing started sits under a backlog parent (or one sent to be planned
                 // only, which returns there): its subtasks are parked too.
@@ -1771,6 +1796,7 @@ impl TaskService {
                                     &new,
                                     &blocked,
                                     &running,
+                                    task_nesting_limit,
                                     Above {
                                         lease_ttl,
                                         reply_to,
@@ -1791,6 +1817,9 @@ impl TaskService {
                             return Ok(Inserted::Existing(existing));
                         }
                         TaskInsert::SourceCapped => return Err(TaskError::SourceCapped),
+                        TaskInsert::TooDeep => {
+                            return Err(TaskError::TaskNestingLimit(task_nesting_limit));
+                        }
                     }
                 }
                 Some((admit, project_key)) => match self
@@ -1961,8 +1990,14 @@ impl TaskService {
         new: &NewTask,
         blocked: &[(TaskId, DependUntil)],
         running: &Task,
+        task_nesting_limit: u32,
         how: Above,
     ) -> Result<Option<Created>, TaskError> {
+        if matches!(&by, Caller::Agent(_))
+            && self.task_depth(running.id).await?.saturating_add(2) > task_nesting_limit
+        {
+            return Err(TaskError::TaskNestingLimit(task_nesting_limit));
+        }
         let actor = by.actor();
         let now = self.clock.now();
         // The new parent stands for the running task's whole piece of work: its title, body

@@ -1010,6 +1010,18 @@ pub static KEYS: [KeySpec; 88] = [
         from_file: true,
         default: || json!(5),
     },
+    KeySpec {
+        key: "work.task_nesting_limit",
+        label: "Agent task nesting limit",
+        help: "Maximum child-task nesting depth agents may create. The default is four; only \
+               the owner may raise it.",
+        kind: Kind::Int { min: 1, max: 16 },
+        per_project: true,
+        enforced: true,
+        gated: false,
+        from_file: true,
+        default: || json!(4),
+    },
     // ------------------------------------------------------------ autonomy
     KeySpec {
         key: "work.autonomy",
@@ -2977,6 +2989,13 @@ impl Effective {
         self.value("work.require_plan_default")
             .as_bool()
             .unwrap_or(false)
+    }
+
+    /// `work.task_nesting_limit` for agent-created task trees.
+    pub fn task_nesting_limit(&self) -> u32 {
+        self.value("work.task_nesting_limit")
+            .as_u64()
+            .map_or(4, |n| n.clamp(1, 16) as u32)
     }
 
     /// `work.quiet_hours`.
