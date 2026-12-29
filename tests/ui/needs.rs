@@ -4405,3 +4405,140 @@ async fn a_spec_change_card_approves_in_one_click() {
         .await;
     assert_ne!(refused.status, StatusCode::SEE_OTHER);
 }
+
+/// A task of `by`'s with PR `n`, completed: delivering when its project has stages.
+async fn delivering_with(app: &App, by: &Resolved, title: &str, n: i64) -> Task {
+    let t = claimed_with(app, by, title, n).await;
+    app.state
+        .tasks
+        .complete(
+            by,
+            t.id,
+            Completion {
+                summary: "done".into(),
+                ..Completion::default()
+            },
+        )
+        .await
+        .unwrap();
+    t
+}
+
+#[tokio::test]
+async fn pr_closed_card_waits_an_hour_then_offers_actions() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let project = app
+        .state
+        .store
+        .get_project(a.agent.project_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    app.state
+        .delivery
+        .set_stages(
+            &project,
+            vec![
+                axle::domain::DeliveryStage::InPr,
+                axle::domain::DeliveryStage::Merged,
+            ],
+        )
+        .await
+        .unwrap();
+    let only = delivering_with(&app, &a, "Ory prototype", 12).await;
+    let two = claimed_with(&app, &a, "One open", 13).await;
+    app.state
+        .delivery
+        .link_pr(
+            Caller::Agent(&a),
+            two.id,
+            "https://github.com/acme/web-app/pull/14",
+        )
+        .await
+        .unwrap();
+    app.state
+        .tasks
+        .complete(
+            &a,
+            two.id,
+            Completion {
+                summary: "done".into(),
+                ..Completion::default()
+            },
+        )
+        .await
+        .unwrap();
+    read_pr(&app, 12, "aa1", "closed").await;
+    read_pr(&app, 13, "bb1", "closed").await;
+    read_pr(&app, 14, "cc1", "open").await;
+
+    app.clock.advance(time::Duration::minutes(59));
+    assert!(delivery_cards(&app, &cookie).await.is_empty());
+
+    app.clock.advance(time::Duration::minutes(2));
+    // One closed and one open PR: no card.
+    assert_eq!(
+        delivery_cards(&app, &cookie).await,
+        [("pr-closed".to_string(), "Ory prototype".to_string())]
+    );
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    for action in ["mark-done", "force-release", "cancel"] {
+        let path = format!("/ui/tasks/{}/{action}", only.id);
+        let csrf = page.attrs(
+            &format!(
+                "#needs-you .need-card[data-need=pr-closed] form[action='{path}'] input[name=csrf]"
+            ),
+            "value",
+        );
+        assert!(!csrf.is_empty(), "no CSRF form to {path}");
+        let back = page.attrs(
+            &format!(
+                "#needs-you .need-card[data-need=pr-closed] form[action='{path}'] input[name=back]"
+            ),
+            "value",
+        );
+        assert!(!back.is_empty(), "no back field to {path}");
+    }
+    // Complete anyway asks for a note.
+    assert!(
+        !page
+            .attrs(
+                "#needs-you .need-card[data-need=pr-closed] form[action$='/mark-done'] input[name=note][required]",
+                "name"
+            )
+            .is_empty()
+    );
+    assert!(
+        page.text()
+            .contains("Every PR of this task was closed without merging")
+    );
+
+    // Complete anyway: the note goes into the thread, the task is done, back to Needs you.
+    let csrf = csrf_of(&page);
+    let r = app
+        .post_form(
+            &format!("/ui/tasks/{}/mark-done", only.id),
+            Some(&cookie),
+            &form(
+                &csrf,
+                &[
+                    ("note", "Prototype only: evaluated, not shipped"),
+                    ("back", "/ui/needs"),
+                ],
+            ),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(r.location.as_deref(), Some("/ui/needs"));
+    let done = app.state.store.get_task(only.id).await.unwrap().unwrap();
+    assert_eq!(done.status, TaskStatus::Done);
+    let thread = app.state.store.task_thread(only.id).await.unwrap();
+    assert!(
+        thread
+            .iter()
+            .any(|m| m.body == "Prototype only: evaluated, not shipped")
+    );
+    assert!(delivery_cards(&app, &cookie).await.is_empty());
+}

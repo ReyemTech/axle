@@ -297,6 +297,17 @@
   {% else if n.need.key() == "handoff-loaded" %}
     <a class="button-like handoff-view" href="{{ n.href }}">View handoff</a>
     <span class="hint muted">Type anything in that session, like "continue".</span>
+  {% else if n.need.key() == "pr-closed" && n.reply_task.is_some() %}{% if let Some(rt) = n.reply_task %}
+    {% call confirm::dialog("need-" ~ idx ~ "-complete", "Complete anyway…", "Complete this task without a merged PR?", "It becomes done as it is; your note goes into its thread.", "/ui/tasks/" ~ rt ~ "/mark-done", "Complete anyway", token, false, "", false, "note", "Why it is done without a merge", "", 2000) %}<input type="hidden" name="back" value="{{ back }}">{% endcall %}
+    {% call confirm::dialog("need-" ~ idx ~ "-reopen", "Back to open…", "Move this task back to open?", n.release_consequence(), "/ui/tasks/" ~ rt ~ "/force-release", "Back to open", token) %}<input type="hidden" name="back" value="{{ back }}">{% endcall %}
+    {% call confirm::dialog("need-" ~ idx ~ "-cancel", "Cancel task…", "Cancel this task?", "It stops for good: nobody can claim it, and it moves to Finished tasks as cancelled.", "/ui/tasks/" ~ rt ~ "/cancel", "Cancel task", token, true) %}<input type="hidden" name="back" value="{{ back }}">{% endcall %}
+    <a class="need-open" href="{{ n.href }}">Open the task</a>
+    <span class="hint muted">Its agent was asked to link a replacement PR. Nothing is completed or cancelled until you choose.</span>
+  {% endif %}
+  {% else if n.need.key() == "no-releases" %}{% if let Some(pid) = n.autonomy_project %}
+    {% call confirm::dialog("need-" ~ idx ~ "-released-off", "Turn off Released…", "Turn off the Released stage for this project?", n.title ~ ": they move on by the stage rules, and new merges no longer wait for a release.", "/ui/projects/" ~ pid ~ "/released-off", "Turn off Released", token) %}<input type="hidden" name="back" value="{{ back }}">{% endcall %}
+    <a class="need-open" href="{{ n.href }}">Release source settings</a>
+  {% endif %}
   {% else if n.need.key() == "ci-failing" || n.need.key() == "pr-closed" || n.need.key() == "merged-elsewhere" %}
     {% if let Some(st) = n.stall %}{% call confirm::dialog("need-" ~ idx ~ "-stale-release", "Release the task…", "Release this task?", n.release_consequence(), "/ui/stalls/task/" ~ st.id ~ "/release", "Release the task", token) %}<input type="hidden" name="back" value="{{ back }}">{% endcall %}{% endif %}
     <a class="button-like" href="{{ n.href }}">Open the task</a>

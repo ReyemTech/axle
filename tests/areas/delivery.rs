@@ -15,6 +15,8 @@ mod delivery_merge_guard;
 mod delivery_nudge;
 #[path = "../delivery_signals.rs"]
 mod delivery_signals;
+#[path = "../delivery_stuck.rs"]
+mod delivery_stuck;
 #[path = "../engine_api.rs"]
 mod engine_api;
 #[path = "../engine_auto_merge_live.rs"]

@@ -210,8 +210,9 @@ impl Job for WebhookDeliveries {
     }
 }
 
-/// Every 10 minutes per scope, on workers; the writes are guarded, so workers that run it
-/// together change each task once.
+/// Every 10 minutes per scope, on workers: the stall release pass and the closed-PR notes
+/// (`service::delivery::stuck`). The writes are guarded, so workers that run it together
+/// change each task once.
 struct Stalls;
 
 #[async_trait::async_trait]
@@ -222,6 +223,8 @@ impl Job for Stalls {
         };
         let s = &scope.state;
         crate::service::stalls::release_pass(&*s.store, &s.tasks, s.clock.now()).await?;
+        // Delivering tasks whose every PR closed unmerged: one note and wake each.
+        s.delivery.closed_pr_pass().await?;
         Ok(())
     }
 }

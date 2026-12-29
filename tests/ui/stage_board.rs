@@ -318,3 +318,97 @@ async fn stage_column_sorts_by_priority() {
         ["high", "normal"]
     );
 }
+
+#[tokio::test]
+async fn shipping_tags_say_why_stuck() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let web = app.agent(WEB, "mac", "claude-code").await;
+    let shop = app.agent(SHOP, "mac", "claude-code").await;
+    set_stages(&app, &web, &[InPr, Merged]).await;
+    set_stages(&app, &shop, &[InPr, Merged, Released]).await;
+    // The shop records no releases at all.
+    let mut d = app
+        .state
+        .store
+        .get_project_delivery(shop.agent.project_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    d.release_source = axle::domain::ReleaseSource::None;
+    app.state
+        .store
+        .set_project_delivery(&d, None, None)
+        .await
+        .unwrap();
+    delivering(
+        &app,
+        &web,
+        "plain merge",
+        "https://github.com/acme/web/pull/3",
+    )
+    .await;
+    delivering(
+        &app,
+        &web,
+        "closed work",
+        "https://github.com/acme/web/pull/4",
+    )
+    .await;
+    let merged = delivering(
+        &app,
+        &shop,
+        "merged work",
+        "https://github.com/acme/shop/pull/5",
+    )
+    .await;
+    app.state.delivery.advance(merged.id).await.unwrap();
+    app.state
+        .store
+        .update_pr_snapshot(
+            &axle::store::PrSnapshot {
+                repo: "acme/web".into(),
+                number: 4,
+                state: axle::domain::PrState::Closed,
+                title: "t".into(),
+                head_ref: "feat/x".into(),
+                head_sha: "aa1".into(),
+                base_ref: "main".into(),
+                default_branch: Some("main".into()),
+                merged_at: None,
+                merge_commit_sha: None,
+                mergeable: None,
+                opened_at: None,
+            },
+            axle::clock::Clock::now(&*app.clock),
+        )
+        .await
+        .unwrap();
+
+    let page = app.get("/ui/board", Some(&cookie)).await;
+    let shipping = "section.column[data-shipping]";
+    let titles = select_texts(&page, &format!("{shipping} .card-title"));
+    let tags = select_texts(&page, &format!("{shipping} .ship-tag"));
+    let of = |title: &str| {
+        let i = titles.iter().position(|t| t == title).unwrap();
+        (i, tags[i].clone())
+    };
+    let (closed, closed_tag) = of("closed work");
+    let (stuck, stuck_tag) = of("merged work");
+    let (plain, plain_tag) = of("plain merge");
+    assert_eq!(closed_tag, "stuck · PRs closed");
+    assert_eq!(stuck_tag, "stuck · no releases");
+    assert_eq!(plain_tag, "needs your merge");
+    // They need you, so they sort with (before) the cards waiting for a merge.
+    assert!(closed < plain && stuck < plain, "{titles:?}");
+    assert_eq!(
+        select_texts(&page, &format!("{shipping} [data-chip=ship-stuck]")).len(),
+        2
+    );
+    // The Key explains them.
+    let key = select_texts(&page, ".key-list dt");
+    assert!(
+        key.iter().any(|k| k.contains("stuck · PRs closed")),
+        "{key:?}"
+    );
+}

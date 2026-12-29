@@ -145,3 +145,117 @@ async fn unticking_all_moves_delivering_to_done() {
         page.body
     );
 }
+
+/// A task of `web`'s with PR `n`, delivering at In PR.
+async fn delivering(app: &App, web: &Resolved, title: &str, n: i64) -> Task {
+    let task = app.task(web, title, None).await;
+    app.claim(web, task.id).await;
+    app.state
+        .delivery
+        .link_pr(
+            Caller::Agent(web),
+            task.id,
+            &format!("https://github.com/acme/web/pull/{n}"),
+        )
+        .await
+        .unwrap();
+    app.state
+        .tasks
+        .complete(
+            web,
+            task.id,
+            Completion {
+                summary: "done".into(),
+                ..Completion::default()
+            },
+        )
+        .await
+        .unwrap();
+    task
+}
+
+#[tokio::test]
+async fn released_off_moves_merged_tasks_and_is_idempotent() {
+    use axle::domain::DeliveryStage::Released;
+    let (app, cookie, csrf, web, _) = setup().await;
+    let project = app
+        .state
+        .store
+        .get_project(web.agent.project_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    app.state
+        .delivery
+        .set_stages(&project, vec![InPr, Merged, Released])
+        .await
+        .unwrap();
+    // No release source: the card shows at once.
+    let mut d = app
+        .state
+        .store
+        .get_project_delivery(project.id)
+        .await
+        .unwrap()
+        .unwrap();
+    d.release_source = axle::domain::ReleaseSource::None;
+    app.state
+        .store
+        .set_project_delivery(&d, None, None)
+        .await
+        .unwrap();
+    let a = delivering(&app, &web, "Merged one", 12).await;
+    let b = delivering(&app, &web, "Merged two", 13).await;
+    let open = delivering(&app, &web, "Still in PR", 14).await;
+    for t in [&a, &b] {
+        app.state.delivery.advance(t.id).await.unwrap();
+    }
+    let needs = app.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(
+            &needs,
+            "#needs-you .need-card[data-need=no-releases] .card-title"
+        ),
+        ["2 merged tasks wait for a release"]
+    );
+    let path = format!("/ui/projects/{}/released-off", project.id);
+    assert!(
+        !needs
+            .attrs(
+                &format!("#needs-you .need-card[data-need=no-releases] form[action='{path}'] input[name=csrf]"),
+                "value"
+            )
+            .is_empty()
+    );
+
+    // Without CSRF: refused, nothing changes.
+    let r = app
+        .post_form(&path, Some(&cookie), "back=%2Fui%2Fneeds")
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(stored(&app, &web).await, [InPr, Merged, Released]);
+
+    let body = form(&csrf, &[("back", "/ui/needs")]);
+    let r = app.post_form(&path, Some(&cookie), &body).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(r.location.as_deref(), Some("/ui/needs"));
+    assert_eq!(stored(&app, &web).await, [InPr, Merged]);
+    let status = |id: TaskId| {
+        let state = app.state.clone();
+        async move { state.store.get_task(id).await.unwrap().unwrap().status }
+    };
+    assert_eq!(status(a.id).await, TaskStatus::Done);
+    assert_eq!(status(b.id).await, TaskStatus::Done);
+    assert_eq!(status(open.id).await, TaskStatus::Delivering);
+    let needs = app.get("/ui/needs", Some(&cookie)).await;
+    assert!(
+        select_texts(&needs, "#needs-you .need-card[data-need=no-releases]").is_empty(),
+        "the card is gone"
+    );
+
+    // Again: nothing changes.
+    let r = app.post_form(&path, Some(&cookie), &body).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(stored(&app, &web).await, [InPr, Merged]);
+    assert_eq!(status(open.id).await, TaskStatus::Delivering);
+}

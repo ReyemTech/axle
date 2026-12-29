@@ -770,11 +770,14 @@ async fn store_calls_per_route() {
     // Needs you's "Event sink stopped" cards read every approval (one read; the sinks'
     // delivery rows only when one is stopped): one more call on each page whose top bar
     // computes the shared counts.
+    // Needs you's "No releases" cards read every project's delivery settings once (the
+    // merged tasks and their stages only when a project has Released on): one more call
+    // on each page whose top bar computes the shared counts.
     // Warm counts: the first full page keeps the shared counts current for
     // `PULSE_WARM_FOR` with no tab open, so every later full page here reads them (none of
     // the computed calls listed above). "top bar, computed" is what one computation costs.
     budget("top bar", &pulse, 1);
-    budget("top bar, computed", &pulse_cold, 37);
+    budget("top bar, computed", &pulse_cold, 38);
     budget("top bar, shared", &pulse_shared, 1);
     budget("strip summary, shared", &strip_shared, 1);
     budget("scope controls, shared", &scope_shared, 1);
@@ -853,7 +856,7 @@ async fn store_calls_per_route() {
     // locks are checked before the write (one read of the config file layers), and the row
     // reads the open pending changes for its own.
     budget("setting saved in place", &setting_saved, 7);
-    budget("needs", &needs, 36);
+    budget("needs", &needs, 37);
     // The task page: the confirm dialogs are markup only; nothing per subtask, link or message.
     // It reads the latest estimate event, or the creation event when no revision exists.
     // A task page also reads its external source reference for the issue link.

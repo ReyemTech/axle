@@ -1605,6 +1605,7 @@ fn own_fix(trigger: WakeTrigger) -> bool {
             | WakeTrigger::PrConflict
             | WakeTrigger::Restack
             | WakeTrigger::Dequeued
+            | WakeTrigger::PrClosed
     )
 }
 

@@ -1083,6 +1083,31 @@ repository only. A project without stages never causes a request.
   with a chip "PR closed unmerged", "merged into release/1.4" or "stack closed at #12" and a
   **Needs you** card. Link another PR, **Mark done** or **Force release** on the task page. A
   PR merged into the default branch is never a stall, even before Axle has recorded Merged.
+  See [Stuck delivery](#stuck-delivery) for a task whose every PR closed unmerged.
+
+### Stuck delivery
+
+Two situations keep a delivering task in Shipping for good, and Axle says so instead of
+leaving it there silently. It never completes, cancels or turns anything off on its own:
+every move is a button press.
+
+- **Every PR closed unmerged.** A task whose every linked PR was closed without merging can
+  never leave In PR. One hour after the last one closed (`PR_CLOSED_GRACE`), the
+  10-minute stall job posts one note into its thread ("PR #12 closed without merging",
+  high importance) and wakes its owner (`pr_closed`) to link a replacement PR with
+  `task_update { pr }` or say why it is done without one; the note and wake are sent once
+  per PR and head. At the same time the **PR closed unmerged** Needs you card shows, with
+  **Complete anyway** (a required note, posted into the thread as you, then Mark done),
+  **Back to open** (force release) and **Cancel**. A task that still has an open or merged
+  PR is not stuck. The board's Shipping tag reads `stuck · PRs closed`.
+- **Released on, no releases.** A project with the Released stage on whose delivering
+  tasks reached their own Merged stage, where the release source is `none`, or where the
+  oldest such merge is three days old (`NO_RELEASE_AFTER`) and no version has been
+  recorded since it, gets one **No releases** Needs you card. It counts the waiting tasks,
+  names the oldest, and shows the release source and tag prefix (a prefix that matches no
+  tag reads as no releases). **Turn off Released** drops the stage, so the merged tasks
+  finish by the usual stage rules; already off, it changes nothing. A link opens the
+  project's release-source settings. Those tasks' Shipping tag reads `stuck · no releases`.
 - **CI.** `failing` when any check run concluded `failure`, `timed_out`, `cancelled` or
   `action_required`, or the combined status is `failure` or `error`; else `pending` while a
   run is not completed or a status is pending; else `passing` when there is any run or
@@ -1671,7 +1696,8 @@ conflicts are read and woken on as for a single PR, and every note names the PR 
 place ("PR #109 (5 of 5)"). The task moves to `delivering` only when every open PR is clean
 and green ([auto-complete](#auto-complete)); a finding on any of them sends a `delivering`
 task back; Merged, Released and Deployed follow the last PR to merge. A closed, unmerged PR
-(superseded) is ignored. **Merge PR** merges the bottom open PR of the stack, and only that
+(superseded) is ignored, unless every PR of the task is closed: then the task is
+[stuck](#stuck-delivery). **Merge PR** merges the bottom open PR of the stack, and only that
 PR's own findings hold it.
 
 ### Health

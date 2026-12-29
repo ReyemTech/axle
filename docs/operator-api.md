@@ -87,6 +87,8 @@ RFC 3339.
 | `POST /v1/operator/tasks/{id}/priority` | `device` | `SetPriority` | `TaskView` |
 | `POST /v1/operator/tasks/{id}/cancel` | `device` | none | `TaskView` |
 | `POST /v1/operator/tasks/{id}/ack` | `device` | none | `TaskView` |
+| `POST /v1/operator/tasks/{id}/mark-done` | `device` | `MarkDone` (`note`, optional): Complete anyway. A delivering task skips its remaining stages, the note posted into its thread first; a task already done is returned as it is | `TaskView` |
+| `POST /v1/operator/tasks/{id}/reopen` | `device` | none: Back to open (force release); an open task is returned as it is | `TaskView` |
 | `POST /v1/operator/messages` | `device` | `SendMessage` (`to`: `project:<id>`, `agent:<id>` or `task:<id>`) | `MessageView` |
 | `POST /v1/operator/inbox/{id}/archive` | `device` | none | `Done` |
 | `POST /v1/operator/needs/hide` | `device` | `NeedsHide` (`key`, `fingerprint`, `for`: `1h`, `4h`, `tomorrow`, `1w` or `dismiss`) | `Done` |
@@ -96,6 +98,7 @@ RFC 3339.
 | `POST /v1/operator/settings/reset` | `device` | `SettingReset` (`project`, `key`) | `SettingWritten` |
 | `POST /v1/operator/projects/{id}/autonomy/off` | `device` | none | `Done` |
 | `POST /v1/operator/projects/{id}/autonomy/wake-now` | `device` | none | `Done` |
+| `POST /v1/operator/projects/{id}/released/off` | `device` | none: Turn off Released (the `no-releases` card); already off, nothing changes | `Done` |
 | `GET /v1/operator/devices` | `owner` | | `Devices`: every paired device |
 | `POST /v1/operator/devices/{id}/revoke` | `owner` | none | `Done`; only an operator token, never an agent's (404) |
 | `POST /v1/operator/projects/{id}/rename` | `owner` | `Rename` (`display_name`) | `ProjectView` |
