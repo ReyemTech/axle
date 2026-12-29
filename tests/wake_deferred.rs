@@ -746,15 +746,15 @@ store_matrix!(
         // Never reported its turn and has no wake channel.
         env.human_post(task.id, "hello?").await;
         assert!(env.pending(&owner).await.is_empty());
-        // Busy, but its heartbeat went stale.
+        // Busy, but its heartbeat went stale: held for when it returns (see `wake_hold`).
         env.busy(&owner).await;
         env.clock.advance(Duration::hours(1));
         env.human_post(task.id, "anyone?").await;
-        assert!(env.pending(&owner).await.is_empty());
+        assert_eq!(env.pending(&owner).await.len(), 1);
         assert_eq!(
             env.count(WakeOutcome::Deferred, Some(owner.session.id), None)
                 .await,
-            0
+            1
         );
     }
 );
@@ -2083,5 +2083,161 @@ store_matrix!(
                 Some("review_activity".into())
             ))
         );
+    }
+);
+
+/// The wake-log details of `session`'s attempts with `outcome`.
+async fn details(env: &Env, session: SessionId, outcome: WakeOutcome) -> Vec<String> {
+    env.wake
+        .explain(None, Some(session), 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.outcome == outcome)
+        .filter_map(|a| a.detail)
+        .collect()
+}
+
+/// An owner holding `title`, wakeable, then asleep for an hour (its heartbeat stale).
+async fn asleep(env: &Env, title: &str) -> (Resolved, Task) {
+    let owner = env.session_of(PA, "laptop").await;
+    let task = env.task(PA, title, false).await;
+    env.claim(&owner, task.id).await;
+    env.idle(&owner).await;
+    env.clock.advance(Duration::hours(1));
+    (owner, task)
+}
+
+store_matrix!(
+    an_offline_owners_wake_is_held_and_sent_when_it_returns,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let (owner, task) = asleep(&env, "fix the build").await;
+        let s = owner.session.id;
+
+        env.human_post(task.id, "are you there?").await;
+        assert_eq!(env.pending(&owner).await.len(), 1);
+        assert_eq!(
+            details(&env, s, WakeOutcome::Deferred).await,
+            vec!["session offline".to_string()]
+        );
+        // Ticks while it sleeps send nothing and keep the row.
+        env.wake.tick().await.unwrap();
+        assert!(env.wakes(s).is_empty());
+        assert_eq!(env.pending(&owner).await.len(), 1);
+
+        // The lid opens: the bridge heartbeats idle, and the next tick sends it.
+        env.idle(&owner).await;
+        env.wake.tick().await.unwrap();
+        let wakes = env.wakes(s);
+        assert_eq!(wakes.len(), 1, "{wakes:?}");
+        assert!(wakes[0].1.contains(&task.id.to_string()), "{wakes:?}");
+        assert!(env.pending(&owner).await.is_empty());
+    }
+);
+
+store_matrix!(a_held_wake_expires_after_a_day_offline, |store: Arc<
+    dyn Store,
+>| async move {
+    let mut env = Env::new(store);
+    let (owner, task) = asleep(&env, "fix the build").await;
+    let s = owner.session.id;
+    env.human_post(task.id, "are you there?").await;
+
+    // A live session whose row is held by paused wake-ups never expires.
+    let live = env.session_of(PB, "desk").await;
+    let other = env.task(PB, "other", false).await;
+    env.claim(&live, other.id).await;
+    env.busy(&live).await;
+    env.human_post(other.id, "later").await;
+    env.store
+        .put_server_settings(
+            &axle::domain::ServerSettings {
+                wake_paused: true,
+                headless_paused: false,
+            },
+            env.now(),
+        )
+        .await
+        .unwrap();
+    env.go_idle_and_tick(&live).await;
+    assert_eq!(env.pending(&live).await.len(), 1);
+
+    env.clock.advance(Duration::hours(23));
+    env.idle(&live).await;
+    env.wake.tick().await.unwrap();
+    assert_eq!(env.pending(&owner).await.len(), 1, "still held at 23h");
+
+    env.clock.advance(Duration::hours(2));
+    env.idle(&live).await;
+    env.wake.tick().await.unwrap();
+    assert!(env.pending(&owner).await.is_empty(), "gone at 25h");
+    assert_eq!(
+        details(&env, s, WakeOutcome::Refused).await,
+        vec!["expired".to_string()]
+    );
+    assert!(env.wakes(s).is_empty());
+    assert_eq!(env.pending(&live).await.len(), 1, "pause-held row stays");
+});
+
+store_matrix!(
+    repeated_triggers_while_offline_send_one_wake,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let (owner, task) = asleep(&env, "fix the build").await;
+        let s = owner.session.id;
+        for body in ["one", "two", "three"] {
+            env.human_post(task.id, body).await;
+            env.clock.advance(Duration::minutes(10));
+            env.wake.tick().await.unwrap();
+            assert_eq!(env.pending(&owner).await.len(), 1, "{body}");
+        }
+        env.idle(&owner).await;
+        env.wake.tick().await.unwrap();
+        assert_eq!(env.wakes(s).len(), 1);
+        assert!(env.pending(&owner).await.is_empty());
+
+        // A session with no wake channel is not held for.
+        let silent = env.session_of(PA, "silent").await;
+        let quiet = env.task(PA, "quiet", false).await;
+        env.claim(&silent, quiet.id).await;
+        env.clock.advance(Duration::hours(1));
+        env.human_post(quiet.id, "hello?").await;
+        assert!(env.pending(&silent).await.is_empty());
+    }
+);
+
+store_matrix!(
+    a_later_trigger_kept_behind_a_human_one_extends_the_hold,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let (owner, task) = asleep(&env, "fix the build").await;
+        let s = owner.session.id;
+        env.human_post(task.id, "are you there?").await;
+        env.clock.advance(Duration::hours(23));
+        // A peer posts: the row keeps the human trigger and its time.
+        let peer = env.session_of(PB, "peer").await;
+        env.post(&peer, task.id, "me too").await;
+        let pending = env.pending(&owner).await;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].trigger, WakeTrigger::HumanPost);
+        assert_eq!(details(&env, s, WakeOutcome::Deferred).await.len(), 2);
+
+        env.clock.advance(Duration::hours(2));
+        env.wake.tick().await.unwrap();
+        assert_eq!(
+            env.pending(&owner).await.len(),
+            1,
+            "held a day from the peer post"
+        );
+
+        env.clock.advance(Duration::hours(23));
+        env.wake.tick().await.unwrap();
+        assert!(env.pending(&owner).await.is_empty());
+        assert_eq!(
+            details(&env, s, WakeOutcome::Refused).await,
+            vec!["expired".to_string()]
+        );
+        assert!(env.wakes(s).is_empty());
     }
 );

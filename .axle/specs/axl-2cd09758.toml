@@ -1,0 +1,21 @@
+[[spec]]
+name = "offline-owner-wake-held-then-sent"
+run = "cargo test --test wake wake_deferred::an_offline_owners_wake_is_held_and_sent_when_it_returns"
+
+[[spec]]
+name = "held-wake-expires-after-a-day"
+run = "cargo test --test wake wake_deferred::a_held_wake_expires_after_a_day_offline"
+
+[[spec]]
+name = "repeated-offline-triggers-coalesce"
+run = "cargo test --test wake wake_deferred::repeated_triggers_while_offline_send_one_wake"
+
+[[spec]]
+name = "poll-now-reopens-and-reconciles"
+run = "cargo test --test client bridge::poll_now_reopens_the_stream_and_reconciles_without_waiting"
+expect = "fail"
+
+[[spec]]
+name = "safety-poll-and-resume-detection"
+run = "cargo test --test client bridge::the_safety_poll_reopens_a_quiet_stream"
+expect = "fail"
