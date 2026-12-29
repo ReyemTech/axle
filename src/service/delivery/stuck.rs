@@ -239,7 +239,12 @@ impl DeliveryService {
         }
         let note = self.system_note(
             task,
-            format!("PR #{number} closed without merging"),
+            // The head in the subject: `insert_message_once` dedupes by subject, so a PR
+            // reopened, pushed and closed again is noted again.
+            match head.get(..7).unwrap_or(head) {
+                "" => format!("PR #{number} closed without merging"),
+                short => format!("PR #{number} closed without merging at {short}"),
+            },
             body,
             true,
         );

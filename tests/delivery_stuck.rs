@@ -130,6 +130,11 @@ impl Fx {
 
     /// GitHub reads PR `n` as `state` now.
     async fn read(&self, n: i64, state: PrState) {
+        self.read_at(n, state, &format!("{n}aa")).await;
+    }
+
+    /// GitHub reads PR `n` as `state` at head `head` now.
+    async fn read_at(&self, n: i64, state: PrState, head: &str) {
         let merged = state == PrState::Merged;
         self.store
             .update_pr_snapshot(
@@ -139,7 +144,7 @@ impl Fx {
                     state,
                     title: "t".into(),
                     head_ref: format!("feat/{n}"),
-                    head_sha: format!("{n}aa"),
+                    head_sha: head.into(),
                     base_ref: "main".into(),
                     default_branch: Some("main".into()),
                     merged_at: merged.then(|| self.clock.now()),
@@ -204,7 +209,7 @@ store_matrix!(
             .iter()
             .filter(|m| {
                 m.kind == MessageKind::System
-                    && m.subject.as_deref() == Some("PR #12 closed without merging")
+                    && m.subject.as_deref() == Some("PR #12 closed without merging at 12aa")
             })
             .count();
         assert_eq!(notes, 1);
@@ -337,7 +342,7 @@ store_matrix!(
                 .await
                 .unwrap()
                 .iter()
-                .filter(|m| m.subject.as_deref() == Some("PR #12 closed without merging"))
+                .filter(|m| m.subject.as_deref() == Some("PR #12 closed without merging at 12aa"))
                 .count()
         };
         // The note fails: nothing is posted and nothing marks it sent.
@@ -437,5 +442,69 @@ store_matrix!(
             [parent.id],
             "the parent counts by its own stage; the child is still in PR"
         );
+    }
+);
+
+store_matrix!(
+    a_pr_closed_again_at_a_new_head_is_noted_again,
+    |store: Arc<dyn Store>| async move {
+        let f = fx(store, T0).await;
+        let t = f.delivering("Ory prototype", 12).await;
+        f.store
+            .report_turn(
+                f.owner.session.id,
+                Some(TurnState::Idle),
+                Some(WakeChannel::CodexAppServer),
+                f.clock.now() - Duration::seconds(6),
+            )
+            .await
+            .unwrap();
+        let pass_after_an_hour = || async {
+            f.clock.advance(Duration::minutes(61));
+            f.store
+                .touch_heartbeat(f.owner.session.id, f.clock.now())
+                .await
+                .unwrap();
+            f.delivery.closed_pr_pass().await.unwrap()
+        };
+        f.read_at(12, PrState::Closed, "aaaaaaa1").await;
+        assert_eq!(pass_after_an_hour().await, 1);
+        // Reopened, pushed, closed again: a new note and a new wake.
+        f.read_at(12, PrState::Open, "bbbbbbb2").await;
+        f.read_at(12, PrState::Closed, "bbbbbbb2").await;
+        assert_eq!(pass_after_an_hour().await, 1);
+        assert_eq!(pass_after_an_hour().await, 0);
+        let subjects: Vec<String> = f
+            .store
+            .task_thread(t.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.kind == MessageKind::System)
+            .filter_map(|m| m.subject)
+            .filter(|s| s.starts_with("PR #12 closed without merging"))
+            .collect();
+        assert_eq!(
+            subjects,
+            [
+                "PR #12 closed without merging at aaaaaaa",
+                "PR #12 closed without merging at bbbbbbb"
+            ]
+        );
+        let wakes = f
+            .store
+            .count_wake_attempts(&AttemptQuery {
+                kind: WakeKind::Wake,
+                outcome: WakeOutcome::Sent,
+                session: None,
+                task: Some(t.id),
+                from_agent: None,
+                triggers: Some(vec![WakeTrigger::PrClosed]),
+                since: T0,
+                per_prompt: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(wakes, 2);
     }
 );

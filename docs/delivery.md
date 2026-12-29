@@ -1093,7 +1093,7 @@ every move is a button press.
 
 - **Every PR closed unmerged.** A task whose every linked PR was closed without merging can
   never leave In PR. One hour after the last one closed (`PR_CLOSED_GRACE`), the
-  10-minute stall job posts one note into its thread ("PR #12 closed without merging",
+  10-minute stall job posts one note into its thread ("PR #12 closed without merging at 1a2b3c4",
   high importance) and wakes its owner (`pr_closed`) to link a replacement PR with
   `task_update { pr }` or say why it is done without one; the note and wake are sent once
   per PR and head. At the same time the **PR closed unmerged** Needs you card shows, with
