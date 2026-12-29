@@ -10,7 +10,7 @@ This machine coordinates with other agents through the `axle` MCP tools.
 - Run at most `work.max_parallel_builds` builds at once.
 - After claiming a task, delegate its work to a subagent in a new short-id git worktree and branch; never edit main. Codex: create the worktree, then `spawn_agent` with `fork_turns: "none"`; have it run every command there and set task `workspace` to that worktree. Claude Code: `Agent`; OpenCode: `task`. Elsewhere, work in the worktree yourself. Keep your own context for claims, posts and reviews.
 - Write a task's plan in a subagent on the model `next_step` names; pass it as `model` to task_propose_plan.
-- Create a task's worktree with `git worktree add` from the project's own checkout; never clone a local path for it, or its sessions land in a `local/` project.
+- Create a task's worktree with `axl worktree add <short id>` (else `git worktree add`) from the project's own checkout; never clone a local path for it, or its sessions land in a `local/` project.
 - When task work moves directories, `task_update` its `workspace`.
 - Before work others might pick up, create or claim an axle task.
 - Read `knowledge_list` before you start. Post `failed` after a dead end, a `patch_summary` with evidence on fixing a recurring pitfall, a `fact` CI taught you.

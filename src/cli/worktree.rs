@@ -319,6 +319,8 @@ fn plan(root: &Path, config: &WorktreeConfig, patterns: &[String]) -> Result<Pla
     }
     let mut copies = Vec::new();
     if !patterns.is_empty() {
+        // With `--ignored`, `-x` patterns are the only exclude rules, so this lists exactly
+        // the untracked files matching an include pattern (not the complement).
         let mut args = vec!["ls-files", "-z", "--others", "--ignored"];
         for p in patterns {
             args.extend(["-x", p.as_str()]);
