@@ -416,9 +416,37 @@ pub fn record_reading(
         windows: windows.to_vec(),
     };
     if let Ok(bytes) = serde_json::to_vec(&reading) {
-        let _ =
-            crate::install::fsutil::write_atomic(&reading_path(home, h, account), &bytes, 0o600);
+        let _ = write_unique(&reading_path(home, h, account), &bytes);
     }
+}
+
+/// Writes `path` (0600) through a temp file of its own, then renames it into place, so two
+/// sessions on one account writing at once never share a temp file.
+fn write_unique(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(
+        ".{}.{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let tmp = PathBuf::from(tmp);
+    let written = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 /// The window an account's last reading has at its limit at `now`: `(minutes, resets_at)`,
@@ -519,6 +547,29 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn concurrent_reading_writes_never_share_a_temp_file() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join(".work.limits.json");
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let path = &path;
+                s.spawn(move || {
+                    for _ in 0..20 {
+                        write_unique(path, format!("{{\"n\":{i}}}").as_bytes()).unwrap();
+                    }
+                });
+            }
+        });
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&text).is_ok(),
+            "{text}"
+        );
+        let left: Vec<_> = std::fs::read_dir(home.path()).unwrap().collect();
+        assert_eq!(left.len(), 1, "no temp file left behind");
     }
 
     #[test]
