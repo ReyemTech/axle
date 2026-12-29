@@ -3,29 +3,23 @@
 [[spec]]
 name = "closed-prs-wake-owner-once"
 run = "cargo nextest run --features pg-tests -E 'test(/^delivery_stuck::closed_prs_wake_owner_once/)'"
-expect = "fail"
 
 [[spec]]
 name = "pr-closed-card-waits-an-hour-then-offers-actions"
 run = "cargo nextest run --features pg-tests -E 'test(/^needs::pr_closed_card_waits_an_hour_then_offers_actions/)'"
-expect = "fail"
 
 [[spec]]
 name = "no-release-projects-triggers"
 run = "cargo nextest run --features pg-tests -E 'test(/^delivery_stuck::no_release_projects_triggers/)'"
-expect = "fail"
 
 [[spec]]
 name = "released-off-moves-merged-tasks-and-is-idempotent"
 run = "cargo nextest run --features pg-tests -E 'test(/^project_delivery::released_off_moves_merged_tasks_and_is_idempotent/)'"
-expect = "fail"
 
 [[spec]]
 name = "shipping-tags-say-why-stuck"
 run = "cargo nextest run --features pg-tests -E 'test(/^stage_board::shipping_tags_say_why_stuck/)'"
-expect = "fail"
 
 [[spec]]
 name = "operator-stuck-actions"
 run = "cargo nextest run --features pg-tests -E 'test(/^http_operator::operator_stuck_actions/)'"
-expect = "fail"
