@@ -363,6 +363,12 @@ impl Worktree {
             )
             .await?;
         }
+        // The guard exists before `worktree add` runs, so a stop (or a failure) while it runs
+        // still removes whatever it registered.
+        let tree = Self {
+            checkout: checkout.to_path_buf(),
+            path: path.to_path_buf(),
+        };
         let path_arg = path.to_string_lossy();
         // No hooks: the head is someone else's code, and a hooks path inside it would run.
         git(
@@ -379,10 +385,7 @@ impl Worktree {
             ],
         )
         .await?;
-        Ok(Self {
-            checkout: checkout.to_path_buf(),
-            path: path.to_path_buf(),
-        })
+        Ok(tree)
     }
 }
 
