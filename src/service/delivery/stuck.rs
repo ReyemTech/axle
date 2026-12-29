@@ -75,17 +75,36 @@ pub async fn no_release_projects(
     store: &dyn Store,
     now: OffsetDateTime,
 ) -> StoreResult<Vec<NoReleases>> {
+    scan(store, None, now).await
+}
+
+/// `no_release_projects` for `project` alone (one card's tag), reading only its tasks.
+pub async fn no_release_project(
+    store: &dyn Store,
+    project: ProjectId,
+    now: OffsetDateTime,
+) -> StoreResult<Option<NoReleases>> {
+    Ok(scan(store, Some(project), now).await?.pop())
+}
+
+async fn scan(
+    store: &dyn Store,
+    only: Option<ProjectId>,
+    now: OffsetDateTime,
+) -> StoreResult<Vec<NoReleases>> {
     let on: Vec<_> = store
         .list_project_delivery()
         .await?
         .into_iter()
         .filter(|d| d.stages.contains(&DeliveryStage::Released))
+        .filter(|d| only.is_none_or(|p| p == d.project_id))
         .collect();
     if on.is_empty() {
         return Ok(Vec::new());
     }
     let merged: Vec<_> = store
         .list_tasks(&TaskFilter {
+            project: only,
             status: Some(TaskStatus::Delivering),
             ..TaskFilter::default()
         })

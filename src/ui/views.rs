@@ -2677,13 +2677,13 @@ async fn decorate_one(state: &AppState, card: &mut CardView, task: &Task) -> Sto
         && let Some(tag) = card.ship.take()
     {
         let no_releases = tag == ShipTag::WaitingRelease
-            && crate::service::delivery::stuck::no_release_projects(
+            && crate::service::delivery::stuck::no_release_project(
                 &*state.store,
+                task.project_id,
                 state.clock.now(),
             )
             .await?
-            .iter()
-            .any(|p| p.project_id == task.project_id);
+            .is_some();
         card.ship = Some(tag.with_stuck(&stack, no_releases));
     }
     Ok(())

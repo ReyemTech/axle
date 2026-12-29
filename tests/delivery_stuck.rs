@@ -311,6 +311,15 @@ store_matrix!(
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].tasks.len(), 3);
         assert!(found[0].tasks.iter().any(|(id, _)| *id == today.id));
+        // One project's check (a single card's tag) agrees.
+        let one = axle::service::delivery::stuck::no_release_project(
+            &*f.store,
+            f.project.id,
+            f.clock.now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(one.as_ref(), found.first());
     }
 );
 
