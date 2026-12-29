@@ -1,0 +1,41 @@
+# .axle/specs/axl-e2dc89f4.toml: idle coordinator cap and child-backed parent completion
+
+[[spec]]
+name = "idle-coordinator-parent-cap-policy"
+run = "cargo test --test store_reservations coordinator_parent_idle_does_not_count_without_recent_work"
+expect = "fail"
+
+[[spec]]
+name = "active-coordinator-parent-remains-counted"
+run = "cargo test --test store_reservations coordinator_parent_counts_active_delegation_and_recent_push"
+expect = "fail"
+
+[[spec]]
+name = "idle-leaf-still-counts"
+run = "cargo test --test store_reservations idle_leaf_still_counts_toward_build_cap"
+expect = "fail"
+
+[[spec]]
+name = "wake-router-cap-explanation"
+run = "cargo test --test wake_router router_reports_idle_parent_exemption"
+expect = "fail"
+
+[[spec]]
+name = "autonomy-cap-excludes-idle-parent"
+run = "cargo test --test autonomy_pickup autonomy_excludes_idle_coordinator_parent_from_cap"
+expect = "fail"
+
+[[spec]]
+name = "parent-completion-current-child-evidence"
+run = "cargo test --test mcp_tools parent_completion_accepts_current_child_spec_evidence"
+expect = "fail"
+
+[[spec]]
+name = "parent-completion-rejects-stale-evidence"
+run = "cargo test --test mcp_tools parent_completion_rejects_stale_child_evidence"
+expect = "fail"
+
+[[spec]]
+name = "parent-completion-atomic-recheck"
+run = "cargo test --test store_delivery parent_completion_rechecks_child_evidence_under_race"
+expect = "fail"
