@@ -223,3 +223,39 @@ fn chart_tokens_are_set_in_every_theme() {
         }
     }
 }
+
+/// The chart series palette (DESIGN.md, The Series Keep Their Words Rule): every series
+/// colour is a graphical object at 3:1 on the card and the ground in every theme, and none
+/// is a project line colour (The Line Is Identity Rule).
+#[test]
+fn chart_series_meet_three_to_one_and_are_not_lines() {
+    let series = [
+        "chart-1",
+        "chart-2",
+        "chart-3",
+        "chart-4",
+        "chart-5",
+        "chart-6",
+        "sig-red",
+        "sig-green",
+        "muted",
+    ];
+    assert_pairs(&series, &["card", "bg"], 3.0);
+    for (which, theme) in themes() {
+        let lines: Vec<&str> = (0..=6)
+            .map(|n| token(&theme, &format!("line-{n}"), which))
+            .collect();
+        for n in 1..=6 {
+            let c = token(&theme, &format!("chart-{n}"), which);
+            assert!(
+                !lines.contains(&c),
+                "{which}: --chart-{n} {c} is a line colour"
+            );
+        }
+    }
+    let js = include_str!("../../static/charts.js");
+    assert!(
+        js.contains("token(`--${c"),
+        "charts.js reads the series tokens"
+    );
+}

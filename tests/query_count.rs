@@ -429,6 +429,7 @@ async fn store_calls_per_route() {
     let needs = board.ui("/ui/needs").await;
     let task = board.ui(&task_path).await;
     let engine = board.ui("/ui/engine").await;
+    let metrics = board.ui("/ui/metrics").await;
     let activity = board.ui("/ui/activity").await;
     let activity_all = board.ui("/ui/activity?view=all").await;
     let finished = board.ui("/ui/activity?view=finished").await;
@@ -695,6 +696,7 @@ async fn store_calls_per_route() {
         ("GET /ui/tasks/{id}", &task),
         ("GET /ui/tasks/{id}/timeline", &timeline),
         ("GET /ui/engine", &engine),
+        ("GET /ui/metrics", &metrics),
         ("GET /ui/board (boosted)", &board_boosted),
         ("GET /ui/pulse (cold)", &pulse_cold),
         ("GET /ui/pulse (shared)", &pulse_shared),
@@ -878,6 +880,12 @@ async fn store_calls_per_route() {
     // branch adds one more bounded failed-action lookup for the label-permission notice. The
     // status line reads the engine's last stored pass (one row), credential or not.
     budget("engine", &engine, 13);
+    // Metrics: the session, the process report's four reads (stages and the rest, follow-ups
+    // by day, owner waits, first push to deployed) and velocity's five (merges, features,
+    // WIP spans, release cadence, merge-queue events, run at once); projects and settings
+    // come from the cache and the top bar from the warm counts. Nothing per task, merge or
+    // project.
+    budget("metrics", &metrics, 10);
     budget("heartbeat", &heartbeat, 4);
     budget("inbox summary", &inbox, 3);
     // whoami's findings summary: the session's reservations and two board reads. Held

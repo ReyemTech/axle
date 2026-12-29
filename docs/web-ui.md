@@ -492,18 +492,45 @@ On the board, a started epic's subtask stations mark the ones still parked "back
 
 ## Metrics
 
-**Metrics** (`/ui/metrics`) opens with **At a glance**: a tile each for follow-ups
-per 1,000 merges, the owner wait p50 of each kind (Ready to merge, Plan approval,
+**Metrics** (`/ui/metrics`) opens with **At a glance**: a tile each for merged
+PRs and the feature cycle time p50 (each against the previous period, with no
+sparkline), follow-ups per 1,000 merges, the owner wait p50 of each kind (Ready to merge, Plan approval,
 Blocked on you), first push to deployed p50, review rounds p95, the flake rate and
 the tasks stalled now. A tile shows the value for the period and its change from
-the previous one in words, and the first five a 12-week sparkline (review rounds,
+the previous one in words, and the next five a 12-week sparkline (review rounds,
 flake rate and stalled work keep no weekly history, so their tiles have neither).
 The Cycle time section adds a bar per stage, and Review rounds a histogram of
 pull requests by rounds (1, 2, 3, 4, 5+) with the counts written out beside it.
 The charts are drawn by the vendored [uPlot](https://github.com/leeoniya/uPlot)
-(pinned in `static/vendor.json`) in the theme's ink colours, show the value under
-the pointer, and are images with their values in the `aria-label`; the tables
-and counts say the same, so without JavaScript the page loses only the pictures.
+(pinned in `static/vendor.json`) in the chart series colours (`chart-1` to
+`chart-6`, red for blocked or failed and green for merged; the same category
+has the same colour on every chart), show the values under the pointer, and are
+images with their values in the `aria-label`. A chart of several series has a
+legend naming each one beside its swatch, its lines are named at their ends, and
+its numbers are folded under **Weekly numbers** (**Daily numbers** for work in
+progress); the tables and counts say the same, so without JavaScript the page
+loses only the pictures.
+
+Velocity and feature flow follow the tiles ([definitions](process-metrics.md#velocity-and-feature-flow)):
+
+- **Throughput**: merged PRs in the period and by conventional type (`feat`,
+  `fix`, `perf`, `refactor`, `docs`, `test`, `chore`, `revert`, other), merged
+  PRs per week stacked by type, and lines added and deleted per week.
+- **Pull requests: lead time and size**: opened to merged and lines added plus
+  deleted, p50 and p90 per week.
+- **Feature flow**: features done, their cycle time p50 and p90 per week done,
+  where their time went per week (agents working, blocked on others, blocked on
+  you, waiting for plan approval, in review or delivering, ready to merge), and
+  steps per feature (0, 1, 2, 3–4, 5+) against cycle time.
+- **Work in progress**: the tasks with any time claimed, blocked, in review or
+  delivering on each day.
+
+After Delivery health, cycle time, review rounds and CI failures come **Merge
+queue** (runs, which are merges plus dequeues, per week by outcome; the failure
+rate, dequeues for failed checks over merged plus dequeued; and dequeues by
+GitHub's reason) and **Releases** (releases per week, the days between a
+project's releases, and merged to released per task, p50, p90 and the share over
+24 hours).
 
 Then comes **Delivery health**: the follow-up
 rate (merges reverted or fixed forward within 7 days, per 1,000 merges) with

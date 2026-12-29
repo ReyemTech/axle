@@ -517,16 +517,32 @@ async fn process_metrics_sections_folds_and_top_ten() {
     assert_eq!(
         classes,
         [
+            "usage-table throughput-types-weeks",
+            "usage-table throughput-lines-weeks",
+            "usage-table lead-time-weeks",
+            "usage-table pr-size-weeks",
+            "usage-table feature-cycle-weeks",
+            "usage-table feature-time-weeks",
+            "usage-table wip-weeks",
             "usage-table followup-weeks",
             "usage-table owner-wait-weeks",
-            "usage-table push-to-deploy-weeks"
+            "usage-table push-to-deploy-weeks",
+            "usage-table queue-weeks",
+            "usage-table releases-weeks",
         ]
     );
     let summary = Selector::parse("details.metric-weeks > summary").unwrap();
+    let summaries: Vec<String> = html
+        .select(&summary)
+        .map(|s| s.text().collect::<String>())
+        .collect();
     assert!(
-        html.select(&summary)
-            .all(|s| s.text().collect::<String>() == "Weekly numbers")
+        summaries
+            .iter()
+            .all(|s| s == "Weekly numbers" || s == "Daily numbers"),
+        "{summaries:?}"
     );
+    assert_eq!(summaries[6], "Daily numbers", "work in progress is per day");
 
     let html = page(format!("project={project}&days=7&rounds=all")).await;
     assert_eq!(rows(&html, "metrics-reviews"), 12);
@@ -628,17 +644,25 @@ async fn process_metrics_charts_carry_data_and_text() {
     let charts: Vec<_> = html.select(&sel("[data-chart]")).collect();
     assert_eq!(
         charts.len(),
-        5 + 2,
-        "five sparklines, the histogram and the stage bars"
+        5 + 2 + 10,
+        "five sparklines, the histogram, the stage bars and ten velocity charts"
     );
     for c in &charts {
         let v = c.value();
         assert_eq!(v.attr("role"), Some("img"));
         assert!(!v.attr("aria-label").unwrap().is_empty());
         let labels: Vec<String> = serde_json::from_str(v.attr("data-labels").unwrap()).unwrap();
-        let values: Vec<Option<f64>> =
-            serde_json::from_str(v.attr("data-values").unwrap()).unwrap();
-        assert_eq!(labels.len(), values.len());
+        let series: Vec<Vec<Option<f64>>> = match v.attr("data-series") {
+            Some(json) => serde_json::from_str::<Vec<serde_json::Value>>(json)
+                .unwrap()
+                .into_iter()
+                .map(|s| serde_json::from_value(s["values"].clone()).unwrap())
+                .collect(),
+            None => vec![serde_json::from_str(v.attr("data-values").unwrap()).unwrap()],
+        };
+        for values in series {
+            assert_eq!(labels.len(), values.len());
+        }
         assert!(["rate", "duration", "count"].contains(&v.attr("data-unit").unwrap()));
     }
 
@@ -650,6 +674,8 @@ async fn process_metrics_charts_carry_data_and_text() {
     assert_eq!(
         tiles,
         [
+            "merged-prs",
+            "feature-cycle",
             "followup-rate",
             "ready_to_merge",
             "plan_approval",
@@ -877,6 +903,209 @@ async fn guardrail_rules_table_sorts_by_blocks_and_flags_overrides() {
         assert!(
             select_texts(&page, ".guardrail-rules th").contains(&label.to_string()),
             "{label}"
+        );
+    }
+}
+
+/// Records a non-release merge into `acme/infra` `days` days before now.
+async fn velocity_merge(app: &App, number: i64, days: i64, title: &str) {
+    use axle::clock::Clock;
+    use axle::delivery::followups::revert_marks;
+    use axle::store::DeliveryMergeWrite;
+    let merged_at = app.clock.now() - time::Duration::days(days);
+    app.state
+        .store
+        .record_delivery_merge(&DeliveryMergeWrite {
+            repo: "acme/infra",
+            number,
+            title,
+            merge_sha: Some(&format!("{number:0>8}abcdef")),
+            merged_at,
+            merged_by: None,
+            is_release: false,
+            revert: &revert_marks(title, None, "acme/infra"),
+            body_read: false,
+            files: &[format!("f{number}.rs")],
+            hunks: None,
+            base_hunks: None,
+            observed_at: None,
+            additions: Some(10 * number),
+            deletions: Some(number),
+            opened_at: Some(merged_at - time::Duration::hours(number)),
+        })
+        .await
+        .unwrap();
+}
+
+/// Records a merge-queue event `days` days before now.
+async fn queue_event(
+    app: &App,
+    number: i64,
+    kind: axle::store::MergeQueueEventKind,
+    reason: Option<&str>,
+    days: i64,
+) {
+    use axle::clock::Clock;
+    let key = format!("acme/infra#{number}:{}", kind.as_str());
+    app.state
+        .store
+        .record_merge_queue_event(&axle::store::MergeQueueEventWrite {
+            repo: "acme/infra",
+            number,
+            kind,
+            reason,
+            head: None,
+            at: app.clock.now() - time::Duration::days(days),
+            dedupe_key: &key,
+        })
+        .await
+        .unwrap();
+}
+
+/// Throughput: merged PRs counted by the conventional type of their title.
+#[tokio::test]
+async fn throughput_by_type() {
+    let app = app().await;
+    velocity_merge(&app, 1, 3, "feat: a").await;
+    velocity_merge(&app, 2, 2, "fix(ui): b").await;
+    velocity_merge(&app, 3, 1, "Revert \"c\"").await;
+    // Before the window: not counted.
+    velocity_merge(&app, 4, 45, "feat: old").await;
+    let cookie = app.login().await;
+    let ui = app.get("/ui/metrics?days=30", Some(&cookie)).await;
+    assert_eq!(ui.status, StatusCode::OK, "{}", ui.body);
+    let html = ui.html();
+    let sel = |css: &str| Selector::parse(css).unwrap();
+    let value = |css: &str| {
+        html.select(&sel(css))
+            .next()
+            .unwrap_or_else(|| panic!("no {css}"))
+            .text()
+            .collect::<String>()
+            .trim()
+            .to_string()
+    };
+    assert_eq!(
+        value("section[aria-labelledby=metrics-throughput] [data-count=merged] .value"),
+        "3"
+    );
+    for ty in ["feat", "fix", "revert"] {
+        assert_eq!(
+            value(&format!(
+                "section[aria-labelledby=metrics-throughput] [data-type={ty}] .value"
+            )),
+            "1",
+            "{ty}"
+        );
+    }
+    assert_eq!(
+        value("section[aria-labelledby=metrics-throughput] [data-type=perf] .value"),
+        "0"
+    );
+    // The tile, against the previous period's one merge.
+    assert_eq!(value("[data-tile=merged-prs] .metric-tile-value"), "3");
+}
+
+/// Merge queue: runs, the failure rate and dequeues by reason.
+#[tokio::test]
+async fn merge_queue_health() {
+    use axle::store::MergeQueueEventKind as K;
+    let app = app().await;
+    queue_event(&app, 1, K::Merged, None, 2).await;
+    queue_event(&app, 2, K::Merged, None, 1).await;
+    queue_event(&app, 3, K::Dequeued, Some("FAILED_CHECKS"), 1).await;
+    let cookie = app.login().await;
+    let ui = app.get("/ui/metrics?days=30", Some(&cookie)).await;
+    assert_eq!(ui.status, StatusCode::OK, "{}", ui.body);
+    let html = ui.html();
+    let sel = |css: &str| Selector::parse(css).unwrap();
+    let value = |css: &str| {
+        html.select(&sel(css))
+            .next()
+            .unwrap_or_else(|| panic!("no {css}"))
+            .text()
+            .collect::<String>()
+            .trim()
+            .to_string()
+    };
+    let q = "section[aria-labelledby=metrics-queue]";
+    assert_eq!(value(&format!("{q} [data-count=runs] .value")), "3");
+    assert_eq!(
+        value(&format!("{q} [data-count=failure-rate] .value")),
+        "33%"
+    );
+    let reasons: Vec<String> = html
+        .select(&sel(&format!("{q} table.queue-reasons tbody tr")))
+        .map(|r| {
+            r.text()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect();
+    assert_eq!(reasons, ["failed checks 1"]);
+}
+
+/// Every chart with more than one series names each series in words beside its swatch, and
+/// the series palette is set in the light and both dark themes.
+#[tokio::test]
+async fn coloured_series_have_words() {
+    use axle::store::MergeQueueEventKind as K;
+    let app = app().await;
+    let alice = app.agent(INFRA, "mac", "codex").await;
+    let task = app.task(&alice, "In progress", None).await;
+    app.claim(&alice, task.id).await;
+    velocity_merge(&app, 1, 3, "feat: a").await;
+    velocity_merge(&app, 2, 10, "fix: b").await;
+    queue_event(&app, 1, K::Merged, None, 2).await;
+    queue_event(&app, 3, K::Dequeued, Some("FAILED_CHECKS"), 1).await;
+    app.clock.advance(time::Duration::hours(1));
+    let cookie = app.login().await;
+    let ui = app.get("/ui/metrics?days=30", Some(&cookie)).await;
+    assert_eq!(ui.status, StatusCode::OK, "{}", ui.body);
+    let html = ui.html();
+    let sel = |css: &str| Selector::parse(css).unwrap();
+    let mut multi = 0;
+    for chart in html.select(&sel("[data-chart]")) {
+        let Some(series) = chart.value().attr("data-series") else {
+            continue;
+        };
+        let series: Vec<serde_json::Value> = serde_json::from_str(series).unwrap();
+        if series.len() < 2 {
+            continue;
+        }
+        multi += 1;
+        let id = chart.value().attr("aria-describedby").expect("legend id");
+        let legend = html
+            .select(&sel(&format!("#{id}")))
+            .next()
+            .unwrap_or_else(|| panic!("no legend #{id}"));
+        let names: Vec<String> = legend
+            .select(&sel("li"))
+            .map(|li| li.text().collect::<String>().trim().to_string())
+            .collect();
+        let label = chart.value().attr("aria-label").unwrap();
+        for s in &series {
+            let name = s["name"].as_str().unwrap();
+            assert!(names.iter().any(|n| n == name), "{id}: {name} in {names:?}");
+            assert!(label.contains(name), "{id}: aria-label names {name}");
+            let color = s["color"].as_str().unwrap();
+            let swatch = format!("li .swatch[data-color=\"{color}\"]");
+            assert!(
+                legend.select(&sel(&swatch)).next().is_some(),
+                "{id}: {color}"
+            );
+        }
+    }
+    assert!(multi >= 6, "{multi} multi-series charts");
+    let css = include_str!("../../static/app.css");
+    for n in 1..=6 {
+        let token = format!("--chart-{n}:");
+        assert_eq!(
+            css.matches(&token).count(),
+            3,
+            "{token} in light and both dark blocks"
         );
     }
 }

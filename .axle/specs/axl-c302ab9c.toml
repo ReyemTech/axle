@@ -4,7 +4,6 @@
 [[spec]]
 name = "throughput-by-type"
 run = "cargo nextest run -E 'binary(ui) & test(/^process_metrics::throughput_by_type/)'"
-expect = "fail"
 
 # Given merges with opened_at and sizes, velocity_merges reads the window: only non-release
 # merges inside it and in the project return, with their sizes.
@@ -39,13 +38,11 @@ run = "cargo nextest run --features pg-tests -E 'test(/^store_process_metrics::w
 [[spec]]
 name = "merge-queue-health"
 run = "cargo nextest run -E 'binary(ui) & test(/^process_metrics::merge_queue_health/)'"
-expect = "fail"
 
 # Every coloured series carries words.
 [[spec]]
 name = "coloured-series-have-words"
 run = "cargo nextest run -E 'binary(ui) & test(/^process_metrics::coloured_series_have_words/)'"
-expect = "fail"
 
 # The metrics route stays within its store-call budget.
 [[spec]]

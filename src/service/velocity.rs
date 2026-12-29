@@ -113,6 +113,9 @@ pub struct VelocityWeek {
     pub size_lines: Spread,
     /// Merges with no recorded lead time (older than Axle kept it).
     pub not_recorded: i64,
+    /// Lines added and deleted in counted files, merges with a recorded size.
+    pub additions: i64,
+    pub deletions: i64,
 }
 
 /// The weekly merge series of the `weeks` trailing weeks before `until`, oldest first.
@@ -157,6 +160,8 @@ pub fn velocity_weeks(
                 lead_seconds: Spread::of(lead),
                 size_lines: Spread::of(size),
                 not_recorded: inside.iter().filter(|m| m.opened_at.is_none()).count() as i64,
+                additions: inside.iter().filter_map(|m| m.additions).sum(),
+                deletions: inside.iter().filter_map(|m| m.deletions).sum(),
             }
         })
         .collect()
@@ -270,6 +275,8 @@ pub struct ReleaseReport {
     pub gap_seconds: Spread,
     /// Each released task, merged to released.
     pub lag_seconds: Spread,
+    /// Released tasks whose lag was over 24 hours.
+    pub lag_over_day: i64,
 }
 
 pub fn release_report(c: &ReleaseCadence) -> ReleaseReport {
@@ -287,6 +294,7 @@ pub fn release_report(c: &ReleaseCadence) -> ReleaseReport {
         releases: c.versions.len() as i64,
         gap_seconds: Spread::of(gaps),
         lag_seconds: Spread::of(c.lags.iter().map(|l| l.seconds()).collect()),
+        lag_over_day: c.lags.iter().filter(|l| l.seconds() > 86_400).count() as i64,
     }
 }
 
@@ -333,10 +341,89 @@ pub fn merge_queue_health(events: &[MergeQueueEvent]) -> MergeQueueHealth {
     }
 }
 
+/// One trailing week of merge-queue outcomes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct QueueWeek {
+    pub merged: i64,
+    pub failed_checks: i64,
+    /// Dequeues for any other reason.
+    pub other_dequeues: i64,
+}
+
+/// A dequeue reason in words: GitHub's `FAILED_CHECKS` is `failed checks`.
+pub fn reason_words(reason: Option<&str>) -> String {
+    match reason.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(r) => r.replace('_', " ").to_lowercase(),
+        None => "no reason given".to_string(),
+    }
+}
+
+/// One trailing week of features done.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct FeatureWeek {
+    pub cycle_seconds: Spread,
+    /// Every feature's buckets added up.
+    pub time: FeatureTime,
+}
+
+/// The step buckets of steps per feature against cycle time.
+pub const STEP_BUCKETS: [&str; 5] = ["0", "1", "2", "3–4", "5+"];
+
+fn step_bucket(steps: i64) -> usize {
+    match steps {
+        ..=0 => 0,
+        1 => 1,
+        2 => 2,
+        3 | 4 => 3,
+        _ => 4,
+    }
+}
+
+/// Per `STEP_BUCKETS` bucket: the cycle times of its features (a feature never claimed has
+/// none) and how many features it holds, claimed or not.
+pub fn step_rows(features: &[FeatureReport]) -> (Vec<Spread>, Vec<i64>) {
+    let mut cycles = vec![Vec::new(); STEP_BUCKETS.len()];
+    let mut counts = vec![0; STEP_BUCKETS.len()];
+    for f in features {
+        let b = step_bucket(f.steps);
+        cycles[b].extend(f.cycle_seconds);
+        counts[b] += 1;
+    }
+    (cycles.into_iter().map(Spread::of).collect(), counts)
+}
+
+/// The index of the trailing period `at` falls in (0 is the latest), counted in `len`
+/// periods back from `until`; `None` outside the `n` periods.
+fn trailing(at: OffsetDateTime, until: OffsetDateTime, len: Duration, n: i64) -> Option<usize> {
+    (0..n)
+        .find(|w| at >= until - len * (*w as i32 + 1) && at < until - len * (*w as i32))
+        .map(|w| (n - 1 - w) as usize)
+}
+
 /// Velocity and feature flow over one window.
 #[derive(Debug, Clone, Serialize)]
 pub struct VelocityReport {
     pub weeks: Vec<VelocityWeek>,
+    /// Merges in the window and in the one before it.
+    pub merged: i64,
+    pub previous_merged: i64,
+    /// Merges in the window per type, in `TYPES` order then `other`, every type listed.
+    pub by_type: Vec<(&'static str, i64)>,
+    /// Features done per trailing week, oldest first.
+    pub feature_weeks: Vec<FeatureWeek>,
+    /// Per `STEP_BUCKETS` bucket: the features' cycle times (features never claimed are
+    /// left out of the percentiles) ...
+    pub step_buckets: Vec<Spread>,
+    /// ... and every feature done, claimed or not.
+    pub step_features: Vec<i64>,
+    /// The cycle times of the features done in the previous window.
+    pub previous_cycle_seconds: Spread,
+    /// Releases per trailing week, oldest first.
+    pub release_weeks: Vec<i64>,
+    /// Merge-queue outcomes per trailing week, oldest first.
+    pub queue_weeks: Vec<QueueWeek>,
+    /// Dequeues by reason in words, most first.
+    pub dequeue_reasons: Vec<(String, i64)>,
     pub features: Vec<FeatureReport>,
     /// Features' cycle times.
     pub cycle_seconds: Spread,
@@ -348,6 +435,8 @@ pub struct VelocityReport {
 }
 
 /// The report for `filter`'s window: whole trailing weeks and days ending at `filter.until`.
+/// Merges and features are read over the window before it too, for the comparisons; the
+/// five reads run at once.
 pub async fn velocity_report(
     store: &dyn Store,
     filter: &DeliveryMergeFilter,
@@ -355,10 +444,21 @@ pub async fn velocity_report(
     let span = filter.until - filter.since;
     let weeks = span.whole_weeks().max(1);
     let days = span.whole_days().max(1);
-    let merges = store.velocity_merges(filter).await?;
-    let features: Vec<FeatureReport> = store
-        .feature_flow(filter)
-        .await?
+    let wide = DeliveryMergeFilter {
+        since: filter.since - span,
+        ..*filter
+    };
+    let (merges, flows, wip_spans, cadence, events) = tokio::try_join!(
+        store.velocity_merges(&wide),
+        store.feature_flow(&wide),
+        store.wip_spans(filter),
+        store.release_cadence(filter),
+        store.merge_queue_events(filter),
+    )?;
+    let (merges, previous): (Vec<_>, Vec<_>) = merges
+        .into_iter()
+        .partition(|m| m.merged_at >= filter.since);
+    let all: Vec<FeatureReport> = flows
         .into_iter()
         .map(|f| {
             let from = f.started_at.unwrap_or(f.done_at);
@@ -373,11 +473,78 @@ pub async fn velocity_report(
             }
         })
         .collect();
-    let wip = wip_days(&store.wip_spans(filter).await?, filter.until, days);
-    let releases = release_report(&store.release_cadence(filter).await?);
-    let merge_queue = merge_queue_health(&store.merge_queue_events(filter).await?);
+    let (features, before): (Vec<_>, Vec<_>) =
+        all.into_iter().partition(|f| f.done_at >= filter.since);
+    let wip = wip_days(&wip_spans, filter.until, days);
+    let releases = release_report(&cadence);
+    let merge_queue = merge_queue_health(&events);
+    let week = Duration::weeks(1);
+    let mut feature_cycles = vec![Vec::new(); weeks as usize];
+    let mut feature_weeks = vec![FeatureWeek::default(); weeks as usize];
+    let (step_buckets, step_features) = step_rows(&features);
+    for f in &features {
+        let cycle = f.cycle_seconds;
+        if let Some(i) = trailing(f.done_at, filter.until, week, weeks) {
+            feature_cycles[i].extend(cycle);
+            let t = &mut feature_weeks[i].time;
+            t.work += f.time.work;
+            t.blocked_on_others += f.time.blocked_on_others;
+            t.plan_approval += f.time.plan_approval;
+            t.blocked_on_you += f.time.blocked_on_you;
+            t.ready_to_merge += f.time.ready_to_merge;
+            t.delivering += f.time.delivering;
+        }
+    }
+    for (w, cycles) in feature_weeks.iter_mut().zip(feature_cycles) {
+        w.cycle_seconds = Spread::of(cycles);
+    }
+    let mut release_weeks = vec![0; weeks as usize];
+    for v in &cadence.versions {
+        if let Some(i) = trailing(v.released_at, filter.until, week, weeks) {
+            release_weeks[i] += 1;
+        }
+    }
+    let mut queue_weeks = vec![QueueWeek::default(); weeks as usize];
+    let mut reasons: Vec<(String, i64)> = Vec::new();
+    for e in &events {
+        let failed = failed_checks(e.reason.as_deref());
+        if e.kind == MergeQueueEventKind::Dequeued {
+            let words = reason_words(e.reason.as_deref());
+            match reasons.iter_mut().find(|(r, _)| *r == words) {
+                Some((_, n)) => *n += 1,
+                None => reasons.push((words, 1)),
+            }
+        }
+        let Some(i) = trailing(e.at, filter.until, week, weeks) else {
+            continue;
+        };
+        match e.kind {
+            MergeQueueEventKind::Merged => queue_weeks[i].merged += 1,
+            MergeQueueEventKind::Dequeued if failed => queue_weeks[i].failed_checks += 1,
+            MergeQueueEventKind::Dequeued => queue_weeks[i].other_dequeues += 1,
+            _ => {}
+        }
+    }
+    reasons.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     Ok(VelocityReport {
         weeks: velocity_weeks(&merges, filter.until, weeks),
+        merged: merges.len() as i64,
+        previous_merged: previous.len() as i64,
+        by_type: TYPES
+            .into_iter()
+            .chain(["other"])
+            .map(|ty| {
+                let n = merges.iter().filter(|m| title_type(&m.title) == ty).count();
+                (ty, n as i64)
+            })
+            .collect(),
+        feature_weeks,
+        step_buckets,
+        step_features,
+        previous_cycle_seconds: Spread::of(before.iter().filter_map(|f| f.cycle_seconds).collect()),
+        release_weeks,
+        queue_weeks,
+        dequeue_reasons: reasons,
         cycle_seconds: Spread::of(features.iter().filter_map(|f| f.cycle_seconds).collect()),
         steps: Spread::of(features.iter().map(|f| f.steps).collect()),
         features,
@@ -398,6 +565,48 @@ mod tests {
         assert_eq!(title_type("Revert \"feat: z\""), "revert");
         assert_eq!(title_type("Update readme"), "other");
         assert_eq!(title_type("wip: thing"), "other");
+    }
+
+    #[test]
+    fn trailing_periods_match_the_weeks() {
+        let until = time::macros::datetime!(2026-12-09 0:00 UTC);
+        let w = Duration::weeks(1);
+        // A week's start is in it, its end is not (as in `velocity_weeks`).
+        assert_eq!(trailing(until - w, until, w, 2), Some(1));
+        assert_eq!(trailing(until - Duration::seconds(1), until, w, 2), Some(1));
+        assert_eq!(
+            trailing(until - w - Duration::seconds(1), until, w, 2),
+            Some(0)
+        );
+        assert_eq!(trailing(until, until, w, 2), None);
+        assert_eq!(
+            trailing(until - w * 2 - Duration::seconds(1), until, w, 2),
+            None
+        );
+        assert_eq!(step_bucket(4), 3);
+        assert_eq!(reason_words(Some("FAILED_CHECKS")), "failed checks");
+        assert_eq!(reason_words(None), "no reason given");
+    }
+
+    #[test]
+    fn step_rows_count_features_never_claimed() {
+        let feature = |steps, cycle_seconds| FeatureReport {
+            task_id: TaskId::from(uuid::Uuid::now_v7()),
+            project_id: ProjectId::from(uuid::Uuid::now_v7()),
+            title: "f".into(),
+            done_at: time::macros::datetime!(2026-12-09 0:00 UTC),
+            cycle_seconds,
+            steps,
+            time: FeatureTime::default(),
+        };
+        // Two features with 1 step, one never claimed (no cycle time), one with 3.
+        let (spreads, counts) =
+            step_rows(&[feature(1, Some(3_600)), feature(1, None), feature(3, None)]);
+        assert_eq!(counts, [0, 2, 0, 1, 0]);
+        assert_eq!(spreads[1].samples, 1, "the unclaimed one has no cycle time");
+        assert_eq!(spreads[1].p50, Some(3_600));
+        assert_eq!(spreads[3].samples, 0);
+        assert_eq!(spreads[3].p50, None);
     }
 
     #[test]
