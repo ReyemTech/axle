@@ -591,8 +591,8 @@ Claude plan. Each named account is a config dir of its own,
 claude` or `axl codex` without `--account` whose default account is at a limit starts on
 another account instead, and says so in one line on stderr. "At a limit" means the account's
 last 5-hour or weekly reading on this machine is at 95% or more and its reset has not passed.
-The other account must have a reading with room: the normal login first, then the named ones
-by name. When none has, the default is kept. It never moves a resume (`--resume`, `-r`,
+The other account must be signed in and have a reading with room: the normal login first,
+then the named ones by name. When none has, the default is kept. It never moves a resume (`--resume`, `-r`,
 `--continue`, `-c` for Claude Code; `resume`, `fork` for Codex) or a launch with `--account`,
 and never switches a running session. The readings are left in
 `~/.axl/accounts/<harness>/.<name>.limits.json` by the statusline reader (Claude Code, `axl

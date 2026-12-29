@@ -151,6 +151,8 @@ fn auto_switch_is_off_by_default_and_only_picks_at_a_fresh_launch() {
     for name in ["work", "personal"] {
         std::fs::create_dir_all(dir.join(name)).unwrap();
     }
+    let signed_in = dir.join("personal/.claude.json");
+    std::fs::write(&signed_in, r#"{"oauthAccount":{"accountUuid":"x"}}"#).unwrap();
     let at = |d: time::Duration| {
         (time::OffsetDateTime::now_utc() + d)
             .format(&Rfc3339)
@@ -203,6 +205,13 @@ fn auto_switch_is_off_by_default_and_only_picks_at_a_fresh_launch() {
         err.contains("work") && err.contains("weekly") && err.contains("personal"),
         "{err}"
     );
+
+    // A signed-out account is never the fallback, however much room its last reading had.
+    std::fs::remove_file(&signed_in).unwrap();
+    let (a, err) = launch(&[]);
+    assert_eq!(a, "work");
+    assert!(err.is_empty(), "{err}");
+    std::fs::write(&signed_in, r#"{"oauthAccount":{"accountUuid":"x"}}"#).unwrap();
 
     // Never past an explicit choice or a resume.
     assert_eq!(launch(&["--account", "work"]).0, "work");

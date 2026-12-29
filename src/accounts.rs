@@ -118,6 +118,16 @@ impl Harness {
     }
 }
 
+/// Whether `account` (`None`: the normal login) is signed in, by [`Harness::signed_in`]. The
+/// normal Claude login keeps `.claude.json` in the home dir, not in `~/.claude`.
+pub fn signed_in(home: &Path, h: Harness, account: Option<&str>) -> bool {
+    match (account, h) {
+        (Some(name), _) => h.signed_in(&account_dir(home, h, name)),
+        (None, Harness::Claude) => h.signed_in(home),
+        (None, Harness::Codex) => h.signed_in(&h.default_dir(home)),
+    }
+}
+
 /// An account name: 1 to 32 of `a-z`, `0-9`, `-`, `_`, starting with a letter or digit, and
 /// not `default`.
 pub fn valid_name(name: &str) -> bool {
@@ -475,7 +485,9 @@ pub fn choose_launch(
         return Ok((chosen, None));
     };
     let candidates = std::iter::once(None).chain(list(home, h).into_iter().map(Some));
-    for other in candidates.filter(|c| *c != chosen) {
+    // A signed-out account cannot take the launch, so it is never a fallback.
+    let candidates = candidates.filter(|c| *c != chosen && signed_in(home, h, c.as_deref()));
+    for other in candidates {
         if matches!(limit_of(home, h, other.as_deref(), now), Ok(None)) {
             let window = if minutes == 300 { "5-hour" } else { "weekly" };
             let until = resets.map(|r| format!(" until {r}")).unwrap_or_default();
