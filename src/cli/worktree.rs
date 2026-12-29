@@ -371,17 +371,31 @@ fn copy_new(src: &Path, dest: &Path) -> std::io::Result<()> {
     to.set_permissions(from.metadata()?.permissions())
 }
 
-/// Makes the parent of `wt/rel` as real directories inside `wt`.
+/// Makes the parent of `wt/rel` as real directories inside `wt`, one component at a time.
+/// An existing component that is a symlink or not a directory is refused before anything
+/// below it is made, so nothing is ever created through a link (the base branch may track one).
 fn real_parent(wt: &Path, rel: &Path) -> Result<(), String> {
-    let Some(parent) = rel.parent().filter(|p| !p.as_os_str().is_empty()) else {
+    let Some(parent) = rel.parent() else {
         return Ok(());
     };
-    std::fs::create_dir_all(wt.join(parent)).map_err(|e| e.to_string())?;
-    if real_path_inside(wt, parent) {
-        Ok(())
-    } else {
-        Err("its directory is a symlink in the new worktree".into())
+    let mut dir = wt.to_path_buf();
+    for part in parent.components() {
+        dir.push(part);
+        let shown = dir.strip_prefix(wt).unwrap_or(&dir).display().to_string();
+        let meta = match std::fs::symlink_metadata(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir(&dir)
+                .and_then(|()| std::fs::symlink_metadata(&dir))
+                .map_err(|e| format!("{shown}: {e}"))?,
+            other => other.map_err(|e| format!("{shown}: {e}"))?,
+        };
+        // `symlink_metadata` does not follow links, so a symlink is never `is_dir`.
+        if !meta.is_dir() {
+            return Err(format!(
+                "{shown} is a symlink or not a directory in the new worktree; refusing to create through it"
+            ));
+        }
     }
+    Ok(())
 }
 
 fn fail(lines: &[String]) -> ExitCode {

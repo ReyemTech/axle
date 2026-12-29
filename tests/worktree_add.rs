@@ -234,6 +234,41 @@ fn worktree_add_refuses_symlink_escape() {
 }
 
 #[test]
+fn worktree_add_refuses_symlinked_parent_from_the_base_branch() {
+    // The base branch tracks `cache` as a symlink to a directory outside the repository;
+    // linking the nested shared dir `cache/new/pkg` must not create `new` out there.
+    let (tmp, repo) = setup();
+    let outside = tmp.0.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    write(
+        &repo.join(".axle/config.toml"),
+        "version = 1\n\n[worktree]\nshared_dirs = [\"cache/new/pkg\"]\n",
+    );
+    write(
+        &repo.join(".gitignore"),
+        ".env\n*.log\nlocal.txt\nnode_modules\n.worktrees\ncache\n",
+    );
+    git(&repo, &["add", ".axle/config.toml", ".gitignore"]);
+    git(&repo, &["commit", "-qm", "share cache"]);
+    git(&repo, &["checkout", "-q", "-b", "other"]);
+    std::os::unix::fs::symlink(&outside, repo.join("cache")).unwrap();
+    git(&repo, &["add", "-f", "cache"]);
+    git(&repo, &["commit", "-qm", "track cache link"]);
+    git(&repo, &["checkout", "-q", "main"]);
+    write(&repo.join("cache/new/pkg/index.js"), "x\n");
+    let out = axl(&repo, &["axl-1234abcd", "--base", "other"]);
+    assert_eq!(
+        std::fs::read_dir(&outside).unwrap().count(),
+        0,
+        "{}",
+        text(&out)
+    );
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("link cache/new/pkg"), "{}", text(&out));
+    assert!(text(&out).contains("refusing"), "{}", text(&out));
+}
+
+#[test]
 fn worktree_add_refuses_collision_and_never_overwrites() {
     // The destination already exists.
     let (_tmp, repo) = setup();
