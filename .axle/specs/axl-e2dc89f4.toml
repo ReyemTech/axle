@@ -22,15 +22,15 @@ run = "cargo test --test wake autonomy_pickup::autonomy_excludes_idle_coordinato
 
 [[spec]]
 name = "parent-completion-current-child-evidence"
-run = "cargo test --test mcp_tools parent_completion_accepts_current_child_spec_evidence"
+run = "cargo test --test server mcp_tools::parent_completion_accepts_current_child_spec_evidence"
 expect = "fail"
 
 [[spec]]
 name = "parent-completion-rejects-stale-evidence"
-run = "cargo test --test mcp_tools parent_completion_rejects_stale_child_evidence"
+run = "cargo test --test server mcp_tools::parent_completion_rejects_stale_child_evidence"
 expect = "fail"
 
 [[spec]]
 name = "parent-completion-atomic-recheck"
-run = "cargo test --test store_delivery parent_completion_rechecks_child_evidence_under_race"
+run = "cargo test --test store_ship store_delivery::parent_completion_rechecks_child_evidence_under_race"
 expect = "fail"
