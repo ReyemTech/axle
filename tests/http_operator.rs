@@ -687,6 +687,7 @@ async fn concurrent_identical_backlog_dispatches_share_the_atomic_acknowledgment
         )
         .await
         .unwrap();
+    app.clock.advance(Duration::seconds(10));
     let task = app
         .state
         .tasks

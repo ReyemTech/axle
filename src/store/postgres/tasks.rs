@@ -1733,7 +1733,7 @@ impl PostgresStore {
                         "INSERT INTO pending_wakes
                            (session_id,task_id,trigger,from_agent_id,at,effect_id)
                          VALUES ($1,$2,'new_task',NULL,$3,$4)
-                         ON CONFLICT DO UPDATE SET
+                         ON CONFLICT (session_id,task_id) WHERE task_id IS NOT NULL DO UPDATE SET
                            trigger=excluded.trigger,from_agent_id=NULL,at=excluded.at",
                     )
                     .bind(session.as_uuid())

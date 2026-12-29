@@ -1835,14 +1835,14 @@ impl SqliteStore {
                 } => {
                     let eligible: bool = sqlx::query_scalar(
                         "SELECT EXISTS (SELECT 1 FROM sessions s JOIN agents a
-                            ON a.scope_id=s.scope_id AND a.id=s.agent_id
-                            JOIN tasks t ON t.scope_id=s.scope_id AND t.id=?3
-                           WHERE s.scope_id=?1 AND s.id=?2 AND a.merged_into IS NULL
+                            ON a.scope_id = ?1 AND a.id=s.agent_id
+                            JOIN tasks t ON t.scope_id = ?1 AND t.id=?3
+                           WHERE s.scope_id = ?1 AND s.id=?2 AND a.merged_into IS NULL
                              AND s.last_heartbeat_at>=?4 AND s.turn_state='idle'
                              AND s.turn_state_at<=?5 AND s.wake_channel<>'none'
                              AND (s.wake_until IS NULL OR s.wake_until<=?6)
                              AND (a.project_id=t.project_id OR EXISTS (SELECT 1 FROM task_projects p
-                               WHERE p.scope_id=t.scope_id AND p.task_id=t.id AND p.project_id=a.project_id))
+                               WHERE p.scope_id = ?1 AND p.task_id=t.id AND p.project_id=a.project_id))
                              AND (t.eligible_host IS NULL OR t.eligible_host=a.host)
                              AND (t.eligible_harness IS NULL OR t.eligible_harness=a.harness))",
                     )

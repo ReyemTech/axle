@@ -566,7 +566,35 @@ pub(super) async fn dispatch_task(
         .parse::<uuid::Uuid>()
         .map_err(|_| invalid("request_id must be a UUID"))?;
     let payload = serde_json::to_string(&b.target).map_err(ApiError::internal)?;
+    let target = b.target.clone();
+    match dispatch_task_once(&state, &op, id, b, request_id, &payload).await {
+        // An overlapping identical request may have finished the dispatch while this one
+        // ran into the state it left behind: its completed ledger row is the acknowledgment.
+        Err(error) if error.status == StatusCode::CONFLICT => {
+            let completed = state
+                .store
+                .operator_task_dispatch(op.token, request_id)
+                .await
+                .map_err(ApiError::internal)?
+                .is_some_and(|p| p.completed && p.task == id && p.payload == payload);
+            if completed {
+                Ok(Json(dispatch_accepted(request_id, target)))
+            } else {
+                Err(error)
+            }
+        }
+        result => result,
+    }
+}
 
+async fn dispatch_task_once(
+    state: &AppState,
+    op: &Operator,
+    id: TaskId,
+    b: DispatchRequest,
+    request_id: uuid::Uuid,
+    payload: &str,
+) -> ApiResult<DispatchAccepted> {
     let mut retrying_pending = false;
     if let Some(previous) = state
         .store
@@ -602,7 +630,7 @@ pub(super) async fn dispatch_task(
         }
         return Err(conflict("task_not_dispatchable"));
     }
-    let targets = dispatch_targets_for(&state, &task).await?;
+    let targets = dispatch_targets_for(state, &task).await?;
     let selected_session = match &b.target {
         DispatchTarget::Agent { agent } => {
             let agent: AgentId = parse(agent, "agent")?;
@@ -629,7 +657,7 @@ pub(super) async fn dispatch_task(
         token: op.token,
         request_id,
         task: id,
-        payload: payload.clone(),
+        payload: payload.to_string(),
         completed: false,
         created_at: state.clock.now(),
     };
@@ -651,7 +679,6 @@ pub(super) async fn dispatch_task(
         if previous.completed {
             return Ok(Json(dispatch_accepted(request_id, b.target)));
         }
-        retrying_pending = true;
     }
 
     if task.status == TaskStatus::Backlog {
@@ -675,16 +702,6 @@ pub(super) async fn dispatch_task(
                     )
                     .await
                 {
-                    let completed = retrying_pending
-                        && state
-                            .store
-                            .operator_task_dispatch(op.token, request_id)
-                            .await
-                            .map_err(ApiError::internal)?
-                            .is_some_and(|previous| previous.completed);
-                    if completed {
-                        return Ok(Json(dispatch_accepted(request_id, b.target)));
-                    }
                     if let TaskError::Store(StoreError::Conflict(reason)) = &error {
                         return Err(conflict(if reason.contains("target") {
                             "target_ineligible"
@@ -702,7 +719,7 @@ pub(super) async fn dispatch_task(
                     labels: Vec::new(),
                     exact: true,
                 };
-                let result = crate::http::fleet::service(&state)
+                let result = crate::http::fleet::service(state)
                     .start_backlog_and_request_run(
                         id,
                         harness,
@@ -713,16 +730,6 @@ pub(super) async fn dispatch_task(
                     )
                     .await;
                 if let Err(error) = result {
-                    let completed = retrying_pending
-                        && state
-                            .store
-                            .operator_task_dispatch(op.token, request_id)
-                            .await
-                            .map_err(ApiError::internal)?
-                            .is_some_and(|previous| previous.completed);
-                    if completed {
-                        return Ok(Json(dispatch_accepted(request_id, b.target)));
-                    }
                     return Err(ApiError::new(StatusCode::CONFLICT, error.to_string()));
                 }
                 "fleet_queued"
@@ -776,7 +783,7 @@ pub(super) async fn dispatch_task(
                 labels: Vec::new(),
                 exact: true,
             };
-            let result = crate::http::fleet::service(&state)
+            let result = crate::http::fleet::service(state)
                 .request_operator_run_placed(
                     id,
                     harness,
