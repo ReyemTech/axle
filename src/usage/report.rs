@@ -46,6 +46,11 @@ pub struct WireRecord {
     #[serde(default)]
     pub speed: Option<String>,
     pub billing: Billing,
+    /// The task short id (`axl-xxxxxxxx`) the client read from the line's git branch or
+    /// working folder; the path and branch themselves never leave the machine. Omitted
+    /// when none, so older servers see the same record as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
 }
 
 /// A record the server did not store, and why.

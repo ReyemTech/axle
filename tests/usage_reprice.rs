@@ -48,6 +48,7 @@ fn rec(key: &str, at: OffsetDateTime) -> NewUsage {
         speed: None,
         billing: Billing::Subscription,
         occurred_at: at,
+        task: None,
     }
 }
 

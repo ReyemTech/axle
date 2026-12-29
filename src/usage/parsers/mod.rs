@@ -29,6 +29,9 @@ pub struct ParsedRecord {
     pub speed: Option<String>,
     /// From Codex's `token_count` fallback (dropped when the file has real records).
     pub fallback: bool,
+    /// The task short id (`axl-xxxxxxxx`) of the line's git branch, else of its working
+    /// folder ([`task_hint`]).
+    pub task: Option<String>,
 }
 
 impl ParsedRecord {
@@ -46,6 +49,7 @@ impl ParsedRecord {
             reasoning: self.counts.reasoning,
             speed: self.speed.clone(),
             billing,
+            task: self.task.clone(),
         }
     }
 }
@@ -61,6 +65,9 @@ pub struct ParserState {
     /// `token_count` whose total has not moved past it repeats a snapshot and counts nothing.
     #[serde(default)]
     pub codex_total: Option<RunningTotal>,
+    /// Codex: the task short id of the rollout's branch or folder ([`task_hint`]).
+    #[serde(default)]
+    pub task: Option<String>,
     /// Codex: the newest `token_count.rate_limits` this run read. Not kept in the cursor: a
     /// reading is only worth sending while it is new.
     #[serde(skip)]
@@ -92,6 +99,20 @@ impl RunningTotal {
         }
         self.counts != prev.counts && self.counts.iter().zip(prev.counts).all(|(n, p)| *n >= p)
     }
+}
+
+/// The task short id (`axl-xxxxxxxx`) in `branch`, else in the deepest folder of `cwd`
+/// that names one (`.worktrees/axl-xxxxxxxx/src`). Only this id is sent, never the path or
+/// branch (docs/security.md).
+pub fn task_hint(branch: Option<&str>, cwd: Option<&str>) -> Option<String> {
+    let short =
+        |s: &str| crate::domain::short_id_in(s).map(|h| format!("axl-{}", h.to_ascii_lowercase()));
+    branch.and_then(short).or_else(|| {
+        Path::new(cwd?)
+            .components()
+            .rev()
+            .find_map(|c| short(c.as_os_str().to_str()?))
+    })
 }
 
 /// What one log line is.

@@ -369,5 +369,6 @@ pub fn random_record(rng: &mut Lcg, key: &str) -> NewUsage {
         speed: None,
         billing,
         occurred_at: T0 + Duration::seconds(rng.below(30 * 3600) as i64),
+        task: None,
     }
 }

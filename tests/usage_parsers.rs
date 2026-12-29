@@ -540,3 +540,68 @@ fn rollout_rate_limits_extracted() {
     let saved = serde_json::to_value(&kept).unwrap();
     assert!(saved.get("rate_limits").is_none(), "{saved}");
 }
+
+/// A Claude Code assistant line with `gitBranch` and `cwd`.
+fn claude_line(key: &str, branch: &str, cwd: &str) -> String {
+    serde_json::json!({
+        "type": "assistant",
+        "timestamp": "2026-11-28T10:01:30.000Z",
+        "requestId": key,
+        "cwd": cwd,
+        "gitBranch": branch,
+        "isSidechain": true,
+        "message": {"id": "msg_x", "model": "claude-sonnet-5", "usage": {"input_tokens": 9, "output_tokens": 88}},
+    })
+    .to_string()
+}
+
+#[test]
+fn task_hint_from_branch_then_cwd() {
+    let claude = [
+        // The branch wins over a folder naming another task.
+        claude_line(
+            "r1",
+            "feat/axl-1234ABCD-usage",
+            "/home/u/repo/.worktrees/axl-99999999",
+        ),
+        // A worktree folder alone, from a subfolder of it.
+        claude_line("r2", "HEAD", "/home/u/repo/.worktrees/axl-5678ef90/src"),
+        // Neither names a task.
+        claude_line("r3", "main", "/home/u/repo"),
+    ]
+    .join("\n");
+    let p = parsers::by_id("claude-code/1").unwrap();
+    let got = parse_all(p, claude.as_bytes(), &mut ParserState::default());
+    let hints: Vec<_> = got.iter().map(|r| r.task.as_deref()).collect();
+    assert_eq!(hints, [Some("axl-1234abcd"), Some("axl-5678ef90"), None]);
+
+    let codex = [
+        r#"{"timestamp":"2026-11-28T11:00:00.101Z","type":"session_meta","payload":{"id":"s1","cwd":"/home/u/repo","git":{"branch":"fix/axl-9abcdef0-x"}}}"#,
+        r#"{"timestamp":"2026-11-28T11:00:00.205Z","type":"turn_context","payload":{"cwd":"/home/u/repo/.worktrees/axl-11111111","model":"gpt-5.3-codex"}}"#,
+        r#"{"timestamp":"2026-11-28T11:00:06.412Z","type":"token_usage_record","payload":{"response_id":"resp_1","usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}"#,
+    ]
+    .join("\n");
+    let p = parsers::by_id("codex/1").unwrap();
+    let got_codex = parse_all(p, codex.as_bytes(), &mut ParserState::default());
+    assert_eq!(got_codex.len(), 1);
+    assert_eq!(got_codex[0].task.as_deref(), Some("axl-9abcdef0"));
+
+    // Only the short id leaves the machine: no path, folder or branch text.
+    let json = serde_json::to_string(&wire(&got.into_iter().chain(got_codex).collect::<Vec<_>>()))
+        .unwrap();
+    for leak in [
+        "/home",
+        "repo",
+        "worktrees",
+        "feat/",
+        "fix/",
+        "usage\"",
+        "HEAD",
+        "main",
+    ] {
+        assert!(!json.contains(leak), "{leak} leaked: {json}");
+    }
+    assert!(json.contains(r#""task":"axl-1234abcd""#));
+    // A record without a hint sends no `task` key at all.
+    assert_eq!(json.matches("\"task\"").count(), 3);
+}

@@ -79,6 +79,10 @@ impl Parser for ClaudeCode {
                 Some(Speed::Other(_)) | None => None,
             },
             fallback: false,
+            task: super::task_hint(
+                entry.git_branch.as_ref().and_then(|b| b.as_str()),
+                entry.cwd.as_ref().and_then(|c| c.as_str()),
+            ),
         })
     }
 }
@@ -128,6 +132,11 @@ struct Entry {
     request_id: Option<String>,
     #[serde(default)]
     message: Option<Message>,
+    // Values, so an odd shape here never loses the record.
+    #[serde(default)]
+    cwd: Option<serde_json::Value>,
+    #[serde(rename = "gitBranch", default)]
+    git_branch: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]

@@ -1667,6 +1667,23 @@ pub fn short_id(id: TaskId) -> String {
     format!("axl-{}", &hex[hex.len() - 8..])
 }
 
+/// The 8 hex digits of the first task short id in `text` (a branch or folder name) at a
+/// name boundary, allowing a descriptive suffix: `fix/axl-1234abcd-check` → `1234abcd`.
+pub fn short_id_in(text: &str) -> Option<&str> {
+    text.match_indices("axl-").find_map(|(offset, _)| {
+        let before = text[..offset].chars().next_back();
+        if before.is_some_and(|c| c.is_ascii_alphanumeric()) {
+            return None;
+        }
+        let rest = text.get(offset + 4..)?;
+        let id = rest.get(..8)?;
+        let boundary = rest.get(8..).and_then(|tail| tail.chars().next());
+        (id.bytes().all(|b| b.is_ascii_hexdigit())
+            && boundary.is_none_or(|c| matches!(c, '-' | '_' | '.' | '/')))
+        .then_some(id)
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskEventKind {

@@ -499,6 +499,48 @@ async fn subagent_files_are_read() {
 }
 
 #[tokio::test]
+async fn subagent_records_carry_task_hint() {
+    let h = TempHome::new();
+    let main = json!({
+        "type": "assistant", "requestId": "main1", "timestamp": ts(0),
+        "cwd": "/home/u/repo", "gitBranch": "main",
+        "message": {"id": "msg_main1", "model": "claude-opus-5-5",
+            "usage": {"input_tokens": 3, "output_tokens": 40}},
+    })
+    .to_string()
+        + "\n";
+    h.write(&h.transcript(), &main);
+    let sub_line = json!({
+        "type": "assistant", "requestId": "sub1", "timestamp": ts(1), "isSidechain": true,
+        "cwd": "/home/u/repo/.worktrees/axl-b8e8f70b",
+        "gitBranch": "feat/axl-b8e8f70b-usage-per-task",
+        "message": {"id": "msg_sub1", "model": "claude-sonnet-5",
+            "usage": {"input_tokens": 3, "output_tokens": 40}},
+    })
+    .to_string()
+        + "\n";
+    let sub = h
+        .transcript()
+        .with_extension("")
+        .join("subagents")
+        .join("agent-a.jsonl");
+    h.write(&sub, &sub_line);
+    let (url, bodies) = fake_usage(200).await;
+    let e = env(&[]);
+    run(&h, &h.stdin(), session(&url), &e).await;
+    let body = last(&bodies);
+    let records = body["records"].as_array().unwrap();
+    assert_eq!(keys(&body), ["main1", "sub1"]);
+    assert!(records[0].get("task").is_none());
+    assert_eq!(records[1]["task"], "axl-b8e8f70b");
+    let text = body.to_string();
+    assert!(
+        !text.contains("worktrees") && !text.contains("feat/"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
 async fn off_sends_nothing() {
     let h = TempHome::new();
     h.write(&h.transcript(), &lines(&["r1"]));

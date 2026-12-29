@@ -64,6 +64,10 @@ impl App {
     /// Registers a session for `token` straight through the identity service, so it does not
     /// spend the token's rate limit.
     async fn register(&self, token: &str) -> SessionId {
+        self.resolve(token).await.session.id
+    }
+
+    async fn resolve(&self, token: &str) -> axle::service::identity::Resolved {
         let id = self
             .state
             .auth
@@ -85,8 +89,7 @@ impl App {
             },
         )
         .await
-        .unwrap();
-        session
+        .unwrap()
     }
 
     async fn send(&self, token: Option<&str>, body: Vec<u8>) -> (StatusCode, Value) {
@@ -383,4 +386,60 @@ async fn counts_against_the_rate_limit() {
         app.post(&token, body).await.0,
         StatusCode::TOO_MANY_REQUESTS
     );
+}
+
+#[tokio::test]
+async fn task_hint_resolves_or_falls_back() {
+    use axle::service::tasks::{Caller, NewTask};
+    let app = app().await;
+    let token = app.token().await;
+    let r = app.resolve(&token).await;
+    let task = app
+        .state
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: r.project.as_ref().unwrap().id,
+                title: "hinted".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    let at = app.at(Duration::ZERO);
+    let with = |key: &str, hint: Option<&str>| {
+        let mut v = record(key, &at);
+        if let Some(h) = hint {
+            v["task"] = json!(h);
+        }
+        v
+    };
+    let short = axle::domain::short_id(task.id);
+    let body = report(
+        r.session.id,
+        vec![
+            with(
+                "valid",
+                Some(&short.to_ascii_uppercase().replace("AXL-", "axl-")),
+            ),
+            with("unknown", Some("axl-00000000")),
+            with("malformed", Some("../etc/passwd")),
+            with("none", None),
+        ],
+    );
+    let (status, out) = app.post(&token, body).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(out, json!({"accepted": 4, "duplicate": 0, "rejected": []}));
+    assert_eq!(
+        app.stored("valid").await.unwrap().allocations,
+        vec![(Some(task.id), 1)]
+    );
+    for key in ["unknown", "malformed", "none"] {
+        assert_eq!(
+            app.stored(key).await.unwrap().allocations,
+            vec![(None, 1)],
+            "{key}"
+        );
+    }
 }

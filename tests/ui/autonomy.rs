@@ -92,6 +92,7 @@ async fn usage(app: &App, a: &Resolved, billing: Billing, cost: i64) {
         speed: None,
         billing,
         occurred_at: app.clock.now(),
+        task: None,
     }];
     app.state
         .store

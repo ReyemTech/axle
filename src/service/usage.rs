@@ -103,9 +103,13 @@ impl UsageService {
         let now = self.clock.now();
         let mut outcome = IngestOutcome::default();
         let mut records = Vec::with_capacity(report.records.len());
+        let mut hints = std::collections::HashMap::new();
         for value in &report.records {
             match validate(value, now) {
-                Ok(rec) => records.push(rec),
+                Ok((mut rec, hint)) => {
+                    rec.task = self.resolve_hint(r, hint, &mut hints).await?;
+                    records.push(rec);
+                }
                 Err(rejected) => outcome.rejected.push(rejected),
             }
         }
@@ -135,6 +139,25 @@ impl UsageService {
             outcome.duplicate = written.duplicate;
         }
         Ok(outcome)
+    }
+
+    /// The task a record's short-id hint names: one task of the agent's project, else
+    /// `None` (an unknown, ambiguous or malformed hint is ignored, never rejected).
+    async fn resolve_hint(
+        &self,
+        r: &Resolved,
+        hint: Option<String>,
+        seen: &mut std::collections::HashMap<String, Option<crate::domain::TaskId>>,
+    ) -> StoreResult<Option<crate::domain::TaskId>> {
+        let (Some(hint), Some(project)) = (hint, r.agent.project_id) else {
+            return Ok(None);
+        };
+        if let Some(task) = seen.get(&hint) {
+            return Ok(*task);
+        }
+        let task = self.store.task_by_short_id(project, &hint).await?;
+        seen.insert(hint, task);
+        Ok(task)
     }
 
     /// Stores a harness rate-limit reading for the session `r`: on its own host and
@@ -297,7 +320,11 @@ fn parser_ok(p: &str) -> bool {
         && version.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn validate(value: &serde_json::Value, now: OffsetDateTime) -> Result<NewUsage, Rejected> {
+/// A record, and its task hint when that is a well-formed `axl-xxxxxxxx` (lowercased).
+fn validate(
+    value: &serde_json::Value,
+    now: OffsetDateTime,
+) -> Result<(NewUsage, Option<String>), Rejected> {
     let reject = |key: &str, reason: &str| Rejected {
         key: key.to_string(),
         reason: reason.to_string(),
@@ -347,7 +374,12 @@ fn validate(value: &serde_json::Value, now: OffsetDateTime) -> Result<NewUsage, 
     {
         return Err(reject(key, "speed over 16 bytes or not a-z"));
     }
-    Ok(NewUsage {
+    let hint = w.task.as_deref().and_then(|t| {
+        let hex = t.strip_prefix("axl-")?;
+        (hex.len() == 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| format!("axl-{}", hex.to_ascii_lowercase()))
+    });
+    let rec = NewUsage {
         key: w.key,
         model: w.model,
         counts: UsageCounts {
@@ -361,5 +393,7 @@ fn validate(value: &serde_json::Value, now: OffsetDateTime) -> Result<NewUsage, 
         speed: w.speed,
         billing: w.billing,
         occurred_at: at,
-    })
+        task: None,
+    };
+    Ok((rec, hint))
 }

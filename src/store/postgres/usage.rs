@@ -269,7 +269,11 @@ impl PostgresStore {
             let stored: UsageId = row.try_get::<Uuid, _>("id")?.into();
             if stored == id {
                 written.inserted += 1;
-                let tasks = held_tasks(&mut tx, batch.session, r.occurred_at).await?;
+                // The record's own task hint, else the tasks the session held then.
+                let tasks = match r.task {
+                    Some(t) => vec![t.as_uuid()],
+                    None => held_tasks(&mut tx, batch.session, r.occurred_at).await?,
+                };
                 let parts = tasks.len().max(1) as i64;
                 let tasks: Vec<Option<Uuid>> = if tasks.is_empty() {
                     vec![None]
