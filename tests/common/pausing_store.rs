@@ -2372,10 +2372,13 @@ impl Store for PausingStore {
         &self,
         project: ProjectId,
         host: &str,
-        path: &str,
+        path: Option<&str>,
+        branch: Option<&str>,
     ) -> StoreResult<Vec<TaskId>> {
         self.before("tasks_at_workspace").await;
-        self.inner.tasks_at_workspace(project, host, path).await
+        self.inner
+            .tasks_at_workspace(project, host, path, branch)
+            .await
     }
 
     async fn record_push(&self, w: &PushWrite<'_>) -> StoreResult<Vec<TaskId>> {

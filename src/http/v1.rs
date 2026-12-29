@@ -774,7 +774,7 @@ async fn reservations_check(
 
 /// `GET /v1/worktree/evidence?project_key=&folder=&host=&short_id=…&branch=…&path=…`: for
 /// `axl worktree cleanup`, the repository's project tasks the listed short ids name, whose
-/// PR head is a listed branch, or whose workspace is a listed path on `host`, each with its status, lease, last change, workspace
+/// PR head is a listed branch, or whose workspace on `host` is a listed path or branch, each with its status, lease, last change, workspace
 /// and PRs. Read-only. A session (`X-Axl-Session`) must be this token's and in that project;
 /// without one, the enrolled machine must have a session in it.
 async fn worktree_evidence(
@@ -852,11 +852,17 @@ async fn worktree_evidence(
             ids.push(id);
         }
     }
-    for path in &paths {
+    // A task recording a listed branch at another path on this host is found too, so
+    // cleanup sees it as a second claim on the branch.
+    let at = paths
+        .iter()
+        .map(|p| (Some(p.as_str()), None))
+        .chain(branches.iter().map(|b| (None, Some(b.as_str()))));
+    for (path, branch) in at {
         ids.extend(
             state
                 .store
-                .tasks_at_workspace(project.id, &host, path)
+                .tasks_at_workspace(project.id, &host, path, branch)
                 .await
                 .map_err(ApiError::internal)?,
         );

@@ -178,19 +178,22 @@ impl SqliteStore {
         &self,
         project: ProjectId,
         host: &str,
-        path: &str,
+        path: Option<&str>,
+        branch: Option<&str>,
     ) -> StoreResult<Vec<TaskId>> {
         let in_scope = self.db.scope();
         let rows: Vec<String> = sqlx::query_scalar(
             "SELECT w.task_id FROM task_workspaces w
                JOIN tasks t ON t.scope_id = ?1 AND t.id = w.task_id
-              WHERE w.scope_id = ?1 AND t.project_id = ?2 AND w.host = ?3 AND w.path = ?4
+              WHERE w.scope_id = ?1 AND t.project_id = ?2 AND w.host = ?3
+                AND (w.path = ?4 OR w.branch = ?5)
               ORDER BY w.task_id",
         )
         .bind(in_scope)
         .bind(project.to_string())
         .bind(host)
         .bind(path)
+        .bind(branch)
         .fetch_all(&mut *self.db.read().await?)
         .await?;
         rows.iter().map(|id| uuid_of(id)).collect()

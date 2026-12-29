@@ -173,17 +173,20 @@ impl PostgresStore {
         &self,
         project: ProjectId,
         host: &str,
-        path: &str,
+        path: Option<&str>,
+        branch: Option<&str>,
     ) -> StoreResult<Vec<TaskId>> {
         let rows: Vec<Uuid> = sqlx::query_scalar(
             "SELECT w.task_id FROM task_workspaces w
                JOIN tasks t ON t.scope_id = w.scope_id AND t.id = w.task_id
-              WHERE t.project_id = $1 AND w.host = $2 AND w.path = $3
+              WHERE t.project_id = $1 AND w.host = $2
+                AND (w.path = $3 OR w.branch = $4)
               ORDER BY w.task_id",
         )
         .bind(project.as_uuid())
         .bind(host)
         .bind(path)
+        .bind(branch)
         .fetch_all(&mut *self.db.read().await?)
         .await?;
         Ok(rows.into_iter().map(Into::into).collect())

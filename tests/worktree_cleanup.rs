@@ -148,9 +148,9 @@ async fn setup(clock: Arc<dyn Clock>) -> Fx {
     );
     write(
         &repo.join(".gitignore"),
-        ".env\n*.log\nnode_modules\n.worktrees\n",
+        ".env\n*.log\nnode_modules\n.worktrees\nsecrets/\n",
     );
-    write(&repo.join(".worktreeinclude"), ".env\n");
+    write(&repo.join(".worktreeinclude"), ".env\nsecrets/key\n");
     write(
         &repo.join(".axle/config.toml"),
         "version = 1\n[worktree]\nshared_dirs = [\"node_modules\"]\n",
@@ -159,6 +159,8 @@ async fn setup(clock: Arc<dyn Clock>) -> Fx {
     git(&fx, &repo, &["add", "-A"]);
     git(&fx, &repo, &["commit", "-qm", "one"]);
     write(&repo.join(".env"), "SECRET=1\n");
+    // A copy inside a wholly ignored directory: git status reports only `secrets/`.
+    write(&repo.join("secrets/key"), "k\n");
     write(&repo.join("node_modules/pkg/index.js"), "x\n");
     fx
 }
@@ -326,6 +328,7 @@ async fn worktree_cleanup_preview_explains_every_decision_and_changes_nothing() 
         ("untracked", "notes.txt", "mine\n"),
         ("ignored", "debug.log", "local\n"),
         ("edited copy", ".env", "SECRET=changed\n"),
+        ("extra in ignored dir", "secrets/extra", "mine\n"),
     ] {
         let id = task(&fx, name).await;
         let wt = managed(&fx, id);
@@ -334,6 +337,19 @@ async fn worktree_cleanup_preview_explains_every_decision_and_changes_nothing() 
         write(&wt.join(file), body);
         dirty.push((wt, file));
     }
+    // Done, but another task records its branch at another path on this host (no PR).
+    let shared = task(&fx, "shared branch").await;
+    let shared_wt = managed(&fx, shared);
+    workspace(&fx, shared, &shared_wt, &short_id(shared)).await;
+    done(&fx, shared).await;
+    let rival = task(&fx, "rival").await;
+    workspace(
+        &fx,
+        rival,
+        Path::new("/elsewhere/checkout"),
+        &short_id(shared),
+    )
+    .await;
     // Held with a live lease.
     let active = task(&fx, "active").await;
     let active_wt = managed(&fx, active);
@@ -392,11 +408,17 @@ async fn worktree_cleanup_preview_explains_every_decision_and_changes_nothing() 
         "untracked file notes.txt",
         "local-only ignored file debug.log",
         "local-only ignored file .env",
+        "local-only ignored file secrets/extra",
     ];
     for ((wt, _), why) in dirty.iter().zip(reasons) {
         let l = line(&o, wt);
         assert!(l.starts_with("keep") && l.contains(why), "{why}: {l}");
     }
+    let l = line(&o, &shared_wt);
+    assert!(
+        l.starts_with("keep") && l.contains(&format!("ambiguous: task {}", short_id(rival))),
+        "{l}"
+    );
     let l = line(&o, &active_wt);
     assert!(l.starts_with("keep") && l.contains("live lease"), "{l}");
     let l = line(&o, &moved_wt);
@@ -426,6 +448,10 @@ async fn worktree_cleanup_preview_explains_every_decision_and_changes_nothing() 
         assert!(wt.join(file).exists());
     }
     assert!(clean_wt.join(".env").exists());
+    assert_eq!(
+        std::fs::read_to_string(clean_wt.join("secrets/key")).unwrap(),
+        "k\n"
+    );
 
     // With the server unreachable, everything is kept for want of evidence.
     common::bridge_config(&fx.home(), "http://127.0.0.1:9");

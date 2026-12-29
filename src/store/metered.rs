@@ -3002,11 +3002,12 @@ impl Store for MeteredStore {
         &self,
         project: ProjectId,
         host: &str,
-        path: &str,
+        path: Option<&str>,
+        branch: Option<&str>,
     ) -> StoreResult<Vec<TaskId>> {
         self.timed(
             "tasks_at_workspace",
-            self.inner.tasks_at_workspace(project, host, path),
+            self.inner.tasks_at_workspace(project, host, path, branch),
         )
         .await
     }

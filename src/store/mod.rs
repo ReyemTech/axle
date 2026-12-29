@@ -1861,12 +1861,14 @@ pub trait Store: Send + Sync {
     async fn record_workspace(&self, w: &WorkspaceWrite<'_>) -> StoreResult<Vec<Task>>;
     /// The task's recorded workspace, if any.
     async fn task_workspace(&self, task: TaskId) -> StoreResult<Option<Workspace>>;
-    /// The project's tasks whose recorded workspace is exactly `path` on `host`, by id.
+    /// The project's tasks whose recorded workspace on `host` is exactly `path` or on exactly
+    /// `branch` (either may be `None`), by id.
     async fn tasks_at_workspace(
         &self,
         project: ProjectId,
         host: &str,
-        path: &str,
+        path: Option<&str>,
+        branch: Option<&str>,
     ) -> StoreResult<Vec<TaskId>>;
     /// Records a push (`PushWrite`) on every task `w.session` holds (`planning`, `claimed`,
     /// `blocked`, `review` or `delivering`) whose workspace is `w.path` on `w.branch`, or

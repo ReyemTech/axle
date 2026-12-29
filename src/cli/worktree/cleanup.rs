@@ -117,6 +117,31 @@ fn local_changes(wt: &Path, meta: Option<&Metadata>) -> Option<String> {
             "??" if linked(bare) => {}
             "??" => return Some(format!("untracked file {path}")),
             "!!" if linked(bare) || copied_unchanged(path) => {}
+            // A wholly ignored directory holding copies: judge its files one by one (only
+            // then, so a large ignored tree like `target/` is not listed file by file).
+            "!!" if path.ends_with('/')
+                && meta.is_some_and(|m| m.copied.iter().any(|c| c.starts_with(path))) =>
+            {
+                let files = match git_z(
+                    wt,
+                    &[
+                        "ls-files",
+                        "-z",
+                        "--others",
+                        "--ignored",
+                        "--exclude-standard",
+                        "--",
+                        path,
+                    ],
+                    &[],
+                ) {
+                    Ok(f) => f,
+                    Err(e) => return Some(format!("cannot list {path} ({e})")),
+                };
+                if let Some(f) = files.iter().find(|f| !linked(f) && !copied_unchanged(f)) {
+                    return Some(format!("local-only ignored file {f}"));
+                }
+            }
             "!!" => return Some(format!("local-only ignored file {path}")),
             _ => return Some(format!("uncommitted changes ({path})")),
         }

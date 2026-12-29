@@ -297,16 +297,20 @@ store_matrix!(only_the_creator_or_holder_sets_a_workspace, |store: Arc<
 });
 
 store_matrix!(
-    tasks_at_workspace_finds_the_projects_tasks_at_one_path,
+    tasks_at_workspace_finds_the_projects_tasks_at_one_path_or_branch,
     |store: Arc<dyn Store>| async move {
         let env = Env::new(store);
         let mac = env.session("mac").await;
         let a = env.claimed(&mac, false).await;
         let b = env.claimed(&mac, false).await;
         let c = env.claimed(&mac, false).await;
-        for (t, path) in [(&a, "/w/one"), (&b, "/w/one"), (&c, "/w/two")] {
+        for (t, path, branch) in [
+            (&a, "/w/one", "b"),
+            (&b, "/w/one", "b"),
+            (&c, "/w/two", "c"),
+        ] {
             env.svc
-                .set_workspace(&mac, t.id, &ws(path, Some("b")))
+                .set_workspace(&mac, t.id, &ws(path, Some(branch)))
                 .await
                 .unwrap();
         }
@@ -321,7 +325,7 @@ store_matrix!(
         want.sort();
         assert_eq!(
             env.store
-                .tasks_at_workspace(project, "mac", "/w/one")
+                .tasks_at_workspace(project, "mac", Some("/w/one"), None)
                 .await
                 .unwrap(),
             want,
@@ -329,14 +333,37 @@ store_matrix!(
         );
         assert!(
             env.store
-                .tasks_at_workspace(project, "linux", "/w/one")
+                .tasks_at_workspace(project, "linux", Some("/w/one"), Some("b"))
                 .await
                 .unwrap()
                 .is_empty()
         );
         assert!(
             env.store
-                .tasks_at_workspace(project, "mac", "/w/on")
+                .tasks_at_workspace(project, "mac", Some("/w/on"), None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // By branch, at any path; the other project's task on the same branch is left out.
+        assert_eq!(
+            env.store
+                .tasks_at_workspace(project, "mac", None, Some("b"))
+                .await
+                .unwrap(),
+            want
+        );
+        assert_eq!(
+            env.store
+                .tasks_at_workspace(project, "mac", Some("/w/one"), Some("c"))
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+        assert!(
+            env.store
+                .tasks_at_workspace(project, "mac", None, None)
                 .await
                 .unwrap()
                 .is_empty()

@@ -1945,9 +1945,10 @@ impl Store for PostgresStore {
         &self,
         project: ProjectId,
         host: &str,
-        path: &str,
+        path: Option<&str>,
+        branch: Option<&str>,
     ) -> StoreResult<Vec<TaskId>> {
-        PostgresStore::tasks_at_workspace(self, project, host, path).await
+        PostgresStore::tasks_at_workspace(self, project, host, path, branch).await
     }
 
     async fn record_push(&self, w: &PushWrite<'_>) -> StoreResult<Vec<TaskId>> {

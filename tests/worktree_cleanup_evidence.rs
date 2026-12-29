@@ -216,3 +216,50 @@ async fn worktree_cleanup_evidence_is_scoped_to_the_asking_project() {
         json!({"project": null, "repository": null, "tasks": []})
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worktree_cleanup_evidence_returns_a_workspace_only_claim_on_a_listed_branch() {
+    let (state, server, _db) = live().await;
+    let mine = state.auth.create("mine").await.unwrap().1;
+    let s_app = register(&server, &mine, APP).await;
+    let p = state.store.get_project_by_key(APP).await.unwrap().unwrap();
+    let me = IdentityService::load(&*state.store, s_app)
+        .await
+        .unwrap()
+        .unwrap();
+    // A task recording branch `solo` at another path on this host, with no PR.
+    let t = state
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: p.id,
+                title: "elsewhere".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    state.tasks.claim(&me, t.id).await.unwrap();
+    let ws = WorkspaceInput::new("/w/other", Some("solo")).unwrap();
+    state.tasks.set_workspace(&me, t.id, &ws).await.unwrap();
+
+    let q = [
+        ("host", "mac"),
+        ("project_key", APP),
+        ("path", "/w/mine"),
+        ("branch", "solo"),
+    ];
+    let (status, body) = evidence(&server, &mine, &q, None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["tasks"].as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(body["tasks"][0]["short_id"], axle::domain::short_id(t.id));
+    assert_eq!(
+        body["tasks"][0]["workspace"],
+        json!({"host": "mac", "path": "/w/other", "branch": "solo"})
+    );
+    // On another host the same branch is another machine's checkout: not returned.
+    let q = [("host", "linux"), ("project_key", APP), ("branch", "solo")];
+    let (_, body) = evidence(&server, &mine, &q, None).await;
+    assert_eq!(body["tasks"], json!([]), "{body}");
+}

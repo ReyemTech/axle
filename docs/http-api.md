@@ -1133,7 +1133,7 @@ machine's worktrees, and nothing more. A plain read.
 | `host` | The machine name, as the bridge sends it. |
 | `project_key`, `folder` | The repository's project, resolved as for [`/v1/reservations/check`](#post-v1reservationscheck). Unknown: `{"project": null, "repository": null, "tasks": []}`. |
 | `short_id` | Repeatable, at most 200: tasks of the project by short id. |
-| `branch` | Repeatable, at most 200: tasks of the project with a PR whose head is this branch in the project's repository. |
+| `branch` | Repeatable, at most 200: tasks of the project with a PR whose head is this branch in the project's repository, or whose recorded workspace on `host` is on this branch (at any path). |
 | `path` | Repeatable, at most 200: tasks of the project whose recorded workspace is this exact path on `host`. |
 
 With an `X-Axl-Session` header the session must be this token's and in the project; without
