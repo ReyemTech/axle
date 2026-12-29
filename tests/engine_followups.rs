@@ -1647,6 +1647,91 @@ store_matrix!(
 );
 
 store_matrix!(
+    ci_and_conflict_followups_reserve_one_shared_round_slot,
+    |store| async move {
+        use axle::service::delivery::followup::FollowupKind;
+
+        let f = fx(store).await;
+        f.project(&failing(HEAD)).await;
+        let key = snap(HEAD).key();
+        let pr = f.store.task_pr(f.task).await.unwrap().unwrap();
+        let marks = f.store.engine_marks(&key).await.unwrap();
+        let ci = f
+            .delivery
+            .claim_round(&key, &marks, FollowupKind::Ci, &pr, serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(ci.is_some());
+
+        // A concurrent projector with the same stale snapshot tries the other kind. Its
+        // unique reservation for the same slot loses, so a shared cap cannot be exceeded.
+        let conflict = f
+            .delivery
+            .claim_round(
+                &key,
+                &marks,
+                FollowupKind::Conflict,
+                &pr,
+                serde_json::json!({}),
+            )
+            .await
+            .unwrap();
+        assert!(conflict.is_none());
+        let reservations = f
+            .store
+            .engine_marks(&key)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.rule == "pr_followup:ci_conflict_budget")
+            .count();
+        assert_eq!(reservations, 1);
+    }
+);
+
+store_matrix!(
+    ended_pr_settles_round_even_when_takeover_pause_is_active,
+    |store| async move {
+        let f = fx(store).await;
+        f.project(&snap(HEAD)).await;
+        f.push(HEAD, false).await;
+        f.turn(TurnState::Busy).await;
+        f.advance(Duration::minutes(10)).await;
+        f.project(&failing(HEAD)).await;
+        let followup = f.followups().await.remove(0);
+
+        let repo = ForgeRepo {
+            forge: ForgeKind::Github,
+            host: "github.com".into(),
+            path: "acme/web".into(),
+        };
+        let push = axle::delivery::engine::webhook::PushFact {
+            branch: "feat/x".into(),
+            after: HEAD2.into(),
+            sender_login: Some("octocat".into()),
+            sender_kind: Some("User".into()),
+        };
+        axle::service::delivery::followup::pause_after_external_user_push(
+            &*f.store,
+            &repo,
+            &push,
+            f.clock.now(),
+        )
+        .await
+        .unwrap();
+
+        let mut ended = failing(HEAD2);
+        ended.change.state = CrState::Closed;
+        f.project(&ended).await;
+        f.delivery.sweep_ended_followups(&f.tasks).await.unwrap();
+        assert_eq!(
+            f.store.get_task(followup.id).await.unwrap().unwrap().status,
+            TaskStatus::Cancelled
+        );
+    }
+);
+
+store_matrix!(
     github_bot_push_does_not_pause_followups,
     |store| async move {
         let f = fx(store).await;

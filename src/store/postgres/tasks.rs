@@ -9,6 +9,7 @@ use crate::domain::{
     Actor, AgentId, DependUntil, Eligibility, Message, ProjectId, SessionId, Task, TaskEvent,
     TaskEventKind, TaskId, TaskStatus, TokenId,
 };
+use crate::settings::{Effective, FileLayer, FileLayers, StoredSetting};
 use crate::store::requirements_editable;
 use crate::store::{
     AddProjectsRequest, Blocker, CapabilityProfile, ClaimAttempt, ClaimRequest, Claimable,
@@ -38,6 +39,59 @@ type PreviousTaskEdit = (
     Option<String>,
     Option<i64>,
 );
+
+async fn nesting_setting_in(
+    tx: &mut PgConnection,
+    scope: &str,
+) -> StoreResult<Option<StoredSetting>> {
+    let row: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT value FROM settings WHERE scope = $1 AND key = 'work.task_nesting_limit'",
+    )
+    .bind(scope)
+    .fetch_optional(&mut *tx)
+    .await?;
+    Ok(row.map(|value| StoredSetting {
+        key: "work.task_nesting_limit".into(),
+        value,
+        updated_at: OffsetDateTime::UNIX_EPOCH,
+        updated_by: "system".into(),
+    }))
+}
+
+async fn nesting_layer_in(
+    tx: &mut PgConnection,
+    project: Option<uuid::Uuid>,
+    path: &'static str,
+) -> StoreResult<Option<FileLayer>> {
+    let row: Option<(String, Option<serde_json::Value>)> = sqlx::query_as(
+        "SELECT commit_sha, parsed_json FROM config_snapshots
+          WHERE scope_id = axl_current_scope() AND project_id IS NOT DISTINCT FROM $1
+            AND path = $2 AND state = 'applied'
+          ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(project)
+    .bind(path)
+    .fetch_optional(&mut *tx)
+    .await?;
+    Ok(row.map(|(commit, parsed)| FileLayer::from_parsed(commit, parsed.as_ref())))
+}
+
+async fn nesting_limit_in(tx: &mut PgConnection, project_id: ProjectId) -> StoreResult<u32> {
+    let user = nesting_setting_in(tx, "user")
+        .await?
+        .into_iter()
+        .collect::<Vec<_>>();
+    let project = nesting_setting_in(tx, &project_id.to_string())
+        .await?
+        .into_iter()
+        .collect::<Vec<_>>();
+    let workspace = nesting_layer_in(tx, None, "axle.toml").await?;
+    let repo = nesting_layer_in(tx, Some(project_id.as_uuid()), ".axle/config.toml").await?;
+    Ok(
+        Effective::resolve_layers(&user, Some(&project), &FileLayers { workspace, repo })
+            .task_nesting_limit(),
+    )
+}
 
 pub(super) async fn enqueue_source_lifecycle_in(
     tx: &mut PgConnection,
@@ -611,16 +665,7 @@ impl PostgresStore {
             // release, force-release or cancel that would end the covering rule.
             task_lock(&mut tx).await?;
             if matches!(task.created_by, Actor::Agent(_, _)) {
-                let configured: Option<String> = sqlx::query_scalar(
-                    "SELECT value #>> '{}' FROM settings WHERE scope = $1 AND key = 'work.task_nesting_limit'",
-                )
-                .bind(task.project_id.to_string())
-                .fetch_optional(&mut *tx)
-                .await?;
-                let limit = configured
-                    .as_deref()
-                    .and_then(|v| serde_json::from_str::<u32>(v).ok())
-                    .unwrap_or(4);
+                let limit = nesting_limit_in(&mut tx, task.project_id).await?;
                 let depth: i64 = sqlx::query_scalar(
                     "WITH RECURSIVE up(id, parent_id, depth) AS (
                          SELECT id, parent_id, 0 FROM tasks WHERE id = $1
@@ -800,16 +845,7 @@ impl PostgresStore {
             return Ok(None);
         };
         if matches!(req.child.created_by, Actor::Agent(_, _)) {
-            let configured: Option<String> = sqlx::query_scalar(
-                "SELECT value #>> '{}' FROM settings WHERE scope = $1 AND key = 'work.task_nesting_limit'",
-            )
-            .bind(req.child.project_id.to_string())
-            .fetch_optional(&mut *tx)
-            .await?;
-            let limit = configured
-                .as_deref()
-                .and_then(|v| serde_json::from_str::<u32>(v).ok())
-                .unwrap_or(4);
+            let limit = nesting_limit_in(&mut tx, req.child.project_id).await?;
             let depth: i64 = sqlx::query_scalar(
                 "WITH RECURSIVE up(id, parent_id, depth) AS (
                      SELECT id, parent_id, 0 FROM tasks WHERE id = $1

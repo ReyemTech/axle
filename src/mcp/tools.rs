@@ -2946,13 +2946,12 @@ impl AxleMcp {
 
         let mut base = None;
         let mut source = "default";
-        if let Some(parent) = task.parent_id {
-            if let Ok(prs) = self.state.store.task_prs(&[parent]).await
-                && let Some(pr) = prs.iter().find(|pr| pr.head_ref.is_some())
-            {
-                base = pr.head_ref.clone();
-                source = "stacked_pr";
-            }
+        if let Some(parent) = task.parent_id
+            && let Ok(prs) = self.state.store.task_prs(&[parent]).await
+            && let Some(pr) = prs.iter().find(|pr| pr.head_ref.is_some())
+        {
+            base = pr.head_ref.clone();
+            source = "stacked_pr";
         }
         if base.is_none()
             && let Ok(prs) = self.state.store.task_prs(&[task.id]).await

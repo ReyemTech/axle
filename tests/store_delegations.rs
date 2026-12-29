@@ -223,6 +223,29 @@ store_matrix!(
         axle::service::settings::set(
             &*env.store,
             env.clock.now(),
+            axle::settings::SettingScope::User,
+            "work.task_nesting_limit",
+            &serde_json::json!(5),
+        )
+        .await
+        .unwrap();
+        env.svc
+            .create(
+                Caller::Agent(&by),
+                NewTask {
+                    project_id: project,
+                    parent_id: Some(parent.id),
+                    title: "depth 5 after owner default".into(),
+                    requires_plan: Some(false),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        axle::service::settings::set(
+            &*env.store,
+            env.clock.now(),
             axle::settings::SettingScope::Project(project),
             "work.task_nesting_limit",
             &serde_json::json!(5),
@@ -236,6 +259,67 @@ store_matrix!(
                     project_id: project,
                     parent_id: Some(parent.id),
                     title: "depth 5 after owner setting".into(),
+                    requires_plan: Some(false),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+);
+
+store_matrix!(
+    store_delegations_agent_task_nesting_uses_applied_repo_config,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let by = env.session("nesting-config-agent").await;
+        let project = project_of(&by);
+        let mut parent = env.claimed(&by).await;
+        for depth in 1..=4 {
+            let child = env
+                .svc
+                .create(
+                    Caller::Agent(&by),
+                    NewTask {
+                        project_id: project,
+                        parent_id: Some(parent.id),
+                        title: format!("depth {depth}"),
+                        requires_plan: Some(false),
+                        ..NewTask::default()
+                    },
+                )
+                .await
+                .unwrap();
+            parent = match env.svc.claim(&by, child.id).await.unwrap() {
+                ClaimOutcome::Claimed(task) => task,
+                other => panic!("expected claimed child, got {other:?}"),
+            };
+        }
+        env.store
+            .put_config_snapshot(&axle::store::ConfigSnapshotWrite {
+                id: uuid::Uuid::new_v4(),
+                project_id: Some(project.as_uuid()),
+                source_id: None,
+                commit_sha: "config-head".into(),
+                path: ".axle/config.toml".into(),
+                blob_sha: None,
+                parsed_json: Some(serde_json::json!({
+                    "settings": { "work.task_nesting_limit": 5 }
+                })),
+                errors: serde_json::json!([]),
+                state: "applied".into(),
+                created_at: env.clock.now(),
+            })
+            .await
+            .unwrap();
+
+        env.svc
+            .create(
+                Caller::Agent(&by),
+                NewTask {
+                    project_id: project,
+                    parent_id: Some(parent.id),
+                    title: "depth 5 from repo config".into(),
                     requires_plan: Some(false),
                     ..NewTask::default()
                 },

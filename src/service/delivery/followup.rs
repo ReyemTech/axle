@@ -63,6 +63,7 @@ const CREATE: &str = ":create";
 const CREATE_STALE: Duration = Duration::minutes(5);
 /// A PR can receive at most this many automated CI/conflict fixes before owner review.
 const MAX_CI_CONFLICT_ROUNDS: usize = 3;
+const CI_CONFLICT_BUDGET_RULE: &str = "pr_followup:ci_conflict_budget";
 /// Review-only follow-up automation stops after this many rounds per PR.
 const MAX_REVIEW_ROUNDS: usize = 10;
 /// Old PRs are returned to their owner instead of receiving new automated work.
@@ -208,7 +209,7 @@ pub async fn pause_after_external_user_push(
         return Ok(0);
     };
     let snapshots = store
-        .repo_pr_snapshots(&repo.forge.as_str(), &repo.host, &repo.path)
+        .repo_pr_snapshots(repo.forge.as_str(), &repo.host, &repo.path)
         .await?;
     let mut paused = 0;
     for snapshot in snapshots.into_iter().filter(|s| {
@@ -747,14 +748,16 @@ impl DeliveryService {
         {
             return Ok(());
         }
-        if let Some(takeover) = marks.iter().find(|m| {
-            m.rule == TAKEOVER_RULE
-                && m.detail["active"].as_bool() == Some(true)
-                && !(task.status != TaskStatus::Blocked
-                    && m.detail["paused_version"]
-                        .as_i64()
-                        .is_some_and(|v| task.version > v))
-        }) {
+        if snap.change.state == CrState::Open
+            && let Some(takeover) = marks.iter().find(|m| {
+                m.rule == TAKEOVER_RULE
+                    && m.detail["active"].as_bool() == Some(true)
+                    && !(task.status != TaskStatus::Blocked
+                        && m.detail["paused_version"]
+                            .as_i64()
+                            .is_some_and(|v| task.version > v))
+            })
+        {
             let sender = takeover.detail["sender"]
                 .as_str()
                 .unwrap_or("external user");
@@ -1426,6 +1429,40 @@ impl DeliveryService {
         mut extra: serde_json::Value,
     ) -> Result<Option<EngineMark>, DeliveryError> {
         let rule = kind.rule();
+        if matches!(kind, FollowupKind::Ci | FollowupKind::Conflict) {
+            // A per-kind round mark alone cannot reserve the shared CI/conflict budget: two
+            // projectors can observe the same prior marks and open different kinds at once.
+            // One unique budget slot per PR serializes that decision across store clients.
+            let claimed = marks
+                .iter()
+                .filter(|m| m.rule == CI_CONFLICT_BUDGET_RULE)
+                .count();
+            let opened = marks
+                .iter()
+                .filter(|m| {
+                    (m.rule == FollowupKind::Ci.rule() || m.rule == FollowupKind::Conflict.rule())
+                        && is_round(m)
+                })
+                .count();
+            let slot = claimed.max(opened) + 1;
+            if slot > MAX_CI_CONFLICT_ROUNDS {
+                return Ok(None);
+            }
+            let reservation_head = format!("ci_conflict:reservation:{slot}");
+            let reserved = self
+                .store
+                .put_engine_mark(&EngineMarkWrite {
+                    key,
+                    head_sha: &reservation_head,
+                    rule: CI_CONFLICT_BUDGET_RULE,
+                    detail: &json!({ "kind": rule, "head": pr.head_sha }),
+                    now: self.clock.now(),
+                })
+                .await?;
+            if !reserved {
+                return Ok(None);
+            }
+        }
         let n = marks
             .iter()
             .filter(|m| m.rule == rule && is_round(m))
