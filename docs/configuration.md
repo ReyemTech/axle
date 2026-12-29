@@ -871,7 +871,8 @@ inbox stay there.
 (per project, 0 to 168, default 6; 0 shows them at once) is how long an agent-side problem
 lasts before Needs you shows it: CI failing, a PR closed unmerged or merged elsewhere, a PR
 conflict or overlap (unless `needs_you.conflict_after_hours` is set), and a review of a task
-an agent created. The agent is told at once either way. Decisions (plans, work requests,
+an agent created. A task whose every PR closed unmerged waits a fixed hour instead
+([stuck delivery](delivery.md#stuck-delivery)). The agent is told at once either way. Decisions (plans, work requests,
 tasks blocked on you, no progress, replies, handoffs, the review cap, a review of a task you
 created) always show at once, and a stalled agent shows after `work.stall_minutes` with no
 extra wait. The time counts from when the problem started, so a card that shows reads how

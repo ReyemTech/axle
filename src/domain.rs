@@ -551,11 +551,14 @@ pub enum WakeTrigger {
     /// The task's PR was removed from its merge queue: sent once per removal, with the
     /// dequeue note.
     Dequeued,
+    /// Every PR of the delivering task was closed without merging for an hour: sent once
+    /// per PR and head, with the note asking for a replacement PR or why.
+    PrClosed,
 }
 
 impl WakeTrigger {
     /// Every trigger (a match in `every_trigger_is_listed` keeps it complete).
-    pub const ALL: [WakeTrigger; 26] = [
+    pub const ALL: [WakeTrigger; 27] = [
         WakeTrigger::HumanPost,
         WakeTrigger::HumanReply,
         WakeTrigger::HumanDecision,
@@ -581,6 +584,7 @@ impl WakeTrigger {
         WakeTrigger::PeerMessage,
         WakeTrigger::DependencyReady,
         WakeTrigger::Dequeued,
+        WakeTrigger::PrClosed,
         WakeTrigger::LimitResetContinue,
     ];
 }
@@ -612,6 +616,7 @@ text_enum!(WakeTrigger {
     PeerMessage => "peer_message",
     DependencyReady => "dependency_ready",
     Dequeued => "dequeued",
+    PrClosed => "pr_closed",
 });
 
 /// How an attempt turned out. Stored as unchecked text so later plans can add outcomes.
@@ -2566,6 +2571,7 @@ mod tests {
             WakeTrigger::PeerMessage,
             WakeTrigger::DependencyReady,
             WakeTrigger::Dequeued,
+            WakeTrigger::PrClosed,
         ] {
             assert_eq!(t.as_str().parse::<WakeTrigger>().unwrap(), t);
         }
@@ -2877,9 +2883,10 @@ mod handoff_tests {
                 WakeTrigger::PeerMessage => {}
                 WakeTrigger::DependencyReady => {}
                 WakeTrigger::Dequeued => {}
+                WakeTrigger::PrClosed => {}
                 WakeTrigger::LimitResetContinue => {}
             }
         }
-        assert_eq!(WakeTrigger::ALL.len(), 26);
+        assert_eq!(WakeTrigger::ALL.len(), 27);
     }
 }

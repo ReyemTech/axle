@@ -1,0 +1,25 @@
+# .axle/specs/axl-7bcc8cc5.toml: Stuck delivery Needs you cards
+
+[[spec]]
+name = "closed-prs-wake-owner-once"
+run = "cargo nextest run --features pg-tests -E 'test(/^delivery_stuck::closed_prs_wake_owner_once/)'"
+
+[[spec]]
+name = "pr-closed-card-waits-an-hour-then-offers-actions"
+run = "cargo nextest run --features pg-tests -E 'test(/^needs::pr_closed_card_waits_an_hour_then_offers_actions/)'"
+
+[[spec]]
+name = "no-release-projects-triggers"
+run = "cargo nextest run --features pg-tests -E 'test(/^delivery_stuck::no_release_projects_triggers/)'"
+
+[[spec]]
+name = "released-off-moves-merged-tasks-and-is-idempotent"
+run = "cargo nextest run --features pg-tests -E 'test(/^project_delivery::released_off_moves_merged_tasks_and_is_idempotent/)'"
+
+[[spec]]
+name = "shipping-tags-say-why-stuck"
+run = "cargo nextest run --features pg-tests -E 'test(/^stage_board::shipping_tags_say_why_stuck/)'"
+
+[[spec]]
+name = "operator-stuck-actions"
+run = "cargo nextest run --features pg-tests -E 'test(/^http_operator::operator_stuck_actions/)'"

@@ -978,6 +978,69 @@ pub(super) async fn ack(
     task_view(&state, id).await
 }
 
+/// A delivery action's refusal: the task's by its code, the rest as a conflict in words.
+fn delivery_err(e: crate::service::delivery::DeliveryError) -> ApiError {
+    use crate::service::delivery::DeliveryError;
+    match e {
+        DeliveryError::Task(e) => task_err(e),
+        DeliveryError::Store(e) => ApiError::internal(e),
+        e => conflict(&e.to_string()),
+    }
+}
+
+/// Marks a task done as it is (Complete anyway); a task already done is left as it is. A
+/// delivering task skips its remaining stages, its `note` posted into its thread first.
+pub(super) async fn mark_done(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    b: Result<Json<MarkDone>, JsonRejection>,
+) -> ApiResult<TaskView> {
+    let id: TaskId = parse(&id, "task")?;
+    let note = body(b)?.note.filter(|n| !n.trim().is_empty());
+    let task = state
+        .store
+        .get_task(id)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| not_found("task"))?;
+    if task.status == TaskStatus::Done {
+        return Ok(Json(TaskView::from(&task)));
+    }
+    if crate::service::tasks::HUMAN_DONE_FROM.contains(&task.status) {
+        state
+            .tasks
+            .mark_done_by_human(id, note, crate::service::tasks::DoneScope::Only)
+            .await
+            .map_err(task_err)?;
+    } else {
+        if task.status == TaskStatus::Delivering {
+            crate::ui::actions::post_human_note(&state, id, note.as_deref().unwrap_or_default())
+                .await?;
+        }
+        state.delivery.mark_done(id).await.map_err(delivery_err)?;
+    }
+    task_view(&state, id).await
+}
+
+/// Moves a task back to open (Back to open, a force release); an open task is left as it is.
+pub(super) async fn reopen(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<TaskView> {
+    let id: TaskId = parse(&id, "task")?;
+    let task = state
+        .store
+        .get_task(id)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| not_found("task"))?;
+    if task.status == TaskStatus::Open {
+        return Ok(Json(TaskView::from(&task)));
+    }
+    let task = state.tasks.force_release(id).await.map_err(task_err)?;
+    Ok(Json(TaskView::from(&task)))
+}
+
 // ---------------------------------------------------------------- messages and needs
 
 pub(super) async fn send_message(
@@ -1143,6 +1206,21 @@ pub(super) async fn autonomy_off(
         .turn_off(p.id)
         .await
         .map_err(ApiError::internal)?;
+    Ok(Json(Done { ok: true }))
+}
+
+/// Turns the project's Released stage off (the No releases card); already off, nothing
+/// changes.
+pub(super) async fn released_off(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Done> {
+    let p = project(&state, &id).await?;
+    state
+        .delivery
+        .released_off(&p)
+        .await
+        .map_err(delivery_err)?;
     Ok(Json(Done { ok: true }))
 }
 

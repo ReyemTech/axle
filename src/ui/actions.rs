@@ -946,23 +946,58 @@ pub async fn answer_human_question(
     Ok(see_other(&back_to(&form.back, id)))
 }
 
+/// The page a task action returns to: `back` when it names Needs you, else the task.
+#[derive(Deserialize, Default)]
+pub struct TaskBackForm {
+    #[serde(default)]
+    back: String,
+}
+
 pub async fn force_release(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Form(form): Form<TaskBackForm>,
 ) -> UiResult<Response> {
     let id = task_id(&id)?;
     state.tasks.force_release(id).await.map_err(task_error)?;
-    Ok(see_other(&format!("/ui/tasks/{id}")))
+    Ok(see_other(&back_to(&form.back, id)))
 }
 
-pub async fn cancel(State(state): State<AppState>, Path(id): Path<String>) -> UiResult<Response> {
+pub async fn cancel(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Form(form): Form<TaskBackForm>,
+) -> UiResult<Response> {
     let id = task_id(&id)?;
     state
         .tasks
         .cancel(Caller::Human, id)
         .await
         .map_err(task_error)?;
-    Ok(see_other(&format!("/ui/tasks/{id}")))
+    Ok(see_other(&back_to(&form.back, id)))
+}
+
+/// Posts `note` (when not blank) into task `id`'s thread as the human: what "Complete
+/// anyway" records before a delivering task is marked done.
+pub(crate) async fn post_human_note(state: &AppState, id: TaskId, note: &str) -> UiResult<()> {
+    if note.trim().is_empty() {
+        return Ok(());
+    }
+    state
+        .messages
+        .send(
+            &Actor::Human,
+            NewMessage {
+                to: Address::Task(id),
+                subject: Some("Completed without a merged PR".into()),
+                body: note.to_string(),
+                importance: Importance::Normal,
+                reply_to: None,
+            },
+        )
+        .await
+        .map_err(message_error)?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------- delivery
@@ -1128,12 +1163,16 @@ pub async fn merge_pr(
 
 #[derive(Deserialize)]
 pub struct MarkDoneForm {
-    /// Recorded with the `done` event (not for a `delivering` task).
+    /// Recorded with the `done` event; for a `delivering` task, posted into its thread
+    /// first (`post_human_note`, "Complete anyway").
     #[serde(default)]
     note: String,
     /// `only` or `subtree`; empty asks first when the task has open subtasks.
     #[serde(default)]
     scope: String,
+    /// Where to return when the delivering task is marked done (Needs you, else the task).
+    #[serde(default)]
+    back: String,
 }
 
 /// `POST /ui/tasks/{id}/mark-done`: an `open`, `claimed`, `blocked` or `review` task is
@@ -1155,7 +1194,13 @@ pub async fn mark_done(
     // Delivering skips its stages; a state the human path does not take (done, cancelled,
     // planning, requested) gets that path's refusal in the Delivery panel, as before.
     if !crate::service::tasks::HUMAN_DONE_FROM.contains(&task.status) {
+        if task.status == crate::domain::TaskStatus::Delivering {
+            post_human_note(&state, id, &form.note).await?;
+        }
         let result = state.delivery.mark_done(id).await;
+        if result.is_ok() && needs_return(&form.back).is_some() {
+            return Ok(back_to_needs(&form.back));
+        }
         return delivery_outcome(&state, session, id, result).await;
     }
     let scope = match form.scope.as_str() {
@@ -1662,6 +1707,33 @@ pub async fn set_project_delivery(
         Err(DeliveryError::Store(e)) => Err(e.into()),
         Err(e) => Err(UiError::Internal(e.to_string())),
     }
+}
+
+/// `POST /ui/projects/{id}/released-off`: the No releases card's Turn off Released. Drops
+/// the Released stage (`DeliveryService::released_off`), so the merged tasks move on by the
+/// stage rules; already off, nothing changes. Back to Needs you, else the project's delivery.
+pub async fn released_off(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Form(form): Form<AutonomyOffForm>,
+) -> UiResult<Response> {
+    let id: ProjectId = id
+        .parse()
+        .map_err(|_| UiError::NotFound("No such project."))?;
+    let project = state
+        .store
+        .get_project(id)
+        .await?
+        .ok_or(UiError::NotFound("No such project."))?;
+    state
+        .delivery
+        .released_off(&project)
+        .await
+        .map_err(|e| UiError::Internal(e.to_string()))?;
+    Ok(match form.back.as_str() {
+        back if needs_return(back).is_some() => back_to_needs(back),
+        _ => see_other(&format!("/ui/projects/{id}#delivery")),
+    })
 }
 
 #[derive(Deserialize)]

@@ -684,6 +684,17 @@ pub enum ShipTag {
     Deployed,
     /// Its project has no delivery stage column (stages off).
     Shipping,
+    /// It can never leave its stage on its own (`service::delivery::stuck`): needs you.
+    Stuck(StuckWhy),
+}
+
+/// Why a delivering task is stuck.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StuckWhy {
+    /// Every linked PR closed without merging.
+    PrsClosed,
+    /// At Merged, in a project with a "No releases" card.
+    NoReleases,
 }
 
 impl ShipTag {
@@ -745,27 +756,45 @@ impl ShipTag {
         }
     }
 
-    /// Whether the card waits on the human (its merge).
+    /// A merge tag of a stack whose every PR closed unmerged, or a waiting-for-release tag
+    /// in a project that records no releases (`no_releases`), as `Stuck`; any other as it is.
+    pub fn with_stuck(self, stack: &[TaskPr], no_releases: bool) -> Self {
+        match self {
+            Self::ReadyToMerge(_) | Self::NeedsMerge(_) | Self::RemovedFromQueue(_)
+                if crate::service::delivery::stuck::closed_since(stack).is_some() =>
+            {
+                Self::Stuck(StuckWhy::PrsClosed)
+            }
+            Self::WaitingRelease if no_releases => Self::Stuck(StuckWhy::NoReleases),
+            other => other,
+        }
+    }
+
+    /// Whether the card waits on the human (its merge, or a stuck delivery).
     pub fn needs_you(&self) -> bool {
         matches!(
             self,
-            Self::ReadyToMerge(_) | Self::NeedsMerge(_) | Self::RemovedFromQueue(_)
+            Self::ReadyToMerge(_)
+                | Self::NeedsMerge(_)
+                | Self::RemovedFromQueue(_)
+                | Self::Stuck(_)
         )
     }
 
-    /// The column's order: ready first, then a merge with a reason, a plain merge, then by
-    /// stage.
+    /// The column's order: stuck first, then ready, a merge with a reason, a plain merge,
+    /// then by stage.
     pub fn order(&self) -> u8 {
         match self {
-            Self::ReadyToMerge(_) => 0,
-            Self::NeedsMerge(Some(_)) => 1,
-            Self::RemovedFromQueue(_) => 1,
-            Self::NeedsMerge(None) => 2,
-            Self::AgentWorking => 3,
-            Self::WaitingRelease => 4,
-            Self::WaitingDeploy => 5,
-            Self::Deployed => 6,
-            Self::Shipping => 7,
+            Self::Stuck(_) => 0,
+            Self::ReadyToMerge(_) => 1,
+            Self::NeedsMerge(Some(_)) => 2,
+            Self::RemovedFromQueue(_) => 2,
+            Self::NeedsMerge(None) => 3,
+            Self::AgentWorking => 4,
+            Self::WaitingRelease => 5,
+            Self::WaitingDeploy => 6,
+            Self::Deployed => 7,
+            Self::Shipping => 8,
         }
     }
 
@@ -798,6 +827,8 @@ impl ShipTag {
             Self::WaitingDeploy => "released · waiting for deploy".into(),
             Self::Deployed => "deployed".into(),
             Self::Shipping => "shipping".into(),
+            Self::Stuck(StuckWhy::PrsClosed) => "stuck · PRs closed".into(),
+            Self::Stuck(StuckWhy::NoReleases) => "stuck · no releases".into(),
         }
     }
 
@@ -812,6 +843,7 @@ impl ShipTag {
             Self::WaitingDeploy => "deploy",
             Self::Deployed => "deployed",
             Self::Shipping => "shipping",
+            Self::Stuck(_) => "stuck",
         }
     }
 
@@ -876,6 +908,17 @@ impl ShipTag {
             Self::WaitingDeploy => "Released: waiting for a deploy".into(),
             Self::Deployed => "Deployed: waiting for the rest of its delivery".into(),
             Self::Shipping => "In delivery; its project has no delivery stages".into(),
+            Self::Stuck(StuckWhy::PrsClosed) => {
+                "Stuck: every pull request of the task was closed without merging, so it \
+                 cannot leave In PR on its own. Needs you offers Complete anyway, Back to open \
+                 and Cancel"
+                    .into()
+            }
+            Self::Stuck(StuckWhy::NoReleases) => {
+                "Stuck: Released is on, but its project records no releases. Needs you offers \
+                 Turn off Released"
+                    .into()
+            }
         }
     }
 }
@@ -2630,6 +2673,19 @@ async fn decorate_one(state: &AppState, card: &mut CardView, task: &Task) -> Sto
         )
         .with_merge_risk(&stack, &risks)
     });
+    if task.status == TaskStatus::Delivering
+        && let Some(tag) = card.ship.take()
+    {
+        let no_releases = tag == ShipTag::WaitingRelease
+            && crate::service::delivery::stuck::no_release_project(
+                &*state.store,
+                task.project_id,
+                state.clock.now(),
+            )
+            .await?
+            .is_some();
+        card.ship = Some(tag.with_stuck(&stack, no_releases));
+    }
     Ok(())
 }
 
@@ -2856,6 +2912,21 @@ impl StageBoard {
                 .filter_map(|(t, _)| stacks.get(&t.id).map(Vec::as_slice)),
         )
         .await?;
+        // The projects whose merged tasks wait on releases they never record: read only
+        // when a task here waits for a release.
+        let no_releases: HashSet<ProjectId> = if self
+            .tagged
+            .iter()
+            .any(|(_, tag)| *tag == ShipTag::WaitingRelease)
+        {
+            crate::service::delivery::stuck::no_release_projects(&*self.store, self.now)
+                .await?
+                .into_iter()
+                .map(|p| p.project_id)
+                .collect()
+        } else {
+            HashSet::new()
+        };
         for (t, tag) in &self.tagged {
             let mut c = card(labels, ctx, t).await?;
             c.stage = t.delivery_stage.map(|s| s.label());
@@ -2869,6 +2940,11 @@ impl StageBoard {
                     t.status,
                 )
                 .with_merge_risk(stack, &risks);
+            let tag = if t.status == TaskStatus::Delivering {
+                tag.with_stuck(stack, no_releases.contains(&t.project_id))
+            } else {
+                tag
+            };
             c.compact = board.compact;
             c.urgent = board.urgent.contains(&t.id);
             c.overlaps = board.overlaps.of(t.id);

@@ -306,6 +306,8 @@ matters more. Each card carries a tag saying what it waits on:
 | `released · waiting for deploy` | Released; waiting for a deploy. |
 | `deployed` | Deployed; waiting for the rest of its delivery (its subtasks). |
 | `shipping` | Delivering, but its project has no delivery stages. |
+| `stuck · PRs closed` | Delivering, and every pull request of the task was closed without merging, so it can never leave In PR on its own ([stuck delivery](delivery.md#stuck-delivery)). Danger tone; it sorts first, with the cards that need you. |
+| `stuck · no releases` | Merged, in a project whose Released stage has a No releases card: it waits on a release the project never records. Danger tone; it sorts first. |
 
 The reason names the most important problem across the stack's open PRs, in this order:
 `removed from queue`, `N unresolved review threads` (on any head, outdated ones included, as
@@ -402,7 +404,7 @@ Click **Key** for the legend.
 | nudge 2 of 3 | Autonomy woke the idle agent holding this task twice; after the third without progress it also shows the task to you as **No progress**, and keeps nudging (past 3 the chip reads "nudge 4 of 3", and so on). |
 | Running on macmini (claude-code) / Queued for the fleet | A [fleet](#fleet) node runs this task, or it waits for one. The task page links the run. |
 | Autonomy: pick up / Autonomy held | The board bar's autonomy chip: the mode and the harness limits (filtered to one project), or how many projects have it on and how many are held. Held names what stops it. Links to Projects. Axle computes it in the background (every 30 seconds and shortly after a change); when what it shows is more than 45 seconds old it adds a muted "as of 10:12:04". |
-| Ready to merge, needs your merge · reason, PR open · agent working, merged · waiting for release, released · waiting for deploy, deployed, shipping | The Shipping column's tags: what a card waits on (see above). |
+| Ready to merge, needs your merge · reason, PR open · agent working, merged · waiting for release, released · waiting for deploy, deployed, shipping, stuck · PRs closed, stuck · no releases | The Shipping column's tags: what a card waits on (see above). |
 | lease | Bar length is the time left on the claim; amber when under a fifth remains. |
 | subtasks | One stop per subtask, in order; hover a stop for its title. |
 | v0.1.9 (subtask), and N more | A parent's subtasks were released in these versions (newest first); the parent's own version is its plain version chip. |
@@ -1068,7 +1070,17 @@ A card is one of:
   is never a card. Every PR of a task's stack is checked, not only its current one: when one
   PR merged into main but another sits in a stack closed unmerged, the PR closed unmerged
   card (and the task page) names that stuck PR. An older PR closed unmerged that another PR
-  replaced is not a card.
+  replaced is not a card. When every PR of the task is closed unmerged, the card shows one
+  hour after the last close (not the escalation hours), says so, and acts on the task
+  itself: **Complete anyway…** (asks for a note, posted into the thread as you, then marks
+  it done), **Back to open…** (force release) and **Cancel task…**, each returning here.
+  Its agent was woken once at the same time ([stuck delivery](delivery.md#stuck-delivery)).
+- **No releases**: one card per project with the Released stage on whose merged tasks wait
+  for a release it never records: its release source is `none`, or its oldest merged task
+  has waited three days with no version recorded since. It counts the waiting tasks, names
+  the oldest, and shows the release source and tag prefix. **Turn off Released…** (a
+  confirm that names the count) drops the stage, so those tasks finish by the stage rules;
+  **Release source settings** opens the project's Delivery section.
 
 While the engine has an active main-red hold for the current PR head, its **CI failing**
 Needs-you card is suppressed, even after `needs_you.escalate_after_hours` elapses. The hold
@@ -1223,7 +1235,8 @@ Each card kind is one of two classes:
 
 - **Decisions** show at once and are never held back: Approve plan, Work request, Blocked on
   you, No progress, Waiting on agents, Reply, Handoff ready, Handoff loaded, Review cap
-  reached, Config change, Config file refused, and a Review of a task you created.
+  reached, Config change, Config file refused, No releases, and a Review of a task you
+  created.
 - **Problems** are an agent's to fix first (its agent is told at once, in the thread): CI
   failing, PR closed unmerged, Merged elsewhere, PR conflict, PR overlap, PR needs a fixer,
   Stalled, Stale holder, and a Review of a task an agent created. A problem shows only once it has lasted its project's
@@ -1235,7 +1248,8 @@ Each card kind is one of two classes:
 
 A problem's "waiting" time counts from when the problem started, not from Axle's last check:
 CI failing from when CI went red (a push that is still red keeps the start; it resets once
-CI passes), PR closed unmerged and Merged elsewhere from when the PR closed or merged, a
+CI passes), PR closed unmerged and Merged elsewhere from when the PR closed or merged (a
+task whose every PR closed waits one hour, not the escalation hours), a
 review from when the task entered review, a conflict or overlap from when it started, and a
 stall from the last activity. A problem still inside its grace period has no card and is
 not in any count. Problems that already existed when this arrived start from the upgrade,

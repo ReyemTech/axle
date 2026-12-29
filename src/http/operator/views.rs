@@ -75,6 +75,16 @@ pub struct Post {
     pub importance: Option<String>,
 }
 
+/// `POST /v1/operator/tasks/{id}/mark-done`: done as you, its remaining stages skipped (the
+/// "PR closed unmerged" card's Complete anyway).
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct MarkDone {
+    /// Why it is done without a merge: posted into the thread of a delivering task, recorded
+    /// with the `done` event of any other.
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
 /// `POST /v1/operator/tasks/{id}/plan/approve`.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PlanApprove {

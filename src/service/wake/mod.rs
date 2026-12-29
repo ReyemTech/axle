@@ -5272,6 +5272,10 @@ fn reason(trigger: WakeTrigger) -> &'static str {
              auto-merge on, Axle re-queues it once the new head passes the gates; otherwise tell \
              the owner it is ready and let them decide. Never add it to the queue yourself"
         }
+        WakeTrigger::PrClosed => {
+            "every PR of your task was closed without merging; link a replacement PR with \
+             task_update { pr } or say in the task thread why it is done without one"
+        }
     }
 }
 
@@ -5304,7 +5308,8 @@ pub fn steer_ok(trigger: WakeTrigger, owns_task: bool) -> bool {
         | WakeTrigger::BlockedClean
         | WakeTrigger::PrConflict
         | WakeTrigger::Restack
-        | WakeTrigger::Dequeued => owns_task,
+        | WakeTrigger::Dequeued
+        | WakeTrigger::PrClosed => owns_task,
         WakeTrigger::StartNow
         | WakeTrigger::ChildOfSanctioned
         | WakeTrigger::RequestApproved

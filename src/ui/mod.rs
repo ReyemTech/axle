@@ -1095,6 +1095,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/projects/{id}/findings/{finding}", post(knowledge::act))
         .route("/ui/projects/{id}/docs/{finding}", get(knowledge::doc_page))
         .route(
+            "/ui/projects/{id}/released-off",
+            post(actions::released_off),
+        )
+        .route(
             "/ui/projects/{id}/autonomy/off",
             post(actions::autonomy_off),
         )

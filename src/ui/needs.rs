@@ -10,7 +10,12 @@
 //! - a task blocked waiting on the human ("Blocked on you"), with what would unblock it and a
 //!   reply box that posts into the task's thread;
 //! - a task in `review` (awaiting the coordinator or the human);
-//! - a delivering task whose PR fails CI, closed unmerged or merged elsewhere;
+//! - a delivering task whose PR fails CI, closed unmerged or merged elsewhere (when every
+//!   PR closed unmerged, after `PR_CLOSED_GRACE`, with Complete anyway, Back to open and
+//!   Cancel);
+//! - a project with Released on whose merged tasks wait for a release it never records
+//!   ("No releases", one card per project, with Turn off Released;
+//!   `service::delivery::stuck::no_release_projects`);
 //! - a claimed or delivering task whose open PR has conflicted with its base for its
 //!   project's grace period ("PR conflict"; its agent was told at once);
 //! - two open PRs in a project that have changed the same files for that long ("PR
@@ -147,6 +152,9 @@ pub enum Need {
     /// An approved event sink was switched off after repeated failed deliveries
     /// (`service::event_sinks`); "Approve again" on the Registry tab resumes it.
     SinkStopped,
+    /// A project with Released on has merged tasks waiting for a release it never records
+    /// (`service::delivery::stuck::no_release_projects`): one card per project.
+    NoReleases,
 }
 
 impl Need {
@@ -174,7 +182,8 @@ impl Need {
             | Need::NodeNeedsLogin
             | Need::ConfigChange
             | Need::ConfigRefused
-            | Need::SinkStopped => Class::Decision,
+            | Need::SinkStopped
+            | Need::NoReleases => Class::Decision,
             Need::CiFailing
             | Need::PrClosedUnmerged
             | Need::MergedElsewhere
@@ -228,6 +237,7 @@ impl Need {
             Need::ConfigChange => "config-change",
             Need::ConfigRefused => "config-refused",
             Need::SinkStopped => "sink-stopped",
+            Need::NoReleases => "no-releases",
         }
     }
 
@@ -268,6 +278,7 @@ impl Need {
             Need::ConfigChange => "Config change",
             Need::ConfigRefused => "Config file refused",
             Need::SinkStopped => "Event sink stopped",
+            Need::NoReleases => "No releases",
         }
     }
 
@@ -316,6 +327,7 @@ impl Need {
             Need::ConfigChange => ("config change", "config changes"),
             Need::ConfigRefused => ("config file refused", "config files refused"),
             Need::SinkStopped => ("event sink stopped", "event sinks stopped"),
+            Need::NoReleases => ("project with no releases", "projects with no releases"),
         };
         format!("{n} {}", if n == 1 { one } else { many })
     }
@@ -595,7 +607,9 @@ pub struct NeedCard {
     /// a reply goes.
     pub options: Vec<String>,
     pub reply: Option<ReplyTarget>,
-    /// For "Blocked on you" cards: the task whose thread the reply box posts to.
+    /// For "Blocked on you" cards: the task whose thread the reply box posts to; for "PR
+    /// closed unmerged" cards whose every PR closed: the task Complete anyway, Back to open
+    /// and Cancel act on.
     pub reply_task: Option<String>,
     /// For work-request cards: the line `Work request · <project> ← <agent> · <age>`, and the
     /// version the decision applies to.
@@ -619,7 +633,9 @@ pub struct NeedCard {
     pub config: Option<ConfigCard>,
     /// For cards about a task: its priority (a chip unless normal; orders cards of one kind).
     pub priority: Option<Priority>,
-    /// For No progress cards: the project whose autonomy the card can turn off.
+    /// For No progress cards: the project whose autonomy the card can turn off; for
+    /// Waiting on agents, the project Wake now offers; for No releases, the project whose
+    /// Released stage Turn off Released switches off.
     pub autonomy_project: Option<String>,
     /// For Decision cards about a task: the titles of blocked tasks that wait on it (folded
     /// into this card, see `fold_waiting`).
@@ -968,6 +984,7 @@ enum Source {
     KeepsReleasing,
     Reviews,
     Delivery,
+    Releases,
     Conflict,
     Overlap,
     ReviewCap,
@@ -985,7 +1002,7 @@ enum Source {
     Replies,
 }
 
-const EVERY_SOURCE: [Source; 23] = [
+const EVERY_SOURCE: [Source; 24] = [
     Source::Requests,
     Source::Plans,
     Source::SpecChanges,
@@ -994,6 +1011,7 @@ const EVERY_SOURCE: [Source; 23] = [
     Source::KeepsReleasing,
     Source::Reviews,
     Source::Delivery,
+    Source::Releases,
     Source::Conflict,
     Source::Overlap,
     Source::ReviewCap,
@@ -1064,6 +1082,7 @@ pub(super) async fn card_by_key(state: &AppState, key: &str) -> StoreResult<Opti
             ids(subject),
         ),
         "pr-closed" | "merged-elsewhere" => (&[Source::Delivery], ids(subject)),
+        "no-releases" => (&[Source::Releases], Vec::new()),
         "pr-overlap" => (&[Source::Overlap], ids(subject)),
         "review-cap" | "review-round" => (&[Source::ReviewCap], ids(subject)),
         "repeated-dequeue" => (
@@ -1553,6 +1572,9 @@ async fn cards_from(
     }
     if want(Source::Delivery) {
         cards.extend(delivery_needs(state, labels, &all, now).await?);
+    }
+    if want(Source::Releases) {
+        cards.extend(no_release_needs(state, labels, now).await?);
     }
     if want(Source::Conflict) {
         cards.extend(conflict_needs(state, labels, &all, now).await?);
@@ -2170,7 +2192,8 @@ async fn fixer_needs(
 
 /// Delivery cards, only for `delivering` tasks: CI failing, PR closed unmerged, merged into
 /// another branch. Oldest first; the actions (Link another PR, Mark done, Force release) are
-/// on the task page.
+/// on the task page. A task whose every PR closed unmerged shows after `PR_CLOSED_GRACE`
+/// (not the escalation hours), with Complete anyway, Back to open and Cancel on the card.
 async fn delivery_needs(
     state: &AppState,
     labels: &mut Labels<'_>,
@@ -2247,8 +2270,21 @@ async fn delivery_needs(
             } else {
                 false
             };
+        // Every PR closed unmerged: the task can never leave In PR on its own.
+        let all_closed = crate::service::delivery::stuck::closed_since(stack);
         let (need, preview, at) = match stalled.map(|(_, s)| s) {
-            Some(Stall::ClosedUnmerged) => (Need::PrClosedUnmerged, None, ended(pr)),
+            Some(Stall::ClosedUnmerged) => match all_closed {
+                Some(since) => (
+                    Need::PrClosedUnmerged,
+                    Some(
+                        "Every PR of this task was closed without merging; its agent was asked \
+                         to link a replacement or say why"
+                            .to_string(),
+                    ),
+                    since,
+                ),
+                None => (Need::PrClosedUnmerged, None, ended(pr)),
+            },
             Some(Stall::ParentClosed { parent, closed }) => (
                 Need::PrClosedUnmerged,
                 Some(format!(
@@ -2279,7 +2315,12 @@ async fn delivery_needs(
             }
             None => continue,
         };
-        if !escalated(all, t.project_id, need, at, now) {
+        let shown = if need == Need::PrClosedUnmerged && all_closed.is_some() {
+            now - at >= crate::service::delivery::stuck::PR_CLOSED_GRACE
+        } else {
+            escalated(all, t.project_id, need, at, now)
+        };
+        if !shown {
             continue;
         }
         // CI failing: the head and the failing checks (a new push that still fails brings a
@@ -2326,7 +2367,10 @@ async fn delivery_needs(
             importance: "high",
             options: Vec::new(),
             reply: None,
-            reply_task: None,
+            // Every PR closed unmerged: the task the card's actions act on.
+            reply_task: all_closed
+                .filter(|_| need == Need::PrClosedUnmerged)
+                .map(|_| t.id.to_string()),
             request_head: None,
             request_version: None,
             pr_url: Some(pr.url.clone()),
@@ -2343,6 +2387,103 @@ async fn delivery_needs(
             lost_work: None,
             subject: None,
             priority: Some(t.priority),
+        });
+    }
+    Ok(cards)
+}
+
+/// "No releases" cards (`stuck::no_release_projects`), one per project: how many merged
+/// tasks wait, the oldest, and the release source it reads; Turn off Released acts on it.
+async fn no_release_needs(
+    state: &AppState,
+    labels: &mut Labels<'_>,
+    now: OffsetDateTime,
+) -> StoreResult<Vec<NeedCard>> {
+    use crate::domain::ReleaseSource;
+    let found = crate::service::delivery::stuck::no_release_projects(&*state.store, now).await?;
+    let oldest: Vec<TaskId> = found.iter().map(|f| f.oldest().0).collect();
+    labels.prefetch_titles(&oldest).await?;
+    let mut cards = Vec::with_capacity(found.len());
+    for f in found {
+        let (first, since) = f.oldest();
+        let project = labels.project(f.project_id);
+        let n = f.tasks.len();
+        let title = if n == 1 {
+            "1 merged task waits for a release".to_string()
+        } else {
+            format!("{n} merged tasks wait for a release")
+        };
+        let source = match f.release_source {
+            ReleaseSource::GithubReleases => "GitHub releases",
+            ReleaseSource::GithubTags => "GitHub tags",
+            ReleaseSource::Generic => "release signals",
+            ReleaseSource::None => "none",
+        };
+        let why = if f.release_source == ReleaseSource::None {
+            format!(
+                "Released is on, but {} has no release source.",
+                project.name
+            )
+        } else {
+            format!(
+                "Released is on, but {} has recorded no release since its oldest merged task                  merged {} ago.",
+                project.name,
+                waited(now, since)
+            )
+        };
+        let prefix = f
+            .tag_pattern
+            .as_deref()
+            .map(|p| format!(", tag prefix {p}"))
+            .unwrap_or_default();
+        let oldest_title = labels.task_title(first).await?.unwrap_or_default();
+        let preview = format!(
+            "{why} Oldest: {}. Release source: {source}{prefix}.",
+            peer_line(&oldest_title, TITLE_CUT)
+        );
+        cards.push(NeedCard {
+            question: None,
+            spec_change: None,
+            need: Need::NoReleases,
+            class: Need::NoReleases.class(),
+            aspect: "review",
+            title,
+            href: format!("/ui/projects/{}#delivery", f.project_id),
+            project: Some(project),
+            agent: None,
+            task_title: None,
+            preview: Some(preview),
+            plan_html: None,
+            plan_only: false,
+            plan_model: None,
+            plan_specs: Vec::new(),
+            waited: waited(now, since),
+            since: since.format(&Rfc3339).unwrap_or_default(),
+            task_id: None,
+            plan_id: None,
+            plan_auto: None,
+            message_id: None,
+            importance: "high",
+            options: Vec::new(),
+            reply: None,
+            reply_task: None,
+            request_head: None,
+            request_version: None,
+            pr_url: None,
+            autonomy_project: Some(f.project_id.to_string()),
+            stall: None,
+            handoff_id: None,
+            app_checklist: None,
+            config: None,
+            key: format!("{}:{}", Need::NoReleases.key(), f.project_id),
+            // The oldest task and the source: a snooze survives new merges.
+            fingerprint: fingerprint(&[&first.to_string(), f.release_source.as_str()]),
+            about: Some(first),
+            also_unblocks: Vec::new(),
+            stall_line: None,
+            lost_work: None,
+            subject: None,
+            priority: None,
         });
     }
     Ok(cards)
@@ -4732,7 +4873,7 @@ mod tests {
         }
     }
 
-    const DECISIONS: [Need; 12] = [
+    const DECISIONS: [Need; 13] = [
         Need::ApprovePlan,
         Need::WorkRequest,
         Need::BlockedOnYou,
@@ -4745,6 +4886,7 @@ mod tests {
         Need::ReviewRound,
         Need::GithubApp,
         Need::WaitingOnAgents,
+        Need::NoReleases,
     ];
     const PROBLEMS: [Need; 8] = [
         Need::CiFailing,

@@ -923,6 +923,8 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("post", "/v1/operator/tasks/{id}/priority", "device"),
     ("post", "/v1/operator/tasks/{id}/cancel", "device"),
     ("post", "/v1/operator/tasks/{id}/ack", "device"),
+    ("post", "/v1/operator/tasks/{id}/mark-done", "device"),
+    ("post", "/v1/operator/tasks/{id}/reopen", "device"),
     ("post", "/v1/operator/tasks/{id}/answer", "device"),
     ("post", "/v1/operator/messages", "device"),
     ("post", "/v1/operator/inbox/{id}/archive", "device"),
@@ -937,6 +939,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
         "/v1/operator/projects/{id}/autonomy/wake-now",
         "device",
     ),
+    ("post", "/v1/operator/projects/{id}/released/off", "device"),
     ("get", "/v1/operator/devices", "owner"),
     ("post", "/v1/operator/devices/{id}/revoke", "owner"),
     ("post", "/v1/operator/projects/{id}/rename", "owner"),
@@ -2278,4 +2281,214 @@ async fn outbox_writes_commit_in_seq_order() {
         raw.close().await;
     })
     .await;
+}
+
+/// `task` of `by`'s with PR `n` of acme/web-app linked, completed into `delivering`.
+async fn delivering_with_pr(app: &App, by: &Resolved, title: &str, n: i64) -> TaskId {
+    let task = app
+        .state
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: by.agent.project_id.unwrap(),
+                title: title.into(),
+                requires_plan: Some(false),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    app.state.tasks.claim(by, task.id).await.unwrap();
+    app.state
+        .delivery
+        .link_pr(
+            Caller::Agent(by),
+            task.id,
+            &format!("https://github.com/acme/web-app/pull/{n}"),
+        )
+        .await
+        .unwrap();
+    app.state
+        .tasks
+        .complete(
+            by,
+            task.id,
+            axle::service::tasks::Completion {
+                summary: "done".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    task.id
+}
+
+#[tokio::test]
+async fn operator_stuck_actions() {
+    use axle::domain::DeliveryStage::{InPr, Merged, Released};
+    let app = app().await;
+    let device = app.paired("pixel").await;
+    let teammate = app.operator("reader", OperatorRole::Teammate).await;
+    let web = app.agent(WEB, "mac").await;
+    let project = app
+        .state
+        .store
+        .get_project(web.agent.project_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    app.state
+        .delivery
+        .set_stages(&project, vec![InPr, Merged, Released])
+        .await
+        .unwrap();
+    let mut d = app
+        .state
+        .store
+        .get_project_delivery(project.id)
+        .await
+        .unwrap()
+        .unwrap();
+    d.release_source = axle::domain::ReleaseSource::None;
+    app.state
+        .store
+        .set_project_delivery(&d, None, None)
+        .await
+        .unwrap();
+    let closed = delivering_with_pr(&app, &web, "Closed prototype", 12).await;
+    let merged = delivering_with_pr(&app, &web, "Merged work", 13).await;
+    let reopened = delivering_with_pr(&app, &web, "Back to open", 14).await;
+    app.state.delivery.advance(merged).await.unwrap();
+    for n in [12, 14] {
+        app.state
+            .store
+            .update_pr_snapshot(
+                &axle::store::PrSnapshot {
+                    repo: "acme/web-app".into(),
+                    number: n,
+                    state: axle::domain::PrState::Closed,
+                    title: "t".into(),
+                    head_ref: format!("feat/{n}"),
+                    head_sha: format!("{n}aa"),
+                    base_ref: "main".into(),
+                    default_branch: Some("main".into()),
+                    merged_at: None,
+                    merge_commit_sha: None,
+                    mergeable: None,
+                    opened_at: None,
+                },
+                app.clock.now(),
+            )
+            .await
+            .unwrap();
+    }
+    app.clock.advance(Duration::minutes(61));
+
+    let (status, needs) = app
+        .call("GET", "/v1/operator/needs", Some(&device), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{needs}");
+    let kinds: Vec<&str> = needs["needs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["need"].as_str().unwrap())
+        .collect();
+    assert!(kinds.contains(&"pr-closed"), "{needs}");
+    assert!(kinds.contains(&"no-releases"), "{needs}");
+    let releases = needs["needs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["need"] == "no-releases")
+        .unwrap();
+    assert_eq!(releases["project_key"], WEB);
+
+    // The teammate reads, but may not act.
+    for path in [
+        format!("/v1/operator/tasks/{closed}/mark-done"),
+        format!("/v1/operator/tasks/{reopened}/reopen"),
+        format!("/v1/operator/projects/{}/released/off", project.id),
+    ] {
+        let (status, body) = app
+            .call("POST", &path, Some(&teammate), Some(json!({})))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
+        assert_eq!(body["error"], "insufficient_role");
+    }
+
+    // Complete anyway, twice: the second is the same done task.
+    let done = format!("/v1/operator/tasks/{closed}/mark-done");
+    let (status, first) = app
+        .call(
+            "POST",
+            &done,
+            Some(&device),
+            Some(json!({"note": "prototype only"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["status"], "done");
+    let (status, again) = app
+        .call(
+            "POST",
+            &done,
+            Some(&device),
+            Some(json!({"note": "prototype only"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["status"], "done");
+    let notes = app
+        .state
+        .store
+        .task_thread(closed)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|m| m.body == "prototype only")
+        .count();
+    assert_eq!(notes, 1, "the note is posted once");
+
+    // Back to open, twice.
+    let reopen = format!("/v1/operator/tasks/{reopened}/reopen");
+    for _ in 0..2 {
+        let (status, task) = app
+            .call("POST", &reopen, Some(&device), Some(json!({})))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{task}");
+        assert_eq!(task["status"], "open");
+    }
+
+    // Released off, twice: the merged task finishes once.
+    let off = format!("/v1/operator/projects/{}/released/off", project.id);
+    for _ in 0..2 {
+        let (status, body) = app.call("POST", &off, Some(&device), Some(json!({}))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["ok"], true);
+    }
+    assert_eq!(
+        app.state
+            .store
+            .get_task(merged)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        TaskStatus::Done
+    );
+    assert_eq!(
+        app.state.delivery.settings(&project).await.unwrap().stages,
+        [InPr, Merged]
+    );
+    // OpenAPI lists the three routes.
+    let (_, doc) = app.call("GET", "/v1/openapi.json", None, None).await;
+    for path in [
+        "/v1/operator/tasks/{id}/mark-done",
+        "/v1/operator/tasks/{id}/reopen",
+        "/v1/operator/projects/{id}/released/off",
+    ] {
+        assert!(doc["paths"][path]["post"].is_object(), "{path}");
+    }
 }
