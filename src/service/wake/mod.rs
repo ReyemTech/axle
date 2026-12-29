@@ -82,6 +82,11 @@ fn wake_event(
 
 /// How long a woken session has to claim before its reservation lapses.
 pub const RESERVATION: Duration = Duration::minutes(2);
+/// How long validating a held wake may keep its reservation alive after the wake was sent:
+/// the bridge's longest hold (15 min) plus one reservation to claim in.
+pub const HOLD_RESERVATION_MAX: Duration = Duration::minutes(17);
+/// The least reservation a validation must leave the bridge to act on; less answers `false`.
+const VALID_MARGIN: Duration = Duration::seconds(15);
 /// Deferred wake intents handled in one pass for a session.
 const PENDING_WAKE_BATCH: u32 = 200;
 
@@ -3296,7 +3301,9 @@ impl WakeService {
     }
 
     /// Returns whether `wake_id` still names this session's live autonomy reservation and
-    /// its task's effective autonomy mode remains on.
+    /// its task's effective autonomy mode remains on. A `true` answer also renews the
+    /// reservation (`renew_session_reservation`), to at most `HOLD_RESERVATION_MAX` after the
+    /// wake was sent, so a held wake keeps its task while the bridge polls.
     pub async fn validate_autonomy_wake(
         &self,
         session: SessionId,
@@ -3339,7 +3346,18 @@ impl WakeService {
         };
         let effective =
             crate::service::settings::effective(&*self.store, Some(task.project_id)).await?;
-        Ok(crate::service::autonomy::Mode::parse(effective.autonomy().mode).resumes())
+        if !crate::service::autonomy::Mode::parse(effective.autonomy().mode).resumes() {
+            return Ok(false);
+        }
+        // A held wake keeps its reservation while the bridge polls, up to the hold cap; the
+        // guarded write loses to an expiry that already cleared it, so only one session acts.
+        let until = (now + RESERVATION).min(attempt.at + HOLD_RESERVATION_MAX);
+        if until < now + VALID_MARGIN {
+            return Ok(false);
+        }
+        self.store
+            .renew_session_reservation(session, s.wake_task_id, now, until)
+            .await
     }
 
     /// After `by` claimed `task`: clears every reservation for it, recording `claimed` for

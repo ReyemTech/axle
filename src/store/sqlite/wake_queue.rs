@@ -361,6 +361,30 @@ impl SqliteStore {
         Ok(done.rows_affected() == 1)
     }
 
+    pub(super) async fn renew_session_reservation(
+        &self,
+        session: SessionId,
+        task: Option<TaskId>,
+        now: OffsetDateTime,
+        until: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
+        let mut tx = self.db.write().await?;
+        let done = sqlx::query(
+            "UPDATE sessions SET wake_until = MAX(wake_until, ?4)
+              WHERE scope_id = ?1 AND id = ?2 AND wake_until > ?3 AND wake_task_id IS ?5",
+        )
+        .bind(in_scope)
+        .bind(session.to_string())
+        .bind(ts::enc(now))
+        .bind(ts::enc(until))
+        .bind(task.map(|t| t.to_string()))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(done.rows_affected() == 1)
+    }
+
     pub(super) async fn clear_task_reservations(
         &self,
         task: TaskId,

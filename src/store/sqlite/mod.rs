@@ -1595,6 +1595,16 @@ impl Store for SqliteStore {
         SqliteStore::clear_session_reservation(self, session, task).await
     }
 
+    async fn renew_session_reservation(
+        &self,
+        session: SessionId,
+        task: Option<TaskId>,
+        now: OffsetDateTime,
+        until: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        SqliteStore::renew_session_reservation(self, session, task, now, until).await
+    }
+
     async fn clear_task_reservations(&self, task: TaskId) -> StoreResult<Vec<SessionId>> {
         SqliteStore::clear_task_reservations(self, task).await
     }

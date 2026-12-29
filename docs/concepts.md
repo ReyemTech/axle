@@ -470,7 +470,8 @@ account has the most subscription headroom (by its usable
 **reserves** it for 2 minutes with one guarded write, so two sessions are never
 woken for one task. The woken session claims the task as usual; the claim clears the
 reservation. If it does not claim in time, the reservation expires and the router tries the
-next session. With nobody free the task is **queued** (history `queued`) and placed first in,
+next session. A bridge holding an autonomy wake (the harness was busy) renews the
+reservation each time it validates the wake, up to 17 minutes after the wake was sent. With nobody free the task is **queued** (history `queued`) and placed first in,
 first out as sessions go idle. A session whose account is at the project's
 `work.autonomy_limit_percent` is skipped; if every free session is, the task waits, with the
 note "held by the subscription limit". API-key sessions and sessions with no usable reading
