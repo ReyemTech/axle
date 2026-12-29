@@ -28,3 +28,4 @@ pub mod stack;
 pub mod text;
 pub mod untrusted;
 pub mod usage;
+pub mod worktree;

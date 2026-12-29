@@ -61,3 +61,5 @@ mod usage_prices;
 mod usage_reprice;
 #[path = "../worktree_add.rs"]
 mod worktree_add;
+#[path = "../worktree_cleanup.rs"]
+mod worktree_cleanup;

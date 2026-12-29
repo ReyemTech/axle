@@ -87,3 +87,5 @@ mod task_priority;
 mod untrusted_frames;
 #[path = "../untrusted_inputs.rs"]
 mod untrusted_inputs;
+#[path = "../worktree_cleanup_evidence.rs"]
+mod worktree_cleanup_evidence;

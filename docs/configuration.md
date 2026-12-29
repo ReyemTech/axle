@@ -623,7 +623,7 @@ idle_days = 14   # optional; unset (the default) turns idle cleanup off
 |---|---|
 | `worktree.include` | Patterns added to `.worktreeinclude`'s, same syntax. |
 | `worktree.shared_dirs` | Directories relative to the repository root. Each must be a real directory (not a symlink) that git ignores; the new worktree gets a symlink to this checkout's copy. One that does not exist yet is skipped with a note. Use an ignore pattern without a trailing `/` (`node_modules`, not `node_modules/`): git does not match a symlink against a directory pattern, so `axl worktree add` warns that the link would show as untracked. |
-| `worktree.cleanup.idle_days` | At least 1. Reserved for worktree cleanup (not built yet); unset means no idle cleanup. |
+| `worktree.cleanup.idle_days` | At least 1. [`axl worktree cleanup`](cli.md#axl-worktree-cleanup) also removes a worktree whose task is not done after this many days without activity (the newest of the task's last change, the branch's last commit and when the worktree was made). Unset (the default) turns idle cleanup off: only done or merged work is removed. |
 
 Every path and pattern is checked before anything is created, and any problem refuses the
 whole command: a pattern or directory naming `..` or `.git`, an absolute shared directory, a

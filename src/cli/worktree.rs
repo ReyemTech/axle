@@ -18,6 +18,8 @@ use std::process::{Command, ExitCode};
 
 use serde::{Deserialize, Serialize};
 
+mod cleanup;
+
 /// The repo-local config file holding the `[worktree]` table.
 pub const CONFIG_FILE: &str = ".axle/config.toml";
 /// Gitignore-style patterns of ignored files to copy into a new worktree.
@@ -39,6 +41,25 @@ pub enum WorktreeCommand {
     /// on a new branch `<short id>` from the default branch, with the ignored files
     /// `.worktreeinclude` selects copied and `worktree.shared_dirs` symlinked
     Add(AddArgs),
+    /// Remove worktrees whose task is done or merged (or idle past
+    /// `worktree.cleanup.idle_days`), keeping anything with local changes, a live lease or
+    /// unclear evidence; `preview` changes nothing
+    Cleanup(CleanupArgs),
+}
+
+#[derive(Debug, clap::Args)]
+pub struct CleanupArgs {
+    #[command(subcommand)]
+    pub command: CleanupCommand,
+}
+
+#[derive(Debug, clap::Subcommand)]
+pub enum CleanupCommand {
+    /// Say what `run` would remove or keep, and why; changes nothing
+    Preview,
+    /// Remove the eligible worktrees (never with --force) and the local branches a merged
+    /// PR's exact head matches
+    Run,
 }
 
 #[derive(Debug, clap::Args)]
@@ -406,9 +427,10 @@ fn fail(lines: &[String]) -> ExitCode {
     ExitCode::FAILURE
 }
 
-pub fn run(args: WorktreeArgs) -> ExitCode {
+pub async fn run(args: WorktreeArgs) -> ExitCode {
     match args.command {
         WorktreeCommand::Add(a) => add(a),
+        WorktreeCommand::Cleanup(c) => cleanup::run(matches!(c.command, CleanupCommand::Run)).await,
     }
 }
 

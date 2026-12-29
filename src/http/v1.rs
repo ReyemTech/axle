@@ -77,6 +77,7 @@ pub fn routes() -> Router<AppState> {
         .route("/autonomy", get(autonomy_get))
         .route("/token/revoke", post(revoke_self))
         .route("/reservations/check", post(reservations_check))
+        .route("/worktree/evidence", get(worktree_evidence))
         .route("/delivery/report", post(super::delivery::report))
         .route("/pr/thread/reply", post(pr_thread_reply))
         .route("/handoff/check", post(handoff_check))
@@ -766,6 +767,172 @@ async fn reservations_check(
         overlaps,
         held,
         fixing,
+    }))
+}
+
+// ---------------------------------------------------------------- worktree evidence
+
+/// `GET /v1/worktree/evidence?project_key=&folder=&host=&short_id=…&branch=…&path=…`: for
+/// `axl worktree cleanup`, the repository's project tasks the listed short ids name, whose
+/// PR head is a listed branch, or whose workspace on `host` is a listed path or branch, each with its status, lease, last change, workspace
+/// and PRs. Read-only. A session (`X-Axl-Session`) must be this token's and in that project;
+/// without one, the enrolled machine must have a session in it.
+async fn worktree_evidence(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    Extension(crate::http::AuthKind(kind)): Extension<crate::http::AuthKind>,
+    headers: axum::http::HeaderMap,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+) -> Result<Json<crate::shared::worktree::Evidence>, ApiError> {
+    use crate::shared::worktree::{
+        Evidence, EvidencePr, EvidenceTask, EvidenceWorkspace, MAX_NAMES,
+    };
+    let (mut project_key, mut folder, mut host) = (None, None, String::new());
+    let (mut shorts, mut branches, mut paths) = (Vec::new(), Vec::new(), Vec::new());
+    for (k, v) in url::form_urlencoded::parse(raw.unwrap_or_default().as_bytes()) {
+        match &*k {
+            "project_key" => project_key = Some(v.into_owned()),
+            "folder" => folder = Some(v.into_owned()),
+            "host" => host = v.into_owned(),
+            "short_id" => shorts.push(v.into_owned()),
+            "branch" => branches.push(v.into_owned()),
+            "path" => paths.push(v.into_owned()),
+            _ => {}
+        }
+    }
+    if [shorts.len(), branches.len(), paths.len()]
+        .iter()
+        .any(|n| *n > MAX_NAMES)
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("at most {MAX_NAMES} each of short ids, branches and paths"),
+        ));
+    }
+    let project = IdentityService::find_project(
+        &*state.store,
+        project_key.as_deref(),
+        folder.as_deref(),
+        &host,
+    )
+    .await
+    .map_err(identity_error)?;
+    let Some(project) = project else {
+        return Ok(Json(Evidence::default()));
+    };
+    if headers.contains_key(crate::mcp::SESSION_HEADER) {
+        let r = session_for(&state, token, named_session(None, &headers)?).await?;
+        if r.project.as_ref().map(|p| p.id) != Some(project.id) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "project is outside the session's scope",
+            ));
+        }
+    } else if !matches!(
+        kind,
+        crate::domain::TokenKind::Agent | crate::domain::TokenKind::Run
+    ) || !IdentityService::machine_owns_project(&*state.store, project.id, token)
+        .await
+        .map_err(ApiError::internal)?
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "the enrolled machine has no registered session in this project",
+        ));
+    }
+    let repository = crate::shared::links::repo_of_key(&project.key).map(|r| r.to_string());
+    let mut ids = Vec::new();
+    for s in &shorts {
+        if let Some(id) = state
+            .store
+            .task_by_short_id(project.id, &s.to_ascii_lowercase())
+            .await
+            .map_err(ApiError::internal)?
+        {
+            ids.push(id);
+        }
+    }
+    // A task recording a listed branch at another path on this host is found too, so
+    // cleanup sees it as a second claim on the branch.
+    let at = paths
+        .iter()
+        .map(|p| (Some(p.as_str()), None))
+        .chain(branches.iter().map(|b| (None, Some(b.as_str()))));
+    for (path, branch) in at {
+        ids.extend(
+            state
+                .store
+                .tasks_at_workspace(project.id, &host, path, branch)
+                .await
+                .map_err(ApiError::internal)?,
+        );
+    }
+    if let Some(repo) = &repository {
+        for b in &branches {
+            for pr in state
+                .store
+                .prs_by_branch(repo, b, crate::store::BranchSide::Head)
+                .await
+                .map_err(ApiError::internal)?
+            {
+                if pr.project_id == project.id {
+                    ids.push(pr.task_id);
+                }
+            }
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    let now = state.clock.now();
+    let mut tasks = Vec::with_capacity(ids.len());
+    for id in ids {
+        let Some(t) = state.store.get_task(id).await.map_err(ApiError::internal)? else {
+            continue;
+        };
+        if t.project_id != project.id {
+            continue;
+        }
+        let workspace = state
+            .store
+            .task_workspace(id)
+            .await
+            .map_err(ApiError::internal)?
+            .map(|w| EvidenceWorkspace {
+                host: w.host,
+                path: w.path,
+                branch: w.branch,
+            });
+        let prs = state
+            .store
+            .task_prs(&[id])
+            .await
+            .map_err(ApiError::internal)?
+            .into_iter()
+            .map(|p| EvidencePr {
+                repository: p.repo,
+                number: p.number,
+                branch: p.head_ref,
+                head_sha: p.head_sha,
+                merged: p.state == crate::domain::PrState::Merged,
+            })
+            .collect();
+        let lease_live = !matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled)
+            && t.owner_session_id.is_some()
+            && t.lease_expires_at.is_none_or(|until| until > now);
+        tasks.push(EvidenceTask {
+            id: t.id.to_string(),
+            short_id: crate::domain::short_id(t.id),
+            status: t.status.as_str().to_string(),
+            lease_live,
+            last_activity_at: crate::mcp::timestamp(t.updated_at),
+            workspace,
+            prs,
+        });
+    }
+    Ok(Json(Evidence {
+        project: Some(project.key),
+        repository,
+        tasks,
     }))
 }
 
