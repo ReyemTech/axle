@@ -1078,6 +1078,14 @@ pub(super) async fn card_by_key(state: &AppState, key: &str) -> StoreResult<Opti
         .into_iter()
         .find(|c| c.key == key));
     }
+    // A stack spans tasks the key does not name: built with every task, then found.
+    if kind == Need::ReadyToMerge.key() {
+        let mut labels = Labels::load(&*state.store).await?;
+        return Ok(ready_to_merge_needs(state, &mut labels, state.clock.now())
+            .await?
+            .into_iter()
+            .find(|c| c.key == key));
+    }
     let ids = |s: &str| -> Vec<TaskId> { s.split(':').filter_map(|p| p.parse().ok()).collect() };
     let (from, tasks): (&[Source], Vec<TaskId>) = match kind {
         "request" => (&[Source::Requests], ids(subject)),
@@ -1106,7 +1114,6 @@ pub(super) async fn card_by_key(state: &AppState, key: &str) -> StoreResult<Opti
                 .collect(),
         ),
         "pr-fixer" => (&[Source::Fixers], ids(subject)),
-        "ready-to-merge" => (&[Source::ReadyToMerge], Vec::new()),
         "busy-silence" => (&[Source::BusySilence], ids(subject)),
         "stalled" => (
             &[Source::Stalled],
@@ -2098,9 +2105,19 @@ async fn ready_to_merge_needs(
     labels: &mut Labels<'_>,
     now: OffsetDateTime,
 ) -> StoreResult<Vec<NeedCard>> {
+    // The in-flight tasks and their PRs come from the reads the other PR cards share.
+    if labels.tasks_in(TaskStatus::Delivering).await?.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut tasks = Vec::new();
+    for status in crate::service::delivery::owner_merge::IN_FLIGHT {
+        tasks.extend(labels.tasks_in(status).await?);
+    }
+    let ids: Vec<TaskId> = tasks.iter().map(|t| t.id).collect();
+    let prs = labels.task_prs(&ids).await?;
     let stacks = match state
         .delivery
-        .merge_stacks(state.merger.as_deref(), None)
+        .stacks_of(state.merger.as_deref(), &tasks, prs)
         .await
     {
         Ok(s) => s,
@@ -2112,7 +2129,7 @@ async fn ready_to_merge_needs(
     };
     let mut cards = Vec::new();
     for s in stacks.into_iter().filter(|s| s.card()) {
-        let Some(task) = state.store.get_task(s.task).await? else {
+        let Some(task) = tasks.iter().find(|t| t.id == s.task) else {
             continue;
         };
         let chain = s

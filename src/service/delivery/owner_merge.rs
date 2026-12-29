@@ -30,9 +30,8 @@ use crate::domain::{PrState, ProjectId, Task, TaskEventKind, TaskId, TaskPr, Tas
 use crate::store::{EngineMark, EngineMarkWrite, PrKey, TaskFilter};
 
 /// The statuses whose tasks' open PRs can be part of a stack.
-const IN_FLIGHT: [TaskStatus; 4] = [
+pub const IN_FLIGHT: [TaskStatus; 3] = [
     TaskStatus::Claimed,
-    TaskStatus::Blocked,
     TaskStatus::Review,
     TaskStatus::Delivering,
 ];
@@ -156,8 +155,8 @@ impl MergeStatus {
     /// The numbers of the run under way (the request's), else of the ready run.
     pub fn run_numbers(&self) -> Vec<i64> {
         self.prs
-            .iter()
-            .find_map(|p| p.request.as_ref()?.as_ref().ok())
+            .first()
+            .and_then(|p| p.request.as_ref()?.as_ref().ok())
             .map(|r| r.run.clone())
             .unwrap_or_else(|| self.run().iter().map(|p| p.number).collect())
     }
@@ -384,26 +383,39 @@ impl DeliveryService {
                     .await?,
             );
         }
+        if !tasks.iter().any(|t| t.status == TaskStatus::Delivering) {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<TaskId> = tasks.iter().map(|t| t.id).collect();
+        let prs = self.store.task_prs(&ids).await?;
+        self.stacks_of(merger, &tasks, prs).await
+    }
+
+    /// `merge_stacks` over `tasks` (the in-flight tasks: claimed, in review, delivering) and
+    /// their PR rows `prs`, read already (Needs you reads them for its other cards).
+    pub async fn stacks_of(
+        &self,
+        merger: Option<&GithubClient>,
+        tasks: &[Task],
+        prs: Vec<TaskPr>,
+    ) -> Result<Vec<MergeStatus>, DeliveryError> {
         // Only projects with a delivering task: nothing else can be ready.
         let delivering: std::collections::HashSet<ProjectId> = tasks
             .iter()
             .filter(|t| t.status == TaskStatus::Delivering)
             .map(|t| t.project_id)
             .collect();
-        tasks.retain(|t| delivering.contains(&t.project_id));
-        if tasks.is_empty() {
-            return Ok(Vec::new());
-        }
-        let ids: Vec<TaskId> = tasks.iter().map(|t| t.id).collect();
-        let prs: Vec<TaskPr> = self
-            .store
-            .task_prs(&ids)
-            .await?
+        let tasks: Vec<&Task> = tasks
+            .iter()
+            .filter(|t| IN_FLIGHT.contains(&t.status) && delivering.contains(&t.project_id))
+            .collect();
+        let prs: Vec<TaskPr> = prs
             .into_iter()
             .filter(|p| {
                 p.state == PrState::Open
                     && p.number.is_some()
                     && p.head_sha.as_deref().is_some_and(|h| !h.is_empty())
+                    && tasks.iter().any(|t| t.id == p.task_id)
             })
             .collect();
         let mut groups: std::collections::BTreeMap<(ProjectId, String), Vec<TaskPr>> =
@@ -415,7 +427,7 @@ impl DeliveryService {
                 .push(p);
         }
         let by_id: std::collections::HashMap<TaskId, &Task> =
-            tasks.iter().map(|t| (t.id, t)).collect();
+            tasks.iter().map(|t| (t.id, *t)).collect();
         let mut settings_of = std::collections::HashMap::new();
         let mut out = Vec::new();
         for ((project, _), group) in &groups {
@@ -545,8 +557,9 @@ impl DeliveryService {
         let mut reasons = Vec::new();
         let mut progress = None;
         let mut intent = None;
-        // A run under way: the bottom-most PR with a request names it.
-        let mut state = match prs.iter().find(|p| p.request.is_some()) {
+        // A run under way: the bottom PR's request names it (the engine acts on no other; a
+        // request on a PR above an unasked bottom is a press whose writes did not finish).
+        let mut state = match prs.first().filter(|p| p.request.is_some()) {
             Some(p) => {
                 if let Some(r) = requested_of(&marks, p.number) {
                     let open = r
@@ -799,6 +812,10 @@ impl DeliveryService {
         let now = self.clock.now();
         let at = now.format(&Rfc3339).unwrap_or_default();
         let run: Vec<i64> = status.run().iter().map(|p| p.number).collect();
+        // Every detail first, then the writes top first: the engine acts only on the bottom's
+        // request, so a run is live only once its last write (the bottom's) is in, and a
+        // failed write takes back the ones before it.
+        let mut writes = Vec::with_capacity(status.ready);
         for p in status.run() {
             let s = p.snapshot.as_ref().ok_or_else(|| {
                 OwnerMergeError::NotReady(vec![format!("PR #{}: unread", p.number)])
@@ -819,8 +836,18 @@ impl DeliveryService {
             };
             let detail = serde_json::to_value(&request)
                 .map_err(|e| OwnerMergeError::Delivery(DeliveryError::BadField(e.to_string())))?;
-            self.put_owner_mark(&p.key(&self.engine_host), &detail)
-                .await?;
+            writes.push((p.key(&self.engine_host), detail));
+        }
+        let mut written: Vec<&PrKey> = Vec::new();
+        for (key, detail) in writes.iter().rev() {
+            if let Err(e) = self.put_owner_mark(key, detail).await {
+                let withdrawn = serde_json::json!({ "intent": null, "at": at });
+                for k in written {
+                    let _ = self.put_owner_mark(k, &withdrawn).await;
+                }
+                return Err(e.into());
+            }
+            written.push(key);
         }
         if let Some(task) = self.store.get_task(status.task).await? {
             let list = run
