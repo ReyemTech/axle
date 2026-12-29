@@ -241,7 +241,7 @@ async fn kinds(env: &Env, task: &Task) -> Vec<TaskEventKind> {
 }
 
 store_matrix!(
-    operator_backlog_dispatch_assignment_failure_rolls_back_start,
+    operator_backlog_dispatch_rejects_stale_session_atomically,
     |store: Arc<dyn Store>| async move {
         let env = Env::new(store);
         let owner = env.session("dispatch-owner", "claude-code").await;
@@ -260,6 +260,16 @@ store_matrix!(
             .await
             .unwrap();
         let now = env.clock.now();
+        env.store
+            .report_turn_at(
+                owner.session.id,
+                Some(axle::domain::TurnState::Idle),
+                Some(axle::domain::WakeChannel::ClaudeSocket),
+                Some(now),
+                now,
+            )
+            .await
+            .unwrap();
         let token = TokenId::new();
         let request_id = uuid::Uuid::now_v7();
         assert!(
@@ -293,8 +303,10 @@ store_matrix!(
                 .start_backlog_and_assign(
                     &request,
                     &BacklogDispatchAssignment::Session {
-                        session: SessionId::new(),
+                        session: owner.session.id,
                         at: now,
+                        live_since: now + Duration::seconds(1),
+                        idle_before: now,
                         token,
                         request_id,
                     },
@@ -323,6 +335,20 @@ store_matrix!(
         let env = Env::new(store);
         let one = env.session("dispatch-one", "claude-code").await;
         let two = env.session("dispatch-two", "claude-code").await;
+        let initial_now = env.clock.now();
+        for session in [&one, &two] {
+            env.store
+                .report_turn_at(
+                    session.session.id,
+                    Some(axle::domain::TurnState::Idle),
+                    Some(axle::domain::WakeChannel::ClaudeSocket),
+                    Some(initial_now),
+                    initial_now,
+                )
+                .await
+                .unwrap();
+        }
+        env.clock.advance(Duration::seconds(20));
         let task = env
             .svc
             .create(
@@ -378,6 +404,8 @@ store_matrix!(
                 &BacklogDispatchAssignment::Session {
                     session: one.session.id,
                     at: env.clock.now(),
+                    live_since: env.clock.now() - Duration::minutes(15),
+                    idle_before: env.clock.now() - Duration::seconds(10),
                     token: token_a,
                     request_id: request_a,
                 },
@@ -387,6 +415,8 @@ store_matrix!(
                 &BacklogDispatchAssignment::Session {
                     session: two.session.id,
                     at: env.clock.now(),
+                    live_since: env.clock.now() - Duration::minutes(15),
+                    idle_before: env.clock.now() - Duration::seconds(10),
                     token: token_b,
                     request_id: request_b,
                 },

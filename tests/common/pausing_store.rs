@@ -2559,6 +2559,18 @@ impl Store for PausingStore {
         self.inner.fleet_queue_run(run).await
     }
 
+    async fn fleet_queue_operator_run(
+        &self,
+        run: &axle::store::NewRun,
+        token: TokenId,
+        request_id: uuid::Uuid,
+    ) -> StoreResult<Result<axle::store::FleetRun, axle::store::QueueRefusal>> {
+        self.before("fleet_queue_operator_run").await;
+        self.inner
+            .fleet_queue_operator_run(run, token, request_id)
+            .await
+    }
+
     async fn fleet_claim(
         &self,
         node: axle::domain::FleetNodeId,

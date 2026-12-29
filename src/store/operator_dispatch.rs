@@ -23,6 +23,8 @@ pub enum BacklogDispatchAssignment {
     Session {
         session: crate::domain::SessionId,
         at: time::OffsetDateTime,
+        live_since: time::OffsetDateTime,
+        idle_before: time::OffsetDateTime,
         token: TokenId,
         request_id: uuid::Uuid,
     },

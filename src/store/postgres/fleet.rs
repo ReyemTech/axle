@@ -349,6 +349,24 @@ impl PostgresStore {
         &self,
         run: &NewRun,
     ) -> StoreResult<Result<FleetRun, QueueRefusal>> {
+        self.fleet_queue_run_with_dispatch(run, None).await
+    }
+
+    pub(super) async fn fleet_queue_operator_run(
+        &self,
+        run: &NewRun,
+        token: crate::domain::TokenId,
+        request_id: uuid::Uuid,
+    ) -> StoreResult<Result<FleetRun, QueueRefusal>> {
+        self.fleet_queue_run_with_dispatch(run, Some((token, request_id)))
+            .await
+    }
+
+    async fn fleet_queue_run_with_dispatch(
+        &self,
+        run: &NewRun,
+        dispatch: Option<(crate::domain::TokenId, uuid::Uuid)>,
+    ) -> StoreResult<Result<FleetRun, QueueRefusal>> {
         let mut tx = begin(&self.db).await?;
         if run.max_live.is_some() {
             scope_lock(&mut tx, FLEET_LIMIT_LOCK).await?;
@@ -424,6 +442,21 @@ impl PostgresStore {
             run.now,
         )
         .await?;
+        if let Some((token, request_id)) = dispatch {
+            let completed = sqlx::query(
+                "UPDATE operator_task_dispatches SET completed=true
+                  WHERE token_id=$1 AND request_id=$2 AND task_id=$3",
+            )
+            .bind(token.as_uuid())
+            .bind(request_id)
+            .bind(run.task.as_uuid())
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if completed != 1 {
+                return Err(StoreError::Conflict("dispatch request changed".into()));
+            }
+        }
         let row = run_in(&mut tx, run.id)
             .await?
             .ok_or(StoreError::NotFound("fleet run"))?;

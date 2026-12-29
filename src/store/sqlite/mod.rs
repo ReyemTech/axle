@@ -2055,6 +2055,15 @@ impl Store for SqliteStore {
         SqliteStore::fleet_queue_run(self, run).await
     }
 
+    async fn fleet_queue_operator_run(
+        &self,
+        run: &crate::store::NewRun,
+        token: crate::domain::TokenId,
+        request_id: uuid::Uuid,
+    ) -> StoreResult<Result<crate::store::FleetRun, crate::store::QueueRefusal>> {
+        SqliteStore::fleet_queue_operator_run(self, run, token, request_id).await
+    }
+
     async fn fleet_claim(
         &self,
         node: crate::domain::FleetNodeId,

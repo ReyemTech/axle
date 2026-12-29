@@ -1696,11 +1696,20 @@ impl PostgresStore {
                 } => (*token, *request_id),
             };
             match assignment {
-                crate::store::BacklogDispatchAssignment::Session { session, at, .. } => {
+                crate::store::BacklogDispatchAssignment::Session {
+                    session,
+                    at,
+                    live_since,
+                    idle_before,
+                    ..
+                } => {
                     let eligible: bool = sqlx::query_scalar(
                         "SELECT EXISTS (SELECT 1 FROM sessions s JOIN agents a ON a.id=s.agent_id
                             JOIN tasks t ON t.id=$2
                            WHERE s.id=$1 AND a.merged_into_id IS NULL
+                             AND s.last_heartbeat_at >= $3 AND s.turn_state = 'idle'
+                             AND s.turn_state_at <= $4 AND s.wake_channel <> 'none'
+                             AND (s.wake_until IS NULL OR s.wake_until <= $5)
                              AND (a.project_id=t.project_id OR EXISTS (SELECT 1 FROM task_projects p
                                WHERE p.task_id=t.id AND p.project_id=a.project_id))
                              AND (t.eligible_host IS NULL OR t.eligible_host=a.host)
@@ -1708,6 +1717,9 @@ impl PostgresStore {
                     )
                     .bind(session.as_uuid())
                     .bind(req.task.as_uuid())
+                    .bind(live_since)
+                    .bind(idle_before)
+                    .bind(at)
                     .fetch_one(&mut *tx)
                     .await?;
                     if !eligible {

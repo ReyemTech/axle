@@ -590,6 +590,16 @@ pub(super) async fn dispatch_task(
         .map_err(ApiError::internal)?
         .ok_or_else(|| not_found("task"))?;
     if !matches!(task.status, TaskStatus::Open | TaskStatus::Backlog) {
+        let retry_was_claimed_by_target = match &b.target {
+            DispatchTarget::Agent { agent } if retrying_pending => {
+                let agent: AgentId = parse(agent, "agent")?;
+                task.owner_agent_id == Some(agent)
+            }
+            _ => false,
+        };
+        if retry_was_claimed_by_target {
+            return Ok(Json(dispatch_accepted(request_id, b.target)));
+        }
         return Err(conflict("task_not_dispatchable"));
     }
     let targets = dispatch_targets_for(&state, &task).await?;
@@ -649,13 +659,16 @@ pub(super) async fn dispatch_task(
             DispatchTarget::Agent { .. } => {
                 let selected_session =
                     selected_session.ok_or_else(|| conflict("target_ineligible"))?;
+                let now = state.clock.now();
                 if let Err(error) = state
                     .tasks
                     .start_and_assign(
                         id,
                         &crate::store::BacklogDispatchAssignment::Session {
                             session: selected_session,
-                            at: state.clock.now(),
+                            at: now,
+                            live_since: now - state.config.presence_stale,
+                            idle_before: now - crate::service::wake::IDLE_SETTLE,
                             token: op.token,
                             request_id,
                         },
@@ -687,7 +700,7 @@ pub(super) async fn dispatch_task(
                 let placement = crate::service::fleet::Placement {
                     node: node.clone(),
                     labels: Vec::new(),
-                    exact: node.is_some(),
+                    exact: true,
                 };
                 let result = crate::http::fleet::service(&state)
                     .start_backlog_and_request_run(
@@ -752,10 +765,7 @@ pub(super) async fn dispatch_task(
                 )
                 .await
                 .map_err(ApiError::internal)?;
-            if matches!(
-                outcome,
-                crate::service::wake::SubmitOutcome::Dropped("task_missing")
-            ) {
+            if matches!(outcome, crate::service::wake::SubmitOutcome::Dropped(_)) {
                 return Err(conflict("target_ineligible"));
             }
             "wake_queued"
@@ -764,32 +774,36 @@ pub(super) async fn dispatch_task(
             let placement = crate::service::fleet::Placement {
                 node: node.clone(),
                 labels: Vec::new(),
-                exact: node.is_some(),
+                exact: true,
             };
             let result = crate::http::fleet::service(&state)
-                .request_run_placed(id, Some(harness), placement, &op.token.to_string())
+                .request_operator_run_placed(
+                    id,
+                    harness,
+                    placement,
+                    &op.token.to_string(),
+                    op.token,
+                    request_id,
+                )
                 .await;
             if let Err(e) = result {
-                let already_live = retrying_pending
-                    && matches!(&e, crate::service::fleet::FleetError::Refused(reason)
-                        if reason.starts_with("The task already has a live fleet run"));
-                if !already_live {
-                    return Err(match e {
-                        e @ (crate::service::fleet::FleetError::Store(_)
-                        | crate::service::fleet::FleetError::Auth(_)) => ApiError::internal(e),
-                        crate::service::fleet::FleetError::NoTask => not_found("task"),
-                        other => ApiError::new(StatusCode::CONFLICT, other.to_string()),
-                    });
-                }
+                return Err(match e {
+                    e @ (crate::service::fleet::FleetError::Store(_)
+                    | crate::service::fleet::FleetError::Auth(_)) => ApiError::internal(e),
+                    crate::service::fleet::FleetError::NoTask => not_found("task"),
+                    other => ApiError::new(StatusCode::CONFLICT, other.to_string()),
+                });
             }
             "fleet_queued"
         }
     };
-    state
-        .store
-        .complete_operator_task_dispatch(op.token, request_id)
-        .await
-        .map_err(ApiError::internal)?;
+    if matches!(&b.target, DispatchTarget::Agent { .. }) {
+        state
+            .store
+            .complete_operator_task_dispatch(op.token, request_id)
+            .await
+            .map_err(ApiError::internal)?;
+    }
     Ok(Json(DispatchAccepted {
         request_id: request_id.to_string(),
         target: b.target,

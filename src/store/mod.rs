@@ -1961,6 +1961,13 @@ pub trait Store: Send + Sync {
     /// lapsed, or it is held by the session of an ended run of it (a follow-up); and it has
     /// no live run (the partial unique index decides a race). Records `queued`.
     async fn fleet_queue_run(&self, run: &NewRun) -> StoreResult<Result<FleetRun, QueueRefusal>>;
+    /// Queues an operator-selected run and completes its idempotency row atomically.
+    async fn fleet_queue_operator_run(
+        &self,
+        run: &NewRun,
+        token: crate::domain::TokenId,
+        request_id: uuid::Uuid,
+    ) -> StoreResult<Result<FleetRun, QueueRefusal>>;
     /// Claims for `node` (when `active` and under capacity) the highest-priority, then
     /// oldest, queued run whose harness it offers: `claimed`, the lowest free slot, a new
     /// epoch and lease, its deadline, and the run token `offer` carries (kind `run`, expiring

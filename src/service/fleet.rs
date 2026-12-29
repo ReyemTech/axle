@@ -354,6 +354,39 @@ impl FleetService {
         placement: Placement,
         requested_by: &str,
     ) -> Result<FleetRun, FleetError> {
+        self.request_run_placed_with_dispatch(task, harness, placement, requested_by, None)
+            .await
+    }
+
+    /// Queues an explicitly selected operator fleet target and completes its idempotency row
+    /// in the same transaction as the run insert.
+    pub async fn request_operator_run_placed(
+        &self,
+        task: TaskId,
+        harness: &str,
+        placement: Placement,
+        requested_by: &str,
+        token: TokenId,
+        request_id: uuid::Uuid,
+    ) -> Result<FleetRun, FleetError> {
+        self.request_run_placed_with_dispatch(
+            task,
+            Some(harness),
+            placement,
+            requested_by,
+            Some((token, request_id)),
+        )
+        .await
+    }
+
+    async fn request_run_placed_with_dispatch(
+        &self,
+        task: TaskId,
+        harness: Option<&str>,
+        placement: Placement,
+        requested_by: &str,
+        dispatch: Option<(TokenId, uuid::Uuid)>,
+    ) -> Result<FleetRun, FleetError> {
         let placement = placement.checked()?;
         let t = self.store.get_task(task).await?.ok_or(FleetError::NoTask)?;
         let project = self
@@ -416,7 +449,15 @@ impl FleetService {
             max_live: None,
             unreserved_only: false,
         };
-        match self.store.fleet_queue_run(&run).await? {
+        let queued = match dispatch {
+            Some((token, request_id)) => {
+                self.store
+                    .fleet_queue_operator_run(&run, token, request_id)
+                    .await?
+            }
+            None => self.store.fleet_queue_run(&run).await?,
+        };
+        match queued {
             Ok(queued) => {
                 self.hint("run_queued", None, Some(queued.id), None).await;
                 Ok(queued)

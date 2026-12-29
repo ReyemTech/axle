@@ -708,6 +708,64 @@ async fn concurrent_identical_backlog_dispatches_share_the_atomic_acknowledgment
     );
 }
 
+#[tokio::test]
+async fn pending_dispatch_retry_acknowledges_after_task_is_claimed() {
+    let app = app().await;
+    let device = app.paired("pixel").await;
+    let agent = app.agent(INFRA, "mac").await;
+    let task = app
+        .state
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: agent.agent.project_id.unwrap(),
+                title: "Retry after a queued dispatch".into(),
+                requires_plan: Some(false),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    let (_, me) = app
+        .call("GET", "/v1/operator/me", Some(&device), None)
+        .await;
+    let token = me["token_id"].as_str().unwrap().parse().unwrap();
+    let request_id = uuid::Uuid::now_v7();
+    let target = json!({ "type": "agent", "agent": agent.agent.id.to_string() });
+    app.state
+        .store
+        .insert_operator_task_dispatch(&axle::store::OperatorTaskDispatch {
+            token,
+            request_id,
+            task: task.id,
+            payload: serde_json::to_string(
+                &serde_json::from_value::<axle::http::operator::views::DispatchTarget>(
+                    target.clone(),
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+            completed: false,
+            created_at: app.clock.now(),
+        })
+        .await
+        .unwrap();
+    app.state.tasks.claim(&agent, task.id).await.unwrap();
+
+    let (status, body) = app
+        .call(
+            "POST",
+            &format!("/v1/operator/tasks/{}/dispatch", task.id),
+            Some(&device),
+            Some(json!({ "request_id": request_id.to_string(), "target": target })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["request_id"], request_id.to_string());
+    assert_eq!(body["outcome"], "wake_queued");
+}
+
 /// Kept under its approved spec name (`device-cannot-write-settings`). Under option C a
 /// device may write settings and project autonomy, so what it pins is the one thing a device
 /// may not do: list or revoke devices, which only an owner token does.

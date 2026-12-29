@@ -309,6 +309,44 @@ store_matrix!(
 );
 
 store_matrix!(
+    operator_fleet_queue_completes_its_dispatch_atomically,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let creator = env.agent("mac").await;
+        let task = env.task(&creator, None).await;
+        let token = TokenId::new();
+        let request_id = uuid::Uuid::now_v7();
+        env.store
+            .insert_operator_task_dispatch(&axle::store::OperatorTaskDispatch {
+                token,
+                request_id,
+                task: task.id,
+                payload: r#"{"type":"fleet","harness":"codex"}"#.into(),
+                completed: false,
+                created_at: env.now(),
+            })
+            .await
+            .unwrap();
+
+        let run = env
+            .store
+            .fleet_queue_operator_run(&env.new_run(&task, "codex", 1), token, request_id)
+            .await
+            .unwrap()
+            .expect("queued");
+        assert_eq!(run.task_id, task.id);
+        assert!(
+            env.store
+                .operator_task_dispatch(token, request_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .completed
+        );
+    }
+);
+
+store_matrix!(
     claim_takes_priority_then_age_within_capacity,
     |store: Arc<dyn Store>| async move {
         let env = Env::new(store);

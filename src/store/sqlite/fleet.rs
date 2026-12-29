@@ -375,6 +375,24 @@ impl SqliteStore {
         &self,
         run: &NewRun,
     ) -> StoreResult<Result<FleetRun, QueueRefusal>> {
+        self.fleet_queue_run_with_dispatch(run, None).await
+    }
+
+    pub(super) async fn fleet_queue_operator_run(
+        &self,
+        run: &NewRun,
+        token: crate::domain::TokenId,
+        request_id: uuid::Uuid,
+    ) -> StoreResult<Result<FleetRun, QueueRefusal>> {
+        self.fleet_queue_run_with_dispatch(run, Some((token, request_id)))
+            .await
+    }
+
+    async fn fleet_queue_run_with_dispatch(
+        &self,
+        run: &NewRun,
+        dispatch: Option<(crate::domain::TokenId, uuid::Uuid)>,
+    ) -> StoreResult<Result<FleetRun, QueueRefusal>> {
         let in_scope = self.db.scope();
         let now = ts::enc(run.now);
         let mut tx = self.db.write().await?;
@@ -453,6 +471,22 @@ impl SqliteStore {
             run.now,
         )
         .await?;
+        if let Some((token, request_id)) = dispatch {
+            let completed = sqlx::query(
+                "UPDATE operator_task_dispatches SET completed=1
+                  WHERE scope_id=?1 AND token_id=?2 AND request_id=?3 AND task_id=?4",
+            )
+            .bind(in_scope)
+            .bind(token.to_string())
+            .bind(request_id.to_string())
+            .bind(run.task.to_string())
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if completed != 1 {
+                return Err(StoreError::Conflict("dispatch request changed".into()));
+            }
+        }
         let row = run_in(&mut tx, in_scope, run.id)
             .await?
             .ok_or(StoreError::NotFound("fleet run"))?;
