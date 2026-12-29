@@ -3,24 +3,19 @@
 [[spec]]
 name = "plan-task-ignores-build-cap"
 run = "cargo test --test wake wake_router::routes_a_plan_task_to_a_session_at_its_build_cap"
-expect = "fail"
 
 [[spec]]
 name = "plan-cap-refuses-and-names-itself"
 run = "cargo test --test wake wake_router::route_logs_a_live_plan_cap_refusal"
-expect = "fail"
 
 [[spec]]
 name = "plans-go-to-fewest-in-flight"
 run = "cargo test --test wake wake_router::routes_a_plan_task_to_the_session_with_fewest_plans"
-expect = "fail"
 
 [[spec]]
 name = "not-routed-names-the-plan-cap"
 run = "cargo test --test wake wake_router::not_routed_names_a_plan_capped_session"
-expect = "fail"
 
 [[spec]]
 name = "submitted-plans-do-not-count"
 run = "cargo test --test wake wake_router::a_submitted_plan_does_not_count_toward_the_plan_cap"
-expect = "fail"
