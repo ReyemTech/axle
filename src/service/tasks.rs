@@ -2619,6 +2619,7 @@ impl TaskService {
             block: None,
             unblock: Some(self.unblock_rule()),
             version: Some(task.version),
+            lease_epoch: Some(task.lease_epoch),
             sanctioned: None,
             plan_only: None,
         };
