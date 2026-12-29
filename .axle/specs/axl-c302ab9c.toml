@@ -51,4 +51,3 @@ expect = "fail"
 [[spec]]
 name = "metrics-store-budget"
 run = "cargo nextest run -E 'test(/^query_count::store_calls_per_route/)'"
-expect = "fail"
