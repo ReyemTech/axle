@@ -1445,16 +1445,20 @@ pub(super) async fn merge(
         .await;
     let status = match status {
         Ok(s) => s,
-        // A retry of a request whose marks went in before its answer was lost.
+        // A retry of a request whose marks went in before its answer was lost: the run under
+        // way is this request's only when the stack's bottom PR carries its id (that mark is
+        // written last, so the whole run is in).
         Err(crate::service::delivery::owner_merge::OwnerMergeError::InProgress) => {
-            let run = state
+            let current = state
                 .delivery
-                .owner_merge_run(id, &request_id.to_string())
+                .merge_status(state.merger.as_deref(), id)
                 .await
-                .map_err(ApiError::internal)?;
-            if run.is_empty() {
+                .map_err(ApiError::internal)?
+                .filter(|s| s.intent.as_deref() == Some(request_id.to_string().as_str()));
+            let Some(current) = current else {
                 return Err(conflict("merge_in_progress"));
-            }
+            };
+            let run = current.run_numbers();
             state
                 .store
                 .complete_operator_task_dispatch(op.token, request_id)

@@ -849,7 +849,7 @@ impl DeliveryService {
             }
             written.push(key);
         }
-        if let Some(task) = self.store.get_task(status.task).await? {
+        if let Some(task) = self.store.get_task(status.task).await.ok().flatten() {
             let list = run
                 .iter()
                 .map(|n| format!("#{n}"))
@@ -866,11 +866,19 @@ impl DeliveryService {
                     ""
                 }
             );
+            // The run is in once its marks are: a note that cannot be written does not undo it.
             let note = self.system_note(&task, done, body, false);
-            let note = self.store.insert_message(&note, None).await?;
-            self.notifier().message_created(&note).await;
+            match self.store.insert_message(&note, None).await {
+                Ok(note) => self.notifier().message_created(&note).await,
+                Err(e) => eprintln!("axl: merge request note not written: {e}"),
+            }
         }
-        Ok(self.merge_status(merger, id).await?.unwrap_or(status))
+        Ok(self
+            .merge_status(merger, id)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(status))
     }
 
     async fn unavailable_for(
