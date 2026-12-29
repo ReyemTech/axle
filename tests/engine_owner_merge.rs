@@ -602,3 +602,45 @@ store_matrix!(merges_a_paused_pr_the_owner_asks_for, |store: Arc<
         "sent despite the pause"
     );
 });
+
+store_matrix!(
+    a_decision_for_a_replaced_request_sends_nothing,
+    |store: Arc<dyn Store>| async move {
+        use axle::service::delivery::auto_merge::{AutoMergeRequest, MergeEffect};
+        let (f, prs) = fx(store, 1).await;
+        // The owner pressed again (a new request id) after the decision was made.
+        f.press(0, "00000000-0000-4000-8000-0000000000f2").await;
+        f.mergeable(1, &prs[0].3, "main");
+        let task = f.state.store.get_task(f.tasks[0]).await.unwrap().unwrap();
+        let pr = f.state.store.task_prs(&[task.id]).await.unwrap().remove(0);
+        let key = axle::store::PrKey {
+            forge: "github".into(),
+            host: f.host(),
+            repo_path: "acme/web".into(),
+            number: 1,
+        };
+        let heads = vec![(1, prs[0].3.clone())];
+        let req = AutoMergeRequest {
+            key: &key,
+            up_to: 1,
+            heads: &heads,
+            evidence: &[],
+            stack: false,
+            since: None,
+            origin: Some(task.id),
+            owner: true,
+            owner_intent: Some("00000000-0000-4000-8000-0000000000f1"),
+        };
+        let client = f.state.merger.clone().unwrap();
+        let e = f
+            .state
+            .delivery
+            .engine_auto_merge(&client, &task, &pr, &req)
+            .await;
+        assert!(
+            matches!(e, MergeEffect::Already(ref why) if why.contains("cancelled")),
+            "{e:?}"
+        );
+        assert!(f.merges().is_empty(), "the stale decision sends nothing");
+    }
+);

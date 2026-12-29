@@ -78,6 +78,9 @@ pub struct AutoMergeRequest<'a> {
     pub origin: Option<crate::domain::TaskId>,
     /// The owner asked for it (`owner_merge`): audited as the owner's merge, not auto-merge's.
     pub owner: bool,
+    /// The owner's request this merge was decided for (its id), when `owner`: the send goes
+    /// only while that request, not a later one, still stands.
+    pub owner_intent: Option<&'a str>,
 }
 
 fn short(sha: &str) -> &str {
@@ -1256,8 +1259,9 @@ impl DeliveryService {
             .ok()
     }
 
-    /// Whether the owner's merge request still stands on the bottom of `req`'s run: Cancel
-    /// after the decision sends nothing.
+    /// Whether the owner's merge request the decision was for still stands on the bottom of
+    /// `req`'s run: Cancel after the decision sends nothing, nor does a newer request (which
+    /// gets its own decision).
     async fn owner_still_asks(&self, req: &AutoMergeRequest<'_>) -> Result<bool, DeliveryError> {
         let Some((n, _)) = req.heads.first() else {
             return Ok(false);
@@ -1273,7 +1277,8 @@ impl DeliveryService {
                 std::slice::from_ref(&key),
             )
             .await?;
-        Ok(crate::delivery::engine::owner_merge::requested(&marks).is_some())
+        Ok(crate::delivery::engine::owner_merge::requested(&marks)
+            .is_some_and(|r| req.owner_intent == Some(r.intent.as_str())))
     }
 
     /// Pauses (or resumes) auto-merge on PR `pr` (`key` its engine key): the pause mark

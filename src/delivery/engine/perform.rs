@@ -157,6 +157,7 @@ impl ServicePerformer {
                 since: requested_at.or(t.resumed_from),
                 origin: origin.or(Some(t.task.id)),
                 owner: *owner,
+                owner_intent: None,
             };
             return Some(
                 match self
@@ -225,6 +226,11 @@ impl ServicePerformer {
             since: t.resumed_from,
             origin: Some(t.task.id),
             owner,
+            // The decision's key ends with the request it was decided for.
+            owner_intent: action
+                .idempotency_key
+                .rsplit_once(":owner:")
+                .map(|(_, intent)| intent),
         };
         Some(
             match self

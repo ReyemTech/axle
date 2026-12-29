@@ -1382,10 +1382,9 @@ pub(super) async fn merge(
         .operator_task_dispatch(op.token, request_id)
         .await
         .map_err(ApiError::internal)?
+        && let Some(prs) = recorded_merge(&state, &op, &p, id, &asked).await?
     {
-        return recorded_merge(&state, &op, &p, id, &asked)
-            .await
-            .map(accepted);
+        return Ok(accepted(prs));
     }
     if state
         .store
@@ -1418,9 +1417,11 @@ pub(super) async fn merge(
             .await
             .map_err(ApiError::internal)?
             .ok_or_else(|| ApiError::internal("merge idempotency row disappeared"))?;
-        return recorded_merge(&state, &op, &p, id, &asked)
-            .await
-            .map(accepted);
+        return match recorded_merge(&state, &op, &p, id, &asked).await? {
+            Some(prs) => Ok(accepted(prs)),
+            // Another request held the reservation, abandoned, and it was just removed.
+            None => Err(conflict("merge_in_progress")),
+        };
     }
     let status = match state
         .delivery
@@ -1478,27 +1479,34 @@ async fn settle_merge(
         .map_err(ApiError::internal)
 }
 
+/// How long a reservation may stand with no mark written before a retry takes it over: a
+/// request runs in seconds, so one older than this was abandoned (the server stopped).
+const MERGE_RESERVATION_TTL: time::Duration = time::Duration::minutes(2);
+
 /// What a request meeting the ledger row `p` of its id answers. Another task or body:
 /// `request_id_reused`. Completed: the PRs it accepted. Still reserved: `merge_in_progress`,
 /// unless its marks are in (the stack's bottom PR, written last, carries its id), when the
-/// row is completed now. None of these writes a mark.
+/// row is completed now. None of these writes a mark. `Ok(None)`: an abandoned reservation
+/// (older than `MERGE_RESERVATION_TTL`, no mark) was removed, so the request goes on.
 async fn recorded_merge(
     state: &AppState,
     op: &Operator,
     p: &crate::store::OperatorTaskDispatch,
     id: TaskId,
     asked: &serde_json::Value,
-) -> Result<Vec<i64>, ApiError> {
+) -> Result<Option<Vec<i64>>, ApiError> {
     let stored: serde_json::Value =
         serde_json::from_str(&p.payload).unwrap_or(serde_json::Value::Null);
     if p.task != id || stored.get("merge") != Some(asked) {
         return Err(conflict("request_id_reused"));
     }
     if p.completed {
-        return Ok(stored["prs"]
-            .as_array()
-            .map(|a| a.iter().filter_map(|n| n.as_i64()).collect())
-            .unwrap_or_default());
+        return Ok(Some(
+            stored["prs"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|n| n.as_i64()).collect())
+                .unwrap_or_default(),
+        ));
     }
     let intent = p.request_id.to_string();
     let Some(current) = state
@@ -1508,11 +1516,19 @@ async fn recorded_merge(
         .map_err(ApiError::internal)?
         .filter(|s| s.intent.as_deref() == Some(intent.as_str()))
     else {
+        if p.created_at + MERGE_RESERVATION_TTL < state.clock.now() {
+            state
+                .store
+                .settle_operator_task_dispatch(op.token, p.request_id, None)
+                .await
+                .map_err(ApiError::internal)?;
+            return Ok(None);
+        }
         return Err(conflict("merge_in_progress"));
     };
     let prs = current.run_numbers();
     settle_merge(state, op, p.request_id, asked, &prs).await?;
-    Ok(prs)
+    Ok(Some(prs))
 }
 
 pub(super) async fn merge_approve(

@@ -707,3 +707,63 @@ store_matrix!(
         assert!(!marked(loser).await, "no mark on the loser's PR");
     }
 );
+
+store_matrix!(
+    operator_merge_takes_over_an_abandoned_reservation,
+    |store: Arc<dyn Store>| async move {
+        let f = fx(store).await;
+        let task = f.task(&[(9, "f9", "main", sha('a'), &["docs/a.md"])]).await;
+        let device = f.device().await;
+        let path = format!("/v1/operator/tasks/{task}/merge");
+        let (_, view) = f.call("GET", &path, &device, None).await;
+        let body = json!({"request_id": R1, "fingerprint": view["fingerprint"]});
+        let (status, first) = f.call("POST", &path, &device, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        // A reservation left by a server that stopped before writing a mark: the same id
+        // waits while it is fresh, and takes it over once it is old.
+        let (_, after) = f
+            .call("POST", &format!("{path}/cancel"), &device, Some(json!({})))
+            .await;
+        assert_eq!(after["ok"], true);
+        let (_, view) = f.call("GET", &path, &device, None).await;
+        let body = json!({"request_id": R2, "fingerprint": view["fingerprint"]});
+        let me = f
+            .state
+            .store
+            .operator_task_dispatch(
+                {
+                    let (_, me) = f.call("GET", "/v1/operator/me", &device, None).await;
+                    me["token_id"].as_str().unwrap().parse().unwrap()
+                },
+                R1.parse().unwrap(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let stale = axle::store::OperatorTaskDispatch {
+            request_id: R2.parse().unwrap(),
+            payload:
+                json!({"merge": {"fingerprint": view["fingerprint"], "approve_high_risk": false}})
+                    .to_string(),
+            completed: false,
+            created_at: f.state.clock.now(),
+            ..me
+        };
+        assert!(
+            f.state
+                .store
+                .insert_operator_task_dispatch(&stale)
+                .await
+                .unwrap()
+        );
+        let (status, busy) = f.call("POST", &path, &device, Some(body.clone())).await;
+        assert_eq!(
+            (status, &busy["error"]),
+            (StatusCode::CONFLICT, &json!("merge_in_progress"))
+        );
+        f.clock.advance(time::Duration::minutes(3));
+        let (status, taken) = f.call("POST", &path, &device, Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{taken}");
+        assert_eq!(taken["prs"], json!([9]));
+    }
+);
