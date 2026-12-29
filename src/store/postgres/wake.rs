@@ -302,10 +302,11 @@ impl PostgresStore {
                                        AND (detail IS NULL OR detail <> 'coalesced')),
                     COUNT(*) FILTER (WHERE outcome = 'sent' AND task_id = $4
                                        AND created_at >= $5),
-                    COUNT(*) FILTER (WHERE outcome IN ('failed', 'held', 'refused')
-                                       AND task_id = $4),
-                    COUNT(*) FILTER (WHERE outcome = 'sent' AND task_id IS NOT NULL
-                                       AND detail IS NULL
+                    COUNT(*) FILTER (WHERE task_id = $4
+                                       AND (outcome IN ('failed', 'refused')
+                                            OR (outcome = 'held' AND created_at >= $5))),
+                    COUNT(*) FILTER (WHERE outcome = 'expired' AND task_id IS NOT NULL
+                                       AND detail IS NULL AND created_at >= $6
                                        AND (answered IS NULL OR created_at > answered))
                FROM (SELECT session_id, outcome, detail, task_id, created_at,
                             MAX(CASE WHEN outcome IN ('claimed', 'delivered')
@@ -322,6 +323,7 @@ impl PostgresStore {
         .bind(q.hour_since)
         .bind(q.task.map(|t| t.as_uuid()))
         .bind(q.gap_since)
+        .bind(q.unanswered_since)
         .fetch_all(&mut *self.db.read().await?)
         .await?;
         rows.into_iter()

@@ -338,9 +338,12 @@ impl SqliteStore {
                               AND (detail IS NULL OR detail <> 'coalesced') THEN 1 ELSE 0 END),
                     SUM(CASE WHEN outcome = 'sent' AND task_id = ?5 AND created_at >= ?6
                              THEN 1 ELSE 0 END),
-                    SUM(CASE WHEN outcome IN ('failed', 'held', 'refused') AND task_id = ?5
+                    SUM(CASE WHEN task_id = ?5
+                              AND (outcome IN ('failed', 'refused')
+                                   OR (outcome = 'held' AND created_at >= ?6))
                              THEN 1 ELSE 0 END),
-                    SUM(CASE WHEN outcome = 'sent' AND task_id IS NOT NULL AND detail IS NULL
+                    SUM(CASE WHEN outcome = 'expired' AND task_id IS NOT NULL
+                              AND detail IS NULL AND created_at >= ?7
                               AND (answered IS NULL OR created_at > answered)
                              THEN 1 ELSE 0 END)
                FROM (SELECT session_id, outcome, detail, task_id, created_at,
@@ -359,6 +362,7 @@ impl SqliteStore {
         .bind(ts::enc(q.hour_since))
         .bind(q.task.map(|t| t.to_string()))
         .bind(ts::enc(q.gap_since))
+        .bind(ts::enc(q.unanswered_since))
         .fetch_all(&mut *self.db.read().await?)
         .await?;
         rows.into_iter()

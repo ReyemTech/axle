@@ -762,8 +762,9 @@ async fn wake_round(
                     busy.replayed(session);
                     continue;
                 }
-                // The gap is older than the server keeps events: what it held is gone. Durable state is what is left: the session's mail stays in its
-                // inbox for the next turn (the hooks show it), and its tasks are unchanged.
+                // The gap is older than the server keeps events: what it held is gone.
+                // Durable state is what is left: the session's mail stays in its inbox for
+                // the next turn (the hooks show it), and its tasks are unchanged.
                 if event == REPLAY_GONE {
                     busy.replayed(session);
                     bridge.problem(

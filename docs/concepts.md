@@ -477,15 +477,19 @@ note "held by the subscription limit". API-key sessions and sessions with no usa
 are never skipped; they go after those with a reading. A wake the human caused (**Start now**,
 an approved request) only ranks by headroom and skips nobody. When headroom decided the
 pick, the `routed` event's note says so: "Picked: most headroom (Claude 34% used)" or
-"Picked: only session under the limit". A session whose wake failed, was held or was refused is not
-tried again for that task for an hour; after that it is tried again like any other. A session
-that left 3 task wakes unanswered within the hour (no claim since them, nor a delivered wake
-without a task) is not picked for routed work until it answers or the hour passes; a
-human-caused wake still reaches it. Steers into a busy turn do not count.
+"Picked: only session under the limit". A session whose wake failed or was refused is not
+tried again for that task for an hour, and one whose wake was held (it could not be taken yet) not
+for 5 minutes; after that it is tried again like any other. A session that left 3 task wakes
+unanswered within 15 minutes (its bridge reported each one sent, and the reservation expired
+with no claim since them, nor a delivered wake without a task) is not picked for routed work
+until it answers or the 15 minutes pass; a human-caused wake still reaches it. A reservation
+whose wake the bridge never reported sent expires as `undelivered` and does not count, nor do
+steers into a busy turn.
 
 Each session the router passes over is logged `skipped` in the wake log (`axl wake explain`) with
 why: `subscription_limit` (its account is at the limit), `unanswered` (the 3 unanswered wakes
-above), `task_gave_up` (a failed, held or refused wake about this task within the hour),
+above), `task_gave_up` (a failed or refused wake about this task within the hour, or a held one
+within 5 minutes),
 `live_claim_cap: 3/3` (it already holds as many live `claimed` leases as
 `work.max_parallel_builds` allows; a plan being drafted does not count), or the cap that held it, such as
 "session cap: 1 wake per minute", "session cap: 30 wakes per hour" or "task gap: 1 wake per

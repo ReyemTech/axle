@@ -641,7 +641,9 @@ session 403. A `task_id` must be the session's current reservation or the task o
 `sent` wake; any other task, including one that does not exist, is 404
 (`this session was not woken for that task`) and nothing is recorded. The bridge waits at most 30 seconds for its adapter (the
 Codex adapter up to 16 minutes, since a wake that may not steer waits for the running turn
-to end), then reports `failed`. A bridge whose adapter has no working channel opens no wake
+to end), then reports `failed`. A reservation whose wake was never reported `sent` expires
+in the wake log as `expired` with detail `undelivered`, and does not count toward the
+session's `unanswered` skip. A bridge whose adapter has no working channel opens no wake
 stream and reports no `wake_channel` in its heartbeat.
 
 ## `POST /v1/receiver`

@@ -41,7 +41,7 @@ use crate::store::{
 };
 use guards::{
     GuardError, PEER_WAKES_PER_PAIR_HOUR, PEER_WAKES_PER_SESSION_HOUR, SESSION_WAKES_PER_HOUR,
-    SESSION_WAKES_PER_MINUTE, TASK_WAKE_GAP, UNANSWERED_WAKES,
+    SESSION_WAKES_PER_MINUTE, TASK_WAKE_GAP, UNANSWERED_WAKES, UNANSWERED_WINDOW,
 };
 
 fn wake_event(
@@ -122,8 +122,11 @@ pub const COALESCED: &str = "coalesced";
 /// review replies, the PR author's account) caused the event it would report.
 pub const CAUSED_BY_OWNER: &str = "caused by the owner";
 /// The wake-log detail of a router skip: the session left `UNANSWERED_WAKES` task wakes
-/// unanswered this hour.
+/// unanswered within `UNANSWERED_WINDOW`.
 const UNANSWERED: &str = "unanswered";
+/// The wake-log detail of an `expired` reservation whose wake the session's bridge never
+/// reported sent: the session cannot have answered it, so it does not count as unanswered.
+const UNDELIVERED: &str = "undelivered";
 /// The window the peer-wake budgets count over.
 const PEER_WINDOW: Duration = Duration::HOUR;
 /// The triggers the peer-wake budgets count: a peer's task post and its direct message.
@@ -1338,15 +1341,12 @@ impl WakeService {
                     }
                 }
             } else {
-                let reason = if !human_trigger(trigger) {
-                    cap_hold_of(c, true, trigger)
-                } else {
-                    None
-                }
-                .or_else(|| {
-                    c.is_some_and(|c| c.task_gave_up > 0)
-                        .then_some("task_gave_up")
-                });
+                // A give-up names the session's own answer about this task, so it is logged
+                // ahead of the task gap its wake also set.
+                let reason = c
+                    .is_some_and(|c| c.task_gave_up > 0)
+                    .then_some("task_gave_up")
+                    .or_else(|| cap_hold_of(c, true, trigger));
                 if let Some(reason) = reason {
                     self.log(Attempt {
                         trigger,
@@ -3963,7 +3963,8 @@ impl WakeService {
         // Turns whose end was lost count as idle again, so what waits on them goes out.
         self.release_stuck_turns().await?;
         for (session, task) in self.store.expire_reservations(now).await? {
-            self.follow_up(session, task, WakeOutcome::Expired, None, now)
+            let detail = (!self.wake_reached(session, task).await?).then(|| UNDELIVERED.into());
+            self.follow_up(session, task, WakeOutcome::Expired, detail, now)
                 .await?;
         }
         for wait in due_limit_continues {
@@ -3984,6 +3985,84 @@ impl WakeService {
         }
         self.fire_all_pending().await?;
         self.place_queued().await?;
+        Ok(())
+    }
+
+    /// Whether the bridge reported `session`'s newest wake (about `task`, else the wake's
+    /// own task) sent: a `wake_sent` history event from it since that wake. A wake with no
+    /// task counts as reached; no unanswered count reads it.
+    async fn wake_reached(&self, session: SessionId, task: Option<TaskId>) -> StoreResult<bool> {
+        let Some(last) = self.store.last_wake_sent(session).await? else {
+            return Ok(false);
+        };
+        let Some(task) = task.or(last.task_id) else {
+            return Ok(true);
+        };
+        let id = session.to_string();
+        Ok(self
+            .store
+            .task_events_of_kind(&[task], TaskEventKind::WakeSent)
+            .await?
+            .iter()
+            .any(|e| {
+                e.at >= last.at
+                    && e.payload.as_ref().is_some_and(|p| {
+                        p["session_id"].as_str() == Some(id.as_str()) && p["deferred"].is_null()
+                    })
+            }))
+    }
+
+    /// A `Sent` report that came after its reservation expired as `undelivered` (a harness
+    /// that held the wake): the wake did reach the session, so a plain `expired` row is
+    /// appended for it and it counts as unanswered, unless a claim or delivery since the
+    /// expiry already answered it. The log is never rewritten.
+    async fn confirm_late(
+        &self,
+        session: SessionId,
+        task: TaskId,
+        last: &WakeAttempt,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        let expired = AttemptQuery {
+            kind: WakeKind::Wake,
+            outcome: WakeOutcome::Expired,
+            session: Some(session),
+            task: Some(task),
+            from_agent: None,
+            triggers: None,
+            since: last.at,
+            per_prompt: false,
+        };
+        let newest = self.store.wake_attempts(&expired, 1).await?;
+        let Some(undelivered) = newest
+            .first()
+            .filter(|e| e.detail.as_deref() == Some(UNDELIVERED))
+        else {
+            return Ok(());
+        };
+        // A claim or delivery since the expiry already answered the wake (`wake_caps` reads
+        // the session's newest one, any task): an expiry logged now would count it unanswered.
+        for outcome in [WakeOutcome::Claimed, WakeOutcome::Delivered] {
+            let answered = AttemptQuery {
+                outcome,
+                task: None,
+                since: undelivered.at,
+                ..expired.clone()
+            };
+            if self.store.count_wake_attempts(&answered).await? > 0 {
+                return Ok(());
+            }
+        }
+        self.log(Attempt {
+            trigger: last.trigger,
+            task: Some(task),
+            session: Some(session),
+            from: last.from_agent_id,
+            outcome: WakeOutcome::Expired,
+            detail: None,
+            at: now,
+        })
+        .await?;
         Ok(())
     }
 
@@ -4178,10 +4257,11 @@ impl WakeService {
 
     /// What a session's bridge reports about a wake. `Failed`, `Held` and `Refused` clear the
     /// session's reservation when it is task-less or for `task`, are logged with a
-    /// `wake_failed` history event, and the router passes that session over for the task for
-    /// an hour. `Sent` (the prompt reached the harness) adds a `wake_sent` history event; the
-    /// router already logged the `sent` row the caps count. Other outcomes are logged as they
-    /// are.
+    /// `wake_failed` history event, and the router passes that session over for the task:
+    /// for an hour after `Failed` or `Refused`, for the task gap after `Held`. `Sent` (the
+    /// prompt reached the harness) adds a `wake_sent` history event, which marks a later
+    /// expiry of the reservation as unanswered rather than `undelivered`; the router already
+    /// logged the `sent` row. Other outcomes are logged as they are.
     ///
     /// A report may name only a task the session was woken for: its current reservation or
     /// its newest `sent` wake. Any other task (another session's, or an unknown one) is
@@ -4236,7 +4316,10 @@ impl WakeService {
                 }
             }
             WakeOutcome::Sent => {
-                if let Some(t) = task {
+                // A report naming no task confirms the session's newest wake, whose task (a
+                // deferred batch's) is what its expiry is checked against (`wake_reached`).
+                let last = self.store.last_wake_sent(session).await?;
+                if let Some(t) = task.or_else(|| last.as_ref().and_then(|l| l.task_id)) {
                     self.note(
                         t,
                         TaskEventKind::WakeSent,
@@ -4245,6 +4328,9 @@ impl WakeService {
                         now,
                     )
                     .await?;
+                    if let Some(last) = &last {
+                        self.confirm_late(session, t, last, now).await?;
+                    }
                 }
                 self.emit(Event::WakeResult {
                     session,
@@ -4491,6 +4577,7 @@ impl WakeService {
                 minute_since: now - Duration::minutes(1),
                 hour_since: now - Duration::hours(1),
                 gap_since: now - TASK_WAKE_GAP,
+                unanswered_since: now - UNANSWERED_WINDOW,
             })
             .await?
             .into_iter()
@@ -4543,9 +4630,9 @@ impl WakeService {
         Ok(caps.get(&session).is_some_and(|c| c.task_recent > 0))
     }
 
-    /// Whether a wake of `session` for `task` failed, was held or was refused within the
-    /// last hour: the router passes the session over for the task until then, then tries it
-    /// again (a give-up is never permanent).
+    /// Whether a wake of `session` for `task` failed or was refused within the last hour,
+    /// or was held within the task gap: the router passes the session over for the task
+    /// until then, then tries it again (a give-up is never permanent).
     pub(crate) async fn gave_up(&self, session: SessionId, task: TaskId) -> StoreResult<bool> {
         let caps = self
             .caps_of(&[session], Some(task), self.clock.now())
