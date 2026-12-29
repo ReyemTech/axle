@@ -51,6 +51,8 @@ const EXPECTED: &[(&str, Hints)] = &[
     ("knowledge_post", (false, false, false, false)),
     ("knowledge_list", (true, false, true, false)),
     ("knowledge_get", (true, false, true, false)),
+    // Archives with a reason (history keeps it); again on the same note changes nothing.
+    ("knowledge_forget", (false, false, true, false)),
     // Without `capabilities` it only reads; with them it replaces the whole profile, and the
     // same list again changes nothing.
     ("capability_profile", (false, true, true, false)),

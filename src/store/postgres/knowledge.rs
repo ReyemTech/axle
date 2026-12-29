@@ -367,13 +367,17 @@ impl PostgresStore {
         Ok(Some((f, events)))
     }
 
-    pub(super) async fn set_finding_status(&self, c: &FindingStatusChange) -> StoreResult<bool> {
+    pub(super) async fn set_finding_status(
+        &self,
+        c: &FindingStatusChange<'_>,
+    ) -> StoreResult<bool> {
         let id = c.id.as_uuid();
         let mut tx = begin(&self.db).await?;
         let Some(cur) = read(&mut tx, id).await? else {
             return Ok(false);
         };
-        let Some((status, pinned, kind, prev)) = status_step(c.action, cur.status, cur.pinned)
+        let Some((status, pinned, kind, prev)) =
+            status_step(c.action, cur.status, cur.pinned, c.reason)
         else {
             return Ok(false);
         };

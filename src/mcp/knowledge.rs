@@ -1,4 +1,4 @@
-//! `knowledge_post`, `knowledge_list` and `knowledge_get`: Knowledge's tools (rules in
+//! `knowledge_post`, `knowledge_list`, `knowledge_get` and `knowledge_forget`: Knowledge's tools (rules in
 //! `service::knowledge`). A note's title, body and evidence come back framed as their
 //! author's words;
 //! `/v1/knowledge` returns the same objects ([`finding_json`]).
@@ -100,6 +100,14 @@ pub struct KnowledgeGetParams {
     pub version: Option<i64>,
     /// The first line to return, from 1. Default 1.
     pub from_line: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct KnowledgeForgetParams {
+    /// The note's or doc's id, in your home project.
+    pub id: String,
+    /// Why it is forgotten (at most 500 characters), in your own words.
+    pub reason: String,
 }
 
 type ToolResult = Result<Value, ToolError>;
@@ -205,6 +213,27 @@ pub(crate) async fn post_as(
         "superseded": posted.superseded,
         "resolved": resolved,
     }))
+}
+
+/// `knowledge_forget`: forgets a note of `me`'s home project. `forgotten` false: it was
+/// already archived (or forgotten).
+pub(crate) async fn forget_as(
+    state: &crate::http::AppState,
+    me: &Resolved,
+    p: KnowledgeForgetParams,
+) -> ToolResult {
+    let project = home(me)?;
+    let id: FindingId = parse("finding", &p.id)?;
+    let forgotten = knowledge::forget(
+        &*state.store,
+        project,
+        Some(me.agent.id),
+        id,
+        &p.reason,
+        state.clock.now(),
+    )
+    .await?;
+    Ok(json!({ "id": id, "forgotten": forgotten, "guard_days": knowledge::FORGET_GUARD_DAYS }))
 }
 
 /// Lists for `me`, ranked by its reservations and held tasks when the params name none.

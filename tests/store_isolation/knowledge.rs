@@ -51,6 +51,7 @@ pg_scope_matrix!(
         let step = FindingStatusChange {
             id: f.id,
             action: FindingAction::Archive,
+            reason: None,
             agent: None,
             now: T0,
         };

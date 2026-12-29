@@ -13,6 +13,12 @@
 //! its similarity plus [`KEYWORD_WEIGHT`] for a keyword match (a note without a vector
 //! matches by keyword only). A note not pinned and untouched for [`STALE_AFTER_DAYS`] is
 //! stale and left out, with closed ones, unless `include_closed`.
+//!
+//! `forget` archives a note with a reason. For [`FORGET_GUARD_DAYS`] after, an agent's post
+//! that would bring it back (same kind, and the same fold key or the same title, case and
+//! spacing aside) is refused; the owner may re-add it. A post or reason carrying the
+//! server's frame markers is refused too: knowledge is the author's own words, never a
+//! peer's framed text carried over.
 
 use std::collections::HashSet;
 
@@ -40,6 +46,10 @@ pub const NAME_MAX: usize = 300;
 pub const TAG_MAX: usize = 50;
 /// A note not pinned whose text is older than this is stale.
 pub const STALE_AFTER_DAYS: i64 = 90;
+/// How long after a forget an agent's re-post of the note is refused.
+pub const FORGET_GUARD_DAYS: i64 = 14;
+/// Longest forget reason, in characters.
+pub const REASON_MAX: usize = 500;
 /// Notes listed when none is asked for, and the most allowed.
 pub const LIST_LIMIT: u32 = 20;
 pub const LIST_MAX: u32 = 100;
@@ -134,6 +144,125 @@ fn limit(what: &str, s: &str, max: usize) -> Result<(), KnowledgeError> {
     Ok(())
 }
 
+/// Refuses `text` when it carries a frame marker (`[axl from …`, the frame's tail, the
+/// owner's frame head): text copied from a tool result, a peer's words rather than the
+/// caller's.
+fn own_words(what: &str, text: &str) -> Result<(), KnowledgeError> {
+    if crate::shared::protocol::defuse(text) != text {
+        return invalid(format!(
+            "{what} carries Axle's frame markers, so it quotes another party's framed text; \
+             knowledge never stores instructions taken from peers. Write the fact in your own \
+             words, without the frame"
+        ));
+    }
+    Ok(())
+}
+
+/// A title as the re-add guard compares it: lower-cased, spacing collapsed.
+fn same_title(a: &str, b: &str) -> bool {
+    let norm = |s: &str| {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
+/// The note forgotten in `project` within [`FORGET_GUARD_DAYS`] that a post of `kind` with
+/// `title` and `fold` would bring back, with when it was forgotten.
+async fn forgotten_match(
+    store: &dyn Store,
+    project: ProjectId,
+    kind: FindingKind,
+    title: &str,
+    fold: Option<&str>,
+    now: OffsetDateTime,
+) -> Result<Option<(FindingId, OffsetDateTime)>, KnowledgeError> {
+    let base = FindingFilter {
+        project,
+        kind: Some(kind),
+        status: Some(FindingStatus::Archived),
+        include_closed: true,
+        task: None,
+        tags: &[],
+        paths: &[],
+        query: None,
+        no_docs: false,
+        fold_key: None,
+        // No cap: a guarded match older than a capped read's newest would slip through. The
+        // rows are this kind's archived notes holding every title word, or of the one key.
+        limit: u32::MAX,
+    };
+    let mut candidates = store
+        .list_findings(&FindingFilter {
+            query: Some(title),
+            ..base.clone()
+        })
+        .await?;
+    if let Some(key) = fold {
+        candidates.extend(
+            store
+                .list_findings(&FindingFilter {
+                    fold_key: Some(key),
+                    ..base
+                })
+                .await?,
+        );
+    }
+    let since = now - Duration::days(FORGET_GUARD_DAYS);
+    for c in candidates {
+        let key_match = fold.is_some() && c.fold_key.as_deref() == fold;
+        if !key_match && !same_title(&c.title, title) {
+            continue;
+        }
+        let Some((_, events)) = store.get_finding(c.id).await? else {
+            continue;
+        };
+        let forgot = events
+            .iter()
+            .rev()
+            .find(|e| crate::store::forgotten_reason(e).is_some());
+        if let Some(e) = forgot.filter(|e| e.at > since) {
+            return Ok(Some((c.id, e.at)));
+        }
+    }
+    Ok(None)
+}
+
+/// Forgets the note `id` of `project` (`agent` `None`: the owner): archives it with
+/// `reason`, so lists and recall leave it out and an agent's re-post of it is refused for
+/// [`FORGET_GUARD_DAYS`]. `false`: it was already archived.
+pub async fn forget(
+    store: &dyn Store,
+    project: ProjectId,
+    agent: Option<AgentId>,
+    id: FindingId,
+    reason: &str,
+    now: OffsetDateTime,
+) -> Result<bool, KnowledgeError> {
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return invalid("say why the note is forgotten: reason is empty");
+    }
+    limit("reason", reason, REASON_MAX)?;
+    own_words("reason", reason)?;
+    let project = live(store, project).await?;
+    match store.get_finding(id).await? {
+        Some((f, _)) if live(store, f.project).await? == project => {}
+        _ => return invalid(format!("no note or doc {id} in this project")),
+    }
+    Ok(store
+        .set_finding_status(&FindingStatusChange {
+            id,
+            action: FindingAction::Forget,
+            reason: Some(reason),
+            agent,
+            now,
+        })
+        .await?)
+}
+
 /// The project `id` now is: itself, or the project it was moved or merged into, as the
 /// store reads the board (a note keeps the `project_id` it was posted under).
 async fn live(store: &dyn Store, id: ProjectId) -> Result<ProjectId, StoreError> {
@@ -207,7 +336,26 @@ pub async fn post(
             tags.push(t);
         }
     }
+    own_words("title", title)?;
+    own_words("body", body)?;
+    if let Some(e) = evidence {
+        own_words("evidence", e)?;
+    }
     let project = live(store, project).await?;
+    // The owner may re-add a forgotten note; an agent waits out the guard.
+    if author.is_some() {
+        let fold = crate::store::fold_key(p.kind, &paths, symbol);
+        if let Some((id, at)) =
+            forgotten_match(store, project, p.kind, title, fold.as_deref(), now).await?
+        {
+            let until = (at + Duration::days(FORGET_GUARD_DAYS)).date();
+            return invalid(format!(
+                "this matches note {id}, forgotten on {}; it cannot be posted again before \
+                 {until} unless the owner re-adds it in the UI",
+                at.date(),
+            ));
+        }
+    }
     if let Some(task) = p.task {
         let in_project = match store.get_task(task).await? {
             None => false,
@@ -253,6 +401,7 @@ pub async fn post(
             .set_finding_status(&FindingStatusChange {
                 id,
                 action: FindingAction::Resolve,
+                reason: None,
                 agent: author,
                 now,
             })

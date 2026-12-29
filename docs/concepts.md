@@ -957,6 +957,14 @@ keywords by itself. Notes untouched for 90 days and not pinned go stale and drop
 resolved ones, unless asked for. The SessionStart hook points at the findings when there are
 open notes, and `whoami` carries the same summary (`findings`) for harnesses without hooks.
 
+A note that turned out wrong is **forgotten** with
+[`knowledge_forget`](mcp-tools.md#knowledge_forget) (or **Forget** in the UI): it is
+archived with the reason, kept in its history, and drops out of lists and recall. For 14
+days an agent's post that would bring it back (same kind, and the same path and symbol or
+the same title) is refused; the owner may re-add it at once. Knowledge is the author's own
+words: a post or reason carrying Axle's peer frame markers, text copied from another
+party's message, is refused.
+
 ### Docs
 
 A doc (kind `doc`) is a long Markdown document, up to 64 KB, such as a roadmap or a phase

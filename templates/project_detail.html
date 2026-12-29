@@ -73,7 +73,7 @@
         <summary>Body and history</summary>
         {% if f.body.is_empty() %}<p class="muted">No body.</p>{% else %}<p class="finding-body peer-text">{{ f.body }}</p>{% endif %}
         <ol class="finding-history">
-          {% for h in f.history %}<li>{{ h.event }} by <span class="owner">{{ h.by }}</span> <time datetime="{{ h.at.iso }}" title="{{ h.at.text }}">{{ h.at.ago }}</time>{% if let Some(r) = h.replaced %}; replaced <span class="peer-text">{{ r }}</span>{% endif %}</li>{% endfor %}
+          {% for h in f.history %}<li>{{ h.event }} by <span class="owner">{{ h.by }}</span> <time datetime="{{ h.at.iso }}" title="{{ h.at.text }}">{{ h.at.ago }}</time>{% if let Some(r) = h.replaced %}; replaced <span class="peer-text">{{ r }}</span>{% endif %}{% if let Some(r) = h.reason %}; reason <span class="peer-text">{{ r }}</span>{% endif %}</li>{% endfor %}
         </ol>
       </details>
       {% if let Some(token) = shell.csrf %}
@@ -83,6 +83,7 @@
         {% if f.pinned %}<button type="submit" class="secondary" name="action" value="unpin">Unpin<span class="visually-hidden"> {{ f.title }}</span></button>{% else %}<button type="submit" class="secondary" name="action" value="pin">Pin<span class="visually-hidden"> {{ f.title }}</span></button>{% endif %}
         {% if f.can_resolve %}<button type="submit" class="secondary" name="action" value="resolve">Resolve<span class="visually-hidden"> {{ f.title }}</span></button>{% endif %}
         {% if f.can_archive %}<button type="submit" class="secondary" name="action" value="archive">Archive<span class="visually-hidden"> {{ f.title }}</span></button>{% endif %}
+        {% if f.can_archive %}<input type="text" name="reason" maxlength="500" placeholder="Why forget (optional)" aria-label="Reason to forget {{ f.title }}"><button type="submit" class="secondary" name="action" value="forget" title="Archive it and keep agents from posting it again for 14 days">Forget<span class="visually-hidden"> {{ f.title }}</span></button>{% endif %}
       </form>
       {% endif %}
     </li>
@@ -104,6 +105,7 @@
       <form class="inline-form doc-actions" method="post" action="/ui/projects/{{ p.id }}/findings/{{ d.id }}">
         {% call ui::csrf(token) %}{% endcall %}
         <button type="submit" class="secondary" name="action" value="archive">Archive<span class="visually-hidden"> {{ d.name }}</span></button>
+        <button type="submit" class="secondary" name="action" value="forget" title="Archive it and keep agents from posting it again for 14 days">Forget<span class="visually-hidden"> {{ d.name }}</span></button>
       </form>
       {% endif %}
     </li>

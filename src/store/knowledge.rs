@@ -5,7 +5,9 @@
 //!   and [`fold_key`] (updating it and recording a `folded` event with the replaced values);
 //!   a `failed` note also supersedes the open `patch_summary` with that fold key; a `doc` post
 //!   whose title, body and tags equal the open doc's writes nothing (`unchanged`);
-//! - `set_finding_status` resolves, archives, pins or unpins, guarded on the current state;
+//! - `set_finding_status` resolves, archives, forgets, pins or unpins, guarded on the current
+//!   state; a forget is an archive whose `archived` event records `forgotten` and its reason
+//!   (the event kinds are a CHECK list, so it needs no migration);
 //! - `set_finding_embedding` stores a vector only while the note's title and body are the
 //!   ones embedded; a fold clears it, so `list_findings_needing_embedding` lists the note
 //!   again.
@@ -86,6 +88,9 @@ pub enum FindingAction {
     Resolve,
     /// Any status but `archived` to `archived`.
     Archive,
+    /// An archive with a reason ([`FindingStatusChange::reason`]): its event records
+    /// `forgotten`, and the service refuses an agent's re-post of it for a while.
+    Forget,
     /// Unpinned to pinned.
     Pin,
     /// Pinned to unpinned.
@@ -194,9 +199,11 @@ pub struct FindingFilter<'a> {
 
 /// A curation step (`set_finding_status`).
 #[derive(Debug, Clone, Copy)]
-pub struct FindingStatusChange {
+pub struct FindingStatusChange<'a> {
     pub id: FindingId,
     pub action: FindingAction,
+    /// What a `Forget` records as its reason; other actions ignore it.
+    pub reason: Option<&'a str>,
     /// `None`: the owner.
     pub agent: Option<AgentId>,
     pub now: OffsetDateTime,
@@ -252,6 +259,15 @@ pub(crate) fn supersedes(kind: FindingKind) -> &'static [FindingKind] {
         FindingKind::Suggestion => &[FindingKind::Suggestion],
         FindingKind::Doc => &[FindingKind::Doc],
     }
+}
+
+/// The reason `e` recorded when it forgot its note; `None` when it is not a forget.
+pub fn forgotten_reason(e: &FindingEvent) -> Option<&str> {
+    let p = e.previous.as_ref()?;
+    if e.event != FindingEventKind::Archived || p.get("forgotten")? != &Value::Bool(true) {
+        return None;
+    }
+    Some(p.get("reason").and_then(Value::as_str).unwrap_or_default())
 }
 
 /// A `doc` post that changes nothing of the open doc (title, body, tags) writes nothing.
@@ -322,9 +338,20 @@ pub(crate) fn status_step(
     action: FindingAction,
     status: FindingStatus,
     pinned: bool,
+    reason: Option<&str>,
 ) -> Option<(FindingStatus, bool, FindingEventKind, Value)> {
     use FindingAction as A;
     match action {
+        A::Forget if status != FindingStatus::Archived => Some((
+            FindingStatus::Archived,
+            pinned,
+            FindingEventKind::Archived,
+            serde_json::json!({
+                "status": status.as_str(),
+                "forgotten": true,
+                "reason": reason.unwrap_or_default(),
+            }),
+        )),
         A::Resolve if status == FindingStatus::Open => Some((
             FindingStatus::Resolved,
             pinned,

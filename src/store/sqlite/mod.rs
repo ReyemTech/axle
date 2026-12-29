@@ -2256,7 +2256,7 @@ impl Store for SqliteStore {
         SqliteStore::get_finding(self, id).await
     }
 
-    async fn set_finding_status(&self, c: &super::FindingStatusChange) -> StoreResult<bool> {
+    async fn set_finding_status(&self, c: &super::FindingStatusChange<'_>) -> StoreResult<bool> {
         SqliteStore::set_finding_status(self, c).await
     }
 

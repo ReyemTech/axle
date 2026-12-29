@@ -402,6 +402,7 @@ store_matrix!(curation_steps_are_guarded_and_recorded, |store: Arc<
     let step = |action, agent| FindingStatusChange {
         id,
         action,
+        reason: None,
         agent,
         now: T0 + Duration::minutes(1),
     };
@@ -518,6 +519,7 @@ store_matrix!(
         s.set_finding_status(&FindingStatusChange {
             id: a.id,
             action: FindingAction::Pin,
+            reason: None,
             agent: None,
             now: T0,
         })
@@ -703,6 +705,7 @@ store_matrix!(embeddings_are_kept_until_the_text_changes, |store: Arc<
     s.set_finding_status(&FindingStatusChange {
         id: f.id,
         action: FindingAction::Archive,
+        reason: None,
         agent: None,
         now: T0,
     })
@@ -999,3 +1002,60 @@ store_matrix!(
         assert!(list_ids(&*env.store, exact("b.md")).await.is_empty());
     }
 );
+
+store_matrix!(forget_archives_with_a_recorded_reason, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store).await;
+    let post = |title: &'static str| {
+        let env = &env;
+        async move {
+            env.store
+                .post_finding(&note(env, FindingKind::Fact, title, &[], None, 0))
+                .await
+                .unwrap()
+                .finding
+                .id
+        }
+    };
+    let (a, b) = (post("a").await, post("b").await);
+    let step = |id, action, reason| FindingStatusChange {
+        id,
+        action,
+        reason,
+        agent: Some(env.agent),
+        now: T0 + Duration::minutes(1),
+    };
+    let s = &env.store;
+    assert!(
+        s.set_finding_status(&step(a, FindingAction::Forget, Some("wrong")))
+            .await
+            .unwrap()
+    );
+    // Already archived: neither forget nor archive applies again.
+    assert!(
+        !s.set_finding_status(&step(a, FindingAction::Forget, Some("again")))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !s.set_finding_status(&step(a, FindingAction::Archive, None))
+            .await
+            .unwrap()
+    );
+    let (f, events) = s.get_finding(a).await.unwrap().unwrap();
+    assert_eq!(f.status, FindingStatus::Archived);
+    let last = events.last().unwrap();
+    assert_eq!(last.event, FindingEventKind::Archived);
+    assert_eq!(axle::store::forgotten_reason(last), Some("wrong"));
+    assert_eq!(last.agent, Some(env.agent));
+    assert_eq!(last.previous.as_ref().unwrap()["status"], "open");
+    // A plain archive is not a forget.
+    assert!(
+        s.set_finding_status(&step(b, FindingAction::Archive, Some("ignored")))
+            .await
+            .unwrap()
+    );
+    let (_, events) = s.get_finding(b).await.unwrap().unwrap();
+    assert_eq!(axle::store::forgotten_reason(events.last().unwrap()), None);
+});

@@ -386,14 +386,18 @@ impl SqliteStore {
         Ok(Some((f, events)))
     }
 
-    pub(super) async fn set_finding_status(&self, c: &FindingStatusChange) -> StoreResult<bool> {
+    pub(super) async fn set_finding_status(
+        &self,
+        c: &FindingStatusChange<'_>,
+    ) -> StoreResult<bool> {
         let in_scope = self.db.scope();
         let id = c.id.to_string();
         let mut tx = self.db.write().await?;
         let Some(cur) = read(&mut tx, in_scope, &id).await? else {
             return Ok(false);
         };
-        let Some((status, pinned, kind, prev)) = status_step(c.action, cur.status, cur.pinned)
+        let Some((status, pinned, kind, prev)) =
+            status_step(c.action, cur.status, cur.pinned, c.reason)
         else {
             return Ok(false);
         };

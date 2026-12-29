@@ -2798,7 +2798,10 @@ impl Store for PausingStore {
         self.inner.get_finding(id).await
     }
 
-    async fn set_finding_status(&self, c: &axle::store::FindingStatusChange) -> StoreResult<bool> {
+    async fn set_finding_status(
+        &self,
+        c: &axle::store::FindingStatusChange<'_>,
+    ) -> StoreResult<bool> {
         self.before("set_finding_status").await;
         self.inner.set_finding_status(c).await
     }

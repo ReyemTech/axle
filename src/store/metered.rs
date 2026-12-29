@@ -3465,7 +3465,7 @@ impl Store for MeteredStore {
         self.timed("get_finding", self.inner.get_finding(id)).await
     }
 
-    async fn set_finding_status(&self, c: &FindingStatusChange) -> StoreResult<bool> {
+    async fn set_finding_status(&self, c: &FindingStatusChange<'_>) -> StoreResult<bool> {
         self.timed("set_finding_status", self.inner.set_finding_status(c))
             .await
     }

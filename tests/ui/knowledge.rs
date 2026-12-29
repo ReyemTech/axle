@@ -1,5 +1,5 @@
 //! Knowledge in the UI: the project page's Findings section (kinds and statuses in
-//! words, filters, the owner's Pin, Unpin, Resolve and Archive) and the task page's list. Also its Docs section and the doc page.
+//! words, filters, the owner's Pin, Unpin, Resolve, Archive and Forget) and the task page's list. Also its Docs section and the doc page.
 
 use super::*;
 use axle::clock::Clock;
@@ -289,6 +289,54 @@ async fn the_owner_pins_unpins_resolves_and_archives() {
         .post_form(&path, Some(&cookie), &form(&csrf, &[("action", "delete")]))
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn the_owner_forgets_a_note_with_a_reason() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(INFRA, "mac", "claude-code").await;
+    let project = a.agent.project_id.unwrap();
+    let id = note(&app, &a, FindingKind::Fact, "a fact", None, None).await;
+    let path = format!("/ui/projects/{project}/findings/{id}");
+    let csrf = csrf_for(&app, &cookie).await;
+    let r = app
+        .post_form(
+            &path,
+            Some(&cookie),
+            &form(&csrf, &[("action", "forget"), ("reason", "no longer true")]),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(status_of(&app, id).await, (FindingStatus::Archived, false));
+    let page = app
+        .get(&page_of(project, "?closed=on"), Some(&cookie))
+        .await;
+    let history = select_texts(&page, ".finding-history li").join("\n");
+    assert!(
+        history.contains("forgotten by you") && history.contains("reason no longer true"),
+        "{history}"
+    );
+    // The agent cannot post it back inside the guard.
+    let again = post(
+        &*app.state.store,
+        project,
+        Some(a.agent.id),
+        PostInput {
+            kind: FindingKind::Fact,
+            title: "a fact".into(),
+            body: None,
+            evidence: None,
+            paths: vec!["src/store/mod.rs".into()],
+            symbol: Some("a_fact".into()),
+            task: None,
+            tags: vec![],
+            resolve: None,
+        },
+        app.clock.now(),
+    )
+    .await;
+    assert!(again.is_err());
 }
 
 #[tokio::test]

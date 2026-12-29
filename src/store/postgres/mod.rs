@@ -2273,7 +2273,7 @@ impl Store for PostgresStore {
         PostgresStore::get_finding(self, id).await
     }
 
-    async fn set_finding_status(&self, c: &super::FindingStatusChange) -> StoreResult<bool> {
+    async fn set_finding_status(&self, c: &super::FindingStatusChange<'_>) -> StoreResult<bool> {
         PostgresStore::set_finding_status(self, c).await
     }
 

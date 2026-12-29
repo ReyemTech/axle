@@ -1,6 +1,6 @@
 # MCP tools
 
-Axle serves 30 tools over MCP, both through `axl bridge` (stdio) and directly at `/mcp`
+Axle serves 31 tools over MCP, both through `axl bridge` (stdio) and directly at `/mcp`
 (Streamable HTTP). This page is the reference: what each tool does, its parameters, its
 errors, and an example.
 
@@ -23,7 +23,7 @@ project, after the rest, with their descriptions and results framed as
 | Delegations | [`delegation_list`](#delegation_list), [`delegation_get`](#delegation_get) |
 | Fleet | [`run_context`](#run_context) |
 | Session handoff | [`session_handoff`](#session_handoff) |
-| Knowledge | [`knowledge_post`](#knowledge_post), [`knowledge_list`](#knowledge_list), [`knowledge_get`](#knowledge_get) |
+| Knowledge | [`knowledge_post`](#knowledge_post), [`knowledge_list`](#knowledge_list), [`knowledge_get`](#knowledge_get), [`knowledge_forget`](#knowledge_forget) |
 | Task sizing and fit | [`capability_profile`](#capability_profile) |
 
 ## Conventions
@@ -122,6 +122,7 @@ decide what to run without asking (for example, auto-approve read-only tools):
 | `knowledge_post` | no | no | no | no |
 | `knowledge_list` | yes | no | yes | no |
 | `knowledge_get` | yes | no | yes | no |
+| `knowledge_forget` | no | no | yes | no |
 | `capability_profile` | no | yes | yes | no |
 
 `tests/mcp_annotations.rs` pins this table: a new tool, or a changed hint, fails it until the
@@ -1748,7 +1749,10 @@ split it into several docs`, `a doc needs exactly one path: its name, such as
 .planning/ROADMAP.md`, `a doc takes no symbol: its path is its name`, `at most 8 paths`, `at
 most 8 tags`, `tag "…" must be one word, without spaces`, `task … is not a task of this
 project`, `finding … is not an open note of this project`, `knowledge belongs to a project;
-this session has none`.
+this session has none`, `body carries Axle's frame markers, so it quotes another party's
+framed text; …` (and the same for `title` and `evidence`: write the fact in your own words),
+`this matches note …, forgotten on …; it cannot be posted again before … unless the owner
+re-adds it in the UI`.
 
 ### `knowledge_list`
 
@@ -1804,6 +1808,29 @@ returned, and `versions` lists them all, without bodies. It also reads a short n
 Errors: ``pass exactly one of `id` or `path` ``, `no open doc named "…"`, `no note or doc … in
 this project`, `version … does not exist; this one has 1 to …`, `finding id "…" is not a
 valid id`.
+
+### `knowledge_forget`
+
+| Parameter | Type | Notes |
+|---|---|---|
+| `id` | string | A note's or doc's id, in your home project. Required. |
+| `reason` | string | Why it is forgotten, at most 500 characters, in your own words. Required. |
+
+Retires a note or doc that is wrong or no longer true: it is archived, the history records
+who forgot it and the reason (nothing is deleted), and it drops out of `knowledge_list`
+(it still shows, archived, with `include_closed`), the SessionStart pointer and `whoami`.
+For 14 days after, an agent's `knowledge_post` of the same kind with the same first path and
+symbol, or the same title (ignoring case and spacing), is refused; after that it is allowed
+again, and the owner may re-add it in the UI at any time. `forgotten` is false when the note
+was already archived or forgotten (nothing changes).
+
+```json
+{ "id": "01a2…", "forgotten": true, "guard_days": 14 }
+```
+
+Errors: `say why the note is forgotten: reason is empty`, `reason is longer than 500
+characters`, `reason carries Axle's frame markers, …`, `no note or doc … in this project`,
+`finding id "…" is not a valid id`, `knowledge belongs to a project; this session has none`.
 
 ## Task sizing and fit
 
