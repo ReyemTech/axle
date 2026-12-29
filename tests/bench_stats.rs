@@ -591,6 +591,37 @@ bench_matrix!(
                 })
                 .await;
                 println!("BENCH {b:<8} rows read {tag}: {m} merge days, {w} waits, {p} deployed");
+                // Velocity and feature flow (`store::velocity`): printed, not held.
+                let (vf, _) = filters(project, days);
+                let vf = &vf;
+                timed(b, &format!("velocity_merges {tag}"), RUNS, || async {
+                    st.velocity_merges(vf).await.unwrap().len()
+                })
+                .await;
+                timed(b, &format!("feature_flow {tag}"), RUNS, || async {
+                    st.feature_flow(vf).await.unwrap().len()
+                })
+                .await;
+                timed(b, &format!("wip_spans {tag}"), RUNS, || async {
+                    st.wip_spans(vf).await.unwrap().len()
+                })
+                .await;
+                timed(b, &format!("release_cadence {tag}"), RUNS, || async {
+                    st.release_cadence(vf).await.unwrap().lags.len()
+                })
+                .await;
+                timed(b, &format!("merge_queue_events {tag}"), RUNS, || async {
+                    st.merge_queue_events(vf).await.unwrap().len()
+                })
+                .await;
+                timed(b, &format!("velocity report {tag}"), RUNS, || async {
+                    axle::service::velocity::velocity_report(&**st, vf)
+                        .await
+                        .unwrap()
+                        .features
+                        .len()
+                })
+                .await;
             }
         }
         let report = |days: &'static str| async move {

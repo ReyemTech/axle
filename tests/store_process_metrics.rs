@@ -656,3 +656,304 @@ store_matrix!(
         assert_eq!(rows, vec![("migrations".to_string(), 3, 0)]);
     }
 );
+
+fn window(project: Option<ProjectId>) -> axle::store::DeliveryMergeFilter {
+    axle::store::DeliveryMergeFilter {
+        project,
+        since: SINCE,
+        until: NOW,
+    }
+}
+
+store_matrix!(velocity_merges_read_the_window_with_sizes, |store: Arc<
+    dyn Store,
+>| async move {
+    use axle::delivery::followups::RevertMarks;
+    use axle::store::DeliveryMergeWrite;
+    let work = Work::new(&store, "github.com/acme/metrics").await;
+    let other = Work::new(&store, "github.com/acme/other").await;
+    let mine = work.create("mine").await;
+    let theirs = other.create("theirs").await;
+    work.link(&mine, "acme/metrics", 1).await;
+    work.link(&mine, "acme/metrics", 2).await;
+    work.link(&mine, "acme/metrics", 3).await;
+    other.link(&theirs, "acme/other", 4).await;
+    let revert = RevertMarks::default();
+    let in_window = SINCE + Duration::days(1);
+    for (repo, number, title, merged_at, release) in [
+        ("acme/metrics", 1, "feat: in the window", in_window, false),
+        ("acme/metrics", 2, "chore: release", in_window, true),
+        (
+            "acme/metrics",
+            3,
+            "fix: before it",
+            SINCE - Duration::hours(1),
+            false,
+        ),
+        ("acme/other", 4, "feat: elsewhere", in_window, false),
+    ] {
+        store
+            .record_delivery_merge(&DeliveryMergeWrite {
+                repo,
+                number,
+                title,
+                merge_sha: None,
+                merged_at,
+                merged_by: None,
+                is_release: release,
+                revert: &revert,
+                body_read: false,
+                files: &[],
+                hunks: None,
+                base_hunks: None,
+                observed_at: None,
+                additions: Some(10 * number),
+                deletions: Some(number),
+                opened_at: Some(merged_at - Duration::hours(2)),
+            })
+            .await
+            .unwrap();
+    }
+    let mine = store
+        .velocity_merges(&window(Some(work.project)))
+        .await
+        .unwrap();
+    assert_eq!(mine.len(), 1, "{mine:?}");
+    let m = &mine[0];
+    assert_eq!((m.number, m.title.as_str()), (1, "feat: in the window"));
+    assert_eq!((m.additions, m.deletions), (Some(10), Some(1)));
+    assert_eq!(m.opened_at, Some(in_window - Duration::hours(2)));
+    assert_eq!(m.merged_at, in_window);
+    // Every project: both non-release merges of the window.
+    let all = store.velocity_merges(&window(None)).await.unwrap();
+    assert_eq!(all.iter().map(|m| m.number).collect::<Vec<_>>(), [1, 4]);
+    // A later write without a size keeps the stored one.
+    store
+        .record_delivery_merge(&DeliveryMergeWrite {
+            repo: "acme/metrics",
+            number: 1,
+            title: "feat: in the window",
+            merge_sha: None,
+            merged_at: in_window,
+            merged_by: None,
+            is_release: false,
+            revert: &revert,
+            body_read: false,
+            files: &[],
+            hunks: None,
+            base_hunks: None,
+            observed_at: None,
+            additions: None,
+            deletions: None,
+            opened_at: None,
+        })
+        .await
+        .unwrap();
+    let again = store
+        .velocity_merges(&window(Some(work.project)))
+        .await
+        .unwrap();
+    assert_eq!(again, mine);
+});
+
+store_matrix!(feature_flow_needs_a_pr_in_the_tree, |store: Arc<
+    dyn Store,
+>| async move {
+    let work = Work::new(&store, "github.com/acme/metrics").await;
+    work.clock.advance(SINCE - START + Duration::hours(1));
+    let t = SINCE + Duration::hours(1);
+    let feature = work.create("feature").await;
+    work.claim(&feature).await;
+    let child = work
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: work.project,
+                parent_id: Some(feature.id),
+                title: "step".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    work.claim(&child).await;
+    work.link(&child, "acme/metrics", 9).await;
+    let done = |task: axle::domain::TaskId| {
+        let work = &work;
+        async move {
+            work.tasks
+                .complete(
+                    &work.owner,
+                    task,
+                    Completion {
+                        summary: "Done".into(),
+                        ..Completion::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+    };
+    work.clock.advance(Duration::hours(10));
+    done(child.id).await;
+    let lone = work.create("no pull request").await;
+    work.claim(&lone).await;
+    work.clock.advance(Duration::hours(38));
+    if store.get_task(feature.id).await.unwrap().unwrap().status != TaskStatus::Done {
+        done(feature.id).await;
+    }
+    done(lone.id).await;
+    let features = store
+        .feature_flow(&window(Some(work.project)))
+        .await
+        .unwrap();
+    assert_eq!(features.len(), 1, "{features:?}");
+    let f = &features[0];
+    assert_eq!(f.task_id, feature.id);
+    assert_eq!(f.started_at, Some(t));
+    assert_eq!(f.done_at - t, Duration::hours(48));
+    assert_eq!(f.steps, 1);
+    // The tree's spans come with it: the child's work too.
+    assert!(
+        f.spans
+            .iter()
+            .any(|s| s.task_id == child.id && s.kind == "work"),
+        "{:?}",
+        f.spans
+    );
+    let elsewhere = store
+        .feature_flow(&window(Some(ProjectId::new())))
+        .await
+        .unwrap();
+    assert!(elsewhere.is_empty());
+});
+
+store_matrix!(wip_by_day_counts_each_status_once, |store: Arc<
+    dyn Store,
+>| async move {
+    use axle::domain::WaitingOn;
+    use axle::service::tasks::BlockInput;
+    let work = Work::new(&store, "github.com/acme/metrics").await;
+    work.delivery
+        .set_stages(
+            work.owner.project.as_ref().unwrap(),
+            vec![DeliveryStage::InPr, DeliveryStage::Merged],
+        )
+        .await
+        .unwrap();
+    let until = NOW;
+    let day = |d: i64| until - Duration::days(3 - d);
+    work.clock.advance(day(0) - START + Duration::hours(1));
+    let task = work.create("wip").await;
+    work.claim(&task).await;
+    work.clock.advance(day(1) - (day(0) + Duration::hours(1)));
+    work.tasks
+        .block_with(
+            &work.owner,
+            task.id,
+            BlockInput {
+                reason: Some("wait".into()),
+                waiting_on: Some(WaitingOn::External("vendor".into())),
+                ..BlockInput::default()
+            },
+        )
+        .await
+        .unwrap();
+    work.clock.advance(Duration::days(1));
+    work.claim(&task).await;
+    work.link(&task, "acme/metrics", 5).await;
+    let done = work
+        .tasks
+        .complete(
+            &work.owner,
+            task.id,
+            Completion {
+                summary: "Done".into(),
+                ..Completion::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(done.status, TaskStatus::Delivering);
+    let spans = store
+        .wip_spans(&axle::store::DeliveryMergeFilter {
+            project: Some(work.project),
+            since: until - Duration::days(3),
+            until,
+        })
+        .await
+        .unwrap();
+    let days = axle::service::velocity::wip_days(&spans, until, 3);
+    let rows: Vec<_> = days
+        .iter()
+        .map(|d| (d.claimed, d.blocked, d.review, d.delivering))
+        .collect();
+    assert_eq!(
+        rows,
+        [(1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 0, 1)],
+        "{spans:?}"
+    );
+});
+
+store_matrix!(merge_queue_events_are_written_once_by_key, |store: Arc<
+    dyn Store,
+>| async move {
+    use axle::store::{MergeQueueEventKind as K, MergeQueueEventWrite, queue_group_key};
+    let work = Work::new(&store, "github.com/acme/metrics").await;
+    let task = work.create("queued").await;
+    work.link(&task, "acme/metrics", 3).await;
+    let at = SINCE + Duration::hours(2);
+    let key = queue_group_key("acme/metrics", "ABC123", K::Dequeued);
+    let write = |reason: Option<&'static str>| MergeQueueEventWrite {
+        repo: "acme/metrics",
+        number: 3,
+        kind: K::Dequeued,
+        reason,
+        head: Some("abc123"),
+        at,
+        dedupe_key: &key,
+    };
+    // The group webhook first (no reason), then the read with the forge's reason.
+    assert!(store.record_merge_queue_event(&write(None)).await.unwrap());
+    assert!(
+        !store
+            .record_merge_queue_event(&write(Some("FAILED_CHECKS")))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .record_merge_queue_event(&write(Some("MANUAL")))
+            .await
+            .unwrap()
+    );
+    let merged_key = queue_group_key("acme/metrics", "def456", K::Merged);
+    store
+        .record_merge_queue_event(&MergeQueueEventWrite {
+            kind: K::Merged,
+            reason: None,
+            head: Some("def456"),
+            dedupe_key: &merged_key,
+            ..write(None)
+        })
+        .await
+        .unwrap();
+    let events = store
+        .merge_queue_events(&window(Some(work.project)))
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0].kind, K::Dequeued);
+    assert_eq!(events[0].reason.as_deref(), Some("FAILED_CHECKS"));
+    assert_eq!(events[0].project_id, Some(work.project));
+    let health = axle::service::velocity::merge_queue_health(&events);
+    assert_eq!(health.failure_rate, Some(0.5));
+    assert!(
+        store
+            .merge_queue_events(&window(Some(ProjectId::new())))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+});

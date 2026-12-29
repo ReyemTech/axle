@@ -279,7 +279,7 @@ async fn catalogue_rls_forced() {
             let want_check = "(scope_id = axl_current_scope())";
             assert_eq!(check.as_deref(), Some(want_check), "{table}: WITH CHECK");
         }
-        assert_eq!(scoped, 110);
+        assert_eq!(scoped, 111);
         admin.close().await;
     })
     .await;

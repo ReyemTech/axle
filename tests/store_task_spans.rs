@@ -321,9 +321,13 @@ store_matrix!(plan_waits_and_stages, |store: Arc<dyn Store>| async move {
             s(Delivery, "merged", 50, Some(50), "Reached merged"),
         ]
     );
+    // Completing into delivery opens the delivering stretch; the last stage ends it.
     assert_eq!(
         f.lane(task, Agent).await,
-        [s(Agent, "work", 0, Some(40), "Agent working")]
+        [
+            s(Agent, "work", 0, Some(40), "Agent working"),
+            s(Agent, "delivering", 40, Some(50), "Delivering"),
+        ]
     );
 });
 

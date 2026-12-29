@@ -41,6 +41,9 @@ async fn record(store: &dyn Store, number: i64, at: OffsetDateTime, title: &str,
             hunks: None,
             base_hunks: None,
             observed_at: None,
+            additions: None,
+            deletions: None,
+            opened_at: None,
         })
         .await
         .unwrap();
@@ -67,6 +70,9 @@ async fn record_file_only_fix(store: &dyn Store, number: i64, target: i64, at: O
             hunks: None,
             base_hunks: None,
             observed_at: None,
+            additions: None,
+            deletions: None,
+            opened_at: None,
         })
         .await
         .unwrap();
@@ -93,6 +99,9 @@ async fn record_revert(store: &dyn Store, number: i64, target: i64, at: OffsetDa
             hunks: None,
             base_hunks: None,
             observed_at: None,
+            additions: None,
+            deletions: None,
+            opened_at: None,
         })
         .await
         .unwrap();

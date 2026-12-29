@@ -431,6 +431,9 @@ async fn home_delivery_health_line() {
                 hunks: None,
                 base_hunks: None,
                 observed_at: None,
+                additions: None,
+                deletions: None,
+                opened_at: None,
             })
             .await
             .unwrap();

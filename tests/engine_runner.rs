@@ -910,6 +910,9 @@ async fn every_tick_runs_the_merge_guard() {
                 hunks: None,
                 base_hunks: None,
                 observed_at: None,
+                additions: None,
+                deletions: None,
+                opened_at: None,
             })
             .await
             .unwrap();

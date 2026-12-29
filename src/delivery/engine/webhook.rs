@@ -144,6 +144,8 @@ pub struct ReviewFact {
 pub struct GroupFact {
     pub number: i64,
     pub change: GroupChange,
+    /// The merge group's head commit, its identity (`None`: the payload names none).
+    pub head_sha: Option<String>,
 }
 
 /// What happened to a merge group.

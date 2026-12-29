@@ -884,13 +884,23 @@ pub async fn seed_delivery_merges(raw: &RawDb) {
     raw.execute(&format!(
         r#"INSERT INTO delivery_merges
            (project_id, repo, number, title, merge_sha, merged_at, merged_by_kind, is_release,
-            is_revert, reverts_sha, reverts_number, followup_of_number, followup_kind)
+            is_revert, reverts_sha, reverts_number, followup_of_number, followup_kind,
+            additions, deletions, opened_at)
            VALUES ('{P1}', 'acme/web', 7, 'feat: a', 'abc123', {}, 'ui', FALSE, FALSE, NULL,
-                   NULL, NULL, NULL),
+                   NULL, NULL, NULL, 12, 3, {}),
                   ('{P1}', 'acme/web', 8, 'Revert "feat: a"', 'def456', {}, 'forge', FALSE,
-                   TRUE, 'abc123', 7, 7, 'revert')"#,
+                   TRUE, 'abc123', 7, 7, 'revert', NULL, NULL, NULL)"#,
         ts(28),
+        ts(27),
         ts(29)
+    ))
+    .await;
+    raw.execute(&format!(
+        "INSERT INTO merge_queue_events
+           (id, project_id, repo, number, kind, reason, head, at, dedupe_key)
+           VALUES ('01900000-0000-7000-8000-000000002501', '{P1}', 'acme/web', 7, 'dequeued',
+                   'FAILED_CHECKS', 'abc999', {}, 'acme/web@abc999:dequeued')",
+        ts(27)
     ))
     .await;
     raw.execute(&format!(

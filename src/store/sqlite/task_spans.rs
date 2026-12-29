@@ -19,7 +19,7 @@ use crate::store::{
 use super::SqliteStore;
 use super::common::{ts, uuid_of};
 
-fn span_from(row: &SqliteRow) -> StoreResult<TaskSpan> {
+pub(super) fn span_from(row: &SqliteRow) -> StoreResult<TaskSpan> {
     let lane: String = row.try_get("lane")?;
     Ok(TaskSpan {
         id: uuid::Uuid::parse_str(row.try_get("id")?)

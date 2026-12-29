@@ -831,6 +831,15 @@ Structured questions on tasks waiting for you can be marked stale visually after
 This only marks an unanswered question in Needs you. Axle does not send a reminder or change the
 task because time passed.
 
+### Merge-queue history
+
+Axle records merge-queue events (groups formed, merged, invalidated, and PRs dequeued with
+GitHub's reason) as they arrive, for the merge-queue numbers in
+[Process metrics](process-metrics.md#velocity-and-feature-flow). Nothing configures it.
+The history starts at the upgrade that added it: GitHub keeps no queue history Axle could
+backfill. It needs the `merge_group` webhook event and a credential that can read merge
+queues, as the merge queue features already do.
+
 ### Fixed in this release
 
 These are not configurable yet:

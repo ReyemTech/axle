@@ -59,4 +59,5 @@ pub mod throttle;
 pub mod timeline;
 pub mod triggers;
 pub mod usage;
+pub mod velocity;
 pub mod wake;

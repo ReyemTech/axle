@@ -29,10 +29,11 @@ use crate::delivery::engine::github::webhook::{
     DELIVERY_HEADER, EVENT_HEADER, SIGNATURE_HEADER, parse, verify_signature,
 };
 use crate::delivery::engine::hints::enqueue_hints;
+use crate::delivery::engine::merge_queue::record_group;
 use crate::delivery::engine::patch::{WebhookPatch, apply_facts};
 use crate::delivery::engine::project::Projector;
 use crate::delivery::engine::review::Codex;
-use crate::delivery::engine::webhook::{WebhookDelivery, WebhookHint, WebhookKind};
+use crate::delivery::engine::webhook::{Fact, WebhookDelivery, WebhookHint, WebhookKind};
 use crate::delivery::github::resolver::{Binding, FORGE};
 use crate::delivery::github::task_sources::GithubTaskSource;
 use crate::delivery::links::RepoRef;
@@ -467,6 +468,11 @@ async fn work(
                     &delivery.facts,
                 )
                 .await?;
+                for fact in &delivery.facts {
+                    if let Fact::Group(g) = fact {
+                        record_group(&*t.store, &repo.path, g, received_at).await?;
+                    }
+                }
                 let hints: Vec<WebhookHint> = hints
                     .iter()
                     .filter(|h| !matches!(h, WebhookHint::Pr(n) if patched.settled.contains(n)))

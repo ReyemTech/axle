@@ -412,6 +412,7 @@ struct MergeGroupEvent {
 struct MergeGroup {
     head_ref: String,
     base_ref: String,
+    head_sha: Option<String>,
 }
 
 /// The prefix of a merge group's head branch: `gh-readonly-queue/<base>/pr-<n>-<sha>`.
@@ -630,7 +631,11 @@ pub fn parse(event: &str, bytes: &[u8], host: &str) -> Result<WebhookDelivery, W
                     (_, Some("dequeued")) => GroupChange::Dequeued,
                     _ => GroupChange::Invalidated,
                 };
-                facts.push(Fact::Group(GroupFact { number: n, change }));
+                facts.push(Fact::Group(GroupFact {
+                    number: n,
+                    change,
+                    head_sha: g.head_sha.clone(),
+                }));
                 hints.push(WebhookHint::Pr(n));
             }
             hints

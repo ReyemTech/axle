@@ -4,7 +4,7 @@
 
 use super::model::{CrState, PrSnapshot, SnapField};
 use super::project::{files_of, row_repo};
-use crate::delivery::followups::{RevertMarks, is_release_branch, revert_marks};
+use crate::delivery::followups::{RevertMarks, counted_path, is_release_branch, revert_marks};
 use crate::store::{DeliveryMergeWrite, Store, StoreResult, counted_files};
 
 /// The branch `snap` names as its repo's default: the change's own, else the one read with
@@ -69,6 +69,17 @@ impl MergeRecord {
     /// not say who merged yet, so the merger comes from Axle's records.
     pub fn write<'a>(&'a self, snap: &'a PrSnapshot) -> DeliveryMergeWrite<'a> {
         let c = &snap.change;
+        // The size is the counted files' lines; no file list read is no size.
+        let read = c.files_complete || !c.files.is_empty();
+        let lines = |f: fn(&crate::delivery::engine::model::ChangedFile) -> i64| {
+            read.then(|| {
+                c.files
+                    .iter()
+                    .filter(|x| counted_path(&x.path))
+                    .map(f)
+                    .sum()
+            })
+        };
         DeliveryMergeWrite {
             repo: &self.repo,
             number: c.number,
@@ -83,6 +94,9 @@ impl MergeRecord {
             hunks: self.hunks.as_deref(),
             base_hunks: self.base_hunks.as_deref(),
             observed_at: Some(snap.taken_at),
+            additions: lines(|f| f.additions),
+            deletions: lines(|f| f.deletions),
+            opened_at: c.opened_at,
         }
     }
 }

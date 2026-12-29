@@ -144,6 +144,80 @@ impl PrSnapshot {
     }
 }
 
+/// Records a merge group's change from its webhook (`store::velocity`): one row per group
+/// head and kind; a group without a head is not recorded.
+pub async fn record_group(
+    store: &dyn crate::store::Store,
+    repo: &str,
+    fact: &super::webhook::GroupFact,
+    at: OffsetDateTime,
+) -> crate::store::StoreResult<()> {
+    use super::webhook::GroupChange as G;
+    use crate::store::{MergeQueueEventKind as K, MergeQueueEventWrite, queue_group_key};
+    let Some(head) = fact.head_sha.as_deref() else {
+        return Ok(());
+    };
+    let kind = match fact.change {
+        G::ChecksRequested => K::Formed,
+        G::Merged => K::Merged,
+        G::Dequeued => K::Dequeued,
+        G::Invalidated => K::Invalidated,
+    };
+    let repo = super::project::row_repo(repo);
+    let key = queue_group_key(&repo, head, kind);
+    store
+        .record_merge_queue_event(&MergeQueueEventWrite {
+            repo: &repo,
+            number: fact.number,
+            kind,
+            reason: None,
+            head: Some(head),
+            at,
+            dedupe_key: &key,
+        })
+        .await
+        .map(|_| ())
+}
+
+/// Records `snap`'s removal from the queue (`PrSnapshot::dequeued`) unless `old` (the
+/// snapshot it replaces) already showed it: keyed by the group it names, so the group
+/// webhook's `dequeued` gets the read's reason, else by the removal's id.
+pub async fn record_removal(
+    store: &dyn crate::store::Store,
+    snap: &PrSnapshot,
+    old: Option<&PrSnapshot>,
+) -> crate::store::StoreResult<()> {
+    use crate::store::{
+        MergeQueueEventKind as K, MergeQueueEventWrite, queue_group_key, queue_removal_key,
+    };
+    let Some(r) = snap.dequeued() else {
+        return Ok(());
+    };
+    if old
+        .and_then(PrSnapshot::dequeued)
+        .is_some_and(|o| o.id == r.id)
+    {
+        return Ok(());
+    }
+    let repo = super::project::row_repo(&snap.repo.path);
+    let key = match &r.group_sha {
+        Some(g) => queue_group_key(&repo, g, K::Dequeued),
+        None => queue_removal_key(&repo, snap.change.number, &r.id),
+    };
+    store
+        .record_merge_queue_event(&MergeQueueEventWrite {
+            repo: &repo,
+            number: snap.change.number,
+            kind: K::Dequeued,
+            reason: r.reason.as_deref(),
+            head: r.group_sha.as_deref(),
+            at: r.at,
+            dedupe_key: &key,
+        })
+        .await
+        .map(|_| ())
+}
+
 #[cfg(test)]
 mod tests {
     use time::macros::datetime;
