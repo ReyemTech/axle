@@ -1,0 +1,31 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-worktree-add 1  axl 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-worktree\-add \- Create a linked worktree for a task: `.worktrees/<short id>` under the main checkout on a new branch `<short id>` from the default branch, with the ignored files `.worktreeinclude` selects copied and `worktree.shared_dirs` symlinked
+.SH SYNOPSIS
+\fBaxl worktree add\fR \fISHORT_ID\fR [\fB\-\-path\fR \fIPATH\fR] [\fB\-\-branch\fR \fIBRANCH\fR] [\fB\-\-base\fR \fIBASE\fR]
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Create a linked worktree for a task: `.worktrees/<short id>` under the main checkout on a new branch `<short id>` from the default branch, with the ignored files `.worktreeinclude` selects copied and `worktree.shared_dirs` symlinked
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-path\fR \fI<PATH>\fR
+Where to create the worktree (default: .worktrees/<short id> under the main checkout)
+.TP
+\fB\-\-branch\fR \fI<BRANCH>\fR
+The branch to check out: a new one is created; an existing one is checked out as is (default: <short id>)
+.TP
+\fB\-\-base\fR \fI<BASE>\fR
+The commit a new branch starts from (default: the default branch, e.g. origin/main)
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fISHORT_ID\fR>
+The task\*(Aqs short id (`axl\-xxxxxxxx`)

@@ -1,0 +1,23 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-worktree 1  axl 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-worktree \- Prepare task worktrees: `axl worktree add <short id>` creates one with the ignored files .worktreeinclude selects copied and worktree.shared_dirs symlinked
+.SH SYNOPSIS
+\fBaxl worktree\fR <\fIcommand\fR>
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Prepare task worktrees: `axl worktree add <short id>` creates one with the ignored files .worktreeinclude selects copied and worktree.shared_dirs symlinked
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH SUBCOMMANDS
+.TP
+\fBaxl\-worktree\-add\fR(1)
+Create a linked worktree for a task: `.worktrees/<short id>` under the main checkout on a new branch `<short id>` from the default branch, with the ignored files `.worktreeinclude` selects copied and `worktree.shared_dirs` symlinked

@@ -643,6 +643,44 @@ task whose short id is in the branch name (`.axle/specs/axl-1db6f3bf.toml` on
   or why not. Recording never changes the exit code, and `--no-report` skips it. See
   [Guardrails: Recording](guardrails.md#recording).
 
+## `axl worktree add`
+
+```text
+axl worktree add <short id> [--path <dir>] [--branch <name>] [--base <commit>]
+```
+
+Creates a linked git worktree for a task and prepares it from the checkout you run it in.
+By default the worktree is `.worktrees/<short id>` under the main checkout (also when run
+from another linked worktree) on a new branch named `<short id>` (`axl-1a2b3c4d`), started
+from the default branch (`origin/HEAD`, else the first of `origin/main`, `origin/master`,
+`main`, `master`). It does not fetch first.
+
+| Flag | What it does |
+|---|---|
+| `--path <dir>` | Create the worktree here instead; a relative path is from the current directory. |
+| `--branch <name>` | Check out this branch instead. A new name is created from the base; an existing branch is checked out as it is. |
+| `--base <commit>` | Start a new branch from this commit or ref. Refused with an existing branch. |
+
+After `git worktree add` it copies the ignored files `.worktreeinclude` and
+`worktree.include` select, and symlinks the directories `worktree.shared_dirs` names (see
+[Configuration: Task worktrees](configuration.md#task-worktrees-worktreeinclude-worktree)).
+It prints the paths it copied and linked, never their contents.
+
+- **Fails closed before it starts.** An existing destination, a bad short id or branch name,
+  an invalid `[worktree]` table or `.worktreeinclude` line, or a selected path that escapes
+  the repository, goes through `.git` or a symlink, exits 1 with every reason and creates
+  nothing.
+- **Never overwrites.** In the new worktree, a copy whose path is already there (a file the
+  base branch tracks) or is not ignored, or a link whose path exists, is skipped and reported.
+  The worktree and everything else stay; it exits 1 saying setup is incomplete and nothing
+  was removed.
+- **Records what it made.** `axle-worktree.json` in the worktree's own git dir
+  (`git rev-parse --git-dir` inside it) marks it as made by Axle, with its short id, branch,
+  base, source checkout, and the files copied, links made and steps that failed.
+
+Without `axl`, `git worktree add -b <short id> .worktrees/<short id> origin/main` from the
+project's own checkout makes the same worktree without the copies and links.
+
 ## `axl watch`
 
 ```text

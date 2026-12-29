@@ -515,8 +515,8 @@ fn instructions_send_claimed_work_to_a_subagent_worktree() {
     // The worktree comes from the project's own checkout, so its sessions keep the project.
     assert!(
         INSTRUCTIONS.contains(
-            "Create a task's worktree with `git worktree add` from the project's own checkout; \
-             never clone a local path for it"
+            "Create a task's worktree with `axl worktree add <short id>` (else `git worktree add`) \
+             from the project's own checkout; never clone a local path for it"
         ),
         "{INSTRUCTIONS}"
     );

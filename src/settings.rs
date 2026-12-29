@@ -3880,6 +3880,12 @@ pub fn parse_config(file: ConfigFile, text: &str) -> Result<ParsedConfig, Vec<St
             ("sources", _) => out.sources = source_list(file, v, &mut errors),
             ("context", ConfigFile::Repo) => out.context = context_table(v, &mut errors),
             ("extension", ConfigFile::Repo) => out.local_rules = local_rules(v, &mut errors),
+            // Read only by `axl worktree` on the machine; checked here, never a setting.
+            ("worktree", ConfigFile::Repo) => {
+                if let Err(errs) = crate::cli::worktree::parse_table(v) {
+                    errors.extend(errs);
+                }
+            }
             (other, _) => errors.push(format!("{} may not hold {other:?}", file.path())),
         }
     }

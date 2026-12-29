@@ -35,6 +35,7 @@ pub mod uninstall;
 pub mod upgrade;
 pub mod wake;
 pub mod watch;
+pub mod worktree;
 
 pub use install::{
     HarnessRow, InstallArgs, InstallEnv, InstallReport, Outcome, Prompt, ServiceFactory,
