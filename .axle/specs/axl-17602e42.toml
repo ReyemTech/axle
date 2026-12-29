@@ -1,7 +1,6 @@
 [[spec]]
 name = "worktree-add-safe-inputs"
 run = "cargo test --test cli worktree_add_"
-expect = "fail"
 
 [[spec]]
 name = "worktree-cleanup-preview"

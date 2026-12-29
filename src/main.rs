@@ -101,6 +101,9 @@ enum Command {
     /// Run this repository's guardrail rules (.axle/rules.toml) on the branch's diff and its
     /// acceptance specs (.axle/specs); exits 1 when a rule blocks with no --reason or a spec fails
     Check(axle::cli::check::CheckArgs),
+    /// Prepare task worktrees: `axl worktree add <short id>` creates one with the ignored
+    /// files .worktreeinclude selects copied and worktree.shared_dirs symlinked
+    Worktree(axle::cli::worktree::WorktreeArgs),
     /// The git pre-commit and pre-push guards `axl install --git-guard` installs: warn when
     /// staged files are reserved by other live work in the project, or when another agent's
     /// follow-up is fixing this branch's PR. Always exits 0 (never blocks a commit or push)
@@ -1041,6 +1044,7 @@ async fn run() -> ExitCode {
         }
         Command::Watch(args) => return axle::cli::watch::run(args).await,
         Command::Check(args) => return axle::cli::check::run(args).await,
+        Command::Worktree(args) => return axle::cli::worktree::run(args),
         Command::Hook { .. } | Command::Guard { .. } | Command::Statusline { .. } => {
             unreachable!("handled before argument parsing")
         }

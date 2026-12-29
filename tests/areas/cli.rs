@@ -59,3 +59,5 @@ mod usage_parsers;
 mod usage_prices;
 #[path = "../usage_reprice.rs"]
 mod usage_reprice;
+#[path = "../worktree_add.rs"]
+mod worktree_add;

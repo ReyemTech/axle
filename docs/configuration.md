@@ -494,7 +494,8 @@ delivery.auto_merge_tiers = { high = ["migrations/**"], low = [], default = "low
   declare its own declarative rules as `[[extension]]` entries named `local.*`
   (`kind = "rule"` only, no `net:` permission); they run in shadow until `[extensions] live`
   names them and you approve that change (see
-  [Repo-local rules](extensions.md#repo-local-rules)).
+  [Repo-local rules](extensions.md#repo-local-rules)). A `[worktree]` table is checked but
+  never a setting (see [Task worktrees](#task-worktrees-worktreeinclude-worktree)).
 - **Refused whole.** A file that does not parse, has no `version = 1`, names an unknown key,
   has a bad value, sets a key twice, names a key no file may set, or is over 128 KiB is
   refused as a whole. The last file that passed stays in force. The Settings page lists a
@@ -592,6 +593,42 @@ server's registered settings and project-specific references. The default path i
 `axle.toml`; pass a path named `config.toml` to validate a project file. Project-independent
 repo settings can be checked before the project is registered; schedules that name standing
 jobs require the project to exist on the server.
+
+#### Task worktrees (`.worktreeinclude`, `[worktree]`)
+
+[`axl worktree add`](cli.md#axl-worktree-add) reads two repo-local inputs from the checkout
+it runs in. They are machine-side only: the server checks a `[worktree]` table when it reads
+`.axle/config.toml` (a bad one refuses the file like any other error) but never turns it into
+settings, so nothing here shows on the Settings page or syncs to other projects.
+
+- **`.worktreeinclude`** at the repository root: one gitignore-style pattern per line (`#`
+  comments and blank lines skipped). A new worktree gets a copy of each file that matches a
+  pattern **and** is ignored by git in this checkout. Tracked files and untracked files git
+  does not ignore are never copied, nor is a file that is no longer ignored in the new
+  worktree.
+- **`.axle/config.toml`**:
+
+```toml
+version = 1
+
+[worktree]
+include = [".env.local", "config/*.secret.json"]   # more .worktreeinclude patterns
+shared_dirs = ["node_modules", "target"]           # symlinked, not copied
+
+[worktree.cleanup]
+idle_days = 14   # optional; unset (the default) turns idle cleanup off
+```
+
+| Key | Rule |
+|---|---|
+| `worktree.include` | Patterns added to `.worktreeinclude`'s, same syntax. |
+| `worktree.shared_dirs` | Directories relative to the repository root. Each must be a real directory (not a symlink) that git ignores; the new worktree gets a symlink to this checkout's copy. One that does not exist yet is skipped with a note. Use an ignore pattern without a trailing `/` (`node_modules`, not `node_modules/`): git does not match a symlink against a directory pattern, so `axl worktree add` warns that the link would show as untracked. |
+| `worktree.cleanup.idle_days` | At least 1. Reserved for worktree cleanup (not built yet); unset means no idle cleanup. |
+
+Every path and pattern is checked before anything is created, and any problem refuses the
+whole command: a pattern or directory naming `..` or `.git`, an absolute shared directory, a
+selected file or shared directory that is a symlink or resolves outside the repository, and
+unknown keys under `[worktree]`.
 
 #### Open a pull request from Settings
 
