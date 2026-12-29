@@ -1,17 +1,14 @@
 [[spec]]
 name = "offline-owner-wake-held-then-sent"
 run = "cargo test --test wake wake_deferred::an_offline_owners_wake_is_held_and_sent_when_it_returns"
-expect = "fail"
 
 [[spec]]
 name = "held-wake-expires-after-a-day"
 run = "cargo test --test wake wake_deferred::a_held_wake_expires_after_a_day_offline"
-expect = "fail"
 
 [[spec]]
 name = "repeated-offline-triggers-coalesce"
 run = "cargo test --test wake wake_deferred::repeated_triggers_while_offline_send_one_wake"
-expect = "fail"
 
 [[spec]]
 name = "poll-now-reopens-and-reconciles"

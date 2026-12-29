@@ -388,6 +388,9 @@ pub struct ServerConfig {
     /// Days of wake log kept (`AXL_WAKE_LOG_RETENTION_DAYS`, default 30); an hourly sweep
     /// deletes older rows. 0 keeps the log forever.
     pub wake_log_retention_days: u32,
+    /// Hours a wake for a session that stopped heartbeating (a sleeping laptop) is held
+    /// before it is dropped (`AXL_WAKE_HOLD_HOURS`, default 24). 0 skips such wakes.
+    pub wake_hold_hours: u32,
     /// Days the event outbox is kept (`AXL_OUTBOX_RETENTION_DAYS`, default 30). 0 disables
     /// pruning.
     pub outbox_retention_days: u32,
@@ -699,6 +702,7 @@ impl ServerConfig {
             },
             wake_max_depth: positive(&get, "AXL_WAKE_MAX_DEPTH", 2)?,
             wake_log_retention_days: non_negative(&get, "AXL_WAKE_LOG_RETENTION_DAYS", 30)?,
+            wake_hold_hours: non_negative(&get, "AXL_WAKE_HOLD_HOURS", 24)?,
             outbox_retention_days: non_negative(&get, "AXL_OUTBOX_RETENTION_DAYS", 30)?,
             slow_request_ms: non_negative(&get, "AXL_SLOW_REQUEST_MS", 1000)?,
             cookie_secure: boolean(&get, "AXL_COOKIE_SECURE", false)?,
@@ -932,6 +936,7 @@ mod tests {
         assert_eq!(c.rate_limit_burst, 100);
         assert_eq!(c.done_auto_ack_days, None);
         assert_eq!(c.wake_log_retention_days, 30);
+        assert_eq!(c.wake_hold_hours, 24);
         assert_eq!(c.outbox_retention_days, 30);
         assert_eq!(c.slow_request_ms, 1000);
         assert_eq!(c.db_pool_size, None);

@@ -8,6 +8,7 @@
 pub mod decide;
 pub mod fruitless;
 pub mod guards;
+mod held;
 mod new_task;
 mod not_routed;
 mod orphans;
@@ -297,6 +298,9 @@ pub struct WakeService {
     /// How long the event outbox is kept (`AXL_OUTBOX_RETENTION_DAYS`); `None` keeps it
     /// forever.
     outbox_retention: Option<Duration>,
+    /// How long an offline session's wakes are held (`AXL_WAKE_HOLD_HOURS`); `None` skips
+    /// them (see `held`).
+    wake_hold: Option<Duration>,
     events: Option<EventBus>,
     /// Counts every logged attempt (`axl_wakes_total`).
     metrics: Arc<crate::metrics::Metrics>,
@@ -991,6 +995,8 @@ impl WakeService {
                 .then(|| Duration::days(i64::from(cfg.wake_log_retention_days))),
             outbox_retention: (cfg.outbox_retention_days > 0)
                 .then(|| Duration::days(i64::from(cfg.outbox_retention_days))),
+            wake_hold: (cfg.wake_hold_hours > 0)
+                .then(|| Duration::hours(i64::from(cfg.wake_hold_hours))),
             events: None,
             metrics: Arc::new(crate::metrics::Metrics::new()),
             routing: RoutingLocks::default(),
@@ -1936,6 +1942,11 @@ impl WakeService {
                 .await;
         }
         if let Some(why) = self.unwakeable(session, now).await? {
+            // A sleeping machine gets it when it heartbeats again (see `held`).
+            if why == OFFLINE && self.holds_offline() && trigger != WakeTrigger::Restack {
+                self.defer(task, session, trigger, from, why, now).await?;
+                return Ok(None);
+            }
             self.skip_owner(task, session, trigger, from, why, now)
                 .await?;
             return Ok(None);
@@ -2199,6 +2210,15 @@ impl WakeService {
             // Nothing to send (most turn ends and heartbeats): no lock, no second read.
             return Ok(None);
         }
+        // A sleeping session cannot take them: nothing to write until one expires.
+        let now = self.clock.now();
+        if let Some(beat) = self.offline_since(session, now).await?
+            && rows
+                .iter()
+                .all(|r| self.held_until(r, Some(beat)).is_none_or(|at| now < at))
+        {
+            return Ok(None);
+        }
         let mut projects = vec![self.project_for_session(session).await?];
         for row in rows {
             if row.trigger == WakeTrigger::NewTask
@@ -2251,6 +2271,7 @@ impl WakeService {
         if effects.is_empty() {
             return Ok(None);
         }
+        let offline = self.offline_since(session, now).await?;
         let paused = self.store.server_settings().await?.wake_paused;
         if paused {
             for effect in &effects {
@@ -2264,7 +2285,10 @@ impl WakeService {
                     self.project_for_session(session).await?
                 };
                 let _decision = decide::decide_intent(
-                    decide::WakeIntent::gate(row.trigger, row.task, Some(session)),
+                    decide::WakeIntent {
+                        expires_at: self.held_until(row, offline),
+                        ..decide::WakeIntent::gate(row.trigger, row.task, Some(session))
+                    },
                     decide::Snapshot {
                         now,
                         wake_paused: true,
@@ -2378,7 +2402,10 @@ impl WakeService {
                     .quiet_hours_hold(Some(task.project_id), row.trigger)
                     .await?;
                 let decision = decide::decide_intent(
-                    decide::WakeIntent::gate(row.trigger, Some(task.id), Some(session)),
+                    decide::WakeIntent {
+                        expires_at: self.held_until(row, offline),
+                        ..decide::WakeIntent::gate(row.trigger, Some(task.id), Some(session))
+                    },
                     decide::Snapshot {
                         now,
                         wake_paused: false,
@@ -2467,7 +2494,10 @@ impl WakeService {
                 };
                 let quiet = self.quiet_hours_hold(home, row.trigger).await?;
                 let decision = decide::decide_intent(
-                    decide::WakeIntent::gate(row.trigger, None, Some(session)),
+                    decide::WakeIntent {
+                        expires_at: self.held_until(row, offline),
+                        ..decide::WakeIntent::gate(row.trigger, None, Some(session))
+                    },
                     decide::Snapshot {
                         now,
                         wake_paused: false,

@@ -541,10 +541,18 @@ the task's stack is checked, not only the current one, and a pending wake keeps 
 it was deferred for: one the human caused is never replaced by one they did not cause, a
 GitHub wake never replaces another kind, and failing CI or a conflict never replaces review
 feedback, so a wake is dropped only when none of its reasons holds any more. A session
-that cannot be woken at all (no wake channel, never reported its turn, or no heartbeat) gets
-nothing pending: the wake is logged `skipped` with why (for example "session offline" or
-"session has no wake channel"). A skipped review, CI or conflict wake also shows
-**wake failed** in the task's history, with why.
+that cannot be woken at all (no wake channel, or never reported its turn) gets nothing
+pending: the wake is logged `skipped` with why (for example "session has no wake channel").
+A skipped review, CI or conflict wake also shows **wake failed** in the task's history, with
+why.
+
+**Sleeping machines.** A session with a wake channel that stopped heartbeating (a laptop
+with its lid closed) is held for instead: its wake is deferred with "session offline" and
+sent on the first tick after the session heartbeats again, coalesced with anything else
+pending for it. A wake held for an offline session expires `AXL_WAKE_HOLD_HOURS` (24 by
+default) after its newest trigger or the session's last heartbeat, whichever is later, and
+is then logged `refused` with "expired"; `0` skips such wakes as before. Wakes held for a
+live session (paused wake-ups, quiet hours, busy, a cap) never expire.
 
 **A lost turn end does not block wakes forever.** A live session whose turn has read busy
 for longer than twice its project's `work.stall_minutes` (an hour by default) with no tool
