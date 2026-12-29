@@ -22,6 +22,12 @@ adds:
 - `multi_agent_v2 = true` under `[features]`, so a session can hand claimed work to a
   subagent in the task's own worktree. If you already set `features.multi_agent_v2` yourself,
   to `true` or `false`, install leaves it as it is and records nothing;
+- Axle's shared cargo cache root (`$AXLE_CARGO_CACHE_ROOT`, else
+  `${XDG_CACHE_HOME:-~/.cache}/axle/cargo`, which holds the build slots and their
+  `slot-N.lock` files) and `~/.cargo` in `[sandbox_workspace_write] writable_roots`, so
+  cargo inside Codex's workspace-write sandbox can write the `target-dir`/`build-dir` that
+  `scripts/install-cargo-sweeper.sh` set in `~/.cargo/config.toml`. Only directories that
+  exist are added, your own entries are kept, and a root already listed is left as yours;
 - the short instructions block in `AGENTS.md`.
 
 Everything outside those pieces, including your comments and key order, is left as it was,
@@ -30,7 +36,9 @@ and a `config.toml.axl-backup-<UTC timestamp>` copy is saved first.
 **Codex asks you to trust new hooks the next time it starts.** Review and approve them with
 `/hooks`; until you do, the bridge works but mail is not surfaced. `axl uninstall --harness
 codex` removes the block, and `multi_agent_v2` too when install set it (a `[features]` table
-install created goes with it; one you had keeps its other keys). `axl status` shows the
+install created goes with it; one you had keeps its other keys), and the `writable_roots`
+entries install added (yours stay; a `[sandbox_workspace_write]` table install created goes
+once it is empty). `axl status` shows the
 setting on a `Codex multi_agent_v2` line: `on (set by axl)`, `on (yours)`, `off (yours)` or
 `not set`. See the [CLI reference](../cli.md#axl-install).
 

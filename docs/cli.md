@@ -161,7 +161,7 @@ What it changes, per harness:
 | Harness | Bridge | Hooks | Where |
 |---|---|---|---|
 | Claude Code | yes | yes: SessionStart, UserPromptSubmit, PreToolUse (Agent/Task only), PostToolUse, Stop, Notification, SessionEnd, PreCompact, SubagentStart, SubagentStop | An Axle-owned plugin under `~/.axl/integrations/claude-code/`, linked into `~/.claude/skills/axle` (user-scope entries in `~/.claude.json` and `~/.claude/settings.json` as the fallback), and the rules block in `~/.claude/CLAUDE.md` |
-| Codex | yes | yes: SessionStart, PostToolUse, Stop, SessionEnd; with Codex 0.147.0 or later also PreToolUse (`spawn_agent` only), SubagentStart, SubagentStop | `~/.codex/config.toml` |
+| Codex | yes | yes: SessionStart, PostToolUse, Stop, SessionEnd; with Codex 0.147.0 or later also PreToolUse (`spawn_agent` only), SubagentStart, SubagentStop | `~/.codex/config.toml` (also Axle's cargo cache root and `~/.cargo` in `[sandbox_workspace_write] writable_roots`, when they exist; see [Codex](harnesses/codex.md)) |
 | GitHub Copilot CLI | yes | yes: sessionStart, postToolUse, agentStop | `$COPILOT_HOME/mcp-config.json`, `$COPILOT_HOME/hooks/axle.json` and `$COPILOT_HOME/copilot-instructions.md` (default `~/.copilot/`) |
 | OpenCode | yes | none: OpenCode has no shell hooks | `~/.config/opencode/` |
 | Qwen Code | yes | none; pull only | `~/.qwen/settings.json` and `~/.qwen/QWEN.md` |
