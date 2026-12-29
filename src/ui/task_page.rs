@@ -837,6 +837,8 @@ struct TaskPage {
     evidence: Option<Evidence>,
     plan: Option<PlanView>,
     specs: Option<SpecsView>,
+    /// The holder's spec change that waits on the owner (a claimed task only).
+    spec_change: Option<super::needs::SpecChangeView>,
     /// A decision was refused because the plan changed.
     plan_changed: bool,
     /// The latest plan's automatic approval, while it waits on the owner.
@@ -1773,6 +1775,22 @@ pub(super) async fn render_task_page_with(
         }
         _ => None,
     };
+    // A task whose holder ever proposed a spec change reads its history: the approved specs
+    // follow an approved change, and a pending one is shown to decide.
+    let history = if plan.is_some()
+        && !store
+            .latest_task_events(&[id], TaskEventKind::SpecChangeProposed)
+            .await?
+            .is_empty()
+    {
+        Some(store.task_events(id).await?)
+    } else {
+        None
+    };
+    let spec_change = history
+        .as_deref()
+        .filter(|_| task.status == TaskStatus::Claimed)
+        .and_then(super::needs::spec_change_view);
     let specs = if plan.is_some() {
         let approval = store
             .task_events_page(id, Some(TaskEventKind::PlanApproved), None, 1)
@@ -1787,10 +1805,11 @@ pub(super) async fn render_task_page_with(
                 .next(),
             None => None,
         };
-        let approved = submitted
-            .as_ref()
-            .map(crate::service::specs::of)
-            .unwrap_or_default();
+        let approved = match history.as_deref() {
+            Some(h) => crate::service::specs::approved(h).map(crate::service::specs::of),
+            None => submitted.as_ref().map(crate::service::specs::of),
+        }
+        .unwrap_or_default();
         if approved.is_empty() {
             None
         } else {
@@ -2023,6 +2042,7 @@ pub(super) async fn render_task_page_with(
         task_src: super::options::task_src(id),
         plan,
         specs,
+        spec_change,
         plan_changed: q.plan_changed.is_some(),
         plan_auto,
         auto_outcome: match q.auto.as_deref() {

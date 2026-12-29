@@ -3,24 +3,19 @@
 [[spec]]
 name = "approved-specs-follow-approved-change"
 run = "cargo test --lib service::specs::tests::approved_specs_follow_an_approved_change"
-expect = "fail"
 
 [[spec]]
 name = "spec-change-holder-only-keeps-claimed"
 run = "cargo test --test store_work store_plan::spec_change_is_proposed_by_the_holder_only"
-expect = "fail"
 
 [[spec]]
 name = "spec-change-decision-moves-or-keeps-specs"
 run = "cargo test --test store_work store_plan::spec_change_decision_"
-expect = "fail"
 
 [[spec]]
 name = "plan-from-claimed-without-approved-plan"
 run = "cargo test --test store_work store_plan::a_claimed_task_without_a_plan_can_submit_one"
-expect = "fail"
 
 [[spec]]
 name = "spec-change-card-one-click"
 run = "cargo test --test ui needs::a_spec_change_card_approves_in_one_click"
-expect = "fail"

@@ -1148,6 +1148,8 @@ async fn auto_plan(app: &App, by: &Resolved, size: axle::domain::TaskSize) -> (T
             Some("Corrects one example.".into()),
         )
         .await
+        .unwrap()
+        .into_plan()
         .unwrap();
     (task, plan.id.to_string())
 }

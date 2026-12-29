@@ -1474,7 +1474,7 @@
   },
   {
     "name": "task_propose_plan",
-    "description": "Identity is automatic; never pass ids or tokens for yourself. Submit the spec or plan of a task you hold in `planning` for the human's approval; calling it again replaces the plan under review. Then wait: the approval (or a request for changes) arrives as a message, and the task becomes `claimed` once approved. When the plan offers paths, pass them as `options`: the human approves one with a single click. While planning you may post, renew or release, but not create subtasks, block, review or complete.",
+    "description": "Identity is automatic; never pass ids or tokens for yourself. Submit the spec or plan of a task you hold in `planning` for the human's approval; calling it again replaces the plan under review. Then wait: the approval (or a request for changes) arrives as a message, and the task becomes `claimed` once approved. When the plan offers paths, pass them as `options`: the human approves one with a single click. While planning you may post, renew or release, but not create subtasks, block, review or complete. On a `claimed` task without an approved plan it submits one (the task goes to `planning`). On a `claimed` task with an approved plan it proposes a spec change: `plan` is the reason, `specs` the full new list; keep working, the approved specs hold until the owner decides (`pending_spec_change`).",
     "inputSchema": {
       "$defs": {
         "Spec": {
@@ -1528,7 +1528,7 @@
           ]
         },
         "id": {
-          "description": "Task id (one you hold in `planning`).",
+          "description": "Task id (one you hold in `planning`, or `claimed`).",
           "type": "string"
         },
         "model": {
@@ -1549,7 +1549,7 @@
           ]
         },
         "plan": {
-          "description": "The spec or plan, as text (at most 64 KB). For a parent spanning projects, list the\nsubtasks per project.",
+          "description": "The spec or plan, as text (for a spec change: why the specs change) (at most 64 KB). For a parent spanning projects, list the\nsubtasks per project.",
           "type": "string"
         },
         "specs": {

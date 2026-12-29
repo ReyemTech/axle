@@ -96,6 +96,41 @@ removes the mark, and a mark cannot go stale unnoticed. `axl check` never reads 
 output beyond these explicit Cargo test counts and nextest's empty-selection message, so specs
 for other languages continue to work from their exit code.
 
+## Correcting an approved spec
+
+Sometimes an approved spec turns out wrong once the work starts: the test has another name,
+or the command needs a feature flag. The holder of the claimed task proposes the correction
+with [`task_propose_plan`](mcp-tools.md#task_propose_plan) on the same task: `plan` says why,
+and `specs` is the full new list.
+
+```json
+{
+  "id": "01a21e49-40a5-7705-a660-7c73118af37c",
+  "plan": "The rate-limit test lives in the server binary, not http.",
+  "specs": [
+    {
+      "name": "login-rate-limit",
+      "given": "a client that sent 10 logins in the last minute",
+      "when": "it sends an 11th",
+      "then": "the server answers 429 with a Retry-After header",
+      "run": "cargo test --test server login_rate_limit"
+    }
+  ]
+}
+```
+
+The task stays `claimed` and keeps its lease; the agent keeps working. The approved specs
+still hold, for `task_complete` and auto-complete too, until the owner decides. A newer
+proposal replaces one still waiting, and a new plan drops it. The list must differ from the
+approved one and hold at least one spec.
+
+The owner sees an **Approve spec change** card in Needs you and the same panel on the task
+page: the reason, then each spec the change touches, in words (a changed check command from
+the old to the new one, a changed wording, a spec added, a spec removed). **Approve spec
+change** makes the new list the approved specs; **Reject spec change** keeps the old ones.
+Either can carry a note. The agent gets the decision as a message and is woken. `task_get`
+shows a waiting change as `pending_spec_change`.
+
 ## Completion
 
 `axl check` posts the results of the branch's own spec file to the server with the commit it

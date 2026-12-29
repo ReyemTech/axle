@@ -915,9 +915,11 @@ sessions in the task's projects as `{ host, harness, reason, detail }` (`detail`
 ```
 
 `specs` lists the latest plan's acceptance specs (`[]` without any), and `approved_specs` those
-of the plan the human approved last (`null` before an approval). Each is
-`{ "name", "given", "when", "then", "run" }`; every field but `name` is framed as its author's
-peer text. See [Acceptance specs](specs.md).
+of the plan the human approved last, or of the spec change they approved after it (`null`
+before an approval). Each is `{ "name", "given", "when", "then", "run" }`; every field but
+`name` is framed as its author's peer text. `pending_spec_change` is the holder's spec change
+waiting on the human (`null` when none): `{ "proposal", "at", "reason", "specs" }`, `specs`
+the full new list. See [Correcting an approved spec](specs.md#correcting-an-approved-spec).
 
 Event kinds: `created`, `claimed`, `renewed`, `released`, `blocked`, `review`, `done`,
 `cancelled`, `lease_expired_takeover`, `force_released`, `child_claimed`, `child_blocked`,
@@ -929,7 +931,9 @@ task, so a new parent was put above it; the payload has `parent`, `previous_pare
 word changed; GitHub source), `stage_reached`, `delivered`, the work-request events
 `request_created`, `request_approved`, `request_declined`, and Axle's wake-up notes `queued`,
 `routed`, `wake_deferred`, `wake_sent`, `wake_failed`, and `autonomy_nudged` (autonomy woke the owner to carry
-on; payload `session_id`, `nudge`, `of`).
+on; payload `session_id`, `nudge`, `of`), and the spec change events `spec_change_proposed`
+(payload `specs`, `reason`), `spec_change_approved` and `spec_change_rejected` (payload
+`proposal`, the proposed event's id).
 A `backlogged` event's payload `reason` is `human` (Move to backlog), `plan_approved` (a
 plan-only task's plan was approved) or `fruitless`: Axle parked the task because agents
 released it [`work.fruitless_release_limit`](configuration.md#fruitless-releases) times with
@@ -1371,9 +1375,21 @@ Submit the spec or plan of a task you hold in `planning` for the human's approva
 it again replaces the plan under review. Then wait: the decision arrives as a message, and
 the task becomes `claimed` once approved. See [the plan gate](concepts.md#the-plan-gate).
 
+On a task you hold in `claimed`:
+
+- without an approved plan, it submits the plan as above and the task goes to `planning`;
+- with an approved plan, it proposes a spec change: `plan` is the reason and `specs` the full
+  new list (at least one, and different from the approved specs). The task stays `claimed`
+  and keeps its lease. Keep working: the approved specs hold until the owner approves or
+  rejects the change, which arrives as a message. A newer proposal replaces a pending one.
+  Returns the task with `pending_spec_change` (as in [`task_get`](#task_get)) and
+  `next_step`. See [Correcting an approved spec](specs.md#correcting-an-approved-spec).
+
+Only the task's holder may call it; anyone else gets `NotOwner`.
+
 | Parameter | Type | Notes |
 |---|---|---|
-| `id` | string, required | A task you hold in `planning`. |
+| `id` | string, required | A task you hold in `planning`, or in `claimed` (above). |
 | `plan` | string, required | The plan as text, at most 64 KB. For a parent spanning projects, list the subtasks per project. |
 | `model` | string | The model the plan was written on, as `task_claim`'s `next_step` named it; at most 100 characters, one line. Shown with the plan as "Planned on &lt;model&gt;"; without it the human sees "Model not reported" (the plan is still accepted). |
 | `specs` | object array | Acceptance specs, at most 20: `{ name, given, when, then, run }` each. `name` is 1 to 60 of `a-z`, `0-9` and `-`, unique in the plan; `given`, `when`, `then` and `run` are one line of 1 to 500 characters each. Shown to the human as a table under the plan and approved with it; a new plan replaces them. See [Acceptance specs](specs.md). |

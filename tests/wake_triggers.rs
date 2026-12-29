@@ -1505,6 +1505,8 @@ impl Env {
                 Some("Corrects one example in docs/cli.md.".into()),
             )
             .await
+            .unwrap()
+            .into_plan()
             .unwrap();
         assert!(
             matches!(state, axle::service::tasks::PlanAutoState::Pending { .. }),

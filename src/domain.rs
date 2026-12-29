@@ -1824,6 +1824,15 @@ pub enum TaskEventKind {
     Started,
     /// The task went (back) to the backlog (payload: `reason`, `human` or `plan_approved`).
     Backlogged,
+    /// The holder of a claimed task with an approved plan proposed new acceptance specs
+    /// (payload: `specs`, the full new list, and `reason`). The approved specs hold until the
+    /// human decides.
+    SpecChangeProposed,
+    /// The human approved a spec change (payload: `proposal`, the `spec_change_proposed`
+    /// event's id): its specs are the approved ones now.
+    SpecChangeApproved,
+    /// The human rejected a spec change (payload: `proposal`); the approved specs stay.
+    SpecChangeRejected,
 }
 
 impl TaskEventKind {
@@ -1901,6 +1910,9 @@ text_enum!(TaskEventKind {
     PlanRequested => "plan_requested",
     Started => "started",
     Backlogged => "backlogged",
+    SpecChangeProposed => "spec_change_proposed",
+    SpecChangeApproved => "spec_change_approved",
+    SpecChangeRejected => "spec_change_rejected",
 });
 
 /// Where a task's work lives: the host, the absolute path (repo checkout or worktree root)

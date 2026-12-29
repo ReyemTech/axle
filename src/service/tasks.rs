@@ -714,6 +714,10 @@ pub enum TaskError {
     /// The decision named a plan that has since been replaced.
     #[error("the plan changed — review the new version")]
     PlanChanged,
+    /// The decision named a spec change that is no longer the pending one (replaced,
+    /// decided, or dropped by a new plan).
+    #[error("the spec change was replaced or decided — review the current one")]
+    SpecChangeStale,
     #[error("a note is required to request changes")]
     NoteRequired,
     #[error("unknown project")]
@@ -1084,6 +1088,13 @@ pub enum DoneScope {
     WithOpenSubtree,
 }
 
+/// The plan states of a claimed task that may submit its first plan.
+const UNAPPROVED_PLAN_STATES: [PlanState; 3] = [
+    PlanState::None,
+    PlanState::Drafting,
+    PlanState::ChangesRequested,
+];
+
 /// Every plan state but `Submitted`: the states in which a planning lease runs.
 const LEASED_PLAN_STATES: [PlanState; 4] = [
     PlanState::None,
@@ -1091,6 +1102,33 @@ const LEASED_PLAN_STATES: [PlanState; 4] = [
     PlanState::ChangesRequested,
     PlanState::Approved,
 ];
+
+/// What `propose_plan_auto` did.
+#[derive(Debug)]
+pub enum Proposal {
+    /// A plan went to the human (the task is `planning`).
+    Plan {
+        task: Task,
+        message: Message,
+        auto: PlanAutoState,
+    },
+    /// A spec change waits on the human; the task stays `claimed`.
+    SpecChange { task: Task, proposal: TaskEvent },
+}
+
+impl Proposal {
+    /// The plan path's result; `None` for a spec change.
+    pub fn into_plan(self) -> Option<(Task, Message, PlanAutoState)> {
+        match self {
+            Proposal::Plan {
+                task,
+                message,
+                auto,
+            } => Some((task, message, auto)),
+            Proposal::SpecChange { .. } => None,
+        }
+    }
+}
 
 impl TaskService {
     pub fn new(
@@ -2375,7 +2413,7 @@ impl TaskService {
         model: Option<String>,
         specs: Vec<crate::service::specs::Spec>,
     ) -> Result<(Task, Message), TaskError> {
-        self.propose_plan_auto(caller, id, plan, options, model, specs, None)
+        self.submit_plan(caller, id, plan, options, model, specs, None)
             .await
             .map(|(task, message, _)| (task, message))
     }
@@ -2385,8 +2423,39 @@ impl TaskService {
     /// `off`, an eligible submission (see `service::plan_auto`) is queued for approval when
     /// its veto window ends, in the same transaction as the plan; `immediate` decides it
     /// right after the commit. Returns what happened to the request.
+    ///
+    /// On a `claimed` task with an approved plan it proposes a spec change instead
+    /// (`propose_spec_change`): `plan` is the reason and `specs` the full new list.
     #[allow(clippy::too_many_arguments)]
     pub async fn propose_plan_auto(
+        &self,
+        caller: &Resolved,
+        id: TaskId,
+        plan: String,
+        options: Option<Vec<String>>,
+        model: Option<String>,
+        specs: Vec<crate::service::specs::Spec>,
+        auto: Option<String>,
+    ) -> Result<Proposal, TaskError> {
+        let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
+        if task.status == TaskStatus::Claimed && task.plan_state == PlanState::Approved {
+            let (task, proposal) = self.propose_spec_change(caller, id, plan, specs).await?;
+            return Ok(Proposal::SpecChange { task, proposal });
+        }
+        let (task, message, auto) = self
+            .submit_plan(caller, id, plan, options, model, specs, auto)
+            .await?;
+        Ok(Proposal::Plan {
+            task,
+            message,
+            auto,
+        })
+    }
+
+    /// The plan path of `propose_plan_auto`: a `planning` task's plan, or the first plan of a
+    /// `claimed` task without an approved one, which moves it to `planning`.
+    #[allow(clippy::too_many_arguments)]
+    async fn submit_plan(
         &self,
         caller: &Resolved,
         id: TaskId,
@@ -2418,6 +2487,8 @@ impl TaskService {
             None => crate::service::messages::plan_options(&plan),
         };
         let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
+        // A claimed task without an approved plan submits its first one and goes to planning.
+        let from_claimed = task.status == TaskStatus::Claimed;
         let message_id = MessageId::new();
         let offer = self
             .plan_auto_offer(caller, &task, message_id, &plan, &options, &specs, auto)
@@ -2441,10 +2512,15 @@ impl TaskService {
                 caller,
                 id,
                 Guarded {
-                    from: &[TaskStatus::Planning],
+                    from: if from_claimed {
+                        &[TaskStatus::Claimed]
+                    } else {
+                        &[TaskStatus::Planning]
+                    },
                     target: TaskStatus::Planning,
-                    to: None,
+                    to: from_claimed.then_some(TaskStatus::Planning),
                     lease: LeaseUpdate::Clear,
+                    plan_from: from_claimed.then_some(&UNAPPROVED_PLAN_STATES[..]),
                     plan_to: Some(PlanState::Submitted),
                     message: Some(message.clone()),
                     archive_plans: true,
@@ -2475,8 +2551,170 @@ impl TaskService {
                 Ok((task, message, state))
             }
             Err(TaskError::InvalidTransition { from, .. }) => Err(TaskError::NotPlanning(from)),
+            // A claimed task whose plan was approved meanwhile: a spec change, not a plan.
+            Err(TaskError::PlanNotApproved(PlanState::Approved)) if from_claimed => {
+                Err(TaskError::NotPlanning(TaskStatus::Claimed))
+            }
             Err(e) => Err(e),
         }
+    }
+
+    /// The holder of a `claimed` task with an approved plan proposes new acceptance specs:
+    /// `specs` is the full new list (validated, at least one, and different from the approved
+    /// ones), `reason` says why. Recorded as a `spec_change_proposed` event; the task stays
+    /// claimed and keeps its lease, and the approved specs hold until the human decides
+    /// (`decide_spec_change`). A newer proposal replaces a pending one. Only the holder may
+    /// propose (`NotOwner` otherwise). Returns the task and the proposal event.
+    pub async fn propose_spec_change(
+        &self,
+        caller: &Resolved,
+        id: TaskId,
+        reason: String,
+        specs: Vec<crate::service::specs::Spec>,
+    ) -> Result<(Task, TaskEvent), TaskError> {
+        if reason.trim().is_empty() {
+            return Err(TaskError::EmptyPlan);
+        }
+        check_body(&reason)?;
+        let specs = crate::service::specs::validate(specs).map_err(TaskError::InvalidSpecs)?;
+        if specs.is_empty() {
+            return Err(TaskError::InvalidSpecs(
+                "a spec change lists the full new set of specs".into(),
+            ));
+        }
+        let events = self.store.task_events(id).await?;
+        let approved = crate::service::specs::approved(&events)
+            .map(crate::service::specs::of)
+            .unwrap_or_default();
+        if crate::service::specs::diff(&approved, &specs).is_empty() {
+            return Err(TaskError::InvalidSpecs(
+                "these are the approved specs; change at least one".into(),
+            ));
+        }
+        let task = self
+            .guarded(
+                caller,
+                id,
+                Guarded {
+                    from: &[TaskStatus::Claimed],
+                    target: TaskStatus::Claimed,
+                    plan_from: Some(&[PlanState::Approved]),
+                    note: Some(format!("spec change proposed: {} specs", specs.len())),
+                    payload: Some(serde_json::json!({
+                        "specs": specs,
+                        "reason": reason.trim(),
+                    })),
+                    ..Guarded::new(TaskEventKind::SpecChangeProposed)
+                },
+            )
+            .await?;
+        let events = self.store.task_events(id).await?;
+        let proposal = crate::service::specs::pending_change(&events)
+            .cloned()
+            .ok_or(TaskError::SpecChangeStale)?;
+        Ok((task, proposal))
+    }
+
+    /// The human approves or rejects the pending spec change `proposal` (the
+    /// `spec_change_proposed` event's id, the one they read), with an optional `note`.
+    /// Refused with `SpecChangeStale` when it is no longer the pending one. Records the
+    /// decision, tells the holder in the thread and wakes it. The task stays claimed.
+    pub async fn decide_spec_change(
+        &self,
+        id: TaskId,
+        proposal: Uuid,
+        approve: bool,
+        note: Option<&str>,
+    ) -> Result<Task, TaskError> {
+        let note = note.map(str::trim).filter(|n| !n.is_empty());
+        if let Some(n) = note {
+            check_body(n)?;
+        }
+        let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
+        let events = self.store.task_events(id).await?;
+        if crate::service::specs::pending_change(&events).map(|e| e.id) != Some(proposal) {
+            return Err(TaskError::SpecChangeStale);
+        }
+        let owner = task.owner_session_id.ok_or(TaskError::SpecChangeStale)?;
+        let mut body = if approve {
+            format!(
+                "The human approved your spec change for \"{}\". The new specs are the approved \
+                 ones now: make them pass.",
+                task.title
+            )
+        } else {
+            format!(
+                "The human rejected your spec change for \"{}\". The approved specs stay as they \
+                 were: keep working to them.",
+                task.title
+            )
+        };
+        if let Some(n) = note {
+            body.push_str(&format!("\n\nTheir note: {n}"));
+        }
+        let now = self.clock.now();
+        let message = Message {
+            id: MessageId::new(),
+            project_id: Some(task.project_id),
+            from: Actor::Human,
+            to: Address::Session(owner),
+            subject: Some(
+                if approve {
+                    "spec change approved"
+                } else {
+                    "spec change rejected"
+                }
+                .into(),
+            ),
+            body,
+            importance: Importance::High,
+            task_id: Some(id),
+            reply_to: None,
+            created_at: now,
+            kind: MessageKind::System,
+            options: Vec::new(),
+        };
+        let req = TransitionRequest {
+            end_live_run: false,
+            task: id,
+            from: vec![TaskStatus::Claimed],
+            to: None,
+            owner: Some(owner),
+            lease: LeaseUpdate::Keep,
+            clear_owner: false,
+            now,
+            token: None,
+            event: self.event(
+                id,
+                Actor::Human,
+                if approve {
+                    TaskEventKind::SpecChangeApproved
+                } else {
+                    TaskEventKind::SpecChangeRejected
+                },
+                note.map(str::to_string),
+                Some(serde_json::json!({ "proposal": proposal })),
+            ),
+            plan_from: Some(vec![PlanState::Approved]),
+            plan_to: None,
+            message: Some(message.clone()),
+            latest_plan: None,
+            archive_plans: false,
+            block: None,
+            unblock: None,
+            lease_epoch: None,
+            // The version read with the history: a newer proposal in between misses.
+            version: Some(task.version),
+            sanctioned: None,
+            plan_only: None,
+        };
+        let Some(done) = self.store.transition_task(&req).await? else {
+            return Err(TaskError::SpecChangeStale);
+        };
+        self.after_transition(&done, &req.event, None).await;
+        self.message_created(&message).await;
+        self.wake_owner(&done.task, WakeTrigger::HumanDecision).await;
+        Ok(done.task)
     }
 
     /// The human approves the submitted plan `plan` (the one they read): `planning → claimed`

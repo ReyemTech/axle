@@ -906,6 +906,7 @@ the title (a link), the project, the agent, how long it has waited and one prima
 | Row | Primary action |
 |---|---|
 | Approve plan | **Approve plan** (a plan that offers paths: **Choose a path**, to its task page) |
+| Approve spec change | **Approve spec change**, and **Review** to its task page |
 | Work request | **Approve request** |
 | Blocked on you, No progress | **Reply**: opens a small reply box that posts into the task's thread |
 | Keeps being released | **Start again** |
@@ -935,6 +936,13 @@ reloads its rows, and does not wipe a reply you are typing.
 Closed, the strip carries only its counts: its rows load the first time you open it (they come
 from `/ui/needs-you/rows`), so a board with hundreds of waiting cards stays light.
 The counts arrive with the top bar's live push (see [The top bar](#the-top-bar)).
+
+An **Approve spec change** card means the holder of a claimed task asks to correct its
+approved acceptance specs. It shows the agent's reason and each spec the change touches, in
+words: a changed check command from the old to the new one, a changed wording, a spec added
+or removed. **Approve spec change** or **Reject spec change** decides it, with an optional
+note to the agent. The task page shows the same panel above its specs. The approved specs
+hold until you decide (see [Correcting an approved spec](specs.md#correcting-an-approved-spec)).
 
 ### The Needs you page
 

@@ -5151,6 +5151,9 @@ fn ignored_for_routing(kind: TaskEventKind) -> bool {
             | TaskEventKind::NeedsYouRestored
             | TaskEventKind::Checked
             | TaskEventKind::StallEscalated
+            | TaskEventKind::SpecChangeProposed
+            | TaskEventKind::SpecChangeApproved
+            | TaskEventKind::SpecChangeRejected
     )
 }
 

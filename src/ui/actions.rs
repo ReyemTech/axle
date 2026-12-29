@@ -58,6 +58,7 @@ pub(crate) fn task_error(e: TaskError) -> UiError {
         | TaskError::NotPlanning(_)
         | TaskError::NoPlanToReview(_)
         | TaskError::PlanChanged
+        | TaskError::SpecChangeStale
         | TaskError::DuplicateOfDone
         | TaskError::TooManyLinks(_)
         | TaskError::RequestChanged
@@ -340,6 +341,55 @@ pub async fn approve_plan(
         &form.back,
         id,
     )
+}
+
+/// The human's decision on a pending spec change: the proposal they read and an optional note.
+#[derive(Deserialize)]
+pub struct SpecChangeForm {
+    #[serde(default)]
+    proposal: String,
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    back: String,
+}
+
+/// Approve (`approve`) or reject the spec change the form names. One that was replaced or
+/// decided meanwhile returns to the task page, which shows the current one.
+async fn decide_spec_change(
+    state: AppState,
+    id: String,
+    form: SpecChangeForm,
+    approve: bool,
+) -> UiResult<Response> {
+    let id = task_id(&id)?;
+    let proposal = opt_id(&form.proposal, "spec change")?
+        .ok_or_else(|| UiError::Invalid("Which spec change? Reload the page.".into()))?;
+    match state
+        .tasks
+        .decide_spec_change(id, proposal, approve, Some(&form.note))
+        .await
+    {
+        Ok(_) => Ok(see_other(&back_to(&form.back, id))),
+        Err(TaskError::SpecChangeStale) => Ok(see_other(&format!("/ui/tasks/{id}#spec-change"))),
+        Err(e) => Err(task_error(e)),
+    }
+}
+
+pub async fn approve_spec_change(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Form(form): Form<SpecChangeForm>,
+) -> UiResult<Response> {
+    decide_spec_change(state, id, form, true).await
+}
+
+pub async fn reject_spec_change(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Form(form): Form<SpecChangeForm>,
+) -> UiResult<Response> {
+    decide_spec_change(state, id, form, false).await
 }
 
 /// The human's Stop on a plan's pending automatic approval: it applies only to the plan

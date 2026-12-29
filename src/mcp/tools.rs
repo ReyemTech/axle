@@ -616,9 +616,9 @@ impl From<LinkKindParam> for LinkKind {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct TaskProposePlanParams {
-    /// Task id (one you hold in `planning`).
+    /// Task id (one you hold in `planning`, or `claimed`).
     pub id: String,
-    /// The spec or plan, as text (at most 64 KB). For a parent spanning projects, list the
+    /// The spec or plan, as text (for a spec change: why the specs change) (at most 64 KB). For a parent spanning projects, list the
     /// subtasks per project.
     pub plan: String,
     /// The paths the plan offers, when it offers several: 2 to 4 labels (one line, at most 80
@@ -1241,7 +1241,11 @@ impl AxleMcp {
              request for changes) arrives as a message, and the task becomes `claimed` once \
              approved. When the plan offers paths, pass them as `options`: the human approves one \
              with a single click. While planning you may post, renew or release, but not create \
-             subtasks, block, review or complete."
+             subtasks, block, review or complete. On a `claimed` task without an approved plan it \
+             submits one (the task goes to `planning`). On a `claimed` task with an approved \
+             plan it proposes a spec change: `plan` is the reason, `specs` the full new list; \
+             keep working, the approved specs hold until the owner decides \
+             (`pending_spec_change`)."
         ),
         annotations(
             read_only_hint = false,
@@ -2294,6 +2298,10 @@ impl AxleMcp {
             Some(e) => specs_json(&mut labels, Some(e), detail.task.project_id).await?,
             None => Value::Null,
         };
+        let pending_spec_change = match crate::service::specs::pending_change(&detail.events) {
+            Some(e) => spec_change_json(&mut labels, e, detail.task.project_id).await?,
+            None => Value::Null,
+        };
         // Axle's own words (project keys, hosts, counts): why nobody was woken for it.
         let not_routed = match crate::service::wake::current_not_routed(
             &*self.state.store,
@@ -2332,6 +2340,7 @@ impl AxleMcp {
             "thread": messages,
             "specs": specs,
             "approved_specs": approved_specs,
+            "pending_spec_change": pending_spec_change,
         }))
     }
 
@@ -3047,7 +3056,7 @@ impl AxleMcp {
         // The reason travels only with an explicit opt-in; a blank one still opts in and
         // is refused by the gates, leaving the plan manual.
         let auto = (p.auto_ok == Some(true)).then(|| p.auto_reason.clone().unwrap_or_default());
-        let (task, plan, auto) = self
+        let proposed = self
             .state
             .tasks
             .propose_plan_auto(
@@ -3061,6 +3070,23 @@ impl AxleMcp {
             )
             .await?;
         let mut labels = self.labels();
+        let (task, plan, auto) = match proposed {
+            crate::service::tasks::Proposal::Plan {
+                task,
+                message,
+                auto,
+            } => (task, message, auto),
+            crate::service::tasks::Proposal::SpecChange { task, proposal } => {
+                let mut v = self.summary(&mut labels, &task).await?;
+                v["pending_spec_change"] =
+                    spec_change_json(&mut labels, &proposal, task.project_id).await?;
+                v["next_step"] = json!(
+                    "Spec change proposed. Keep working; the approved specs hold until the owner \
+                     decides. The decision arrives as a message."
+                );
+                return Ok(v);
+            }
+        };
         let mut v = self.summary(&mut labels, &task).await?;
         v["plan_message"] = json!(plan.id);
         let specs = self
@@ -3619,6 +3645,22 @@ async fn specs_json(
         }));
     }
     Ok(Value::Array(out))
+}
+
+/// A pending `spec_change_proposed` event: its id (what the owner decides on), when, the
+/// holder's reason and the full new spec list, framed as the holder's words.
+async fn spec_change_json(
+    labels: &mut Labels<'_>,
+    event: &crate::domain::TaskEvent,
+    project: ProjectId,
+) -> Result<Value, ToolError> {
+    let reason = crate::service::specs::reason_of(event);
+    Ok(json!({
+        "proposal": event.id,
+        "at": timestamp(event.at),
+        "reason": labels.wrap(event.actor, Some(project), &reason).await?,
+        "specs": specs_json(labels, Some(event), project).await?,
+    }))
 }
 
 /// The project `name` names: a key, else a display name (exact, then ignoring case).
