@@ -53,9 +53,17 @@ pub struct ReviewerArgs {
     /// the repositories `axl scope bind` bound; repeat for several
     #[arg(long = "repo", value_name = "PATH")]
     pub repos: Vec<PathBuf>,
-    /// Run this reviewer (codex or claude) for every job instead of the one the job asks for
+    /// Review only the jobs that ask for this reviewer (codex or claude); leave the others to
+    /// another worker
     #[arg(long, value_parser = parse_reviewer)]
     pub reviewer: Option<Reviewer>,
+}
+
+fn parse_name(r: Reviewer) -> &'static str {
+    match r {
+        Reviewer::Codex => "codex",
+        Reviewer::Claude => "claude",
+    }
 }
 
 fn parse_reviewer(s: &str) -> Result<Reviewer, String> {
@@ -145,7 +153,8 @@ pub async fn run(args: &ReviewerArgs, env: &ReviewerEnv) -> u8 {
         if args.once {
             return u8::from(!matches!(turn, Turn::NoJob | Turn::Posted));
         }
-        if matches!(turn, Turn::NoJob | Turn::Unreachable) {
+        // Straight on after a receipt; a failed review backs off like an empty queue.
+        if turn != Turn::Posted {
             tokio::select! {
                 () = tokio::time::sleep(idle) => {}
                 () = stopped() => return 0,
@@ -237,10 +246,21 @@ async fn review(
             return Err(format!("{sha:?} is not a commit id"));
         }
     }
-    let reviewer = args.reviewer.unwrap_or(match job.reviewer.as_str() {
+    let reviewer = match job.reviewer.as_str() {
         "claude" => Reviewer::Claude,
         _ => Reviewer::Codex,
-    });
+    };
+    // The receipt is stored under the job's reviewer, so running another one would be
+    // recorded as the wrong kind. The claim has no reviewer filter: leave the job.
+    if let Some(only) = args.reviewer
+        && only != reviewer
+    {
+        return Err(format!(
+            "this worker runs only {}, and the job asks for {}",
+            parse_name(only),
+            job.reviewer
+        ));
+    }
     let mut candidates = args.repos.clone();
     candidates.extend(env.cwd.clone());
     if let Ok(bound) = crate::client::load_local_projects(&AxlDir::new(&env.home)) {
@@ -517,10 +537,12 @@ async fn run_reviewer(
     match status {
         Ok(s) if s.success() => {
             let roots = [root.to_path_buf(), root.canonicalize().unwrap_or_default()];
-            Ok((
-                version,
-                parse_findings(&String::from_utf8_lossy(&buf), &roots),
-            ))
+            let text = String::from_utf8_lossy(&buf);
+            let findings = match reviewer {
+                Reviewer::Codex => parse_codex(&text, &roots),
+                Reviewer::Claude => parse_claude(&text, &roots),
+            };
+            Ok((version, findings.map_err(|why| format!("{name}: {why}"))?))
         }
         Ok(s) => Err(match s.code() {
             Some(c) => format!("{name} exited {c}"),
@@ -562,13 +584,106 @@ fn claude_prompt(diff: &str) -> String {
         "You review a pull request. Find the real problems the change below introduces: bugs, \
          security holes, data loss, broken contracts, missing error handling that matters. \
          Skip style nits and problems the change did not introduce. Use only the diff; do not \
-         run commands or edit files.\n\nReport each problem in this exact form, and nothing \
-         else:\n\n- [P<n>] <short title> — <path>:<line>\n  <one paragraph: what goes wrong, \
-         when, and what to do>\n\n<n> is 0 (breaks production or loses data), 1 (a serious \
-         bug), 2 (a real bug in a less common case) or 3 (minor). <path> is relative to the \
-         repository root and <line> is a line on the new side of the diff. With nothing to \
-         report, reply exactly: No findings.\n\nDiff:\n{diff}\n"
+         run commands or edit files.\n\nReply with one JSON object and nothing else:\n\
+         {{\"findings\": [{{\"severity\": \"P1\", \"title\": \"<short title>\", \"body\": \
+         \"<one paragraph: what goes wrong, when, and what to do>\", \"path\": \"<path>\", \
+         \"line\": <line>}}]}}\n\nseverity is P0 (breaks production or loses data), P1 (a \
+         serious bug), P2 (a real bug in a less common case) or P3 (minor). path is relative \
+         to the repository root and line is a line on the new side of the diff. With nothing \
+         to report, reply exactly: {{\"findings\": []}}\n\nDiff:\n{diff}\n"
     )
+}
+
+/// Phrases Codex ends a review with when it has nothing to report.
+const CODEX_CLEAN: &[&str] = &[
+    "no actionable",
+    "no findings",
+    "no issues",
+    "found no ",
+    "no bugs",
+    "no defects",
+    "did not find any",
+];
+
+/// A Codex review reply: its findings, or none when it says so plainly. Fails closed: a
+/// reply with no finding that parses and no clean phrase, or one that names findings
+/// (`[P`, "Review comment") none of which parse, is not a review, so it gets no receipt.
+pub fn parse_codex(text: &str, roots: &[PathBuf]) -> Result<Vec<Finding>, String> {
+    let found = parse_findings(text, roots);
+    if !found.is_empty() {
+        return Ok(found);
+    }
+    let lower = text.to_lowercase();
+    let names_findings = text.contains("[P") || lower.contains("review comment");
+    if !names_findings && CODEX_CLEAN.iter().any(|p| lower.contains(p)) {
+        return Ok(Vec::new());
+    }
+    Err(unrecognised(text))
+}
+
+/// A Claude reply: the JSON object [`claude_prompt`] asks for (a code fence or words around
+/// it are tolerated). Anything else is not a review.
+pub fn parse_claude(text: &str, roots: &[PathBuf]) -> Result<Vec<Finding>, String> {
+    #[derive(serde::Deserialize)]
+    struct Reply {
+        findings: Vec<Item>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Item {
+        severity: Severity,
+        title: String,
+        #[serde(default)]
+        body: String,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        line: Option<u32>,
+    }
+    let json = match (text.find('{'), text.rfind('}')) {
+        (Some(a), Some(b)) if a < b => &text[a..=b],
+        _ => return Err(unrecognised(text)),
+    };
+    let reply: Reply = serde_json::from_str(json).map_err(|_| unrecognised(text))?;
+    let mut out: Vec<Finding> = Vec::new();
+    for i in reply.findings {
+        let path = i.path.as_deref().and_then(|p| relative(p, roots));
+        let title = cut(&i.title, MAX_TITLE);
+        let f = Finding {
+            severity: i.severity,
+            title: if title.is_empty() {
+                "Finding".into()
+            } else {
+                title
+            },
+            body: cut(&i.body, MAX_BODY),
+            line: path.as_ref().and(i.line.filter(|n| *n > 0)),
+            path,
+        };
+        if !out.contains(&f) {
+            out.push(f);
+        }
+    }
+    out.sort_by_key(|f| f.severity);
+    out.truncate(MAX_FINDINGS);
+    Ok(out)
+}
+
+/// Why a reply was refused, with its first lines for the log.
+fn unrecognised(text: &str) -> String {
+    let head: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(5)
+        .collect();
+    if head.is_empty() {
+        "the reply was empty, with no clean verdict".into()
+    } else {
+        format!(
+            "the reply is neither findings nor a clean verdict Axle recognises; it began: {}",
+            cut(&head.join(" | "), 400)
+        )
+    }
 }
 
 fn cut(s: &str, max: usize) -> String {
@@ -681,7 +796,17 @@ fn location(loc: &str, roots: &[PathBuf]) -> Option<(Option<String>, Option<u32>
     if !path.contains(['/', '.']) {
         return None;
     }
-    let p = Path::new(path);
+    let rel = relative(path, roots);
+    Some(match rel {
+        Some(rel) => (Some(rel), line),
+        None => (None, None),
+    })
+}
+
+/// `path` relative to the repository: under one of `roots` (the worktree) made relative;
+/// `None` when it is still absolute, empty or leaves the repository.
+fn relative(path: &str, roots: &[PathBuf]) -> Option<String> {
+    let p = Path::new(path.trim());
     let rel = roots
         .iter()
         .filter(|r| !r.as_os_str().is_empty())
@@ -689,11 +814,7 @@ fn location(loc: &str, roots: &[PathBuf]) -> Option<(Option<String>, Option<u32>
         .unwrap_or(p);
     let inside = rel.components().all(|c| matches!(c, Component::Normal(_)))
         && rel.components().next().is_some();
-    Some(if inside {
-        (Some(rel.to_string_lossy().into_owned()), line)
-    } else {
-        (None, None)
-    })
+    inside.then(|| rel.to_string_lossy().into_owned())
 }
 
 #[cfg(test)]
@@ -754,9 +875,66 @@ Full review comments:
     }
 
     #[test]
-    fn no_findings_is_empty() {
-        assert!(parse_findings("No findings.\n", &roots()).is_empty());
-        assert!(parse_findings("", &roots()).is_empty());
+    fn codex_fails_closed() {
+        // Findings parse as findings.
+        assert_eq!(parse_codex(CODEX, &roots()).unwrap().len(), 2);
+        // An explicit clean verdict (real Codex endings) is clean.
+        for clean in [
+            "codex\nThe change is consistent. I found no actionable regression in the reviewed diff.",
+            "No actionable bugs found.",
+            "No findings.",
+        ] {
+            assert_eq!(parse_codex(clean, &roots()), Ok(vec![]), "{clean}");
+        }
+        // Anything else is a failed review, not a clean one.
+        for bad in [
+            "",
+            "The changed runner is consistent with the documented behavior.",
+            "Review comment:\n\n* P1: something odd — src/a.rs line 3",
+            "No issues here, but [P1](x) breaks src/a.rs",
+        ] {
+            let err = parse_codex(bad, &roots()).unwrap_err();
+            assert!(err.contains("clean verdict"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn claude_needs_its_json() {
+        assert_eq!(parse_claude("{\"findings\": []}", &roots()), Ok(vec![]));
+        let got = parse_claude(
+            "```json\n{\"findings\": [{\"severity\": \"P2\", \"title\": \"Off by one\", \
+             \"body\": \"b\", \"path\": \"/tmp/wt/src/a.rs\", \"line\": 4}, \
+             {\"severity\": \"P0\", \"title\": \"Outside\", \"path\": \"/etc/x\", \"line\": 2}]}\n```",
+            &roots(),
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            vec![
+                Finding {
+                    severity: Severity::P0,
+                    title: "Outside".into(),
+                    body: String::new(),
+                    path: None,
+                    line: None,
+                },
+                Finding {
+                    severity: Severity::P2,
+                    title: "Off by one".into(),
+                    body: "b".into(),
+                    path: Some("src/a.rs".into()),
+                    line: Some(4),
+                },
+            ]
+        );
+        for bad in [
+            "No findings.",
+            "",
+            "{\"findings\": [{\"severity\": \"high\", \"title\": \"x\"}]}",
+            "{\"verdict\": \"clean\"}",
+        ] {
+            assert!(parse_claude(bad, &roots()).is_err(), "{bad}");
+        }
     }
 
     #[test]

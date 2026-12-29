@@ -1501,20 +1501,29 @@ its `origin`), fetches the head and base commits if they are missing, and checks
 out in a detached worktree under the temporary directory, with git hooks off. There it runs
 `codex review --base <base sha>`, or Claude (`claude -p`, no tools) on the diff, with
 `AXL_SESSION=off`, for at most 30 minutes, renewing the job's lease every 3 minutes. It
-reads `[P0]`–`[P3]` findings from the reply (title, body, path and line; paths are made
-relative to the repository), posts them, and removes the worktree, also when it is stopped
-mid-review. It never pushes and never changes the checkout's working tree or branches.
+reads the findings from the reply (severity `P0`–`P3`, title, body, path and line; paths are
+made relative to the repository), posts them, and removes the worktree, also when it is
+stopped mid-review. It never pushes and never changes the checkout's working tree or
+branches.
+
+It fails closed: a receipt with no findings is posted only when the reviewer exited 0 and
+said so plainly. For Codex that is a `[P0]`–`[P3]` finding list, or a final message such as
+"no actionable bugs found" with no finding markers in it; Claude is asked for a JSON object
+`{"findings": [...]}` and anything else is refused. A reply that is neither counts as a
+failed review: no receipt, its first lines go to the log, and the worker backs off.
 
 A job it cannot run gets no receipt: no checkout of the repository here, a reviewer that
-fails, times out or loses its lease (a push moved the PR on). Its lease then lapses after
+fails, times out, gives a reply it does not recognise, or loses its lease (a push moved the
+PR on). Its lease then lapses after
 10 minutes and another worker can take it; this worker does not try that job again. With no
-job it waits 15 seconds, doubling to 5 minutes, between claims.
+job, or after a job it could not review, it waits 15 seconds, doubling to 5 minutes,
+before the next claim.
 
 | Flag | Meaning |
 |---|---|
 | `--once` | Take at most one job, then exit: 0 when there was none or its receipt was posted, 1 otherwise. |
 | `--repo PATH` | A checkout to look for a job's repository in first; repeat for several. |
-| `--reviewer codex\|claude` | Run this reviewer for every job, instead of the one the job asks for (`review.local_reviewer`). |
+| `--reviewer codex\|claude` | Review only jobs that ask for this reviewer (`review.local_reviewer`). The claim cannot filter by reviewer, so a job asking for the other one is still claimed, then left without a receipt until its lease lapses and another worker takes it. |
 
 `axl service install --reviewer` runs it in the background ([`axl service`](#axl-service)).
 

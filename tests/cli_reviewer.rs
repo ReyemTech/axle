@@ -249,3 +249,34 @@ async fn a_job_without_a_local_checkout_gets_no_receipt() {
         "no receipt: {calls:?}"
     );
 }
+
+#[tokio::test]
+async fn a_job_for_another_reviewer_is_left_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let checkout = tmp.path().join("web");
+    let (base_sha, head_sha) = repo(&checkout);
+    let bin = tmp.path().join("bin");
+    common::fake_bin::fake_bin(&bin, "claude", CODEX);
+    let (url, shared) = server(Some(json!({
+        "id": "0194d000-0000-7000-8000-000000000003", "repo": "acme/web", "number": 7,
+        "head_sha": head_sha, "base_sha": base_sha, "base_ref": "main",
+        "reviewer": "codex", "lease_token": "0194d000-0000-7000-8000-0000000000cc"
+    })))
+    .await;
+    let code = run(
+        &ReviewerArgs {
+            once: true,
+            repos: vec![checkout.clone()],
+            reviewer: Some(axle::shared::review::Reviewer::Claude),
+        },
+        &env(&tmp.path().join("home"), &url, &bin, tmp.path()),
+    )
+    .await;
+    assert_eq!(code, 1);
+    let calls = shared.lock().unwrap().calls.clone();
+    assert!(
+        calls.iter().all(|(k, _)| k == "claim"),
+        "no receipt: {calls:?}"
+    );
+    assert!(!bin.join("args").exists(), "claude never ran");
+}
