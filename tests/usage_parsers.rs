@@ -605,3 +605,57 @@ fn task_hint_from_branch_then_cwd() {
     // A record without a hint sends no `task` key at all.
     assert_eq!(json.matches("\"task\"").count(), 3);
 }
+
+#[test]
+fn codex_cwd_hint_follows_each_turn() {
+    let meta = |branch: &str| {
+        format!(
+            r#"{{"timestamp":"2026-11-28T11:00:00.000Z","type":"session_meta","payload":{{"id":"s1","cwd":"/home/u/repo","git":{{"branch":"{branch}"}}}}}}"#
+        )
+    };
+    let turn = |cwd: &str| {
+        format!(
+            r#"{{"timestamp":"2026-11-28T11:00:01.000Z","type":"turn_context","payload":{{"cwd":"{cwd}","model":"gpt-5.3-codex"}}}}"#
+        )
+    };
+    let rec = |key: &str| {
+        format!(
+            r#"{{"timestamp":"2026-11-28T11:00:02.000Z","type":"token_usage_record","payload":{{"response_id":"{key}","usage":{{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}}}}"#
+        )
+    };
+    let p = parsers::by_id("codex/1").unwrap();
+    let hints = |lines: Vec<String>| -> Vec<Option<String>> {
+        // Split in two reads, so the hint also survives the cursor.
+        let mut state = ParserState::default();
+        let mid = lines.len() / 2;
+        let mut got = parse_all(p, lines[..mid].join("\n").as_bytes(), &mut state);
+        let mut state: ParserState =
+            serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
+        got.extend(parse_all(p, lines[mid..].join("\n").as_bytes(), &mut state));
+        got.into_iter().map(|r| r.task).collect()
+    };
+    let h = |s: &str| Some(s.to_string());
+    assert_eq!(
+        hints(vec![
+            meta("main"),
+            turn("/home/u/repo/.worktrees/axl-11111111"),
+            rec("r1"),
+            turn("/home/u/repo/.worktrees/axl-22222222"),
+            rec("r2"),
+            turn("/home/u/repo"),
+            rec("r3"),
+        ]),
+        [h("axl-11111111"), h("axl-22222222"), None]
+    );
+    // A branch hint wins over every turn's folder.
+    assert_eq!(
+        hints(vec![
+            meta("feat/axl-33333333-x"),
+            turn("/home/u/repo/.worktrees/axl-11111111"),
+            rec("r1"),
+            turn("/home/u/repo"),
+            rec("r2"),
+        ]),
+        [h("axl-33333333"), h("axl-33333333")]
+    );
+}

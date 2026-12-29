@@ -65,9 +65,13 @@ pub struct ParserState {
     /// `token_count` whose total has not moved past it repeats a snapshot and counts nothing.
     #[serde(default)]
     pub codex_total: Option<RunningTotal>,
-    /// Codex: the task short id of the rollout's branch or folder ([`task_hint`]).
+    /// Codex: the task short id of the rollout's branch or current folder ([`task_hint`]).
     #[serde(default)]
     pub task: Option<String>,
+    /// Codex: the task short id of the `session_meta` branch alone, which wins over every
+    /// turn's folder.
+    #[serde(default)]
+    pub branch_task: Option<String>,
     /// Codex: the newest `token_count.rate_limits` this run read. Not kept in the cursor: a
     /// reading is only worth sending while it is new.
     #[serde(skip)]

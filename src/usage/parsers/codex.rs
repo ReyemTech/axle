@@ -44,10 +44,9 @@ impl Parser for Codex {
                     return Line::Other;
                 };
                 let branch = meta.git.as_ref().and_then(|g| g.get("branch"));
-                state.task = super::task_hint(
-                    branch.and_then(|b| b.as_str()),
-                    meta.cwd.as_ref().and_then(|c| c.as_str()),
-                );
+                let branch = branch.and_then(|b| b.as_str());
+                state.branch_task = super::task_hint(branch, None);
+                state.task = super::task_hint(branch, meta.cwd.as_ref().and_then(|c| c.as_str()));
                 if let Some(id) = meta.id.filter(|id| !id.is_empty()) {
                     state.session_meta_id = Some(id);
                 }
@@ -57,9 +56,13 @@ impl Parser for Codex {
                 let Some(turn) = payload::<TurnContext>(line) else {
                     return Line::Other;
                 };
-                // The branch from `session_meta` wins; a folder fills in when it named none.
-                if state.task.is_none() {
-                    state.task = super::task_hint(None, turn.cwd.as_ref().and_then(|c| c.as_str()));
+                // Each turn's folder sets the hint again (none when it names no task); the
+                // branch from `session_meta` still wins. A turn without a `cwd` keeps it.
+                if let Some(cwd) = turn.cwd.as_ref().and_then(|c| c.as_str()) {
+                    state.task = state
+                        .branch_task
+                        .clone()
+                        .or_else(|| super::task_hint(None, Some(cwd)));
                 }
                 if let Some(model) = turn.model.filter(|m| !m.is_empty()) {
                     state.model = Some(model);
