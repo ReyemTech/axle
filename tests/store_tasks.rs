@@ -1673,6 +1673,22 @@ async fn child_of(env: &Env, parent: &Task) -> Task {
     child_in(env, parent, parent.project_id).await.unwrap()
 }
 
+async fn agent_task(env: &Env, agent: &Resolved, parent: Option<TaskId>, title: &str) -> Task {
+    env.svc
+        .create(
+            Caller::Agent(agent),
+            NewTask {
+                project_id: project_of(agent),
+                parent_id: parent,
+                title: title.into(),
+                requires_plan: Some(false),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap()
+}
+
 fn done(summary: &str) -> Completion {
     Completion {
         summary: summary.into(),
@@ -5417,5 +5433,113 @@ store_matrix!(
             .await
             .unwrap();
         assert!(closed.is_some());
+    }
+);
+
+store_matrix!(
+    insert_parent_above_allows_child_at_configured_depth,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let agent = env.session("nesting-host", "claude-code").await;
+        let root = agent_task(&env, &agent, None, "root").await;
+        let depth_two = agent_task(&env, &agent, Some(root.id), "depth two").await;
+        let running_depth_three = agent_task(&env, &agent, Some(depth_two.id), "depth three").await;
+        claimed(env.svc.claim(&agent, running_depth_three.id).await.unwrap());
+
+        // The new parent takes the running task's depth-three slot. Both the moved task and
+        // its new child land at depth four, which is within the default cap.
+        let child = agent_task(&env, &agent, Some(running_depth_three.id), "depth four").await;
+        let inserted_parent = task_of(&env, child.parent_id.unwrap()).await;
+        assert_eq!(inserted_parent.parent_id, Some(depth_two.id));
+        assert_eq!(
+            task_of(&env, running_depth_three.id).await.parent_id,
+            Some(inserted_parent.id)
+        );
+        assert_eq!(
+            task_of(&env, child.id).await.parent_id,
+            Some(inserted_parent.id)
+        );
+    }
+);
+
+store_matrix!(
+    insert_parent_above_refuses_child_past_configured_depth,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let agent = env.session("nesting-host", "claude-code").await;
+        let root = agent_task(&env, &agent, None, "root").await;
+        let depth_two = agent_task(&env, &agent, Some(root.id), "depth two").await;
+        let depth_three = agent_task(&env, &agent, Some(depth_two.id), "depth three").await;
+        let running_depth_four = agent_task(&env, &agent, Some(depth_three.id), "depth four").await;
+        claimed(env.svc.claim(&agent, running_depth_four.id).await.unwrap());
+
+        let err = env
+            .svc
+            .create(
+                Caller::Agent(&agent),
+                NewTask {
+                    project_id: running_depth_four.project_id,
+                    parent_id: Some(running_depth_four.id),
+                    title: "depth five must be refused".into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TaskError::TaskNestingLimit(4)), "{err:?}");
+    }
+);
+
+store_matrix!(
+    to_review_paths_reject_a_superseded_same_session_claim,
+    |store: Arc<dyn Store>| async move {
+        let paused = PausingStore::new(store);
+        let env = Env::new(paused.clone());
+        let agent = env.session("review-host", "claude-code").await;
+
+        for with_pr in [false, true] {
+            let task = env.task(&agent, Eligibility::default()).await;
+            let original = claimed(env.svc.claim(&agent, task.id).await.unwrap());
+            let mut hold = paused.pause_at(if with_pr {
+                "link_pr_and_transition"
+            } else {
+                "transition_task"
+            });
+            let call = {
+                let svc = env.svc.clone();
+                let agent = agent.clone();
+                tokio::spawn(async move {
+                    if with_pr {
+                        let link = LinkPrRequest {
+                            task: task.id,
+                            pr: NewTaskPr {
+                                repo: "acme/web".into(),
+                                number: Some(701),
+                                url: "https://github.com/acme/web/pull/701".into(),
+                                linked_by: PrLinkedBy::Agent,
+                            },
+                            actor: Actor::Agent(agent.agent.id, agent.session.id),
+                            token: Some(agent.session.token_id),
+                            now: T0,
+                            replace: false,
+                        };
+                        svc.to_review_with_pr(&agent, task.id, None, &link)
+                            .await
+                            .map(|_| ())
+                    } else {
+                        svc.to_review(&agent, task.id, None).await.map(|_| ())
+                    }
+                })
+            };
+            hold.reached().await;
+            let reclaimed = claimed(env.svc.claim(&agent, task.id).await.unwrap());
+            assert!(reclaimed.lease_epoch > original.lease_epoch);
+            hold.resume();
+
+            assert!(matches!(call.await.unwrap(), Err(TaskError::LeaseLost)));
+            let after = env.store.get_task(task.id).await.unwrap().unwrap();
+            assert_eq!(after.status, TaskStatus::Claimed);
+            assert_eq!(after.lease_epoch, reclaimed.lease_epoch);
+        }
     }
 );

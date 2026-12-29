@@ -1994,7 +1994,7 @@ impl TaskService {
         how: Above,
     ) -> Result<Option<Created>, TaskError> {
         if matches!(&by, Caller::Agent(_))
-            && self.task_depth(running.id).await?.saturating_add(2) > task_nesting_limit
+            && self.task_depth(running.id).await?.saturating_add(1) > task_nesting_limit
         {
             return Err(TaskError::TaskNestingLimit(task_nesting_limit));
         }
@@ -3266,17 +3266,19 @@ impl TaskService {
         id: TaskId,
         note: Option<String>,
     ) -> Result<Task, TaskError> {
-        self.owner_transition(
+        let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
+        self.guarded(
             caller,
             id,
-            &[TaskStatus::Claimed, TaskStatus::Blocked],
-            TaskStatus::Review,
-            Some(TaskStatus::Review),
-            LeaseUpdate::Clear,
-            false,
-            TaskEventKind::Review,
-            note,
-            None,
+            Guarded {
+                from: &[TaskStatus::Claimed, TaskStatus::Blocked],
+                target: TaskStatus::Review,
+                to: Some(TaskStatus::Review),
+                lease: LeaseUpdate::Clear,
+                note,
+                lease_epoch: Some(task.lease_epoch),
+                ..Guarded::new(TaskEventKind::Review)
+            },
         )
         .await
     }
@@ -3290,6 +3292,7 @@ impl TaskService {
         note: Option<String>,
         link: &LinkPrRequest,
     ) -> Result<PrChange, TaskError> {
+        let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
         self.guarded_with(
             caller,
             id,
@@ -3299,6 +3302,7 @@ impl TaskService {
                 to: Some(TaskStatus::Review),
                 lease: LeaseUpdate::Clear,
                 note,
+                lease_epoch: Some(task.lease_epoch),
                 ..Guarded::new(TaskEventKind::Review)
             },
             Some(link),
