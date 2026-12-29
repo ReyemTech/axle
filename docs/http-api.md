@@ -34,6 +34,7 @@ internal, it may change between releases.
 | `GET /v1/project` | bearer token | The session's project and any git remote waiting, for hooks |
 | `GET /v1/context` | bearer token | The session's [agent instructions](concepts.md#agent-context) with an ETag, for hooks |
 | `POST /v1/reservations/check` | bearer token | Which other live tasks reserve the staged files, for the git guard (read-only) |
+| `GET /v1/worktree/evidence` | bearer token | The named tasks' status, lease, workspace and PRs, for `axl worktree cleanup` (read-only) |
 | `POST /v1/usage` | bearer token | Report token usage for a session the token owns |
 | `POST /v1/limits` | bearer token | Report a harness's rate-limit windows for a session the token owns |
 | `POST /v1/models` | bearer token | Report the models a session's harness can run (`work.planning_model`'s "best") |
@@ -1121,6 +1122,28 @@ it commits or pushes on one of them (the pre-push guard sends no `paths`).
 `title` and `paths` are peer-written and not framed; clients frame the title with
 `created_by`, `edited_by` and `project`, as for [`/v1/leases`](#get-v1leases). A project key or
 host outside the identity charset is 400.
+
+## `GET /v1/worktree/evidence`
+
+What [`axl worktree cleanup`](cli.md#axl-worktree-cleanup) needs to decide about this
+machine's worktrees, and nothing more. A plain read.
+
+| Query | Notes |
+|---|---|
+| `host` | The machine name, as the bridge sends it. |
+| `project_key`, `folder` | The repository's project, resolved as for [`/v1/reservations/check`](#post-v1reservationscheck). Unknown: `{"project": null, "repository": null, "tasks": []}`. |
+| `short_id` | Repeatable, at most 200: tasks of the project by short id. |
+| `branch` | Repeatable, at most 200: tasks of the project with a PR whose head is this branch in the project's repository. |
+| `path` | Repeatable, at most 200: tasks of the project whose recorded workspace is this exact path on `host`. |
+
+With an `X-Axl-Session` header the session must be this token's and in the project; without
+one the token must be an agent or run token whose machine has a session in the project.
+Otherwise 403: one project's tasks are never returned to another's.
+
+The reply has `project`, `repository` (`owner/name`) and `tasks`, each with `id`, `short_id`,
+`status`, `lease_live` (a session holds it and its lease has not run out), `last_activity_at`,
+`workspace` (`host`, `path`, `branch`, or `null`) and `prs` (`repository`, `number`, `branch`,
+`head_sha`, `merged`). No titles or other text.
 
 ## `POST /v1/workspace`
 

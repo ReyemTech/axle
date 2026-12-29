@@ -296,6 +296,54 @@ store_matrix!(only_the_creator_or_holder_sets_a_workspace, |store: Arc<
     ));
 });
 
+store_matrix!(
+    tasks_at_workspace_finds_the_projects_tasks_at_one_path,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let mac = env.session("mac").await;
+        let a = env.claimed(&mac, false).await;
+        let b = env.claimed(&mac, false).await;
+        let c = env.claimed(&mac, false).await;
+        for (t, path) in [(&a, "/w/one"), (&b, "/w/one"), (&c, "/w/two")] {
+            env.svc
+                .set_workspace(&mac, t.id, &ws(path, Some("b")))
+                .await
+                .unwrap();
+        }
+        let other = env.session_in("github.com/acme/other", None, "mac").await;
+        let o = env.claimed(&other, false).await;
+        env.svc
+            .set_workspace(&other, o.id, &ws("/w/one", Some("b")))
+            .await
+            .unwrap();
+        let project = project_of(&mac);
+        let mut want = vec![a.id, b.id];
+        want.sort();
+        assert_eq!(
+            env.store
+                .tasks_at_workspace(project, "mac", "/w/one")
+                .await
+                .unwrap(),
+            want,
+            "only this project's tasks, only this exact path"
+        );
+        assert!(
+            env.store
+                .tasks_at_workspace(project, "linux", "/w/one")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            env.store
+                .tasks_at_workspace(project, "mac", "/w/on")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+);
+
 #[test]
 fn workspace_input_is_checked() {
     assert!(WorkspaceInput::new("relative/path", None).is_err());

@@ -102,7 +102,8 @@ enum Command {
     /// acceptance specs (.axle/specs); exits 1 when a rule blocks with no --reason or a spec fails
     Check(axle::cli::check::CheckArgs),
     /// Prepare task worktrees: `axl worktree add <short id>` creates one with the ignored
-    /// files .worktreeinclude selects copied and worktree.shared_dirs symlinked
+    /// files .worktreeinclude selects copied and worktree.shared_dirs symlinked;
+    /// `axl worktree cleanup preview|run` removes finished ones
     Worktree(axle::cli::worktree::WorktreeArgs),
     /// The git pre-commit and pre-push guards `axl install --git-guard` installs: warn when
     /// staged files are reserved by other live work in the project, or when another agent's
@@ -1044,7 +1045,7 @@ async fn run() -> ExitCode {
         }
         Command::Watch(args) => return axle::cli::watch::run(args).await,
         Command::Check(args) => return axle::cli::check::run(args).await,
-        Command::Worktree(args) => return axle::cli::worktree::run(args),
+        Command::Worktree(args) => return axle::cli::worktree::run(args).await,
         Command::Hook { .. } | Command::Guard { .. } | Command::Statusline { .. } => {
             unreachable!("handled before argument parsing")
         }

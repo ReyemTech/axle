@@ -1924,6 +1924,15 @@ impl Store for SqliteStore {
         SqliteStore::task_workspace(self, task).await
     }
 
+    async fn tasks_at_workspace(
+        &self,
+        project: ProjectId,
+        host: &str,
+        path: &str,
+    ) -> StoreResult<Vec<TaskId>> {
+        SqliteStore::tasks_at_workspace(self, project, host, path).await
+    }
+
     async fn record_push(&self, w: &PushWrite<'_>) -> StoreResult<Vec<TaskId>> {
         SqliteStore::record_push(self, w).await
     }

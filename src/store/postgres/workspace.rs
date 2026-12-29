@@ -3,7 +3,7 @@
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
-use crate::domain::{Task, TaskEvent, TaskEventKind, TaskId, Workspace};
+use crate::domain::{ProjectId, Task, TaskEvent, TaskEventKind, TaskId, Workspace};
 use crate::store::{
     PushWrite, StoreResult, StoredWorkspace, TaskPush, WorkspaceWrite, workspace_change,
     workspace_payload,
@@ -167,6 +167,26 @@ impl PostgresStore {
             })
         })
         .transpose()
+    }
+
+    pub(super) async fn tasks_at_workspace(
+        &self,
+        project: ProjectId,
+        host: &str,
+        path: &str,
+    ) -> StoreResult<Vec<TaskId>> {
+        let rows: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT w.task_id FROM task_workspaces w
+               JOIN tasks t ON t.scope_id = w.scope_id AND t.id = w.task_id
+              WHERE t.project_id = $1 AND w.host = $2 AND w.path = $3
+              ORDER BY w.task_id",
+        )
+        .bind(project.as_uuid())
+        .bind(host)
+        .bind(path)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        Ok(rows.into_iter().map(Into::into).collect())
     }
 
     pub(super) async fn record_push(&self, w: &PushWrite<'_>) -> StoreResult<Vec<TaskId>> {

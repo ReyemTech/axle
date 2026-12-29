@@ -4,13 +4,13 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH NAME
-axl\-worktree \- Prepare task worktrees: `axl worktree add <short id>` creates one with the ignored files .worktreeinclude selects copied and worktree.shared_dirs symlinked
+axl\-worktree \- Prepare task worktrees: `axl worktree add <short id>` creates one with the ignored files .worktreeinclude selects copied and worktree.shared_dirs symlinked; `axl worktree cleanup preview|run` removes finished ones
 .SH SYNOPSIS
 \fBaxl worktree\fR <\fIcommand\fR>
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH DESCRIPTION
-Prepare task worktrees: `axl worktree add <short id>` creates one with the ignored files .worktreeinclude selects copied and worktree.shared_dirs symlinked
+Prepare task worktrees: `axl worktree add <short id>` creates one with the ignored files .worktreeinclude selects copied and worktree.shared_dirs symlinked; `axl worktree cleanup preview|run` removes finished ones
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH OPTIONS
@@ -21,3 +21,6 @@ Print help
 .TP
 \fBaxl\-worktree\-add\fR(1)
 Create a linked worktree for a task: `.worktrees/<short id>` under the main checkout on a new branch `<short id>` from the default branch, with the ignored files `.worktreeinclude` selects copied and `worktree.shared_dirs` symlinked
+.TP
+\fBaxl\-worktree\-cleanup\fR(1)
+Remove worktrees whose task is done or merged (or idle past `worktree.cleanup.idle_days`), keeping anything with local changes, a live lease or unclear evidence; `preview` changes nothing

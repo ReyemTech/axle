@@ -2998,6 +2998,19 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn tasks_at_workspace(
+        &self,
+        project: ProjectId,
+        host: &str,
+        path: &str,
+    ) -> StoreResult<Vec<TaskId>> {
+        self.timed(
+            "tasks_at_workspace",
+            self.inner.tasks_at_workspace(project, host, path),
+        )
+        .await
+    }
+
     async fn record_push(&self, w: &PushWrite<'_>) -> StoreResult<Vec<TaskId>> {
         self.timed("record_push", self.inner.record_push(w)).await
     }

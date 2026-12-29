@@ -681,6 +681,49 @@ It prints the paths it copied and linked, never their contents.
 Without `axl`, `git worktree add -b <short id> .worktrees/<short id> origin/main` from the
 project's own checkout makes the same worktree without the copies and links.
 
+## `axl worktree cleanup`
+
+```text
+axl worktree cleanup preview
+axl worktree cleanup run
+```
+
+Removes this repository's linked worktrees whose work is finished. Both commands make the
+same decision for every worktree; `preview` prints it and changes nothing, `run` acts on it.
+One line per worktree: `keep` / `remove` (`kept` / `removed` for `run`), the path, the branch,
+the task's short id, and the reason.
+
+A worktree is removed only when all of these hold:
+
+- **It is Axle's.** It was made by [`axl worktree add`](#axl-worktree-add) (its
+  `axle-worktree.json` matches its path and branch), or it is an older worktree that a task's
+  recorded workspace names exactly: this host, this full path and this branch. Any other is
+  `unknown` and kept.
+- **The server's evidence is clear.** `axl` asks the server
+  ([`GET /v1/worktree/evidence`](http-api.md#get-v1worktreeevidence), this project only) about
+  the worktrees' tasks. Server unreachable, no project, no task for the short id, another task
+  naming the same worktree or branch (`ambiguous`), or a task whose workspace names this path
+  on another branch or this branch at another path (`mismatch`): kept.
+- **The work is finished.** The task is done, or its PR for this branch in the project's
+  repository merged; or `worktree.cleanup.idle_days` is set and nothing happened for that
+  many days (see [Configuration](configuration.md#task-worktrees-worktreeinclude-worktree)).
+  Unset, idle cleanup is off.
+- **Nothing is in use or unsaved.** Never the main checkout, the worktree you run it in, a
+  `main`/`master`/default branch, a locked, detached or missing worktree, or a task held with
+  a live lease. Never a worktree with staged, unstaged or untracked changes, or ignored files
+  other than the copies `axl worktree add` made (unchanged since) and its shared-dir links.
+
+`run` unlinks the shared-dir symlinks itself (never following them into the shared
+directory), then runs `git worktree remove` without `--force`. If git refuses, the links are
+put back, the worktree is kept and reported, and the command exits 1.
+
+After removing a worktree, `run` deletes its **local** branch only when a merged PR of the
+project's repository has exactly that head branch and its full head SHA is the branch's
+current commit, no worktree has the branch checked out, and git's old-value guard
+(`git update-ref -d refs/heads/<branch> <sha>`) still matches. Otherwise the branch stays,
+with the reason. It never deletes a default branch or a remote branch, and nothing runs in
+the background.
+
 ## `axl watch`
 
 ```text
