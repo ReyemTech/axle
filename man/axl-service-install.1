@@ -6,7 +6,7 @@
 .SH NAME
 axl\-service\-install \- Install the service and start it (also at login)
 .SH SYNOPSIS
-\fBaxl service install\fR [\fB\-\-port\fR \fIPORT\fR] [\fB\-\-node\fR]
+\fBaxl service install\fR [\fB\-\-port\fR \fIPORT\fR] [\fB\-\-node\fR] [\fB\-\-reviewer\fR]
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH DESCRIPTION
@@ -20,6 +20,9 @@ Port to listen on (default 7420, or the one saved by an earlier install)
 .TP
 \fB\-\-node\fR
 The fleet node daemon\*(Aqs unit (`axl node run`) instead of the server\*(Aqs
+.TP
+\fB\-\-reviewer\fR
+The local review worker\*(Aqs unit (`axl reviewer`) instead of the server\*(Aqs
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

@@ -64,14 +64,14 @@ rebuilt.
     nudges the engine to read the repo again.
   - Findings posted inline become review threads, which already block auto-complete and
     auto-merge until resolved.
-- **`axl reviewer` worker and its service unit** (step 5): not in this PR (see below).
+- **`axl reviewer` worker and its service unit** (step 5): PR 2 (see below; done).
 
 ## Size and split
 
 The server half (this PR): the setting, the engine hook and gate changes, the GitHub client's
 `set_commit_status` / `create_review`, the service, the routes, tests and docs.
 
-PR 2: `axl reviewer` (client half, thin build): claim, a clean checkout of the head in a
+PR 2 (done: `src/cli/reviewer.rs`, `axl service install --reviewer`, docs/cli.md): `axl reviewer` (client half, thin build): claim, a clean checkout of the head in a
 scratch worktree, `AXL_SESSION=off codex review --base <base_sha>` or a Claude review, parse
 findings into `[{severity, title, body, path, line}]`, renew every few minutes while it runs,
 post the receipt; `axl service install --reviewer` on the `src/daemon` launchd/systemd

@@ -379,6 +379,61 @@ impl Api {
             .map_err(|_| ClientError::Server("malformed scopes reply".into()))
     }
 
+    /// `POST /v1/review-jobs/claim`: the oldest review job this token may run, leased to it,
+    /// or `None` when there is none.
+    pub async fn review_job_claim(&self, token: &str) -> Result<Option<ReviewJob>, ClientError> {
+        let res = self
+            .send(
+                self.client
+                    .post(self.url("/v1/review-jobs/claim"))
+                    .bearer_auth(token),
+            )
+            .await?;
+        let body = ok_body(res).await?;
+        serde_json::from_value(body.get("job").cloned().unwrap_or(Value::Null))
+            .map_err(|_| ClientError::Server("malformed review job reply".into()))
+    }
+
+    /// `POST /v1/review-jobs/{id}/renew`: `false` when the lease is lost (409).
+    pub async fn review_job_renew(
+        &self,
+        token: &str,
+        id: uuid::Uuid,
+        lease_token: uuid::Uuid,
+    ) -> Result<bool, ClientError> {
+        let res = self
+            .send(
+                self.client
+                    .post(self.url(&format!("/v1/review-jobs/{id}/renew")))
+                    .bearer_auth(token)
+                    .json(&json!({ "lease_token": lease_token })),
+            )
+            .await?;
+        if res.status() == StatusCode::CONFLICT {
+            return Ok(false);
+        }
+        ok_body(res).await.map(|_| true)
+    }
+
+    /// `POST /v1/review-jobs/{id}/receipt` with `receipt` (its `lease_token`, reviewer,
+    /// host and findings); the server's outcome.
+    pub async fn review_job_receipt(
+        &self,
+        token: &str,
+        id: uuid::Uuid,
+        receipt: &Value,
+    ) -> Result<Value, ClientError> {
+        let res = self
+            .send(
+                self.client
+                    .post(self.url(&format!("/v1/review-jobs/{id}/receipt")))
+                    .bearer_auth(token)
+                    .json(receipt),
+            )
+            .await?;
+        ok_body(res).await
+    }
+
     /// Revokes the calling token on the server.
     pub async fn revoke_self(&self, token: &str) -> Result<(), ClientError> {
         let res = self
@@ -391,6 +446,22 @@ impl Api {
             .await?;
         ok_body(res).await.map(|_| ())
     }
+}
+
+/// A review job `POST /v1/review-jobs/claim` leased to this token.
+#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ReviewJob {
+    pub id: uuid::Uuid,
+    /// `owner/name`.
+    pub repo: String,
+    pub number: i64,
+    pub head_sha: String,
+    pub base_sha: String,
+    #[serde(default)]
+    pub base_ref: String,
+    /// `codex` or `claude`.
+    pub reviewer: String,
+    pub lease_token: uuid::Uuid,
 }
 
 /// The JSON `/readyz` body (`http::readiness_json`). Every field is optional: an older

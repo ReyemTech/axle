@@ -28,6 +28,7 @@ GitHub & delivery:
   sources    Subscribe the server to agent context sources (GitHub repos of skills and plugins) as the owner. Code a source runs waits for the owner's approval
   effects    Inspect and retry durable background effects as the owner
   engine     The delivery engine's decision log, shadow comparisons and rule owners (this machine's agent token; set-rule needs AXL_ADMIN_SECRET)
+  reviewer   Review pull requests for Axle: claim local review jobs, run Codex or Claude on a clean checkout of each head, and post the findings as receipts
   token      Manage agent bearer tokens (needs DATABASE_URL)
   stats      The stats rollups behind the usage and metrics pages (needs DATABASE_URL)
 

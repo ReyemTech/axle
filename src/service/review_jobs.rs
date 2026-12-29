@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::clock::Clock;
 use crate::delivery::github::client::GithubClient;
-use crate::domain::{AgentId, PrState, Severity, TaskId, TokenId};
+use crate::domain::{AgentId, PrState, TaskId, TokenId};
 use crate::shared::links::RepoRef;
 use crate::store::{NewReviewReceipt, ReviewClaimer, ReviewJob, ReviewJobEnd, Store, StoreError};
 
@@ -30,19 +30,7 @@ const MAX_TITLE: usize = 300;
 const MAX_BODY: usize = 8_000;
 const MAX_TEXT: usize = 200;
 
-/// One finding a worker reports.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Finding {
-    pub severity: Severity,
-    pub title: String,
-    #[serde(default)]
-    pub body: String,
-    /// A path in the repository, with `line` on the head side.
-    #[serde(default)]
-    pub path: Option<String>,
-    #[serde(default)]
-    pub line: Option<u32>,
-}
+pub use crate::shared::review::Finding;
 
 /// `POST /v1/review-jobs/{id}/receipt`.
 #[derive(Debug, Clone, Deserialize)]
@@ -422,6 +410,7 @@ impl ReviewJobService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::Severity;
 
     fn finding(sev: Severity, path: Option<&str>, line: Option<u32>) -> Finding {
         Finding {

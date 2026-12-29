@@ -4,19 +4,22 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH NAME
-axl\-service\-logs \- Print the end of ~/.axl/logs/axl.log (with \-\-node, ~/.axl/logs/node.log)
+axl\-service\-logs \- Print the end of ~/.axl/logs/axl.log (with \-\-node, ~/.axl/logs/node.log; with \-\-reviewer, ~/.axl/logs/reviewer.log)
 .SH SYNOPSIS
-\fBaxl service logs\fR [\fB\-\-node\fR]
+\fBaxl service logs\fR [\fB\-\-node\fR] [\fB\-\-reviewer\fR]
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH DESCRIPTION
-Print the end of ~/.axl/logs/axl.log (with \-\-node, ~/.axl/logs/node.log)
+Print the end of ~/.axl/logs/axl.log (with \-\-node, ~/.axl/logs/node.log; with \-\-reviewer, ~/.axl/logs/reviewer.log)
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH OPTIONS
 .TP
 \fB\-\-node\fR
 The fleet node daemon\*(Aqs log instead of the server\*(Aqs
+.TP
+\fB\-\-reviewer\fR
+The local review worker\*(Aqs unit (`axl reviewer`) instead of the server\*(Aqs
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

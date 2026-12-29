@@ -6,7 +6,7 @@ pub mod api;
 pub mod config;
 pub mod url;
 
-pub use api::{Api, DeviceStartReply, PollStatus, ScopeInfo, SessionState, WhoAmI};
+pub use api::{Api, DeviceStartReply, PollStatus, ReviewJob, ScopeInfo, SessionState, WhoAmI};
 
 pub use config::{
     AxlDir, ClientConfig, ClientError, DEFAULT_SERVER, DEFAULT_SERVER_URL, HostSource,

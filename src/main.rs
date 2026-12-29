@@ -254,6 +254,9 @@ enum Command {
         #[command(subcommand)]
         command: axle::cli::node::NodeCommand,
     },
+    /// Review pull requests for Axle: claim local review jobs, run Codex or Claude on a clean
+    /// checkout of each head, and post the findings as receipts
+    Reviewer(axle::cli::reviewer::ReviewerArgs),
     /// Run the server in the background: a launchd agent (macOS) or systemd user unit (Linux)
     Service {
         #[command(subcommand)]
@@ -663,46 +666,68 @@ enum ServiceCommand {
     /// Install the service and start it (also at login)
     Install {
         /// Port to listen on (default 7420, or the one saved by an earlier install)
-        #[arg(long, conflicts_with = "node")]
+        #[arg(long, conflicts_with_all = ["node", "reviewer"])]
         port: Option<u16>,
         /// The fleet node daemon's unit (`axl node run`) instead of the server's
         #[arg(long)]
         node: bool,
+        /// The local review worker's unit (`axl reviewer`) instead of the server's
+        #[arg(long, conflicts_with = "node")]
+        reviewer: bool,
     },
     /// Stop and remove the service; the database is kept
     Uninstall {
         /// Also delete ~/.axl/axl.db
-        #[arg(long, conflicts_with = "node")]
+        #[arg(long, conflicts_with_all = ["node", "reviewer"])]
         purge: bool,
         /// The fleet node daemon's unit instead of the server's
         #[arg(long)]
         node: bool,
+        /// The local review worker's unit (`axl reviewer`) instead of the server's
+        #[arg(long, conflicts_with = "node")]
+        reviewer: bool,
     },
     Start {
         /// The fleet node daemon's unit instead of the server's
         #[arg(long)]
         node: bool,
+        /// The local review worker's unit (`axl reviewer`) instead of the server's
+        #[arg(long, conflicts_with = "node")]
+        reviewer: bool,
     },
     Stop {
         /// The fleet node daemon's unit instead of the server's
         #[arg(long)]
         node: bool,
+        /// The local review worker's unit (`axl reviewer`) instead of the server's
+        #[arg(long, conflicts_with = "node")]
+        reviewer: bool,
     },
     Restart {
         /// The fleet node daemon's unit instead of the server's
         #[arg(long)]
         node: bool,
+        /// The local review worker's unit (`axl reviewer`) instead of the server's
+        #[arg(long, conflicts_with = "node")]
+        reviewer: bool,
     },
     Status {
         /// The fleet node daemon's unit instead of the server's
         #[arg(long)]
         node: bool,
+        /// The local review worker's unit (`axl reviewer`) instead of the server's
+        #[arg(long, conflicts_with = "node")]
+        reviewer: bool,
     },
-    /// Print the end of ~/.axl/logs/axl.log (with --node, ~/.axl/logs/node.log)
+    /// Print the end of ~/.axl/logs/axl.log (with --node, ~/.axl/logs/node.log; with
+    /// --reviewer, ~/.axl/logs/reviewer.log)
     Logs {
         /// The fleet node daemon's log instead of the server's
         #[arg(long)]
         node: bool,
+        /// The local review worker's unit (`axl reviewer`) instead of the server's
+        #[arg(long, conflicts_with = "node")]
+        reviewer: bool,
     },
 }
 
@@ -1148,6 +1173,17 @@ async fn run() -> ExitCode {
         Command::Upgrade { yes, no_install } => return upgrade(yes, no_install).await,
         Command::Logout { revoke } => logout(revoke).await,
         Command::Service { command } => service(command),
+        Command::Reviewer(args) => {
+            let home = match home_dir() {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!("axl: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let env = axle::cli::reviewer::ReviewerEnv::from_process(home);
+            return ExitCode::from(axle::cli::reviewer::run(&args, &env).await);
+        }
         Command::Node { command } => {
             let home = match home_dir() {
                 Ok(h) => h,
@@ -2381,23 +2417,33 @@ async fn logout(revoke: bool) -> CliResult {
 
 fn service(command: ServiceCommand) -> CliResult {
     use axle::cli::ServiceAction;
-    let unit = |node: bool| {
+    let unit = |node: bool, reviewer: bool| {
         if node {
             axle::daemon::UnitKind::Node
+        } else if reviewer {
+            axle::daemon::UnitKind::Reviewer
         } else {
             axle::daemon::UnitKind::Server
         }
     };
     let (kind, action) = match command {
-        ServiceCommand::Install { port, node } => (unit(node), ServiceAction::Install { port }),
-        ServiceCommand::Uninstall { purge, node } => {
-            (unit(node), ServiceAction::Uninstall { purge })
+        ServiceCommand::Install {
+            port,
+            node,
+            reviewer,
+        } => (unit(node, reviewer), ServiceAction::Install { port }),
+        ServiceCommand::Uninstall {
+            purge,
+            node,
+            reviewer,
+        } => (unit(node, reviewer), ServiceAction::Uninstall { purge }),
+        ServiceCommand::Start { node, reviewer } => (unit(node, reviewer), ServiceAction::Start),
+        ServiceCommand::Stop { node, reviewer } => (unit(node, reviewer), ServiceAction::Stop),
+        ServiceCommand::Restart { node, reviewer } => {
+            (unit(node, reviewer), ServiceAction::Restart)
         }
-        ServiceCommand::Start { node } => (unit(node), ServiceAction::Start),
-        ServiceCommand::Stop { node } => (unit(node), ServiceAction::Stop),
-        ServiceCommand::Restart { node } => (unit(node), ServiceAction::Restart),
-        ServiceCommand::Status { node } => (unit(node), ServiceAction::Status),
-        ServiceCommand::Logs { node } => (unit(node), ServiceAction::Logs),
+        ServiceCommand::Status { node, reviewer } => (unit(node, reviewer), ServiceAction::Status),
+        ServiceCommand::Logs { node, reviewer } => (unit(node, reviewer), ServiceAction::Logs),
     };
     let exe = std::env::current_exe()?;
     let axl = axle::install::axl_path(&exe, std::env::var_os("PATH").as_deref());

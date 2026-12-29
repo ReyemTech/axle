@@ -1,5 +1,5 @@
 //! `axl service install | uninstall | start | stop | restart | status | logs`, for the server
-//! unit or (`--node`) the fleet node daemon's.
+//! unit, (`--node`) the fleet node daemon's or (`--reviewer`) the local review worker's.
 
 use std::io::Write;
 use std::path::Path;
@@ -36,9 +36,9 @@ pub fn run(
     if let ServiceAction::Logs = action {
         return logs(&dir, kind, out);
     }
-    if kind == UnitKind::Node {
+    if kind != UnitKind::Server {
         let ctl = daemon::platform_unit(os, home, runner, kind)?;
-        return node(ctl.as_ref(), &dir, home, axl, action, out);
+        return worker(ctl.as_ref(), kind, &dir, home, axl, action, out);
     }
     let port = match &action {
         ServiceAction::Install { port } => port.or(load_config(&dir)?.port).unwrap_or(DEFAULT_PORT),
@@ -90,45 +90,55 @@ pub fn run(
     Ok(())
 }
 
-/// The node unit's actions: no port and no database.
-fn node(
+/// The node or reviewer unit's actions: no port and no database.
+fn worker(
     ctl: &dyn ServiceControl,
+    kind: UnitKind,
     dir: &AxlDir,
     home: &Path,
     axl: &Path,
     action: ServiceAction,
     out: &mut dyn Write,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let (name, flag) = match kind {
+        UnitKind::Reviewer => ("reviewer", "--reviewer"),
+        _ => ("node", "--node"),
+    };
     match action {
         ServiceAction::Install { .. } => {
-            if !crate::node::config::NodeConfig::path(home).exists() {
+            if kind == UnitKind::Node && !crate::node::config::NodeConfig::path(home).exists() {
                 return Err(
                     "this machine is not enrolled as a node; run `axl node enroll` first".into(),
                 );
             }
-            let spec = UnitSpec::node(
-                axl.to_path_buf(),
-                home.to_path_buf(),
-                std::env::var("PATH").ok(),
-            );
+            let spec = UnitSpec {
+                kind,
+                ..UnitSpec::node(
+                    axl.to_path_buf(),
+                    home.to_path_buf(),
+                    std::env::var("PATH").ok(),
+                )
+            };
             install_node_unit(ctl, dir, &spec)?;
-            writeln!(out, "axl: node service installed and started")?;
+            writeln!(out, "axl: {name} service installed and started")?;
             writeln!(out, "axl: logs at {}", spec.log_path().display())?;
         }
         ServiceAction::Uninstall { .. } => {
             ctl.uninstall()?;
-            writeln!(out, "axl: node service removed")?;
+            writeln!(out, "axl: {name} service removed")?;
         }
         ServiceAction::Start => simple(ctl, |c| c.start(), "started", out)?,
         ServiceAction::Stop => simple(ctl, |c| c.stop(), "stopped", out)?,
         ServiceAction::Restart => simple(ctl, |c| c.restart(), "restarted", out)?,
         ServiceAction::Status => {
             let word = match ctl.status()? {
-                ServiceState::Running => "running",
-                ServiceState::Stopped => "installed but not running",
-                ServiceState::NotInstalled => "not installed (run `axl service install --node`)",
+                ServiceState::Running => "running".to_string(),
+                ServiceState::Stopped => "installed but not running".to_string(),
+                ServiceState::NotInstalled => {
+                    format!("not installed (run `axl service install {flag}`)")
+                }
             };
-            writeln!(out, "axl: node service {word}")?;
+            writeln!(out, "axl: {name} service {word}")?;
         }
         ServiceAction::Logs => unreachable!("handled by the caller"),
     }
