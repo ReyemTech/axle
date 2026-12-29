@@ -659,7 +659,10 @@ mod tests {
     fn diff_names_changed_added_and_removed_specs() {
         let mut changed = spec("b");
         changed.run = "cargo test other".into();
-        let got = diff(&[spec("a"), spec("b"), spec("c")], &[spec("a"), changed.clone(), spec("d")]);
+        let got = diff(
+            &[spec("a"), spec("b"), spec("c")],
+            &[spec("a"), changed.clone(), spec("d")],
+        );
         let shape: Vec<_> = got
             .iter()
             .map(|c| (c.name.as_str(), c.old.is_some(), c.new.is_some()))

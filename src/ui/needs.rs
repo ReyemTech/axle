@@ -667,7 +667,8 @@ pub fn spec_change_view(events: &[TaskEvent]) -> Option<SpecChangeView> {
     let lines = specs::diff(&approved, &specs::of(pending))
         .into_iter()
         .map(|c| {
-            let run = |s: &Option<specs::Spec>| s.as_ref().map(|s| s.run.clone()).unwrap_or_default();
+            let run =
+                |s: &Option<specs::Spec>| s.as_ref().map(|s| s.run.clone()).unwrap_or_default();
             let kind = match (&c.old, &c.new) {
                 (Some(o), Some(n)) if o.run != n.run => "run",
                 (Some(_), Some(_)) => "text",
@@ -4592,6 +4593,95 @@ pub async fn needs_page(
     })
 }
 
+/// "Approve spec change" cards: claimed tasks with an approved plan whose holder proposed new
+/// specs that wait on the human, the oldest first.
+async fn spec_changes(
+    state: &AppState,
+    labels: &mut Labels<'_>,
+    now: OffsetDateTime,
+) -> StoreResult<Vec<NeedCard>> {
+    let claimed: Vec<Task> = labels
+        .tasks_in(TaskStatus::Claimed)
+        .await?
+        .into_iter()
+        .filter(|t| t.plan_state == PlanState::Approved)
+        .collect();
+    if claimed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<TaskId> = claimed.iter().map(|t| t.id).collect();
+    let proposed: std::collections::HashSet<TaskId> = state
+        .store
+        .latest_task_events(&ids, TaskEventKind::SpecChangeProposed)
+        .await?
+        .into_iter()
+        .map(|e| e.task_id)
+        .collect();
+    let mut found = Vec::new();
+    for t in claimed.into_iter().filter(|t| proposed.contains(&t.id)) {
+        // shortcut: one history read per claimed task that ever proposed a spec change; fine
+        // while those are few, add a kind-filtered read if they are not.
+        let events = state.store.task_events(t.id).await?;
+        if let Some(view) = spec_change_view(&events) {
+            found.push((t, view));
+        }
+    }
+    found.sort_by_key(|(_, v)| v.at);
+    let mut cards = Vec::with_capacity(found.len());
+    for (t, view) in found {
+        let agent = match t.owner_agent_id {
+            Some(a) => Some(labels.agent_label(a).await?),
+            None => None,
+        };
+        let at = view.at;
+        let fp = fingerprint(&[&view.proposal]);
+        cards.push(NeedCard {
+            spec_change: Some(view),
+            question: None,
+            need: Need::ApproveSpecChange,
+            class: Need::ApproveSpecChange.class(),
+            aspect: "plan-submitted",
+            title: t.title.clone(),
+            href: format!("/ui/tasks/{}#spec-change", t.id),
+            project: Some(labels.project(t.project_id)),
+            agent,
+            task_title: None,
+            preview: None,
+            plan_html: None,
+            plan_only: false,
+            plan_model: None,
+            plan_specs: Vec::new(),
+            waited: waited(now, at),
+            since: at.format(&Rfc3339).unwrap_or_default(),
+            task_id: Some(t.id.to_string()),
+            plan_id: None,
+            plan_auto: None,
+            message_id: None,
+            importance: "high",
+            options: Vec::new(),
+            reply: None,
+            reply_task: None,
+            request_head: None,
+            request_version: None,
+            pr_url: None,
+            autonomy_project: None,
+            stall: None,
+            handoff_id: None,
+            app_checklist: None,
+            config: None,
+            key: format!("spec-change:{}", t.id),
+            fingerprint: fp,
+            about: Some(t.id),
+            also_unblocks: Vec::new(),
+            stall_line: None,
+            lost_work: None,
+            subject: Some(t.id),
+            priority: Some(t.priority),
+        });
+    }
+    Ok(cards)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4789,93 +4879,4 @@ mod tests {
         assert_eq!(waited(now, now - Duration::hours(3)), "3h");
         assert_eq!(waited(now, now - Duration::days(2)), "2d");
     }
-}
-
-/// "Approve spec change" cards: claimed tasks with an approved plan whose holder proposed new
-/// specs that wait on the human, the oldest first.
-async fn spec_changes(
-    state: &AppState,
-    labels: &mut Labels<'_>,
-    now: OffsetDateTime,
-) -> StoreResult<Vec<NeedCard>> {
-    let claimed: Vec<Task> = labels
-        .tasks_in(TaskStatus::Claimed)
-        .await?
-        .into_iter()
-        .filter(|t| t.plan_state == PlanState::Approved)
-        .collect();
-    if claimed.is_empty() {
-        return Ok(Vec::new());
-    }
-    let ids: Vec<TaskId> = claimed.iter().map(|t| t.id).collect();
-    let proposed: std::collections::HashSet<TaskId> = state
-        .store
-        .latest_task_events(&ids, TaskEventKind::SpecChangeProposed)
-        .await?
-        .into_iter()
-        .map(|e| e.task_id)
-        .collect();
-    let mut found = Vec::new();
-    for t in claimed.into_iter().filter(|t| proposed.contains(&t.id)) {
-        // shortcut: one history read per claimed task that ever proposed a spec change; fine
-        // while those are few, add a kind-filtered read if they are not.
-        let events = state.store.task_events(t.id).await?;
-        if let Some(view) = spec_change_view(&events) {
-            found.push((t, view));
-        }
-    }
-    found.sort_by_key(|(_, v)| v.at);
-    let mut cards = Vec::with_capacity(found.len());
-    for (t, view) in found {
-        let agent = match t.owner_agent_id {
-            Some(a) => Some(labels.agent_label(a).await?),
-            None => None,
-        };
-        let at = view.at;
-        let fp = fingerprint(&[&view.proposal]);
-        cards.push(NeedCard {
-            spec_change: Some(view),
-            question: None,
-            need: Need::ApproveSpecChange,
-            class: Need::ApproveSpecChange.class(),
-            aspect: "plan-submitted",
-            title: t.title.clone(),
-            href: format!("/ui/tasks/{}#spec-change", t.id),
-            project: Some(labels.project(t.project_id)),
-            agent,
-            task_title: None,
-            preview: None,
-            plan_html: None,
-            plan_only: false,
-            plan_model: None,
-            plan_specs: Vec::new(),
-            waited: waited(now, at),
-            since: at.format(&Rfc3339).unwrap_or_default(),
-            task_id: Some(t.id.to_string()),
-            plan_id: None,
-            plan_auto: None,
-            message_id: None,
-            importance: "high",
-            options: Vec::new(),
-            reply: None,
-            reply_task: None,
-            request_head: None,
-            request_version: None,
-            pr_url: None,
-            autonomy_project: None,
-            stall: None,
-            handoff_id: None,
-            app_checklist: None,
-            config: None,
-            key: format!("spec-change:{}", t.id),
-            fingerprint: fp,
-            about: Some(t.id),
-            also_unblocks: Vec::new(),
-            stall_line: None,
-            lost_work: None,
-            subject: Some(t.id),
-            priority: Some(t.priority),
-        });
-    }
-    Ok(cards)
 }

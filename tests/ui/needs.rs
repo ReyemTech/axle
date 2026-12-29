@@ -4227,11 +4227,18 @@ async fn a_spec_change_card_approves_in_one_click() {
             "1. add the bucket".into(),
             None,
             None,
-            vec![spec("reads", "cargo test reads"), spec("gone", "cargo test gone")],
+            vec![
+                spec("reads", "cargo test reads"),
+                spec("gone", "cargo test gone"),
+            ],
         )
         .await
         .unwrap();
-    app.state.tasks.approve_plan(task.id, plan.id).await.unwrap();
+    app.state
+        .tasks
+        .approve_plan(task.id, plan.id)
+        .await
+        .unwrap();
     let proposal = match app
         .state
         .tasks
@@ -4278,8 +4285,13 @@ async fn a_spec_change_card_approves_in_one_click() {
         ["Approve spec change", "Reject spec change"]
     );
     // The task page shows the same panel.
-    let task_page = app.get(&format!("/ui/tasks/{}", task.id), Some(&cookie)).await;
-    assert_eq!(select_texts(&task_page, "#spec-change .spec-change-lines li").len(), 3);
+    let task_page = app
+        .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
+        .await;
+    assert_eq!(
+        select_texts(&task_page, "#spec-change .spec-change-lines li").len(),
+        3
+    );
     assert_eq!(
         input_value(&task_page, "#spec-change input[name=proposal]"),
         proposal.id.to_string()
@@ -4289,7 +4301,11 @@ async fn a_spec_change_card_approves_in_one_click() {
     let board = with_rows(&app, "/ui/board", &cookie).await;
     let row = "#needs-you .need-row[data-need=spec-change]";
     assert_eq!(
-        attrs(&board, &format!("{row} form:not([action=\"/ui/needs/hide\"])"), "action"),
+        attrs(
+            &board,
+            &format!("{row} form:not([action=\"/ui/needs/hide\"])"),
+            "action"
+        ),
         [format!("/ui/tasks/{}/spec-change/approve", task.id)]
     );
     assert_eq!(
@@ -4303,7 +4319,10 @@ async fn a_spec_change_card_approves_in_one_click() {
             Some(&cookie),
             &form(
                 &csrf,
-                &[("proposal", &proposal.id.to_string()), ("back", "/ui/board")],
+                &[
+                    ("proposal", &proposal.id.to_string()),
+                    ("back", "/ui/board"),
+                ],
             ),
         )
         .await;
@@ -4315,7 +4334,10 @@ async fn a_spec_change_card_approves_in_one_click() {
         .into_iter()
         .map(|s| s.run)
         .collect();
-    assert_eq!(runs, ["cargo test bucket_reads", "cargo test bucket_writes"]);
+    assert_eq!(
+        runs,
+        ["cargo test bucket_reads", "cargo test bucket_writes"]
+    );
     let task_row = app.state.store.get_task(task.id).await.unwrap().unwrap();
     assert_eq!(task_row.status, TaskStatus::Claimed);
     // Decided: the card is gone, and a second click is stale and lands on the task page.

@@ -2582,6 +2582,18 @@ impl TaskService {
                 "a spec change lists the full new set of specs".into(),
             ));
         }
+        // Only the holder reads the history: anyone else gets the guard's own refusal.
+        let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
+        if task.owner_session_id != Some(caller.session.id) {
+            self.explain_miss(
+                id,
+                caller.session.id,
+                &[TaskStatus::Claimed],
+                TaskStatus::Claimed,
+                Some(&[PlanState::Approved]),
+            )
+            .await?;
+        }
         let events = self.store.task_events(id).await?;
         let approved = crate::service::specs::approved(&events)
             .map(crate::service::specs::of)
@@ -2703,8 +2715,9 @@ impl TaskService {
             block: None,
             unblock: None,
             lease_epoch: None,
-            // The version read before the history: every proposal is a transition that bumps
-            // it, so one committed after that read makes this miss (stale) atomically.
+            // The version read before the history: every proposal and every decision is a
+            // transition that bumps it, so a proposal or a second decision committed after that
+            // read makes this miss (stale) atomically.
             version: Some(task.version),
             sanctioned: None,
             plan_only: None,
@@ -2714,7 +2727,8 @@ impl TaskService {
         };
         self.after_transition(&done, &req.event, None).await;
         self.message_created(&message).await;
-        self.wake_owner(&done.task, WakeTrigger::HumanDecision).await;
+        self.wake_owner(&done.task, WakeTrigger::HumanDecision)
+            .await;
         Ok(done.task)
     }
 
