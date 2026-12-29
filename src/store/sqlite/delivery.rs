@@ -35,11 +35,12 @@ async fn child_spec_guards(
     let rows = sqlx::query(
         "SELECT t.id, t.status, t.version, t.pushed_branch, t.pushed_head, t.pushed_at, t.pushed_session, t.pushed_unpushed,
                 (SELECT e.id FROM task_events e
-                  WHERE e.scope_id = t.scope_id AND e.task_id = t.id AND e.kind = 'checked'
+                  WHERE e.scope_id = ?1 AND e.scope_id = t.scope_id AND e.task_id = t.id AND e.kind = 'checked'
                     AND json_extract(e.payload, '$.head') = t.pushed_head
                   ORDER BY e.created_at DESC, e.id DESC LIMIT 1) AS latest_check
-           FROM tasks t WHERE t.scope_id = ?1 AND t.parent_id = ?2 ORDER BY t.id"
+           FROM tasks t WHERE t.scope_id = ?2 AND t.parent_id = ?3 ORDER BY t.id"
     )
+    .bind(in_scope)
     .bind(in_scope)
     .bind(parent.to_string())
     .fetch_all(&mut *conn)
