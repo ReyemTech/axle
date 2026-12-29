@@ -6454,44 +6454,9 @@ impl TaskService {
         }
     }
 
-    /// A transition only the owning session may make. `target` names the destination in
-    /// `InvalidTransition` errors; `to` is what is written (`None` keeps the status). Going
-    /// back to `open` resets the plan state.
-    #[allow(clippy::too_many_arguments)]
-    async fn owner_transition(
-        &self,
-        caller: &Resolved,
-        id: TaskId,
-        from: &[TaskStatus],
-        target: TaskStatus,
-        to: Option<TaskStatus>,
-        lease: LeaseUpdate,
-        clear_owner: bool,
-        kind: TaskEventKind,
-        note: Option<String>,
-        payload: Option<serde_json::Value>,
-    ) -> Result<Task, TaskError> {
-        self.guarded(
-            caller,
-            id,
-            Guarded {
-                from,
-                target,
-                to,
-                lease,
-                clear_owner,
-                note,
-                payload,
-                plan_to: (to == Some(TaskStatus::Open)).then_some(PlanState::None),
-                ..Guarded::new(kind)
-            },
-        )
-        .await
-    }
-
-    /// The owner-guarded transition behind `owner_transition`, with the plan guard and an
-    /// optional message written in the same transaction. A task in `planning` that the
-    /// transition does not start from is refused with `PlanNotApproved`.
+    /// An owner-guarded transition with the plan guard and an optional message written in the
+    /// same transaction. A task in `planning` that the transition does not start from is
+    /// refused with `PlanNotApproved`.
     async fn guarded(
         &self,
         caller: &Resolved,

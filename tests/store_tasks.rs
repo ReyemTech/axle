@@ -5513,15 +5513,15 @@ store_matrix!(
                         let link = LinkPrRequest {
                             task: task.id,
                             pr: NewTaskPr {
-                                repo: "acme/web".into(),
+                                repo: "reyemtech/axle".into(),
                                 number: Some(701),
-                                url: "https://github.com/acme/web/pull/701".into(),
+                                url: "https://github.com/reyemtech/axle/pull/701".into(),
                                 linked_by: PrLinkedBy::Agent,
+                                project_id: None,
                             },
                             actor: Actor::Agent(agent.agent.id, agent.session.id),
                             token: Some(agent.session.token_id),
                             now: T0,
-                            replace: false,
                         };
                         svc.to_review_with_pr(&agent, task.id, None, &link)
                             .await
