@@ -42,6 +42,7 @@ pub mod rank;
 pub mod receiver;
 pub mod region_overlap;
 pub mod registry;
+pub mod review_jobs;
 pub mod review_local;
 pub mod review_thread_reply;
 pub mod schedules;

@@ -1081,6 +1081,10 @@ pub fn request_answered(
     {
         return true;
     }
+    // A local reviewer's receipt on the head answers it too (`local_review`).
+    if crate::delivery::engine::local_review::answers(marks, head, asked) {
+        return true;
+    }
     let latest_round = rounds.iter().filter_map(|r| r.at).max();
     marks
         .iter()

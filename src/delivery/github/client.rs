@@ -1606,7 +1606,84 @@ impl GithubClient {
         body: &str,
         poster: Poster,
     ) -> Result<(), GhError> {
-        if !plain_segment(&repo.owner) || !plain_segment(&repo.name) || number <= 0 {
+        if number <= 0 {
+            return Err(GhError::NotFound);
+        }
+        self.post_as(
+            repo,
+            &format!("/issues/{number}/comments"),
+            &serde_json::json!({ "body": body }),
+            poster,
+            "comment",
+        )
+        .await
+    }
+
+    /// Sets commit status `context` on `sha` (`POST /repos/{o}/{r}/statuses/{sha}`) with the
+    /// write credential: the local reviewer's `axle/review`. `state` is `success`,
+    /// `failure`, `pending` or `error`; GitHub keeps the latest per context.
+    pub async fn set_commit_status(
+        &self,
+        repo: &RepoRef,
+        sha: &str,
+        state: &str,
+        context: &str,
+        description: &str,
+    ) -> Result<(), GhError> {
+        if sha.is_empty() || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(GhError::NotFound);
+        }
+        // GitHub refuses a description over 140 characters.
+        let description: String = description.chars().take(140).collect();
+        self.post_as(
+            repo,
+            &format!("/statuses/{sha}"),
+            &serde_json::json!({ "state": state, "context": context, "description": description }),
+            Poster::Write,
+            "status",
+        )
+        .await
+    }
+
+    /// Posts a `COMMENT` review on PR `number` at `commit_id`
+    /// (`POST /repos/{o}/{r}/pulls/{n}/reviews`) with the write credential. `comments` are
+    /// inline comments, each `{"path", "line", "body"}` on the head side of the diff.
+    pub async fn create_review(
+        &self,
+        repo: &RepoRef,
+        number: i64,
+        commit_id: &str,
+        body: &str,
+        comments: &[serde_json::Value],
+    ) -> Result<(), GhError> {
+        if number <= 0 {
+            return Err(GhError::NotFound);
+        }
+        self.post_as(
+            repo,
+            &format!("/pulls/{number}/reviews"),
+            &serde_json::json!({
+                "commit_id": commit_id,
+                "event": "COMMENT",
+                "body": body,
+                "comments": comments,
+            }),
+            Poster::Write,
+            "review",
+        )
+        .await
+    }
+
+    /// `POST /repos/{o}/{r}{tail}` with JSON `payload` and the credential `poster` names.
+    async fn post_as(
+        &self,
+        repo: &RepoRef,
+        tail: &str,
+        payload: &serde_json::Value,
+        poster: Poster,
+        endpoint: &'static str,
+    ) -> Result<(), GhError> {
+        if !plain_segment(&repo.owner) || !plain_segment(&repo.name) {
             return Err(GhError::NotFound);
         }
         let resolved = match poster {
@@ -1614,10 +1691,7 @@ impl GithubClient {
             Poster::Pat(ctx) => self.creds.resolve_pat(repo, &ctx).await,
         };
         let Resolved { token, source } = resolved.map_err(cred_err)?.ok_or(GhError::NoToken)?;
-        let path = format!(
-            "/repos/{}/{}/issues/{number}/comments",
-            repo.owner, repo.name
-        );
+        let path = format!("/repos/{}/{}{tail}", repo.owner, repo.name);
         let req = self
             .http
             .post(format!("{}{path}", self.api_url))
@@ -1625,10 +1699,10 @@ impl GithubClient {
             .header("X-GitHub-Api-Version", "2022-11-28")
             .header(USER_AGENT, "axle")
             .header(AUTHORIZATION, format!("Bearer {}", token.expose()))
-            .json(&serde_json::json!({ "body": body }));
+            .json(payload);
         drop(token);
         let resp = self
-            .timed_send("comment", req)
+            .timed_send(endpoint, req)
             .await
             .map_err(|_| GhError::Unreachable)?;
         self.read_rate(resp.headers());

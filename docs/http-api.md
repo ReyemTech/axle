@@ -39,6 +39,9 @@ internal, it may change between releases.
 | `POST /v1/limits` | bearer token | Report a harness's rate-limit windows for a session the token owns |
 | `POST /v1/models` | bearer token | Report the models a session's harness can run (`work.planning_model`'s "best") |
 | `POST /v1/delivery/report` | bearer token | A released or deployed signal (`axl report`) |
+| `POST /v1/review-jobs/claim` | agent token | Lease the oldest [review job](#local-reviewer-v1review-jobs) this token may run |
+| `POST /v1/review-jobs/{id}/renew` | agent token | Extend a held review job's lease |
+| `POST /v1/review-jobs/{id}/receipt` | agent token | Post a review job's findings |
 | `POST /hooks/delivery/{hook_id}` | HMAC signature | A project's signed delivery webhook |
 | `POST /hooks/task/{hook_id}` | HMAC signature | An event for the project's `work.triggers` ([task hook](delivery.md#task-hook)) |
 | `POST /v1/forge/{forge}/webhook` | forge signature | A forge event for the delivery engine (`github` only) |
@@ -294,6 +297,53 @@ an agent token is a **viewer** in the scopes it is granted, and the admin secret
   action is logged on Activity under the rule `manual`, `mode: live`, with the caller's
   subject in `detail.subject` and the source `manual`. A handler that runs past 90 s is
   `failed` with the class `timeout` (whether it acted is unknown).
+
+## Local reviewer: `/v1/review-jobs`
+
+With [`review.source`](configuration.md) `local` or `either`, the delivery engine queues a
+review job for a pull request head; a reviewer worker on another machine claims it, runs a
+local review (`codex review --base <base_sha>` or Claude) on a clean checkout of the head,
+and posts a receipt. Agent tokens only (a node, run or operator token gets 403
+`review jobs need an agent token`); the worker sends no session.
+
+**`POST /v1/review-jobs/claim`** (no body) leases the oldest claimable job for 10 minutes and
+answers `{"job": {...}}`, or `{"job": null}` when there is none. A token that a session of
+the task's claimer uses never gets that task's job, so an author never reviews its own change.
+
+```json
+{"job": {"id": "0194…", "task_id": "…", "repo": "acme/web", "number": 7,
+         "head_sha": "aaaa…", "base_sha": "bbbb…", "base_ref": "main",
+         "reviewer": "codex", "attempts": 1,
+         "lease_token": "…", "lease_until": "2026-12-29T09:10:00Z"}}
+```
+
+**`POST /v1/review-jobs/{id}/renew`** `{"lease_token"}` extends the lease by 10 minutes:
+`{"lease_until"}`. 409 when this token no longer holds the job under that lease token
+(finished, cancelled by a push, or taken over after the lease lapsed): stop the review.
+
+**`POST /v1/review-jobs/{id}/receipt`**:
+
+```json
+{"lease_token": "…", "reviewer_version": "codex-cli 0.40.0", "host": "reviewer-mac",
+ "findings": [{"severity": "P1", "title": "Off by one", "body": "…",
+               "path": "src/a.rs", "line": 12}]}
+```
+
+`severity` is `P0`–`P3`; `body`, `path` and `line` (head side) are optional; at most 200
+findings. Axle checks the lease, then that its PR row still shows the job's head on an open
+PR (409 `the pull request moved past head …` otherwise, and the job is cancelled). It works
+out `clean` itself (no finding at or above `review.blocking_severity`), stores the receipt,
+ends the job, sets the `axle/review` commit status on the head (`success` or `failure`) and
+posts the blocking findings as one `COMMENT` review, inline where a finding names a path and
+line. GitHub posts are best effort:
+
+```json
+{"receipt_id": "…", "clean": false, "max_severity": "P1", "blocking": 1,
+ "status_posted": true, "review_posted": true, "github_error": null}
+```
+
+400 for a bad body (empty `host` or `reviewer_version`, a path outside the repository), 404
+for an unknown job, 409 for a lost lease or a moved head.
 
 ## Enrollment and install
 

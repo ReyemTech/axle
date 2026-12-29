@@ -557,6 +557,7 @@ impl RulePass {
         key: &PrKey,
         now: time::OffsetDateTime,
         completed_at: Option<time::OffsetDateTime>,
+        source: super::local_review::Source,
     ) -> StoreResult<Vec<StackMember>> {
         let mut out = Vec::new();
         let prs = self.store.task_prs(&[f.task.id]).await?;
@@ -585,6 +586,8 @@ impl RulePass {
             };
             let mut marks = self.store.engine_marks(&k).await?;
             marks.extend(virtual_marks(&k, &pr, now));
+            marks
+                .extend(super::local_review::stored_receipt_marks(&*self.store, &k, source).await?);
             let snapshot = self.snapshot_of(&k, number).await?;
             let parents = match &snapshot {
                 Some(s) if s.change.state == CrState::Merged => {
@@ -1672,6 +1675,7 @@ impl RulePass {
         all: &[InFlight],
         project: crate::domain::ProjectId,
         now: time::OffsetDateTime,
+        source: super::local_review::Source,
     ) -> StoreResult<Candidate> {
         let key = snapshot.key();
         let row = all.iter().find(|g| {
@@ -1680,6 +1684,7 @@ impl RulePass {
                 && g.task.project_id == project
         });
         let mut marks = self.store.engine_marks(&key).await?;
+        marks.extend(super::local_review::stored_receipt_marks(&*self.store, &key, source).await?);
         let task = match row {
             Some(g) => {
                 marks.extend(virtual_marks(&key, &g.pr, now));
@@ -1737,12 +1742,13 @@ impl RulePass {
         now: time::OffsetDateTime,
     ) -> StoreResult<AutoMergeContext> {
         let project = f.task.project_id;
+        let source = super::local_review::Source::from_word(settings.review_source());
         let mut below = Vec::new();
         for p in parents
             .iter()
             .take_while(|p| p.change.state == CrState::Open)
         {
-            below.push(self.candidate(p.clone(), all, project, now).await?);
+            below.push(self.candidate(p.clone(), all, project, now, source).await?);
         }
         below.reverse();
         let mut above = Vec::new();
@@ -1765,7 +1771,7 @@ impl RulePass {
                     let Some(child) = self.snapshot_of(&snap.key(), n).await? else {
                         break;
                     };
-                    above.push(self.candidate(child, all, project, now).await?);
+                    above.push(self.candidate(child, all, project, now, source).await?);
                 }
             }
         } else {
@@ -1880,7 +1886,8 @@ impl RulePass {
         );
         // A zero cap means review requests are disabled. The review-round rule records that
         // setting as a skip, while auto-complete still checks for an eligible clean review.
-        let max = if settings.review_request_as() == "none" {
+        // `review.source = local`: the local reviewer answers, so Axle asks no one on GitHub.
+        let max = if settings.review_request_as() == "none" || settings.review_source() == "local" {
             0
         } else {
             settings.review_max_rounds()
@@ -2082,7 +2089,10 @@ impl RulePass {
                 e.kind == TaskEventKind::Delivered || !crate::store::completes_into_delivering(e)
             })
             .map(|e| e.at);
-        let stack = self.stack(f, &key, now, terminal_done_at).await?;
+        let local_source = super::local_review::Source::from_word(settings.review_source());
+        let stack = self
+            .stack(f, &key, now, terminal_done_at, local_source)
+            .await?;
         let Parents {
             prs: parents,
             unlinked: unlinked_parents,
@@ -2120,6 +2130,23 @@ impl RulePass {
             &snap,
             reviewer,
             &mut marks,
+            now,
+            &self.log,
+        )
+        .await;
+        super::local_review::record(
+            &*self.store,
+            &key,
+            f.task.id,
+            &snap,
+            &super::local_review::Settings {
+                source: super::local_review::Source::from_word(settings.review_source()),
+                local_reviewer: settings.review_local_reviewer(),
+                wait: settings.review_first_round_wait(),
+            },
+            reviewer,
+            &mut marks,
+            self.live,
             now,
             &self.log,
         )

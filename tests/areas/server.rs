@@ -35,6 +35,8 @@ mod http_forge_webhook;
 mod http_hosts;
 #[path = "../http_operator.rs"]
 mod http_operator;
+#[path = "../http_review_jobs.rs"]
+mod http_review_jobs;
 #[path = "../http_sources.rs"]
 mod http_sources;
 #[path = "../http_starting.rs"]

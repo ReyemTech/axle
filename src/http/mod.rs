@@ -18,6 +18,7 @@ pub mod operator;
 mod process_metrics;
 pub mod rate_limit;
 pub mod registry_admin;
+pub mod review_jobs;
 pub mod scope;
 mod sizing;
 pub mod sources_admin;

@@ -27,6 +27,8 @@ mod engine_hints;
 mod engine_labels;
 #[path = "../engine_live.rs"]
 mod engine_live;
+#[path = "../engine_local_review.rs"]
+mod engine_local_review;
 #[path = "../engine_main_red.rs"]
 mod engine_main_red;
 #[path = "../engine_merge_queue.rs"]
