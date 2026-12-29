@@ -121,6 +121,8 @@ pub enum TaskInsert {
     ExistingSource(TaskId),
     /// The source ref's cap (`ExternalRefDraft::cap`) was reached; nothing was written.
     SourceCapped,
+    /// An agent-created child would exceed the project's owner-configured nesting limit.
+    TooDeep,
 }
 
 #[derive(Debug, Clone)]
@@ -197,6 +199,10 @@ pub struct TransitionRequest {
     pub unblock: Option<UnblockRule>,
     /// Required version: applies only while the task's `version` equals this.
     pub version: Option<i64>,
+    /// Required claim generation: applies only while the task's lease epoch equals this.
+    /// This guards delayed writes from a superseded claim, including a reclaim by the same
+    /// session. `None` is reserved for lease-free/system transitions.
+    pub lease_epoch: Option<i64>,
     /// `None` keeps `sanctioned`.
     pub sanctioned: Option<bool>,
     /// `None` keeps `plan_only`. Whatever this says, a transition never leaves a `plan_only`
@@ -894,6 +900,7 @@ pub fn subtree_step(
     step.event.id = uuid::Uuid::now_v7();
     step.event.task_id = task;
     step.version = None;
+    step.lease_epoch = None;
     step
 }
 

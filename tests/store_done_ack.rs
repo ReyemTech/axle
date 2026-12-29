@@ -215,6 +215,7 @@ async fn reopen(env: &Env, id: TaskId, now: OffsetDateTime) -> Transitioned {
             archive_plans: false,
             block: None,
             unblock: None,
+            lease_epoch: None,
             version: None,
             sanctioned: None,
             plan_only: None,

@@ -105,6 +105,7 @@ pub(crate) fn task_error(e: TaskError) -> UiError {
         | TaskError::Paths(_)
         | TaskError::UrgentHumanOnly
         | TaskError::SourceCapped
+        | TaskError::TaskNestingLimit(_)
         | TaskError::OptionRequired
         | TaskError::Guard(_)) => UiError::Invalid(capitalise(&e.to_string())),
     }
@@ -2209,5 +2210,15 @@ mod tests {
         assert_eq!(reply_body("", "typed".into()), "typed");
         assert_eq!(reply_body("Yes", " \n ".into()), "Yes");
         assert_eq!(reply_body(" Yes ", "and more".into()), "Yes\n\nand more");
+    }
+
+    #[test]
+    fn nesting_limit_is_rendered_as_an_invalid_task_action() {
+        let error = task_error(TaskError::TaskNestingLimit(4));
+        assert!(matches!(
+            error,
+            UiError::Invalid(message)
+                if message == "Agents may create task trees only through depth 4; ask the owner to raise `work.task_nesting_limit`."
+        ));
     }
 }

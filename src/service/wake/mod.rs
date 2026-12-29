@@ -3852,6 +3852,7 @@ impl WakeService {
             archive_plans: true,
             block: None,
             unblock: None,
+            lease_epoch: None,
             version: Some(task.version),
             sanctioned: Some(false),
             plan_only: Some(false),

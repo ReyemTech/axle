@@ -8,6 +8,7 @@ use crate::domain::{
     Actor, AgentId, DependUntil, Eligibility, Message, ProjectId, SessionId, Task, TaskEvent,
     TaskEventKind, TaskId, TaskStatus, TokenId,
 };
+use crate::settings::{Effective, FileLayer, FileLayers, StoredSetting};
 use crate::store::requirements_editable;
 use crate::store::{
     AddProjectsRequest, Blocker, CapabilityProfile, ClaimAttempt, ClaimRequest, Claimable,
@@ -37,6 +38,83 @@ type PreviousTaskEdit = (
     Option<String>,
     Option<i64>,
 );
+
+async fn nesting_setting_in(
+    tx: &mut SqliteConnection,
+    in_scope: &str,
+    scope: &str,
+) -> StoreResult<Option<StoredSetting>> {
+    let row: Option<String> = sqlx::query_scalar(
+        "SELECT value FROM settings WHERE scope_id = ?1 AND scope = ?2 AND key = 'work.task_nesting_limit'",
+    )
+    .bind(in_scope)
+    .bind(scope)
+    .fetch_optional(&mut *tx)
+    .await?;
+    row.map(|value| {
+        Ok(StoredSetting {
+            key: "work.task_nesting_limit".into(),
+            value: serde_json::from_str(&value)
+                .map_err(|e| StoreError::Corrupt(format!("setting value: {e}")))?,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+            updated_by: "system".into(),
+        })
+    })
+    .transpose()
+}
+
+async fn nesting_layer_in(
+    tx: &mut SqliteConnection,
+    in_scope: &str,
+    project: Option<String>,
+    path: &'static str,
+) -> StoreResult<Option<FileLayer>> {
+    let row: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT commit_sha, parsed_json FROM config_snapshots
+          WHERE scope_id = ?1 AND project_id IS ?2 AND path = ?3 AND state = 'applied'
+          ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(in_scope)
+    .bind(project)
+    .bind(path)
+    .fetch_optional(&mut *tx)
+    .await?;
+    row.map(|(commit, parsed)| {
+        let parsed = parsed
+            .map(|text| serde_json::from_str(&text))
+            .transpose()
+            .map_err(|e| StoreError::Corrupt(format!("config snapshot: {e}")))?;
+        Ok(FileLayer::from_parsed(commit, parsed.as_ref()))
+    })
+    .transpose()
+}
+
+async fn nesting_limit_in(
+    tx: &mut SqliteConnection,
+    in_scope: &str,
+    project_id: ProjectId,
+) -> StoreResult<u32> {
+    let user = nesting_setting_in(tx, in_scope, "user")
+        .await?
+        .into_iter()
+        .collect::<Vec<_>>();
+    let project = nesting_setting_in(tx, in_scope, &project_id.to_string())
+        .await?
+        .into_iter()
+        .collect::<Vec<_>>();
+    let workspace = nesting_layer_in(tx, in_scope, None, "axle.toml").await?;
+    let repo = nesting_layer_in(
+        tx,
+        in_scope,
+        Some(project_id.to_string()),
+        ".axle/config.toml",
+    )
+    .await?;
+    Ok(
+        Effective::resolve_layers(&user, Some(&project), &FileLayers { workspace, repo })
+            .task_nesting_limit(),
+    )
+}
 
 pub(super) async fn enqueue_source_lifecycle_in(
     tx: &mut SqliteConnection,
@@ -750,6 +828,27 @@ impl SqliteStore {
             extras.push(live_project(&mut tx, in_scope, *p).await?);
         }
         let extra_projects = extras.as_slice();
+        if matches!(task.created_by, Actor::Agent(_, _))
+            && let Some(parent) = task.parent_id
+        {
+            let limit = nesting_limit_in(&mut tx, in_scope, task.project_id).await?;
+            let depth: i64 = sqlx::query_scalar(
+                "WITH RECURSIVE up(id, parent_id, depth) AS (
+                     SELECT id, parent_id, 0 FROM tasks WHERE scope_id = ?1 AND id = ?2
+                     UNION ALL
+                     SELECT p.id, p.parent_id, up.depth + 1 FROM tasks p JOIN up ON p.id = up.parent_id
+                      WHERE p.scope_id = ?1)
+                 SELECT COALESCE(MAX(depth), 0) FROM up",
+            )
+            .bind(in_scope)
+            .bind(parent.to_string())
+            .fetch_one(&mut *tx)
+            .await?;
+            if u32::try_from(depth.saturating_add(1)).unwrap_or(u32::MAX) > limit {
+                tx.commit().await?;
+                return Ok(TaskInsert::TooDeep);
+            }
+        }
         let mut sanctioned = task.sanctioned;
         if let Some(parent) = task.parent_id {
             // The parent's status and the covering rule, read under the write lock.
@@ -916,6 +1015,25 @@ impl SqliteStore {
             tx.commit().await?;
             return Ok(None);
         };
+        if matches!(req.child.created_by, Actor::Agent(_, _)) {
+            let limit = nesting_limit_in(&mut tx, in_scope, req.child.project_id).await?;
+            let depth: i64 = sqlx::query_scalar(
+                "WITH RECURSIVE up(id, parent_id, depth) AS (
+                     SELECT id, parent_id, 0 FROM tasks WHERE scope_id = ?1 AND id = ?2
+                     UNION ALL
+                     SELECT p.id, p.parent_id, up.depth + 1 FROM tasks p JOIN up ON p.id = up.parent_id
+                      WHERE p.scope_id = ?1)
+                 SELECT COALESCE(MAX(depth), 0) FROM up",
+            )
+            .bind(in_scope)
+            .bind(running.id.to_string())
+            .fetch_one(&mut *tx)
+            .await?;
+            if u32::try_from(depth.saturating_add(1)).unwrap_or(u32::MAX) > limit {
+                tx.commit().await?;
+                return Ok(None);
+            }
+        }
         // The new parent is held by the running task's holder, as read here; project, creator
         // and chain ids resolve through merges, under the write lock.
         let (parent, child, claimed) = parent_above_rows(req, &running);

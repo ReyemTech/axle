@@ -1,0 +1,15 @@
+[[spec]]
+name = "delivery-followup-caps-prompts"
+run = "cargo test --test delivery engine_followups_"
+
+[[spec]]
+name = "retry-chain-breaker-stale-lease"
+run = "cargo test --test store_work store_tasks_"
+
+[[spec]]
+name = "claim-stale-base-best-effort"
+run = "cargo test --test server mcp_tools_claim_"
+
+[[spec]]
+name = "task-delegation-depth-limit"
+run = "cargo test --test store_work store_delegations_"

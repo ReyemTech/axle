@@ -353,7 +353,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 88] = [
+pub static KEYS: [KeySpec; 89] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -1009,6 +1009,18 @@ pub static KEYS: [KeySpec; 88] = [
         gated: false,
         from_file: true,
         default: || json!(5),
+    },
+    KeySpec {
+        key: "work.task_nesting_limit",
+        label: "Agent task nesting limit",
+        help: "Maximum child-task nesting depth agents may create. The default is four; only \
+               the owner may raise it.",
+        kind: Kind::Int { min: 1, max: 16 },
+        per_project: true,
+        enforced: true,
+        gated: false,
+        from_file: true,
+        default: || json!(4),
     },
     // ------------------------------------------------------------ autonomy
     KeySpec {
@@ -2977,6 +2989,13 @@ impl Effective {
         self.value("work.require_plan_default")
             .as_bool()
             .unwrap_or(false)
+    }
+
+    /// `work.task_nesting_limit` for agent-created task trees.
+    pub fn task_nesting_limit(&self) -> u32 {
+        self.value("work.task_nesting_limit")
+            .as_u64()
+            .map_or(4, |n| n.clamp(1, 16) as u32)
     }
 
     /// `work.quiet_hours`.
@@ -5870,7 +5889,7 @@ mod tests {
         let gated = KEYS.iter().filter(|s| s.gated).count();
         let never = KEYS.iter().filter(|s| !s.from_file).count();
         let plain = KEYS.iter().filter(|s| s.from_file && !s.gated).count();
-        assert_eq!((gated, never, plain), (40, 8, 40));
+        assert_eq!((gated, never, plain), (40, 8, 41));
         assert!(KEYS.iter().all(|s| s.from_file || !s.gated));
         for key in [
             "delivery.auto_merge_paused",

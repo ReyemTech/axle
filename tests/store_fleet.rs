@@ -452,7 +452,7 @@ store_matrix!(
         let env = Env::new(store);
         let creator = env.agent("mac").await;
         let task = env.task(&creator, None).await;
-        env.queue(&task, "claude-code", 1).await;
+        env.queue(&task, "claude-code", 5).await;
         let node = env.node("macmini", 1).await;
         let (run, token) = env.claim(&node).await.unwrap();
         assert!(env.store.fleet_expire(env.now()).await.unwrap().is_empty());
@@ -474,9 +474,18 @@ store_matrix!(
         );
         // A second pass changes nothing.
         assert!(env.store.fleet_expire(env.now()).await.unwrap().is_empty());
-        // The retry is lost too: no third attempt past `max_retries`.
+        // The second reclaim is allowed, but the chain parks after three lost attempts
+        // even when the project's configured retry count is higher.
         let (second, _) = env.claim(&node).await.unwrap();
         assert_eq!(second.id, retry.id);
+        env.clock.advance(Duration::minutes(3));
+        let expired = env.store.fleet_expire(env.now()).await.unwrap();
+        assert_eq!(expired.len(), 1);
+        let third = expired[0].retry.clone().expect("third attempt");
+        assert_eq!(third.attempt, 3);
+        assert_eq!(third.retry_of, Some(second.id));
+        let (third, _) = env.claim(&node).await.unwrap();
+        assert_eq!(third.id, expired[0].retry.as_ref().unwrap().id);
         env.clock.advance(Duration::minutes(3));
         let expired = env.store.fleet_expire(env.now()).await.unwrap();
         assert_eq!(expired.len(), 1);
@@ -626,7 +635,7 @@ store_matrix!(auth_failure_marks_the_harness_signed_out, |store: Arc<
     let env = Env::new(store);
     let creator = env.agent("mac").await;
     let task = env.task(&creator, None).await;
-    env.queue(&task, "codex", 1).await;
+    env.queue(&task, "codex", 5).await;
     let node = env.node("macmini", 1).await;
     let (run, _) = env.claim(&node).await.unwrap();
     let mut f = env.finish(1);
@@ -639,6 +648,7 @@ store_matrix!(auth_failure_marks_the_harness_signed_out, |store: Arc<
         .unwrap();
     assert_eq!(ended.status, RunStatus::Failed);
     assert_eq!(ended.error.as_deref(), Some("harness login expired"));
+    assert!(env.store.fleet_expire(env.now()).await.unwrap().is_empty());
     let node = env
         .store
         .fleet_node_by_token(node.token_id)

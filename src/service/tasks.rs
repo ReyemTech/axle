@@ -691,6 +691,10 @@ pub enum TaskError {
     },
     #[error("child tasks belong to one project")]
     ChildExtraProjects,
+    #[error(
+        "agents may create task trees only through depth {0}; ask the owner to raise `work.task_nesting_limit`"
+    )]
+    TaskNestingLimit(u32),
     #[error("a child task's project must be its parent's project or one the parent spans")]
     ChildProjectMismatch,
     #[error("{}", plan_hint(*.0))]
@@ -1500,6 +1504,24 @@ impl TaskService {
         Ok(self.store.get_project(id).await?.map_or(id, |p| p.id))
     }
 
+    /// Number of child edges from the root to `id`.
+    async fn task_depth(&self, id: TaskId) -> Result<u32, TaskError> {
+        let mut depth = 0u32;
+        let mut current = Some(id);
+        while let Some(task) = current {
+            let row = self
+                .store
+                .get_task(task)
+                .await?
+                .ok_or(TaskError::NotFound)?;
+            current = row.parent_id;
+            if current.is_some() {
+                depth = depth.saturating_add(1);
+            }
+        }
+        Ok(depth)
+    }
+
     async fn insert(
         &self,
         by: Caller<'_>,
@@ -1550,12 +1572,10 @@ impl TaskService {
         // below, once the parent is read); this is the value it falls back to when the store
         // finds the cover gone under its lock.
         let asked_plan = new.requires_plan;
-        let project_default = match asked_plan {
-            Some(v) => v,
-            None => crate::service::settings::effective(&*self.store, Some(new.project_id))
-                .await?
-                .require_plan_default(),
-        };
+        let project_settings =
+            crate::service::settings::effective(&*self.store, Some(new.project_id)).await?;
+        let project_default = asked_plan.unwrap_or_else(|| project_settings.require_plan_default());
+        let task_nesting_limit = project_settings.task_nesting_limit();
         let uncovered_plan = self.lifecycle.requires_plan(
             new.project_id,
             &crate::service::lifecycle::PlanGateInput::new(asked_plan, project_default),
@@ -1611,6 +1631,11 @@ impl TaskService {
                         continue;
                     }
                     checked => checked?,
+                }
+                if matches!(&by, Caller::Agent(_))
+                    && self.task_depth(p.id).await? >= task_nesting_limit
+                {
+                    return Err(TaskError::TaskNestingLimit(task_nesting_limit));
                 }
                 // Nothing started sits under a backlog parent (or one sent to be planned
                 // only, which returns there): its subtasks are parked too.
@@ -1771,6 +1796,7 @@ impl TaskService {
                                     &new,
                                     &blocked,
                                     &running,
+                                    task_nesting_limit,
                                     Above {
                                         lease_ttl,
                                         reply_to,
@@ -1791,6 +1817,9 @@ impl TaskService {
                             return Ok(Inserted::Existing(existing));
                         }
                         TaskInsert::SourceCapped => return Err(TaskError::SourceCapped),
+                        TaskInsert::TooDeep => {
+                            return Err(TaskError::TaskNestingLimit(task_nesting_limit));
+                        }
                     }
                 }
                 Some((admit, project_key)) => match self
@@ -1961,8 +1990,14 @@ impl TaskService {
         new: &NewTask,
         blocked: &[(TaskId, DependUntil)],
         running: &Task,
+        task_nesting_limit: u32,
         how: Above,
     ) -> Result<Option<Created>, TaskError> {
+        if matches!(&by, Caller::Agent(_))
+            && self.task_depth(running.id).await?.saturating_add(1) > task_nesting_limit
+        {
+            return Err(TaskError::TaskNestingLimit(task_nesting_limit));
+        }
         let actor = by.actor();
         let now = self.clock.now();
         // The new parent stands for the running task's whole piece of work: its title, body
@@ -2301,6 +2336,7 @@ impl TaskService {
                 target: TaskStatus::Claimed,
                 to: None,
                 lease: LeaseUpdate::Set(until),
+                lease_epoch: Some(task.lease_epoch),
                 plan_from: Some(&LEASED_PLAN_STATES),
                 ..Guarded::new(TaskEventKind::Renewed)
             },
@@ -2412,6 +2448,7 @@ impl TaskService {
                     plan_to: Some(PlanState::Submitted),
                     message: Some(message.clone()),
                     archive_plans: true,
+                    lease_epoch: Some(task.lease_epoch),
                     payload: (model.is_some() || !specs.is_empty() || offer.evidence.is_some())
                         .then(|| {
                             let mut p = serde_json::json!({"plan": message.id});
@@ -2582,6 +2619,7 @@ impl TaskService {
             block: None,
             unblock: Some(self.unblock_rule()),
             version: Some(task.version),
+            lease_epoch: Some(task.lease_epoch),
             sanctioned: None,
             plan_only: None,
         };
@@ -2771,6 +2809,7 @@ impl TaskService {
                     note,
                     plan_to: Some(PlanState::None),
                     version: Some(current.version),
+                    lease_epoch: Some(current.lease_epoch),
                     ..Guarded::new(TaskEventKind::Released)
                 },
             )
@@ -3040,6 +3079,7 @@ impl TaskService {
                         record_previous: updating,
                     }),
                     version: ask.as_ref().map(|_| current.version),
+                    lease_epoch: Some(current.lease_epoch),
                     ..Guarded::new(kind)
                 },
                 link,
@@ -3227,17 +3267,19 @@ impl TaskService {
         id: TaskId,
         note: Option<String>,
     ) -> Result<Task, TaskError> {
-        self.owner_transition(
+        let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
+        self.guarded(
             caller,
             id,
-            &[TaskStatus::Claimed, TaskStatus::Blocked],
-            TaskStatus::Review,
-            Some(TaskStatus::Review),
-            LeaseUpdate::Clear,
-            false,
-            TaskEventKind::Review,
-            note,
-            None,
+            Guarded {
+                from: &[TaskStatus::Claimed, TaskStatus::Blocked],
+                target: TaskStatus::Review,
+                to: Some(TaskStatus::Review),
+                lease: LeaseUpdate::Clear,
+                note,
+                lease_epoch: Some(task.lease_epoch),
+                ..Guarded::new(TaskEventKind::Review)
+            },
         )
         .await
     }
@@ -3251,6 +3293,7 @@ impl TaskService {
         note: Option<String>,
         link: &LinkPrRequest,
     ) -> Result<PrChange, TaskError> {
+        let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
         self.guarded_with(
             caller,
             id,
@@ -3260,6 +3303,7 @@ impl TaskService {
                 to: Some(TaskStatus::Review),
                 lease: LeaseUpdate::Clear,
                 note,
+                lease_epoch: Some(task.lease_epoch),
                 ..Guarded::new(TaskEventKind::Review)
             },
             Some(link),
@@ -3347,6 +3391,7 @@ impl TaskService {
                     archive_plans: false,
                     block: None,
                     unblock: Some(self.unblock_rule()),
+                    lease_epoch: Some(task.lease_epoch),
                     version: None,
                     sanctioned: None,
                     plan_only: None,
@@ -4802,6 +4847,7 @@ impl TaskService {
             archive_plans: false,
             block: None,
             unblock: None,
+            lease_epoch: None,
             version: Some(task.version),
             sanctioned: Some(true),
             plan_only: Some(true),
@@ -5022,6 +5068,7 @@ impl TaskService {
             archive_plans: true,
             block: None,
             unblock: None,
+            lease_epoch: None,
             version: Some(task.version),
             sanctioned: Some(false),
             plan_only: Some(false),
@@ -5152,6 +5199,7 @@ impl TaskService {
         };
         let req = TransitionRequest {
             owner: Some(owner),
+            lease_epoch: None,
             version: Some(task.version),
             event: self.event(
                 task.id,
@@ -5255,6 +5303,7 @@ impl TaskService {
             lease: LeaseUpdate::Keep,
             plan_to: None,
             unblock: None,
+            lease_epoch: None,
             version: Some(task.version),
             event: self.event(
                 task.id,
@@ -5370,6 +5419,7 @@ impl TaskService {
                 record_previous: false,
             }),
             unblock: Some(self.unblock_rule()),
+            lease_epoch: None,
             version: Some(version),
             sanctioned: None,
             plan_only: None,
@@ -6106,6 +6156,7 @@ impl TaskService {
             // Declining the last open child can finish a parent Axle created (or a
             // `delivering` parent) as `done`, which unblocks its waiters.
             unblock: Some(self.unblock_rule()),
+            lease_epoch: None,
             version: Some(version),
             sanctioned,
             plan_only: None,
@@ -6404,44 +6455,9 @@ impl TaskService {
         }
     }
 
-    /// A transition only the owning session may make. `target` names the destination in
-    /// `InvalidTransition` errors; `to` is what is written (`None` keeps the status). Going
-    /// back to `open` resets the plan state.
-    #[allow(clippy::too_many_arguments)]
-    async fn owner_transition(
-        &self,
-        caller: &Resolved,
-        id: TaskId,
-        from: &[TaskStatus],
-        target: TaskStatus,
-        to: Option<TaskStatus>,
-        lease: LeaseUpdate,
-        clear_owner: bool,
-        kind: TaskEventKind,
-        note: Option<String>,
-        payload: Option<serde_json::Value>,
-    ) -> Result<Task, TaskError> {
-        self.guarded(
-            caller,
-            id,
-            Guarded {
-                from,
-                target,
-                to,
-                lease,
-                clear_owner,
-                note,
-                payload,
-                plan_to: (to == Some(TaskStatus::Open)).then_some(PlanState::None),
-                ..Guarded::new(kind)
-            },
-        )
-        .await
-    }
-
-    /// The owner-guarded transition behind `owner_transition`, with the plan guard and an
-    /// optional message written in the same transaction. A task in `planning` that the
-    /// transition does not start from is refused with `PlanNotApproved`.
+    /// An owner-guarded transition with the plan guard and an optional message written in the
+    /// same transaction. A task in `planning` that the transition does not start from is
+    /// refused with `PlanNotApproved`.
     async fn guarded(
         &self,
         caller: &Resolved,
@@ -6464,6 +6480,12 @@ impl TaskService {
         link: Option<&LinkPrRequest>,
     ) -> Result<PrChange, TaskError> {
         let session = caller.session.id;
+        // Read the claim generation once before the guarded retries. A stale session write
+        // then cannot silently adopt a newer same-session claim generation on retry.
+        let lease_epoch = match g.lease_epoch {
+            Some(epoch) => Some(epoch),
+            None => self.store.get_task(id).await?.map(|task| task.lease_epoch),
+        };
         for _ in 0..MAX_GUARD_RETRIES {
             let req = TransitionRequest {
                 end_live_run: false,
@@ -6490,6 +6512,7 @@ impl TaskService {
                 block: g.block.clone(),
                 // Always: a cancel can finish a `delivering` parent, which unblocks its waiters.
                 unblock: Some(self.unblock_rule()),
+                lease_epoch,
                 version: g.version,
                 sanctioned: None,
                 plan_only: None,
@@ -6643,6 +6666,7 @@ impl TaskService {
                 archive_plans: true,
                 block: None,
                 unblock: None,
+                lease_epoch: None,
                 version: back.then_some(current.version),
                 // Approving the plan is the human saying go: the task's children route. Not
                 // for a plan-only task: the approval does not start it.
@@ -6755,6 +6779,7 @@ impl TaskService {
         version: i64,
     ) -> Result<Task, TaskError> {
         let req = TransitionRequest {
+            lease_epoch: None,
             version: Some(version),
             ..self.unowned_request(id, actor, token, from, to, clear_owner, kind, None)
         };
@@ -6809,6 +6834,7 @@ impl TaskService {
             block: None,
             // A cancel can finish a `delivering` parent, which unblocks its waiters.
             unblock: Some(self.unblock_rule()),
+            lease_epoch: None,
             version: None,
             sanctioned: None,
             plan_only: None,
@@ -6896,6 +6922,8 @@ struct Guarded<'a> {
     version: Option<i64>,
     /// A queued effect written in the same transaction (a plan's automatic decision).
     effect: Option<crate::store::NewQueuedEffect>,
+    /// Required claim generation, for writes based on an observed lease.
+    lease_epoch: Option<i64>,
 }
 
 impl Guarded<'_> {
@@ -6916,6 +6944,7 @@ impl Guarded<'_> {
             block: None,
             version: None,
             effect: None,
+            lease_epoch: None,
         }
     }
 }

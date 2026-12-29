@@ -25,6 +25,9 @@ pub const RUN_LIVE_STATUSES: [RunStatus; 4] = [
     RunStatus::Running,
 ];
 
+/// Failed-start and lost-lease retries park after this many attempts in one chain.
+pub const MAX_LOST_ATTEMPT_CHAIN: u32 = 3;
+
 macro_rules! words {
     ($name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

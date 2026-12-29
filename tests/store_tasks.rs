@@ -1673,6 +1673,22 @@ async fn child_of(env: &Env, parent: &Task) -> Task {
     child_in(env, parent, parent.project_id).await.unwrap()
 }
 
+async fn agent_task(env: &Env, agent: &Resolved, parent: Option<TaskId>, title: &str) -> Task {
+    env.svc
+        .create(
+            Caller::Agent(agent),
+            NewTask {
+                project_id: project_of(agent),
+                parent_id: parent,
+                title: title.into(),
+                requires_plan: Some(false),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap()
+}
+
 fn done(summary: &str) -> Completion {
     Completion {
         summary: summary.into(),
@@ -5145,6 +5161,7 @@ async fn to_delivering(env: &Env, t: &Task, by: &Resolved) -> Task {
             archive_plans: false,
             block: None,
             unblock: None,
+            lease_epoch: None,
             version: Some(t.version),
             sanctioned: None,
             plan_only: None,
@@ -5314,3 +5331,221 @@ store_matrix!(duplicate_candidates_scope_and_caps, |store: Arc<
         ("recent done", TaskStatus::Done, None)
     );
 });
+
+store_matrix!(
+    store_tasks_rejects_superseded_same_session_lease_writes,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let agent = env.session("same-host", "claude-code").await;
+        let open = env.task(&agent, Eligibility::default()).await;
+        let first = match env.svc.claim(&agent, open.id).await.unwrap() {
+            ClaimOutcome::Claimed(task) => task,
+            other => panic!("expected first claim, got {other:?}"),
+        };
+        let second = match env.svc.claim(&agent, open.id).await.unwrap() {
+            ClaimOutcome::Claimed(task) => task,
+            other => panic!("expected same-session reclaim, got {other:?}"),
+        };
+        assert!(second.lease_epoch > first.lease_epoch);
+
+        let request = |epoch: i64, event_kind| axle::store::TransitionRequest {
+            end_live_run: false,
+            task: open.id,
+            from: vec![TaskStatus::Claimed],
+            to: None,
+            owner: Some(agent.session.id),
+            lease: axle::store::LeaseUpdate::Set(env.clock.now() + Duration::minutes(5)),
+            clear_owner: false,
+            now: env.clock.now(),
+            token: Some(agent.session.token_id),
+            event: TaskEvent {
+                id: uuid::Uuid::now_v7(),
+                task_id: open.id,
+                at: env.clock.now(),
+                actor: Actor::Agent(agent.agent.id, agent.session.id),
+                kind: event_kind,
+                note: None,
+                payload: None,
+            },
+            plan_from: None,
+            plan_to: None,
+            message: None,
+            latest_plan: None,
+            archive_plans: false,
+            block: None,
+            unblock: None,
+            version: None,
+            lease_epoch: Some(epoch),
+            sanctioned: None,
+            plan_only: None,
+        };
+        assert!(
+            env.store
+                .transition_task(&request(first.lease_epoch, TaskEventKind::Renewed))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            env.store
+                .transition_task(&request(second.lease_epoch, TaskEventKind::Renewed))
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // A lease-free ownerless transition remains valid without an epoch.
+        let current = env.store.get_task(open.id).await.unwrap().unwrap();
+        let now = env.clock.now();
+        let closed = env
+            .store
+            .transition_task(&axle::store::TransitionRequest {
+                end_live_run: false,
+                task: current.id,
+                from: vec![TaskStatus::Claimed],
+                to: Some(TaskStatus::Open),
+                owner: None,
+                lease: axle::store::LeaseUpdate::Clear,
+                clear_owner: true,
+                now,
+                token: None,
+                event: TaskEvent {
+                    id: uuid::Uuid::now_v7(),
+                    task_id: current.id,
+                    at: now,
+                    actor: Actor::Human,
+                    kind: TaskEventKind::Released,
+                    note: None,
+                    payload: None,
+                },
+                plan_from: None,
+                plan_to: None,
+                message: None,
+                latest_plan: None,
+                archive_plans: false,
+                block: None,
+                unblock: None,
+                version: None,
+                lease_epoch: None,
+                sanctioned: None,
+                plan_only: None,
+            })
+            .await
+            .unwrap();
+        assert!(closed.is_some());
+    }
+);
+
+store_matrix!(
+    insert_parent_above_allows_child_at_configured_depth,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let agent = env.session("nesting-host", "claude-code").await;
+        let root = agent_task(&env, &agent, None, "root").await;
+        let depth_two = agent_task(&env, &agent, Some(root.id), "depth two").await;
+        let running_depth_three = agent_task(&env, &agent, Some(depth_two.id), "depth three").await;
+        claimed(env.svc.claim(&agent, running_depth_three.id).await.unwrap());
+        // Work of its own, so its next subtask goes beside it under a new parent.
+        post(&env, &agent, &running_depth_three).await;
+
+        // The new parent takes the running task's depth-three slot. Both the moved task and
+        // its new child land at depth four, which is within the default cap.
+        let child = agent_task(&env, &agent, Some(running_depth_three.id), "depth four").await;
+        let inserted_parent = task_of(&env, child.parent_id.unwrap()).await;
+        assert_eq!(inserted_parent.parent_id, Some(depth_two.id));
+        assert_eq!(
+            task_of(&env, running_depth_three.id).await.parent_id,
+            Some(inserted_parent.id)
+        );
+        assert_eq!(
+            task_of(&env, child.id).await.parent_id,
+            Some(inserted_parent.id)
+        );
+    }
+);
+
+store_matrix!(
+    insert_parent_above_refuses_child_past_configured_depth,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let agent = env.session("nesting-host", "claude-code").await;
+        let root = agent_task(&env, &agent, None, "root").await;
+        let depth_two = agent_task(&env, &agent, Some(root.id), "depth two").await;
+        let depth_three = agent_task(&env, &agent, Some(depth_two.id), "depth three").await;
+        let depth_four = agent_task(&env, &agent, Some(depth_three.id), "depth four").await;
+        // The root is depth zero, so this running task sits at the default cap of four; a new
+        // parent above it would push it and its new child to depth five.
+        let running_depth_four = agent_task(&env, &agent, Some(depth_four.id), "depth five").await;
+        claimed(env.svc.claim(&agent, running_depth_four.id).await.unwrap());
+        post(&env, &agent, &running_depth_four).await;
+
+        let err = env
+            .svc
+            .create(
+                Caller::Agent(&agent),
+                NewTask {
+                    project_id: running_depth_four.project_id,
+                    parent_id: Some(running_depth_four.id),
+                    title: "depth five must be refused".into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TaskError::TaskNestingLimit(4)), "{err:?}");
+    }
+);
+
+store_matrix!(
+    to_review_paths_reject_a_superseded_same_session_claim,
+    |store: Arc<dyn Store>| async move {
+        let paused = PausingStore::new(store);
+        let env = Env::new(paused.clone());
+        let agent = env.session("review-host", "claude-code").await;
+
+        for with_pr in [false, true] {
+            let task = env.task(&agent, Eligibility::default()).await;
+            let original = claimed(env.svc.claim(&agent, task.id).await.unwrap());
+            let mut hold = paused.pause_at(if with_pr {
+                "link_pr_and_transition"
+            } else {
+                "transition_task"
+            });
+            let call = {
+                let svc = env.svc.clone();
+                let agent = agent.clone();
+                tokio::spawn(async move {
+                    if with_pr {
+                        let link = LinkPrRequest {
+                            task: task.id,
+                            pr: NewTaskPr {
+                                repo: "reyemtech/axle".into(),
+                                number: Some(701),
+                                url: "https://github.com/reyemtech/axle/pull/701".into(),
+                                linked_by: PrLinkedBy::Agent,
+                                project_id: None,
+                            },
+                            actor: Actor::Agent(agent.agent.id, agent.session.id),
+                            token: Some(agent.session.token_id),
+                            now: T0,
+                        };
+                        svc.to_review_with_pr(&agent, task.id, None, &link)
+                            .await
+                            .map(|_| ())
+                    } else {
+                        svc.to_review(&agent, task.id, None).await.map(|_| ())
+                    }
+                })
+            };
+            hold.reached().await;
+            let reclaimed = claimed(env.svc.claim(&agent, task.id).await.unwrap());
+            assert!(reclaimed.lease_epoch > original.lease_epoch);
+            hold.resume();
+
+            assert!(matches!(call.await.unwrap(), Err(TaskError::LeaseLost)));
+            let after = env.store.get_task(task.id).await.unwrap().unwrap();
+            assert_eq!(after.status, TaskStatus::Claimed);
+            assert_eq!(after.lease_epoch, reclaimed.lease_epoch);
+        }
+    }
+);

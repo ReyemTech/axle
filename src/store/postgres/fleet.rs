@@ -891,7 +891,10 @@ impl PostgresStore {
             )
             .await?;
             let mut retry = None;
-            if run.status == RunStatus::Lost && run.attempt <= run.max_retries {
+            if run.status == RunStatus::Lost
+                && run.attempt < super::super::fleet::MAX_LOST_ATTEMPT_CHAIN
+                && run.attempt <= run.max_retries
+            {
                 let id = FleetRunId::new();
                 let added = sqlx::query(
                     "INSERT INTO fleet_runs (id, task_id, project_id, harness, purpose, status,

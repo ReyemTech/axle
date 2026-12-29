@@ -7,8 +7,8 @@ use sha2::Sha256;
 
 use crate::delivery::engine::model::{Check, CrState, ForgeKind, ForgeRepo, Person, Verdict};
 use crate::delivery::engine::webhook::{
-    CheckFact, Fact, GroupChange, GroupFact, PrFact, QueueMove, ReviewFact, WebhookDelivery,
-    WebhookError, WebhookHint, WebhookKind,
+    CheckFact, Fact, GroupChange, GroupFact, PrFact, PushFact, QueueMove, ReviewFact,
+    WebhookDelivery, WebhookError, WebhookHint, WebhookKind,
 };
 
 /// The signature header: `sha256=<hex of HMAC-SHA256(secret, body)>`.
@@ -393,6 +393,7 @@ struct Push {
     after: Option<String>,
     #[serde(default)]
     deleted: bool,
+    sender: Option<User>,
 }
 
 #[derive(Deserialize)]
@@ -589,7 +590,13 @@ pub fn parse(event: &str, bytes: &[u8], host: &str) -> Result<WebhookDelivery, W
             if let Some(branch) = p.git_ref.strip_prefix("refs/heads/") {
                 let mut hints = vec![WebhookHint::Branch(branch.to_string())];
                 if let Some(after) = p.after.filter(|a| !p.deleted && a != NULL_SHA) {
-                    hints.push(WebhookHint::Head(after));
+                    hints.push(WebhookHint::Head(after.clone()));
+                    facts.push(Fact::Push(PushFact {
+                        branch: branch.to_string(),
+                        after,
+                        sender_login: p.sender.as_ref().map(|s| s.login.clone()),
+                        sender_kind: p.sender.as_ref().and_then(|s| s.kind.clone()),
+                    }));
                 }
                 hints
             } else if p.git_ref.starts_with("refs/tags/") {
@@ -1038,6 +1045,42 @@ mod tests {
             ),
             vec![WebhookHint::Releases]
         );
+    }
+
+    #[test]
+    fn push_fact_preserves_verified_sender_and_exact_head() {
+        let delivery = p(
+            "push",
+            json!({
+                "ref": "refs/heads/feat/axl-12345678",
+                "after": "abc123",
+                "sender": {"login": "octocat", "type": "User"},
+                "repository": repo()
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            delivery.facts.as_slice(),
+            [Fact::Push(f)] if f.branch == "feat/axl-12345678"
+                && f.after == "abc123"
+                && f.sender_login.as_deref() == Some("octocat")
+                && f.sender_kind.as_deref() == Some("User")
+        ));
+
+        let bot = p(
+            "push",
+            json!({
+                "ref": "refs/heads/feat/axl-12345678",
+                "after": "def456",
+                "sender": {"login": "axle[bot]", "type": "Bot"},
+                "repository": repo()
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            bot.facts.as_slice(),
+            [Fact::Push(f)] if f.sender_kind.as_deref() == Some("Bot")
+        ));
     }
 
     #[test]

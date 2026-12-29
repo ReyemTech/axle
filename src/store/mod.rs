@@ -3076,6 +3076,15 @@ pub trait Store: Send + Sync {
     ) -> StoreResult<Vec<EngineAction>>;
     /// Stores a mark; `false` when (PR, head, rule) has one already (it is kept).
     async fn put_engine_mark(&self, m: &EngineMarkWrite<'_>) -> StoreResult<bool>;
+    /// `put_engine_mark`, only while the PR holds fewer than `cap` round marks (head
+    /// `round:<n>`, not a `:create` claim) of any of `rules`, checked in the same guarded
+    /// write: two callers racing for the last of a shared round budget never both open one.
+    async fn put_engine_mark_capped(
+        &self,
+        m: &EngineMarkWrite<'_>,
+        rules: &[&str],
+        cap: i64,
+    ) -> StoreResult<bool>;
     /// Replaces the detail of the (PR, head, rule) mark, keeping its `created_at`; `false`
     /// when there is no such mark or it already holds that detail.
     async fn update_engine_mark(&self, m: &EngineMarkWrite<'_>) -> StoreResult<bool>;

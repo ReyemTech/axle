@@ -3804,6 +3804,16 @@ impl Store for PausingStore {
         self.inner.put_engine_mark(m).await
     }
 
+    async fn put_engine_mark_capped(
+        &self,
+        m: &EngineMarkWrite<'_>,
+        rules: &[&str],
+        cap: i64,
+    ) -> StoreResult<bool> {
+        self.before("put_engine_mark_capped").await;
+        self.inner.put_engine_mark_capped(m, rules, cap).await
+    }
+
     async fn update_engine_mark(&self, m: &EngineMarkWrite<'_>) -> StoreResult<bool> {
         self.before("update_engine_mark").await;
         self.inner.update_engine_mark(m).await

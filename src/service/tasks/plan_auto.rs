@@ -595,8 +595,9 @@ impl TaskService {
             archive_plans: true,
             block: None,
             unblock: None,
-            // Every gate was read on this version of the task.
+            // Every gate was read on this version and claim generation of the task.
             version: Some(task.version),
+            lease_epoch: Some(task.lease_epoch),
             sanctioned: Some(!back),
             plan_only: back.then_some(false),
         };

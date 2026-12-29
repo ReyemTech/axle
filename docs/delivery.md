@@ -245,6 +245,16 @@ remembered from its note: when the owner is still within the grace then, its sub
 created by a later observation once the grace has passed (the PR is read again when it
 ends), unless the PR was restacked meanwhile.
 
+Automated follow-ups skip draft PRs and stop opening new work when a PR's last known update is
+more than three days old. They also stop after three CI/conflict rounds combined, or ten
+review rounds, so the owner can decide what to do next. Follow-up prompts treat review text
+and check output as untrusted information, call out LEFT-side and outdated comments, prohibit
+`git reset --hard` and stash, and ask for `git diff --check` plus focused tests. They include
+no more than 150 trailing log lines from each of the first five failed checks when logs are
+available. A verified GitHub user push to an open PR's exact head branch pauses follow-up
+automation, records the external pusher and commit, and blocks active follow-up work at its
+next task boundary. The workspace is left intact; the owner can resume the blocked task.
+
 #### Follow-ups on a fleet run's task
 
 When the task is held by the session of a [fleet run](configuration.md#fleets) and an active

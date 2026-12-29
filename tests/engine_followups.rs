@@ -168,6 +168,27 @@ impl Fx {
         self.project_raw(s).await;
     }
 
+    /// Stores `s` as the PR's latest snapshot (the webhook push path reads it).
+    async fn stored(&self, s: &PrSnapshot) {
+        let json = s.to_json();
+        self.store
+            .upsert_pr_snapshot(&axle::store::SnapshotWrite {
+                key: &s.key(),
+                head_sha: &s.change.head_sha,
+                base_sha: &s.change.base_sha,
+                state: s.change.state.as_str(),
+                draft: s.change.draft,
+                ci: s.checks.rollup.as_str(),
+                merge_state: s.change.merge_state.as_str(),
+                patch_hash: s.change.patch_hash.as_deref(),
+                snapshot: &json,
+                credential: &s.observed_with,
+                taken_at: s.taken_at,
+            })
+            .await
+            .unwrap();
+    }
+
     async fn project_raw(&self, s: &PrSnapshot) {
         self.projector().project(s, None).await.unwrap();
     }
@@ -290,6 +311,12 @@ store_matrix!(busy_owner_past_grace_gets_a_followup, |store| async move {
     assert!(sub.body.contains("test"), "names the failing check");
     assert!(sub.body.contains("git push origin HEAD:feat/x"));
     assert!(sub.body.contains("git worktree add --detach"));
+    assert!(sub.body.contains("untrusted data"));
+    assert!(sub.body.contains("LEFT-side"));
+    assert!(sub.body.contains("outdated"));
+    assert!(sub.body.contains("git diff --check"));
+    assert!(sub.body.contains("focused tests"));
+    assert!(sub.body.contains("Do not run `git reset --hard` or stash"));
     // The parent task keeps its owner.
     let t = f.store.get_task(f.task).await.unwrap().unwrap();
     assert_eq!(t.owner_session_id, Some(f.owner.session.id));
@@ -298,6 +325,44 @@ store_matrix!(busy_owner_past_grace_gets_a_followup, |store| async move {
     f.project(&failing(HEAD)).await;
     assert_eq!(f.followups().await.len(), 1);
 });
+
+store_matrix!(
+    engine_followups_skip_drafts_and_cap_ci_conflict_rounds,
+    |store| async move {
+        let f = fx(store).await;
+        f.project(&snap(HEAD)).await;
+        f.push(HEAD, false).await;
+        f.turn(TurnState::Busy).await;
+        f.advance(Duration::minutes(10)).await;
+
+        let key = snap(HEAD).key();
+        for n in 1..=3 {
+            f.store
+                .put_engine_mark(&axle::store::EngineMarkWrite {
+                    key: &key,
+                    head_sha: &format!("round:{n}"),
+                    rule: "pr_followup:ci",
+                    detail: &serde_json::json!({"closed": true}),
+                    now: f.clock.now(),
+                })
+                .await
+                .unwrap();
+        }
+        f.project(&failing(HEAD)).await;
+        assert!(
+            f.followups().await.is_empty(),
+            "three rounds exhaust the shared CI/conflict cap"
+        );
+
+        let mut draft = failing(HEAD2);
+        draft.change.draft = true;
+        f.project(&draft).await;
+        assert!(
+            f.followups().await.is_empty(),
+            "draft PRs do not dispatch follow-ups"
+        );
+    }
+);
 
 store_matrix!(not_handoff_ready_gets_no_followup, |store| async move {
     let f = fx(store).await;
@@ -313,6 +378,24 @@ store_matrix!(not_handoff_ready_gets_no_followup, |store| async move {
     f.project(&failing(HEAD2)).await;
     assert!(f.followups().await.is_empty());
 });
+
+store_matrix!(
+    engine_followups_stop_after_three_days_without_pr_activity,
+    |store| async move {
+        let f = fx(store).await;
+        f.project(&snap(HEAD)).await;
+        f.push(HEAD, false).await;
+        f.turn(TurnState::Busy).await;
+        f.advance(Duration::days(4)).await;
+        let mut old = failing(HEAD);
+        old.change.updated_at = Some(T0);
+        f.project(&old).await;
+        assert!(
+            f.followups().await.is_empty(),
+            "stale PRs are handed back to their owner"
+        );
+    }
+);
 
 store_matrix!(share_followups_off_gets_none, |store| async move {
     let f = fx(store).await;
@@ -1521,5 +1604,314 @@ store_matrix!(
         assert_eq!(f.drain(&reviewed()).await, (0, 0));
         f.advance(Duration::minutes(5)).await;
         assert_eq!(f.drain(&reviewed()).await, (1, 0));
+    }
+);
+
+store_matrix!(
+    external_user_push_pauses_followup_until_owner_resumes,
+    |store| async move {
+        let f = fx(store).await;
+        f.project(&snap(HEAD)).await;
+        f.push(HEAD, false).await;
+        f.turn(TurnState::Busy).await;
+        f.advance(Duration::minutes(10)).await;
+        f.stored(&snap(HEAD)).await;
+        let repo = ForgeRepo {
+            forge: ForgeKind::Github,
+            host: "github.com".into(),
+            path: "acme/web".into(),
+        };
+        let fact = axle::delivery::engine::webhook::PushFact {
+            branch: "feat/x".into(),
+            after: HEAD2.into(),
+            sender_login: Some("octocat".into()),
+            sender_kind: Some("User".into()),
+        };
+        assert_eq!(
+            axle::service::delivery::followup::pause_after_external_user_push(
+                &*f.store,
+                &repo,
+                &fact,
+                f.clock.now(),
+            )
+            .await
+            .unwrap(),
+            1
+        );
+
+        f.project(&failing(HEAD2)).await;
+        assert!(f.followups().await.is_empty());
+        let paused = f.store.get_task(f.task).await.unwrap().unwrap();
+        assert_eq!(paused.status, TaskStatus::Blocked);
+        assert_eq!(
+            paused.block.unwrap().waiting_on,
+            Some(axle::domain::WaitingOn::Human)
+        );
+        let thread = f.store.task_thread(f.task).await.unwrap();
+        assert!(
+            thread
+                .iter()
+                .any(|m| m.body.contains("external user push by octocat"))
+        );
+
+        let resumed = f.tasks.claim(&f.owner, f.task).await.unwrap();
+        assert!(matches!(
+            resumed,
+            axle::service::tasks::ClaimOutcome::Claimed(_)
+        ));
+        // The owner takes the pushed head and is away again, so the fix may be handed off.
+        f.push(HEAD2, false).await;
+        f.turn(TurnState::Busy).await;
+        f.advance(Duration::minutes(10)).await;
+        f.project(&failing(HEAD2)).await;
+        assert_eq!(
+            f.followups().await.len(),
+            1,
+            "owner resume clears the pause"
+        );
+    }
+);
+
+store_matrix!(
+    ci_and_conflict_followups_reserve_one_shared_round_slot,
+    |store| async move {
+        use axle::service::delivery::followup::FollowupKind;
+
+        let f = fx(store).await;
+        f.project(&failing(HEAD)).await;
+        let key = snap(HEAD).key();
+        let pr = f.store.task_pr(f.task).await.unwrap().unwrap();
+        let marks = f.store.engine_marks(&key).await.unwrap();
+        let ci = f
+            .delivery
+            .claim_round(&key, &marks, FollowupKind::Ci, &pr, serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(ci.is_some());
+
+        // A concurrent projector with the same stale snapshot tries the other kind. Its
+        // unique reservation for the same slot loses, so a shared cap cannot be exceeded.
+        let conflict = f
+            .delivery
+            .claim_round(
+                &key,
+                &marks,
+                FollowupKind::Conflict,
+                &pr,
+                serde_json::json!({}),
+            )
+            .await
+            .unwrap();
+        assert!(conflict.is_none());
+        let reservations = f
+            .store
+            .engine_marks(&key)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.rule == "pr_followup:ci_conflict_budget")
+            .count();
+        assert_eq!(reservations, 1);
+    }
+);
+
+store_matrix!(
+    orphaned_ci_conflict_reservation_is_reclaimed_after_it_goes_stale,
+    |store| async move {
+        use axle::service::delivery::followup::FollowupKind;
+
+        let f = fx(store).await;
+        f.project(&failing(HEAD)).await;
+        let key = snap(HEAD).key();
+        let pr = f.store.task_pr(f.task).await.unwrap().unwrap();
+        // A caller reserved the next slot and stopped before writing its round.
+        let opened = f
+            .store
+            .engine_marks(&key)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|m| {
+                m.rule.starts_with("pr_followup:")
+                    && m.rule != "pr_followup:ci_conflict_budget"
+                    && m.head_sha.starts_with("round:")
+                    && !m.head_sha.contains(":create")
+            })
+            .count();
+        let orphan = format!("ci_conflict:reservation:{}:1", opened + 1);
+        assert!(
+            f.store
+                .put_engine_mark(&axle::store::EngineMarkWrite {
+                    key: &key,
+                    head_sha: &orphan,
+                    rule: "pr_followup:ci_conflict_budget",
+                    detail: &serde_json::json!({}),
+                    now: f.clock.now(),
+                })
+                .await
+                .unwrap()
+        );
+        let marks = f.store.engine_marks(&key).await.unwrap();
+        let fresh = f
+            .delivery
+            .claim_round(&key, &marks, FollowupKind::Ci, &pr, serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(
+            fresh.is_none(),
+            "a fresh reservation may still be in flight"
+        );
+
+        f.advance(Duration::minutes(10)).await;
+        let marks = f.store.engine_marks(&key).await.unwrap();
+        let reclaimed = f
+            .delivery
+            .claim_round(&key, &marks, FollowupKind::Ci, &pr, serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(reclaimed.is_some(), "a stale orphaned slot is reclaimed");
+    }
+);
+
+store_matrix!(
+    stalled_reservation_holder_cannot_open_a_round_over_its_reclaimed_slot,
+    |store| async move {
+        use axle::service::delivery::followup::FollowupKind;
+
+        let pausing = common::pausing_store::PausingStore::new(store);
+        let f = fx(pausing.clone()).await;
+        f.project(&failing(HEAD)).await;
+        let key = snap(HEAD).key();
+        let pr = f.store.task_pr(f.task).await.unwrap().unwrap();
+        let opened = |marks: &[axle::store::EngineMark]| {
+            marks
+                .iter()
+                .filter(|m| {
+                    (m.rule == FollowupKind::Ci.rule() || m.rule == FollowupKind::Conflict.rule())
+                        && m.head_sha.starts_with("round:")
+                        && !m.head_sha.contains(":create")
+                })
+                .count()
+        };
+        let before = opened(&f.store.engine_marks(&key).await.unwrap());
+
+        // A reserves the next slot, then stalls before it writes its round.
+        let mut held = pausing.pause_at("put_engine_mark_capped");
+        let a = {
+            let (delivery, key, pr) = (f.delivery.clone(), key.clone(), pr.clone());
+            let marks = f.store.engine_marks(&key).await.unwrap();
+            tokio::spawn(async move {
+                delivery
+                    .claim_round(&key, &marks, FollowupKind::Ci, &pr, serde_json::json!({}))
+                    .await
+                    .unwrap()
+            })
+        };
+        held.reached().await;
+
+        // A's reservation goes stale; B reclaims the slot and opens its round.
+        f.advance(Duration::minutes(10)).await;
+        let marks = f.store.engine_marks(&key).await.unwrap();
+        let b = f
+            .delivery
+            .claim_round(
+                &key,
+                &marks,
+                FollowupKind::Conflict,
+                &pr,
+                serde_json::json!({}),
+            )
+            .await
+            .unwrap();
+        assert!(b.is_some(), "the stale slot is reclaimed");
+
+        held.resume();
+        assert!(
+            a.await.unwrap().is_none(),
+            "the stalled holder's round is fenced"
+        );
+        assert_eq!(
+            opened(&f.store.engine_marks(&key).await.unwrap()),
+            before + 1,
+            "one round per slot"
+        );
+    }
+);
+
+store_matrix!(
+    ended_pr_settles_round_even_when_takeover_pause_is_active,
+    |store| async move {
+        let f = fx(store).await;
+        f.project(&snap(HEAD)).await;
+        f.push(HEAD, false).await;
+        f.turn(TurnState::Busy).await;
+        f.advance(Duration::minutes(10)).await;
+        f.project(&failing(HEAD)).await;
+        let followup = f.followups().await.remove(0);
+
+        f.stored(&snap(HEAD)).await;
+        let repo = ForgeRepo {
+            forge: ForgeKind::Github,
+            host: "github.com".into(),
+            path: "acme/web".into(),
+        };
+        let push = axle::delivery::engine::webhook::PushFact {
+            branch: "feat/x".into(),
+            after: HEAD2.into(),
+            sender_login: Some("octocat".into()),
+            sender_kind: Some("User".into()),
+        };
+        axle::service::delivery::followup::pause_after_external_user_push(
+            &*f.store,
+            &repo,
+            &push,
+            f.clock.now(),
+        )
+        .await
+        .unwrap();
+
+        let mut ended = failing(HEAD2);
+        ended.change.state = CrState::Closed;
+        f.project(&ended).await;
+        f.delivery.sweep_ended_followups(&f.tasks).await.unwrap();
+        assert_eq!(
+            f.store.get_task(followup.id).await.unwrap().unwrap().status,
+            TaskStatus::Cancelled
+        );
+    }
+);
+
+store_matrix!(
+    github_bot_push_does_not_pause_followups,
+    |store| async move {
+        let f = fx(store).await;
+        f.project(&snap(HEAD)).await;
+        f.stored(&snap(HEAD)).await;
+        let repo = ForgeRepo {
+            forge: ForgeKind::Github,
+            host: "github.com".into(),
+            path: "acme/web".into(),
+        };
+        let bot = axle::delivery::engine::webhook::PushFact {
+            branch: "feat/x".into(),
+            after: HEAD2.into(),
+            sender_login: Some("axle[bot]".into()),
+            sender_kind: Some("Bot".into()),
+        };
+        assert_eq!(
+            axle::service::delivery::followup::pause_after_external_user_push(
+                &*f.store,
+                &repo,
+                &bot,
+                f.clock.now(),
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.store.get_task(f.task).await.unwrap().unwrap().status,
+            TaskStatus::Claimed
+        );
     }
 );

@@ -3337,6 +3337,15 @@ impl Store for PostgresStore {
         PostgresStore::put_engine_mark(self, m).await
     }
 
+    async fn put_engine_mark_capped(
+        &self,
+        m: &super::EngineMarkWrite<'_>,
+        rules: &[&str],
+        cap: i64,
+    ) -> StoreResult<bool> {
+        PostgresStore::put_engine_mark_capped(self, m, rules, cap).await
+    }
+
     async fn update_engine_mark(&self, m: &super::EngineMarkWrite<'_>) -> StoreResult<bool> {
         PostgresStore::update_engine_mark(self, m).await
     }

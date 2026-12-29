@@ -2,6 +2,7 @@
 //! are part of the agent-facing contract; none of them identifies the caller.
 
 use std::collections::HashSet;
+use std::process::Command;
 use std::str::FromStr;
 
 use axum::http::request::Parts;
@@ -956,7 +957,9 @@ impl AxleMcp {
              says what each waits for). `possible_duplicates` lists look-alike tasks of the \
              project; it only warns: if one really is the same work, link it with `related` kind \
              `duplicate`. `size` (`XS`..`XL`, default `M`) with `estimate_rationale` estimates \
-             the work; `requirements` lists the capabilities it needs."
+             the work; `requirements` lists the capabilities it needs. Agent-created child \
+             tasks may nest through `work.task_nesting_limit` (4 by default); ask the owner to \
+             raise the project setting when deeper nesting is needed."
         ),
         annotations(
             read_only_hint = false,
@@ -1144,7 +1147,9 @@ impl AxleMcp {
              keep making tool calls. Pass `paths` (globs) to declare the files the work touches: \
              the response lists `overlaps` with other live tasks. The response's `fit` explains \
              how the task's requirements match your capability profile; a task requiring a \
-             capability you declared `incapable` is refused, naming it."
+             capability you declared `incapable` is refused, naming it. When a local checkout \
+             is available, `stale_base` reports the base, behind count and up to five recent \
+             subjects; it warns above 20 commits and never prevents the claim."
         ),
         annotations(
             read_only_hint = false,
@@ -2352,9 +2357,10 @@ impl AxleMcp {
                             &me.agent.harness,
                         )?;
                         v["fit"] = self.claimed_fit(me, &task).await;
-                        let v = self
+                        let mut v = self
                             .with_paths(&mut labels, me, v, &task, paths.as_deref())
                             .await?;
+                        v["stale_base"] = self.claim_base_snapshot(me, &task).await;
                         // By id only ever warns: the caller chose this task.
                         // After the claim committed: a failed read only drops the warning.
                         let over = match self.state.tasks.over_limit(me, task.project_id).await {
@@ -2412,6 +2418,7 @@ impl AxleMcp {
                             &me.agent.harness,
                         )?;
                         v["fit"] = self.claimed_fit(me, &task).await;
+                        v["stale_base"] = self.claim_base_snapshot(me, &task).await;
                         self.with_paths(&mut labels, me, v, &task, paths.as_deref())
                             .await?
                     }
@@ -2918,6 +2925,102 @@ impl AxleMcp {
         let (declared, overlaps) = self.state.tasks.declare_paths(me, task.id, paths).await?;
         add_paths(labels, &mut v, &declared.paths, &overlaps).await?;
         Ok(v)
+    }
+
+    /// Best-effort view of commits the task branch is behind. The workspace may live on a
+    /// different host or may have no fetched base; neither condition can fail a claim.
+    async fn claim_base_snapshot(&self, me: &Resolved, task: &Task) -> Value {
+        let Some(workspace) = self
+            .state
+            .store
+            .task_workspace(task.id)
+            .await
+            .ok()
+            .flatten()
+        else {
+            return json!({ "available": false });
+        };
+        if workspace.host != me.agent.host {
+            return json!({ "available": false });
+        }
+
+        let mut base = None;
+        let mut source = "default";
+        if let Some(parent) = task.parent_id
+            && let Ok(prs) = self.state.store.task_prs(&[parent]).await
+            && let Some(pr) = prs.iter().find(|pr| pr.head_ref.is_some())
+        {
+            base = pr.head_ref.clone();
+            source = "stacked_pr";
+        }
+        if base.is_none()
+            && let Ok(prs) = self.state.store.task_prs(&[task.id]).await
+            && let Some(pr) = prs.iter().find(|pr| pr.base_ref.is_some())
+        {
+            base = pr.base_ref.clone();
+            source = "linked_pr";
+        }
+
+        let path = workspace.path;
+        let snapshot = tokio::task::spawn_blocking(move || {
+            let run = |args: &[&str]| {
+                Command::new("git")
+                    .args(args)
+                    .current_dir(&path)
+                    .output()
+                    .ok()
+                    .filter(|out| out.status.success())
+                    .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            };
+            let base = match base {
+                Some(base) => base,
+                None => run(&[
+                    "symbolic-ref",
+                    "--quiet",
+                    "--short",
+                    "refs/remotes/origin/HEAD",
+                ])?
+                .strip_prefix("origin/")
+                .unwrap_or("")
+                .to_string(),
+            };
+            if base.is_empty() {
+                return None;
+            }
+            let remote_ref = format!("origin/{base}");
+            let behind = run(&["rev-list", "--count", &format!("HEAD..{remote_ref}")])?
+                .parse::<u32>()
+                .ok()?;
+            let subjects = run(&[
+                "log",
+                "--format=%s",
+                "--max-count=5",
+                &format!("HEAD..{remote_ref}"),
+            ])?;
+            Some((
+                base,
+                behind,
+                subjects
+                    .lines()
+                    .take(5)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>(),
+            ))
+        })
+        .await
+        .ok()
+        .flatten();
+        match snapshot {
+            Some((base, behind, subjects)) => json!({
+                "available": true,
+                "source": source,
+                "base": base,
+                "behind_commits": behind,
+                "recent_subjects": subjects,
+                "warning": behind > 20,
+            }),
+            None => json!({ "available": false }),
+        }
     }
 
     /// The model `work.planning_model` names for `me`'s harness in `task`'s project, read only
