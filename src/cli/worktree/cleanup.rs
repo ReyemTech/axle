@@ -273,9 +273,11 @@ fn decide(e: &Entry, cx: &Context<'_>) -> Decision {
         }
     };
     d.task = Some(task.short_id.clone());
+    // On this host the task's workspace must be this worktree; elsewhere it is another
+    // machine's checkout and says nothing about this one.
     if let Some(w) = &task.workspace
         && w.host == cx.host
-        && (w.path == path) != (w.branch.as_deref() == Some(&branch))
+        && (w.path != path || w.branch.as_deref() != Some(&branch))
     {
         return keep(
             d,

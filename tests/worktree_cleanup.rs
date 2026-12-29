@@ -359,6 +359,11 @@ async fn worktree_cleanup_preview_explains_every_decision_and_changes_nothing() 
     let moved_wt = managed(&fx, moved);
     workspace(&fx, moved, &moved_wt, "elsewhere").await;
     done(&fx, moved).await;
+    // Its task records another path and another branch on this host.
+    let far = task(&fx, "far").await;
+    let far_wt = managed(&fx, far);
+    workspace(&fx, far, Path::new("/elsewhere/far"), "far-branch").await;
+    done(&fx, far).await;
     // Legacy, exactly named by a done task's workspace: removable.
     let old = task(&fx, "legacy").await;
     let old_wt = legacy(&fx, "legacy-one");
@@ -422,6 +427,8 @@ async fn worktree_cleanup_preview_explains_every_decision_and_changes_nothing() 
     let l = line(&o, &active_wt);
     assert!(l.starts_with("keep") && l.contains("live lease"), "{l}");
     let l = line(&o, &moved_wt);
+    assert!(l.starts_with("keep") && l.contains("mismatch"), "{l}");
+    let l = line(&o, &far_wt);
     assert!(l.starts_with("keep") && l.contains("mismatch"), "{l}");
     let l = line(&o, &old_wt);
     assert!(l.starts_with("remove") && l.contains(&short_id(old)), "{l}");

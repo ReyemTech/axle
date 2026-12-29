@@ -702,8 +702,8 @@ A worktree is removed only when all of these hold:
 - **The server's evidence is clear.** `axl` asks the server
   ([`GET /v1/worktree/evidence`](http-api.md#get-v1worktreeevidence), this project only) about
   the worktrees' tasks. Server unreachable, no project, no task for the short id, another task
-  naming the same worktree or branch (`ambiguous`), or a task whose workspace names this path
-  on another branch or this branch at another path (`mismatch`): kept.
+  naming the same worktree or branch (`ambiguous`), or a task whose
+  recorded workspace on this host is another path or another branch (`mismatch`): kept.
 - **The work is finished.** The task is done, or its PR for this branch in the project's
   repository merged; or `worktree.cleanup.idle_days` is set and nothing happened for that
   many days (see [Configuration](configuration.md#task-worktrees-worktreeinclude-worktree)).
