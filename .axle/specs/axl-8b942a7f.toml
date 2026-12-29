@@ -6,4 +6,3 @@
 [[spec]]
 name = "operator-task-dispatch"
 run = "cargo test --test server http_operator::operator_task_dispatch"
-expect = "fail"
