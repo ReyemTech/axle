@@ -1377,14 +1377,15 @@ pub(super) async fn merge(
             prs,
         })
     };
-    // A retry: the ledger row holds the run accepted, whatever the marks say since.
     if let Some(p) = state
         .store
         .operator_task_dispatch(op.token, request_id)
         .await
         .map_err(ApiError::internal)?
     {
-        return recorded_merge(&p, id, &asked).map(accepted);
+        return recorded_merge(&state, &op, &p, id, &asked)
+            .await
+            .map(accepted);
     }
     if state
         .store
@@ -1395,7 +1396,33 @@ pub(super) async fn merge(
     {
         return Err(not_found("task"));
     }
-    let prs = match state
+    // The id is reserved before any mark is written: of two requests with one id, the
+    // ledger's unique insert lets exactly one go on.
+    let reserved = crate::store::OperatorTaskDispatch {
+        token: op.token,
+        request_id,
+        task: id,
+        payload: serde_json::json!({ "merge": asked }).to_string(),
+        completed: false,
+        created_at: state.clock.now(),
+    };
+    if !state
+        .store
+        .insert_operator_task_dispatch(&reserved)
+        .await
+        .map_err(ApiError::internal)?
+    {
+        let p = state
+            .store
+            .operator_task_dispatch(op.token, request_id)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(|| ApiError::internal("merge idempotency row disappeared"))?;
+        return recorded_merge(&state, &op, &p, id, &asked)
+            .await
+            .map(accepted);
+    }
+    let status = match state
         .delivery
         .start_owner_merge(
             state.merger.as_deref(),
@@ -1407,64 +1434,57 @@ pub(super) async fn merge(
         )
         .await
     {
-        Ok(status) => {
-            if state.engine_handle.is_some()
-                && let Some(repo) = status
-                    .prs
-                    .first()
-                    .and_then(|p| crate::delivery::links::RepoRef::parse(&p.repo))
-            {
-                let host =
-                    crate::delivery::engine::github::github_host(&state.config.github.api_url);
-                let _ = state
-                    .bus
-                    .nudge_engine(&host, &repo, crate::store::WorkOrigin::Manual)
-                    .await;
-            }
-            status.run_numbers()
+        Ok(status) => status,
+        Err(e) => {
+            // Refused: nothing was written, so the id may be used again.
+            state
+                .store
+                .settle_operator_task_dispatch(op.token, request_id, None)
+                .await
+                .map_err(ApiError::internal)?;
+            return Err(merge_err(e));
         }
-        // An identical request racing this one wrote the run: the run under way is this
-        // request's only when the stack's bottom PR (its last mark) carries its id.
-        Err(crate::service::delivery::owner_merge::OwnerMergeError::InProgress) => state
-            .delivery
-            .merge_status(state.merger.as_deref(), id)
-            .await
-            .map_err(ApiError::internal)?
-            .filter(|s| s.intent.as_deref() == Some(request_id.to_string().as_str()))
-            .map(|s| s.run_numbers())
-            .ok_or_else(|| conflict("merge_in_progress"))?,
-        Err(e) => return Err(merge_err(e)),
     };
-    // Recorded once accepted, with the run: a refused request leaves no row, and a retry
-    // after a cancel still answers the PRs it accepted.
-    let row = crate::store::OperatorTaskDispatch {
-        token: op.token,
-        request_id,
-        task: id,
-        payload: serde_json::json!({ "merge": asked, "prs": prs }).to_string(),
-        completed: true,
-        created_at: state.clock.now(),
-    };
-    if !state
-        .store
-        .insert_operator_task_dispatch(&row)
-        .await
-        .map_err(ApiError::internal)?
+    let prs = status.run_numbers();
+    settle_merge(&state, &op, request_id, &asked, &prs).await?;
+    if state.engine_handle.is_some()
+        && let Some(repo) = status
+            .prs
+            .first()
+            .and_then(|p| crate::delivery::links::RepoRef::parse(&p.repo))
     {
-        let p = state
-            .store
-            .operator_task_dispatch(op.token, request_id)
-            .await
-            .map_err(ApiError::internal)?
-            .ok_or_else(|| ApiError::internal("merge idempotency row disappeared"))?;
-        return recorded_merge(&p, id, &asked).map(accepted);
+        let host = crate::delivery::engine::github::github_host(&state.config.github.api_url);
+        let _ = state
+            .bus
+            .nudge_engine(&host, &repo, crate::store::WorkOrigin::Manual)
+            .await;
     }
     Ok(accepted(prs))
 }
 
-/// What a retry answers from the ledger row `p`: the PRs accepted, when it is this merge
-/// request (the same task and body); else `request_id_reused`.
-fn recorded_merge(
+/// Completes the reserved merge request with the PRs it accepted: what a retry answers.
+async fn settle_merge(
+    state: &AppState,
+    op: &Operator,
+    request_id: uuid::Uuid,
+    asked: &serde_json::Value,
+    prs: &[i64],
+) -> Result<(), ApiError> {
+    let payload = serde_json::json!({ "merge": asked, "prs": prs }).to_string();
+    state
+        .store
+        .settle_operator_task_dispatch(op.token, request_id, Some(&payload))
+        .await
+        .map_err(ApiError::internal)
+}
+
+/// What a request meeting the ledger row `p` of its id answers. Another task or body:
+/// `request_id_reused`. Completed: the PRs it accepted. Still reserved: `merge_in_progress`,
+/// unless its marks are in (the stack's bottom PR, written last, carries its id), when the
+/// row is completed now. None of these writes a mark.
+async fn recorded_merge(
+    state: &AppState,
+    op: &Operator,
     p: &crate::store::OperatorTaskDispatch,
     id: TaskId,
     asked: &serde_json::Value,
@@ -1474,10 +1494,25 @@ fn recorded_merge(
     if p.task != id || stored.get("merge") != Some(asked) {
         return Err(conflict("request_id_reused"));
     }
-    Ok(stored["prs"]
-        .as_array()
-        .map(|a| a.iter().filter_map(|n| n.as_i64()).collect())
-        .unwrap_or_default())
+    if p.completed {
+        return Ok(stored["prs"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|n| n.as_i64()).collect())
+            .unwrap_or_default());
+    }
+    let intent = p.request_id.to_string();
+    let Some(current) = state
+        .delivery
+        .merge_status(state.merger.as_deref(), id)
+        .await
+        .map_err(ApiError::internal)?
+        .filter(|s| s.intent.as_deref() == Some(intent.as_str()))
+    else {
+        return Err(conflict("merge_in_progress"));
+    };
+    let prs = current.run_numbers();
+    settle_merge(state, op, p.request_id, asked, &prs).await?;
+    Ok(prs)
 }
 
 pub(super) async fn merge_approve(

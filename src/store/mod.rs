@@ -1222,6 +1222,15 @@ pub trait Store: Send + Sync {
         token: TokenId,
         request_id: uuid::Uuid,
     ) -> StoreResult<()>;
+    /// Settles a pending (not completed) request: `Some(payload)` completes it with that
+    /// payload (what a retry answers), `None` deletes it so its id can be used again. A
+    /// completed row is left as it is.
+    async fn settle_operator_task_dispatch(
+        &self,
+        token: TokenId,
+        request_id: uuid::Uuid,
+        payload: Option<&str>,
+    ) -> StoreResult<()>;
 
     /// Inserts a new task, its extra participating projects, its `created` event and the first
     /// message of its thread in one transaction. `token` is the writer's token. A child task is

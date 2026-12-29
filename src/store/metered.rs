@@ -1231,6 +1231,20 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn settle_operator_task_dispatch(
+        &self,
+        token: TokenId,
+        request_id: uuid::Uuid,
+        payload: Option<&str>,
+    ) -> StoreResult<()> {
+        self.timed(
+            "settle_operator_task_dispatch",
+            self.inner
+                .settle_operator_task_dispatch(token, request_id, payload),
+        )
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn insert_task(
         &self,

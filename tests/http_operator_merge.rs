@@ -648,3 +648,62 @@ store_matrix!(operator_merge_retry_after_cancel, |store: Arc<
     assert_eq!(status, StatusCode::OK, "{again}");
     assert_eq!(again, first);
 });
+
+store_matrix!(
+    operator_merge_one_request_id_for_two_tasks_at_once,
+    |store: Arc<dyn Store>| async move {
+        let f = fx(store).await;
+        let a = f.task(&[(9, "f9", "main", sha('a'), &["docs/a.md"])]).await;
+        let b = f
+            .task(&[(10, "f10", "main", sha('b'), &["docs/b.md"])])
+            .await;
+        let device = f.device().await;
+        let (pa, pb) = (
+            format!("/v1/operator/tasks/{a}/merge"),
+            format!("/v1/operator/tasks/{b}/merge"),
+        );
+        let (_, va) = f.call("GET", &pa, &device, None).await;
+        let (_, vb) = f.call("GET", &pb, &device, None).await;
+        let ((sa, ba), (sb, bb)) = tokio::join!(
+            f.call(
+                "POST",
+                &pa,
+                &device,
+                Some(json!({"request_id": R1, "fingerprint": va["fingerprint"]})),
+            ),
+            f.call(
+                "POST",
+                &pb,
+                &device,
+                Some(json!({"request_id": R1, "fingerprint": vb["fingerprint"]})),
+            ),
+        );
+        let mut answers = [(sa, ba, 9), (sb, bb, 10)];
+        answers.sort_by_key(|(s, _, _)| *s);
+        let [(won, _, winner), (lost, body, loser)] = answers;
+        assert_eq!(won, StatusCode::OK);
+        assert_eq!(
+            (lost, &body["error"]),
+            (StatusCode::CONFLICT, &json!("request_id_reused"))
+        );
+        let marked = |n: i64| {
+            let key = axle::store::PrKey {
+                forge: "github".into(),
+                host: f.host(),
+                repo_path: "acme/web".into(),
+                number: n,
+            };
+            let store = f.state.store.clone();
+            async move {
+                store
+                    .engine_marks(&key)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|m| m.rule == "owner_merge")
+            }
+        };
+        assert!(marked(winner).await, "the winner's PR is marked");
+        assert!(!marked(loser).await, "no mark on the loser's PR");
+    }
+);

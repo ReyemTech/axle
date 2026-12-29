@@ -54,6 +54,41 @@ store_matrix!(
     }
 );
 
+store_matrix!(operator_request_settles_pending_only, |store: Arc<
+    dyn Store,
+>| async move {
+    let request = OperatorTaskDispatch {
+        token: TokenId::new(),
+        request_id: uuid::Uuid::now_v7(),
+        task: TaskId::new(),
+        payload: r#"{"merge":{}}"#.into(),
+        completed: false,
+        created_at: time::OffsetDateTime::UNIX_EPOCH,
+    };
+    let read = || store.operator_task_dispatch(request.token, request.request_id);
+    // A refused request's reservation goes, so its id can be used again.
+    assert!(store.insert_operator_task_dispatch(&request).await.unwrap());
+    store
+        .settle_operator_task_dispatch(request.token, request.request_id, None)
+        .await
+        .unwrap();
+    assert_eq!(read().await.unwrap(), None);
+    // An accepted one is completed with its answer, which a later settle leaves alone.
+    assert!(store.insert_operator_task_dispatch(&request).await.unwrap());
+    let done = r#"{"merge":{},"prs":[1]}"#;
+    store
+        .settle_operator_task_dispatch(request.token, request.request_id, Some(done))
+        .await
+        .unwrap();
+    store
+        .settle_operator_task_dispatch(request.token, request.request_id, None)
+        .await
+        .unwrap();
+    let row = read().await.unwrap().unwrap();
+    assert!(row.completed);
+    assert_eq!(row.payload, done);
+});
+
 pg_scope_matrix!(operator_dispatch_id_isolated_between_scopes, |a: Arc<
     dyn Store,
 >,

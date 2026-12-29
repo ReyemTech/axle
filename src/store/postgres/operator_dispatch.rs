@@ -74,4 +74,30 @@ impl PostgresStore {
         tx.commit().await?;
         Ok(())
     }
+
+    pub(super) async fn settle_operator_task_dispatch(
+        &self,
+        token: crate::domain::TokenId,
+        request_id: uuid::Uuid,
+        payload: Option<&str>,
+    ) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
+        let q = match payload {
+            Some(_) => {
+                "UPDATE operator_task_dispatches SET completed = true, payload = $3\n\
+                 WHERE token_id = $1 AND request_id = $2 AND NOT completed"
+            }
+            None => {
+                "DELETE FROM operator_task_dispatches\n\
+                 WHERE token_id = $1 AND request_id = $2 AND NOT completed"
+            }
+        };
+        let mut query = sqlx::query(q).bind(token.as_uuid()).bind(request_id);
+        if let Some(p) = payload {
+            query = query.bind(p);
+        }
+        query.execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
 }

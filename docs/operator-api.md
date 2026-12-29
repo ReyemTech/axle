@@ -201,7 +201,7 @@ a failed merge; the card then comes back. The answer is `MergeAccepted`
 | `request_id_reused` | The id was used before with another task or body. |
 
 `request_id` is a client-generated UUID that names one press: keep it and the body unchanged
-when retrying, and the same `MergeAccepted` comes back, even after a cancel. Axle records the id once it accepts the request, so a refused request (a 409) records nothing. `POST …/merge/approve` approves the
+when retrying, and the same `MergeAccepted` comes back, even after a cancel. Axle reserves the id before it writes anything, so of two requests with one id only one goes on; the other answers `merge_in_progress` (the same task and body, still under way) or `request_id_reused`. A refused request (a 409) gives its id back. `POST …/merge/approve` approves the
 run's high-risk PRs for auto-merge (on) to take them, as **Approve merge** on the task page.
 `POST …/merge/cancel` withdraws the run; a request GitHub already accepted is still followed.
 History records each merge as `merged_from_ui` (or `queued_from_ui`), by you via the device.

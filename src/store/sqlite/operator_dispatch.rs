@@ -76,4 +76,34 @@ impl SqliteStore {
         tx.commit().await?;
         Ok(())
     }
+
+    pub(super) async fn settle_operator_task_dispatch(
+        &self,
+        token: crate::domain::TokenId,
+        request_id: uuid::Uuid,
+        payload: Option<&str>,
+    ) -> StoreResult<()> {
+        let in_scope = self.db.scope();
+        let mut tx = self.db.write().await?;
+        let q = match payload {
+            Some(_) => {
+                "UPDATE operator_task_dispatches SET completed = 1, payload = ?4\n\
+                 WHERE scope_id = ?1 AND token_id = ?2 AND request_id = ?3 AND completed = 0"
+            }
+            None => {
+                "DELETE FROM operator_task_dispatches\n\
+                 WHERE scope_id = ?1 AND token_id = ?2 AND request_id = ?3 AND completed = 0"
+            }
+        };
+        let mut query = sqlx::query(q)
+            .bind(in_scope)
+            .bind(token.to_string())
+            .bind(request_id.to_string());
+        if let Some(p) = payload {
+            query = query.bind(p);
+        }
+        query.execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
 }
