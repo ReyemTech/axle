@@ -955,50 +955,6 @@ impl DeliveryService {
         Ok(done)
     }
 
-    /// The marks a press with request id `intent` wrote on the PRs of the stack holding
-    /// task `id`'s PRs (its merged ones too): the run, bottom first. Empty: none.
-    pub async fn owner_merge_run(
-        &self,
-        id: TaskId,
-        intent: &str,
-    ) -> Result<Vec<i64>, DeliveryError> {
-        let Some(task) = self.store.get_task(id).await? else {
-            return Ok(Vec::new());
-        };
-        let mut keys: Vec<PrKey> = self
-            .store
-            .task_prs(&[id])
-            .await?
-            .iter()
-            .filter_map(|p| {
-                Some(PrKey {
-                    forge: "github".into(),
-                    host: self.engine_host.clone(),
-                    repo_path: p.repo.clone(),
-                    number: p.number?,
-                })
-            })
-            .collect();
-        for s in self.merge_stacks(None, Some(task.project_id)).await? {
-            if s.prs.iter().any(|p| {
-                keys.iter()
-                    .any(|k| k.number == p.number && k.repo_path == p.repo)
-            }) {
-                keys.extend(s.prs.iter().map(|p| p.key(&self.engine_host)));
-            }
-        }
-        let marks = self
-            .store
-            .engine_marks_of_rule(OWNER_MERGE_RULE, &keys)
-            .await?;
-        Ok(marks
-            .iter()
-            .filter_map(|m| serde_json::from_value::<OwnerMerge>(m.detail.clone()).ok())
-            .find(|r| r.intent == intent)
-            .map(|r| r.run)
-            .unwrap_or_default())
-    }
-
     async fn put_owner_mark(
         &self,
         key: &PrKey,

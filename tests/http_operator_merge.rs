@@ -524,7 +524,17 @@ store_matrix!(
         f.pass().await;
         assert!(f.puts().is_empty(), "nothing sent");
 
-        // The same request id against another task.
+        // An accepted id used again against another task.
+        let (_, now) = f.call("GET", &path, &device, None).await;
+        let (status, ok) = f
+            .call(
+                "POST",
+                &path,
+                &device,
+                Some(json!({"request_id": R1, "fingerprint": now["fingerprint"]})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{ok}");
         let other = format!("/v1/operator/tasks/{risky}/merge");
         let (_, r) = f.call("GET", &other, &device, None).await;
         let (status, body) = f
@@ -613,4 +623,28 @@ store_matrix!(needs_one_card_per_stack_with_ready_prefix, |store: Arc<
     assert_ne!(cards[0]["fingerprint"], fp);
     assert_eq!(cards[0]["merge"]["ready"], 4);
     assert_eq!(cards[0]["merge"]["button"], "Merge stack (4 PRs)");
+});
+
+store_matrix!(operator_merge_retry_after_cancel, |store: Arc<
+    dyn Store,
+>| async move {
+    let f = fx(store).await;
+    let task = f.task(&[(9, "f9", "main", sha('a'), &["docs/a.md"])]).await;
+    let device = f.device().await;
+    let path = format!("/v1/operator/tasks/{task}/merge");
+    let (_, view) = f.call("GET", &path, &device, None).await;
+    let body = json!({"request_id": R1, "fingerprint": view["fingerprint"]});
+    let (status, first) = f.call("POST", &path, &device, Some(body.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["prs"], json!([9]));
+    let (status, done) = f
+        .call("POST", &format!("{path}/cancel"), &device, Some(json!({})))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    let (_, after) = f.call("GET", &path, &device, None).await;
+    assert_eq!(after["state"], "ready", "{after}");
+    // The retry answers what was accepted, though the cancel withdrew its marks.
+    let (status, again) = f.call("POST", &path, &device, Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again, first);
 });
