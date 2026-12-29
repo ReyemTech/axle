@@ -314,6 +314,63 @@ pub fn launch_env(
     env
 }
 
+/// The account a harness process runs on, from its environment (`AXL_ACCOUNT` and
+/// `CLAUDE_CONFIG_DIR` / `CODEX_HOME`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Running {
+    /// The named account; `None` is the harness's normal login.
+    pub name: Option<String>,
+    /// The harness's config dir when the environment moves it.
+    pub config_dir: Option<PathBuf>,
+}
+
+impl Running {
+    pub fn from_env(h: Harness) -> Self {
+        Self::from_vars(h, &|k| std::env::var(k).ok())
+    }
+
+    pub fn from_vars(h: Harness, env: &dyn Fn(&str) -> Option<String>) -> Self {
+        let set = |k: &str| env(k).filter(|v| !v.trim().is_empty());
+        Self {
+            name: set(ACCOUNT_ENV).filter(|n| n != DEFAULT),
+            config_dir: set(h.dir_env()).map(PathBuf::from),
+        }
+    }
+
+    /// The harness's config dir: the environment's, else the normal one.
+    pub fn dir(&self, home: &Path, h: Harness) -> PathBuf {
+        self.config_dir
+            .clone()
+            .unwrap_or_else(|| h.default_dir(home))
+    }
+
+    /// The account ref a reading of this process is sent under. Without named accounts for
+    /// the harness it is what it always was: the hashed harness account id, else `default`.
+    /// Once there are named accounts, each one, the normal login included, gets a ref of its
+    /// own from its name and never `default`, so the server never folds two of them together.
+    pub fn account_ref(&self, home: &Path, h: Harness, native_id: Option<&str>) -> String {
+        if list(home, h).is_empty() {
+            return crate::usage::limits::account_ref(native_id);
+        }
+        let name = self.name.as_deref().unwrap_or(DEFAULT);
+        crate::usage::limits::account_ref(Some(&format!("axl-account:{}:{name}", h.name())))
+    }
+}
+
+/// `~/.axl/sessions/<harness-pid>.account`: the account a Codex SessionStart hook saw in
+/// its environment, for the bridge, which Codex starts without `AXL_ACCOUNT`.
+pub fn session_account_path(home: &Path, harness_pid: u32) -> PathBuf {
+    crate::bridge::session_file::path(home, harness_pid).with_extension("account")
+}
+
+/// The account recorded for a harness process, if any.
+pub fn session_account(home: &Path, harness_pid: u32) -> Option<String> {
+    std::fs::read_to_string(session_account_path(home, harness_pid))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|n| valid_name(n))
+}
+
 /// Applies [`launch_env`]'s changes to a command.
 pub fn apply(cmd: &mut tokio::process::Command, env: &[(String, Option<OsString>)]) {
     for (k, v) in env {

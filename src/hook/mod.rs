@@ -1319,7 +1319,8 @@ async fn report_limit_stop(
     let body = json!({
         "session_id": info.session_id,
         "harness": info.harness,
-        "account_ref": "default",
+        "account_ref": crate::accounts::Running::from_env(crate::accounts::Harness::Claude)
+            .account_ref(home, crate::accounts::Harness::Claude, None),
         "source": "claude_sdk",
         "observed_at": push::observed_now(),
         "windows": [],
@@ -1757,6 +1758,20 @@ fn put_wake_record(path: &Path, session: SessionId, record: session_file::Channe
     }
 }
 
+/// Records the named account this Codex session runs on (`AXL_ACCOUNT`, set by
+/// `axl codex --account`) for the bridge, which Codex starts without it. Silent on failure.
+fn remember_codex_account(home: &Path, pid: u32, env: &(dyn Fn(&str) -> Option<String> + Sync)) {
+    let path = crate::accounts::session_account_path(home, pid);
+    match crate::accounts::Running::from_vars(crate::accounts::Harness::Codex, env).name {
+        Some(name) if crate::accounts::valid_name(&name) => {
+            let _ = std::fs::write(path, name);
+        }
+        _ => {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// The environment variable `axl codex` sets to the app-server it started.
 pub const CODEX_APP_SERVER_ENV: &str = "AXL_CODEX_APP_SERVER";
 
@@ -1825,6 +1840,9 @@ async fn remember_codex_thread(
     let Some((pid, _)) = find_session(home, Harness::Codex) else {
         return CodexBinding::NotApplicable;
     };
+    if event == Event::SessionStart {
+        remember_codex_account(home, pid, env);
+    }
     let empty = Value::Object(Default::default());
     let evidence = match (event, payload.tool_name.as_deref()) {
         (Event::SessionStart, _) => Evidence::Start,

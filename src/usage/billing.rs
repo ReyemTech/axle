@@ -40,7 +40,7 @@ pub fn resolve(
 pub fn detect(h: Harness, home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Billing {
     match h {
         Harness::ClaudeCode => detect_claude(home, env),
-        Harness::Codex => detect_codex(home),
+        Harness::Codex => detect_codex(home, env),
         // Usage is not collected for Copilot (`hook::usage`).
         Harness::Copilot => Billing::Unknown,
         Harness::Gemini => Billing::Unknown,
@@ -82,13 +82,20 @@ fn detect_claude(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Billing {
     {
         return Billing::Api;
     }
-    let helper = read_json::<ClaudeSettings>(&home.join(".claude").join("settings.json"))
+    // A session on a named account (`CLAUDE_CONFIG_DIR`) has its own `.claude.json`.
+    let account = crate::accounts::Running::from_vars(crate::accounts::Harness::Claude, env);
+    let dir = account.dir(home, crate::accounts::Harness::Claude);
+    let helper = read_json::<ClaudeSettings>(&dir.join("settings.json"))
         .and_then(|s| s.api_key_helper)
         .is_some();
     if helper {
         return Billing::Api;
     }
-    let oauth = read_json::<ClaudeState>(&home.join(".claude.json"))
+    let state = match &account.config_dir {
+        Some(d) => d.join(".claude.json"),
+        None => home.join(".claude.json"),
+    };
+    let oauth = read_json::<ClaudeState>(&state)
         .and_then(|s| s.oauth_account)
         .is_some_and(|v| v.is_object());
     if oauth {
@@ -98,9 +105,10 @@ fn detect_claude(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Billing {
     }
 }
 
-fn detect_codex(home: &Path) -> Billing {
-    let mode =
-        read_json::<CodexAuth>(&home.join(".codex").join("auth.json")).and_then(|a| a.auth_mode);
+fn detect_codex(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Billing {
+    let dir = crate::accounts::Running::from_vars(crate::accounts::Harness::Codex, env)
+        .dir(home, crate::accounts::Harness::Codex);
+    let mode = read_json::<CodexAuth>(&dir.join("auth.json")).and_then(|a| a.auth_mode);
     match mode.as_deref() {
         Some("chatgpt") => Billing::Subscription,
         Some("apikey") => Billing::Api,

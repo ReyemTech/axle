@@ -9,7 +9,6 @@ run = "cargo test --test cli cli_accounts::claude_launch_sets_config_dir_for_acc
 [[spec]]
 name = "named-account-own-ref"
 run = "cargo test --test client statusline::named_account_reading_uses_its_own_account_ref"
-expect = "fail"
 
 [[spec]]
 name = "auto-switch-off-by-default-fresh-only"
@@ -19,4 +18,3 @@ expect = "fail"
 [[spec]]
 name = "two-named-accounts-stay-apart"
 run = "cargo test --test store store_limits::two_named_accounts_on_one_host_stay_apart::sqlite"
-expect = "fail"

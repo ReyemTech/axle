@@ -2023,6 +2023,7 @@ fn statusline() -> i32 {
         original.as_deref(),
         &home,
         pid,
+        &axle::accounts::Running::from_env(axle::accounts::Harness::Claude),
         time::OffsetDateTime::now_utc(),
     );
     let mut stdout = std::io::stdout();

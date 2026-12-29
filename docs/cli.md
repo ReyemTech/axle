@@ -583,6 +583,13 @@ Claude plan. Each named account is a config dir of its own,
 - **`remove`** runs the harness's own sign-out on the account (so a keychain entry goes too),
   then deletes its dir; the links go, the shared files they point to stay.
 
+**Limit readings per account.** While a harness has no named accounts its readings go
+under the hashed account id as before. Once it has one, every account of it, the normal
+login included, reports under a hash of `axl-account:<harness>:<name>` (never `default`), so
+the server keeps the windows of each subscription apart. The statusline reader and billing
+detection look in `CLAUDE_CONFIG_DIR` or `CODEX_HOME`
+when those are set.
+
 Accounts cover Claude Code and Codex. OpenCode is not supported: `axl opencode` shares one
 OpenCode server, and so one login, across its chats.
 
