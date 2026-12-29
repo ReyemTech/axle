@@ -63,6 +63,7 @@ mod task_spans;
 mod tasks;
 mod ui_sessions;
 mod untracked;
+mod velocity;
 mod wake;
 mod wake_queue;
 mod webhooks;
@@ -118,6 +119,7 @@ pub use task_spans::*;
 pub use tasks::*;
 pub use ui_sessions::*;
 pub use untracked::*;
+pub use velocity::*;
 pub use wake::*;
 pub use wake_queue::*;
 pub use webhooks::*;
@@ -2765,6 +2767,29 @@ pub trait Store: Send + Sync {
         &self,
         filter: &DeliveryMergeFilter,
     ) -> StoreResult<Vec<MergeOutcome>>;
+    // ---- velocity (see `store::velocity`) ----
+
+    /// The non-release merges in `filter`'s window, oldest first, with their size and
+    /// opened time.
+    async fn velocity_merges(
+        &self,
+        filter: &DeliveryMergeFilter,
+    ) -> StoreResult<Vec<VelocityMerge>>;
+    /// The features done in `filter`'s window (top-level, done, a PR in the tree), oldest
+    /// first, each with its tree's spans.
+    async fn feature_flow(&self, filter: &DeliveryMergeFilter) -> StoreResult<Vec<FeatureFlow>>;
+    /// The WIP spans (`WIP_AGENT_KINDS`, `WIP_OWNER_KIND`) that overlap `filter`'s window.
+    async fn wip_spans(&self, filter: &DeliveryMergeFilter) -> StoreResult<Vec<TaskSpan>>;
+    /// The versions and merged-to-released lags of `filter`'s window.
+    async fn release_cadence(&self, filter: &DeliveryMergeFilter) -> StoreResult<ReleaseCadence>;
+    /// The merge-queue events in `filter`'s window, oldest first.
+    async fn merge_queue_events(
+        &self,
+        filter: &DeliveryMergeFilter,
+    ) -> StoreResult<Vec<MergeQueueEvent>>;
+    /// Records `w` once by its `dedupe_key` (a later write with a reason fills a stored
+    /// `None`). Whether it wrote a new row.
+    async fn record_merge_queue_event(&self, w: &MergeQueueEventWrite<'_>) -> StoreResult<bool>;
     /// `delivery_merge_outcomes`' merges counted by whole day before `filter.until`
     /// (`FollowupDay`), newest day first; days without a merge are left out.
     async fn delivery_followup_days(

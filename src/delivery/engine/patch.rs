@@ -797,6 +797,7 @@ pub async fn store_read(
                 )
                 .await?
             {
+                super::merge_queue::record_removal(store, snap, None).await?;
                 return Ok(ReadStored::Stored);
             }
             continue;
@@ -805,9 +806,10 @@ pub async fn store_read(
             return Ok(ReadStored::Older);
         }
         let mut out = snap.clone();
-        let judged = match PrSnapshot::from_stored(&row) {
-            Ok(old) => rebase(&mut out, &old),
-            Err(_) => Vec::new(),
+        let old = PrSnapshot::from_stored(&row).ok();
+        let judged = match &old {
+            Some(old) => rebase(&mut out, old),
+            None => Vec::new(),
         };
         let value = value_of(&out);
         let merge = MergeRecord::of(&out);
@@ -820,6 +822,7 @@ pub async fn store_read(
             .await?
         {
             record_judged(store, &judged, now).await;
+            super::merge_queue::record_removal(store, &out, old.as_ref()).await?;
             return Ok(ReadStored::Stored);
         }
     }
@@ -1569,7 +1572,11 @@ mod tests {
     }
 
     fn group(change: GroupChange) -> Fact {
-        Fact::Group(GroupFact { number: 7, change })
+        Fact::Group(GroupFact {
+            number: 7,
+            change,
+            head_sha: None,
+        })
     }
 
     #[test]

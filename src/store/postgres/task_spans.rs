@@ -19,7 +19,7 @@ use crate::store::{
 
 use super::PostgresStore;
 
-fn span_from(row: &PgRow) -> StoreResult<TaskSpan> {
+pub(super) fn span_from(row: &PgRow) -> StoreResult<TaskSpan> {
     let lane: String = row.try_get("lane")?;
     Ok(TaskSpan {
         id: row.try_get("id")?,

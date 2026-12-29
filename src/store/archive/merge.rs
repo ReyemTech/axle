@@ -322,6 +322,7 @@ pub const REFERENCES: &[(&str, &str, &[&str], RefKind)] = {
         ("project_finding_events", "agent_id", &["agents"], C),
         ("process_observations", "task_id", &["tasks"], C),
         ("delivery_merges", "project_id", &["projects"], C),
+        ("merge_queue_events", "project_id", &["projects"], C),
         ("delivery_merge_hunks", "repo", &["delivery_merge_files"], C),
         (
             "delivery_merge_hunks",

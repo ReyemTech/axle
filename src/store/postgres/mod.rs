@@ -87,6 +87,7 @@ mod patch_drift;
 mod process_metrics;
 mod task_spans;
 mod ui_sessions;
+mod velocity;
 /// The process-metrics statements, for the stats benches only.
 #[doc(hidden)]
 pub use process_metrics::QUERIES as PROCESS_METRICS_QUERIES;
@@ -2883,6 +2884,45 @@ impl Store for PostgresStore {
 
     async fn delivery_merge(&self, repo: &str, number: i64) -> StoreResult<Option<DeliveryMerge>> {
         PostgresStore::delivery_merge(self, repo, number).await
+    }
+
+    async fn velocity_merges(
+        &self,
+        filter: &DeliveryMergeFilter,
+    ) -> StoreResult<Vec<crate::store::VelocityMerge>> {
+        PostgresStore::velocity_merges(self, filter).await
+    }
+
+    async fn feature_flow(
+        &self,
+        filter: &DeliveryMergeFilter,
+    ) -> StoreResult<Vec<crate::store::FeatureFlow>> {
+        PostgresStore::feature_flow(self, filter).await
+    }
+
+    async fn wip_spans(&self, filter: &DeliveryMergeFilter) -> StoreResult<Vec<TaskSpan>> {
+        PostgresStore::wip_spans(self, filter).await
+    }
+
+    async fn release_cadence(
+        &self,
+        filter: &DeliveryMergeFilter,
+    ) -> StoreResult<crate::store::ReleaseCadence> {
+        PostgresStore::release_cadence(self, filter).await
+    }
+
+    async fn merge_queue_events(
+        &self,
+        filter: &DeliveryMergeFilter,
+    ) -> StoreResult<Vec<crate::store::MergeQueueEvent>> {
+        PostgresStore::merge_queue_events(self, filter).await
+    }
+
+    async fn record_merge_queue_event(
+        &self,
+        w: &crate::store::MergeQueueEventWrite<'_>,
+    ) -> StoreResult<bool> {
+        PostgresStore::record_merge_queue_event(self, w).await
     }
 
     async fn delivery_merge_outcomes(

@@ -475,7 +475,14 @@ pub const TABLES: &[TableSpec] = &[
         "is_revert" => Bool, "reverts_sha" => Text, "reverts_number" => Int,
         "followup_of_number" => Int, "followup_kind" => Text, "observed_at" => Ts,
         "followup_link" => Text, "followup_link_of" => Int, "refs_numbers" => Text,
-        "followup_hunk_of" => Int, "base_hunks" => Text,
+        "followup_hunk_of" => Int, "base_hunks" => Text, "additions" => Int,
+        "deletions" => Int, "opened_at" => Ts,
+    ]),
+    // Merge-queue history: observed once from webhooks and reads, never recomputed.
+    export!("merge_queue_events", key: ["id"], order: "at, id", deferred: [], identity: None,
+        columns: [
+        "id" => Uuid, "project_id" => Uuid, "repo" => Text, "number" => Int, "kind" => Text,
+        "reason" => Text, "head" => Text, "at" => Ts, "dedupe_key" => Text,
     ]),
     export!("delivery_merge_files", key: ["repo", "number", "path"],
         order: "repo, number, path", deferred: [], identity: None, columns: [

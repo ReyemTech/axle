@@ -11,34 +11,29 @@ expect = "fail"
 [[spec]]
 name = "velocity-merges-window"
 run = "cargo nextest run --features pg-tests -E 'test(/^store_process_metrics::velocity_merges/)'"
-expect = "fail"
 
 # Lead times 1h, 2h, 10h in one week: p50 2h, p90 10h; a merge without opened_at is left out.
 [[spec]]
 name = "pr-lead-time-percentiles"
 run = "cargo nextest run -E 'test(/^service_process_metrics::pr_lead_time_percentiles/)'"
-expect = "fail"
 
 # A top-level task whose child has a PR, claimed at T and done at T+48h, plus a top-level
 # task with no PR: one feature returns, 48h, 1 child.
 [[spec]]
 name = "feature-flow-needs-a-pr"
 run = "cargo nextest run --features pg-tests -E 'test(/^store_process_metrics::feature_flow_needs_a_pr/)'"
-expect = "fail"
 
 # Overlapping work, owner-block and plan-approval spans across two children: each bucket is
 # the union of its intervals.
 [[spec]]
 name = "feature-time-buckets-union"
 run = "cargo nextest run -E 'test(/^service_process_metrics::feature_time_buckets_union/)'"
-expect = "fail"
 
 # Claimed day 1, blocked day 2, delivering from day 3: counts once per day under claimed,
 # blocked, delivering.
 [[spec]]
 name = "wip-by-day"
 run = "cargo nextest run --features pg-tests -E 'test(/^store_process_metrics::wip_by_day/)'"
-expect = "fail"
 
 # Merge-queue health on the metrics page.
 [[spec]]

@@ -208,6 +208,44 @@ rate costs the same however much CI history the server holds; `axl stats rebuild
 ci_episodes` recomputes them if they ever drift. A single-project report reads that
 project's own observations.
 
+## Velocity and feature flow
+
+These numbers are recorded now and shown on the page in a later release. Each one reads a
+window (a project or all, a start and an end) and never calls GitHub. Weeks and days are
+trailing: the latest week is the 7 days before the snapshot, the latest day the 24 hours
+before it. Percentiles are nearest rank (p50 is the middle value, p90 the value at or
+above 90% of them).
+
+- **Merged PRs by type** counts each week's non-release merges into the default branch by
+  the conventional type of the title: `feat`, `fix`, `perf`, `refactor`, `docs`, `test`,
+  `chore`, `revert` (GitHub's `Revert "…"` titles too), else `other`.
+- **PR lead time** is opened to merged, p50 and p90 per week. **PR size** is the lines
+  added plus deleted in the PR's counted files (lockfiles and `CHANGELOG.md` left out, as
+  for follow-ups), p50 and p90 per week. Both are recorded with each merge since this
+  release, and backfilled from the PR snapshots Axle still holds (30 days); an older merge
+  reads "not recorded" and is left out of the percentiles.
+- **Feature cycle time** is, for each feature done in the window, its tree's first claim to
+  the feature's done. A feature is a top-level task that is done and has at least one PR on
+  itself or any of its subtasks. **Steps per feature** counts its subtasks at any depth
+  that were not cancelled.
+- **Where feature time goes** splits a feature's cycle time into buckets: agents working,
+  blocked on another task or outside party, waiting on your plan approval, blocked on you,
+  ready to merge, and in review or delivering. A bucket is the union of its stretches on
+  every task of the tree, so two subtasks worked at once count that time once.
+- **WIP by status** counts, for each day, the tasks that spent any time claimed (or
+  planning), blocked (on anything, you included), in review or delivering that day; a task
+  counts once per status per day. Review and delivering stretches are recorded since this
+  release and rebuilt from task history by the timeline backfill; a done task that became
+  delivering because a PR was linked to it later is rebuilt only when Axle resumed it.
+- **Release cadence** is the number of versions released in the window and the time
+  between a project's consecutive releases (p50, p90); **release lag** is merged to released
+  for each task released in the window.
+- **Merge-queue health** counts merge groups formed, merged and invalidated (from GitHub's
+  `merge_group` webhook) and PRs dequeued without merging (from the webhook and Axle's reads
+  of the queue, which carry the reason). **Queue failure rate** is the dequeues for failed
+  checks over merged plus dequeued. This history starts when the server is upgraded to this
+  release: GitHub keeps none to backfill.
+
 ## Guardrail rules
 
 **Guardrail rules** (`guardrail_rules` in `GET /v1/metrics`: `rule`, `blocked`,

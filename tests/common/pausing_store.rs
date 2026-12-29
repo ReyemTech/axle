@@ -2172,6 +2172,42 @@ impl Store for PausingStore {
         self.inner.delivery_merge(repo, number).await
     }
 
+    async fn velocity_merges(
+        &self,
+        filter: &DeliveryMergeFilter,
+    ) -> StoreResult<Vec<VelocityMerge>> {
+        self.before("velocity_merges").await;
+        self.inner.velocity_merges(filter).await
+    }
+
+    async fn feature_flow(&self, filter: &DeliveryMergeFilter) -> StoreResult<Vec<FeatureFlow>> {
+        self.before("feature_flow").await;
+        self.inner.feature_flow(filter).await
+    }
+
+    async fn wip_spans(&self, filter: &DeliveryMergeFilter) -> StoreResult<Vec<TaskSpan>> {
+        self.before("wip_spans").await;
+        self.inner.wip_spans(filter).await
+    }
+
+    async fn release_cadence(&self, filter: &DeliveryMergeFilter) -> StoreResult<ReleaseCadence> {
+        self.before("release_cadence").await;
+        self.inner.release_cadence(filter).await
+    }
+
+    async fn merge_queue_events(
+        &self,
+        filter: &DeliveryMergeFilter,
+    ) -> StoreResult<Vec<MergeQueueEvent>> {
+        self.before("merge_queue_events").await;
+        self.inner.merge_queue_events(filter).await
+    }
+
+    async fn record_merge_queue_event(&self, w: &MergeQueueEventWrite<'_>) -> StoreResult<bool> {
+        self.before("record_merge_queue_event").await;
+        self.inner.record_merge_queue_event(w).await
+    }
+
     async fn delivery_merge_outcomes(
         &self,
         filter: &DeliveryMergeFilter,

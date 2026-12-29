@@ -103,7 +103,7 @@ async fn merge_of(
 
 /// The project of the task holding the PR, else of a project whose delivery repo or App
 /// repository it is.
-async fn project_of(
+pub(super) async fn project_of(
     c: &mut PgConnection,
     repo: &str,
     number: i64,
@@ -324,7 +324,7 @@ pub(super) async fn record_merge(
             .execute(&mut *tx)
             .await?;
         }
-        return Ok(());
+        return record_size(tx, w).await;
     }
     sqlx::query(
         "INSERT INTO delivery_merges (project_id, repo, number, title, merge_sha,
@@ -417,7 +417,29 @@ pub(super) async fn record_merge(
         .execute(&mut *tx)
         .await?;
     }
+    record_size(tx, w).await?;
     relink_window(tx, &row.repo, row.merged_at).await
+}
+
+/// Writes `w`'s size and opened time; a part it does not carry keeps the stored one.
+async fn record_size(tx: &mut PgConnection, w: &DeliveryMergeWrite<'_>) -> StoreResult<()> {
+    if w.additions.is_none() && w.deletions.is_none() && w.opened_at.is_none() {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE delivery_merges
+            SET additions = COALESCE($3, additions), deletions = COALESCE($4, deletions),
+                opened_at = COALESCE($5, opened_at)
+          WHERE scope_id = axl_current_scope() AND repo = $1 AND number = $2",
+    )
+    .bind(w.repo)
+    .bind(w.number)
+    .bind(w.additions)
+    .bind(w.deletions)
+    .bind(w.opened_at)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
 }
 
 /// Links again every merge of `repo` in `[from, from + FOLLOWUP_WINDOW]`: what each one

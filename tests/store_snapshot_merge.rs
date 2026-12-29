@@ -70,6 +70,9 @@ async fn write_merge(
                 hunks: None,
                 base_hunks: None,
                 observed_at: Some(T0),
+                additions: None,
+                deletions: None,
+                opened_at: None,
             }),
         )
         .await

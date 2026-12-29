@@ -81,6 +81,9 @@ store_matrix!(
                 hunks: None,
                 base_hunks: None,
                 observed_at: None,
+                additions: None,
+                deletions: None,
+                opened_at: None,
             })
             .await
             .unwrap();
@@ -108,6 +111,9 @@ store_matrix!(
                 hunks: Some(&hunks),
                 base_hunks: None,
                 observed_at: None,
+                additions: None,
+                deletions: None,
+                opened_at: None,
             })
             .await
             .unwrap();
@@ -131,6 +137,9 @@ store_matrix!(
                 hunks: Some(&hunks),
                 base_hunks: None,
                 observed_at: None,
+                additions: None,
+                deletions: None,
+                opened_at: None,
             })
             .await
             .unwrap();
@@ -159,6 +168,9 @@ store_matrix!(
                 hunks: Some(&replacement),
                 base_hunks: None,
                 observed_at: None,
+                additions: None,
+                deletions: None,
+                opened_at: None,
             })
             .await
             .unwrap();
@@ -216,6 +228,9 @@ async fn record(store: &dyn Store, pr: Pr<'_>) {
             hunks: None,
             base_hunks: None,
             observed_at: None,
+            additions: None,
+            deletions: None,
+            opened_at: None,
         })
         .await
         .unwrap();
@@ -777,6 +792,9 @@ store_matrix!(
                         hunks: None,
                         base_hunks: None,
                         observed_at: Some(at),
+                        additions: None,
+                        deletions: None,
+                        opened_at: None,
                     })
                     .await
                     .unwrap();
@@ -1452,6 +1470,9 @@ async fn record_ranges(
             hunks: new.as_deref(),
             base_hunks: base.as_deref(),
             observed_at: None,
+            additions: None,
+            deletions: None,
+            opened_at: None,
         })
         .await
         .unwrap();

@@ -173,6 +173,9 @@ async fn delivery_health_followup_rate() {
                     hunks: None,
                     base_hunks: None,
                     observed_at: None,
+                    additions: None,
+                    deletions: None,
+                    opened_at: None,
                 })
                 .await
                 .unwrap();

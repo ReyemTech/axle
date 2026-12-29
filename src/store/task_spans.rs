@@ -145,6 +145,10 @@ pub mod span_kind {
     pub const PUSH: &str = "push";
     pub const ROUND: &str = "round";
     pub const SUBAGENT: &str = "subagent";
+    /// The task is in `review` (an `agent` interval; WIP by status reads it).
+    pub const REVIEW: &str = "review";
+    /// The task is `delivering` (an `agent` interval; WIP by status reads it).
+    pub const DELIVERING: &str = "delivering";
 }
 
 /// The key of PR `repo`#`number` at `head`: `owner/name#7@<sha>`. A push's `ref`, and the
@@ -229,6 +233,7 @@ pub fn span_follows(kind: TaskEventKind) -> bool {
             | K::RequestApproved
             | K::RequestDeclined
             | K::Delivered
+            | K::PrLinked
     )
 }
 
@@ -240,6 +245,7 @@ pub fn span_follows(kind: TaskEventKind) -> bool {
 /// - `agent`/`blocked`: open while the task is blocked on anything but the owner (the
 ///   owner's blocks are `delivery_waits` episodes, mirrored to the `owner` lane).
 /// - `block` point: each `blocked` event, on the owner's lane when it waits on them.
+/// - `agent`/`review` and `agent`/`delivering`: open while the task is in that status.
 pub fn task_span_steps(
     event: &TaskEvent,
     state: Option<SpanTaskState<'_>>,
@@ -288,6 +294,28 @@ pub fn task_span_steps(
         });
     }
 
+    for (kind, word, label) in [
+        (span_kind::REVIEW, "review", "In review"),
+        (span_kind::DELIVERING, "delivering", "Delivering"),
+    ] {
+        let on = status == Some(word);
+        let now = is_open(SpanLane::Agent, kind);
+        if now && !on {
+            out.push(SpanStep::Close {
+                lane: SpanLane::Agent,
+                kind,
+            });
+        }
+        if on && !now {
+            out.push(SpanStep::Open {
+                lane: SpanLane::Agent,
+                kind,
+                source_ref: event.id.to_string(),
+                label: label.to_string(),
+            });
+        }
+    }
+
     if event.kind == TaskEventKind::Blocked {
         let lane = if waiting == Some("human") {
             SpanLane::Owner
@@ -321,8 +349,10 @@ fn blocked_label(waiting: Option<&str>) -> String {
 /// The `rollup_state.domain` that records the backfill's progress (`Store::backfill_task_spans`):
 /// `cursor` is the `created_at` of the last task read, `NULL` once every task was.
 pub const SPAN_BACKFILL: &str = "task_spans";
-/// The backfill's version: a stored progress of another version starts it over.
-pub const SPAN_BACKFILL_VERSION: i64 = 1;
+/// The backfill's version: a stored progress of another version starts it over, so every
+/// task is read again (its stored spans are kept; only the missing ones are written). 2:
+/// the `review` and `delivering` intervals.
+pub const SPAN_BACKFILL_VERSION: i64 = 2;
 
 /// What one backfill batch did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -579,6 +609,15 @@ fn replayed_state(event: &TaskEvent, prev: Replayed) -> Replayed {
         }
         K::ChildrenComplete => prev,
         K::Review => to("review", None),
+        K::Done if crate::store::completes_into_delivering(event) => to("delivering", None),
+        // A late link `resume_late_links` moved; a plain link's move into `delivering`
+        // depends on the project's stages then, which history does not keep.
+        K::PrLinked
+            if prev.status == "done"
+                && payload("resumed").and_then(|v| v.as_bool()) == Some(true) =>
+        {
+            to("delivering", None)
+        }
         K::Done | K::Delivered => to("done", None),
         K::Cancelled | K::RequestDeclined => to("cancelled", None),
         _ => prev,
@@ -702,9 +741,14 @@ mod tests {
         let approved = ev(TaskEventKind::PlanApproved, None);
         assert!(task_span_steps(&approved, st("claimed", None), &[work()]).is_empty());
         for status in ["review", "open", "done", "cancelled", "delivering"] {
+            let mut want = vec![("close", Agent, "work".to_string())];
+            // Review and delivering are stretches of their own.
+            if matches!(status, "review" | "delivering") {
+                want.push(("open", Agent, status.to_string()));
+            }
             assert_eq!(
                 shape(&task_span_steps(&approved, st(status, None), &[work()])),
-                vec![("close", Agent, "work".into())]
+                want
             );
         }
         assert_eq!(
@@ -783,6 +827,45 @@ mod tests {
     }
 
     #[test]
+    fn replay_rebuilds_delivering() {
+        use SpanLane::*;
+        use TaskEventKind as K;
+        let events = [
+            at(ev(K::Created, None), 0),
+            at(ev(K::Claimed, None), 1),
+            at(
+                ev(K::Done, Some(serde_json::json!({"delivering": "in_pr"}))),
+                5,
+            ),
+            at(ev(K::Delivered, None), 9),
+            // A late link Axle resumed delivers again.
+            at(
+                ev(
+                    K::PrLinked,
+                    Some(serde_json::json!({"url": "u", "resumed": true})),
+                ),
+                12,
+            ),
+        ];
+        let end = ReplayEnd {
+            state: SpanTaskState {
+                status: "delivering",
+                waiting_kind: None,
+            },
+            updated_at: datetime!(2026-12-19 11:00 UTC),
+            plans: false,
+        };
+        assert_eq!(
+            rebuilt(&replay_task_events(&events, Some(end))),
+            [
+                (Agent, "work", 1, Some(5), "Agent working"),
+                (Agent, "delivering", 5, Some(9), "Delivering"),
+                (Agent, "delivering", 12, None, "Delivering"),
+            ]
+        );
+    }
+
+    #[test]
     fn replay_rebuilds_work_and_blocks() {
         use SpanLane::*;
         use TaskEventKind as K;
@@ -820,6 +903,7 @@ mod tests {
                 (Agent, "blocked", 15, Some(20), "Blocked on task"),
                 (Agent, "block", 15, Some(15), "Blocked on task"),
                 (Agent, "work", 20, Some(30), "Agent working"),
+                (Agent, "review", 30, None, "In review"),
             ]
         );
         // Each span keeps the live writer's key: the event that opened it.

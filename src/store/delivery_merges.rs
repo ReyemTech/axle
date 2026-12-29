@@ -93,6 +93,12 @@ pub struct DeliveryMergeWrite<'a> {
     /// stored row's is ignored, as `upsert_pr_snapshot` ignores an older snapshot; `None`
     /// is never ignored and keeps the stored time.
     pub observed_at: Option<OffsetDateTime>,
+    /// The lines the PR's counted files added and deleted (`followups::counted_path`);
+    /// `None`: not read, keep what is stored.
+    pub additions: Option<i64>,
+    pub deletions: Option<i64>,
+    /// When the PR was opened; `None`: not read, keep what is stored.
+    pub opened_at: Option<OffsetDateTime>,
 }
 
 /// One new-side changed line range in a merged file, inclusive and 1-based.
