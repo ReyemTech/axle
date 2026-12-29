@@ -86,6 +86,23 @@ pub fn receipt_marks(key: &PrKey, receipts: &[ReviewReceipt]) -> Vec<EngineMark>
         .collect()
 }
 
+/// The stored receipts of `key`'s PR as marks, while `source` reads them (not `github`):
+/// what the rule pass adds to the marks of the other PRs it reads (the task's stack,
+/// auto-merge's candidates), as [`record`] does for the PR being decided.
+pub async fn stored_receipt_marks(
+    store: &dyn Store,
+    key: &PrKey,
+    source: Source,
+) -> crate::store::StoreResult<Vec<EngineMark>> {
+    if source == Source::Github {
+        return Ok(Vec::new());
+    }
+    let receipts = store
+        .list_review_receipts(&key.repo_path, key.number, None)
+        .await?;
+    Ok(receipt_marks(key, &receipts))
+}
+
 /// The receipt marks of `head`.
 pub fn receipts_on<'a>(
     marks: &'a [EngineMark],

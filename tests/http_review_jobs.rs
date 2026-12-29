@@ -28,6 +28,7 @@ const HEAD: &str = "aaaaaaaa1";
 
 struct App {
     state: AppState,
+    clock: Arc<TestClock>,
     store: Arc<dyn Store>,
     _db: common::TempDb,
 }
@@ -41,9 +42,10 @@ async fn app() -> App {
         _ => None,
     })
     .unwrap();
-    let state = AppState::new(store.clone(), clock, config);
+    let state = AppState::new(store.clone(), clock.clone(), config);
     App {
         state,
+        clock,
         store,
         _db: db,
     }
@@ -265,6 +267,39 @@ async fn a_receipt_for_a_head_that_moved_is_refused_and_cancels_the_job() {
     );
     let job = app.store.review_job(id).await.unwrap().unwrap();
     assert_eq!(job.state, ReviewJobState::Cancelled);
+}
+
+#[tokio::test]
+async fn a_lapsed_lease_cannot_renew_or_post() {
+    let app = app().await;
+    let (_, id) = app.queued().await;
+    let (_, worker) = app.state.auth.create("reviewer").await.unwrap();
+    let (_, body) = app.post(&worker, "/v1/review-jobs/claim", json!({})).await;
+    let lease = body["job"]["lease_token"].clone();
+    app.clock.advance(time::Duration::minutes(11));
+    let (status, _) = app
+        .post(
+            &worker,
+            &format!("/v1/review-jobs/{id}/renew"),
+            json!({ "lease_token": lease }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = app
+        .post(
+            &worker,
+            &format!("/v1/review-jobs/{id}/receipt"),
+            receipt(&lease, json!([])),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(
+        app.store
+            .list_review_receipts(REPO, 7, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]

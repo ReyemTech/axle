@@ -248,7 +248,12 @@ impl ReviewJobService {
             .review_job(id)
             .await?
             .ok_or(ReviewJobError::NotFound)?;
-        if job.lease_holder != Some(token) || job.lease_token != Some(lease_token) {
+        // A lapsed lease is lost even before another worker takes the job over.
+        if job.lease_holder != Some(token)
+            || job.lease_token != Some(lease_token)
+            || job.state != crate::store::ReviewJobState::Leased
+            || job.lease_until.is_none_or(|u| u <= self.clock.now())
+        {
             return Err(ReviewJobError::NotHolder);
         }
         Ok(job)

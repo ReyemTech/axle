@@ -38,8 +38,9 @@ rebuilt.
   - `review.local_reviewer` picks the job's reviewer; `auto` asks for Codex (the server does
     not know which vendor will run the worker).
 - **Receipts count in the gate** through marks, not a new context field: the rule pass adds
-  each stored receipt as a virtual `local_review:<kind>` mark at its head (receipts stay
-  the source of truth; nothing is copied). Then:
+  each stored receipt as a virtual `local_review:<kind>` mark at its head, for every PR it
+  reads: the decided PR, each member of its task's stack and each auto-merge candidate
+  (receipts stay the source of truth; nothing is copied). Then:
   - `auto_merge::clean_review` takes a clean local receipt on the head as the clean review;
   - `auto_complete::unclean` takes it as a review on the head;
   - `request_answered` takes any receipt on the head posted at or after a request as its
