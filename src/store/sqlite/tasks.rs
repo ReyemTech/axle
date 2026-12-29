@@ -1837,7 +1837,7 @@ impl SqliteStore {
                         "SELECT EXISTS (SELECT 1 FROM sessions s JOIN agents a
                             ON a.scope_id=s.scope_id AND a.id=s.agent_id
                             JOIN tasks t ON t.scope_id=s.scope_id AND t.id=?3
-                           WHERE s.scope_id=?1 AND s.id=?2 AND a.merged_into_id IS NULL
+                           WHERE s.scope_id=?1 AND s.id=?2 AND a.merged_into IS NULL
                              AND s.last_heartbeat_at>=?4 AND s.turn_state='idle'
                              AND s.turn_state_at<=?5 AND s.wake_channel<>'none'
                              AND (s.wake_until IS NULL OR s.wake_until<=?6)
@@ -1864,7 +1864,7 @@ impl SqliteStore {
                     sqlx::query(
                         "INSERT INTO pending_wakes
                            (scope_id,session_id,task_id,trigger,from_agent_id,at,effect_id)
-                         VALUES (?1,?2,?3,'start_now',NULL,?4,?5)
+                         VALUES (?1,?2,?3,'new_task',NULL,?4,?5)
                          ON CONFLICT DO UPDATE SET
                            trigger=excluded.trigger,from_agent_id=NULL,at=excluded.at",
                     )

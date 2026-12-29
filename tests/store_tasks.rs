@@ -398,29 +398,29 @@ store_matrix!(
                     .unwrap()
             );
         }
+        let request_one = request();
+        let request_two = request();
+        let assignment_one = BacklogDispatchAssignment::Session {
+            session: one.session.id,
+            at: env.clock.now(),
+            live_since: env.clock.now() - Duration::minutes(15),
+            idle_before: env.clock.now() - Duration::seconds(10),
+            token: token_a,
+            request_id: request_a,
+        };
+        let assignment_two = BacklogDispatchAssignment::Session {
+            session: two.session.id,
+            at: env.clock.now(),
+            live_since: env.clock.now() - Duration::minutes(15),
+            idle_before: env.clock.now() - Duration::seconds(10),
+            token: token_b,
+            request_id: request_b,
+        };
         let (a, b) = tokio::join!(
-            env.store.start_backlog_and_assign(
-                &request(),
-                &BacklogDispatchAssignment::Session {
-                    session: one.session.id,
-                    at: env.clock.now(),
-                    live_since: env.clock.now() - Duration::minutes(15),
-                    idle_before: env.clock.now() - Duration::seconds(10),
-                    token: token_a,
-                    request_id: request_a,
-                },
-            ),
-            env.store.start_backlog_and_assign(
-                &request(),
-                &BacklogDispatchAssignment::Session {
-                    session: two.session.id,
-                    at: env.clock.now(),
-                    live_since: env.clock.now() - Duration::minutes(15),
-                    idle_before: env.clock.now() - Duration::seconds(10),
-                    token: token_b,
-                    request_id: request_b,
-                },
-            ),
+            env.store
+                .start_backlog_and_assign(&request_one, &assignment_one),
+            env.store
+                .start_backlog_and_assign(&request_two, &assignment_two),
         );
         assert_ne!(a.is_ok(), b.is_ok());
         assert_eq!(

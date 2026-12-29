@@ -3,8 +3,6 @@ use std::sync::Arc;
 use axle::domain::{TaskId, TokenId};
 use axle::store::{OperatorTaskDispatch, Store};
 
-use crate::common;
-
 store_matrix!(
     operator_dispatch_request_is_scoped_and_race_safe,
     |store: Arc<dyn Store>| async move {

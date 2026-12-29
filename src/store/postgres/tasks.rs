@@ -1706,7 +1706,7 @@ impl PostgresStore {
                     let eligible: bool = sqlx::query_scalar(
                         "SELECT EXISTS (SELECT 1 FROM sessions s JOIN agents a ON a.id=s.agent_id
                             JOIN tasks t ON t.id=$2
-                           WHERE s.id=$1 AND a.merged_into_id IS NULL
+                           WHERE s.id=$1 AND a.merged_into IS NULL
                              AND s.last_heartbeat_at >= $3 AND s.turn_state = 'idle'
                              AND s.turn_state_at <= $4 AND s.wake_channel <> 'none'
                              AND (s.wake_until IS NULL OR s.wake_until <= $5)
@@ -1732,7 +1732,7 @@ impl PostgresStore {
                     sqlx::query(
                         "INSERT INTO pending_wakes
                            (session_id,task_id,trigger,from_agent_id,at,effect_id)
-                         VALUES ($1,$2,'start_now',NULL,$3,$4)
+                         VALUES ($1,$2,'new_task',NULL,$3,$4)
                          ON CONFLICT DO UPDATE SET
                            trigger=excluded.trigger,from_agent_id=NULL,at=excluded.at",
                     )

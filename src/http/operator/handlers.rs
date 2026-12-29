@@ -675,13 +675,6 @@ pub(super) async fn dispatch_task(
                     )
                     .await
                 {
-                    if let TaskError::Store(StoreError::Conflict(reason)) = &error {
-                        return Err(conflict(if reason.contains("target") {
-                            "target_ineligible"
-                        } else {
-                            "task_not_dispatchable"
-                        }));
-                    }
                     let completed = retrying_pending
                         && state
                             .store
@@ -691,6 +684,13 @@ pub(super) async fn dispatch_task(
                             .is_some_and(|previous| previous.completed);
                     if completed {
                         return Ok(Json(dispatch_accepted(request_id, b.target)));
+                    }
+                    if let TaskError::Store(StoreError::Conflict(reason)) = &error {
+                        return Err(conflict(if reason.contains("target") {
+                            "target_ineligible"
+                        } else {
+                            "task_not_dispatchable"
+                        }));
                     }
                     return Err(task_err(error));
                 }

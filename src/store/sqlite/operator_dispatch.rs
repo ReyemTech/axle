@@ -10,11 +10,13 @@ impl SqliteStore {
         &self,
         request: &OperatorTaskDispatch,
     ) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let result = sqlx::query(
-            "INSERT INTO operator_task_dispatches (token_id, request_id, task_id, payload, created_at)\n\
-             VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (token_id, request_id) DO NOTHING",
+            "INSERT INTO operator_task_dispatches (scope_id, token_id, request_id, task_id, payload, created_at)\n\
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (scope_id, token_id, request_id) DO NOTHING",
         )
+        .bind(in_scope)
         .bind(request.token.to_string())
         .bind(request.request_id.to_string())
         .bind(request.task.to_string())
@@ -31,11 +33,13 @@ impl SqliteStore {
         token: crate::domain::TokenId,
         request_id: uuid::Uuid,
     ) -> StoreResult<Option<OperatorTaskDispatch>> {
+        let in_scope = self.db.scope();
         let mut conn = self.db.read().await?;
         let row = sqlx::query(
             "SELECT token_id, request_id, task_id, payload, completed, created_at\n\
-             FROM operator_task_dispatches WHERE token_id = ?1 AND request_id = ?2",
+             FROM operator_task_dispatches WHERE scope_id = ?1 AND token_id = ?2 AND request_id = ?3",
         )
+        .bind(in_scope)
         .bind(token.to_string())
         .bind(request_id.to_string())
         .fetch_optional(&mut *conn)
@@ -58,11 +62,13 @@ impl SqliteStore {
         token: crate::domain::TokenId,
         request_id: uuid::Uuid,
     ) -> StoreResult<()> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         sqlx::query(
             "UPDATE operator_task_dispatches SET completed = 1\n\
-             WHERE token_id = ?1 AND request_id = ?2",
+             WHERE scope_id = ?1 AND token_id = ?2 AND request_id = ?3",
         )
+        .bind(in_scope)
         .bind(token.to_string())
         .bind(request_id.to_string())
         .execute(&mut *tx)

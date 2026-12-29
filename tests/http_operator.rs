@@ -586,7 +586,26 @@ async fn operator_task_dispatch() {
         .pending_wakes(Some(agent.session.id))
         .await
         .unwrap();
-    assert!(pending.iter().any(|wake| wake.task == Some(task.id)));
+    let queued = pending
+        .iter()
+        .find(|wake| wake.task == Some(task.id))
+        .expect("the selected agent has a durable task wake");
+    assert_eq!(queued.trigger, axle::domain::WakeTrigger::NewTask);
+    assert_eq!(
+        app.state.wake.fire_pending(agent.session.id).await.unwrap(),
+        Some(agent.session.id),
+        "the explicit dispatch wake must be deliverable while the task is unowned"
+    );
+    assert!(
+        app.state
+            .store
+            .pending_wakes(Some(agent.session.id))
+            .await
+            .unwrap()
+            .iter()
+            .all(|wake| wake.task != Some(task.id)),
+        "a delivered dispatch wake is removed from the pending queue"
+    );
     assert_eq!(
         app.state
             .store
