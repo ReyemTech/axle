@@ -1,0 +1,24 @@
+[[spec]]
+name = "account-add-links-and-logs-in"
+run = "cargo test --test cli cli_accounts::account_add_creates_dir_links_config_and_logs_in_inside_it"
+expect = "fail"
+
+[[spec]]
+name = "claude-launch-sets-config-dir"
+run = "cargo test --test cli cli_accounts::claude_launch_sets_config_dir_for_account_and_strips_flag"
+expect = "fail"
+
+[[spec]]
+name = "named-account-own-ref"
+run = "cargo test --test client statusline::named_account_reading_uses_its_own_account_ref"
+expect = "fail"
+
+[[spec]]
+name = "auto-switch-off-by-default-fresh-only"
+run = "cargo test --test cli cli_accounts::auto_switch_is_off_by_default_and_only_picks_at_a_fresh_launch"
+expect = "fail"
+
+[[spec]]
+name = "two-named-accounts-stay-apart"
+run = "cargo test --test store store_limits::two_named_accounts_on_one_host_stay_apart::sqlite"
+expect = "fail"
