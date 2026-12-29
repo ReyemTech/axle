@@ -353,7 +353,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 88] = [
+pub static KEYS: [KeySpec; 89] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -5889,8 +5889,7 @@ mod tests {
         let gated = KEYS.iter().filter(|s| s.gated).count();
         let never = KEYS.iter().filter(|s| !s.from_file).count();
         let plain = KEYS.iter().filter(|s| s.from_file && !s.gated).count();
-        assert_eq!((gated, never, plain), (40, 8, 40));
-        assert_eq!((gated, never, plain), (40, 8, 40));
+        assert_eq!((gated, never, plain), (40, 8, 41));
         assert!(KEYS.iter().all(|s| s.from_file || !s.gated));
         for key in [
             "delivery.auto_merge_paused",
