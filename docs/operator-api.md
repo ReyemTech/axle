@@ -22,7 +22,7 @@ Each route takes a least role. A token below it gets 403 `{"error":"insufficient
 | Role | May |
 |---|---|
 | `teammate` | Read: who it is, projects, tasks, a task with its plan, history and thread, Needs you, your inbox, settings, autonomy, usage, stats, whether wake-ups are paused. |
-| `device` | Everything a teammate may, plus read direct agent chats and act as you: create tasks, post, approve plans and ask for changes, approve, decline and answer work requests, start, plan, park, reprioritise, cancel and ack tasks, send and archive mail, snooze and restore Needs you cards, pause wake-ups, write and reset settings, turn a project's autonomy off or wake its waiting tasks. |
+| `device` | Everything a teammate may, plus read direct agent chats and act as you: create tasks, post, approve plans and ask for changes, approve, decline and answer work requests, start, plan, park, reprioritise, cancel and ack tasks, dispatch tasks to an explicitly selected eligible agent or fleet destination, send and archive mail, snooze and restore Needs you cards, pause wake-ups, write and reset settings, turn a project's autonomy off or wake its waiting tasks. |
 | `owner` | Everything a device may, and list and revoke paired devices, rename and hide projects. |
 
 What a stolen device token can and cannot do is in
@@ -45,7 +45,7 @@ Every error is `{"error": "<text>"}`.
 | 401 | No live operator token. |
 | 403 | `insufficient_role`, or `wrong_token_kind` (not an operator token). |
 | 404 | `unknown task`, `unknown project`, `unknown device`, … |
-| 409 | The state does not allow it, or what you read changed: `plan_changed` (a newer plan was submitted), `request_changed` (the request moved past the version you read), `card_changed` (the Needs you card is not the situation you saw). Nothing was done. |
+| 409 | The state does not allow it, or what you read changed: `plan_changed` (a newer plan was submitted), `request_changed` (the request moved past the version you read), `card_changed` (the Needs you card is not the situation you saw), `task_not_dispatchable`, `target_ineligible`, or `request_id_reused` (a dispatch request id was reused with a changed task or target). A reused id does not perform a second action. |
 | 422 | A value the action cannot use (an empty title, an unknown priority, a setting value the key refuses). |
 
 Stale guards are not optional: a plan decision names the plan you read (`plan`), a request
@@ -62,6 +62,7 @@ RFC 3339.
 | `GET /v1/operator/projects` | `teammate` | | `Projects` |
 | `GET /v1/operator/tasks` | `teammate` | query `project`, `status`, `priority`, `title`, `after`, `limit` | `Tasks`, with `next` for the next page |
 | `GET /v1/operator/tasks/{id}` | `teammate` | | `TaskDetail`: the task, its latest plan, its last 100 events, its thread |
+| `GET /v1/operator/tasks/{id}/dispatch-targets` | `device` | | `DispatchTargets`: eligible live agent sessions and online fleet nodes for this task |
 | `GET /v1/operator/needs` | `teammate` | | `Needs`: the cards Needs you shows now |
 | `GET /v1/operator/inbox` | `teammate` | query `project`, `limit` | `Inbox`: your unarchived mail |
 | `GET /v1/operator/settings` | `teammate` | query `project` (a key) | As [`GET /v1/settings`](http-api.md#get-v1settings) |
@@ -80,6 +81,7 @@ RFC 3339.
 | `POST /v1/operator/tasks/{id}/request/decline` | `device` | `RequestDecision` (`version`, `note`) | `TaskView` |
 | `POST /v1/operator/tasks/{id}/request/reply` | `device` | `RequestReply` (`version`, `body`); wakes the requester | `MessageView` |
 | `POST /v1/operator/tasks/{id}/start` | `device` | none | `TaskView` |
+| `POST /v1/operator/tasks/{id}/dispatch` | `device` | `DispatchRequest` (`request_id`, `target`) | `DispatchAccepted` |
 | `POST /v1/operator/tasks/{id}/plan-this` | `device` | none | `TaskView` |
 | `POST /v1/operator/tasks/{id}/backlog` | `device` | none | `TaskView` |
 | `POST /v1/operator/tasks/{id}/priority` | `device` | `SetPriority` | `TaskView` |
@@ -100,6 +102,38 @@ RFC 3339.
 | `POST /v1/operator/projects/{id}/hidden` | `owner` | `Hidden` (`hidden`) | `ProjectView` |
 
 A route without a body takes none (an empty body, or `{}`).
+
+## Dispatch a task to a selected target
+
+`GET /v1/operator/tasks/{id}/dispatch-targets` shows only destinations that are eligible
+for this task in the authenticated scope. Agent entries identify the agent; the server picks
+one of its listed live sessions when dispatching. Fleet entries identify a harness and node.
+The list is a snapshot: the server checks the target again when the request arrives.
+
+`POST /v1/operator/tasks/{id}/dispatch` accepts an open or backlog task and a target, for
+example:
+
+```json
+{
+  "request_id": "019b0000-0000-7000-8000-000000000001",
+  "target": { "type": "agent", "agent": "<agent-uuid>" }
+}
+```
+
+The target is exactly one of `{ "type": "agent", "agent": "<agent-uuid>" }` or
+`{ "type": "fleet", "harness": "codex", "node": "runner-1" }`. `node` may be omitted
+for a harness-wide fleet queue; when supplied, the run is pinned to that node. A backlog task
+is started as part of accepting the dispatch. The normal plan and task eligibility gates
+still apply. Claimed, blocked, planning, done, cancelled and other non-open states return
+409. An ineligible, unavailable or stale destination returns 409 `target_ineligible`; Axle
+never substitutes another agent or node.
+
+`request_id` is a client-generated UUID. Keep it and the entire payload unchanged when
+retrying. The same operator token, task, request id and target returns the same
+`DispatchAccepted` acknowledgment. Reusing the id with a different task or target returns
+409 `request_id_reused`. The acknowledgment means Axle accepted a wake or queued a fleet
+run; it does not promise that the target will execute the task. A selected agent may defer a
+wake when its session becomes busy or unavailable after the target check.
 
 ## Direct chats
 

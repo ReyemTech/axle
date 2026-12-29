@@ -124,6 +124,58 @@ pub struct SetPriority {
     pub priority: String,
 }
 
+/// The explicit destination selected for an operator task dispatch.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DispatchTarget {
+    Agent {
+        agent: String,
+    },
+    Fleet {
+        harness: String,
+        node: Option<String>,
+    },
+}
+
+/// `POST /v1/operator/tasks/{id}/dispatch`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DispatchRequest {
+    /// UUID generated once by the client and retained across retries.
+    pub request_id: String,
+    pub target: DispatchTarget,
+}
+
+/// A currently eligible live agent destination for a task.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DispatchAgentTarget {
+    pub agent: String,
+    pub host: String,
+    pub harness: String,
+}
+
+/// A currently available fleet destination for a task.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DispatchFleetTarget {
+    pub harness: String,
+    pub node: String,
+}
+
+/// `GET /v1/operator/tasks/{id}/dispatch-targets`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DispatchTargets {
+    pub agents: Vec<DispatchAgentTarget>,
+    pub fleet: Vec<DispatchFleetTarget>,
+}
+
+/// Stable acknowledgment returned for the initial request and every identical retry.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct DispatchAccepted {
+    pub request_id: String,
+    pub target: DispatchTarget,
+    /// `wake_queued` or `fleet_queued`; neither promises that the target will execute it.
+    pub outcome: String,
+}
+
 /// `POST /v1/operator/messages`: a message as you.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SendMessage {
