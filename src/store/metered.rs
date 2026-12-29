@@ -1195,6 +1195,42 @@ impl Store for MeteredStore {
         out
     }
 
+    async fn insert_operator_task_dispatch(
+        &self,
+        request: &super::OperatorTaskDispatch,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "insert_operator_task_dispatch",
+            self.inner.insert_operator_task_dispatch(request),
+        )
+        .await
+    }
+
+    async fn operator_task_dispatch(
+        &self,
+        token: TokenId,
+        request_id: uuid::Uuid,
+    ) -> StoreResult<Option<super::OperatorTaskDispatch>> {
+        self.timed(
+            "operator_task_dispatch",
+            self.inner.operator_task_dispatch(token, request_id),
+        )
+        .await
+    }
+
+    async fn complete_operator_task_dispatch(
+        &self,
+        token: TokenId,
+        request_id: uuid::Uuid,
+    ) -> StoreResult<()> {
+        self.timed(
+            "complete_operator_task_dispatch",
+            self.inner
+                .complete_operator_task_dispatch(token, request_id),
+        )
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn insert_task(
         &self,
@@ -1974,6 +2010,18 @@ impl Store for MeteredStore {
     async fn start_backlog(&self, req: &StartRequest) -> StoreResult<Vec<Task>> {
         self.timed("start_backlog", self.inner.start_backlog(req))
             .await
+    }
+
+    async fn start_backlog_and_assign(
+        &self,
+        req: &StartRequest,
+        assignment: &super::BacklogDispatchAssignment,
+    ) -> StoreResult<Vec<Task>> {
+        self.timed(
+            "start_backlog_and_assign",
+            self.inner.start_backlog_and_assign(req, assignment),
+        )
+        .await
     }
     async fn transition_task(&self, req: &TransitionRequest) -> StoreResult<Option<Transitioned>> {
         self.timed("transition_task", self.inner.transition_task(req))
@@ -3161,6 +3209,19 @@ impl Store for MeteredStore {
     ) -> StoreResult<Result<crate::store::FleetRun, crate::store::QueueRefusal>> {
         self.timed("fleet_queue_run", self.inner.fleet_queue_run(run))
             .await
+    }
+
+    async fn fleet_queue_operator_run(
+        &self,
+        run: &crate::store::NewRun,
+        token: crate::domain::TokenId,
+        request_id: uuid::Uuid,
+    ) -> StoreResult<Result<crate::store::FleetRun, crate::store::QueueRefusal>> {
+        self.timed(
+            "fleet_queue_operator_run",
+            self.inner.fleet_queue_operator_run(run, token, request_id),
+        )
+        .await
     }
 
     async fn fleet_claim(

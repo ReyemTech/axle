@@ -13,7 +13,7 @@ use axum::{Extension, Json};
 use super::Operator;
 use super::views::*;
 use crate::domain::{
-    AgentId, Importance, MessageId, Priority, Project, ProjectId, TaskId, TaskStatus,
+    AgentId, Importance, MessageId, Priority, Project, ProjectId, SessionId, TaskId, TaskStatus,
 };
 use crate::http::scope::RequestScope;
 use crate::http::{ApiError, AppState};
@@ -535,6 +535,390 @@ pub(super) async fn start(
     let id: TaskId = parse(&id, "task")?;
     state.tasks.start(id).await.map_err(task_err)?;
     task_view(&state, id).await
+}
+
+pub(super) async fn dispatch_targets(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+) -> ApiResult<DispatchTargets> {
+    let id: TaskId = parse(&raw_id, "task")?;
+    let task = state
+        .store
+        .get_task(id)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| not_found("task"))?;
+    dispatch_targets_for(&state, &task)
+        .await
+        .map(|targets| Json(targets.response))
+}
+
+pub(super) async fn dispatch_task(
+    State(state): State<AppState>,
+    Extension(op): Extension<Operator>,
+    Path(raw_id): Path<String>,
+    b: Result<Json<DispatchRequest>, JsonRejection>,
+) -> ApiResult<DispatchAccepted> {
+    let id: TaskId = parse(&raw_id, "task")?;
+    let b = body(b)?;
+    let request_id = b
+        .request_id
+        .parse::<uuid::Uuid>()
+        .map_err(|_| invalid("request_id must be a UUID"))?;
+    let payload = serde_json::to_string(&b.target).map_err(ApiError::internal)?;
+    let target = b.target.clone();
+    match dispatch_task_once(&state, &op, id, b, request_id, &payload).await {
+        // An overlapping identical request may have finished the dispatch while this one
+        // ran into the state it left behind: its completed ledger row is the acknowledgment.
+        Err(error) if error.status == StatusCode::CONFLICT => {
+            let completed = state
+                .store
+                .operator_task_dispatch(op.token, request_id)
+                .await
+                .map_err(ApiError::internal)?
+                .is_some_and(|p| p.completed && p.task == id && p.payload == payload);
+            if completed {
+                Ok(Json(dispatch_accepted(request_id, target)))
+            } else {
+                Err(error)
+            }
+        }
+        result => result,
+    }
+}
+
+async fn dispatch_task_once(
+    state: &AppState,
+    op: &Operator,
+    id: TaskId,
+    b: DispatchRequest,
+    request_id: uuid::Uuid,
+    payload: &str,
+) -> ApiResult<DispatchAccepted> {
+    let mut retrying_pending = false;
+    if let Some(previous) = state
+        .store
+        .operator_task_dispatch(op.token, request_id)
+        .await
+        .map_err(ApiError::internal)?
+    {
+        if previous.task != id || previous.payload != payload {
+            return Err(conflict("request_id_reused"));
+        }
+        if previous.completed {
+            return Ok(Json(dispatch_accepted(request_id, b.target)));
+        }
+        retrying_pending = true;
+    }
+
+    let task = state
+        .store
+        .get_task(id)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| not_found("task"))?;
+    if !matches!(task.status, TaskStatus::Open | TaskStatus::Backlog) {
+        let retry_was_claimed_by_target = match &b.target {
+            DispatchTarget::Agent { agent } if retrying_pending => {
+                let agent: AgentId = parse(agent, "agent")?;
+                task.owner_agent_id == Some(agent)
+            }
+            _ => false,
+        };
+        if retry_was_claimed_by_target {
+            return Ok(Json(dispatch_accepted(request_id, b.target)));
+        }
+        return Err(conflict("task_not_dispatchable"));
+    }
+    let targets = dispatch_targets_for(state, &task).await?;
+    let selected_session = match &b.target {
+        DispatchTarget::Agent { agent } => {
+            let agent: AgentId = parse(agent, "agent")?;
+            targets
+                .agent_sessions
+                .iter()
+                .find(|(candidate, _)| *candidate == agent)
+                .map(|(_, session)| *session)
+                .map(Some)
+                .ok_or_else(|| conflict("target_ineligible"))?
+        }
+        DispatchTarget::Fleet { harness, node } => {
+            let found = targets.response.fleet.iter().any(|candidate| {
+                candidate.harness == *harness && node.as_ref().is_none_or(|n| candidate.node == *n)
+            });
+            if !found {
+                return Err(conflict("target_ineligible"));
+            }
+            None
+        }
+    };
+
+    let request = crate::store::OperatorTaskDispatch {
+        token: op.token,
+        request_id,
+        task: id,
+        payload: payload.to_string(),
+        completed: false,
+        created_at: state.clock.now(),
+    };
+    if !state
+        .store
+        .insert_operator_task_dispatch(&request)
+        .await
+        .map_err(ApiError::internal)?
+    {
+        let previous = state
+            .store
+            .operator_task_dispatch(op.token, request_id)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(|| ApiError::internal("dispatch idempotency row disappeared"))?;
+        if previous.task != id || previous.payload != payload {
+            return Err(conflict("request_id_reused"));
+        }
+        if previous.completed {
+            return Ok(Json(dispatch_accepted(request_id, b.target)));
+        }
+    }
+
+    if task.status == TaskStatus::Backlog {
+        let outcome = match &b.target {
+            DispatchTarget::Agent { .. } => {
+                let selected_session =
+                    selected_session.ok_or_else(|| conflict("target_ineligible"))?;
+                let now = state.clock.now();
+                if let Err(error) = state
+                    .tasks
+                    .start_and_assign(
+                        id,
+                        &crate::store::BacklogDispatchAssignment::Session {
+                            session: selected_session,
+                            at: now,
+                            live_since: now - state.config.presence_stale,
+                            idle_before: now - crate::service::wake::IDLE_SETTLE,
+                            token: op.token,
+                            request_id,
+                        },
+                    )
+                    .await
+                {
+                    if let TaskError::Store(StoreError::Conflict(reason)) = &error {
+                        return Err(conflict(if reason.contains("target") {
+                            "target_ineligible"
+                        } else {
+                            "task_not_dispatchable"
+                        }));
+                    }
+                    return Err(task_err(error));
+                }
+                "wake_queued"
+            }
+            DispatchTarget::Fleet { harness, node } => {
+                let placement = crate::service::fleet::Placement {
+                    node: node.clone(),
+                    labels: Vec::new(),
+                    exact: true,
+                };
+                let result = crate::http::fleet::service(state)
+                    .start_backlog_and_request_run(
+                        id,
+                        harness,
+                        placement,
+                        &op.token.to_string(),
+                        op.token,
+                        request_id,
+                    )
+                    .await;
+                if let Err(error) = result {
+                    return Err(ApiError::new(StatusCode::CONFLICT, error.to_string()));
+                }
+                "fleet_queued"
+            }
+        };
+        return Ok(Json(DispatchAccepted {
+            request_id: request_id.to_string(),
+            target: b.target,
+            outcome: outcome.into(),
+        }));
+    }
+    let task = state
+        .store
+        .get_task(id)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| not_found("task"))?;
+    let outcome = match &b.target {
+        DispatchTarget::Agent { .. } => {
+            let selected_session = selected_session.ok_or_else(|| conflict("target_ineligible"))?;
+            let intent = crate::service::wake::decide::WakeIntent {
+                target: crate::service::wake::decide::Target::Session(selected_session),
+                task: Some(id),
+                trigger: crate::domain::WakeTrigger::StartNow,
+                priority: Some(task.priority),
+                origin: crate::service::wake::decide::Origin::Human,
+                expires_at: None,
+                stable_id: Some(request_id.to_string()),
+                text: None,
+                idle_before: None,
+            };
+            let outcome = state
+                .wake
+                .submit_intent(
+                    intent,
+                    Some(&task),
+                    None,
+                    None,
+                    &crate::service::wake::RouteOpts::default(),
+                )
+                .await
+                .map_err(ApiError::internal)?;
+            if matches!(outcome, crate::service::wake::SubmitOutcome::Dropped(_)) {
+                return Err(conflict("target_ineligible"));
+            }
+            "wake_queued"
+        }
+        DispatchTarget::Fleet { harness, node } => {
+            let placement = crate::service::fleet::Placement {
+                node: node.clone(),
+                labels: Vec::new(),
+                exact: true,
+            };
+            let result = crate::http::fleet::service(state)
+                .request_operator_run_placed(
+                    id,
+                    harness,
+                    placement,
+                    &op.token.to_string(),
+                    op.token,
+                    request_id,
+                )
+                .await;
+            if let Err(e) = result {
+                return Err(match e {
+                    e @ (crate::service::fleet::FleetError::Store(_)
+                    | crate::service::fleet::FleetError::Auth(_)) => ApiError::internal(e),
+                    crate::service::fleet::FleetError::NoTask => not_found("task"),
+                    other => ApiError::new(StatusCode::CONFLICT, other.to_string()),
+                });
+            }
+            "fleet_queued"
+        }
+    };
+    if matches!(&b.target, DispatchTarget::Agent { .. }) {
+        state
+            .store
+            .complete_operator_task_dispatch(op.token, request_id)
+            .await
+            .map_err(ApiError::internal)?;
+    }
+    Ok(Json(DispatchAccepted {
+        request_id: request_id.to_string(),
+        target: b.target,
+        outcome: outcome.into(),
+    }))
+}
+
+fn dispatch_accepted(request_id: uuid::Uuid, target: DispatchTarget) -> DispatchAccepted {
+    let outcome = match target {
+        DispatchTarget::Agent { .. } => "wake_queued",
+        DispatchTarget::Fleet { .. } => "fleet_queued",
+    };
+    DispatchAccepted {
+        request_id: request_id.to_string(),
+        target,
+        outcome: outcome.into(),
+    }
+}
+
+async fn dispatch_targets_for(
+    state: &AppState,
+    task: &crate::domain::Task,
+) -> Result<DispatchTargetSet, ApiError> {
+    let id = task.id;
+    let projects = state
+        .store
+        .task_projects(id)
+        .await
+        .map_err(ApiError::internal)?;
+    let now = state.clock.now();
+    let candidates = state
+        .store
+        .wake_candidates(
+            now - state.config.presence_stale,
+            now - crate::service::wake::IDLE_SETTLE,
+            now,
+        )
+        .await
+        .map_err(ApiError::internal)?;
+    let mut agents = Vec::new();
+    let mut agent_sessions = Vec::new();
+    let mut seen_agents = std::collections::HashSet::new();
+    for (agent, session) in candidates {
+        if crate::store::eligible(
+            task,
+            &projects,
+            &crate::store::Claimant {
+                agent: agent.id,
+                session: session.id,
+                token: session.token_id,
+                project: agent.project_id,
+                harness: agent.harness.clone(),
+                host: agent.host.clone(),
+            },
+        ) && seen_agents.insert(agent.id)
+        {
+            agents.push(DispatchAgentTarget {
+                agent: agent.id.to_string(),
+                host: agent.host,
+                harness: agent.harness,
+            });
+            agent_sessions.push((agent.id, session.id));
+        }
+    }
+    let mut fleet = Vec::new();
+    if state
+        .store
+        .get_project(task.project_id)
+        .await
+        .map_err(ApiError::internal)?
+        .is_some_and(|project| project.key.starts_with("github.com/"))
+    {
+        for node in state
+            .store
+            .fleet_nodes()
+            .await
+            .map_err(ApiError::internal)?
+        {
+            if node.status == crate::store::NodeStatus::Active
+                && node.online(now)
+                && task.eligibility.host.is_none()
+            {
+                for offer in &node.harnesses {
+                    if offer.signed_in()
+                        && task
+                            .eligibility
+                            .harness
+                            .as_deref()
+                            .is_none_or(|harness| harness == offer.name)
+                    {
+                        fleet.push(DispatchFleetTarget {
+                            harness: offer.name.clone(),
+                            node: node.name.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(DispatchTargetSet {
+        response: DispatchTargets { agents, fleet },
+        agent_sessions,
+    })
+}
+
+struct DispatchTargetSet {
+    response: DispatchTargets,
+    agent_sessions: Vec<(AgentId, SessionId)>,
 }
 
 pub(super) async fn plan_this(

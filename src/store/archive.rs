@@ -638,6 +638,12 @@ pub const TABLES: &[TableSpec] = &[
         ),
     },
     TableSpec {
+        name: "operator_task_dispatches",
+        decision: Decision::Skipped(
+            "operator request idempotency is local to the server the client called",
+        ),
+    },
+    TableSpec {
         name: "limit_continuations",
         decision: Decision::Skipped(
             "pending same-session continuations belong to the source server's live session",

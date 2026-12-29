@@ -1701,6 +1701,22 @@ impl SqliteStore {
     }
 
     pub(super) async fn start_backlog(&self, req: &StartRequest) -> StoreResult<Vec<Task>> {
+        self.start_backlog_inner(req, None).await
+    }
+
+    pub(super) async fn start_backlog_and_assign(
+        &self,
+        req: &StartRequest,
+        assignment: &crate::store::BacklogDispatchAssignment,
+    ) -> StoreResult<Vec<Task>> {
+        self.start_backlog_inner(req, Some(assignment)).await
+    }
+
+    async fn start_backlog_inner(
+        &self,
+        req: &StartRequest,
+        assignment: Option<&crate::store::BacklogDispatchAssignment>,
+    ) -> StoreResult<Vec<Task>> {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         // Not under a task being planned only: its approval returns it to the backlog, which
@@ -1721,6 +1737,11 @@ impl SqliteStore {
         .fetch_one(&mut *tx)
         .await?;
         if planned {
+            if assignment.is_some() {
+                return Err(StoreError::Conflict(
+                    "backlog task is not dispatchable".into(),
+                ));
+            }
             return Ok(Vec::new());
         }
         let now = ts::enc(req.now);
@@ -1757,6 +1778,11 @@ impl SqliteStore {
         .map(task_from)
         .collect::<StoreResult<_>>()?;
         if moved.is_empty() {
+            if assignment.is_some() {
+                return Err(StoreError::Conflict(
+                    "backlog task is not dispatchable".into(),
+                ));
+            }
             return Ok(moved);
         }
         // Ancestors still in the backlog become open containers.
@@ -1789,6 +1815,174 @@ impl SqliteStore {
             event.task_id = task.id;
             event.payload = Some(started_payload(task.id, req.task, !task.sanctioned));
             insert_event(&mut tx, in_scope, &event, None).await?;
+        }
+        if let Some(assignment) = assignment {
+            let (token, request_id) = match assignment {
+                crate::store::BacklogDispatchAssignment::Session {
+                    token, request_id, ..
+                }
+                | crate::store::BacklogDispatchAssignment::Fleet {
+                    token, request_id, ..
+                } => (*token, *request_id),
+            };
+            match assignment {
+                crate::store::BacklogDispatchAssignment::Session {
+                    session,
+                    at,
+                    live_since,
+                    idle_before,
+                    ..
+                } => {
+                    let eligible: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM sessions s JOIN agents a
+                            ON a.scope_id = ?1 AND a.id=s.agent_id
+                            JOIN tasks t ON t.scope_id = ?1 AND t.id=?3
+                           WHERE s.scope_id = ?1 AND s.id=?2 AND a.merged_into IS NULL
+                             AND s.last_heartbeat_at>=?4 AND s.turn_state='idle'
+                             AND s.turn_state_at<=?5 AND s.wake_channel<>'none'
+                             AND (s.wake_until IS NULL OR s.wake_until<=?6)
+                             AND (a.project_id=t.project_id OR EXISTS (SELECT 1 FROM task_projects p
+                               WHERE p.scope_id = ?1 AND p.task_id=t.id AND p.project_id=a.project_id))
+                             AND (t.eligible_host IS NULL OR t.eligible_host=a.host)
+                             AND (t.eligible_harness IS NULL OR t.eligible_harness=a.harness))",
+                    )
+                    .bind(in_scope)
+                    .bind(session.to_string())
+                    .bind(req.task.to_string())
+                    .bind(ts::enc(*live_since))
+                    .bind(ts::enc(*idle_before))
+                    .bind(ts::enc(*at))
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    if !eligible {
+                        return Err(StoreError::Conflict(
+                            "dispatch target is no longer eligible".into(),
+                        ));
+                    }
+                    let effect_id = uuid::Uuid::now_v7().to_string();
+                    let key = format!("session:{session}:task:{}", req.task);
+                    sqlx::query(
+                        "INSERT INTO pending_wakes
+                           (scope_id,session_id,task_id,trigger,from_agent_id,at,effect_id)
+                         VALUES (?1,?2,?3,'new_task',NULL,?4,?5)
+                         ON CONFLICT DO UPDATE SET
+                           trigger=excluded.trigger,from_agent_id=NULL,at=excluded.at",
+                    )
+                    .bind(in_scope)
+                    .bind(session.to_string())
+                    .bind(req.task.to_string())
+                    .bind(ts::enc(*at))
+                    .bind(&effect_id)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "INSERT INTO effects_queue
+                           (scope_id,id,kind,effect_key,payload_ref,state,attempts,max_attempts,
+                            next_attempt_at,created_at,updated_at)
+                         VALUES (?1,?2,'pending_wake',?3,?4,'pending',0,8,?5,?5,?5)
+                         ON CONFLICT(scope_id,kind,effect_key) DO UPDATE SET
+                           state=CASE WHEN effects_queue.state='leased' THEN 'leased' ELSE 'pending' END,
+                           attempts=CASE WHEN effects_queue.state='leased' THEN effects_queue.attempts ELSE 0 END,
+                           next_attempt_at=CASE WHEN effects_queue.state='leased'
+                                                THEN effects_queue.next_attempt_at ELSE excluded.next_attempt_at END,
+                           lease_token=CASE WHEN effects_queue.state='leased' THEN effects_queue.lease_token ELSE NULL END,
+                           lease_until=CASE WHEN effects_queue.state='leased' THEN effects_queue.lease_until ELSE NULL END,
+                           last_error_class=CASE WHEN effects_queue.state='leased'
+                                                 THEN effects_queue.last_error_class ELSE NULL END,
+                           updated_at=excluded.updated_at",
+                    )
+                    .bind(in_scope).bind(&effect_id).bind(&key).bind(format!("pending_wakes:{key}"))
+                    .bind(ts::enc(*at)).execute(&mut *tx).await?;
+                    let queue_id: String = sqlx::query_scalar(
+                        "SELECT id FROM effects_queue
+                          WHERE scope_id=?1 AND kind='pending_wake' AND effect_key=?2",
+                    )
+                    .bind(in_scope)
+                    .bind(&key)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    sqlx::query("UPDATE pending_wakes SET effect_id=?4 WHERE scope_id=?1 AND session_id=?2 AND task_id=?3")
+                        .bind(in_scope).bind(session.to_string()).bind(req.task.to_string()).bind(queue_id)
+                        .execute(&mut *tx).await?;
+                }
+                crate::store::BacklogDispatchAssignment::Fleet { run, .. } => {
+                    if run.task != req.task {
+                        return Err(StoreError::Conflict(
+                            "fleet run task does not match start task".into(),
+                        ));
+                    }
+                    if let Some(node) = &run.require_node {
+                        let eligible: bool = sqlx::query_scalar(
+                            "SELECT EXISTS (SELECT 1 FROM fleet_nodes n
+                              WHERE n.scope_id=?1 AND n.name=?2 AND n.status='active'
+                                AND n.removed_at IS NULL AND n.last_heartbeat_at>=?3
+                                AND EXISTS (SELECT 1 FROM json_each(n.harnesses_json) h
+                                             WHERE json_extract(h.value,'$.name')=?4
+                                               AND json_extract(h.value,'$.login')='ok'))",
+                        )
+                        .bind(in_scope)
+                        .bind(node)
+                        .bind(ts::enc(run.now - crate::store::NODE_OFFLINE_AFTER))
+                        .bind(&run.harness)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                        if !eligible {
+                            return Err(StoreError::Conflict(
+                                "fleet target is no longer eligible".into(),
+                            ));
+                        }
+                    }
+                    let inserted = sqlx::query(
+                        "INSERT INTO fleet_runs (scope_id,id,task_id,project_id,harness,purpose,
+                          status,requested_by,reason,max_runtime_minutes,max_retries,queued_at,
+                          require_node,require_labels_json)
+                         SELECT ?1,?2,t.id,t.project_id,?3,?4,'queued',?5,?6,?7,?8,?9,?10,?11
+                           FROM tasks t WHERE t.scope_id=?1 AND t.id=?12 AND t.status='open'
+                             AND t.eligible_host IS NULL
+                             AND (t.eligible_harness IS NULL OR t.eligible_harness=?3)
+                             AND NOT EXISTS (SELECT 1 FROM fleet_runs r WHERE r.scope_id=?1
+                               AND r.task_id=t.id AND r.status IN ('queued','claimed','preparing','running'))
+                             AND (?13 IS NULL OR (SELECT COUNT(*) FROM fleet_runs r WHERE r.scope_id=?1
+                               AND r.status IN ('queued','claimed','preparing','running')) < ?13)
+                             AND (?14=0 OR NOT EXISTS (SELECT 1 FROM sessions s WHERE s.scope_id=?1
+                               AND s.wake_task_id=t.id AND s.wake_until>?9))
+                         ON CONFLICT DO NOTHING",
+                    )
+                    .bind(in_scope).bind(run.id.to_string()).bind(&run.harness)
+                    .bind(run.purpose.as_str()).bind(&run.requested_by).bind(&run.reason)
+                    .bind(i64::from(run.max_runtime_minutes)).bind(i64::from(run.max_retries))
+                    .bind(ts::enc(run.now)).bind(&run.require_node)
+                    .bind(crate::store::labels_json(&run.require_labels)).bind(req.task.to_string())
+                    .bind(run.max_live.map(i64::from)).bind(run.unreserved_only)
+                    .execute(&mut *tx).await?.rows_affected() == 1;
+                    if !inserted {
+                        return Err(StoreError::Conflict("fleet admission refused".into()));
+                    }
+                    super::fleet::record_run_event(
+                        &mut tx,
+                        in_scope,
+                        run.id,
+                        "queued",
+                        serde_json::json!({"by": run.requested_by,"purpose":run.purpose.as_str()}),
+                        run.now,
+                    )
+                    .await?;
+                }
+            }
+            let completed = sqlx::query(
+                "UPDATE operator_task_dispatches SET completed=1
+                  WHERE scope_id=?1 AND token_id=?2 AND request_id=?3 AND task_id=?4",
+            )
+            .bind(in_scope)
+            .bind(token.to_string())
+            .bind(request_id.to_string())
+            .bind(req.task.to_string())
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if completed != 1 {
+                return Err(StoreError::Conflict("dispatch request changed".into()));
+            }
         }
         tx.commit().await?;
         Ok(moved)

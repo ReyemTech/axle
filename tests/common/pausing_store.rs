@@ -831,6 +831,34 @@ impl Store for PausingStore {
         self.inner.replace_token(old, new_hash).await
     }
 
+    async fn insert_operator_task_dispatch(
+        &self,
+        request: &OperatorTaskDispatch,
+    ) -> StoreResult<bool> {
+        self.before("insert_operator_task_dispatch").await;
+        self.inner.insert_operator_task_dispatch(request).await
+    }
+
+    async fn operator_task_dispatch(
+        &self,
+        token: TokenId,
+        request_id: uuid::Uuid,
+    ) -> StoreResult<Option<OperatorTaskDispatch>> {
+        self.before("operator_task_dispatch").await;
+        self.inner.operator_task_dispatch(token, request_id).await
+    }
+
+    async fn complete_operator_task_dispatch(
+        &self,
+        token: TokenId,
+        request_id: uuid::Uuid,
+    ) -> StoreResult<()> {
+        self.before("complete_operator_task_dispatch").await;
+        self.inner
+            .complete_operator_task_dispatch(token, request_id)
+            .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn insert_task(
         &self,
@@ -1496,6 +1524,14 @@ impl Store for PausingStore {
     async fn start_backlog(&self, req: &StartRequest) -> StoreResult<Vec<Task>> {
         self.before("start_backlog").await;
         self.inner.start_backlog(req).await
+    }
+    async fn start_backlog_and_assign(
+        &self,
+        req: &StartRequest,
+        assignment: &BacklogDispatchAssignment,
+    ) -> StoreResult<Vec<Task>> {
+        self.before("start_backlog_and_assign").await;
+        self.inner.start_backlog_and_assign(req, assignment).await
     }
     async fn transition_task(&self, req: &TransitionRequest) -> StoreResult<Option<Transitioned>> {
         self.before("transition_task").await;
@@ -2534,6 +2570,18 @@ impl Store for PausingStore {
     ) -> StoreResult<Result<axle::store::FleetRun, axle::store::QueueRefusal>> {
         self.before("fleet_queue_run").await;
         self.inner.fleet_queue_run(run).await
+    }
+
+    async fn fleet_queue_operator_run(
+        &self,
+        run: &axle::store::NewRun,
+        token: TokenId,
+        request_id: uuid::Uuid,
+    ) -> StoreResult<Result<axle::store::FleetRun, axle::store::QueueRefusal>> {
+        self.before("fleet_queue_operator_run").await;
+        self.inner
+            .fleet_queue_operator_run(run, token, request_id)
+            .await
     }
 
     async fn fleet_claim(

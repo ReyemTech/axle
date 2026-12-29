@@ -18,15 +18,16 @@ use super::{
     ExtensionApprovalWrite, ExtensionAudit, ExtensionAuditWrite, ExtensionConfigReviewWrite,
     ExtensionRegistry, ExtensionRegistryWrite, InFlight, InboxFilter, InsertParentRequest,
     LinkOutcome, LinkPrRequest, LinkedTransition, MessageReceipt, MoveRequest, Moved,
-    NewEnrollment, NewToken, OutboxCursor, OutboxRow, PackSetting, ParentInserted, PendingChange,
-    PendingChangeWrite, PendingWakeEffect, PendingWakeEffectSettlement, PollOutcome, PrSnapshot,
-    Priced, Pricer, PriorityOutcome, PriorityRequest, ProjectActivity, ProjectsAdded, PushWrite,
-    RankWrite, Recipient, RegistryConfigReviewWrite, RelateRequest, Related, RepriceRow,
-    RequestAdmission, RequestInsert, RequirementsOutcome, RequirementsRequest, Reservation,
-    ReviewMarkWrite, ReviewWrite, ReviseTaskEstimateRequest, SignalInsert, SnapshotFileWrite,
-    SourceDisable, StageMove, StageMoved, StagesApplied, Store, StoreResult, StoredUsage,
-    TaskFilter, TaskInsert, TaskPush, TransitionRequest, Transitioned, UnblockRule, UsageBatch,
-    UsageFilter, UsageGroup, UsageRow, UsageWritten, WorkspaceWrite,
+    NewEnrollment, NewToken, OperatorTaskDispatch, OutboxCursor, OutboxRow, PackSetting,
+    ParentInserted, PendingChange, PendingChangeWrite, PendingWakeEffect,
+    PendingWakeEffectSettlement, PollOutcome, PrSnapshot, Priced, Pricer, PriorityOutcome,
+    PriorityRequest, ProjectActivity, ProjectsAdded, PushWrite, RankWrite, Recipient,
+    RegistryConfigReviewWrite, RelateRequest, Related, RepriceRow, RequestAdmission, RequestInsert,
+    RequirementsOutcome, RequirementsRequest, Reservation, ReviewMarkWrite, ReviewWrite,
+    ReviseTaskEstimateRequest, SignalInsert, SnapshotFileWrite, SourceDisable, StageMove,
+    StageMoved, StagesApplied, Store, StoreResult, StoredUsage, TaskFilter, TaskInsert, TaskPush,
+    TransitionRequest, Transitioned, UnblockRule, UsageBatch, UsageFilter, UsageGroup, UsageRow,
+    UsageWritten, WorkspaceWrite,
 };
 use super::{AgentMatch, ForgeRepoSync, ForgeRepoSyncOutcome, OptionSearch, TaskMatch};
 use super::{ClaimReceiver, Cover, ReceiverClaim, ReceiverLease};
@@ -82,6 +83,7 @@ mod messages;
 mod metrics;
 mod needs_you;
 mod notices;
+mod operator_dispatch;
 mod options;
 mod patch_drift;
 mod process_metrics;
@@ -1260,6 +1262,29 @@ impl Store for PostgresStore {
         PostgresStore::replace_token(self, old, new_hash).await
     }
 
+    async fn insert_operator_task_dispatch(
+        &self,
+        request: &OperatorTaskDispatch,
+    ) -> StoreResult<bool> {
+        PostgresStore::insert_operator_task_dispatch(self, request).await
+    }
+
+    async fn operator_task_dispatch(
+        &self,
+        token: TokenId,
+        request_id: uuid::Uuid,
+    ) -> StoreResult<Option<OperatorTaskDispatch>> {
+        PostgresStore::operator_task_dispatch(self, token, request_id).await
+    }
+
+    async fn complete_operator_task_dispatch(
+        &self,
+        token: TokenId,
+        request_id: uuid::Uuid,
+    ) -> StoreResult<()> {
+        PostgresStore::complete_operator_task_dispatch(self, token, request_id).await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn insert_task(
         &self,
@@ -1875,6 +1900,14 @@ impl Store for PostgresStore {
         PostgresStore::start_backlog(self, req).await
     }
 
+    async fn start_backlog_and_assign(
+        &self,
+        req: &crate::store::StartRequest,
+        assignment: &crate::store::BacklogDispatchAssignment,
+    ) -> StoreResult<Vec<Task>> {
+        PostgresStore::start_backlog_and_assign(self, req, assignment).await
+    }
+
     async fn transition_task(&self, req: &TransitionRequest) -> StoreResult<Option<Transitioned>> {
         PostgresStore::transition_task(self, req).await
     }
@@ -2047,6 +2080,15 @@ impl Store for PostgresStore {
         run: &crate::store::NewRun,
     ) -> StoreResult<Result<crate::store::FleetRun, crate::store::QueueRefusal>> {
         PostgresStore::fleet_queue_run(self, run).await
+    }
+
+    async fn fleet_queue_operator_run(
+        &self,
+        run: &crate::store::NewRun,
+        token: crate::domain::TokenId,
+        request_id: uuid::Uuid,
+    ) -> StoreResult<Result<crate::store::FleetRun, crate::store::QueueRefusal>> {
+        PostgresStore::fleet_queue_operator_run(self, run, token, request_id).await
     }
 
     async fn fleet_claim(

@@ -693,6 +693,13 @@ pub async fn seed_all(raw: &RawDb) {
     seed_registry(raw).await;
     seed_agent_sources(raw).await;
     seed_fleet(raw).await;
+    raw.execute(&format!(
+        "INSERT INTO operator_task_dispatches
+           (token_id, request_id, task_id, payload, created_at)
+         VALUES ('{TK1}', '01900000-0000-7000-8000-000000002701', '{K1}', 'agent', {})",
+        ts(46)
+    ))
+    .await;
 }
 
 /// A repository source subscription in the current scope, and a project's switch-off of it.

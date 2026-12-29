@@ -294,7 +294,7 @@ async fn an_operator_login_mints_the_role_its_approval_chose() {
 
 // ---------------------------------------------------------------- the operator routes
 
-use axle::domain::{Eligibility, Importance, SessionId, TaskId, TaskStatus};
+use axle::domain::{AgentId, Eligibility, Importance, SessionId, TaskId, TaskStatus};
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{BlockInput, Caller, NewRequest, NewTask};
 
@@ -493,6 +493,299 @@ async fn plan_approval_is_the_human_via_the_device() {
     assert_eq!(app.state.store.get_task(id).await.unwrap().unwrap(), after);
 }
 
+#[tokio::test]
+async fn operator_task_dispatch() {
+    let app = app().await;
+    let device = app.paired("pixel").await;
+    let agent = app.agent(INFRA, "mac").await;
+    app.state
+        .store
+        .report_turn_at(
+            agent.session.id,
+            Some(axle::domain::TurnState::Idle),
+            Some(axle::domain::WakeChannel::ClaudeSocket),
+            Some(app.clock.now()),
+            app.clock.now(),
+        )
+        .await
+        .unwrap();
+    app.clock.advance(Duration::seconds(10));
+    let task = app
+        .state
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: agent.agent.project_id.unwrap(),
+                title: "Dispatch this backlog task".into(),
+                requires_plan: Some(false),
+                backlog: true,
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    let teammate = app.operator("reader", OperatorRole::Teammate).await;
+    let dispatch_path = format!("/v1/operator/tasks/{}/dispatch", task.id);
+    let (status, body) = app
+        .call(
+            "POST",
+            &dispatch_path,
+            Some(&teammate),
+            Some(json!({
+                "request_id": uuid::Uuid::now_v7().to_string(),
+                "target": { "type": "agent", "agent": agent.agent.id.to_string() }
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    let unavailable = json!({
+        "request_id": uuid::Uuid::now_v7().to_string(),
+        "target": { "type": "agent", "agent": AgentId::new().to_string() }
+    });
+    let (status, body) = app
+        .call("POST", &dispatch_path, Some(&device), Some(unavailable))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "target_ineligible");
+    assert_eq!(
+        app.state
+            .store
+            .get_task(task.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        TaskStatus::Backlog
+    );
+
+    let (_, targets) = app
+        .call(
+            "GET",
+            &format!("/v1/operator/tasks/{}/dispatch-targets", task.id),
+            Some(&device),
+            None,
+        )
+        .await;
+    assert_eq!(targets["agents"][0]["agent"], agent.agent.id.to_string());
+    let request_id = uuid::Uuid::now_v7().to_string();
+    let body = json!({
+        "request_id": request_id,
+        "target": { "type": "agent", "agent": agent.agent.id.to_string() }
+    });
+    let (status, first) = app
+        .call("POST", &dispatch_path, Some(&device), Some(body.clone()))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["outcome"], "wake_queued");
+    assert_eq!(first["target"]["agent"], agent.agent.id.to_string());
+    let pending = app
+        .state
+        .store
+        .pending_wakes(Some(agent.session.id))
+        .await
+        .unwrap();
+    let queued = pending
+        .iter()
+        .find(|wake| wake.task == Some(task.id))
+        .expect("the selected agent has a durable task wake");
+    assert_eq!(queued.trigger, axle::domain::WakeTrigger::NewTask);
+    assert_eq!(
+        app.state.wake.fire_pending(agent.session.id).await.unwrap(),
+        Some(agent.session.id),
+        "the explicit dispatch wake must be deliverable while the task is unowned"
+    );
+    assert!(
+        app.state
+            .store
+            .pending_wakes(Some(agent.session.id))
+            .await
+            .unwrap()
+            .iter()
+            .all(|wake| wake.task != Some(task.id)),
+        "a delivered dispatch wake is removed from the pending queue"
+    );
+    assert_eq!(
+        app.state
+            .store
+            .get_task(task.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        TaskStatus::Open
+    );
+
+    let (status, retry) = app
+        .call("POST", &dispatch_path, Some(&device), Some(body))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{retry}");
+    assert_eq!(
+        retry, first,
+        "an identical retry returns the original acknowledgment"
+    );
+    let changed = json!({
+        "request_id": request_id,
+        "target": { "type": "fleet", "harness": "codex", "node": null }
+    });
+    let (status, body) = app
+        .call("POST", &dispatch_path, Some(&device), Some(changed))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "request_id_reused");
+}
+
+#[tokio::test]
+async fn operator_dispatch_rejects_a_task_already_claimed() {
+    let app = app().await;
+    let device = app.paired("pixel").await;
+    let agent = app.agent(INFRA, "mac").await;
+    let task = app
+        .state
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: agent.agent.project_id.unwrap(),
+                title: "Already claimed".into(),
+                requires_plan: Some(false),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    app.state.tasks.claim(&agent, task.id).await.unwrap();
+    let (status, body) = app
+        .call(
+            "POST",
+            &format!("/v1/operator/tasks/{}/dispatch", task.id),
+            Some(&device),
+            Some(json!({
+                "request_id": uuid::Uuid::now_v7().to_string(),
+                "target": { "type": "agent", "agent": agent.agent.id.to_string() }
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "task_not_dispatchable");
+}
+
+#[tokio::test]
+async fn concurrent_identical_backlog_dispatches_share_the_atomic_acknowledgment() {
+    let app = app().await;
+    let device = app.paired("pixel").await;
+    let agent = app.agent(INFRA, "mac").await;
+    app.state
+        .store
+        .report_turn_at(
+            agent.session.id,
+            Some(axle::domain::TurnState::Idle),
+            Some(axle::domain::WakeChannel::ClaudeSocket),
+            Some(app.clock.now()),
+            app.clock.now(),
+        )
+        .await
+        .unwrap();
+    app.clock.advance(Duration::seconds(10));
+    let task = app
+        .state
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: agent.agent.project_id.unwrap(),
+                title: "Concurrent identical dispatch".into(),
+                requires_plan: Some(false),
+                backlog: true,
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    let path = format!("/v1/operator/tasks/{}/dispatch", task.id);
+    let body = json!({
+        "request_id": uuid::Uuid::now_v7().to_string(),
+        "target": { "type": "agent", "agent": agent.agent.id.to_string() }
+    });
+    let (first, second) = tokio::join!(
+        app.call("POST", &path, Some(&device), Some(body.clone())),
+        app.call("POST", &path, Some(&device), Some(body)),
+    );
+    assert_eq!(first.0, StatusCode::OK, "{}", first.1);
+    assert_eq!(second.0, StatusCode::OK, "{}", second.1);
+    assert_eq!(first.1, second.1);
+    assert_eq!(
+        app.state
+            .store
+            .pending_wakes(Some(agent.session.id))
+            .await
+            .unwrap()
+            .iter()
+            .filter(|wake| wake.task == Some(task.id))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn pending_dispatch_retry_acknowledges_after_task_is_claimed() {
+    let app = app().await;
+    let device = app.paired("pixel").await;
+    let agent = app.agent(INFRA, "mac").await;
+    let task = app
+        .state
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: agent.agent.project_id.unwrap(),
+                title: "Retry after a queued dispatch".into(),
+                requires_plan: Some(false),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    let (_, me) = app
+        .call("GET", "/v1/operator/me", Some(&device), None)
+        .await;
+    let token = me["token_id"].as_str().unwrap().parse().unwrap();
+    let request_id = uuid::Uuid::now_v7();
+    let target = json!({ "type": "agent", "agent": agent.agent.id.to_string() });
+    app.state
+        .store
+        .insert_operator_task_dispatch(&axle::store::OperatorTaskDispatch {
+            token,
+            request_id,
+            task: task.id,
+            payload: serde_json::to_string(
+                &serde_json::from_value::<axle::http::operator::views::DispatchTarget>(
+                    target.clone(),
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+            completed: false,
+            created_at: app.clock.now(),
+        })
+        .await
+        .unwrap();
+    app.state.tasks.claim(&agent, task.id).await.unwrap();
+
+    let (status, body) = app
+        .call(
+            "POST",
+            &format!("/v1/operator/tasks/{}/dispatch", task.id),
+            Some(&device),
+            Some(json!({ "request_id": request_id.to_string(), "target": target })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["request_id"], request_id.to_string());
+    assert_eq!(body["outcome"], "wake_queued");
+}
+
 /// Kept under its approved spec name (`device-cannot-write-settings`). Under option C a
 /// device may write settings and project autonomy, so what it pins is the one thing a device
 /// may not do: list or revoke devices, which only an owner token does.
@@ -606,6 +899,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("get", "/v1/operator/projects", "teammate"),
     ("get", "/v1/operator/tasks", "teammate"),
     ("get", "/v1/operator/tasks/{id}", "teammate"),
+    ("get", "/v1/operator/tasks/{id}/dispatch-targets", "device"),
     ("get", "/v1/operator/needs", "teammate"),
     ("get", "/v1/operator/inbox", "teammate"),
     ("get", "/v1/operator/chats", "device"),
@@ -623,6 +917,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("post", "/v1/operator/tasks/{id}/request/decline", "device"),
     ("post", "/v1/operator/tasks/{id}/request/reply", "device"),
     ("post", "/v1/operator/tasks/{id}/start", "device"),
+    ("post", "/v1/operator/tasks/{id}/dispatch", "device"),
     ("post", "/v1/operator/tasks/{id}/plan-this", "device"),
     ("post", "/v1/operator/tasks/{id}/backlog", "device"),
     ("post", "/v1/operator/tasks/{id}/priority", "device"),

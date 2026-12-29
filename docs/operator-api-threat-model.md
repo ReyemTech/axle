@@ -29,6 +29,11 @@ Until it is revoked, a device token can:
   title, body, prompt, agent or session. Its `id` is the outbox sequence, which also shows
   roughly how many events the server's scopes wrote in between;
 - act on tasks, approve plans and requests;
+- dispatch an open or backlog task to a target listed in its scoped eligibility response. The
+  server rechecks task and target eligibility, pins fleet runs to a requested node when one
+  is named, and does not fall back to another target. For backlog tasks, start and durable
+  target assignment commit together; later wake delivery remains asynchronous. A client request id prevents an
+  identical retry from dispatching twice; changing its target under the same id is refused;
 - post as the human. Agents treat that text as the owner's (`[from the human owner …]`);
 - write settings and project autonomy, and pause wake-ups.
 

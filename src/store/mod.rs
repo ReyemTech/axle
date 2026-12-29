@@ -45,6 +45,7 @@ mod messages;
 mod metrics;
 mod needs_you;
 mod notices;
+mod operator_dispatch;
 mod options;
 mod patch_drift;
 mod plugin_installs;
@@ -99,6 +100,7 @@ pub use messages::*;
 pub use metrics::*;
 pub use needs_you::*;
 pub use notices::*;
+pub use operator_dispatch::*;
 pub use options::*;
 pub use patch_drift::*;
 pub use plugin_installs::*;
@@ -1202,6 +1204,25 @@ pub trait Store: Send + Sync {
 
     // ---- tasks ----
 
+    /// Inserts an operator dispatch idempotency record once. `false` means the scoped
+    /// `(token, request_id)` already exists; callers compare its stored task and payload.
+    async fn insert_operator_task_dispatch(
+        &self,
+        request: &OperatorTaskDispatch,
+    ) -> StoreResult<bool>;
+    /// Reads an operator dispatch idempotency record by the authenticating token and request.
+    async fn operator_task_dispatch(
+        &self,
+        token: TokenId,
+        request_id: uuid::Uuid,
+    ) -> StoreResult<Option<OperatorTaskDispatch>>;
+    /// Marks a dispatch request complete. Duplicate completion is harmless.
+    async fn complete_operator_task_dispatch(
+        &self,
+        token: TokenId,
+        request_id: uuid::Uuid,
+    ) -> StoreResult<()>;
+
     /// Inserts a new task, its extra participating projects, its `created` event and the first
     /// message of its thread in one transaction. `token` is the writer's token. A child task is
     /// refused (nothing written, `false`) while its parent is `planning`: the parent's status
@@ -1792,6 +1813,13 @@ pub trait Store: Send + Sync {
     /// returns it to the backlog). A task in the subtree being planned only (the root too) is
     /// not descended into: what is parked under it stays parked.
     async fn start_backlog(&self, req: &StartRequest) -> StoreResult<Vec<Task>>;
+    /// Starts a backlog subtree and durably assigns its selected session wake or fleet run
+    /// in the same transaction. An empty `moved` result means the task was not startable.
+    async fn start_backlog_and_assign(
+        &self,
+        req: &StartRequest,
+        assignment: &BacklogDispatchAssignment,
+    ) -> StoreResult<Vec<Task>>;
     /// Applies `req` (a stale holder's release, `blocked` / `review` / `delivering` → `open`, or its escalation, which keeps the status) only while
     /// `guard` holds, read in the same transaction as the write: `guard.owner` still holds the
     /// task at `guard.version`, the task waits on nobody in Axle (`waiting_on` is not the human
@@ -1942,6 +1970,13 @@ pub trait Store: Send + Sync {
     /// lapsed, or it is held by the session of an ended run of it (a follow-up); and it has
     /// no live run (the partial unique index decides a race). Records `queued`.
     async fn fleet_queue_run(&self, run: &NewRun) -> StoreResult<Result<FleetRun, QueueRefusal>>;
+    /// Queues an operator-selected run and completes its idempotency row atomically.
+    async fn fleet_queue_operator_run(
+        &self,
+        run: &NewRun,
+        token: crate::domain::TokenId,
+        request_id: uuid::Uuid,
+    ) -> StoreResult<Result<FleetRun, QueueRefusal>>;
     /// Claims for `node` (when `active` and under capacity) the highest-priority, then
     /// oldest, queued run whose harness it offers: `claimed`, the lowest free slot, a new
     /// epoch and lease, its deadline, and the run token `offer` carries (kind `run`, expiring

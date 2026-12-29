@@ -1,0 +1,8 @@
+# .axle/specs/axl-8b942a7f.toml: operator task dispatch
+# Given a device operator token, a task in the selected supported state, and a target visible to the token's scope,
+# when the client discovers targets and posts one dispatch request, including a retry with the same request_id,
+# then the API reports only the selected eligible target, applies state and authorization gates, and returns the same accepted outcome on an identical retry.
+
+[[spec]]
+name = "operator-task-dispatch"
+run = "cargo test --test server http_operator::operator_task_dispatch"
