@@ -356,8 +356,7 @@ pub(super) async fn completion_evidence(
         if child.status == TaskStatus::Done
             && let (Some(push), Some(check)) = (&push, &check)
             && !push.unpushed
-            && push.branch.contains(&file)
-            && push.branch.contains(&short_id(child.id))
+            && child_branch_matches_parent(&push.branch, &short_id(child.id), &file)
             && super::guardrails::event_passed(check)
         {
             // File-less reports can satisfy the reporting task itself, but cannot
@@ -390,9 +389,42 @@ pub(super) async fn completion_evidence(
     Ok(Some(CompletionEvidence::Children { guards, sources }))
 }
 
+fn child_branch_matches_parent(branch: &str, child: &str, parent: &str) -> bool {
+    let Some((_, name)) = branch.rsplit_once('/') else {
+        return false;
+    };
+    let prefix = format!("{child}-{parent}");
+    name.strip_prefix(&prefix)
+        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('-'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn child_branch_identity_is_exact_and_child_first() {
+        assert!(child_branch_matches_parent(
+            "feat/axl-00000001-axl-00000002-build",
+            "axl-00000001",
+            "axl-00000002"
+        ));
+        assert!(!child_branch_matches_parent(
+            "feat/axl-00000002-axl-00000001-build",
+            "axl-00000001",
+            "axl-00000002"
+        ));
+        assert!(!child_branch_matches_parent(
+            "feat/xaxl-00000001-axl-00000002-build",
+            "axl-00000001",
+            "axl-00000002"
+        ));
+        assert!(!child_branch_matches_parent(
+            "feat/axl-00000001x-axl-00000002-build",
+            "axl-00000001",
+            "axl-00000002"
+        ));
+    }
 
     fn spec(name: &str) -> Spec {
         Spec {
