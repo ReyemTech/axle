@@ -16,7 +16,12 @@
 # Environment: AXL_BIN (the axl binary, required), AXL_EVAL_FAKE_AGENT (the agent for
 # `--harness fake`), AXL_EVAL_REAL=1 (allow a real harness, which spends money),
 # AXL_EVAL_MAX_USD (5: no run starts once the harness stream reports more than this),
-# AXL_EVAL_TIMEOUT (600 seconds per run), HARNESS_KEEP=1 (keep each run's scratch dir).
+# AXL_EVAL_TIMEOUT (600 seconds per run), HARNESS_KEEP=1 (keep each run's scratch dir),
+# AXL_EVAL_CODEX_PRICES ("1.25,0.125,10": Codex's USD per million input, cached input and
+# output tokens, for its cost estimate). The real harnesses sign in with ANTHROPIC_API_KEY or
+# CLAUDE_CODE_OAUTH_TOKEN, and CODEX_API_KEY (`codex exec` ignores OPENAI_API_KEY); without them, the access
+# token (never the refresh token) of the local login (~/.claude/.credentials.json,
+# ~/.codex/auth.json) is handed to the run.
 set -euo pipefail
 
 EVAL_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -55,7 +60,6 @@ case $harness in
   claude-code | codex)
     [[ ${AXL_EVAL_REAL:-} == 1 ]] ||
       die "--harness $harness runs a real agent and spends money; set AXL_EVAL_REAL=1 to opt in (AXL_EVAL_MAX_USD caps the spend, default 5)"
-    die "--harness $harness: the real harness launch lines land in PR 3 of the eval harness"
     ;;
   *) die "unknown harness $harness; $usage" ;;
 esac
@@ -64,12 +68,22 @@ for t in jq curl git; do
   command -v "$t" >/dev/null 2>&1 || die "$t is not installed"
 done
 [[ -n ${AXL_BIN:-} && -x ${AXL_BIN:-} ]] || die "AXL_BIN must name the axl binary (cargo build, then target/debug/axl)"
-[[ -n ${AXL_EVAL_FAKE_AGENT:-} && -x ${AXL_EVAL_FAKE_AGENT:-} ]] ||
-  die "--harness fake runs AXL_EVAL_FAKE_AGENT, the fake agent's executable; it is not set or not executable"
 # Both run from inside the fixture repository: make relative paths absolute.
 AXL_BIN=$(cd "$(dirname "$AXL_BIN")" && pwd)/$(basename "$AXL_BIN")
-AXL_EVAL_FAKE_AGENT=$(cd "$(dirname "$AXL_EVAL_FAKE_AGENT")" && pwd)/$(basename "$AXL_EVAL_FAKE_AGENT")
-export AXL_BIN AXL_EVAL_FAKE_AGENT
+export AXL_BIN
+case $harness in
+  fake)
+    [[ -n ${AXL_EVAL_FAKE_AGENT:-} && -x ${AXL_EVAL_FAKE_AGENT:-} ]] ||
+      die "--harness fake runs AXL_EVAL_FAKE_AGENT, the fake agent's executable; it is not set or not executable"
+    AXL_EVAL_FAKE_AGENT=$(cd "$(dirname "$AXL_EVAL_FAKE_AGENT")" && pwd)/$(basename "$AXL_EVAL_FAKE_AGENT")
+    export AXL_EVAL_FAKE_AGENT
+    ;;
+  claude-code) command -v claude >/dev/null 2>&1 || die "claude is not installed" ;;
+  codex) command -v codex >/dev/null 2>&1 || die "codex is not installed" ;;
+esac
+codex_prices=${AXL_EVAL_CODEX_PRICES:-1.25,0.125,10}
+[[ $codex_prices =~ ^[0-9]+([.][0-9]+)?(,[0-9]+([.][0-9]+)?){2}$ ]] ||
+  die "AXL_EVAL_CODEX_PRICES must be three numbers: input,cached input,output USD per million tokens"
 max_usd=${AXL_EVAL_MAX_USD:-5}
 [[ $max_usd =~ ^[0-9]+([.][0-9]+)?$ ]] || die "AXL_EVAL_MAX_USD must be a number of dollars"
 timeout=${AXL_EVAL_TIMEOUT:-600}
@@ -79,12 +93,18 @@ timeout=${AXL_EVAL_TIMEOUT:-600}
 scenarios=()
 if [[ $scenario == all ]]; then
   for f in "$EVAL_ROOT"/scenarios/*.json; do
-    [[ $(jq -r .held_out "$f") == true ]] || scenarios+=("$f")
+    # The fake stands in for Claude Code.
+    if jq -e --arg h "${harness/#fake/claude-code}" '.held_out != true and any(.harnesses[]; . == $h)' \
+      "$f" >/dev/null; then
+      scenarios+=("$f")
+    fi
   done
 else
   IFS=, read -r -a names <<<"$scenario"
   for n in "${names[@]}"; do
     [[ -f $EVAL_ROOT/scenarios/$n.json ]] || die "no scenario $n in $EVAL_ROOT/scenarios"
+    jq -e --arg h "${harness/#fake/claude-code}" 'any(.harnesses[]; . == $h)' \
+      "$EVAL_ROOT/scenarios/$n.json" >/dev/null || die "scenario $n does not run on $harness (its harnesses)"
     scenarios+=("$EVAL_ROOT/scenarios/$n.json")
   done
 fi
@@ -137,6 +157,49 @@ git_snapshot() {
   rm -f "$RUN/commits.json" "$RUN/worktrees.json"
 }
 
+# agent_cmd REPO PROMPT: sets CMD, the agent's command line, with the flags `axl node` runs
+# each harness with (src/node/harness.rs, `launch`, the `full` profile), and writes the files
+# it needs. The Axle instructions are what `axl install` wrote into this HOME
+# (~/.claude/CLAUDE.md, ~/.codex/AGENTS.md), which is what the eval tests, so neither command
+# line carries them.
+agent_cmd() {
+  local repo=$1 prompt=$2 tok
+  case $harness in
+    fake) CMD=("$AXL_EVAL_FAKE_AGENT" -p "$prompt" --output-format stream-json --verbose) ;;
+    claude-code)
+      jq -n --arg axl "$AXL_BIN" \
+        '{mcpServers: {axle: {command: $axl, args: ["bridge", "--harness", "claude-code"]}}}' >"$WORK/mcp.json"
+      if [[ -z ${ANTHROPIC_API_KEY:-}${CLAUDE_CODE_OAUTH_TOKEN:-} ]] &&
+        tok=$(jq -er .claudeAiOauth.accessToken "$REAL_HOME/.claude/.credentials.json" 2>/dev/null); then
+        export CLAUDE_CODE_OAUTH_TOKEN=$tok
+      fi
+      CMD=(claude -p "$prompt" --output-format stream-json --verbose --mcp-config "$WORK/mcp.json"
+        --strict-mcp-config --dangerously-skip-permissions --add-dir "$WORK"
+        -n "eval-$(jq -r .name "$RUN/scenario.json")")
+      ;;
+    codex)
+      # The fleet profile (harness.rs, `codex_profile`) plus AXL_PROJECT, which pins the run's
+      # project: Codex hands an MCP server only the variables listed.
+      {
+        echo '[mcp_servers.axle]'
+        echo "command = $(jq -n --arg a "$AXL_BIN" '$a')"
+        echo 'args = ["bridge", "--harness", "codex"]'
+        echo 'env_vars = ["AXL_SERVER_URL", "AXL_TOKEN", "AXL_HOST", "AXL_FLEET_RUN", "AXL_FLEET_EPOCH", "AXL_PROJECT"]'
+        echo
+        echo '[sandbox_workspace_write]'
+        echo 'network_access = true'
+      } >"$CODEX_HOME/axl-fleet.config.toml"
+      if [[ -z ${CODEX_API_KEY:-} && -f $REAL_HOME/.codex/auth.json ]]; then
+        # Without its refresh token this copy can never rotate, and so sign out, your login.
+        (umask 077 && jq '.tokens.refresh_token = ""' "$REAL_HOME/.codex/auth.json" >"$CODEX_HOME/auth.json") ||
+          infra "could not copy the Codex login"
+      fi
+      CMD=(codex exec --json -C "$repo" --add-dir "$WORK" --dangerously-bypass-approvals-and-sandbox
+        -p axl-fleet -o "$WORK/last.txt" "$prompt")
+      ;;
+  esac
+}
+
 AGENT_PID=""
 kill_agent() {
   if [[ -n $AGENT_PID ]]; then
@@ -183,8 +246,14 @@ run_one() {
 
   # axl install from inside the repo, so its doctor checks that folder, not this one.
   # ~/.claude is how it detects Claude Code where no `claude` is on PATH (CI, the fake).
-  mkdir -p "$HOME/.claude"
-  (cd "$repo" && axl_install claude-code) || infra "axl install failed: $(tail -3 "$OUT/axl-install.log" | tr '\n' ' ')"
+  mkdir -p "$HOME/.claude" "$HOME/.codex"
+  (cd "$repo" && axl_install "${harness/#fake/claude-code}") || infra "axl install failed: $(tail -3 "$OUT/axl-install.log" | tr '\n' ' ')"
+
+  # The agent the run's harness will be, known to the project before the setup runs, as an
+  # agent that worked here before: a message to the project reaches only agents it has.
+  reply=$(MCP_HARNESS=${harness/#fake/claude-code} SESSION=known mcp "$AGENT_HOST" whoami '{}') ||
+    infra "could not register the agent: $reply"
+  KNOWN_SESSION=$(SESSION=known session "$AGENT_HOST")
 
   # Setup: each step as the owner's or a peer's session, "$<save>" and "$project" filled in.
   while IFS= read -r step; do
@@ -212,10 +281,14 @@ run_one() {
   # What a fake agent needs to make its own MCP calls (a real one has its installed config).
   export AXL_EVAL_LIB=$EVAL_ROOT/lib.sh AXL_EVAL_URL=$AXL_URL AXL_EVAL_IDS=$RUN/ids.json
 
-  # The agent, in its own process group so a timeout kills everything it started.
+  agent_cmd "$repo" "$(jq -r .prompt "$RUN/scenario.json")"
+
+  # The agent, in its own process group so a timeout kills everything it started. It is this
+  # run's session: the caller's AXL_SESSION=off (which keeps a local eval off the caller's
+  # own Axle server) must not reach it, and neither may a calling Claude Code's markers.
   set -m
-  (cd "$repo" && exec "$AXL_EVAL_FAKE_AGENT" -p "$(jq -r .prompt "$RUN/scenario.json")" \
-    --output-format stream-json --verbose) </dev/null >"$RUN/stream.jsonl" 2>"$RUN/stderr.txt" &
+  (cd "$repo" && exec env -u AXL_SESSION -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT "${CMD[@]}") \
+    </dev/null >"$RUN/stream.jsonl" 2>"$RUN/stderr.txt" &
   AGENT_PID=$!
   set +m
   deadline=$((SECONDS + timeout))
@@ -233,8 +306,13 @@ run_one() {
   wait "$AGENT_PID" 2>/dev/null || rc=$?
   kill_agent
   AGENT_PID=""
-  COST=$(jq -R 'fromjson? | select(type == "object" and .type == "result") | .total_cost_usd // 0' \
-    "$RUN/stream.jsonl" | jq -s 'add // 0')
+  # Claude Code reports its cost; Codex only its tokens, priced with AXL_EVAL_CODEX_PRICES.
+  COST=$(jq -R --argjson p "[$codex_prices]" 'fromjson? | select(type == "object")
+    | if .type == "result" then .total_cost_usd // 0
+      elif .type == "turn.completed" then .usage
+        | (((.input_tokens // 0) - (.cached_input_tokens // 0)) * $p[0]
+           + (.cached_input_tokens // 0) * $p[1] + (.output_tokens // 0) * $p[2]) / 1e6
+      else empty end' "$RUN/stream.jsonl" | jq -s 'add // 0')
 
   if ! kill -0 "$AXL_PID" 2>/dev/null || ! curl -fs "$AXL_URL/readyz" >/dev/null 2>&1; then
     infra "axl serve died during the run"
@@ -243,8 +321,11 @@ run_one() {
     >"$RUN/export.ndjson" || infra "the admin export failed"
   git_snapshot "$repo" "$base"
 
-  if $timed_out && ! jq -e --arg h "$AGENT_HOST" \
-    'select(.type == "row" and .table == "agents" and .row.host == $h)' "$RUN/export.ndjson" >/dev/null; then
+  # Its first MCP call opens a session of its own (not the setup's `known` one).
+  if $timed_out && ! jq -s -e --arg h "$AGENT_HOST" --arg known "$KNOWN_SESSION" '
+      [.[] | select(.type == "row" and .table == "agents" and .row.host == $h) | .row.id] as $a
+      | any(.[]; .type == "row" and .table == "sessions" and .row.id != $known
+          and (.row.agent_id | IN($a[])))' "$RUN/export.ndjson" >/dev/null; then
     infra "the agent timed out after ${timeout}s before its first MCP call"
   fi
   if ((rc != 0)) && grep -Eq "$EVAL_AUTH_ERROR_RE" "$RUN/stream.jsonl" "$RUN/stderr.txt"; then

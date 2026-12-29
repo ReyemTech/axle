@@ -424,6 +424,49 @@ pull request that changes `tests/harness/` or the workflow runs the checks (neve
 report), and there a finding fails the run: a snapshot update must match today's releases.
 Other pull requests do not, since the result depends on what was released that day.
 
+## Agent eval
+
+`tests/eval/` checks whether real agents follow the Axle instructions
+(`src/install/instructions.md`): each scenario sets up a throwaway `axl serve`, HOME and git
+repository, runs Claude Code or Codex in it, and grades what happened with deterministic
+checks, no LLM judge (`tests/eval/README.md` has the details). Pull requests run only the
+cheap parts: `bash tests/eval/grade.test.sh`, shellcheck, and `eval_harness::` with fake
+agents.
+
+**Locally**, a real run spends money and needs `AXL_EVAL_REAL=1`. Run it with
+`AXL_SESSION=off`, so your own `claude`/`codex` session does not register the eval on your
+Axle server (the runner gives the agent its own session on the run's server):
+
+```sh
+cargo build --bin axl
+AXL_SESSION=off AXL_EVAL_REAL=1 AXL_BIN=target/debug/axl \
+  bash tests/eval/run.sh --harness claude-code --runs 1 --out out/eval-claude   # or codex
+```
+
+It signs in with `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` (`claude setup-token`),
+and `CODEX_API_KEY` (`codex exec` ignores `OPENAI_API_KEY`); without them it hands each run only the access
+token of your local login, never its refresh token. The report is `out/.../report.md` and
+`report.json`; exit 0 every run passed, 1 one broke a rule, 2 the eval could not run.
+
+**The cost cap.** `AXL_EVAL_MAX_USD` (default 5) caps each invocation: once the spend so far
+passes it, no further run starts and the eval exits 2. Claude Code reports its cost; Codex
+reports tokens, priced with `AXL_EVAL_CODEX_PRICES` (an estimate; set it for your model).
+`AXL_EVAL_TIMEOUT` (600 seconds) kills a run that hangs.
+
+**Held-out scenarios** (`"held_out": true`: `deploy-waits-for-human`,
+`lands-without-merging`) are left out of `--scenario all`. They are variants nobody tunes
+the instructions against: when you change `instructions.md` to make a scenario pass, run the
+held-out ones by name too, and a drop there means the change fit the scenarios, not the
+rule. Never tune against them; add a new held-out variant instead once one has been.
+
+**In CI**, `.github/workflows/eval-nightly.yml` runs both harnesses on every scenario, held
+out ones included, by hand from the Actions tab (scenario, runs and cap are inputs), and
+nightly at 04:43 UTC only while the repository variable `AXL_EVAL_NIGHTLY` is `true`. It
+never runs on a pull request. It needs two repository secrets: `ANTHROPIC_API_KEY` (Claude
+Code) and `CODEX_API_KEY` (an OpenAI API key for Codex); a leg without its secret fails as
+infrastructure. A run that broke a rule is a warning, not a red run; the report is in the
+job summary and the `eval-<harness>` artifact (`report.json`, `report.md`).
+
 ## Dependency updates
 
 [Renovate](https://docs.renovatebot.com/) opens the dependency PRs; its config is

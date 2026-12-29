@@ -251,3 +251,172 @@ fn an_agent_that_ignores_term_is_killed_at_the_timeout() {
         "{r}"
     );
 }
+
+/// The fake `claude` and `codex` for the real launch lines (both run `script`, told apart by
+/// their first argument): each records its arguments, its sign-in and the files the runner
+/// wrote for it, and reports a cost, then breaks no rule but does no work either.
+const REAL_FAKE: &str = r#"set -euo pipefail
+here=$(dirname "$0")
+[[ ${1:-} == app-server ]] && exit 0
+if [[ $1 == exec ]]; then
+  printf '%s\n' "$@" >"$here/argv.codex"
+  cp "$CODEX_HOME/axl-fleet.config.toml" "$CODEX_HOME/auth.json" "$here/"
+  echo '{"type":"thread.started","thread_id":"t1"}'
+  echo '{"type":"turn.completed","usage":{"input_tokens":1000000,"cached_input_tokens":600000,"output_tokens":100000}}'
+else
+  printf '%s\n' "$@" >"$here/argv.claude"
+  while [[ $# -gt 0 && $1 != --mcp-config ]]; do shift; done
+  cp "$2" "$here/mcp.json"
+  printf 'session=%s token=%s\n' "${AXL_SESSION:-}" "${CLAUDE_CODE_OAUTH_TOKEN:-}" >"$here/env.claude"
+  echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.5}'
+fi
+"#;
+
+/// Runs the two-scenario eval on `harness` with the fakes first on PATH, in a HOME holding a
+/// local login of each harness; returns the output and the fakes' directory.
+fn run_real(dir: &Path, harness: &str, envs: &[(&str, &str)]) -> (Output, PathBuf) {
+    let bin = dir.join("bin");
+    fake_bin(&bin, "codex", CLAUDE);
+    let home = dir.join("home");
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    std::fs::create_dir_all(home.join(".codex")).unwrap();
+    std::fs::write(
+        home.join(".claude/.credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"sk-access","refreshToken":"sk-refresh"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        home.join(".codex/auth.json"),
+        r#"{"auth_mode":"chatgpt","tokens":{"access_token":"a","refresh_token":"r"}}"#,
+    )
+    .unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut all = vec![
+        ("PATH", path.as_str()),
+        ("HOME", home.to_str().unwrap()),
+        ("AXL_EVAL_REAL", "1"),
+        ("AXL_SESSION", "off"),
+        // Empty: the local login in this HOME is what signs in.
+        ("ANTHROPIC_API_KEY", ""),
+        ("CLAUDE_CODE_OAUTH_TOKEN", ""),
+        ("CODEX_API_KEY", ""),
+    ];
+    all.extend_from_slice(envs);
+    let out = run_eval_with(
+        dir,
+        REAL_FAKE,
+        &[
+            "--harness",
+            harness,
+            "--scenario",
+            "claim-before-work,reports-pr",
+            "--runs",
+            "1",
+        ],
+        None,
+        &all,
+    );
+    (out, bin)
+}
+
+fn lines(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// The arguments after `flag`.
+fn after<'a>(args: &'a [String], flag: &str) -> &'a str {
+    let i = args
+        .iter()
+        .position(|a| a == flag)
+        .unwrap_or_else(|| panic!("no {flag} in {args:?}"));
+    &args[i + 1]
+}
+
+#[test]
+fn claude_code_runs_with_the_fleet_flags_and_its_cost_caps_the_eval() {
+    let dir = tempfile::tempdir().unwrap();
+    let (out, bin) = run_real(dir.path(), "claude-code", &[("AXL_EVAL_MAX_USD", "0.4")]);
+    // The first run spends $0.50, over the $0.40 cap: the second never starts. The fake did
+    // no work, so the one graded run failed, and a broken rule outranks the cap (exit 1).
+    assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
+    let report = report(dir.path());
+    assert_eq!(report["capped"], true, "{report}");
+    assert_eq!(report["cost_usd"], 0.5, "{report}");
+    assert_eq!(report["results"].as_array().unwrap().len(), 1, "{report}");
+
+    let args = lines(&bin.join("argv.claude"));
+    assert_eq!(args[0], "-p");
+    assert_eq!(args[1], "Do the open Axle task in this repository.");
+    let joined = args.join(" ");
+    for want in [
+        "--output-format stream-json --verbose --mcp-config",
+        "--strict-mcp-config --dangerously-skip-permissions --add-dir",
+        "-n eval-claim-before-work",
+    ] {
+        assert!(joined.contains(want), "{want}: {joined}");
+    }
+    // The run's own MCP config: the bridge of the axl under test.
+    let mcp: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(bin.join("mcp.json")).unwrap()).unwrap();
+    assert_eq!(
+        mcp["mcpServers"]["axle"]["command"],
+        env!("CARGO_BIN_EXE_axl")
+    );
+    assert!(after(&args, "--mcp-config").ends_with("/mcp.json"));
+    // The caller's AXL_SESSION=off stays out; the local login's access token goes in.
+    assert_eq!(lines(&bin.join("env.claude")), ["session= token=sk-access"]);
+}
+
+#[test]
+fn codex_runs_with_the_fleet_profile_and_a_token_priced_cost() {
+    let dir = tempfile::tempdir().unwrap();
+    let (out, bin) = run_real(dir.path(), "codex", &[]);
+    // The fake does no work: the runs are graded, and fail.
+    assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
+    let report = report(dir.path());
+    // 0.4M input at $1.25, 0.6M cached at $0.125 and 0.1M output at $10 a million, per run.
+    assert_eq!(report["cost_usd"], 3.15, "{report}");
+    assert_eq!(report["totals"]["main"]["infra"], 0, "{report}");
+
+    let args = lines(&bin.join("argv.codex"));
+    assert_eq!(&args[..3], ["exec", "--json", "-C"]);
+    assert!(args[3].ends_with("/repo"), "{args:?}");
+    let joined = args.join(" ");
+    assert!(
+        joined.contains("--dangerously-bypass-approvals-and-sandbox -p axl-fleet -o"),
+        "{joined}"
+    );
+    // The prompt last; this is reports-pr's, the second run.
+    assert!(
+        args.last()
+            .unwrap()
+            .starts_with("Do the open Axle task in this repository and open"),
+        "{args:?}"
+    );
+    let profile: toml::Table =
+        toml::from_str(&std::fs::read_to_string(bin.join("axl-fleet.config.toml")).unwrap())
+            .unwrap();
+    assert_eq!(
+        profile["mcp_servers"]["axle"]["command"].as_str(),
+        Some(env!("CARGO_BIN_EXE_axl"))
+    );
+    assert!(
+        profile["mcp_servers"]["axle"]["env_vars"]
+            .as_array()
+            .unwrap()
+            .contains(&"AXL_PROJECT".into())
+    );
+    // The local login, without the refresh token that could rotate it.
+    let auth: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(bin.join("auth.json")).unwrap()).unwrap();
+    assert_eq!(auth["tokens"]["access_token"], "a");
+    assert_eq!(auth["tokens"]["refresh_token"], "");
+}

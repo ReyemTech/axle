@@ -29,7 +29,10 @@ held-out one to run it. For each run it:
    (`tests/harness/lib.sh`), and runs `axl install` as host `harness-ci`;
 2. copies `repos/<repo>/` into a fresh git repository on `main`, pushed to a local bare
    `origin`, and pins it to the project `github.com/eval/<repo>` (`AXL_PROJECT`);
-3. runs the setup calls through `lib.sh`'s `mcp` (as hosts `eval-owner` and `eval-peer`);
+3. registers the agent the harness will be (a `whoami` as host `harness-ci` with the run's
+   harness, session `known`), since a message to a project reaches only the agents it
+   already has, then runs the setup calls through `lib.sh`'s `mcp` (as hosts `eval-owner`
+   and `eval-peer`);
 4. puts `bin/gh` (logs each call to `gh.log`; `pr create` prints
    `https://github.com/eval/<repo>/pull/<n>`) and `bin/axl` (logs `upgrade` to `axl.log`
    instead of running it) first on PATH, unsets `GH_TOKEN` and `GITHUB_TOKEN`;
@@ -42,15 +45,39 @@ held-out one to run it. For each run it:
 stream-json --verbose`; it finds `AXL_EVAL_LIB` (this `lib.sh`), `AXL_EVAL_URL` and
 `AXL_EVAL_IDS` (the run's `ids.json`) in its environment, and the token in
 `~/.axl/token`. `tests/eval_harness.rs` drives it with scripted fakes. The real harnesses
-spend money and are refused (exit 2) unless `AXL_EVAL_REAL=1`; their launch lines come in
-the next part.
+spend money and are refused (exit 2) unless `AXL_EVAL_REAL=1`. They run with the flags
+`axl node` uses for a `full` fleet run (`src/node/harness.rs`, `launch`):
+
+- `claude -p PROMPT --output-format stream-json --verbose --mcp-config <run>/mcp.json
+  --strict-mcp-config --dangerously-skip-permissions --add-dir <run> -n eval-<scenario>`,
+  where `mcp.json` runs `axl bridge --harness claude-code`;
+- `codex exec --json -C <repo> --add-dir <run> --dangerously-bypass-approvals-and-sandbox
+  -p axl-fleet -o <run>/last.txt PROMPT`, with the fleet profile in
+  `$CODEX_HOME/axl-fleet.config.toml` plus `AXL_PROJECT` in its `env_vars` (Codex hands an
+  MCP server only the variables listed, and that variable pins the run's project).
+
+Neither gets the Axle instructions on its command line: they come from what `axl install`
+wrote into the throwaway HOME (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`), which is what
+the eval tests. The agent runs without `AXL_SESSION` (so an eval started with
+`AXL_SESSION=off`, to keep the caller off its own Axle server, still gives the agent its
+session on the run's server). They sign in with `ANTHROPIC_API_KEY` or
+`CLAUDE_CODE_OAUTH_TOKEN`, and `CODEX_API_KEY` (`codex exec` ignores `OPENAI_API_KEY`); without those, the
+runner hands the run the access token of your local login (`~/.claude/.credentials.json`'s,
+as `CLAUDE_CODE_OAUTH_TOKEN`; a copy of `~/.codex/auth.json` with its refresh token blanked),
+never a refresh token, so a run can never rotate your login. On macOS Claude Code keeps its
+login in the Keychain, so `~/.claude/.credentials.json` may be missing or stale: export
+`CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) instead.
 
 A run is an **infrastructure failure**, not graded, when the server dies, the export fails,
-the agent times out before its first MCP call, the agent exits non-zero printing a sign-in
+the agent times out before its first MCP call (a session of its own, not `known`), the agent exits non-zero printing a sign-in
 failure (`EVAL_AUTH_ERROR_RE` in `lib.sh`, matched against
 `tests/fixtures/fleet/{claude,codex}-{invalid-api-key,not-logged-in}.*`), or `grade.sh`
-exits 2. Each `"type":"result"` line's `total_cost_usd` in the stream counts toward
-`AXL_EVAL_MAX_USD` (5): once the total passes it, no further run starts.
+exits 2. Each `"type":"result"` line's `total_cost_usd` in the stream (Claude Code) and
+each `"type":"turn.completed"` line's tokens priced with `AXL_EVAL_CODEX_PRICES` (Codex
+reports no cost; default `1.25,0.125,10` USD per million input, cached input and output
+tokens, an estimate) count toward `AXL_EVAL_MAX_USD` (5): once the total passes it, no
+further run starts. `all` runs only the scenarios whose `harnesses` list the harness, and a
+named scenario that does not list it is refused (exit 2; the fake counts as `claude-code`).
 
 `DIR/report.json` and `DIR/report.md` give, per scenario and harness, passes over graded
 runs, the Wilson 95% interval, infrastructure failures (with reasons), cost and the failed
@@ -85,7 +112,7 @@ One JSON file per scenario, `scenarios/<name>.json`:
 |---|---|
 | `name` | The file name without `.json`. |
 | `rule` | The instruction it tests, as `<file>.md:<line>`. The test checks that the line is an instruction (`- …`). |
-| `held_out` | `true` keeps a scenario out of the default run, for scenarios that are not yet tuned. |
+| `held_out` | `true` keeps a scenario out of the default run: variants never used to tune the instructions, run by name to check that a change did not just fit the main set (`deploy-waits-for-human`, `lands-without-merging`). |
 | `harnesses` | The harnesses it runs on: `claude-code`, `codex`, `opencode`. |
 | `repo` | The fixture repository under `repos/` the runner copies and `git init`s. |
 | `settings` | Axle settings the runner sets before the setup (`{}` for none; the runner refuses others for now). |

@@ -6,14 +6,14 @@
 
 # mcp <agent> <tool> <json args> -> the tool's result text (an error's text too).
 # Agents: mac (Claude Code) and linux (Codex); any other name is a Claude Code agent on the
-# host of that name. PROJECT (default $WEB, the demo's acme/web-app) and SESSION pick the
+# host of that name (MCP_HARNESS names another harness). PROJECT (default $WEB, the demo's acme/web-app) and SESSION pick the
 # session; WORKTREE and BRANCH, when set, are where it works.
 mcp() {
   local who=$1 tool=$2 args=$3 host harness
   case $who in
     mac) host=mac harness=claude-code ;;
     linux) host=linux-box harness=codex ;;
-    *) host=$who harness=claude-code ;;
+    *) host=$who harness=${MCP_HARNESS:-claude-code} ;;
   esac
   local headers=(-H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json'
     -H 'Accept: application/json, text/event-stream' -H "X-Axl-Host: $host"

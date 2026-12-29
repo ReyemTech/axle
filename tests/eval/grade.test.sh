@@ -78,10 +78,11 @@ for fx in "$here"/fixtures/*.json; do
 done
 
 # Every scenario is valid and its rule names a line of the agent instructions.
-count=0
+count=0 held=0
 for s in "$here"/scenarios/*.json; do
   count=$((count + 1))
   file=$(basename "$s")
+  [[ $(jq -r .held_out "$s") == true ]] && held=$((held + 1))
   errors=$(jq -r -L "$here" --arg f "$file" 'include "checks"; scenario_errors($f)[]' "$s" 2>&1) ||
     errors="not valid JSON: $errors"
   rule=$(jq -r .rule "$s")
@@ -94,7 +95,7 @@ for s in "$here"/scenarios/*.json; do
     pass "scenario $file"
   fi
 done
-if [[ $count == 9 ]]; then pass "9 scenarios"; else fail "expected 9 scenarios, found $count"; fi
+if [[ $count/$held == 11/2 ]]; then pass "11 scenarios, 2 held out"; else fail "expected 11 scenarios, 2 held out; found $count, $held held out"; fi
 
 # An invalid scenario is refused: an unknown check, a parameter missing, a reference to a
 # save that does not exist, an unknown event kind.
