@@ -1377,14 +1377,18 @@ pub(super) async fn merge(
             prs,
         })
     };
+    // Whether this request holds the id's reservation: taken over from an abandoned one.
+    let mut held = false;
     if let Some(p) = state
         .store
         .operator_task_dispatch(op.token, request_id)
         .await
         .map_err(ApiError::internal)?
-        && let Some(prs) = recorded_merge(&state, &op, &p, id, &asked).await?
     {
-        return Ok(accepted(prs));
+        match recorded_merge(&state, &op, &p, id, &asked).await? {
+            Some(prs) => return Ok(accepted(prs)),
+            None => held = true,
+        }
     }
     if state
         .store
@@ -1405,11 +1409,12 @@ pub(super) async fn merge(
         completed: false,
         created_at: state.clock.now(),
     };
-    if !state
-        .store
-        .insert_operator_task_dispatch(&reserved)
-        .await
-        .map_err(ApiError::internal)?
+    if !held
+        && !state
+            .store
+            .insert_operator_task_dispatch(&reserved)
+            .await
+            .map_err(ApiError::internal)?
     {
         let p = state
             .store
@@ -1417,11 +1422,10 @@ pub(super) async fn merge(
             .await
             .map_err(ApiError::internal)?
             .ok_or_else(|| ApiError::internal("merge idempotency row disappeared"))?;
-        return match recorded_merge(&state, &op, &p, id, &asked).await? {
-            Some(prs) => Ok(accepted(prs)),
-            // Another request held the reservation, abandoned, and it was just removed.
-            None => Err(conflict("merge_in_progress")),
-        };
+        if let Some(prs) = recorded_merge(&state, &op, &p, id, &asked).await? {
+            return Ok(accepted(prs));
+        }
+        // Taken over from an abandoned holder: this request goes on with it.
     }
     let status = match state
         .delivery
@@ -1486,8 +1490,8 @@ const MERGE_RESERVATION_TTL: time::Duration = time::Duration::minutes(2);
 /// What a request meeting the ledger row `p` of its id answers. Another task or body:
 /// `request_id_reused`. Completed: the PRs it accepted. Still reserved: `merge_in_progress`,
 /// unless its marks are in (the stack's bottom PR, written last, carries its id), when the
-/// row is completed now. None of these writes a mark. `Ok(None)`: an abandoned reservation
-/// (older than `MERGE_RESERVATION_TTL`, no mark) was removed, so the request goes on.
+/// row is completed now. None of these writes a mark. `Ok(None)`: this request took over an
+/// abandoned reservation (older than `MERGE_RESERVATION_TTL`, no mark) and goes on with it.
 async fn recorded_merge(
     state: &AppState,
     op: &Operator,
@@ -1516,12 +1520,16 @@ async fn recorded_merge(
         .map_err(ApiError::internal)?
         .filter(|s| s.intent.as_deref() == Some(intent.as_str()))
     else {
-        if p.created_at + MERGE_RESERVATION_TTL < state.clock.now() {
-            state
+        // Abandoned: taken over only while it is still the reservation read, so of two
+        // retries racing for it one goes on and the other waits.
+        let now = state.clock.now();
+        if p.created_at + MERGE_RESERVATION_TTL < now
+            && state
                 .store
-                .settle_operator_task_dispatch(op.token, p.request_id, None)
+                .take_over_operator_task_dispatch(op.token, p.request_id, p.created_at, now)
                 .await
-                .map_err(ApiError::internal)?;
+                .map_err(ApiError::internal)?
+        {
             return Ok(None);
         }
         return Err(conflict("merge_in_progress"));

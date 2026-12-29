@@ -106,4 +106,29 @@ impl SqliteStore {
         tx.commit().await?;
         Ok(())
     }
+
+    pub(super) async fn take_over_operator_task_dispatch(
+        &self,
+        token: crate::domain::TokenId,
+        request_id: uuid::Uuid,
+        seen_at: time::OffsetDateTime,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
+        let mut tx = self.db.write().await?;
+        let result = sqlx::query(
+            "UPDATE operator_task_dispatches SET created_at = ?5\n\
+             WHERE scope_id = ?1 AND token_id = ?2 AND request_id = ?3 AND completed = 0\n\
+               AND created_at = ?4",
+        )
+        .bind(in_scope)
+        .bind(token.to_string())
+        .bind(request_id.to_string())
+        .bind(ts::enc(seen_at))
+        .bind(ts::enc(now))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() == 1)
+    }
 }

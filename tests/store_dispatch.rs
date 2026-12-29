@@ -89,6 +89,56 @@ store_matrix!(operator_request_settles_pending_only, |store: Arc<
     assert_eq!(row.payload, done);
 });
 
+store_matrix!(operator_request_takeover_has_one_winner, |store: Arc<
+    dyn Store,
+>| async move {
+    let t0 = time::OffsetDateTime::UNIX_EPOCH + time::Duration::days(1);
+    let request = OperatorTaskDispatch {
+        token: TokenId::new(),
+        request_id: uuid::Uuid::now_v7(),
+        task: TaskId::new(),
+        payload: r#"{"merge":{}}"#.into(),
+        completed: false,
+        created_at: t0,
+    };
+    assert!(store.insert_operator_task_dispatch(&request).await.unwrap());
+    // Two retries read the same abandoned reservation; the first takes it over.
+    let (a, b) = (
+        t0 + time::Duration::minutes(5),
+        t0 + time::Duration::minutes(6),
+    );
+    assert!(
+        store
+            .take_over_operator_task_dispatch(request.token, request.request_id, t0, a)
+            .await
+            .unwrap()
+    );
+    // The second's takeover matches nothing now: it loses, and the winner's row stays.
+    assert!(
+        !store
+            .take_over_operator_task_dispatch(request.token, request.request_id, t0, b)
+            .await
+            .unwrap()
+    );
+    let row = store
+        .operator_task_dispatch(request.token, request.request_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((row.created_at, row.completed), (a, false));
+    // A completed request is never taken over.
+    store
+        .settle_operator_task_dispatch(request.token, request.request_id, Some("{}"))
+        .await
+        .unwrap();
+    assert!(
+        !store
+            .take_over_operator_task_dispatch(request.token, request.request_id, a, b)
+            .await
+            .unwrap()
+    );
+});
+
 pg_scope_matrix!(operator_dispatch_id_isolated_between_scopes, |a: Arc<
     dyn Store,
 >,

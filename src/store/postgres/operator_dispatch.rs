@@ -100,4 +100,26 @@ impl PostgresStore {
         tx.commit().await?;
         Ok(())
     }
+
+    pub(super) async fn take_over_operator_task_dispatch(
+        &self,
+        token: crate::domain::TokenId,
+        request_id: uuid::Uuid,
+        seen_at: time::OffsetDateTime,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let mut tx = self.db.write().await?;
+        let result = sqlx::query(
+            "UPDATE operator_task_dispatches SET created_at = $4\n\
+             WHERE token_id = $1 AND request_id = $2 AND NOT completed AND created_at = $3",
+        )
+        .bind(token.as_uuid())
+        .bind(request_id)
+        .bind(seen_at)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() == 1)
+    }
 }
