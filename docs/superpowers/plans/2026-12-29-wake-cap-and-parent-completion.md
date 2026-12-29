@@ -55,7 +55,7 @@
 - [ ] Add failing tests for current child evidence, stale/missing/dirty/failing checks, closed-child requirements, parent-push precedence, and leaf behavior.
 - [ ] Resolve direct-child evidence for each approved parent spec without fabricating a parent push.
 - [ ] Carry child identities, current heads, and check-event identities into guarded completion; recheck them transactionally in both stores.
-- [ ] Run focused completion/store tests and relevant PostgreSQL matrix tests.
+- [ ] Run focused targets `cargo test --test server mcp_tools::parent_completion_`, `cargo test --test store_ship store_delivery::parent_completion_`, and `cargo test --test store_work store_auto_complete::`; repeat affected store matrices with PostgreSQL configured.
 
 ### Task 3: Docs and final focused verification
 
