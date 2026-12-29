@@ -122,6 +122,19 @@ approved specs is not affected, and neither is one whose plan was approved befor
 The task page and board name the first spec still holding auto-complete at the current PR
 head and tell the owner to run `axl check` on the branch.
 
+A coordinator can explicitly complete a parent that has no push of its own. Close every
+direct child first. At least one must be done. For each approved parent spec, a done
+child must have a clean, passing check at its current pushed head, with no unpushed work.
+The report must name the parent's spec file and return `pass` or `xfail` for the approved
+name and command.
+Different children can cover different specs. Cancelled children contribute no results.
+
+For a child that supplies evidence, put its short ID first and the parent's short ID in the
+same branch name, for example `feat/axl-1234abcd-axl-5678ef90-login`. Pin the child's
+workspace to that branch, commit the spec file, run `axl check --all` from a clean worktree
+and push the checked commit before closing the child. The completion event records which
+child and commit covered each spec. A parent with a recorded push uses its own head.
+
 The result is the agent's own report. The CI job below runs the same commands where nobody
 can skip them; until a repository has it, treat a status as the agent's claim.
 

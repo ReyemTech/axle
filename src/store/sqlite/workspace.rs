@@ -254,17 +254,16 @@ impl SqliteStore {
         .bind(task.to_string())
         .fetch_optional(&mut *self.db.read().await?)
         .await?;
-        row.map(|r| {
-            let at: String = r.try_get("pushed_at")?;
-            let session: String = r.try_get("pushed_session")?;
-            Ok(TaskPush {
-                session: uuid_of(&session)?,
-                branch: r.try_get("pushed_branch")?,
-                head: r.try_get("pushed_head")?,
-                unpushed: r.try_get("pushed_unpushed")?,
-                at: ts::dec(&at)?,
-            })
-        })
-        .transpose()
+        row.as_ref().map(push_from).transpose()
     }
+}
+
+pub(super) fn push_from(row: &sqlx::sqlite::SqliteRow) -> StoreResult<TaskPush> {
+    Ok(TaskPush {
+        session: uuid_of(row.try_get("pushed_session")?)?,
+        branch: row.try_get("pushed_branch")?,
+        head: row.try_get("pushed_head")?,
+        unpushed: row.try_get("pushed_unpushed")?,
+        at: ts::dec(row.try_get("pushed_at")?)?,
+    })
 }

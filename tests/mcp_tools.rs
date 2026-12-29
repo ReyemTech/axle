@@ -7272,7 +7272,6 @@ store_matrix!(plan_auto_via_mcp, |store: Arc<dyn Store>| async move {
     assert!(now["next_step"].as_str().unwrap().contains("go ahead"));
     lead.cancel().await.unwrap();
 });
-
 store_matrix!(
     mcp_tools_claim_reports_best_effort_stale_base,
     |store: Arc<dyn Store>| async move {
@@ -7345,6 +7344,166 @@ store_matrix!(
     }
 );
 
+/// An approved parent and a separately pinned child, as a coordinator and builder use them.
+struct ParentCompletion {
+    server: Server,
+    owner: Client,
+    session: String,
+    parent: TaskId,
+    child: TaskId,
+    branch: String,
+}
+
+impl ParentCompletion {
+    async fn new(store: Arc<dyn Store>) -> Self {
+        let server = start(store).await;
+        let session = uuid::Uuid::now_v7().to_string();
+        let owner = server
+            .connect(&[
+                ("x-axl-project", PROJECT),
+                ("x-axl-host", "builder"),
+                ("x-axl-harness", "codex"),
+                ("x-axl-session", &session),
+            ])
+            .await;
+        let parent = ok(
+            &owner,
+            "task_create",
+            json!({"title":"Coordinator", "body":"parent", "requires_plan":true}),
+        )
+        .await;
+        let parent: TaskId = parent["id"].as_str().unwrap().parse().unwrap();
+        ok(&owner, "task_claim", json!({"id":parent})).await;
+        let plan = ok(&owner, "task_propose_plan", json!({"id":parent,"plan":"plan","specs":[
+            {"name":"login","given":"user","when":"login","then":"success","run":"cargo test login"},
+            {"name":"logout","given":"user","when":"logout","then":"success","run":"cargo test logout"}
+        ]})).await;
+        server
+            .tasks
+            .approve_plan(
+                parent,
+                plan["plan_message"].as_str().unwrap().parse().unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            call(
+                &owner,
+                "task_complete",
+                json!({"id":parent, "summary":"leaf"})
+            )
+            .await
+            .0
+        );
+        let child = ok(
+            &owner,
+            "task_create",
+            json!({"title":"Builder","body":"child","parent":parent}),
+        )
+        .await;
+        let child: TaskId = child["id"].as_str().unwrap().parse().unwrap();
+        let branch = format!("feat/{}-{}", short_id(child), short_id(parent));
+        ok(&owner, "task_claim", json!({"id":child})).await;
+        ok(
+            &owner,
+            "task_update",
+            json!({"id":child,"workspace":{"path":"/w/child","branch":branch}}),
+        )
+        .await;
+        Self {
+            server,
+            owner,
+            session,
+            parent,
+            child,
+            branch,
+        }
+    }
+
+    async fn push(&self, head: &str) {
+        let (status, reply) = v1_post(
+            &self.server,
+            "push",
+            json!({"session_id":self.session,"path":"/w/child",
+            "branch":self.branch,"head":head,"unpushed":false}),
+        )
+        .await;
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(
+            self.server
+                .store
+                .task_push(self.child)
+                .await
+                .unwrap()
+                .unwrap()
+                .head,
+            head
+        );
+    }
+
+    fn report(&self, head: &str) -> Value {
+        let mut report = check_body(&self.session, head, "pass", None);
+        report["branch"] = json!(self.branch);
+        report["specs"] = json!(
+            ["login", "logout"].map(|name| json!({"file":short_id(self.parent),
+            "name":name,"run":format!("cargo test {name}"),"expect":"pass","passed":true}))
+        );
+        report
+    }
+
+    async fn check(&self, report: Value) {
+        let (status, reply) = v1_post(&self.server, "checks", report).await;
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&reply).unwrap()["tasks"],
+            json!([short_id(self.child)])
+        );
+    }
+
+    async fn complete(&self, id: TaskId) -> (bool, String) {
+        call(
+            &self.owner,
+            "task_complete",
+            json!({"id":id,"summary":"finished"}),
+        )
+        .await
+    }
+}
+
+store_matrix!(
+    parent_completion_accepts_current_child_spec_evidence,
+    |store| async move {
+        let f = ParentCompletion::new(store).await;
+        let head = "a".repeat(40);
+        f.push(&head).await;
+        // Sessionless check routing also recognizes the child from the first ID on the branch.
+        let mut report = f.report(&head);
+        report.as_object_mut().unwrap().remove("session_id");
+        report["project_key"] = json!(PROJECT);
+        report["host"] = json!("builder");
+        f.check(report).await;
+        assert!(f.complete(f.parent).await.0, "child still open");
+        assert!(!f.complete(f.child).await.0);
+        let (error, reply) = f.complete(f.parent).await;
+        assert!(!error, "{reply}");
+        assert!(f.server.store.task_push(f.parent).await.unwrap().is_none());
+        let event = f
+            .server
+            .store
+            .task_events(f.parent)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|e| e.kind == TaskEventKind::Done)
+            .unwrap();
+        let evidence = &event.payload.unwrap()["child_spec_evidence"];
+        for name in ["login", "logout"] {
+            assert_eq!(evidence[name]["child"], json!(f.child));
+            assert_eq!(evidence[name]["head"], head);
+        }
+    }
+);
+
 store_matrix!(
     mcp_tools_claim_succeeds_without_stale_base_data,
     |store: Arc<dyn Store>| async move {
@@ -7359,5 +7518,176 @@ store_matrix!(
         let claimed = ok(&agent, "task_claim", json!({"id": created["id"]})).await;
         assert_eq!(claimed["stale_base"]["available"], false, "{claimed}");
         agent.cancel().await.unwrap();
+    }
+);
+
+store_matrix!(
+    parent_completion_rejects_stale_child_evidence,
+    |store| async move {
+        let f = ParentCompletion::new(store).await;
+        let first = "a".repeat(40);
+        f.push(&first).await;
+        f.check(f.report(&first)).await;
+        f.push(&"b".repeat(40)).await;
+        assert!(!f.complete(f.child).await.0);
+        let (error, reply) = f.complete(f.parent).await;
+        assert!(error && reply.contains("login"), "{reply}");
+    }
+);
+
+store_matrix!(
+    parent_completion_rejects_invalid_reports,
+    |store| async move {
+        let f = ParentCompletion::new(store).await;
+        let head = "a".repeat(40);
+        f.push(&head).await;
+        f.check(f.report(&head)).await;
+        let check = f
+            .server
+            .store
+            .latest_check(f.child, &head)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!f.complete(f.child).await.0);
+        // A newer check at the same head always supersedes the original passing report.
+        for (field, value) in [
+            ("dirty", json!(true)),
+            ("passed", json!(false)),
+            ("specs", json!([])),
+            ("file", json!(short_id(f.child))),
+            ("file", Value::Null),
+            ("run", json!("cargo test changed")),
+            ("expect", json!("fail")),
+            ("spec_passed", json!(false)),
+            ("timed_out", json!(true)),
+            ("no_tests_matched", json!(true)),
+            ("missing", json!(true)),
+        ] {
+            let mut event = check.clone();
+            event.id = uuid::Uuid::now_v7();
+            let payload = event.payload.as_mut().unwrap();
+            match field {
+                "dirty" | "passed" | "specs" => payload[field] = value,
+                "spec_passed" => payload["specs"][1]["passed"] = value,
+                "missing" => {
+                    payload["specs"].as_array_mut().unwrap().pop();
+                }
+                _ => payload["specs"][1][field] = value,
+            }
+            f.server.store.append_task_event(&event).await.unwrap();
+            let (error, reply) = f.complete(f.parent).await;
+            assert!(error, "{field}: {reply}");
+        }
+    }
+);
+
+store_matrix!(
+    parent_completion_preserves_parent_push_precedence,
+    |store| async move {
+        let f = ParentCompletion::new(store).await;
+        let head = "a".repeat(40);
+        f.push(&head).await;
+        f.check(f.report(&head)).await;
+        assert!(!f.complete(f.child).await.0);
+        let own = "b".repeat(40);
+        ok(
+            &f.owner,
+            "task_update",
+            json!({"id":f.parent,"workspace":{"path":"/w/parent","branch":"feat/parent"}}),
+        )
+        .await;
+        let (status, reply) = v1_post(
+            &f.server,
+            "push",
+            json!({"session_id":f.session,"path":"/w/parent",
+        "branch":"feat/parent","head":own,"unpushed":false}),
+        )
+        .await;
+        assert_eq!(status, 200, "{reply}");
+        let (error, reply) = f.complete(f.parent).await;
+        assert!(error && reply.contains(&own[..12]), "{reply}");
+        let mut report = f.report(&own);
+        report["branch"] = json!("feat/parent");
+        let (status, reply) = v1_post(&f.server, "checks", report).await;
+        assert_eq!(status, 200, "{reply}");
+        assert!(!f.complete(f.parent).await.0);
+    }
+);
+
+store_matrix!(
+    parent_completion_cancelled_child_cannot_supply_evidence,
+    |store| async move {
+        let f = ParentCompletion::new(store).await;
+        let head = "a".repeat(40);
+        f.push(&head).await;
+        f.check(f.report(&head)).await;
+        f.server
+            .tasks
+            .cancel(axle::service::tasks::Caller::Human, f.child)
+            .await
+            .unwrap();
+        assert!(f.complete(f.parent).await.0);
+    }
+);
+
+store_matrix!(
+    parent_completion_can_cover_specs_across_done_children,
+    |store| async move {
+        let f = ParentCompletion::new(store).await;
+        let second = ok(
+            &f.owner,
+            "task_create",
+            json!({"parent":f.parent,"title":"Second builder","body":"logout"}),
+        )
+        .await;
+        let second: TaskId = second["id"].as_str().unwrap().parse().unwrap();
+        ok(&f.owner, "task_claim", json!({"id":second})).await;
+        let branch = format!("feat/{}-{}", short_id(second), short_id(f.parent));
+        ok(
+            &f.owner,
+            "task_update",
+            json!({"id":second,"workspace":{"path":"/w/second","branch":branch}}),
+        )
+        .await;
+        let first_head = "a".repeat(40);
+        let second_head = "b".repeat(40);
+        f.push(&first_head).await;
+        let mut first = f.report(&first_head);
+        first["specs"].as_array_mut().unwrap().pop();
+        f.check(first).await;
+        let (status, reply) = v1_post(
+            &f.server,
+            "push",
+            json!({"session_id":f.session,"path":"/w/second",
+        "branch":branch,"head":second_head,"unpushed":false}),
+        )
+        .await;
+        assert_eq!(status, 200, "{reply}");
+        let mut report = f.report(&second_head);
+        report["branch"] = json!(branch);
+        report["specs"].as_array_mut().unwrap().remove(0);
+        // A settled xfail follows the same status semantics as the parent's own evidence.
+        report["specs"][0]["passed"] = json!(false);
+        report["specs"][0]["expect"] = json!("fail");
+        let (status, reply) = v1_post(&f.server, "checks", report).await;
+        assert_eq!(status, 200, "{reply}");
+        assert!(!f.complete(f.child).await.0);
+        assert!(!f.complete(second).await.0);
+        let (error, reply) = f.complete(f.parent).await;
+        assert!(!error, "{reply}");
+        let event = f
+            .server
+            .store
+            .task_events(f.parent)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|e| e.kind == TaskEventKind::Done)
+            .unwrap();
+        let evidence = &event.payload.unwrap()["child_spec_evidence"];
+        assert_eq!(evidence["login"]["child"], json!(f.child));
+        assert_eq!(evidence["logout"]["child"], json!(second));
+        assert_eq!(evidence["logout"]["head"], second_head);
     }
 );

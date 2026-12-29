@@ -243,15 +243,16 @@ impl PostgresStore {
         .bind(task.as_uuid())
         .fetch_optional(&mut *self.db.read().await?)
         .await?;
-        row.map(|r| {
-            Ok(TaskPush {
-                session: r.try_get::<Uuid, _>("pushed_session")?.into(),
-                branch: r.try_get("pushed_branch")?,
-                head: r.try_get("pushed_head")?,
-                unpushed: r.try_get("pushed_unpushed")?,
-                at: r.try_get("pushed_at")?,
-            })
-        })
-        .transpose()
+        row.as_ref().map(push_from).transpose()
     }
+}
+
+pub(super) fn push_from(row: &sqlx::postgres::PgRow) -> StoreResult<TaskPush> {
+    Ok(TaskPush {
+        session: row.try_get::<Uuid, _>("pushed_session")?.into(),
+        branch: row.try_get("pushed_branch")?,
+        head: row.try_get("pushed_head")?,
+        unpushed: row.try_get("pushed_unpushed")?,
+        at: row.try_get("pushed_at")?,
+    })
 }

@@ -190,6 +190,15 @@ impl Status {
 /// (`Store::latest_check`); `file` is the task's short id. A run on uncommitted changes
 /// reports nothing for the head.
 pub fn outcomes(approved: &[Spec], file: &str, check: Option<&TaskEvent>) -> Vec<(String, Status)> {
+    outcomes_for_file(approved, file, check, true)
+}
+
+fn outcomes_for_file(
+    approved: &[Spec],
+    file: &str,
+    check: Option<&TaskEvent>,
+    allow_fileless: bool,
+) -> Vec<(String, Status)> {
     let payload = check.and_then(|e| e.payload.as_ref());
     let reported: Vec<Reported> = payload
         .filter(|p| p.get("dirty").and_then(serde_json::Value::as_bool) != Some(true))
@@ -199,9 +208,9 @@ pub fn outcomes(approved: &[Spec], file: &str, check: Option<&TaskEvent>) -> Vec
     approved
         .iter()
         .map(|spec| {
-            let r = reported
-                .iter()
-                .find(|r| r.name == spec.name && r.file.as_deref().is_none_or(|f| f == file));
+            let r = reported.iter().find(|r| {
+                r.name == spec.name && r.file.as_deref().map_or(allow_fileless, |f| f == file)
+            });
             let status = match r {
                 None => Status::Unreported,
                 Some(r) if r.run.trim() != spec.run.trim() => Status::Drift,
@@ -280,6 +289,105 @@ pub async fn status(
         &crate::domain::short_id(task),
         check.as_ref(),
     ))
+}
+
+/// The explicit completion's spec gate. A parent push, when present, is authoritative.
+pub(super) enum CompletionEvidence {
+    OwnPush(String),
+    Children {
+        guards: Vec<crate::store::ChildSpecGuard>,
+        sources: std::collections::BTreeMap<String, serde_json::Value>,
+    },
+}
+
+pub(super) async fn completion_evidence(
+    store: &dyn Store,
+    task: TaskId,
+) -> Result<Option<CompletionEvidence>, super::tasks::TaskError> {
+    use super::tasks::TaskError;
+    use crate::domain::{TaskStatus, short_id};
+    use crate::store::{ChildSpecGuard, TaskFilter};
+
+    let approved = approved(&store.task_events(task).await?)
+        .map(of)
+        .unwrap_or_default();
+    if approved.is_empty() {
+        return Ok(None);
+    }
+    let file = short_id(task);
+    if let Some(push) = store.task_push(task).await? {
+        let check = store.latest_check(task, &push.head).await?;
+        let statuses = outcomes(&approved, &file, check.as_ref());
+        if let Some(why) = pending(&statuses, &push.head) {
+            return Err(TaskError::SpecsPending(why));
+        }
+        return Ok(Some(CompletionEvidence::OwnPush(push.head)));
+    }
+    let mut children = store
+        .list_tasks(&TaskFilter {
+            parent: Some(task),
+            ..Default::default()
+        })
+        .await?;
+    if children.is_empty() {
+        return Err(TaskError::SpecsPending(
+            "the task has approved acceptance specs and no recorded push".into(),
+        ));
+    }
+    if let Some(child) = children
+        .iter()
+        .find(|child| !matches!(child.status, TaskStatus::Done | TaskStatus::Cancelled))
+    {
+        return Err(TaskError::SpecsPending(format!(
+            "direct child {} is still {}",
+            short_id(child.id),
+            child.status.as_str()
+        )));
+    }
+    children.sort_by_key(|child| child.id);
+    let mut guards = Vec::with_capacity(children.len());
+    let mut sources = std::collections::BTreeMap::new();
+    for child in children {
+        let push = store.task_push(child.id).await?;
+        let check = match &push {
+            Some(push) => store.latest_check(child.id, &push.head).await?,
+            None => None,
+        };
+        if child.status == TaskStatus::Done
+            && let (Some(push), Some(check)) = (&push, &check)
+            && !push.unpushed
+            && push.branch.contains(&file)
+            && push.branch.contains(&short_id(child.id))
+            && super::guardrails::event_passed(check)
+        {
+            // File-less reports can satisfy the reporting task itself, but cannot
+            // identify another task's approved spec.
+            for (name, status) in outcomes_for_file(&approved, &file, Some(check), false) {
+                if status.ok() {
+                    sources.entry(name).or_insert_with(|| serde_json::json!({
+                        "child": child.id, "head": push.head, "check": check.id, "status":status,
+                    }));
+                }
+            }
+        }
+        guards.push(ChildSpecGuard {
+            child: child.id,
+            status: child.status,
+            version: child.version,
+            push,
+            check: check.map(|event| event.id),
+        });
+    }
+    if let Some(missing) = approved
+        .iter()
+        .find(|spec| !sources.contains_key(&spec.name))
+    {
+        return Err(TaskError::SpecsPending(format!(
+            "spec `{}` has no current passing evidence on a done direct child",
+            missing.name
+        )));
+    }
+    Ok(Some(CompletionEvidence::Children { guards, sources }))
 }
 
 #[cfg(test)]

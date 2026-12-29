@@ -469,6 +469,7 @@ impl DeliveryService {
             },
             link: None,
             push_head: None,
+            child_specs: None,
             released_only,
         };
         let Some(done) = self.store.complete_task(&req).await? else {
