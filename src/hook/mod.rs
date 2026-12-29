@@ -1759,12 +1759,17 @@ fn put_wake_record(path: &Path, session: SessionId, record: session_file::Channe
 }
 
 /// Records the named account this Codex session runs on (`AXL_ACCOUNT`, set by
-/// `axl codex --account`) for the bridge, which Codex starts without it. Silent on failure.
+/// `axl codex --account`) for the bridge, which Codex starts without it. Every Codex hook
+/// that finds the bridge's session calls this, so a SessionStart that ran before the session
+/// file existed is caught up by the next PostToolUse or Stop; it writes only when the
+/// marker is missing or names another account. Silent on failure.
 fn remember_codex_account(home: &Path, pid: u32, env: &(dyn Fn(&str) -> Option<String> + Sync)) {
     let path = crate::accounts::session_account_path(home, pid);
     match crate::accounts::Running::from_vars(crate::accounts::Harness::Codex, env).name {
         Some(name) if crate::accounts::valid_name(&name) => {
-            let _ = std::fs::write(path, name);
+            if crate::accounts::session_account(home, pid).as_deref() != Some(name.as_str()) {
+                let _ = std::fs::write(path, name);
+            }
         }
         _ => {
             let _ = std::fs::remove_file(path);
@@ -1840,9 +1845,7 @@ async fn remember_codex_thread(
     let Some((pid, _)) = find_session(home, Harness::Codex) else {
         return CodexBinding::NotApplicable;
     };
-    if event == Event::SessionStart {
-        remember_codex_account(home, pid, env);
-    }
+    remember_codex_account(home, pid, env);
     let empty = Value::Object(Default::default());
     let evidence = match (event, payload.tool_name.as_deref()) {
         (Event::SessionStart, _) => Evidence::Start,
