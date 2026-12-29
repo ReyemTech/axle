@@ -353,7 +353,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 89] = [
+pub static KEYS: [KeySpec; 90] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -1175,6 +1175,19 @@ pub static KEYS: [KeySpec; 89] = [
         gated: false,
         from_file: true,
         default: || json!(3),
+    },
+    KeySpec {
+        key: "work.max_parallel_plans",
+        label: "Parallel plans",
+        help: "Most plans (live planning leases; a submitted plan waiting on you does not \
+               count) one session is drafting and still given a task that needs a plan. The \
+               build cap does not apply to those.",
+        kind: Kind::Int { min: 1, max: 16 },
+        per_project: true,
+        enforced: true,
+        gated: false,
+        from_file: true,
+        default: || json!(2),
     },
     KeySpec {
         key: "tasks.duplicate_min_score",
@@ -3477,6 +3490,15 @@ impl Effective {
             .as_u64()
             .and_then(|n| u32::try_from(n).ok())
             .unwrap_or(3)
+    }
+
+    /// `work.max_parallel_plans`: the most live `planning` leases one session may hold and
+    /// still be routed a task that needs a plan (which skips `work.max_parallel_builds`).
+    pub fn max_parallel_plans(&self) -> u32 {
+        self.value("work.max_parallel_plans")
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(2)
     }
 
     /// `review.max_rounds`.

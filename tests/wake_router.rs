@@ -206,6 +206,13 @@ impl Env {
             delivery_stage: None,
             block: None,
         };
+        self.insert(task).await
+    }
+
+    /// Inserts `task` as the human created it, with its first message.
+    async fn insert(&self, task: Task) -> Task {
+        let now = self.now();
+        let project = task.project_id;
         let event = TaskEvent {
             id: uuid::Uuid::now_v7(),
             task_id: task.id,
@@ -3745,4 +3752,203 @@ async fn sent_after_long_hold_is_answered_not_undelivered() {
     assert!(sent.iter().all(|s| s.at < claimed[0].at));
     assert!(expired_details(&env, a.session.id).await.is_empty());
     assert_eq!(unanswered(&env, a.session.id).await, 0);
+}
+
+/// A queued `requires_plan` task in `PROJECT` with no plan yet.
+async fn plan_task(env: &Env, title: &str) -> Task {
+    let project = env.project(PROJECT).await;
+    env.task_row(project, title, Eligibility::default(), true, None)
+        .await
+}
+
+/// Writing a plan takes no build slot: a session at its build cap (3/3) is still routed a
+/// task that needs a plan.
+#[tokio::test]
+async fn routes_a_plan_task_to_a_session_at_its_build_cap() {
+    let env = Env::new().await;
+    let s = env.session("s").await;
+    claim_capped(&env, &s).await;
+    let task = plan_task(&env, "needs a plan").await;
+    let out = env
+        .wake
+        .route(&task, WakeTrigger::Queue, None)
+        .await
+        .unwrap();
+    assert_eq!(routed_to(out), s.session.id);
+    assert!(
+        !skipped_details(&env, s.session.id)
+            .await
+            .iter()
+            .any(|d| d.starts_with("live_claim_cap"))
+    );
+}
+
+/// A session drafting `work.max_parallel_plans` plans is refused a plan_only task, and the
+/// skip names the plan cap.
+#[tokio::test]
+async fn route_logs_a_live_plan_cap_refusal() {
+    let env = Env::new().await;
+    let s = env.session("s").await;
+    let project = env.project(PROJECT).await;
+    settings::set(
+        &*env.store,
+        env.now(),
+        SettingScope::Project(project),
+        "work.max_parallel_plans",
+        &serde_json::json!(2),
+    )
+    .await
+    .unwrap();
+    for title in ["plan 1", "plan 2"] {
+        env.drafting(&s, title).await;
+    }
+    env.idle(&s).await;
+    let mut task = env
+        .task_row(project, "plan this", Eligibility::default(), false, None)
+        .await;
+    // Rebuilt as a plan_only task: the human pressed Plan this on it.
+    task.id = TaskId::new();
+    task.plan_only = true;
+    let task = env.insert(task).await;
+    let out = env
+        .wake
+        .route(&task, WakeTrigger::Queue, None)
+        .await
+        .unwrap();
+    assert_eq!(out, RouteOutcome::Queued);
+    assert_eq!(
+        skipped_details(&env, s.session.id).await,
+        ["live_plan_cap: 2/2"]
+    );
+}
+
+/// A task that needs a plan goes to the session drafting the fewest plans, ahead of the
+/// least recently woken one.
+#[tokio::test]
+async fn routes_a_plan_task_to_the_session_with_fewest_plans() {
+    let env = Env::new().await;
+    let a = env.session("a").await;
+    let b = env.session("b").await;
+    env.drafting(&a, "a's plan").await;
+    // `b` was woken ten minutes ago; `a` never was, so it would be picked first.
+    let at = env.now() - Duration::minutes(10);
+    env.idle_for(&b, Duration::minutes(20)).await;
+    env.store.touch_heartbeat(b.session.id, at).await.unwrap();
+    assert!(
+        env.store
+            .reserve_session(&Reservation {
+                session: b.session.id,
+                task: None,
+                now: at,
+                until: at + Duration::minutes(2),
+                live_since: at - Duration::seconds(90),
+                idle_before: at - Duration::seconds(5),
+                new_job: false,
+                claim_cap: 1,
+                allow_unsanctioned: false,
+            })
+            .await
+            .unwrap()
+    );
+    env.idle(&a).await;
+    env.idle_for(&b, Duration::minutes(20)).await;
+    let task = plan_task(&env, "needs a plan").await;
+    let out = env
+        .wake
+        .route(&task, WakeTrigger::Queue, None)
+        .await
+        .unwrap();
+    assert_eq!(routed_to(out), b.session.id);
+}
+
+/// The only session is drafting 2 plans (the default `work.max_parallel_plans`): the
+/// `not_routed` event names the plan cap, not the build cap.
+#[tokio::test]
+async fn not_routed_names_a_plan_capped_session() {
+    let env = Env::new().await;
+    let s = env.session("MacMini").await;
+    for title in ["plan 1", "plan 2"] {
+        env.drafting(&s, title).await;
+    }
+    env.idle(&s).await;
+    let task = plan_task(&env, "needs a plan").await;
+    let out = env
+        .wake
+        .route(&task, WakeTrigger::Queue, None)
+        .await
+        .unwrap();
+    assert_eq!(out, RouteOutcome::Queued);
+    let events = not_routed(&env, task.id).await;
+    assert_eq!(events.len(), 1);
+    let p = events[0].payload.as_ref().unwrap();
+    assert_eq!(p["reasons"], serde_json::json!({ "live_plans": 1 }), "{p}");
+    assert_eq!(p["sessions"][0]["reason"], "live_plans");
+    assert_eq!(p["sessions"][0]["detail"], "2/2");
+    let note = events[0].note.as_deref().unwrap();
+    assert!(
+        note.ends_with(": Claude (MacMini) is at its plan cap (2/2)"),
+        "{note}"
+    );
+}
+
+/// A submitted plan waits on the human with no lease: it does not count toward the plan cap.
+#[tokio::test]
+async fn a_submitted_plan_does_not_count_toward_the_plan_cap() {
+    let env = Env::new().await;
+    let s = env.session("s").await;
+    for title in ["plan 1", "plan 2"] {
+        let held = env.drafting(&s, title).await;
+        let now = env.now();
+        let req = TransitionRequest {
+            end_live_run: false,
+            task: held.id,
+            from: vec![TaskStatus::Planning],
+            to: None,
+            owner: None,
+            lease: LeaseUpdate::Clear,
+            clear_owner: false,
+            now,
+            token: None,
+            event: TaskEvent {
+                id: uuid::Uuid::now_v7(),
+                task_id: held.id,
+                at: now,
+                actor: Actor::Human,
+                kind: TaskEventKind::PlanSubmitted,
+                note: None,
+                payload: None,
+            },
+            plan_from: None,
+            plan_to: Some(PlanState::Submitted),
+            message: None,
+            latest_plan: None,
+            archive_plans: false,
+            lease_epoch: None,
+            version: None,
+            sanctioned: None,
+            block: None,
+            unblock: None,
+            plan_only: None,
+        };
+        assert!(env.store.transition_task(&req).await.unwrap().is_some());
+        let held = env.get(held.id).await;
+        assert_eq!(
+            (held.status, held.plan_state, held.lease_expires_at),
+            (TaskStatus::Planning, PlanState::Submitted, None)
+        );
+    }
+    env.idle(&s).await;
+    let task = plan_task(&env, "needs a plan").await;
+    let out = env
+        .wake
+        .route(&task, WakeTrigger::Queue, None)
+        .await
+        .unwrap();
+    assert_eq!(routed_to(out), s.session.id);
+    assert!(
+        !skipped_details(&env, s.session.id)
+            .await
+            .iter()
+            .any(|d| d.starts_with("live_plan_cap"))
+    );
 }

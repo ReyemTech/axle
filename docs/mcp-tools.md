@@ -876,11 +876,11 @@ are registered under local/macmini/iac)", or with up to 6 live sessions named, "
 1 live session in github.com/acme/a: Claude (MacMini) is at its build cap (3/3)"). `reasons`
 counts the sessions passed over by reason (`other_project`, `no_wake_channel`, `filtered`,
 `creator_session`, `creator_agent`, `subscription_held`, `busy`, `capped`, `gave_up`,
-`live_claims`, `turn_unknown`, `stale`). `held` is `paused`, `quiet` or `null`. `hints`
+`live_claims`, `live_plans`, `turn_unknown`, `stale`). `held` is `paused`, `quiet` or `null`. `hints`
 lists at most 3 `{ host, project, sessions }` entries for live sessions registered under a
 `local/…` project on a host the task's projects use. `sessions` names at most 6 live
 sessions in the task's projects as `{ host, harness, reason, detail }` (`detail` is
-`"held/cap"` for `live_claims`, else `null`). See
+`"held/cap"` for `live_claims` and `live_plans`, else `null`). See
 [Troubleshooting](troubleshooting.md#a-task-is-queued-but-nobody-is-woken).
 
 | Parameter | Type | Notes |

@@ -95,6 +95,14 @@ default.
 and chain give a session new work only while it holds fewer live `claimed` leases (and, for autonomy,
 fewer open subagents) than this; a plan being drafted (`planning`) does not count. It also caps autonomy's busy sessions per machine.
 
+`work.max_parallel_plans` (default 2) is enforced too: the wake router gives a task that needs a
+plan (`requires_plan` without an approved plan, or the human's Plan this) to a session only
+while it drafts fewer plans (live `planning` leases; a submitted plan waiting on you does not
+count) than this, and to the one drafting the fewest. The build cap does not apply to those, so
+a busy coordinator still writes plans. Approving a plan turns it into a build the session
+already holds, which can take it one past `work.max_parallel_builds`. Autonomy's pick up still
+passes over a session at its build cap.
+
 **Settings are cached for up to 30 seconds.** The server keeps the settings it read for 30
 seconds (and each machine's harness limit readings for 60). A change made through the server
 (the Settings page, an autonomy kill switch) clears its cache at once, so it applies on the

@@ -115,6 +115,7 @@ was passed over, and names up to 6 live sessions (`sessions`: host, harness, rea
 | `subscription_held` | Its account is at `work.autonomy_limit_percent`. | Wait for the window, or raise the limit. |
 | `capped`, `gave_up` | Over its wake caps, or a wake for this task already failed there. | Wait; the ticker retries capped sessions. |
 | `live_claims` ("is at its build cap (3/3)") | The idle session holds `work.max_parallel_builds` [counted claims](concepts.md#wake-ups). Idle coordinator parents are exempt. | Let it finish or release one, or raise `work.max_parallel_builds`. |
+| `live_plans` ("is at its plan cap (2/2)") | The task needs a plan and the idle session is drafting `work.max_parallel_plans` plans (live `planning` leases; submitted plans do not count). Its build cap does not apply. | Let it submit one, or raise `work.max_parallel_plans`. |
 | `busy` | Mid-turn, settling after a turn, or reserved for another wake. | Wait; it is offered the task when its turn ends. |
 | `turn_unknown` | The session never reported a turn. | Send it any prompt. |
 | `stale` | It stopped heartbeating. | Restart it. |
