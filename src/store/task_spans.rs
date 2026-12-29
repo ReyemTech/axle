@@ -489,9 +489,35 @@ pub fn replay_task_events(events: &[TaskEvent], end: Option<ReplayEnd<'_>>) -> V
             .filter(|s| matches!(s, SpanStep::Close { .. }))
             .collect();
         apply_steps(&mut out, closes, end.updated_at, END_ESTIMATED);
+        // A row in review or delivering whose history does not say when it got there (a
+        // completion or link from before the events said so): open from its last event.
+        let opens = task_span_steps(last, Some(end.state), &open_agent(&out))
+            .into_iter()
+            .filter_map(|s| match s {
+                SpanStep::Open {
+                    lane,
+                    kind,
+                    source_ref,
+                    label,
+                } if kind == span_kind::REVIEW || kind == span_kind::DELIVERING => {
+                    Some(SpanStep::Open {
+                        lane,
+                        kind,
+                        source_ref,
+                        label: label + START_ESTIMATED,
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        apply_steps(&mut out, opens, last.at, "");
     }
     out
 }
+
+/// The suffix of a rebuilt span whose start is the task's last event, not the change that
+/// put it in that status.
+pub const START_ESTIMATED: &str = " (start estimated)";
 
 fn open_agent(spans: &[RebuiltSpan]) -> Vec<(SpanLane, String)> {
     spans
@@ -861,6 +887,20 @@ mod tests {
                 (Agent, "work", 1, Some(5), "Agent working"),
                 (Agent, "delivering", 5, Some(9), "Delivering"),
                 (Agent, "delivering", 12, None, "Delivering"),
+            ]
+        );
+        // A completion from before the event named its delivery: the row says delivering,
+        // so the stretch opens at the last event, its start estimated.
+        let old = [
+            at(ev(K::Created, None), 0),
+            at(ev(K::Claimed, None), 1),
+            at(ev(K::Done, None), 5),
+        ];
+        assert_eq!(
+            rebuilt(&replay_task_events(&old, Some(end))),
+            [
+                (Agent, "work", 1, Some(5), "Agent working"),
+                (Agent, "delivering", 5, None, "Delivering (start estimated)"),
             ]
         );
     }
