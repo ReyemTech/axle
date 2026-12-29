@@ -582,6 +582,14 @@ on its newest session, and logged `deferred` with the real reason: "busy", or "s
 no wake channel" / "session offline" for a session that is waiting for a watcher or its
 harness. A dead session's leftover channel never draws the wake away from a live one.
 
+**The bridge re-reads after a sleep.** Timers do not count the time a machine sleeps, so a
+bridge would take minutes to notice its wake stream died with the lid closed. It compares the
+wall clock with the monotonic one every 5 seconds: when the wall clock ran ahead, the machine
+slept, and the bridge reopens its stream at once (replaying what it missed and reconciling
+unread mail) and heartbeats, so the server sees the session live again and sends what it held
+for it. It does the same every 5 minutes anyway (`AXL_BRIDGE_SAFETY_POLL_MS`), so a wake lost
+to a stream that only looked healthy costs minutes at most.
+
 ### What wakes a session
 
 A task is **sanctioned** when the human said go: created with **Start now**, an approved or

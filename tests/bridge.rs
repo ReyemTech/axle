@@ -1943,6 +1943,87 @@ async fn fake_reconcile_server(
     url
 }
 
+// `poll_now` (a resume from sleep, the safety poll) ends a healthy-looking stream: the
+// next one opens at once, not after the heartbeat, and reconciles mail from the last
+// position, which wakes the session once.
+#[tokio::test]
+async fn poll_now_reopens_the_stream_and_reconciles_without_waiting() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (streams, asked) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let server = fake_reconcile_server(
+        vec![(
+            200,
+            r#"{"wake": true, "count": 1, "newer": 1, "held": 0, "cursor": null}"#,
+        )],
+        true,
+        streams.clone(),
+        asked.clone(),
+    )
+    .await;
+    let mut cfg = wake_config(&server, "tok-1");
+    cfg.heartbeat = Duration::from_secs(60);
+    let session = cfg.session_id;
+    let adapter = recording();
+    let bridge = axle::bridge::Bridge::new(cfg);
+    let looped = tokio::spawn(wake_loop(bridge.clone(), adapter.clone(), session));
+    wait_for("the first stream", || streams.load(Ordering::SeqCst) == 1).await;
+    // Its first position is taken before the poll.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    bridge.poll_now();
+    wait_for("a second stream", || streams.load(Ordering::SeqCst) == 2).await;
+    wait_for("the reconcile's wake", || {
+        !adapter.pokes.lock().unwrap().is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    looped.abort();
+    assert!(asked.load(Ordering::SeqCst) >= 1);
+    assert_eq!(streams.load(Ordering::SeqCst), 2);
+    let pokes = adapter.pokes.lock().unwrap().clone();
+    assert_eq!(pokes.len(), 1, "{pokes:?}");
+}
+
+// The safety poll reopens a stream that only looks healthy, every `safety_poll`; zero turns
+// it off. A wall clock far ahead of the monotonic one is a resume from sleep.
+#[tokio::test]
+async fn the_safety_poll_reopens_a_quiet_stream() {
+    use axle::bridge::wake::{poll_loop, suspended};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for (poll, want) in [(50, 3), (0, 1)] {
+        let (streams, asked) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let server = fake_reconcile_server(
+            vec![(
+                200,
+                r#"{"wake": false, "count": 0, "newer": 0, "held": 0, "cursor": null}"#,
+            )],
+            true,
+            streams.clone(),
+            asked.clone(),
+        )
+        .await;
+        let mut cfg = wake_config(&server, "tok-1");
+        cfg.heartbeat = Duration::from_secs(60);
+        cfg.safety_poll = Duration::from_millis(poll);
+        let session = cfg.session_id;
+        let bridge = axle::bridge::Bridge::new(cfg);
+        let looped = tokio::spawn(wake_loop(bridge.clone(), recording(), session));
+        let polls = tokio::spawn(poll_loop(bridge));
+        if want > 1 {
+            wait_for("safety polls", || streams.load(Ordering::SeqCst) >= want).await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            assert_eq!(streams.load(Ordering::SeqCst), 1, "no safety poll when off");
+        }
+        looped.abort();
+        polls.abort();
+    }
+    assert!(suspended(
+        Duration::from_secs(8 * 60 * 60),
+        Duration::from_secs(5)
+    ));
+    assert!(!suspended(Duration::from_secs(5), Duration::from_secs(5)));
+}
+
 // An older server without `/v1/wake/pending` (404): no wake, no warning, and it is not
 // asked again, however often the stream reconnects.
 #[tokio::test]

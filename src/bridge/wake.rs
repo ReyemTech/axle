@@ -28,6 +28,11 @@ const POKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// longer silence means a dead connection.
 const STREAM_IDLE: Duration = Duration::from_secs(90);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often `poll_loop` looks for a resume from sleep (and, when shorter, the safety poll).
+const RESUME_CHECK: Duration = Duration::from_secs(5);
+/// How far the wall clock may run ahead of the monotonic clock over one check before the
+/// machine counts as having slept.
+const RESUME_GAP: Duration = Duration::from_secs(10);
 /// Longest outcome detail sent back, in characters.
 const DETAIL_MAX: usize = 300;
 const CANCELLED_WAKE_CAPACITY: usize = 1024;
@@ -555,6 +560,36 @@ fn default_wake_trigger() -> WakeTrigger {
     WakeTrigger::HumanPost
 }
 
+/// Whether the machine was suspended over a span the wall clock measured as `wall` and the
+/// monotonic clock (which stops while the machine sleeps) as `mono`. An NTP step reads as a
+/// resume too, which costs one harmless reconnect.
+pub fn suspended(wall: Duration, mono: Duration) -> bool {
+    wall.saturating_sub(mono) > RESUME_GAP
+}
+
+/// Calls `Bridge::poll_now` after the machine resumes from sleep (a dead stream would
+/// otherwise take minutes to notice, as timers do not count suspended time) and every
+/// `safety_poll` (`AXL_BRIDGE_SAFETY_POLL_MS`, 5 min by default; 0 is off). Runs until the
+/// process ends.
+pub async fn poll_loop(bridge: Bridge) {
+    let safety = bridge.inner.config.safety_poll;
+    let check = if safety.is_zero() {
+        RESUME_CHECK
+    } else {
+        safety.min(RESUME_CHECK)
+    };
+    let mut polled = std::time::Instant::now();
+    loop {
+        let (wall, mono) = (std::time::SystemTime::now(), std::time::Instant::now());
+        tokio::time::sleep(check).await;
+        let wall = wall.elapsed().unwrap_or_default();
+        if suspended(wall, mono.elapsed()) || (!safety.is_zero() && polled.elapsed() >= safety) {
+            polled = std::time::Instant::now();
+            bridge.poll_now();
+        }
+    }
+}
+
 /// Listens for wakes until the process ends; a failing (even panicking) round never ends
 /// the loop. A round that finds the adapter unusable opens no stream at all.
 pub async fn wake_loop(bridge: Bridge, adapter: Arc<dyn WakeAdapter>, session: SessionId) {
@@ -586,6 +621,7 @@ pub async fn wake_loop(bridge: Bridge, adapter: Arc<dyn WakeAdapter>, session: S
     // The delivery lanes outlive every stream: a wake the adapter is holding (a Codex turn
     // that has not ended, up to 15 minutes) keeps running while the stream reconnects.
     let lanes = Lanes::new(&bridge, &adapter, session, &post_http);
+    let mut poll = bridge.inner.poll.subscribe();
     loop {
         // A server from before the `X-Axl-Session` header cannot send wake-ups: this
         // session waits without a stream (and without asking again) for the rest of the
@@ -598,20 +634,40 @@ pub async fn wake_loop(bridge: Bridge, adapter: Arc<dyn WakeAdapter>, session: S
             bridge.set_wake_channel(session, WakeChannel::None);
             std::future::pending::<()>().await;
         }
-        let round = AssertUnwindSafe(wake_round(&bridge, &adapter, session, &stream_http, &lanes))
-            .catch_unwind()
-            .await;
-        match round {
-            Ok(Ok(())) => {}
-            Ok(Err(reason)) => bridge.problem(&reason),
-            Err(_) => bridge.problem("wake listener failed unexpectedly; retrying"),
-        }
+        let round = AssertUnwindSafe(wake_round(
+            &bridge,
+            &adapter,
+            session,
+            &stream_http,
+            &lanes,
+            &mut poll,
+        ))
+        .catch_unwind()
+        .await;
+        let polled = match round {
+            Ok(Ok(polled)) => polled,
+            Ok(Err(reason)) => {
+                bridge.problem(&reason);
+                false
+            }
+            Err(_) => {
+                bridge.problem("wake listener failed unexpectedly; retrying");
+                false
+            }
+        };
         // Stopped for an in-place switch that did not happen: listen again at once.
         if bridge.inner.busy.switching() {
             bridge.inner.busy.no_switch().await;
             continue;
         }
-        tokio::time::sleep(delay).await;
+        // `poll_now` ended the stream: reopen it at once.
+        if polled {
+            continue;
+        }
+        tokio::select! {
+            () = tokio::time::sleep(delay) => {}
+            Ok(()) = poll.changed() => {}
+        }
     }
 }
 
@@ -631,17 +687,20 @@ fn event_id(data: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// One subscription: re-checks the adapter, then reads the stream until it ends, fails, or
-/// the adapter's channel closes.
+/// One subscription: re-checks the adapter, then reads the stream until it ends, fails, the
+/// adapter's channel closes, or `poll` changes (`Bridge::poll_now`: then `Ok(true)`).
 async fn wake_round(
     bridge: &Bridge,
     adapter: &Arc<dyn WakeAdapter>,
     session: SessionId,
     stream_http: &reqwest::Client,
     lanes: &Lanes,
-) -> Result<(), String> {
+    poll: &mut tokio::sync::watch::Receiver<u64>,
+) -> Result<bool, String> {
     // Never open a stream while an in-place switch is under way (`reexec`).
     bridge.inner.busy.no_switch().await;
+    // This round is the re-read a `poll_now` asked for so far.
+    poll.borrow_and_update();
     let usable = adapter.check().await;
     // This session's resets are handled on every stream it opens: the pane's locator can
     // appear after the stream did (SessionStart writes `pane.json`), and `reset` looks the
@@ -662,7 +721,7 @@ async fn wake_round(
             bridge.problem(&format!("wake: none ({why}); mail waits for the next turn"));
         }
         if resets.is_none() || bridge.pane_driver().is_none() {
-            return Ok(());
+            return Ok(false);
         }
     }
     let config = &bridge.inner.config;
@@ -703,7 +762,7 @@ async fn wake_round(
             {
                 bridge.warn(super::receiver::SERVER_TOO_OLD);
             }
-            return Ok(());
+            return Ok(false);
         }
         super::receiver::EventsReply::BadRequest(_) => {
             // A 400 that is not an old server's: never a replay again (a retry would only
@@ -830,18 +889,21 @@ async fn wake_round(
             }
         }
     };
-    let (ended, switched) = tokio::select! {
+    let (ended, switched, polled) = tokio::select! {
         // An in-place switch: stop taking events, so none is cut off by the exec. Each one
         // read so far was handed to a lane (or deferred) synchronously. Looked at first, so
         // a stream that opened after the listeners were counted as stopped takes (or
         // cancels) nothing either.
         biased;
-        () = bridge.inner.busy.switch_started() => (Ok(()), true),
-        r = read => (r, false),
+        () = bridge.inner.busy.switch_started() => (Ok(()), true, false),
+        r = read => (r, false, false),
         () = adapter.closed() => {
             bridge.set_wake_channel(session, WakeChannel::None);
-            (Ok(()), false)
+            (Ok(()), false, false)
         }
+        // Re-read now (a resume from sleep, the safety poll): the stream ends like a
+        // reconnect, so the next one replays and reconciles.
+        Ok(()) = poll.changed() => (Ok(()), false, true),
     };
     // The next stream reconciles mail from this one's last position, and replays what was
     // published while no stream was open if it reconnects soon. A switch does both in the
@@ -852,7 +914,7 @@ async fn wake_round(
     }
     // Wakes already taken off the stream are still delivered (or reported) by their lanes,
     // which do not hold up the next stream.
-    ended
+    ended.map(|()| polled)
 }
 
 /// The wakes a lane has taken but not yet reported, by the server's wake id. The same
