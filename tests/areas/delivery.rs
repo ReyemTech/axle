@@ -29,6 +29,8 @@ mod engine_followups;
 mod engine_github;
 #[path = "../engine_observe.rs"]
 mod engine_observe;
+#[path = "../engine_owner_merge.rs"]
+mod engine_owner_merge;
 #[path = "../engine_project.rs"]
 mod engine_project;
 #[path = "../engine_runner.rs"]

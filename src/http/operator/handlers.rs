@@ -247,6 +247,7 @@ pub(super) async fn needs(State(state): State<AppState>) -> ApiResult<Needs> {
                     question_revision: question.as_ref().map(|q| q.revision),
                     stale_at: question.and_then(|q| q.stale_at),
                     stale,
+                    merge: c.merge.as_ref().map(MergeStatusView::from),
                 }
             })
             .collect(),
@@ -1317,4 +1318,199 @@ pub(super) async fn set_hidden(
         e => ApiError::internal(e),
     })?;
     Ok(Json(ProjectView::from(&project(&state, &id).await?)))
+}
+
+// ---------------------------------------------------------------- merge from the app
+
+fn merge_err(e: crate::service::delivery::owner_merge::OwnerMergeError) -> ApiError {
+    use crate::service::delivery::owner_merge::OwnerMergeError as E;
+    match e {
+        E::Unavailable(_) => conflict("merge_unavailable"),
+        E::InProgress => conflict("merge_in_progress"),
+        E::CardChanged => conflict("card_changed"),
+        E::NotReady(_) | E::NoStack => conflict("not_ready"),
+        E::ApprovalRequired => conflict("approval_required"),
+        E::Delivery(crate::service::delivery::DeliveryError::NotNow(_)) => conflict("not_ready"),
+        E::Delivery(e) => ApiError::internal(e),
+    }
+}
+
+/// The ledger payload of a merge request: what a retry must send again.
+fn merge_payload(b: &MergeRequest) -> String {
+    serde_json::json!({
+        "merge": { "fingerprint": b.fingerprint, "approve_high_risk": b.approve_high_risk }
+    })
+    .to_string()
+}
+
+pub(super) async fn merge_status(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+) -> ApiResult<MergeStatusView> {
+    let id: TaskId = parse(&raw_id, "task")?;
+    let status = state
+        .delivery
+        .merge_status(state.merger.as_deref(), id)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| not_found("task"))?;
+    Ok(Json(MergeStatusView::from(&status)))
+}
+
+/// `POST /v1/operator/tasks/{id}/merge`, idempotent on `request_id` through the operator
+/// request ledger (the dispatch's): the first call writes the run's marks, a retry answers
+/// the same acknowledgment.
+pub(super) async fn merge(
+    State(state): State<AppState>,
+    Extension(op): Extension<Operator>,
+    Path(raw_id): Path<String>,
+    b: Result<Json<MergeRequest>, JsonRejection>,
+) -> ApiResult<MergeAccepted> {
+    let id: TaskId = parse(&raw_id, "task")?;
+    let b = body(b)?;
+    let request_id = b
+        .request_id
+        .parse::<uuid::Uuid>()
+        .map_err(|_| invalid("request_id must be a UUID"))?;
+    let payload = merge_payload(&b);
+    let accepted = |prs: Vec<i64>| {
+        Json(MergeAccepted {
+            request_id: request_id.to_string(),
+            task_id: id.to_string(),
+            prs,
+        })
+    };
+    let previous = state
+        .store
+        .operator_task_dispatch(op.token, request_id)
+        .await
+        .map_err(ApiError::internal)?;
+    if let Some(p) = &previous {
+        if p.task != id || p.payload != payload {
+            return Err(conflict("request_id_reused"));
+        }
+        if p.completed {
+            let run = state
+                .delivery
+                .owner_merge_run(id, &request_id.to_string())
+                .await
+                .map_err(ApiError::internal)?;
+            return Ok(accepted(run));
+        }
+    }
+    if state
+        .store
+        .get_task(id)
+        .await
+        .map_err(ApiError::internal)?
+        .is_none()
+    {
+        return Err(not_found("task"));
+    }
+    if previous.is_none()
+        && !state
+            .store
+            .insert_operator_task_dispatch(&crate::store::OperatorTaskDispatch {
+                token: op.token,
+                request_id,
+                task: id,
+                payload: payload.clone(),
+                completed: false,
+                created_at: state.clock.now(),
+            })
+            .await
+            .map_err(ApiError::internal)?
+    {
+        // A racing identical request took the id first.
+        let p = state
+            .store
+            .operator_task_dispatch(op.token, request_id)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(|| ApiError::internal("merge idempotency row disappeared"))?;
+        if p.task != id || p.payload != payload {
+            return Err(conflict("request_id_reused"));
+        }
+    }
+    let status = state
+        .delivery
+        .start_owner_merge(
+            state.merger.as_deref(),
+            id,
+            &b.fingerprint,
+            b.approve_high_risk,
+            &request_id.to_string(),
+            Some(op.token),
+        )
+        .await;
+    let status = match status {
+        Ok(s) => s,
+        // A retry of a request whose marks went in before its answer was lost.
+        Err(crate::service::delivery::owner_merge::OwnerMergeError::InProgress) => {
+            let run = state
+                .delivery
+                .owner_merge_run(id, &request_id.to_string())
+                .await
+                .map_err(ApiError::internal)?;
+            if run.is_empty() {
+                return Err(conflict("merge_in_progress"));
+            }
+            state
+                .store
+                .complete_operator_task_dispatch(op.token, request_id)
+                .await
+                .map_err(ApiError::internal)?;
+            return Ok(accepted(run));
+        }
+        Err(e) => return Err(merge_err(e)),
+    };
+    state
+        .store
+        .complete_operator_task_dispatch(op.token, request_id)
+        .await
+        .map_err(ApiError::internal)?;
+    if state.engine_handle.is_some()
+        && let Some(repo) = status
+            .prs
+            .first()
+            .and_then(|p| crate::delivery::links::RepoRef::parse(&p.repo))
+    {
+        let host = crate::delivery::engine::github::github_host(&state.config.github.api_url);
+        let _ = state
+            .bus
+            .nudge_engine(&host, &repo, crate::store::WorkOrigin::Manual)
+            .await;
+    }
+    Ok(accepted(status.run_numbers()))
+}
+
+pub(super) async fn merge_approve(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+    b: Result<Json<MergeApprove>, JsonRejection>,
+) -> ApiResult<MergeApproved> {
+    let id: TaskId = parse(&raw_id, "task")?;
+    let b = body(b)?;
+    let prs = state
+        .delivery
+        .approve_owner_merge(state.merger.as_deref(), id, &b.fingerprint)
+        .await
+        .map_err(merge_err)?;
+    Ok(Json(MergeApproved { prs }))
+}
+
+pub(super) async fn merge_cancel(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+) -> ApiResult<Done> {
+    let id: TaskId = parse(&raw_id, "task")?;
+    state
+        .delivery
+        .cancel_owner_merge(state.merger.as_deref(), id)
+        .await
+        .map_err(|e| match e {
+            crate::service::delivery::owner_merge::OwnerMergeError::NoStack => not_found("task"),
+            e => merge_err(e),
+        })?;
+    Ok(Json(Done { ok: true }))
 }

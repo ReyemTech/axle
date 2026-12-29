@@ -22,6 +22,7 @@ pub mod merge_queue;
 pub mod merges;
 pub mod model;
 pub mod observe;
+pub mod owner_merge;
 pub mod owners;
 pub mod patch;
 pub mod perform;

@@ -292,7 +292,12 @@ pub enum ActionKind {
     /// Auto-merge: merge the PR at `head` (a lone PR, or the bottom of a stack the forge has
     /// not registered, whose next PR follows once this one lands). `evidence` is one line per
     /// PR of what the gates read (CI, review, risk), for the audit.
-    MergePr { head: String, evidence: Vec<String> },
+    /// `owner`: the owner asked for this merge (`owner_merge`), so it is audited as theirs.
+    MergePr {
+        head: String,
+        evidence: Vec<String>,
+        owner: bool,
+    },
     /// Auto-merge: merge a forge-registered stack up to and including PR `up_to`, in one
     /// request on `up_to`; `heads` is every PR of the run, bottom first, with the head the
     /// decision read (each is checked live before the request). `evidence` as `MergePr`.
@@ -300,6 +305,7 @@ pub enum ActionKind {
         up_to: i64,
         heads: Vec<(i64, String)>,
         evidence: Vec<String>,
+        owner: bool,
     },
     /// Auto-merge is on but this PR does not clear its gates: a quiet note in the task's
     /// thread (no wake), once per distinct `reason`.
@@ -332,6 +338,8 @@ pub enum ActionKind {
         /// When the request opened its mark, when the mark says: the audit's notes and
         /// events at or after it are this request's.
         requested_at: Option<time::OffsetDateTime>,
+        /// The owner asked for the merge (`owner_merge`).
+        owner: bool,
     },
     /// An embedder's action, performed by the `ActionHandler` registered for `kind`.
     Custom {
@@ -711,19 +719,27 @@ impl ActionKind {
                 "prs": prs,
                 "done": done,
             }),
-            Self::MergePr { head, evidence } => json!({ "head": head, "evidence": evidence }),
+            Self::MergePr {
+                head,
+                evidence,
+                owner,
+            } => with_owner(json!({ "head": head, "evidence": evidence }), *owner),
             Self::MergeStack {
                 up_to,
                 heads,
                 evidence,
-            } => json!({
-                "up_to": up_to,
-                "heads": heads
-                    .iter()
-                    .map(|(n, h)| json!({ "number": n, "head": h }))
-                    .collect::<Vec<_>>(),
-                "evidence": evidence,
-            }),
+                owner,
+            } => with_owner(
+                json!({
+                    "up_to": up_to,
+                    "heads": heads
+                        .iter()
+                        .map(|(n, h)| json!({ "number": n, "head": h }))
+                        .collect::<Vec<_>>(),
+                    "evidence": evidence,
+                }),
+                *owner,
+            ),
             Self::NoteAutoMergeBlocked { reason } => json!({ "reason": reason }),
             Self::DequeueBlocked { head, threads } => json!({ "head": head, "threads": threads }),
             Self::DequeuePaused { head, enqueued_at } => json!({
@@ -739,22 +755,34 @@ impl ActionKind {
                 stack,
                 task,
                 requested_at,
-            } => json!({
-                "task": task,
-                "requested_at": requested_at.and_then(|t| {
-                    t.format(&time::format_description::well_known::Rfc3339).ok()
+                owner,
+            } => with_owner(
+                json!({
+                    "task": task,
+                    "requested_at": requested_at.and_then(|t| {
+                        t.format(&time::format_description::well_known::Rfc3339).ok()
+                    }),
+                    "up_to": up_to,
+                    "heads": heads
+                        .iter()
+                        .map(|(n, h)| json!({ "number": n, "head": h }))
+                        .collect::<Vec<_>>(),
+                    "evidence": evidence,
+                    "stack": stack,
                 }),
-                "up_to": up_to,
-                "heads": heads
-                    .iter()
-                    .map(|(n, h)| json!({ "number": n, "head": h }))
-                    .collect::<Vec<_>>(),
-                "evidence": evidence,
-                "stack": stack,
-            }),
+                *owner,
+            ),
             Self::Custom { payload, .. } => payload.clone(),
         }
     }
+}
+
+/// `detail` with `"owner": true` when the owner asked for the merge; unchanged otherwise.
+fn with_owner(mut detail: serde_json::Value, owner: bool) -> serde_json::Value {
+    if owner {
+        detail["owner"] = json!(true);
+    }
+    detail
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

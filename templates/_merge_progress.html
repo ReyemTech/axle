@@ -1,0 +1,10 @@
+{% import "components/ui.html" as ui %}
+{#- What a Merge press answers in place of its ready-to-merge card (htmx): the run under way, with Cancel. Needs `status` and `csrf`. -#}
+<article class="need-card" data-need="ready-to-merge" data-merge-state="{{ status.state.as_str() }}">
+  <p class="need-what">{% call ui::state_with("plan-submitted") %}Ready to merge{% endcall %}</p>
+  <p class="merge-progress" role="status">{% if let Some(w) = status.progress_words() %}{{ w|capitalize }}{% else %}Merge asked: {{ status.state.as_str() }}{% endif %}</p>
+  <form method="post" action="/ui/tasks/{{ status.task }}/merge/cancel">
+    {% call ui::csrf(csrf) %}{% endcall %}
+    <button type="submit" class="secondary">Cancel the merge</button>
+  </form>
+</article>

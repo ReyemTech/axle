@@ -4542,3 +4542,264 @@ async fn pr_closed_card_waits_an_hour_then_offers_actions() {
     );
     assert!(delivery_cards(&app, &cookie).await.is_empty());
 }
+
+/// The engine's snapshot of PR `n` of `acme/platform-infra` under `host`: open, CI `ci`,
+/// `file` changed, a clean Codex review on its head.
+fn merge_snapshot(
+    host: &str,
+    n: i64,
+    source: &str,
+    target: &str,
+    ci: &str,
+    file: &str,
+) -> serde_json::Value {
+    let head = format!("{n:0>40}");
+    serde_json::json!({
+        "repo": {"forge": "github", "host": host, "path": "acme/platform-infra"},
+        "change": {
+            "number": n, "state": "open", "draft": false, "title": "t",
+            "author": {"login": "octo", "bot": false},
+            "source_branch": source, "target_branch": target, "default_branch": "main",
+            "head_sha": head, "base_sha": "base", "mergeable": true,
+            "merge_state": "clean", "commits": [], "commits_complete": true,
+            "files": [{"path": file, "additions": 2, "deletions": 0, "change": "modified"}],
+            "files_complete": true, "patch_hash": null, "merge_commit_sha": null,
+            "merged_at": null, "merge_method": null
+        },
+        "checks": {"rollup": ci, "complete": true, "items": []},
+        "reviews": {"items": [{
+            "id": null, "reviewer": {"login": "chatgpt-codex-connector[bot]", "bot": true},
+            "access": "none", "verdict": "commented", "head_sha": head,
+            "submitted_at": "2026-11-27T09:00:00Z", "comments": 0
+        }], "complete": true},
+        "threads": {"items": [], "complete": true},
+        "conversation": {"comments": [], "complete": true},
+        "taken_at": "2026-11-27T09:00:00Z",
+        "observed_with": "env:AXL_GITHUB_TOKEN"
+    })
+}
+
+#[tokio::test]
+async fn ready_to_merge_card_merges_the_ready_bottom_of_the_stack() {
+    let app = app_with(|c| {
+        *c = ServerConfig::from_lookup(|k| match k {
+            "DATABASE_URL" => Some("sqlite::memory:".into()),
+            "AXL_ADMIN_SECRET" => Some(SECRET.into()),
+            "AXL_GITHUB_TOKEN" => Some("r0k".into()),
+            "AXL_GITHUB_MERGE_TOKEN" => Some("w0k".into()),
+            _ => None,
+        })
+        .unwrap();
+    })
+    .await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let project = infra.project.clone().unwrap();
+    app.state
+        .delivery
+        .set_stages(
+            &project,
+            vec![
+                axle::domain::DeliveryStage::InPr,
+                axle::domain::DeliveryStage::Merged,
+            ],
+        )
+        .await
+        .unwrap();
+    for (k, v) in [
+        ("delivery.allow_ui_merge", serde_json::json!(true)),
+        (
+            "delivery.auto_merge_tiers",
+            serde_json::json!({"high": ["src/store/**"], "low": ["docs/**"], "default": "high"}),
+        ),
+    ] {
+        axle::service::settings::set(
+            &*app.state.store,
+            app.clock.now(),
+            SettingScope::Project(project.id),
+            k,
+            &v,
+        )
+        .await
+        .unwrap();
+    }
+    let host = axle::delivery::engine::github::github_host(&app.state.config.github.api_url);
+    // #1-#2 in one task (#2 high risk), #3 (CI failing)-#4 in another.
+    let stack = [
+        (1, "f1", "main", "passing", "docs/a.md"),
+        (2, "f2", "f1", "passing", "src/store/x.rs"),
+        (3, "f3", "f2", "failing", "docs/c.md"),
+        (4, "f4", "f3", "passing", "docs/d.md"),
+    ];
+    let mut tasks = Vec::new();
+    for part in stack.chunks(2) {
+        let t = app
+            .task(&infra, &format!("Stack part {}", part[0].0), None)
+            .await;
+        app.claim(&infra, t.id).await;
+        for (n, h, b, ci, file) in part {
+            app.state
+                .delivery
+                .link_pr(
+                    Caller::Human,
+                    t.id,
+                    &format!("https://github.com/acme/platform-infra/pull/{n}"),
+                )
+                .await
+                .unwrap();
+            let head = format!("{n:0>40}");
+            app.state
+                .store
+                .update_pr_snapshot(
+                    &PrSnapshot {
+                        repo: "acme/platform-infra".into(),
+                        number: *n,
+                        state: PrState::Open,
+                        title: format!("PR {n}"),
+                        head_ref: (*h).into(),
+                        head_sha: head.clone(),
+                        base_ref: (*b).into(),
+                        default_branch: Some("main".into()),
+                        merged_at: None,
+                        merge_commit_sha: None,
+                        mergeable: Some("clean".into()),
+                        opened_at: None,
+                    },
+                    app.clock.now(),
+                )
+                .await
+                .unwrap();
+            let key = PrKey {
+                forge: "github".into(),
+                host: host.clone(),
+                repo_path: "acme/platform-infra".into(),
+                number: *n,
+            };
+            let snapshot = merge_snapshot(&host, *n, h, b, ci, file);
+            app.state
+                .store
+                .upsert_pr_snapshot(&axle::store::SnapshotWrite {
+                    key: &key,
+                    head_sha: &head,
+                    base_sha: "base",
+                    state: "open",
+                    draft: false,
+                    ci,
+                    merge_state: "clean",
+                    patch_hash: None,
+                    snapshot: &snapshot,
+                    credential: "env:AXL_GITHUB_TOKEN",
+                    taken_at: app.clock.now(),
+                })
+                .await
+                .unwrap();
+        }
+        app.state
+            .tasks
+            .complete(&infra, t.id, Completion::default())
+            .await
+            .unwrap();
+        tasks.push(t);
+    }
+
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    let cards = select_texts(&page, "[data-need='ready-to-merge']");
+    assert_eq!(cards.len(), 1, "one card for the stack: {cards:?}");
+    let card = &cards[0];
+    for words in [
+        "2 of 4 ready",
+        "high risk",
+        "#3",
+        "CI is failing",
+        "Holding the rest: PR #3: CI is failing",
+        "`src/store/x.rs` matches `src/store/**`",
+        "Merge 2 PRs",
+    ] {
+        assert!(card.contains(words), "{words:?} not in {card}");
+    }
+    // Each PR's own state: #4 is ready, but #3 below it holds it out of the run.
+    assert_eq!(
+        page.attrs("[data-need='ready-to-merge'] .need-merge-pr", "data-ready"),
+        ["true", "true", "false", "true"]
+    );
+    let fp = page.attrs(
+        "[data-need='ready-to-merge'] input[name=fingerprint]",
+        "value",
+    )[0]
+    .clone();
+    let task = tasks[0].id.to_string();
+    let csrf = csrf_of(&page);
+
+    // No CSRF: refused.
+    let refused = app
+        .post_form(
+            "/ui/needs/merge",
+            Some(&cookie),
+            &serde_urlencoded::to_string([("task", task.as_str()), ("fingerprint", fp.as_str())])
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    // A stale fingerprint: 409.
+    let stale = app
+        .post_form(
+            "/ui/needs/merge",
+            Some(&cookie),
+            &form(
+                &csrf,
+                &[
+                    ("task", &task),
+                    ("fingerprint", "nope"),
+                    ("approve", "true"),
+                ],
+            ),
+        )
+        .await;
+    assert_eq!(stale.status, StatusCode::CONFLICT, "{}", stale.body);
+
+    let done = app
+        .send(
+            Request::post("/ui/needs/merge")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(header::COOKIE, &cookie)
+                .header("hx-request", "true")
+                .body(Body::from(form(
+                    &csrf,
+                    &[("task", &task), ("fingerprint", &fp), ("approve", "true")],
+                )))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+    assert!(done.text().contains("Merging 1 of 2"), "{}", done.body);
+    let mut marked = Vec::new();
+    for n in 1..=4 {
+        let key = PrKey {
+            forge: "github".into(),
+            host: host.clone(),
+            repo_path: "acme/platform-infra".into(),
+            number: n,
+        };
+        if app
+            .state
+            .store
+            .engine_marks(&key)
+            .await
+            .unwrap()
+            .iter()
+            .any(|m| m.rule == "owner_merge")
+        {
+            marked.push(n);
+        }
+    }
+    assert_eq!(marked, [1, 2], "the marks go on the ready run only");
+    // While it merges, the card is gone and the task page shows the run.
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert!(select_texts(&page, "[data-need='ready-to-merge']").is_empty());
+    let page = app.get(&format!("/ui/tasks/{task}"), Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, "#owner-merge .owner-merge-progress"),
+        ["Merging 1 of 2"]
+    );
+}

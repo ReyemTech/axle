@@ -920,6 +920,7 @@ the title (a link), the project, the agent, how long it has waited and one prima
 | Review | **Review the work** |
 | CI failing, PR conflict, PR overlap, Review cap reached | **Open the PR** |
 | Repeated queue removals | **Open the PR** |
+| Ready to merge | **Merge PR**, **Merge stack (N PRs)** or **Merge N PRs** (a high-risk run asks you to confirm first) |
 | Stalled | **Re-dispatch** for a subagent, else **Open the task** |
 | Stale holder | **Open the task** |
 | Handoff loaded | **View handoff** |
@@ -1109,6 +1110,19 @@ CI escalation applies using the configured delay.
   it; the task's owner is away.") and **Open the follow-up**. It goes away once an agent
   claims it. When cards about the same PR are already shown (CI failing, PR conflict, Review
   cap reached), each gets the reason instead of a card of its own.
+- **Ready to merge**: one card per stack (its open PRs across tasks, bottom first) whose
+  bottom PRs are ready and that auto-merge won't take: auto-merge off, in shadow or paused, a
+  high-risk PR, or a release PR. The card lists every PR with its state in words ("#12 ready
+  · low risk", "#14 · CI is failing"), "2 of 4 ready", the risk word, what holds the next PR
+  and the high-risk paths with the globs they matched. **Merge 2 PRs** merges only the ready
+  bottom PRs, the ones you saw; **Merge stack (4 PRs)** when all are. A high-risk run opens a
+  confirm dialog naming the paths: pressing it also approves those changes. With htmx the card
+  is replaced by "Merging 1 of 2 · Cancel the merge"; the card is gone while the run merges
+  and comes back if it stops (a push beyond the PR's changes, a removal from the merge queue,
+  a failed merge), with the reason. With `delivery.allow_ui_merge` off or no merge credential
+  the button is disabled and the card says why. The task page's **Your merge request** shows
+  "Merging 2 of 3" with **Cancel** while a run is under way. See
+  [Merging a ready stack](delivery.md#merging-a-ready-stack).
 - **Repeated queue removals**: a claimed or delivering task's open linked PR was removed from
   its merge queue at least twice in the last 24 hours on the current head. The card names the
   PR and removal count, with **Open the PR** and **Open the task**. A newer push resets the

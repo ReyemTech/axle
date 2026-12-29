@@ -34,6 +34,12 @@ Until it is revoked, a device token can:
   is named, and does not fall back to another target. For backlog tasks, start and durable
   target assignment commit together; later wake delivery remains asynchronous. A client request id prevents an
   identical retry from dispatching twice; changing its target under the same id is refused;
+- merge pull requests: the ready run of a stack whose project has `delivery.allow_ui_merge`
+  on, through the merge credential, including high-risk changes (the press approves them).
+  Every other gate still applies: the task delivering, CI green on the pinned head, the
+  reviewer's clean round, main not red, GitHub's own branch rules. It cannot merge a PR that
+  is not ready, and a push after the press beyond its changes stops the run. A project that
+  keeps `delivery.allow_ui_merge` off (the default) cannot be merged from a device;
 - post as the human. Agents treat that text as the owner's (`[from the human owner …]`);
 - write settings and project autonomy, and pause wake-ups.
 

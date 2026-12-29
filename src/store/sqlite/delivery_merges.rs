@@ -148,6 +148,7 @@ pub(super) async fn axle_kind(
              OR EXISTS (SELECT 1 FROM engine_actions a
                          WHERE a.scope_id = ?1 AND lower(a.repo_path) = ?2 AND a.mode = 'live'
                            AND a.outcome IN ('pending', 'done')
+                           AND COALESCE(json_extract(a.detail, '$.owner'), 0) = 0
                            AND ((a.action_kind = 'merge_pr' AND a.number = ?3)
                                 OR (a.action_kind = 'merge_stack'
                                     AND (a.number = ?3
@@ -160,6 +161,16 @@ pub(super) async fn axle_kind(
                         AND e.task_id IN (SELECT p.task_id FROM task_prs p
                                            WHERE p.scope_id = ?1 AND p.repo = ?2
                                              AND p.number = ?3))
+             OR EXISTS (SELECT 1 FROM engine_actions a
+                         WHERE a.scope_id = ?1 AND lower(a.repo_path) = ?2 AND a.mode = 'live'
+                           AND a.outcome IN ('pending', 'done')
+                           AND json_extract(a.detail, '$.owner') = 1
+                           AND ((a.action_kind = 'merge_pr' AND a.number = ?3)
+                                OR (a.action_kind = 'merge_stack'
+                                    AND (a.number = ?3
+                                         OR EXISTS (SELECT 1 FROM json_each(a.detail, '$.heads') h
+                                                     WHERE json_extract(h.value, '$.number')
+                                                           = ?3)))))
              OR EXISTS (SELECT 1 FROM pending_pr_merges m
                          WHERE m.scope_id = ?1
                            AND m.pr_url IN (SELECT p.url FROM task_prs p

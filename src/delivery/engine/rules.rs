@@ -2153,7 +2153,9 @@ impl RulePass {
         .await;
         let task_id: Uuid = f.task.id.as_uuid();
         let mode = Mode::from_word(settings.auto_merge());
-        let auto_merge_ctx = if mode == Mode::Off {
+        // Off, the context is read only for a PR the owner asked to merge (`owner_merge`).
+        let auto_merge_ctx = if mode == Mode::Off && super::owner_merge::requested(&marks).is_none()
+        {
             None
         } else {
             Some(

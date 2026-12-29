@@ -1674,6 +1674,44 @@ endpoint returns a `405` explicitly naming the merge queue, Axle enqueues with
 `expectedHeadOid` set to the head it checked. Other failures, including unrelated `404` and
 `405` responses, do not trigger enqueueing.
 
+### Merging a ready stack
+
+A Needs you **Ready to merge** card ([web UI](web-ui.md#the-needs-you-page)) and
+`POST /v1/operator/tasks/{id}/merge` ([operator API](operator-api.md#merge-a-ready-stack))
+merge a stack's ready run on the owner's request. A stack is a chain of open PRs of one
+project and repository, the bottom first, each based on the head branch of the one below,
+across tasks, holding a delivering task's PR. Its ready run is its PRs from the bottom up
+that are ready by the engine's snapshot: the task delivering, open, not a draft, not queued
+or removed from the queue at its head, CI passing, GitHub's merge state `clean` or `blocked`,
+no unresolved review thread at or above `review.blocking_severity`, main not red. The card
+shows only while auto-merge won't take that run itself.
+
+Pressing Merge writes one `owner_merge` engine mark per PR of the run: `{intent, run, scope,
+at, via}`, where `intent` is the request's id, `run` the PRs ready when pressed, `scope` the
+PR's changes then (as [an owner approval](#auto-merge) holds them) and `via` the device.
+Nothing else is stored, and there is no migration. Auto-merge's rule then does the merging:
+a PR with a current mark passes gate 1 (auto-merge off, shadow or paused, a pause mark),
+gate 6 (risk) and gate 7 (release PR), whatever `delivery.auto_merge` says; every other gate
+still applies. The run is bottom first, as auto-merge's: the next PR is merged once GitHub
+retargets it and its CI is green, a GitHub-registered stack in one request. A run takes only
+the PRs that were ready when pressed; a PR above them that becomes ready later waits for the
+next press. The merge request pins the head, as auto-merge's.
+
+The run stops, and the card comes back with the reason, when a push takes a PR beyond its
+scope (the approval rule: a changed path outside the files and the task's declared paths, or
+growth past `delivery.approval_max_growth`, lapses the mark), when the merge queue removes it
+at its head, or when the merge fails for good. A push within the scope keeps merging.
+**Cancel** withdraws the marks (`{intent: null}`); a request GitHub already accepted is still
+followed.
+
+The audit is the owner's: the PR comment says "merged on the owner's request", the task's
+thread note "On your merge request, Axle merged …", and history records `merged_from_ui` or
+`queued_from_ui`, by you via the device when pressed from one. The merge action's detail
+carries `owner: true`, so the merge's record counts it as a UI merge, not an auto-merge
+(`delivery_merges` never reads it as `auto_merged`), and it gets no `auto-merged` label.
+Merging needs `delivery.allow_ui_merge` on for the project and a merge credential, as
+**Merge PR** does, and the delivery engine running.
+
 ### Fallback match by short id
 
 For a task with no PR in a project with stages and the GitHub source on, a PR in the

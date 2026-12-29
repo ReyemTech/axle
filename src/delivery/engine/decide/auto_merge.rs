@@ -53,9 +53,10 @@ use super::{
     pr_label, short,
 };
 use crate::delivery::engine::approval::{
-    Judgement, LAPSED_WORDS, approval_of, judge as judge_approval,
+    Judgement, LAPSED_WORDS, approval_of, judge as judge_approval, lapse_words,
 };
 use crate::delivery::engine::model::{CrState, MergeState, PrSnapshot, Thread};
+use crate::delivery::engine::owner_merge;
 use crate::delivery::engine::risk_tiers::{RiskTiers, Tier, classify};
 use crate::domain::{Severity, TaskStatus};
 use crate::store::EngineMark;
@@ -473,7 +474,8 @@ pub fn entry_of_request(
 /// not apply.
 fn dequeue_paused(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Option<Decision> {
     let am = ctx.auto_merge;
-    if am.mode != Mode::On || !am.paused {
+    // The owner's merge request passes the pause: its own queue entry stays.
+    if am.mode != Mode::On || !am.paused || owner_merge::requested(marks).is_some() {
         return None;
     }
     let enqueued = s.queued()?.enqueued_at?;
@@ -522,15 +524,33 @@ pub fn gate(p: &GateInput, ctx: &RuleContext) -> Gate {
     let n = s.change.number;
     let head = s.change.head_sha.as_str();
     let fail = |why: String| Gate::Fail(why);
+    // The owner's merge request: a current one passes gates 1, 6 and 7; a lapsed one is why
+    // the PR stops at any of them, so the owner reads that the run stopped and why.
+    let (owned, lapse) = match owner_merge::judged(
+        p.marks,
+        &s.change.files,
+        s.change.files_complete,
+        am.approval_max_growth,
+    ) {
+        Some(Ok(_)) => (true, None),
+        Some(Err(why)) => (
+            false,
+            Some(format!("PR #{n} {}: {why}", owner_merge::CHANGED_WORDS)),
+        ),
+        None => (false, None),
+    };
+    let held = |why: String| Gate::Fail(lapse.clone().unwrap_or(why));
     // 1. Switched on, not paused.
-    if am.mode == Mode::Off {
-        return fail("delivery.auto_merge is off".into());
-    }
-    if am.paused {
-        return fail("auto-merge is paused everywhere (delivery.auto_merge_paused)".into());
-    }
-    if pause_marked(p.marks) {
-        return fail(format!("auto-merge is paused on PR #{n}"));
+    if !owned {
+        if am.mode == Mode::Off {
+            return held("delivery.auto_merge is off".into());
+        }
+        if am.paused {
+            return held("auto-merge is paused everywhere (delivery.auto_merge_paused)".into());
+        }
+        if pause_marked(p.marks) {
+            return held(format!("auto-merge is paused on PR #{n}"));
+        }
     }
     if let Some(why) = p.stale {
         return fail(why.to_string());
@@ -610,9 +630,9 @@ pub fn gate(p: &GateInput, ctx: &RuleContext) -> Gate {
         return fail(format!("main (`{}`) is red", main.branch));
     }
     // 6. Risk.
-    let mut approval_evidence = None;
+    let mut approval_evidence = owned.then(|| "on the owner's merge request".to_string());
     let verdict = classify(&am.tiers, &s.change.files, s.change.files_complete);
-    if verdict.tier == Tier::High {
+    if verdict.tier == Tier::High && !owned {
         if let Some(scope) = approval_of(p.marks) {
             match judge_approval(
                 &scope,
@@ -638,40 +658,9 @@ pub fn gate(p: &GateInput, ctx: &RuleContext) -> Gate {
                         lines - scope.lines
                     ));
                 }
-                Judgement::Lapsed {
-                    outside,
-                    incomplete,
-                    lines_then,
-                    lines_now,
-                } => {
-                    let mut outside = outside;
-                    outside.dedup();
-                    let paths = outside
-                        .iter()
-                        .take(HIGH_SHOWN)
-                        .map(|p| format!("`{p}`"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let more = outside.len().saturating_sub(HIGH_SHOWN);
-                    let paths = if more > 0 {
-                        format!("{paths}, and {more} more")
-                    } else {
-                        paths
-                    };
-                    let why = if incomplete {
-                        format!("file list incomplete; {lines_then} → {lines_now} changed lines")
-                    } else if outside.is_empty() {
-                        format!(
-                            "changed lines exceeded the approved growth; {lines_then} → {lines_now} changed lines"
-                        )
-                    } else {
-                        let noun = if outside.len() == 1 { "file" } else { "files" };
-                        format!(
-                            "{} {noun} outside the approved scope ({paths}); {lines_then} → {lines_now} changed lines",
-                            outside.len(),
-                        )
-                    };
-                    return fail(format!("PR #{n} {LAPSED_WORDS}: {why}"));
+                lapsed @ Judgement::Lapsed { .. } => {
+                    let why = lapse_words(&lapsed, HIGH_SHOWN).unwrap_or_default();
+                    return held(format!("PR #{n} {LAPSED_WORDS}: {why}"));
                 }
             }
         } else {
@@ -697,12 +686,12 @@ pub fn gate(p: &GateInput, ctx: &RuleContext) -> Gate {
                 }
                 words
             });
-            return fail(format!("PR #{n} is high risk: {why}"));
+            return held(format!("PR #{n} is high risk: {why}"));
         }
     }
     // 7. Release PRs.
-    if s.change.source_branch.starts_with(RELEASE_BRANCH_PREFIX) && !am.release_prs {
-        return fail(format!(
+    if s.change.source_branch.starts_with(RELEASE_BRANCH_PREFIX) && !am.release_prs && !owned {
+        return held(format!(
             "PR #{n} is a release PR (delivery.auto_merge_release_prs is off)"
         ));
     }
@@ -804,6 +793,7 @@ fn audit_owed(s: &PrSnapshot, marks: &[EngineMark]) -> Option<Decision> {
         .unwrap_or_default();
     let stack = d.get("stack").and_then(|v| v.as_bool()).unwrap_or(false);
     let task = d.get("task").and_then(|v| v.as_str()).map(str::to_string);
+    let owner = d.get("owner").and_then(|v| v.as_bool()).unwrap_or(false);
     let requested_at = d.get(REQUESTED_AT).and_then(|v| v.as_str()).and_then(|t| {
         time::OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok()
     });
@@ -832,6 +822,7 @@ fn audit_owed(s: &PrSnapshot, marks: &[EngineMark]) -> Option<Decision> {
             stack,
             task,
             requested_at,
+            owner,
         },
     }))
 }
@@ -846,7 +837,9 @@ pub fn rule(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Decision
     // Off, with no audit owed, it never acts: no read is worth queuing for it.
     // A webhook patch leaves the queue time unknown, so a possible audit waits for the read.
     if patched_since_read(s)
-        && (ctx.auto_merge.mode != Mode::Off || open_request(s, marks).is_some())
+        && (ctx.auto_merge.mode != Mode::Off
+            || open_request(s, marks).is_some()
+            || owner_merge::requested(marks).is_some())
     {
         return Decision::Skip {
             rule: RuleId::AUTO_MERGE,
@@ -987,6 +980,36 @@ fn bottom(s: &PrSnapshot, marks: &[EngineMark], own: Gate, ctx: &RuleContext) ->
             }
         }
     }
+    // The owner's merge request on the bottom: the run is the PRs from it up that carry a
+    // current request too (what was ready when the owner pressed), and nothing above them.
+    let am = ctx.auto_merge;
+    let marked = |p: &PrSnapshot, m: &[EngineMark]| {
+        owner_merge::current(
+            m,
+            &p.change.files,
+            p.change.files_complete,
+            am.approval_max_growth,
+        )
+    };
+    let intent = owner_merge::requested(marks)
+        .filter(|_| marked(s, marks))
+        .map(|r| r.intent);
+    if intent.is_some() {
+        let k = 1 + am
+            .above
+            .iter()
+            .take(prefix.len() - 1)
+            .take_while(|c| marked(&c.snapshot, &c.marks))
+            .count();
+        if k < prefix.len() {
+            stop = Some(format!(
+                "stops below PR #{}: it is not in your merge request",
+                prefix[k]
+            ));
+            prefix.truncate(k);
+        }
+    }
+    let owner = intent.is_some();
     let top = *prefix.last().unwrap_or(&n);
     let extras = |mut reason: String| {
         for extra in [note.clone(), stop.clone()].into_iter().flatten() {
@@ -995,7 +1018,7 @@ fn bottom(s: &PrSnapshot, marks: &[EngineMark], own: Gate, ctx: &RuleContext) ->
         }
         reason
     };
-    if ctx.auto_merge.mode != Mode::On {
+    if ctx.auto_merge.mode != Mode::On && !owner {
         return Decision::skip(
             RuleId::AUTO_MERGE,
             extras(format!(
@@ -1046,9 +1069,10 @@ fn bottom(s: &PrSnapshot, marks: &[EngineMark], own: Gate, ctx: &RuleContext) ->
             ),
         );
         let key = format!(
-            "auto_merge:{}:up_to:{top}:{}{resumed}",
+            "auto_merge:{}:up_to:{top}:{}{resumed}{}",
             pr_label(s),
-            fingerprint(heads.iter().map(|(_, h)| h.as_str()))
+            fingerprint(heads.iter().map(|(_, h)| h.as_str())),
+            owner_key(intent.as_deref())
         );
         return Decision::Act(Action {
             rule: RuleId::AUTO_MERGE,
@@ -1061,6 +1085,7 @@ fn bottom(s: &PrSnapshot, marks: &[EngineMark], own: Gate, ctx: &RuleContext) ->
                 up_to: top,
                 heads,
                 evidence,
+                owner,
             },
         });
     }
@@ -1078,13 +1103,23 @@ fn bottom(s: &PrSnapshot, marks: &[EngineMark], own: Gate, ctx: &RuleContext) ->
     let resumed = resume_suffix([(n, marks, head.as_str())]);
     Decision::Act(Action {
         rule: RuleId::AUTO_MERGE,
-        idempotency_key: format!("auto_merge:{}@{head}{resumed}", pr_label(s)),
+        idempotency_key: format!(
+            "auto_merge:{}@{head}{resumed}{}",
+            pr_label(s),
+            owner_key(intent.as_deref())
+        ),
         reason: extras(format!("merge PR #{n}{follows}")),
         kind: ActionKind::MergePr {
             head,
             evidence: evidence.into_iter().take(1).collect(),
+            owner,
         },
     })
+}
+
+/// The key suffix of a merge the owner asked for: each request gets its own attempt.
+fn owner_key(intent: Option<&str>) -> String {
+    intent.map(|i| format!(":owner:{i}")).unwrap_or_default()
 }
 
 /// The members below `s` in its open GitHub-registered stack, as `s`'s snapshot read it,
@@ -1483,6 +1518,50 @@ mod tests {
         assert_eq!(
             gate_of(&s, &[], &task, &am(Mode::On, &s)),
             Gate::Ready { note: None }
+        );
+    }
+
+    #[test]
+    fn an_owner_merge_request_passes_off_risk_and_release_and_lapses_on_a_push() {
+        use crate::delivery::engine::approval::Scope;
+        use crate::delivery::engine::owner_merge::{OWNER_MERGE_RULE, OwnerMerge};
+        let mut s = pr(7, "release-plz-x", "main");
+        s.change.files = vec![file("src/store/a.rs")];
+        let task = Some(link(TaskStatus::Delivering));
+        let asked = OwnerMerge {
+            intent: "r1".into(),
+            run: vec![7],
+            scope: Scope::new(&s.change.head_sha, &s.change.files, true, Vec::new()),
+            at: None,
+            via: None,
+        };
+        let marks = [mark(
+            &s,
+            OWNER_MERGE_RULE,
+            serde_json::to_value(&asked).unwrap(),
+            AT,
+        )];
+        // Off, high risk and a release PR: the owner's request passes all three.
+        assert_eq!(
+            gate_of(&s, &marks, &task, &am(Mode::Off, &s)),
+            Gate::Ready {
+                note: Some("on the owner's merge request".into())
+            }
+        );
+        // The bottom acts with auto-merge off, keyed by the request.
+        let d = decide_with(&s, &marks, &am(Mode::Off, &s));
+        let Decision::Act(a) = d else { panic!("{d:?}") };
+        assert!(
+            a.idempotency_key.ends_with(":owner:r1"),
+            "{}",
+            a.idempotency_key
+        );
+        assert!(matches!(a.kind, ActionKind::MergePr { owner: true, .. }));
+        // A push outside the scope: it stops, and says why.
+        s.change.files.push(file("Cargo.toml"));
+        fails(
+            gate_of(&s, &marks, &task, &am(Mode::Off, &s)),
+            "PR #7 changed since your merge request: 1 file outside the approved scope",
         );
     }
 
@@ -2086,7 +2165,10 @@ mod tests {
         );
         assert_eq!(a.reason, "merge PR #1");
         assert!(a.kind.forge_write() && a.kind.needs_open_pr());
-        let ActionKind::MergePr { head: h, evidence } = a.kind else {
+        let ActionKind::MergePr {
+            head: h, evidence, ..
+        } = a.kind
+        else {
             panic!("{:?}", a.kind)
         };
         assert_eq!(h, head(1));
@@ -2117,6 +2199,7 @@ mod tests {
             up_to,
             heads,
             evidence,
+            ..
         } = &a.kind
         else {
             panic!("{:?}", a.kind)
@@ -2501,6 +2584,7 @@ mod tests {
                 stack: false,
                 task: None,
                 requested_at: None,
+                owner: false,
             }
         );
         assert!(a.kind.forge_write() && !a.kind.needs_open_pr());

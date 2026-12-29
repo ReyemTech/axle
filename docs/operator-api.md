@@ -22,7 +22,7 @@ Each route takes a least role. A token below it gets 403 `{"error":"insufficient
 | Role | May |
 |---|---|
 | `teammate` | Read: who it is, projects, tasks, a task with its plan, history and thread, Needs you, your inbox, settings, autonomy, usage, stats, whether wake-ups are paused. |
-| `device` | Everything a teammate may, plus read direct agent chats and act as you: create tasks, post, approve plans and ask for changes, approve, decline and answer work requests, start, plan, park, reprioritise, cancel and ack tasks, dispatch tasks to an explicitly selected eligible agent or fleet destination, send and archive mail, snooze and restore Needs you cards, pause wake-ups, write and reset settings, turn a project's autonomy off or wake its waiting tasks. |
+| `device` | Everything a teammate may, plus read direct agent chats and act as you: create tasks, post, approve plans and ask for changes, approve, decline and answer work requests, start, plan, park, reprioritise, cancel and ack tasks, dispatch tasks to an explicitly selected eligible agent or fleet destination, merge a stack's ready PRs and approve high-risk ones, send and archive mail, snooze and restore Needs you cards, pause wake-ups, write and reset settings, turn a project's autonomy off or wake its waiting tasks. |
 | `owner` | Everything a device may, and list and revoke paired devices, rename and hide projects. |
 
 What a stolen device token can and cannot do is in
@@ -45,7 +45,7 @@ Every error is `{"error": "<text>"}`.
 | 401 | No live operator token. |
 | 403 | `insufficient_role`, or `wrong_token_kind` (not an operator token). |
 | 404 | `unknown task`, `unknown project`, `unknown device`, … |
-| 409 | The state does not allow it, or what you read changed: `plan_changed` (a newer plan was submitted), `request_changed` (the request moved past the version you read), `card_changed` (the Needs you card is not the situation you saw), `task_not_dispatchable`, `target_ineligible`, or `request_id_reused` (a dispatch request id was reused with a changed task or target). A reused id does not perform a second action. |
+| 409 | The state does not allow it, or what you read changed: `plan_changed` (a newer plan was submitted), `request_changed` (the request moved past the version you read), `card_changed` (the Needs you card is not the situation you saw), `task_not_dispatchable`, `target_ineligible`, `request_id_reused` (a dispatch or merge request id was reused with a changed task, target or fingerprint), and for Merge `not_ready`, `approval_required`, `merge_unavailable` and `merge_in_progress` (see [Merge](#merge-a-ready-stack)). A reused id does not perform a second action. |
 | 422 | A value the action cannot use (an empty title, an unknown priority, a setting value the key refuses). |
 
 Stale guards are not optional: a plan decision names the plan you read (`plan`), a request
@@ -63,7 +63,8 @@ RFC 3339.
 | `GET /v1/operator/tasks` | `teammate` | query `project`, `status`, `priority`, `title`, `after`, `limit` | `Tasks`, with `next` for the next page |
 | `GET /v1/operator/tasks/{id}` | `teammate` | | `TaskDetail`: the task, its latest plan, its last 100 events, its thread |
 | `GET /v1/operator/tasks/{id}/dispatch-targets` | `device` | | `DispatchTargets`: eligible live agent sessions and online fleet nodes for this task |
-| `GET /v1/operator/needs` | `teammate` | | `Needs`: the cards Needs you shows now |
+| `GET /v1/operator/tasks/{id}/merge` | `teammate` | | `MergeStatusView`: whether the stack holding the task's PR is ready to merge, and a run's progress |
+| `GET /v1/operator/needs` | `teammate` | | `Needs`: the cards Needs you shows now; a `ready-to-merge` card has `merge` |
 | `GET /v1/operator/inbox` | `teammate` | query `project`, `limit` | `Inbox`: your unarchived mail |
 | `GET /v1/operator/settings` | `teammate` | query `project` (a key) | As [`GET /v1/settings`](http-api.md#get-v1settings) |
 | `GET /v1/operator/autonomy` | `teammate` | query `project` (a key) | As [`GET /v1/autonomy`](http-api.md#get-v1autonomy) |
@@ -82,6 +83,9 @@ RFC 3339.
 | `POST /v1/operator/tasks/{id}/request/reply` | `device` | `RequestReply` (`version`, `body`); wakes the requester | `MessageView` |
 | `POST /v1/operator/tasks/{id}/start` | `device` | none | `TaskView` |
 | `POST /v1/operator/tasks/{id}/dispatch` | `device` | `DispatchRequest` (`request_id`, `target`) | `DispatchAccepted` |
+| `POST /v1/operator/tasks/{id}/merge` | `device` | `MergeRequest` (`request_id`, `fingerprint`, `approve_high_risk`) | `MergeAccepted` |
+| `POST /v1/operator/tasks/{id}/merge/approve` | `device` | `MergeApprove` (`fingerprint`) | `MergeApproved`: the high-risk PRs approved for auto-merge |
+| `POST /v1/operator/tasks/{id}/merge/cancel` | `device` | none | `Done` |
 | `POST /v1/operator/tasks/{id}/plan-this` | `device` | none | `TaskView` |
 | `POST /v1/operator/tasks/{id}/backlog` | `device` | none | `TaskView` |
 | `POST /v1/operator/tasks/{id}/priority` | `device` | `SetPriority` | `TaskView` |
@@ -138,6 +142,69 @@ retrying. The same operator token, task, request id and target returns the same
 409 `request_id_reused`. The acknowledgment means Axle accepted a wake or queued a fleet
 run; it does not promise that the target will execute the task. A selected agent may defer a
 wake when its session becomes busy or unavailable after the target check.
+
+## Merge a ready stack
+
+A stack is a chain of open PRs of one repository, each based on the head branch of the one
+below, holding at least one delivering task's PR. Its **ready run** is its PRs from the bottom
+up that are ready: the task delivering, CI passing, GitHub's merge state `clean` (or `blocked`
+by a merge queue only), not a draft, not queued, no blocking review thread, main not red.
+Needs you shows one `ready-to-merge` card per stack whose ready run auto-merge won't take
+(auto-merge off, in shadow or paused, a high-risk PR, a release PR). Its `merge` field, and
+`GET /v1/operator/tasks/{id}/merge` for any task of the stack, is a `MergeStatusView`:
+
+```json
+{
+  "state": "ready",
+  "task_id": "<the bottom PR's task>",
+  "fingerprint": "3f2a9c01d4e5b6a7",
+  "ready": 2, "total": 4,
+  "risk": "high", "approval_required": true,
+  "button": "Merge 2 PRs",
+  "holding": "PR #3: CI is failing",
+  "reasons": [],
+  "progress": null,
+  "request_id": null,
+  "prs": [
+    { "number": 1, "repo": "acme/web", "url": "…/pull/1", "title": "…", "task_id": "…",
+      "head_sha": "…", "ready": true, "state": "ready", "risk": "low", "high_paths": [],
+      "in_run": true },
+    { "number": 2, "ready": true, "state": "ready", "risk": "high",
+      "high_paths": ["`src/store/x.rs` matches `src/store/**`"], "in_run": true, "…": "…" },
+    { "number": 3, "ready": false, "state": "CI is failing", "in_run": false, "…": "…" }
+  ]
+}
+```
+
+`state` is `ready`, `not_ready`, `merging` (a run is under way; `progress` has `merged` and
+`total`), `stopped` (`reasons` says why), `merged` (the run's PRs are all merged) or
+`unavailable` (`delivery.allow_ui_merge` is off for the project, or no merge credential
+covers the repository; `reasons` says which).
+
+`POST /v1/operator/tasks/{id}/merge` with `{"request_id": "<uuid>", "fingerprint": "…",
+"approve_high_risk": true}` asks Axle to merge the ready run: the PRs that were ready when
+you pressed, and no others. The delivery engine merges them bottom first through
+auto-merge's own path (each request pins the head), the next once GitHub retargets it and its
+CI is green. A high-risk run needs `approve_high_risk: true`: the press approves those
+changes. A push beyond a PR's changes at the press (the approval scope rule,
+`delivery.approval_max_growth`) stops the run, and so does a removal from the merge queue or
+a failed merge; the card then comes back. The answer is `MergeAccepted`
+(`request_id`, `task_id`, `prs`). Its errors are 409:
+
+| Code | When |
+|---|---|
+| `card_changed` | The stack is not the one `fingerprint` names (a push, a PR became ready). Nothing is sent. |
+| `not_ready` | Nothing from the bottom up is ready. |
+| `approval_required` | A PR of the run is high risk and `approve_high_risk` is not true. |
+| `merge_unavailable` | `delivery.allow_ui_merge` is off, or no merge credential covers the repository. |
+| `merge_in_progress` | A run is already under way on the stack. |
+| `request_id_reused` | The id was used before with another task or body. |
+
+`request_id` is a client-generated UUID that names one press: keep it and the body unchanged
+when retrying, and the same `MergeAccepted` comes back. `POST …/merge/approve` approves the
+run's high-risk PRs for auto-merge (on) to take them, as **Approve merge** on the task page.
+`POST …/merge/cancel` withdraws the run; a request GitHub already accepted is still followed.
+History records each merge as `merged_from_ui` (or `queued_from_ui`), by you via the device.
 
 ## Direct chats
 
