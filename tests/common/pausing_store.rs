@@ -1167,6 +1167,16 @@ impl Store for PausingStore {
             .await
     }
 
+    async fn build_claims(
+        &self,
+        sessions: &[SessionId],
+        project: Option<ProjectId>,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<(SessionId, TaskId)>> {
+        self.before("build_claims").await;
+        self.inner.build_claims(sessions, project, now).await
+    }
+
     async fn reserve_session(&self, r: &Reservation) -> StoreResult<bool> {
         self.before("reserve_session").await;
         self.inner.reserve_session(r).await

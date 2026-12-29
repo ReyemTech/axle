@@ -4,7 +4,10 @@ use sqlx::Row;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::domain::{Agent, Session, SessionId, Task, TaskId, TurnState, WakeChannel, WakeTrigger};
+use crate::domain::{
+    Agent, ProjectId, Session, SessionId, Task, TaskId, TurnState, WakeChannel, WakeTrigger,
+};
+use crate::store::wake_queue::{RECENT_BUILD_PUSH, counted_build};
 use crate::store::{
     EffectClaim, OrphanAdoption, PendingWake, PendingWakeEffect, PendingWakeEffectOutcome,
     PendingWakeEffectSettlement, Reservation, StoreError, StoreResult, TurnReportOutcome,
@@ -201,6 +204,33 @@ impl PostgresStore {
         })
     }
 
+    pub(super) async fn build_claims(
+        &self,
+        sessions: &[SessionId],
+        project: Option<ProjectId>,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<(SessionId, TaskId)>> {
+        if sessions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<_> = sessions.iter().map(|s| s.as_uuid()).collect();
+        let rows = sqlx::query_as::<_, (Uuid, Uuid)>(concat!(
+            "SELECT t.owner_session_id, t.id FROM tasks t WHERE t.owner_session_id = ANY($1)
+               AND ($2::uuid IS NULL OR t.project_id = $2) AND ",
+            counted_build!("$3", "$4")
+        ))
+        .bind(ids)
+        .bind(project.map(|p| p.as_uuid()))
+        .bind(now)
+        .bind(now - RECENT_BUILD_PUSH)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(s, t)| (s.into(), t.into()))
+            .collect())
+    }
+
     pub(super) async fn reserve_session(&self, r: &Reservation) -> StoreResult<bool> {
         // The guarded UPDATE is the lock: a concurrent reserver waits on the row lock, then
         // re-checks the guard against the committed row and finds it reserved. A new job's
@@ -247,7 +277,7 @@ impl PostgresStore {
                 return Ok(false);
             }
         }
-        let done = sqlx::query(
+        let done = sqlx::query(concat!(
             "UPDATE sessions
                 SET wake_task_id = $1, wake_until = $2, last_woken_at = $3
               WHERE id = $4
@@ -258,16 +288,16 @@ impl PostgresStore {
                 AND (NOT $7 OR $8 > (
                         SELECT COUNT(*) FROM tasks t
                          WHERE t.owner_session_id = sessions.id
-                           AND t.status = 'claimed'
-                           AND t.lease_expires_at > $3
-                           AND t.id NOT IN (
+                           AND ",
+            counted_build!("$3", "$9"),
+            " AND t.id NOT IN (
                                SELECT p.id FROM tasks c JOIN tasks p ON p.id = c.parent_id
                                 WHERE c.id = $1
                                UNION ALL
                                SELECT g.id FROM tasks c JOIN tasks p ON p.id = c.parent_id
                                  JOIN tasks g ON g.id = p.parent_id
-                                WHERE c.id = $1)))",
-        )
+                                WHERE c.id = $1)))"
+        ))
         .bind(r.task.map(|t| t.as_uuid()))
         .bind(r.until)
         .bind(r.now)
@@ -276,6 +306,7 @@ impl PostgresStore {
         .bind(r.live_since)
         .bind(r.new_job)
         .bind(i64::from(r.claim_cap.max(1)))
+        .bind(r.now - RECENT_BUILD_PUSH)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;

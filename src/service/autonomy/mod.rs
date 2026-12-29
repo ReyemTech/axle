@@ -25,7 +25,7 @@ mod world;
 
 use crate::http::Shutdown;
 use crate::service::tasks::TaskService;
-use crate::service::wake::{NudgeOutcome, RouteOpts, RouteOutcome, WakeService};
+use crate::service::wake::{BuildClaims, NudgeOutcome, RouteOpts, RouteOutcome, WakeService};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -589,20 +589,10 @@ impl AutonomyService {
                 .collect()
         };
         allow.retain(|c| idle.contains(&c.item));
-        // A session holding `work.max_parallel_builds` live claims must finish one before
-        // pick up or chain. A plan being drafted (`planning`), blocked and review tasks do not
-        // hold for this purpose, and a claim whose lease elapsed no longer reserves its owner.
-        let mut held_sessions: HashMap<SessionId, u32> = HashMap::new();
-        for task in self.resume_tasks(project.id).await? {
-            if let Some(owner) = task
-                .owner_session_id
-                .filter(|_| task.status == TaskStatus::Claimed)
-                .filter(|_| task.lease_expires_at.is_some_and(|until| until > now))
-            {
-                *held_sessions.entry(owner).or_insert(0) += 1;
-            }
-        }
-        allow.retain(|c| held_sessions.get(&c.item).copied().unwrap_or(0) < limit);
+        let parents: Vec<_> = offer.iter().filter_map(|p| p.task.parent_id).collect();
+        let sessions: Vec<_> = allow.iter().map(|c| c.item).collect();
+        let builds =
+            BuildClaims::read(&*self.store, &sessions, Some(project.id), &parents, now).await?;
         // The most headroom first; a session with no reading (API key, say) last.
         capacity::rank(&mut allow);
         let mut allow: Vec<SessionId> = allow.into_iter().map(|c| c.item).collect();
@@ -611,8 +601,7 @@ impl AutonomyService {
             .iter()
             .map(|g| (g.session, (g.host.as_str(), g.harness.as_str())))
             .collect();
-        // Read profiles only for sessions that passed every existing pickup gate. A failed
-        // profile read is unknown, which keeps this ranking advisory and fail-open.
+        // A failed profile read leaves fit unknown, keeping the ranking advisory.
         let agents: HashMap<SessionId, crate::domain::AgentId> = status
             .sessions
             .iter()
@@ -625,20 +614,10 @@ impl AutonomyService {
                 profiles.insert(*session, profile.map_or_else(BTreeMap::new, |p| p.states()));
             }
         }
-        let eligible_for = |task: &Task, allow: &[SessionId]| {
-            allow.iter().any(|s| {
-                who.get(s).is_some_and(|(host, harness)| {
-                    fits(task, host, harness)
-                        && crate::service::task_fit::capability_fit(
-                            &task.requirements,
-                            profiles.get(s).unwrap_or(&BTreeMap::new()),
-                        )
-                        .match_state
-                            != crate::service::task_fit::RequirementMatch::Incapable
-                })
-            })
-        };
         let fit_for = |task: &Task, session: SessionId| {
+            if builds.count(session, task) >= limit as usize {
+                return None;
+            }
             let (host, harness) = who.get(&session)?;
             if !fits(task, host, harness) {
                 return None;
@@ -736,7 +715,12 @@ impl AutonomyService {
             }
             let task = &pick.task;
             let urgent = task.priority == Priority::Urgent;
-            if !eligible_for(task, &allow) {
+            let task_allow: Vec<_> = allow
+                .iter()
+                .copied()
+                .filter(|s| fit_for(task, *s).is_some())
+                .collect();
+            if task_allow.is_empty() {
                 left.push((index, pick.task));
                 continue;
             }
@@ -749,11 +733,6 @@ impl AutonomyService {
             } else {
                 now - Duration::minutes(i64::from(a.idle_minutes))
             };
-            let task_allow: Vec<SessionId> = allow
-                .iter()
-                .copied()
-                .filter(|session| eligible_for(task, &[*session]))
-                .collect();
             let opts = RouteOpts {
                 idle_before: Some(idle_before),
                 allow_unsanctioned: true,

@@ -204,7 +204,7 @@ pub const TABLES: &[TableSpec] = &[
         "request_dedupe_key" => Text, "delivery_stage" => Text, "auto_parent" => Bool,
         "priority" => Text, "waiting_until" => Text, "pushed_branch" => Text,
         "pushed_head" => Text, "pushed_unpushed" => Bool, "pushed_session" => Uuid,
-        "pushed_at" => Ts, "pushed_moved_at" => Ts, "size" => Text,
+        "pushed_at" => Ts, "pushed_moved_at" => Ts, "build_push_observed_at" => Ts, "size" => Text,
         "requirements_json" => Json,
         "rank" => Text, "standing_job_id" => Uuid, "plan_only" => Bool, "docs" => Json,
         "expected_prs" => Int,

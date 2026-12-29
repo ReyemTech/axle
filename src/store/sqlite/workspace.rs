@@ -205,7 +205,9 @@ impl SqliteStore {
         let rows: Vec<String> = sqlx::query_scalar(
             "UPDATE tasks
                 SET pushed_branch = ?3, pushed_head = ?4, pushed_unpushed = ?5, pushed_at = ?6,
-                    pushed_session = ?2
+                    pushed_session = ?2,
+                    build_push_observed_at = CASE WHEN ?8 THEN build_push_observed_at
+                                                  ELSE ?9 END
               WHERE scope_id = ?1 AND owner_session_id = ?2
                 AND status IN ('planning', 'claimed', 'blocked', 'review', 'delivering')
                 AND (NOT ?8 OR pushed_branch IS NULL OR pushed_branch = ?3)

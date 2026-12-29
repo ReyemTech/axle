@@ -2,28 +2,23 @@
 
 [[spec]]
 name = "idle-coordinator-parent-cap-policy"
-run = "cargo test --test store_reservations coordinator_parent_idle_does_not_count_without_recent_work"
-expect = "fail"
+run = "cargo test --test store_work store_reservations::coordinator_parent_idle_does_not_count_without_recent_work"
 
 [[spec]]
 name = "active-coordinator-parent-remains-counted"
-run = "cargo test --test store_reservations coordinator_parent_counts_active_delegation_and_recent_push"
-expect = "fail"
+run = "cargo test --test store_work store_reservations::coordinator_parent_counts_active_delegation_and_recent_push"
 
 [[spec]]
 name = "idle-leaf-still-counts"
-run = "cargo test --test store_reservations idle_leaf_still_counts_toward_build_cap"
-expect = "fail"
+run = "cargo test --test store_work store_reservations::idle_leaf_still_counts_toward_build_cap"
 
 [[spec]]
 name = "wake-router-cap-explanation"
-run = "cargo test --test wake_router router_reports_idle_parent_exemption"
-expect = "fail"
+run = "cargo test --test wake wake_router::router_reports_idle_parent_exemption"
 
 [[spec]]
 name = "autonomy-cap-excludes-idle-parent"
-run = "cargo test --test autonomy_pickup autonomy_excludes_idle_coordinator_parent_from_cap"
-expect = "fail"
+run = "cargo test --test wake autonomy_pickup::autonomy_excludes_idle_coordinator_parent_from_cap"
 
 [[spec]]
 name = "parent-completion-current-child-evidence"

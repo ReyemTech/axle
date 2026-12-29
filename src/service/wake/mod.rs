@@ -17,7 +17,7 @@ pub use new_task::Announced;
 pub use not_routed::{Exclusion, add_unrouted, current_not_routed};
 pub use pending::PendingMail;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use serde_json::json;
@@ -43,6 +43,53 @@ use guards::{
     GuardError, PEER_WAKES_PER_PAIR_HOUR, PEER_WAKES_PER_SESSION_HOUR, SESSION_WAKES_PER_HOUR,
     SESSION_WAKES_PER_MINUTE, TASK_WAKE_GAP, UNANSWERED_WAKES, UNANSWERED_WINDOW,
 };
+
+/// Advisory snapshot of the builds a session holds. Pickup and chain evaluate each offer
+/// separately because its parent and grandparent are exempt even when actively building.
+pub(super) struct BuildClaims {
+    held: HashMap<SessionId, HashSet<TaskId>>,
+    grandparents: HashMap<TaskId, TaskId>,
+}
+
+impl BuildClaims {
+    pub(super) async fn read(
+        store: &dyn Store,
+        sessions: &[SessionId],
+        project: Option<ProjectId>,
+        parents: &[TaskId],
+        now: OffsetDateTime,
+    ) -> StoreResult<Self> {
+        let mut held = HashMap::<_, HashSet<_>>::new();
+        for (owner, task) in store.build_claims(sessions, project, now).await? {
+            held.entry(owner).or_default().insert(task);
+        }
+        let mut grandparents = HashMap::new();
+        if !held.is_empty() {
+            for p in store.get_tasks(parents).await? {
+                if let Some(grandparent) = p.parent_id {
+                    grandparents.insert(p.id, grandparent);
+                }
+            }
+        }
+        Ok(Self { held, grandparents })
+    }
+
+    pub(super) fn count(&self, session: SessionId, offer: &Task) -> usize {
+        let Some(held) = self.held.get(&session) else {
+            return 0;
+        };
+        let Some(parent) = offer.parent_id else {
+            return held.len();
+        };
+        held.len()
+            - usize::from(held.contains(&parent))
+            - usize::from(
+                self.grandparents
+                    .get(&parent)
+                    .is_some_and(|g| held.contains(g)),
+            )
+    }
+}
 
 fn wake_event(
     session: SessionId,
@@ -1375,7 +1422,7 @@ impl WakeService {
             if !self.store.reserve_session(&reservation).await? {
                 // Only the claim-cap refusal is logged; the rest are races (busy, reserved
                 // or the task taken meanwhile) the next tick settles.
-                let held = self.live_claims_held(&agent, session.id, task, now).await?;
+                let held = self.live_claims_held(session.id, task, now).await?;
                 if held >= claim_cap.max(1) as usize {
                     self.log(Attempt {
                         trigger,
@@ -4540,41 +4587,22 @@ impl WakeService {
         Ok(true)
     }
 
-    /// How many live `claimed` leases `session` holds other than on `task`'s parent or the
-    /// parent's parent: what `reserve_session` counts against a new job's `claim_cap`. A plan
-    /// being drafted (`planning`) does not count.
+    /// The build count for explaining a refusal from the guarded reservation.
     pub(super) async fn live_claims_held(
         &self,
-        agent: &crate::domain::Agent,
         session: SessionId,
         task: &Task,
         now: OffsetDateTime,
     ) -> StoreResult<usize> {
-        let held = self
-            .store
-            .list_tasks(&TaskFilter {
-                owner: Some(agent.id),
-                ..TaskFilter::default()
-            })
-            .await?;
-        let live: Vec<TaskId> = held
-            .iter()
-            .filter(|t| {
-                t.owner_session_id == Some(session)
-                    && t.status == TaskStatus::Claimed
-                    && t.lease_expires_at.is_some_and(|l| l > now)
-                    && Some(t.id) != task.parent_id
-            })
-            .map(|t| t.id)
-            .collect();
-        if live.is_empty() {
-            return Ok(0);
-        }
-        let grandparent = match task.parent_id {
-            Some(p) => self.store.get_task(p).await?.and_then(|p| p.parent_id),
-            None => None,
-        };
-        Ok(live.iter().filter(|t| Some(**t) != grandparent).count())
+        let claims = BuildClaims::read(
+            &*self.store,
+            &[session],
+            None,
+            task.parent_id.as_slice(),
+            now,
+        )
+        .await?;
+        Ok(claims.count(session, task))
     }
 
     /// The wake-cap counts of each of `sessions` (about `task`), in one read: see

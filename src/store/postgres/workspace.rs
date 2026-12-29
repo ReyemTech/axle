@@ -199,7 +199,9 @@ impl PostgresStore {
         let mut ids: Vec<TaskId> = sqlx::query_scalar::<_, Uuid>(
             "UPDATE tasks
                 SET pushed_branch = $2, pushed_head = $3, pushed_unpushed = $4, pushed_at = $5,
-                    pushed_session = $1
+                    pushed_session = $1,
+                    build_push_observed_at = CASE WHEN $7 THEN build_push_observed_at
+                                                  ELSE $8 END
               WHERE owner_session_id = $1
                 AND status IN ('planning', 'claimed', 'blocked', 'review', 'delivering')
                 AND (NOT $7 OR pushed_branch IS NULL OR pushed_branch = $2)

@@ -572,7 +572,7 @@ impl WakeService {
         } else if judge.router && self.gave_up(session.id, task.id).await? {
             "gave_up"
         } else if let Some(cap) = claim_cap
-            && let held = self.live_claims_held(agent, session.id, task, now).await?
+            && let held = self.live_claims_held(session.id, task, now).await?
             && held >= cap
         {
             detail = Some(format!("{held}/{cap}"));
