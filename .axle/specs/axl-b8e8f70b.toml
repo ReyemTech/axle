@@ -1,0 +1,24 @@
+[[spec]]
+name = "hint-beats-split-holdings"
+run = "cargo test --test store store_usage::usage_task_hint_wins_over_holdings"
+expect = "fail"
+
+[[spec]]
+name = "parsers-derive-short-id-locally"
+run = "cargo test --test cli usage_parsers::task_hint_from_branch_then_cwd"
+expect = "fail"
+
+[[spec]]
+name = "ingest-resolves-or-ignores-hint"
+run = "cargo test --test server http_usage::task_hint_resolves_or_falls_back"
+expect = "fail"
+
+[[spec]]
+name = "collector-hints-worktree-subagent"
+run = "cargo test --test cli usage_collect::subagent_records_carry_task_hint"
+expect = "fail"
+
+[[spec]]
+name = "usage-page-feature-and-unattributed"
+run = "cargo test --test ui ui_usage::group_by_feature_and_unattributed_total"
+expect = "fail"
