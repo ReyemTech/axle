@@ -2703,7 +2703,8 @@ impl TaskService {
             block: None,
             unblock: None,
             lease_epoch: None,
-            // The version read with the history: a newer proposal in between misses.
+            // The version read before the history: every proposal is a transition that bumps
+            // it, so one committed after that read makes this miss (stale) atomically.
             version: Some(task.version),
             sanctioned: None,
             plan_only: None,
