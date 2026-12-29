@@ -192,6 +192,10 @@ pub fn link_shared(home: &Path, h: Harness, dir: &Path) -> io::Result<()> {
 /// `~/.axl/accounts.toml`: machine-local account settings, no credentials.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
+    /// Opt-in: a fresh launch without `--account` whose default account is at a limit
+    /// starts on an account with known headroom instead (see [`choose_launch`]).
+    #[serde(default)]
+    pub auto_switch: bool,
     /// The account a launch without `--account` uses, per harness name.
     #[serde(default)]
     pub default: BTreeMap<String, String>,
@@ -369,6 +373,122 @@ pub fn session_account(home: &Path, harness_pid: u32) -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|n| valid_name(n))
+}
+
+/// A window at or above this percentage, not yet reset, is at its limit.
+pub const AT_LIMIT_PERCENT: f64 = 95.0;
+
+/// `~/.axl/accounts/<harness>/.<name>.limits.json`: the last rate-limit reading of an
+/// account (`default` for the normal login) on this machine, for `axl account list` and
+/// auto-switch. Written by the statusline reader and the Codex bridge while the harness has
+/// named accounts; `windows` as in `POST /v1/limits`.
+pub fn reading_path(home: &Path, h: Harness, account: Option<&str>) -> PathBuf {
+    harness_dir(home, h).join(format!(".{}.limits.json", account.unwrap_or(DEFAULT)))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Reading {
+    windows: Vec<crate::usage::limits::WireWindow>,
+}
+
+/// Leaves `windows` as the account's last reading, while the harness has named accounts.
+/// Silent on failure.
+pub fn record_reading(
+    home: &Path,
+    h: Harness,
+    account: Option<&str>,
+    windows: &[crate::usage::limits::WireWindow],
+) {
+    if list(home, h).is_empty() || windows.is_empty() {
+        return;
+    }
+    let reading = Reading {
+        windows: windows.to_vec(),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&reading) {
+        let _ =
+            crate::install::fsutil::write_atomic(&reading_path(home, h, account), &bytes, 0o600);
+    }
+}
+
+/// The window an account's last reading has at its limit at `now`: `(minutes, resets_at)`,
+/// the 5-hour or weekly one at [`AT_LIMIT_PERCENT`] or more whose reset has not passed (one
+/// without a reset time counts). `Err(())` when there is no reading.
+fn limit_of(
+    home: &Path,
+    h: Harness,
+    account: Option<&str>,
+    now: time::OffsetDateTime,
+) -> Result<Option<(i64, Option<String>)>, ()> {
+    use time::format_description::well_known::Rfc3339;
+    let bytes = std::fs::read(reading_path(home, h, account)).map_err(|_| ())?;
+    let reading: Reading = serde_json::from_slice(&bytes).map_err(|_| ())?;
+    Ok(reading
+        .windows
+        .into_iter()
+        .filter(|w| matches!(w.minutes, 300 | 10080) && w.used_percent >= AT_LIMIT_PERCENT)
+        .find(|w| {
+            w.resets_at
+                .as_deref()
+                .and_then(|r| time::OffsetDateTime::parse(r, &Rfc3339).ok())
+                .is_none_or(|r| r > now)
+        })
+        .map(|w| (w.minutes, w.resets_at)))
+}
+
+/// One line for `axl account list`: the last reading's highest window, if there is one.
+pub fn reading_summary(home: &Path, h: Harness, account: Option<&str>) -> Option<String> {
+    let bytes = std::fs::read(reading_path(home, h, account)).ok()?;
+    let reading: Reading = serde_json::from_slice(&bytes).ok()?;
+    let parts: Vec<String> = reading
+        .windows
+        .iter()
+        .map(|w| {
+            let name = match w.minutes {
+                300 => "5-hour".to_string(),
+                10080 => "weekly".to_string(),
+                m => format!("{m}-minute"),
+            };
+            format!("{name} {:.0}%", w.used_percent)
+        })
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+/// The account a launch uses, and the one line to print when auto-switch moved it. With
+/// `--account`, on a resume, or with auto-switch off, it is [`choose`]'s. Otherwise the
+/// default is kept unless its last reading is at a limit; then the first other account (the
+/// normal login, then the named ones by name) whose last reading has room. When none has,
+/// the default stays. A running session is never switched: this runs only at launch.
+pub fn choose_launch(
+    home: &Path,
+    h: Harness,
+    flag: Option<&str>,
+    resume: bool,
+    now: time::OffsetDateTime,
+) -> Result<(Option<String>, Option<String>), String> {
+    let chosen = choose(home, h, flag)?;
+    if flag.is_some() || resume || !load(home).auto_switch {
+        return Ok((chosen, None));
+    }
+    let Ok(Some((minutes, resets))) = limit_of(home, h, chosen.as_deref(), now) else {
+        return Ok((chosen, None));
+    };
+    let candidates = std::iter::once(None).chain(list(home, h).into_iter().map(Some));
+    for other in candidates.filter(|c| *c != chosen) {
+        if matches!(limit_of(home, h, other.as_deref(), now), Ok(None)) {
+            let window = if minutes == 300 { "5-hour" } else { "weekly" };
+            let until = resets.map(|r| format!(" until {r}")).unwrap_or_default();
+            let note = format!(
+                "axl: {} account {} is at its {window} limit{until}; starting on {} (auto-switch)",
+                h.name(),
+                chosen.as_deref().unwrap_or(DEFAULT),
+                other.as_deref().unwrap_or(DEFAULT),
+            );
+            return Ok((other, Some(note)));
+        }
+    }
+    Ok((chosen, None))
 }
 
 /// Applies [`launch_env`]'s changes to a command.

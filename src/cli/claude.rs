@@ -33,10 +33,27 @@ pub async fn run(args: Vec<String>) -> ExitCode {
     }
 }
 
+/// Whether Claude Code is resuming a conversation (`--resume`, `-r`, `--continue`, `-c`),
+/// which auto-switch never moves to another account.
+fn is_resume(args: &[String]) -> bool {
+    args.iter().take_while(|a| *a != "--").any(|a| {
+        matches!(a.as_str(), "--resume" | "-r" | "--continue" | "-c") || a.starts_with("--resume=")
+    })
+}
+
 /// The `claude` command for `args`, on the account they (or the default) choose.
 fn command(home: &Path, args: &[String]) -> Result<tokio::process::Command, String> {
     let (flag, rest) = accounts::take_account_flag(args)?;
-    let account = accounts::choose(home, Harness::Claude, flag.as_deref())?;
+    let (account, note) = accounts::choose_launch(
+        home,
+        Harness::Claude,
+        flag.as_deref(),
+        is_resume(&rest),
+        time::OffsetDateTime::now_utc(),
+    )?;
+    if let Some(note) = note {
+        eprintln!("{note}");
+    }
     if let Some(name) = &account {
         accounts::create(home, Harness::Claude, name)?;
     }

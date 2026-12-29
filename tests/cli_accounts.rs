@@ -141,3 +141,76 @@ fn claude_launch_sets_config_dir_for_account_and_strips_flag() {
     assert!(err.contains("nope") && err.contains("work"), "{err}");
     assert_eq!(home.log("claude"), "", "the fake never ran");
 }
+
+#[test]
+fn auto_switch_is_off_by_default_and_only_picks_at_a_fresh_launch() {
+    use time::format_description::well_known::Rfc3339;
+    let home = Home::new("switch");
+    home.fake("claude", &["AXL_ACCOUNT"], "");
+    let dir = home.path().join(".axl/accounts/claude");
+    for name in ["work", "personal"] {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+    }
+    let at = |d: time::Duration| {
+        (time::OffsetDateTime::now_utc() + d)
+            .format(&Rfc3339)
+            .unwrap()
+    };
+    let reading = |name: &str, used: f64, resets: String| {
+        std::fs::write(
+            dir.join(format!(".{name}.limits.json")),
+            format!(
+                r#"{{"windows":[{{"minutes":10080,"used_percent":{used},"resets_at":"{resets}"}}]}}"#
+            ),
+        )
+        .unwrap();
+    };
+    reading("work", 100.0, at(time::Duration::days(1)));
+    reading("personal", 10.0, at(time::Duration::days(3)));
+    let settings = home.path().join(".axl/accounts.toml");
+    std::fs::write(&settings, "[default]\nclaude = \"work\"\n").unwrap();
+
+    // Each run: the account the fake saw, and stderr.
+    let launch = |args: &[&str]| {
+        let _ = std::fs::remove_file(home.path().join("bin/claude.log"));
+        let mut all = vec!["claude"];
+        all.extend_from_slice(args);
+        let out = home.axl(&all);
+        ok(&out);
+        let log = home.log("claude");
+        let account = log
+            .lines()
+            .find_map(|l| l.strip_prefix("AXL_ACCOUNT="))
+            .unwrap()
+            .to_string();
+        (account, String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+
+    // Off by default: the default, even at its limit.
+    let (a, err) = launch(&[]);
+    assert_eq!(a, "work");
+    assert!(err.is_empty(), "{err}");
+
+    std::fs::write(
+        &settings,
+        "auto_switch = true\n[default]\nclaude = \"work\"\n",
+    )
+    .unwrap();
+    let (a, err) = launch(&[]);
+    assert_eq!(a, "personal");
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert!(
+        err.contains("work") && err.contains("weekly") && err.contains("personal"),
+        "{err}"
+    );
+
+    // Never past an explicit choice or a resume.
+    assert_eq!(launch(&["--account", "work"]).0, "work");
+    assert_eq!(launch(&["--resume"]).0, "work");
+
+    // Work's window has reset: it is used again.
+    reading("work", 100.0, at(-time::Duration::hours(1)));
+    let (a, err) = launch(&[]);
+    assert_eq!(a, "work");
+    assert!(err.is_empty(), "{err}");
+}

@@ -281,6 +281,12 @@ fn write_limits(
     now: OffsetDateTime,
 ) -> Option<()> {
     let reading = reading(stdin, home, account, now)?;
+    crate::accounts::record_reading(
+        home,
+        Harness::Claude,
+        account.name.as_deref(),
+        &reading.windows,
+    );
     let path = limits_path(home, pid);
     let dir = path.parent()?;
     if !dir.is_dir() {
