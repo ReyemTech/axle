@@ -67,6 +67,7 @@
   <div class="counter" data-total="cache-read"><dt class="label">Cache read</dt><dd class="value" title="{{ totals.cache_read.exact }}">{{ totals.cache_read.short }}</dd></div>
   <div class="counter" data-total="cost"><dt class="label">API-equivalent cost</dt><dd class="value" title="{{ totals.cost.exact }}">{{ totals.cost.short }}</dd></div>
   <div class="counter" data-total="subscription"><dt class="label">Of which subscription (est.)</dt><dd class="value" title="{{ totals.subscription.exact }}">{{ totals.subscription.short }}</dd></div>
+  {% if let Some(u) = unattributed %}<div class="counter" data-total="unattributed"><dt class="label">Unattributed (no task)</dt><dd class="value" title="{{ u.tokens.exact }} tokens"><a href="{{ u.href }}">{{ u.cost }}</a></dd></div>{% endif %}
 </dl>
 <section class="usage-heat" aria-labelledby="usage-heat-title">
 <div class="section-head">
