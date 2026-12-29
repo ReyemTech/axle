@@ -23,6 +23,7 @@ pg_scope_matrix!(
             tags: &[],
             author: Some(w.me.agent.id),
             now: T0,
+            guard_since: None,
         };
         let f = w.a.post_finding(&post).await.unwrap().finding;
         let filter = FindingFilter {

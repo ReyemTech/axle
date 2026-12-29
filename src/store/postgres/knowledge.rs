@@ -8,17 +8,21 @@ use uuid::Uuid;
 
 use crate::domain::{AgentId, FindingId};
 use crate::store::knowledge::{
-    embedding_bytes, embedding_of, fold_previous, query_terms, search_text, status_step,
-    supersedes, unchanged,
+    brings_back, embedding_bytes, embedding_of, fold_previous, query_terms, search_text,
+    status_step, supersedes, unchanged,
 };
 use crate::store::{
-    Finding, FindingEmbeddingWrite, FindingEvent, FindingEventKind, FindingFilter, FindingKind,
-    FindingStatus, FindingStatusChange, NewProjectFinding, PostedFinding, StoreError, StoreResult,
-    fold_key, normalise_path,
+    Finding, FindingAction, FindingEmbeddingWrite, FindingEvent, FindingEventKind, FindingFilter,
+    FindingKind, FindingStatus, FindingStatusChange, NewProjectFinding, PostedFinding, StoreError,
+    StoreResult, fold_key, normalise_path,
 };
 
 use super::PostgresStore;
-use super::common::{begin, live_agent, live_project};
+use super::common::{begin, live_agent, live_project, scope_lock};
+
+/// Serialises guarded posts with forgets, per scope ("axlk"), so a forget never commits
+/// between a post's re-add check and its write. Taken right after `begin`, before any row.
+const FORGET_LOCK: i32 = 0x6178_6c6b;
 
 /// Every column but `body` (`body!` or `list_body!` follows), the body's size and the
 /// version (1 plus the folds), of `project_findings f`.
@@ -137,11 +141,52 @@ impl PostgresStore {
         let paths: Vec<String> = f.paths.iter().map(|p| normalise_path(p)).collect();
         let fold = fold_key(f.kind, &paths, f.symbol);
         let mut tx = begin(&self.db).await?;
+        if f.guard_since.is_some() {
+            scope_lock(&mut tx, FORGET_LOCK).await?;
+        }
         let project = live_project(&mut tx, f.project).await?.as_uuid();
         let author = match f.author {
             Some(a) => Some(live_agent(&mut tx, a).await?),
             None => None,
         };
+        if let Some(since) = f.guard_since {
+            let rows = sqlx::query(
+                "SELECT f.id, f.title, f.fold_key, MAX(e.at) AS at
+                   FROM project_findings f
+                   JOIN project_finding_events e ON e.finding_id = f.id
+                  WHERE f.kind = $2 AND f.status = 'archived'
+                    AND (f.project_id = $1 OR f.project_id IN
+                         (SELECT id FROM projects WHERE merged_into = $1))
+                    AND e.event = 'archived' AND e.previous ->> 'forgotten' = 'true'
+                    AND e.at > $3
+                  GROUP BY f.id, f.title, f.fold_key
+                  ORDER BY at DESC",
+            )
+            .bind(project)
+            .bind(f.kind.as_str())
+            .bind(since)
+            .fetch_all(&mut *tx)
+            .await?;
+            for r in &rows {
+                let (id, title, key): (Uuid, String, Option<String>) = (
+                    r.try_get("id")?,
+                    r.try_get("title")?,
+                    r.try_get("fold_key")?,
+                );
+                if brings_back(f, fold.as_deref(), &title, key.as_deref()) {
+                    let finding = read(&mut tx, id)
+                        .await?
+                        .ok_or_else(|| StoreError::Corrupt(format!("finding {id} vanished")))?;
+                    return Ok(PostedFinding {
+                        finding,
+                        folded: false,
+                        superseded: vec![],
+                        unchanged: false,
+                        forgotten_at: Some(r.try_get("at")?),
+                    });
+                }
+            }
+        }
         let task = f.task.map(|t| t.as_uuid());
         let search = search_text(f.title, f.body);
         // Fold into the open row, or insert one. A concurrent post with the same fold key
@@ -178,6 +223,7 @@ impl PostgresStore {
                         folded: false,
                         superseded: vec![],
                         unchanged: true,
+                        forgotten_at: None,
                     });
                 }
                 let done = sqlx::query(
@@ -293,6 +339,7 @@ impl PostgresStore {
             folded,
             superseded,
             unchanged: false,
+            forgotten_at: None,
         })
     }
 
@@ -373,6 +420,9 @@ impl PostgresStore {
     ) -> StoreResult<bool> {
         let id = c.id.as_uuid();
         let mut tx = begin(&self.db).await?;
+        if c.action == FindingAction::Forget {
+            scope_lock(&mut tx, FORGET_LOCK).await?;
+        }
         let Some(cur) = read(&mut tx, id).await? else {
             return Ok(false);
         };

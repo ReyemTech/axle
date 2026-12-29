@@ -158,78 +158,6 @@ fn own_words(what: &str, text: &str) -> Result<(), KnowledgeError> {
     Ok(())
 }
 
-/// A title as the re-add guard compares it: lower-cased, spacing collapsed.
-fn same_title(a: &str, b: &str) -> bool {
-    let norm = |s: &str| {
-        s.split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase()
-    };
-    norm(a) == norm(b)
-}
-
-/// The note forgotten in `project` within [`FORGET_GUARD_DAYS`] that a post of `kind` with
-/// `title` and `fold` would bring back, with when it was forgotten.
-async fn forgotten_match(
-    store: &dyn Store,
-    project: ProjectId,
-    kind: FindingKind,
-    title: &str,
-    fold: Option<&str>,
-    now: OffsetDateTime,
-) -> Result<Option<(FindingId, OffsetDateTime)>, KnowledgeError> {
-    let base = FindingFilter {
-        project,
-        kind: Some(kind),
-        status: Some(FindingStatus::Archived),
-        include_closed: true,
-        task: None,
-        tags: &[],
-        paths: &[],
-        query: None,
-        no_docs: false,
-        fold_key: None,
-        // No cap: a guarded match older than a capped read's newest would slip through. The
-        // rows are this kind's archived notes holding every title word, or of the one key.
-        limit: u32::MAX,
-    };
-    let mut candidates = store
-        .list_findings(&FindingFilter {
-            query: Some(title),
-            ..base.clone()
-        })
-        .await?;
-    if let Some(key) = fold {
-        candidates.extend(
-            store
-                .list_findings(&FindingFilter {
-                    fold_key: Some(key),
-                    ..base
-                })
-                .await?,
-        );
-    }
-    let since = now - Duration::days(FORGET_GUARD_DAYS);
-    for c in candidates {
-        let key_match = fold.is_some() && c.fold_key.as_deref() == fold;
-        if !key_match && !same_title(&c.title, title) {
-            continue;
-        }
-        let Some((_, events)) = store.get_finding(c.id).await? else {
-            continue;
-        };
-        let forgot = events
-            .iter()
-            .rev()
-            .find(|e| crate::store::forgotten_reason(e).is_some());
-        if let Some(e) = forgot.filter(|e| e.at > since) {
-            return Ok(Some((c.id, e.at)));
-        }
-    }
-    Ok(None)
-}
-
 /// Forgets the note `id` of `project` (`agent` `None`: the owner): archives it with
 /// `reason`, so lists and recall leave it out and an agent's re-post of it is refused for
 /// [`FORGET_GUARD_DAYS`]. `false`: it was already archived.
@@ -342,20 +270,6 @@ pub async fn post(
         own_words("evidence", e)?;
     }
     let project = live(store, project).await?;
-    // The owner may re-add a forgotten note; an agent waits out the guard.
-    if author.is_some() {
-        let fold = crate::store::fold_key(p.kind, &paths, symbol);
-        if let Some((id, at)) =
-            forgotten_match(store, project, p.kind, title, fold.as_deref(), now).await?
-        {
-            let until = (at + Duration::days(FORGET_GUARD_DAYS)).date();
-            return invalid(format!(
-                "this matches note {id}, forgotten on {}; it cannot be posted again before \
-                 {until} unless the owner re-adds it in the UI",
-                at.date(),
-            ));
-        }
-    }
     if let Some(task) = p.task {
         let in_project = match store.get_task(task).await? {
             None => false,
@@ -393,8 +307,19 @@ pub async fn post(
             tags: &tags,
             author,
             now,
+            // The owner may re-add a forgotten note; an agent waits out the guard.
+            guard_since: author.map(|_| now - Duration::days(FORGET_GUARD_DAYS)),
         })
         .await?;
+    if let Some(at) = posted.forgotten_at {
+        let until = (at + Duration::days(FORGET_GUARD_DAYS)).date();
+        return invalid(format!(
+            "this matches note {}, forgotten on {}; it cannot be posted again before {until} \
+             unless the owner re-adds it in the UI",
+            posted.finding.id,
+            at.date(),
+        ));
+    }
     let resolved = match p.resolve {
         // A post that folded into the note it names leaves it open.
         Some(id) if id != posted.finding.id => store

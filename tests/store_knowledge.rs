@@ -136,6 +136,7 @@ fn note<'a>(
         tags: &[],
         author: Some(env.agent),
         now: T0 + Duration::minutes(minutes),
+        guard_since: None,
     }
 }
 
@@ -1059,3 +1060,71 @@ store_matrix!(forget_archives_with_a_recorded_reason, |store: Arc<
     let (_, events) = s.get_finding(b).await.unwrap().unwrap();
     assert_eq!(axle::store::forgotten_reason(events.last().unwrap()), None);
 });
+
+store_matrix!(
+    a_guarded_post_racing_a_forget_never_resurrects,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store).await;
+        let paths = strings(&["src/race.rs"]);
+        let since = T0 - Duration::days(14);
+        for round in 0..20 {
+            let symbol = format!("f{round}");
+            // Titles differ per round, so only this round's note can match by title.
+            let (v1, v2) = (format!("v1 of {symbol}"), format!("v2 of {symbol}"));
+            let open = env
+                .store
+                .post_finding(&note(
+                    &env,
+                    FindingKind::Fact,
+                    &v1,
+                    &paths,
+                    Some(&symbol),
+                    0,
+                ))
+                .await
+                .unwrap()
+                .finding
+                .id;
+            let (s1, s2) = (env.store.clone(), env.store.clone());
+            let forget = FindingStatusChange {
+                id: open,
+                action: FindingAction::Forget,
+                reason: Some("wrong"),
+                agent: Some(env.agent),
+                now: T0 + Duration::minutes(1),
+            };
+            let post = NewProjectFinding {
+                guard_since: Some(since),
+                ..note(&env, FindingKind::Fact, &v2, &paths, Some(&symbol), 1)
+            };
+            let (forgot, posted) = tokio::join!(
+                async move { s1.set_finding_status(&forget).await.unwrap() },
+                async move { s2.post_finding(&post).await.unwrap() },
+            );
+            assert!(forgot, "round {round}");
+            // The post either folded first (then was forgotten with the note) or was refused.
+            if posted.forgotten_at.is_some() {
+                assert_eq!(posted.finding.id, open);
+            } else {
+                assert!(posted.folded, "round {round}: inserted a new note");
+            }
+            let key = format!("src/race.rs#{symbol}");
+            let still_open = env
+                .store
+                .list_findings(&FindingFilter {
+                    fold_key: Some(&key),
+                    ..env.filter()
+                })
+                .await
+                .unwrap();
+            assert!(still_open.is_empty(), "round {round}: {still_open:?}");
+        }
+        // Without a guard (the owner) the same post is allowed.
+        let back = env
+            .store
+            .post_finding(&note(&env, FindingKind::Fact, "v3", &paths, Some("f0"), 2))
+            .await
+            .unwrap();
+        assert!(back.forgotten_at.is_none() && !back.folded);
+    }
+);

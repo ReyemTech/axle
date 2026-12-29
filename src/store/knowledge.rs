@@ -8,6 +8,11 @@
 //! - `set_finding_status` resolves, archives, forgets, pins or unpins, guarded on the current
 //!   state; a forget is an archive whose `archived` event records `forgotten` and its reason
 //!   (the event kinds are a CHECK list, so it needs no migration);
+//! - a post with `guard_since` is refused, in the same transaction that would write it, when
+//!   it would bring back a note forgotten after that time ([`brings_back`]): it writes
+//!   nothing and returns the forgotten note with `forgotten_at`. On Postgres a guarded post
+//!   and a forget take the same per-scope lock, so a forget cannot commit between the check
+//!   and the write; on SQLite the one write lock does it;
 //! - `set_finding_embedding` stores a vector only while the note's title and body are the
 //!   ones embedded; a fold clears it, so `list_findings_needing_embedding` lists the note
 //!   again.
@@ -115,6 +120,9 @@ pub struct NewProjectFinding<'a> {
     /// `None`: the owner, through the UI.
     pub author: Option<AgentId>,
     pub now: OffsetDateTime,
+    /// Refuse the post if it would bring back a note forgotten after this time (`None`: no
+    /// guard, as for the owner re-adding one).
+    pub guard_since: Option<OffsetDateTime>,
 }
 
 /// What `post_finding` did.
@@ -127,6 +135,9 @@ pub struct PostedFinding {
     pub superseded: Vec<FindingId>,
     /// A `doc` post equal to the open doc: nothing was written.
     pub unchanged: bool,
+    /// The post would bring back `finding`, forgotten at this time, inside the guard:
+    /// nothing was written.
+    pub forgotten_at: Option<OffsetDateTime>,
 }
 
 /// A stored note's vector.
@@ -268,6 +279,23 @@ pub fn forgotten_reason(e: &FindingEvent) -> Option<&str> {
         return None;
     }
     Some(p.get("reason").and_then(Value::as_str).unwrap_or_default())
+}
+
+/// Whether a post of `f` (fold key `fold`) would bring back a forgotten note of its kind with
+/// `title` and `key`: the same fold key, or the same title, case and spacing aside.
+pub(crate) fn brings_back(
+    f: &NewProjectFinding<'_>,
+    fold: Option<&str>,
+    title: &str,
+    key: Option<&str>,
+) -> bool {
+    let norm = |s: &str| {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    (fold.is_some() && fold == key) || norm(f.title) == norm(title)
 }
 
 /// A `doc` post that changes nothing of the open doc (title, body, tags) writes nothing.
