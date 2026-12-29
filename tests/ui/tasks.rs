@@ -2481,3 +2481,85 @@ async fn task_page_shows_expected_prs() {
         ["Expected PRs 3"]
     );
 }
+
+#[tokio::test]
+async fn the_board_waits_on_the_corrected_spec_after_an_approved_change() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let spec = |name: &str| axle::service::specs::Spec {
+        name: name.into(),
+        given: "a bucket".into(),
+        when: "the app reads it".into(),
+        then: "it gets the file".into(),
+        run: format!("cargo test {name}"),
+    };
+    let t = app.task(&a, "Corrected spec", None).await;
+    app.claim(&a, t.id).await;
+    let (_, plan) = app
+        .state
+        .tasks
+        .propose_plan_on(&a, t.id, "1. read".into(), None, None, vec![spec("reads")])
+        .await
+        .unwrap();
+    app.state.tasks.approve_plan(t.id, plan.id).await.unwrap();
+    let proposal = match app
+        .state
+        .tasks
+        .propose_plan_auto(
+            &a,
+            t.id,
+            "the test has another name".into(),
+            None,
+            None,
+            vec![spec("reads-bucket")],
+            None,
+        )
+        .await
+        .unwrap()
+    {
+        axle::service::tasks::Proposal::SpecChange { proposal, .. } => proposal,
+        other => panic!("expected a spec change, got {other:?}"),
+    };
+    app.state
+        .tasks
+        .decide_spec_change(t.id, proposal.id, true, None)
+        .await
+        .unwrap();
+    app.state
+        .delivery
+        .link_pr(
+            Caller::Agent(&a),
+            t.id,
+            "https://github.com/acme/web-app/pull/124",
+        )
+        .await
+        .unwrap();
+    app.state
+        .store
+        .update_pr_snapshot(
+            &axle::store::PrSnapshot {
+                repo: "acme/web-app".into(),
+                number: 124,
+                state: axle::domain::PrState::Open,
+                title: "Corrected spec".into(),
+                head_ref: "feature/corrected".into(),
+                head_sha: "0123456789abcdef0123456789abcdef01234567".into(),
+                base_ref: "main".into(),
+                default_branch: Some("main".into()),
+                merged_at: None,
+                merge_commit_sha: None,
+                mergeable: Some("clean".into()),
+                opened_at: None,
+            },
+            app.state.clock.now(),
+        )
+        .await
+        .unwrap();
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    let wait = select_texts(&board, ".card-blocked").join(" ");
+    assert!(
+        wait.contains("spec `reads-bucket` is unreported at 0123456789ab"),
+        "{wait}"
+    );
+}
