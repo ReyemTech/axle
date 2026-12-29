@@ -4,7 +4,7 @@
     out-of-band status says where the task went. static/queue.js adds drag to reorder. -#}
 {% import "components/ui.html" as ui %}
 {% import "components/confirm.html" as confirm %}
-<section class="backlog-project" id="backlog-{{ section.id }}" aria-label="Backlog of {{ section.project.name }}">
+<section class="backlog-project" id="backlog-{{ section.id }}" data-filter-group="backlog-{{ section.id }}" aria-label="Backlog of {{ section.project.name }}">
   {% if section.show_head %}<h2 class="queue-head">{% call ui::pill(section.project) %}{% endcall %} <span class="muted">{{ section.rows.len() }} parked</span></h2>{% endif %}
   {% if !section.active.is_empty() %}
   <h3 class="backlog-sub">Started or being planned</h3>

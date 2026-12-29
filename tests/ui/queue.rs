@@ -443,3 +443,24 @@ async fn the_queue_refreshes_live_like_the_board() {
     assert_eq!(doc.select(&sel("#queue-groups #queue-status")).count(), 0);
     assert_eq!(doc.select(&sel("#queue-status")).count(), 1);
 }
+
+// Filter this page (static/app.js applySearch) hides queue rows by text and a priority group
+// with its last row: rows are `data-nav`, groups `data-filter-group`.
+#[tokio::test]
+async fn filter_this_page_reaches_queue_rows() {
+    let app = app().await;
+    let cookie = app.login().await;
+    three(&app).await;
+    let page = app.get("/ui/board/queue", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert_eq!(page.attrs(".queue-row[data-nav]", "id").len(), 3);
+    assert_eq!(
+        page.attrs(".queue-group[data-filter-group]", "data-filter-group"),
+        ["queue-high", "queue-normal"]
+    );
+    assert_eq!(
+        page.attrs("[data-filter-empty=search][hidden]", "class")
+            .len(),
+        1
+    );
+}

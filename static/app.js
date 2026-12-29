@@ -188,6 +188,21 @@
     document.querySelectorAll("[data-nav]").forEach(function (el) {
       el.hidden = q !== "" && shownText(el).toLowerCase().indexOf(q) < 0;
     });
+    // A group of items (a Backlog project, a Queue priority: data-filter-group) hides when
+    // the filter left none of its items, and data-filter-empty="search" says nothing matched.
+    // A page's own search box re-decides its own groups in applyListFilters, below.
+    // shortcut: only the rows on screen are searched (a capped Backlog project's "N more"
+    // are not); fetch them like refetchForSearch does if owners miss them.
+    document.querySelectorAll("[data-filter-group]").forEach(function (group) {
+      if (!group.querySelector("[data-nav]")) return;
+      group.hidden = q !== "" && !group.querySelector("[data-nav]:not([hidden])");
+    });
+    var empty = document.querySelector('[data-filter-empty="search"]');
+    if (empty) {
+      empty.hidden = q === "" || document.querySelector("[data-nav]:not([hidden])") !== null;
+      var said = empty.querySelector("[data-filter-query]");
+      if (said) said.textContent = search.value.trim();
+    }
     // Per-card Ack forms sit beside their card (outside the article so live swaps keep their
     // CSRF token); they hide and show together with it.
     document.querySelectorAll("form.ack[data-ack-for]").forEach(function (form) {

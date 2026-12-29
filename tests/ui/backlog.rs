@@ -446,3 +446,38 @@ async fn ranking_a_subtask_of_a_shared_epic_keeps_its_section() {
         frag.body
     );
 }
+
+// The topbar's Filter this page hides `[data-nav]` items by their text (static/app.js
+// applySearch): every backlog row is one, each project section is a group that hides with its
+// last row, and an empty line says when nothing matched.
+#[tokio::test]
+async fn filter_this_page_reaches_backlog_rows() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let epic = parked(&app, &infra, "phase 2 epic", None).await;
+    parked(&app, &infra, "plan 2.1", Some(epic.id)).await;
+    parked(&app, &infra, "phase 3", None).await;
+
+    let page = app.get("/ui/backlog", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert_eq!(
+        select_texts(&page, ".backlog-row[data-nav] > .backlog-line .queue-title"),
+        ["phase 2 epic", "phase 3"]
+    );
+    assert_eq!(
+        page.attrs(".backlog-project[data-filter-group]", "id")
+            .len(),
+        1
+    );
+    assert_eq!(
+        page.attrs("[data-filter-empty=search][hidden]", "class")
+            .len(),
+        1
+    );
+    let js = include_str!("../../static/app.js");
+    assert!(
+        js.contains("[data-filter-empty=\"search\"]"),
+        "applySearch fills the empty line"
+    );
+}
