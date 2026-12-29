@@ -121,7 +121,7 @@ and `specs` is the full new list.
 
 The task stays `claimed` and keeps its lease; the agent keeps working. The approved specs
 still hold, for `task_complete` and auto-complete too, until the owner decides. A newer
-proposal replaces one still waiting, and a new plan drops it. The list must differ from the
+proposal replaces one still waiting, and a new plan or a new holder (a release or another claim) drops it. The list must differ from the
 approved one and hold at least one spec.
 
 The owner sees an **Approve spec change** card in Needs you and the same panel on the task

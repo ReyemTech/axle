@@ -137,15 +137,20 @@ pub fn approved(events: &[TaskEvent]) -> Option<&TaskEvent> {
 }
 
 /// The `spec_change_proposed` event waiting on the human: the newest one since the last plan
-/// was submitted or approved, unless a decision names it. A newer proposal replaces an older
-/// one; a new plan drops it.
+/// was submitted or approved and the last claim or release, unless a decision names it. A
+/// newer proposal replaces an older one; a new plan or a new holder drops it.
 pub fn pending_change(events: &[TaskEvent]) -> Option<&TaskEvent> {
     let from = events
         .iter()
         .rposition(|e| {
             matches!(
                 e.kind,
-                TaskEventKind::PlanApproved | TaskEventKind::PlanSubmitted
+                TaskEventKind::PlanApproved
+                    | TaskEventKind::PlanSubmitted
+                    | TaskEventKind::Claimed
+                    | TaskEventKind::LeaseExpiredTakeover
+                    | TaskEventKind::Released
+                    | TaskEventKind::ForceReleased
             )
         })
         .map_or(0, |i| i + 1);
@@ -649,9 +654,17 @@ mod tests {
         assert_eq!(names(&events), Some(vec!["c".to_string()]));
         events.push(event(TaskEventKind::PlanApproved, serde_json::json!({})));
         assert_eq!(names(&events), Some(vec!["d".to_string()]));
-        // A new plan drops a pending proposal.
+        // A new plan drops a pending proposal, and so does a new holder.
         events.push(propose(&["e"]));
         events.push(plan(&["f"]));
+        assert!(pending_change(&events).is_none());
+        events.push(event(TaskEventKind::PlanApproved, serde_json::json!({})));
+        events.push(propose(&["g"]));
+        assert!(pending_change(&events).is_some());
+        events.push(event(
+            TaskEventKind::LeaseExpiredTakeover,
+            serde_json::json!({}),
+        ));
         assert!(pending_change(&events).is_none());
     }
 
