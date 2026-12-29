@@ -1,0 +1,397 @@
+//! Several subscription accounts per harness on one machine (`axl account`, `--account`).
+//!
+//! A named account is a harness config dir of its own, `~/.axl/accounts/<harness>/<name>/`
+//! (0700), handed to the harness as `CLAUDE_CONFIG_DIR` or `CODEX_HOME`. It links the
+//! shared, non-credential config of the harness's normal dir (`~/.claude`, `~/.codex`), so
+//! what `axl install` wrote there (MCP server, hooks, statusline) reaches every account. Both
+//! harnesses write through those links rather than replacing them (spike, 2026-12-29:
+//! Claude Code 2.1 `plugin marketplace add`/`install` into `settings.json` and `plugins/`,
+//! Codex 0.180 `mcp add` into `config.toml`). Credentials, sessions and history stay in each
+//! account dir, written by the harness's own login; Axle never reads them.
+//!
+//! `default` is the harness's normal dir, never a dir under `~/.axl/accounts`.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// The account a launcher started the harness on, for the hooks, statusline and bridge it
+/// runs. Unset (or `default`) means the harness's normal dir.
+pub const ACCOUNT_ENV: &str = "AXL_ACCOUNT";
+
+/// The name of the harness's normal dir.
+pub const DEFAULT: &str = "default";
+
+/// Credentials in the environment would win over the account dir's own login.
+const CLAUDE_TOKEN_ENV: [&str; 3] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Harness {
+    Claude,
+    Codex,
+}
+
+impl Harness {
+    pub const ALL: [Harness; 2] = [Harness::Claude, Harness::Codex];
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim() {
+            "claude" | "claude-code" => Ok(Self::Claude),
+            "codex" => Ok(Self::Codex),
+            other => Err(format!("accounts work for claude and codex, not `{other}`")),
+        }
+    }
+
+    /// The name in paths, `accounts.toml` and the CLI.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+        }
+    }
+
+    /// The variable that points the harness at its config dir.
+    pub fn dir_env(self) -> &'static str {
+        match self {
+            Self::Claude => "CLAUDE_CONFIG_DIR",
+            Self::Codex => "CODEX_HOME",
+        }
+    }
+
+    /// The harness's normal config dir, whose config every account links.
+    pub fn default_dir(self, home: &Path) -> PathBuf {
+        match self {
+            Self::Claude => home.join(".claude"),
+            Self::Codex => home.join(".codex"),
+        }
+    }
+
+    /// The entries of the normal dir an account dir links: config only, no credentials,
+    /// sessions or history.
+    pub fn shared(self) -> &'static [&'static str] {
+        match self {
+            Self::Claude => &[
+                "settings.json",
+                "CLAUDE.md",
+                "skills",
+                "commands",
+                "agents",
+                "plugins",
+            ],
+            Self::Codex => &["config.toml", "AGENTS.md", "prompts", "skills"],
+        }
+    }
+
+    /// The harness's own sign-in, run with the account dir as its config dir.
+    pub fn login_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Claude => &["auth", "login", "--claudeai"],
+            Self::Codex => &["login"],
+        }
+    }
+
+    pub fn logout_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Claude => &["auth", "logout"],
+            Self::Codex => &["logout"],
+        }
+    }
+
+    /// Whether the account dir holds a login, from file metadata and account details only,
+    /// never a token: Codex's `auth.json` exists, or Claude's `.claude.json` names an
+    /// `oauthAccount` (its tokens are in the keychain or `.credentials.json`).
+    pub fn signed_in(self, dir: &Path) -> bool {
+        match self {
+            Self::Codex => dir.join("auth.json").symlink_metadata().is_ok(),
+            Self::Claude => std::fs::read(dir.join(".claude.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .is_some_and(|v| v.get("oauthAccount").is_some_and(|a| a.is_object())),
+        }
+    }
+}
+
+/// An account name: 1 to 32 of `a-z`, `0-9`, `-`, `_`, starting with a letter or digit, and
+/// not `default`.
+pub fn valid_name(name: &str) -> bool {
+    name != DEFAULT
+        && (1..=32).contains(&name.len())
+        && name.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+/// `~/.axl/accounts/<harness>`.
+pub fn harness_dir(home: &Path, h: Harness) -> PathBuf {
+    home.join(".axl").join("accounts").join(h.name())
+}
+
+/// `~/.axl/accounts/<harness>/<name>`.
+pub fn account_dir(home: &Path, h: Harness, name: &str) -> PathBuf {
+    harness_dir(home, h).join(name)
+}
+
+/// The named accounts of a harness, sorted.
+pub fn list(home: &Path, h: Harness) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(harness_dir(home, h)) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| valid_name(n))
+        .collect();
+    names.sort();
+    names
+}
+
+/// Creates the account dir (0700) if needed and links the shared config into it.
+pub fn create(home: &Path, h: Harness, name: &str) -> Result<PathBuf, String> {
+    if !valid_name(name) {
+        return Err(format!(
+            "`{name}` is not an account name: use 1 to 32 of a-z, 0-9, - and _, not `default`"
+        ));
+    }
+    let dir = account_dir(home, h, name);
+    let made = || -> io::Result<()> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        link_shared(home, h, &dir)
+    };
+    made().map_err(|e| format!("cannot set up {}: {e}", dir.display()))?;
+    Ok(dir)
+}
+
+/// Links each shared entry the normal dir has and the account dir does not. Never replaces
+/// what is there, so an entry the account made its own stays its own.
+pub fn link_shared(home: &Path, h: Harness, dir: &Path) -> io::Result<()> {
+    let shared = h.default_dir(home);
+    for entry in h.shared() {
+        let src = shared.join(entry);
+        let dst = dir.join(entry);
+        if src.symlink_metadata().is_ok() && dst.symlink_metadata().is_err() {
+            std::os::unix::fs::symlink(&src, &dst)?;
+        }
+    }
+    Ok(())
+}
+
+/// `~/.axl/accounts.toml`: machine-local account settings, no credentials.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Settings {
+    /// The account a launch without `--account` uses, per harness name.
+    #[serde(default)]
+    pub default: BTreeMap<String, String>,
+}
+
+pub fn settings_path(home: &Path) -> PathBuf {
+    home.join(".axl").join("accounts.toml")
+}
+
+/// The settings, or the defaults when the file is missing or unreadable.
+pub fn load(home: &Path) -> Settings {
+    std::fs::read_to_string(settings_path(home))
+        .ok()
+        .and_then(|t| toml::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+pub fn save(home: &Path, s: &Settings) -> Result<(), String> {
+    let path = settings_path(home);
+    let text = toml::to_string(s).map_err(|e| e.to_string())?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// The configured default account of a harness, while it still exists.
+pub fn configured_default(home: &Path, h: Harness) -> Option<String> {
+    load(home)
+        .default
+        .get(h.name())
+        .filter(|n| account_dir(home, h, n).is_dir())
+        .cloned()
+}
+
+/// Takes `--account <name>` / `--account=<name>` out of a launcher's arguments (before any
+/// `--`); the rest go to the harness unchanged.
+pub fn take_account_flag(args: &[String]) -> Result<(Option<String>, Vec<String>), String> {
+    let mut account = None;
+    let mut rest = Vec::with_capacity(args.len());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--" {
+            rest.push(a.clone());
+            rest.extend(it.by_ref().cloned());
+            break;
+        }
+        let value = if a == "--account" {
+            Some(
+                it.next()
+                    .cloned()
+                    .ok_or("--account needs an account name")?,
+            )
+        } else {
+            a.strip_prefix("--account=").map(str::to_string)
+        };
+        match value {
+            Some(v) => account = Some(v),
+            None => rest.push(a.clone()),
+        }
+    }
+    Ok((account, rest))
+}
+
+/// The named account a launch uses: `--account` when given (`default` is the normal dir),
+/// else the configured default. `None` is the harness's normal dir. An unknown name is an
+/// error that lists the known ones.
+pub fn choose(home: &Path, h: Harness, flag: Option<&str>) -> Result<Option<String>, String> {
+    let Some(name) = flag.map(str::trim) else {
+        return Ok(configured_default(home, h));
+    };
+    if name == DEFAULT {
+        return Ok(None);
+    }
+    let known = list(home, h);
+    if known.iter().any(|k| k == name) {
+        return Ok(Some(name.to_string()));
+    }
+    let known = if known.is_empty() {
+        "none yet".to_string()
+    } else {
+        known.join(", ")
+    };
+    Err(format!(
+        "no {} account `{name}` (known: {DEFAULT}, {known}); add one with `axl account add {} {name}`",
+        h.name(),
+        h.name()
+    ))
+}
+
+/// The environment changes for a launch on `account`: `(name, Some(value))` sets,
+/// `(name, None)` removes. A named account gets its dir, `AXL_ACCOUNT`, and no credential
+/// variables that would win over its login; the normal dir drops an inherited account.
+pub fn launch_env(
+    home: &Path,
+    h: Harness,
+    account: Option<&str>,
+) -> Vec<(String, Option<OsString>)> {
+    let mut env = Vec::new();
+    match account {
+        Some(name) => {
+            env.push((
+                h.dir_env().to_string(),
+                Some(account_dir(home, h, name).into_os_string()),
+            ));
+            env.push((ACCOUNT_ENV.to_string(), Some(name.into())));
+            if h == Harness::Claude {
+                env.extend(CLAUDE_TOKEN_ENV.iter().map(|k| (k.to_string(), None)));
+            }
+        }
+        None => {
+            env.push((ACCOUNT_ENV.to_string(), None));
+            // A dir inherited from a named account's session would keep that account.
+            let inherited = std::env::var_os(h.dir_env()).map(PathBuf::from);
+            if inherited.is_some_and(|d| d.starts_with(harness_dir(home, h))) {
+                env.push((h.dir_env().to_string(), None));
+            }
+        }
+    }
+    env
+}
+
+/// Applies [`launch_env`]'s changes to a command.
+pub fn apply(cmd: &mut tokio::process::Command, env: &[(String, Option<OsString>)]) {
+    for (k, v) in env {
+        match v {
+            Some(v) => cmd.env(k, v),
+            None => cmd.env_remove(k),
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn names_are_plain_and_never_default() {
+        for ok in ["work", "a", "personal-2", "x_y", "9lives"] {
+            assert!(valid_name(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "default",
+            "Work",
+            "-x",
+            ".hidden",
+            "a/b",
+            &"x".repeat(33),
+        ] {
+            assert!(!valid_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn account_flag_is_taken_before_double_dash_only() {
+        assert_eq!(
+            take_account_flag(&s(&["--account", "work", "--model", "opus"])).unwrap(),
+            (Some("work".into()), s(&["--model", "opus"]))
+        );
+        assert_eq!(
+            take_account_flag(&s(&["-c", "--account=me"])).unwrap(),
+            (Some("me".into()), s(&["-c"]))
+        );
+        assert_eq!(
+            take_account_flag(&s(&["--", "--account", "x"])).unwrap(),
+            (None, s(&["--", "--account", "x"]))
+        );
+        assert!(take_account_flag(&s(&["--account"])).is_err());
+    }
+
+    #[test]
+    fn create_links_existing_shared_entries_and_keeps_its_own() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        std::fs::create_dir_all(home.join(".codex/prompts")).unwrap();
+        std::fs::write(home.join(".codex/config.toml"), "model = \"x\"\n").unwrap();
+        let dir = create(home, Harness::Codex, "work").unwrap();
+        assert_eq!(
+            std::fs::read_link(dir.join("config.toml")).unwrap(),
+            home.join(".codex/config.toml")
+        );
+        assert!(dir.join("prompts").symlink_metadata().unwrap().is_symlink());
+        assert!(
+            dir.join("AGENTS.md").symlink_metadata().is_err(),
+            "missing stays missing"
+        );
+        // An entry of its own is never replaced.
+        std::fs::write(home.join(".codex/AGENTS.md"), "shared").unwrap();
+        std::fs::write(dir.join("AGENTS.md"), "own").unwrap();
+        link_shared(home, Harness::Codex, &dir).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("AGENTS.md")).unwrap(),
+            "own"
+        );
+        assert_eq!(list(home, Harness::Codex), ["work"]);
+        assert!(create(home, Harness::Codex, "default").is_err());
+    }
+}

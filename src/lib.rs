@@ -4,6 +4,7 @@
 #[path = "../tests/common/fake_bin.rs"]
 pub(crate) mod test_fake_bin;
 
+pub mod accounts;
 #[cfg(feature = "server")]
 pub mod archive;
 pub mod bridge;

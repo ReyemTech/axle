@@ -5,10 +5,10 @@ set up a machine. This page covers the setup commands and the server and token c
 `bridge` and `hook` see the [harness guides](harnesses/claude-code.md).
 
 `axl --help` lists the commands in sections: **Get started** (install, login, status,
-upgrade, uninstall, logout), **Projects & work** (project, scope, report, usage, move, check),
+upgrade, uninstall, logout, account), **Projects & work** (project, scope, report, usage, move, check),
 **GitHub & delivery** (github, token, stats), **Run a server** (serve, service, server, host,
 node, migrate, db) and, on one line, the **agent plumbing** harnesses run (bridge, hook, watch,
-guard, statusline, codex, copilot, opencode, gemini). `axl help <command>` and
+guard, statusline, claude, codex, copilot, opencode, gemini). `axl help <command>` and
 `axl <command> --help` show a command's own options. The release archives and the Homebrew
 formula carry man pages: `man axl` for the overview in the same sections, `man axl-install`
 (or `man axl-github-repos-sync`) for one command.
@@ -31,6 +31,8 @@ formula carry man pages: `man axl` for the overview in the same sections, `man a
 | [`axl report`](#axl-report) | Tell Axle a version was released or deployed |
 | [`axl check`](#axl-check) | Run the repository's guardrail rules on the branch's diff, and its acceptance specs |
 | [`axl watch`](#axl-watch) | Wait for this session's next wake and print it (monitor harnesses) |
+| [`axl account`](#axl-account) | Add, list and remove subscription accounts per harness on this machine |
+| [`axl claude`](#axl-claude) | Start Claude Code on one of this machine's accounts |
 | [`axl gemini`](#axl-gemini) | Start a Gemini CLI session with Axle setup |
 | [`axl db backup`](#axl-db-backup) | Write a consistent copy of a SQLite server's database to a file |
 | [`axl github`](#axl-github) | Connect the server to GitHub: create a GitHub App, store a token, see which credential serves each repository |
@@ -516,7 +518,7 @@ holds the oldest Claude Code and Codex the wake channels support, for every mode
 ## `axl codex`
 
 ```sh
-axl codex [codex args…]
+axl codex [--account <name>] [codex args…]
 ```
 
 Starts Codex so Axle can wake it when the managed app-server daemon (or its remote control)
@@ -527,8 +529,62 @@ built-in start instructions. A prompt of your own or any subcommand (`resume`, `
 working directory pass through to Codex; only `-c`/`--config` flags also go to the app-server.
 The app-server's log (stderr) is appended to `~/.axl/logs/codex-app-server.log`, not the terminal.
 It refuses to run under Conductor or T3 Code, whose own app-server owns the thread. Exits
-with the TUI's exit code. See
+with the TUI's exit code. `--account <name>` (or the default set with `axl account default
+codex <name>`) runs both on that [account](#axl-account)'s `CODEX_HOME`, with
+`AXL_ACCOUNT=<name>`; `--account default` is the normal `~/.codex`. See
 [Codex: waking an idle session](harnesses/codex.md#waking-an-idle-session).
+
+## `axl claude`
+
+```sh
+axl claude [--account <name>] [claude args…]
+```
+
+Starts Claude Code on one of this machine's [accounts](#axl-account). With `--account
+<name>` (or a default set with `axl account default claude <name>`) it runs `claude` with
+`CLAUDE_CONFIG_DIR` set to that account's dir, `AXL_ACCOUNT=<name>`, and
+`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and `CLAUDE_CODE_OAUTH_TOKEN` removed, so the
+session never falls back to another login. `--account default` is Claude Code's normal
+`~/.claude`. An unknown name fails and lists the known ones, without starting Claude Code.
+Every other argument goes to `claude` unchanged. Exits with Claude Code's exit code.
+
+## `axl account`
+
+```sh
+axl account add <claude|codex> <name> [-- <login args…>]
+axl account list
+axl account default <claude|codex> <name|default>
+axl account remove <claude|codex> <name> --yes
+```
+
+Several subscription accounts per harness on one machine, say a work and a personal
+Claude plan. Each named account is a config dir of its own,
+`~/.axl/accounts/<harness>/<name>/` (mode 0700), that `axl claude --account <name>` and
+`axl codex --account <name>` hand to the harness as `CLAUDE_CONFIG_DIR` or `CODEX_HOME`.
+
+- **`add`** creates the dir and runs the harness's own sign-in inside it: `claude auth login
+  --claudeai` or `codex login`. Arguments after `--` go to that login (`-- --device-auth` for
+  Codex on a headless host). Running `add` again on an existing account signs it in again.
+- **Shared config.** The dir links the non-credential config of the harness's normal dir, so
+  what `axl install` set up there (Axle's plugin or MCP server, hooks, statusline) reaches
+  every account: for Claude Code `settings.json`, `CLAUDE.md`, `skills`, `commands`,
+  `agents` and `plugins` from `~/.claude`; for Codex `config.toml`, `AGENTS.md`, `prompts`
+  and `skills` from `~/.codex`. Both harnesses write through the links, so a change made in
+  any account lands in the shared file. Only entries that exist are linked, at `add` and at
+  each launch; an entry the account dir already has is never replaced. Claude Code's
+  `~/.claude.json` is per account, so an install in user-scope mode (`mcpServers.axle` in
+  `~/.claude.json`) does not reach named accounts; the default plugin mode does.
+- **Private per account:** credentials, `.claude.json`, sessions and history. `--resume`
+  finds only that account's sessions.
+- **Axle never reads, copies or sends the credentials.** `list` tells "signed in" from Codex's
+  `auth.json` existing, or Claude Code's `.claude.json` naming an `oauthAccount`.
+- **`default`** sets the account a launch without `--account` uses (`default` again goes back
+  to the harness's normal login), in `~/.axl/accounts.toml`.
+- **`remove`** runs the harness's own sign-out on the account (so a keychain entry goes too),
+  then deletes its dir; the links go, the shared files they point to stay.
+
+Accounts cover Claude Code and Codex. OpenCode is not supported: `axl opencode` shares one
+OpenCode server, and so one login, across its chats.
 
 ## `axl copilot`
 
@@ -1831,6 +1887,8 @@ whose usage and task writes wait for it.
 | `~/.axl/token` | This machine's token for the `default` server, mode 0600. |
 | `~/.axl/tokens/<name>` | This machine's token for the named server `<name>` (`axl server add`), mode 0600. |
 | `~/.axl/projects.toml` | Repositories bound to a server and scope (`axl scope bind`). |
+| `~/.axl/accounts/<harness>/<name>/` | A named [account](#axl-account)'s harness config dir (0700): its own login and sessions, plus links to the shared config. |
+| `~/.axl/accounts.toml` | The default account per harness (`axl account default`). |
 | `~/.axl/install-manifest.json` | What `axl install` changed, for `axl uninstall`. |
 | `~/.axl/sessions/<pid>.json` | The bridge's session, for the hooks to find. `<pid>.seen` lists messages the hooks already surfaced; `<pid>.<session>.nudged` marks the one-time "working without an axle task" reminder as given, and `<pid>.<session>.leases` caches "holds a task" for 5 minutes. In a Claude Agent SDK host, `<pid>.rewake.json` records the asyncRewake gate, `<pid>.rewake.waiter` the newest waiter, `<pid>.rewake.wake` a wake handed to it, `<pid>.rewoken` the messages it woke the session for, and `<pid>.<session>.asked` the last pre-question deny. `<pid>.watch_cursor` is the newest mail an `axl watch` accounted for. `<bridge-pid>.resume.json` (named for the bridge's own pid) lives only for the moment a bridge [switches to a new `axl` in place](#the-bridge-switches-to-a-new-axl-in-place). The bridge removes them with the session file; each bridge also removes, at start, the `<pid>.*` files of harness processes that are no longer running (a harness killed before its bridge could clean up). Files of a live pid are never touched. |
 | `<file>.axl-backup-<UTC timestamp>` | A copy of a harness file from before it was edited. |

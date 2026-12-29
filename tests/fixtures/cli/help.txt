@@ -10,6 +10,7 @@ Get started:
   upgrade    Upgrade axl the way it was installed (Homebrew, the shell installer, cargo); asks before running anything
   uninstall  Undo `axl install`: remove what it added to each harness (optionally also the local service and this machine's token)
   logout     Forget this machine's token (optionally revoking it on the server)
+  account    Several subscription accounts per harness on this machine: add (signs in with the harness's own login), list, remove, default
 
 Projects & work:
   project    Manage this folder's project
@@ -42,7 +43,7 @@ Run a server:
   db         The database: back it up
 
 Agent plumbing (used by harnesses):
-  bridge, hook, watch, guard, statusline, codex, copilot, opencode, gemini
+  bridge, hook, watch, guard, statusline, claude, codex, copilot, opencode, gemini
 
 Options:
       --server <NAME>  Use this configured server for this one command (see `axl server list`); goes before the command, e.g. `axl --server home status`

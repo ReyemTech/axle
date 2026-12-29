@@ -206,6 +206,13 @@ pub async fn run(args: Vec<String>, path_env: Option<OsString>) -> ExitCode {
         eprintln!("axl codex: {why}");
         return ExitCode::FAILURE;
     }
+    let (args, env) = match account_env(&args) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("axl codex: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let bin =
         crate::bridge::adapters::codex::find_codex(path_env.as_deref().and_then(|p| p.to_str()));
     let prompt = if should_open_with_prompt(&args) {
@@ -213,7 +220,7 @@ pub async fn run(args: Vec<String>, path_env: Option<OsString>) -> ExitCode {
     } else {
         String::new()
     };
-    match launch(&bin, &args, &prompt).await {
+    match launch(&bin, &args, &prompt, &env).await {
         Ok(code) => code,
         Err(e) => {
             eprintln!("axl codex: {e}");
@@ -222,7 +229,31 @@ pub async fn run(args: Vec<String>, path_env: Option<OsString>) -> ExitCode {
     }
 }
 
-async fn launch(bin: &Path, args: &[String], opening_prompt: &str) -> Result<ExitCode, String> {
+/// The arguments without `--account`, and the environment for the account it (or the
+/// default) chooses: `CODEX_HOME` and `AXL_ACCOUNT` for a named one.
+type AccountEnv = Vec<(String, Option<OsString>)>;
+fn account_env(args: &[String]) -> Result<(Vec<String>, AccountEnv), String> {
+    let (flag, rest) = crate::accounts::take_account_flag(args)?;
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return Ok((rest, Vec::new()));
+    };
+    let h = crate::accounts::Harness::Codex;
+    let account = crate::accounts::choose(&home, h, flag.as_deref())?;
+    if let Some(name) = &account {
+        crate::accounts::create(&home, h, name)?;
+    }
+    Ok((
+        rest,
+        crate::accounts::launch_env(&home, h, account.as_deref()),
+    ))
+}
+
+async fn launch(
+    bin: &Path,
+    args: &[String],
+    opening_prompt: &str,
+    env: &[(String, Option<OsString>)],
+) -> Result<ExitCode, String> {
     let port = free_port().map_err(|e| format!("cannot pick a free port: {e}"))?;
     let url = format!("ws://127.0.0.1:{port}");
     let plan = launch_plan(args, &url, opening_prompt);
@@ -231,7 +262,9 @@ async fn launch(bin: &Path, args: &[String], opening_prompt: &str) -> Result<Exi
         Some(home) => app_server_stderr(&AxlDir::new(Path::new(&home)).logs_dir()),
         None => (std::process::Stdio::null(), None),
     };
-    let mut server = tokio::process::Command::new(bin)
+    let mut server = tokio::process::Command::new(bin);
+    crate::accounts::apply(&mut server, env);
+    let mut server = server
         .args(&plan.server)
         .env(CODEX_APP_SERVER_ENV, &url)
         .current_dir(&cwd)
@@ -248,7 +281,9 @@ async fn launch(bin: &Path, args: &[String], opening_prompt: &str) -> Result<Exi
             None => e,
         });
     }
-    let status = tokio::process::Command::new(bin)
+    let mut tui = tokio::process::Command::new(bin);
+    crate::accounts::apply(&mut tui, env);
+    let status = tui
         .args(&plan.tui)
         .env(CODEX_APP_SERVER_ENV, &url)
         .current_dir(&cwd)
