@@ -168,6 +168,27 @@ impl Fx {
         self.project_raw(s).await;
     }
 
+    /// Stores `s` as the PR's latest snapshot (the webhook push path reads it).
+    async fn stored(&self, s: &PrSnapshot) {
+        let json = s.to_json();
+        self.store
+            .upsert_pr_snapshot(&axle::store::SnapshotWrite {
+                key: &s.key(),
+                head_sha: &s.change.head_sha,
+                base_sha: &s.change.base_sha,
+                state: s.change.state.as_str(),
+                draft: s.change.draft,
+                ci: s.checks.rollup.as_str(),
+                merge_state: s.change.merge_state.as_str(),
+                patch_hash: s.change.patch_hash.as_deref(),
+                snapshot: &json,
+                credential: &s.observed_with,
+                taken_at: s.taken_at,
+            })
+            .await
+            .unwrap();
+    }
+
     async fn project_raw(&self, s: &PrSnapshot) {
         self.projector().project(s, None).await.unwrap();
     }
@@ -1594,6 +1615,7 @@ store_matrix!(
         f.push(HEAD, false).await;
         f.turn(TurnState::Busy).await;
         f.advance(Duration::minutes(10)).await;
+        f.stored(&snap(HEAD)).await;
         let repo = ForgeRepo {
             forge: ForgeKind::Github,
             host: "github.com".into(),
@@ -1637,6 +1659,10 @@ store_matrix!(
             resumed,
             axle::service::tasks::ClaimOutcome::Claimed(_)
         ));
+        // The owner takes the pushed head and is away again, so the fix may be handed off.
+        f.push(HEAD2, false).await;
+        f.turn(TurnState::Busy).await;
+        f.advance(Duration::minutes(10)).await;
         f.project(&failing(HEAD2)).await;
         assert_eq!(
             f.followups().await.len(),
@@ -1690,6 +1716,64 @@ store_matrix!(
 );
 
 store_matrix!(
+    orphaned_ci_conflict_reservation_is_reclaimed_after_it_goes_stale,
+    |store| async move {
+        use axle::service::delivery::followup::FollowupKind;
+
+        let f = fx(store).await;
+        f.project(&failing(HEAD)).await;
+        let key = snap(HEAD).key();
+        let pr = f.store.task_pr(f.task).await.unwrap().unwrap();
+        // A caller reserved the next slot and stopped before writing its round.
+        let opened = f
+            .store
+            .engine_marks(&key)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|m| {
+                m.rule.starts_with("pr_followup:")
+                    && m.rule != "pr_followup:ci_conflict_budget"
+                    && m.head_sha.starts_with("round:")
+                    && !m.head_sha.contains(":create")
+            })
+            .count();
+        let orphan = format!("ci_conflict:reservation:{}:1", opened + 1);
+        assert!(
+            f.store
+                .put_engine_mark(&axle::store::EngineMarkWrite {
+                    key: &key,
+                    head_sha: &orphan,
+                    rule: "pr_followup:ci_conflict_budget",
+                    detail: &serde_json::json!({}),
+                    now: f.clock.now(),
+                })
+                .await
+                .unwrap()
+        );
+        let marks = f.store.engine_marks(&key).await.unwrap();
+        let fresh = f
+            .delivery
+            .claim_round(&key, &marks, FollowupKind::Ci, &pr, serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(
+            fresh.is_none(),
+            "a fresh reservation may still be in flight"
+        );
+
+        f.advance(Duration::minutes(10)).await;
+        let marks = f.store.engine_marks(&key).await.unwrap();
+        let reclaimed = f
+            .delivery
+            .claim_round(&key, &marks, FollowupKind::Ci, &pr, serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(reclaimed.is_some(), "a stale orphaned slot is reclaimed");
+    }
+);
+
+store_matrix!(
     ended_pr_settles_round_even_when_takeover_pause_is_active,
     |store| async move {
         let f = fx(store).await;
@@ -1700,6 +1784,7 @@ store_matrix!(
         f.project(&failing(HEAD)).await;
         let followup = f.followups().await.remove(0);
 
+        f.stored(&snap(HEAD)).await;
         let repo = ForgeRepo {
             forge: ForgeKind::Github,
             host: "github.com".into(),
@@ -1736,6 +1821,7 @@ store_matrix!(
     |store| async move {
         let f = fx(store).await;
         f.project(&snap(HEAD)).await;
+        f.stored(&snap(HEAD)).await;
         let repo = ForgeRepo {
             forge: ForgeKind::Github,
             host: "github.com".into(),

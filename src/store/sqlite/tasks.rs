@@ -41,13 +41,13 @@ type PreviousTaskEdit = (
 
 async fn nesting_setting_in(
     tx: &mut SqliteConnection,
-    scope_id: &str,
+    in_scope: &str,
     scope: &str,
 ) -> StoreResult<Option<StoredSetting>> {
     let row: Option<String> = sqlx::query_scalar(
         "SELECT value FROM settings WHERE scope_id = ?1 AND scope = ?2 AND key = 'work.task_nesting_limit'",
     )
-    .bind(scope_id)
+    .bind(in_scope)
     .bind(scope)
     .fetch_optional(&mut *tx)
     .await?;
@@ -65,7 +65,7 @@ async fn nesting_setting_in(
 
 async fn nesting_layer_in(
     tx: &mut SqliteConnection,
-    scope_id: &str,
+    in_scope: &str,
     project: Option<String>,
     path: &'static str,
 ) -> StoreResult<Option<FileLayer>> {
@@ -74,7 +74,7 @@ async fn nesting_layer_in(
           WHERE scope_id = ?1 AND project_id IS ?2 AND path = ?3 AND state = 'applied'
           ORDER BY created_at DESC, id DESC LIMIT 1",
     )
-    .bind(scope_id)
+    .bind(in_scope)
     .bind(project)
     .bind(path)
     .fetch_optional(&mut *tx)
@@ -91,21 +91,21 @@ async fn nesting_layer_in(
 
 async fn nesting_limit_in(
     tx: &mut SqliteConnection,
-    scope_id: &str,
+    in_scope: &str,
     project_id: ProjectId,
 ) -> StoreResult<u32> {
-    let user = nesting_setting_in(tx, scope_id, "user")
+    let user = nesting_setting_in(tx, in_scope, "user")
         .await?
         .into_iter()
         .collect::<Vec<_>>();
-    let project = nesting_setting_in(tx, scope_id, &project_id.to_string())
+    let project = nesting_setting_in(tx, in_scope, &project_id.to_string())
         .await?
         .into_iter()
         .collect::<Vec<_>>();
-    let workspace = nesting_layer_in(tx, scope_id, None, "axle.toml").await?;
+    let workspace = nesting_layer_in(tx, in_scope, None, "axle.toml").await?;
     let repo = nesting_layer_in(
         tx,
-        scope_id,
+        in_scope,
         Some(project_id.to_string()),
         ".axle/config.toml",
     )

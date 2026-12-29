@@ -5445,6 +5445,8 @@ store_matrix!(
         let depth_two = agent_task(&env, &agent, Some(root.id), "depth two").await;
         let running_depth_three = agent_task(&env, &agent, Some(depth_two.id), "depth three").await;
         claimed(env.svc.claim(&agent, running_depth_three.id).await.unwrap());
+        // Work of its own, so its next subtask goes beside it under a new parent.
+        post(&env, &agent, &running_depth_three).await;
 
         // The new parent takes the running task's depth-three slot. Both the moved task and
         // its new child land at depth four, which is within the default cap.
@@ -5470,8 +5472,12 @@ store_matrix!(
         let root = agent_task(&env, &agent, None, "root").await;
         let depth_two = agent_task(&env, &agent, Some(root.id), "depth two").await;
         let depth_three = agent_task(&env, &agent, Some(depth_two.id), "depth three").await;
-        let running_depth_four = agent_task(&env, &agent, Some(depth_three.id), "depth four").await;
+        let depth_four = agent_task(&env, &agent, Some(depth_three.id), "depth four").await;
+        // The root is depth zero, so this running task sits at the default cap of four; a new
+        // parent above it would push it and its new child to depth five.
+        let running_depth_four = agent_task(&env, &agent, Some(depth_four.id), "depth five").await;
         claimed(env.svc.claim(&agent, running_depth_four.id).await.unwrap());
+        post(&env, &agent, &running_depth_four).await;
 
         let err = env
             .svc

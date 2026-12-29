@@ -668,7 +668,7 @@ impl PostgresStore {
                 let limit = nesting_limit_in(&mut tx, task.project_id).await?;
                 let depth: i64 = sqlx::query_scalar(
                     "WITH RECURSIVE up(id, parent_id, depth) AS (
-                         SELECT id, parent_id, 0 FROM tasks WHERE id = $1
+                         SELECT id, parent_id, 0::bigint FROM tasks WHERE id = $1
                          UNION ALL
                          SELECT p.id, p.parent_id, up.depth + 1 FROM tasks p JOIN up ON p.id = up.parent_id)
                      SELECT COALESCE(MAX(depth), 0) FROM up",
@@ -848,7 +848,7 @@ impl PostgresStore {
             let limit = nesting_limit_in(&mut tx, req.child.project_id).await?;
             let depth: i64 = sqlx::query_scalar(
                 "WITH RECURSIVE up(id, parent_id, depth) AS (
-                     SELECT id, parent_id, 0 FROM tasks WHERE id = $1
+                     SELECT id, parent_id, 0::bigint FROM tasks WHERE id = $1
                      UNION ALL
                      SELECT p.id, p.parent_id, up.depth + 1 FROM tasks p JOIN up ON p.id = up.parent_id)
                  SELECT COALESCE(MAX(depth), 0) FROM up",

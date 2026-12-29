@@ -1432,11 +1432,10 @@ impl DeliveryService {
         if matches!(kind, FollowupKind::Ci | FollowupKind::Conflict) {
             // A per-kind round mark alone cannot reserve the shared CI/conflict budget: two
             // projectors can observe the same prior marks and open different kinds at once.
-            // One unique budget slot per PR serializes that decision across store clients.
-            let claimed = marks
-                .iter()
-                .filter(|m| m.rule == CI_CONFLICT_BUDGET_RULE)
-                .count();
+            // One unique reservation per slot serializes that decision across store clients.
+            // The opened rounds are the budget's truth; a reservation whose round was never
+            // written (a crash or a failed write between the two inserts) goes stale after
+            // `CREATE_STALE` and the slot is reclaimed with the next attempt.
             let opened = marks
                 .iter()
                 .filter(|m| {
@@ -1444,11 +1443,20 @@ impl DeliveryService {
                         && is_round(m)
                 })
                 .count();
-            let slot = claimed.max(opened) + 1;
+            let slot = opened + 1;
             if slot > MAX_CI_CONFLICT_ROUNDS {
                 return Ok(None);
             }
-            let reservation_head = format!("ci_conflict:reservation:{slot}");
+            let now = self.clock.now();
+            let prefix = format!("ci_conflict:reservation:{slot}:");
+            let attempts: Vec<&EngineMark> = marks
+                .iter()
+                .filter(|m| m.rule == CI_CONFLICT_BUDGET_RULE && m.head_sha.starts_with(&prefix))
+                .collect();
+            if attempts.iter().any(|m| now - m.created_at < CREATE_STALE) {
+                return Ok(None);
+            }
+            let reservation_head = format!("{prefix}{}", attempts.len() + 1);
             let reserved = self
                 .store
                 .put_engine_mark(&EngineMarkWrite {
@@ -1456,7 +1464,7 @@ impl DeliveryService {
                     head_sha: &reservation_head,
                     rule: CI_CONFLICT_BUDGET_RULE,
                     detail: &json!({ "kind": rule, "head": pr.head_sha }),
-                    now: self.clock.now(),
+                    now,
                 })
                 .await?;
             if !reserved {
