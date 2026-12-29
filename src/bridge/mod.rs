@@ -61,6 +61,11 @@ pub use crate::client::DEFAULT_SERVER_URL;
 pub const HEARTBEAT: Duration = Duration::from_secs(30);
 /// Overrides `HEARTBEAT`, in milliseconds. For tests and tuning only; not a user setting.
 pub const HEARTBEAT_ENV: &str = "AXL_HEARTBEAT_MS";
+/// How often the bridge reopens its wake stream and heartbeats even though nothing looks
+/// wrong (`poll_now`), so a wake lost to a stream that only looks healthy costs minutes.
+pub const SAFETY_POLL: Duration = Duration::from_secs(5 * 60);
+/// Overrides `SAFETY_POLL`, in milliseconds; `0` turns the safety poll off.
+pub const SAFETY_POLL_ENV: &str = "AXL_BRIDGE_SAFETY_POLL_MS";
 /// Every tool result while the server cannot be used starts with this.
 pub const UNAVAILABLE: &str = "axle unavailable";
 
@@ -103,6 +108,8 @@ pub struct Config {
     pub session_source: SessionSource,
     /// `NATIVE_IDLE`, unless `AXL_NATIVE_IDLE_MS` (tests only) sets another.
     pub native_idle: Duration,
+    /// `SAFETY_POLL`, unless `AXL_BRIDGE_SAFETY_POLL_MS` sets another; zero is off.
+    pub safety_poll: Duration,
     /// The pane this process runs in, from its own environment (`HERDR_PANE_ID`,
     /// `TMUX_PANE`); the hook's `pane.json` wins over it.
     pub pane: Option<drivers::Locator>,
@@ -200,6 +207,10 @@ impl Config {
                 .and_then(|ms| ms.parse::<u64>().ok())
                 .filter(|&ms| ms > 0)
                 .map_or(NATIVE_IDLE, Duration::from_millis),
+            safety_poll: env
+                .get(SAFETY_POLL_ENV)
+                .and_then(|ms| ms.trim().parse::<u64>().ok())
+                .map_or(SAFETY_POLL, Duration::from_millis),
             pane: drivers::Locator::from_env(&|k| env.get(k).map(str::to_string)),
             harness_session: match harness_label.as_str() {
                 "antigravity" => env.get(crate::hook::format::antigravity::CONVERSATION_ENV),
@@ -454,6 +465,9 @@ pub struct Bridge {
 
 struct Inner {
     config: Config,
+    /// Bumped by `Bridge::poll_now`: every wake stream reopens and the presence loop
+    /// heartbeats at once.
+    poll: tokio::sync::watch::Sender<u64>,
     /// Each session's live connection and the workspace its headers carry (`None`: none
     /// sent). Headers are fixed per connection, so every session has its own.
     upstream: Mutex<HashMap<SessionId, Slot>>,
@@ -635,6 +649,7 @@ impl Bridge {
             inner: Arc::new(Inner {
                 turn_file,
                 config,
+                poll: tokio::sync::watch::channel(0).0,
                 upstream: Mutex::new(HashMap::new()),
                 natives: StdMutex::new(natives),
                 native_seen: StdMutex::new(HashMap::new()),
@@ -1192,6 +1207,14 @@ impl Bridge {
 
     // ------------------------------------------------------------ presence
 
+    /// Re-reads the server's state now rather than on the next timer: every wake stream
+    /// reopens (replaying what it missed and reconciling mail) and the presence loop
+    /// heartbeats, so the server sees the session live and sends what it held for it. Sent
+    /// after the machine resumes from sleep and by the safety poll (`wake::poll_loop`).
+    pub fn poll_now(&self) {
+        self.inner.poll.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
     /// Registers the session, then heartbeats every `heartbeat` (30 s by default); while
     /// unregistered (no token, server down, rejected) it retries on the same schedule. A
     /// failing (even panicking) round never ends the loop; it runs until the process ends.
@@ -1216,8 +1239,12 @@ impl Bridge {
         let mut plugins_due = self.inner.config.harness == "opencode";
         let mut tick = tokio::time::interval(self.inner.config.heartbeat);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut poll = self.inner.poll.subscribe();
         loop {
-            tick.tick().await;
+            tokio::select! {
+                _ = tick.tick() => {}
+                Ok(()) = poll.changed() => tick.reset(),
+            }
             registered = self.guarded_round(&http, process, registered).await;
             if registered && plugins_due {
                 plugins_due = false;
@@ -2180,6 +2207,7 @@ pub async fn run(harness: &str, stop: impl Future<Output = ()>) {
         reexec::reap(r.children.clone());
     }
     let presence = tokio::spawn(bridge.clone().presence_loop());
+    let polls = tokio::spawn(wake::poll_loop(bridge.clone()));
     let wakes = if bridge.inner.config.harness == "opencode" {
         tokio::spawn(adapters::opencode_wakes(bridge.clone(), env))
     } else {
@@ -2196,6 +2224,7 @@ pub async fn run(harness: &str, stop: impl Future<Output = ()>) {
         () = stop => {}
     }
     presence.abort();
+    polls.abort();
     wakes.abort();
     if let Some(home) = codex_mark.as_deref() {
         codex_binding::unmark_bridge(home, std::os::unix::process::parent_id(), session_id);

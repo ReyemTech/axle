@@ -13,9 +13,7 @@ run = "cargo test --test wake wake_deferred::repeated_triggers_while_offline_sen
 [[spec]]
 name = "poll-now-reopens-and-reconciles"
 run = "cargo test --test client bridge::poll_now_reopens_the_stream_and_reconciles_without_waiting"
-expect = "fail"
 
 [[spec]]
 name = "safety-poll-and-resume-detection"
 run = "cargo test --test client bridge::the_safety_poll_reopens_a_quiet_stream"
-expect = "fail"
