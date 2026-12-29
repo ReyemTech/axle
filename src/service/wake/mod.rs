@@ -2212,12 +2212,21 @@ impl WakeService {
         }
         // A sleeping session cannot take them: nothing to write until one expires.
         let now = self.clock.now();
-        if let Some(beat) = self.offline_since(session, now).await?
-            && rows
-                .iter()
-                .all(|r| self.held_until(r, Some(beat)).is_none_or(|at| now < at))
-        {
-            return Ok(None);
+        if let Some(beat) = self.offline_since(session, now).await? {
+            let mut expired = false;
+            for r in &rows {
+                if self
+                    .held_until(session, r, Some(beat), now)
+                    .await?
+                    .is_some_and(|at| now >= at)
+                {
+                    expired = true;
+                    break;
+                }
+            }
+            if !expired {
+                return Ok(None);
+            }
         }
         let mut projects = vec![self.project_for_session(session).await?];
         for row in rows {
@@ -2286,7 +2295,7 @@ impl WakeService {
                 };
                 let _decision = decide::decide_intent(
                     decide::WakeIntent {
-                        expires_at: self.held_until(row, offline),
+                        expires_at: self.held_until(session, row, offline, now).await?,
                         ..decide::WakeIntent::gate(row.trigger, row.task, Some(session))
                     },
                     decide::Snapshot {
@@ -2403,7 +2412,7 @@ impl WakeService {
                     .await?;
                 let decision = decide::decide_intent(
                     decide::WakeIntent {
-                        expires_at: self.held_until(row, offline),
+                        expires_at: self.held_until(session, row, offline, now).await?,
                         ..decide::WakeIntent::gate(row.trigger, Some(task.id), Some(session))
                     },
                     decide::Snapshot {
@@ -2495,7 +2504,7 @@ impl WakeService {
                 let quiet = self.quiet_hours_hold(home, row.trigger).await?;
                 let decision = decide::decide_intent(
                     decide::WakeIntent {
-                        expires_at: self.held_until(row, offline),
+                        expires_at: self.held_until(session, row, offline, now).await?,
                         ..decide::WakeIntent::gate(row.trigger, None, Some(session))
                     },
                     decide::Snapshot {

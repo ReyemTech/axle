@@ -2206,3 +2206,38 @@ store_matrix!(
         assert!(env.pending(&silent).await.is_empty());
     }
 );
+
+store_matrix!(
+    a_later_trigger_kept_behind_a_human_one_extends_the_hold,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let (owner, task) = asleep(&env, "fix the build").await;
+        let s = owner.session.id;
+        env.human_post(task.id, "are you there?").await;
+        env.clock.advance(Duration::hours(23));
+        // A peer posts: the row keeps the human trigger and its time.
+        let peer = env.session_of(PB, "peer").await;
+        env.post(&peer, task.id, "me too").await;
+        let pending = env.pending(&owner).await;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].trigger, WakeTrigger::HumanPost);
+        assert_eq!(details(&env, s, WakeOutcome::Deferred).await.len(), 2);
+
+        env.clock.advance(Duration::hours(2));
+        env.wake.tick().await.unwrap();
+        assert_eq!(
+            env.pending(&owner).await.len(),
+            1,
+            "held a day from the peer post"
+        );
+
+        env.clock.advance(Duration::hours(23));
+        env.wake.tick().await.unwrap();
+        assert!(env.pending(&owner).await.is_empty());
+        assert_eq!(
+            details(&env, s, WakeOutcome::Refused).await,
+            vec!["expired".to_string()]
+        );
+        assert!(env.wakes(s).is_empty());
+    }
+);

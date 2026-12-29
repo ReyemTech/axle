@@ -6,8 +6,8 @@
 
 use time::OffsetDateTime;
 
-use crate::domain::SessionId;
-use crate::store::{PendingWake, StoreResult};
+use crate::domain::{SessionId, WakeKind, WakeOutcome};
+use crate::store::{AttemptQuery, PendingWake, StoreResult};
 
 use super::{OFFLINE, WakeService};
 
@@ -33,12 +33,43 @@ impl WakeService {
         Ok((self.channel_gap(&s, now).await? == Some(OFFLINE)).then_some(s.last_heartbeat_at))
     }
 
-    /// When `row`, held for a session offline since `beat`, expires.
-    pub(super) fn held_until(
+    /// When `row`, held for `session` offline since `beat`, expires, as seen at `now`:
+    /// `None` when it does not (reachable, holding off, or a trigger within the hold).
+    pub(super) async fn held_until(
         &self,
+        session: SessionId,
         row: &PendingWake,
         beat: Option<OffsetDateTime>,
-    ) -> Option<OffsetDateTime> {
-        Some(row.at.max(beat?) + self.wake_hold?)
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<OffsetDateTime>> {
+        let (Some(beat), Some(hold)) = (beat, self.wake_hold) else {
+            return Ok(None);
+        };
+        let until = row.at.max(beat) + hold;
+        if now < until {
+            return Ok(Some(until));
+        }
+        // A later trigger folded into a row that keeps an earlier one (`orphans::keeps`)
+        // leaves `row.at` alone, since the review check reads it; its `deferred` attempt
+        // still shows it arrived within the hold.
+        if let Some(task) = row.task
+            && self
+                .store
+                .count_wake_attempts(&AttemptQuery {
+                    kind: WakeKind::Wake,
+                    outcome: WakeOutcome::Deferred,
+                    session: Some(session),
+                    task: Some(task),
+                    from_agent: None,
+                    triggers: None,
+                    since: now - hold,
+                    per_prompt: false,
+                })
+                .await?
+                > 0
+        {
+            return Ok(None);
+        }
+        Ok(Some(until))
     }
 }
