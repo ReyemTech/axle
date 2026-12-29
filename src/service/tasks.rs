@@ -3593,6 +3593,9 @@ impl TaskService {
         } else {
             None
         };
+        // Spec evidence was read against the approved specs as of `task.version`: an approved
+        // spec change (or anything else) committing before the write bumps it and misses.
+        let specs_version = evidence.as_ref().map(|_| task.version);
         let (push_head, child_specs, sources) = match evidence {
             Some(CompletionEvidence::OwnPush(head)) => (Some(Some(head)), None, None),
             Some(CompletionEvidence::Children { guards, sources }) => {
@@ -3662,7 +3665,7 @@ impl TaskService {
                     block: None,
                     unblock: Some(self.unblock_rule()),
                     lease_epoch: Some(task.lease_epoch),
-                    version: child_specs.as_ref().map(|_| task.version),
+                    version: specs_version,
                     sanctioned: None,
                     plan_only: None,
                 },
@@ -3693,6 +3696,11 @@ impl TaskService {
                 .await?;
             if child_specs.is_some() {
                 return Err(TaskError::SpecsPending("parent or child evidence changed during completion; retry with current evidence".into()));
+            }
+            if specs_version.is_some() {
+                return Err(TaskError::SpecsPending(
+                    "the task or its approved specs changed during completion; retry".into(),
+                ));
             }
         }
         Err(TaskError::LeaseLost)

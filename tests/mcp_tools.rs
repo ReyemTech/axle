@@ -5669,6 +5669,101 @@ store_matrix!(
 );
 
 store_matrix!(
+    task_complete_refuses_when_a_spec_change_is_approved_mid_completion,
+    |store: Arc<dyn Store>| async move {
+        use crate::common::pausing_store::PausingStore;
+        let paused = PausingStore::new(store);
+        let server = start(paused.clone()).await;
+        let session = uuid::Uuid::now_v7().to_string();
+        let agent = server
+            .connect(&[
+                ("x-axl-project", PROJECT),
+                ("x-axl-host", "mac"),
+                ("x-axl-harness", "claude-code"),
+                ("x-axl-session", &session),
+                ("x-axl-worktree", "/w/g"),
+                ("x-axl-branch", "feat/g"),
+            ])
+            .await;
+        ok(&agent, "whoami", json!({})).await;
+        let t = ok(
+            &agent,
+            "task_create",
+            json!({"title": "S", "body": "b", "requires_plan": true}),
+        )
+        .await;
+        let id = t["id"].as_str().unwrap().to_string();
+        let task: TaskId = id.parse().unwrap();
+        let short = short_id(task);
+        ok(&agent, "task_claim", json!({"id": id})).await;
+        let spec = |run: &str| {
+            json!([{"name": "login", "given": "a user",
+                   "when": "they log in", "then": "it works", "run": run}])
+        };
+        let plan = ok(
+            &agent,
+            "task_propose_plan",
+            json!({"id": id, "plan": "p", "specs": spec("cargo test login")}),
+        )
+        .await;
+        server
+            .tasks
+            .approve_plan(
+                task,
+                plan["plan_message"].as_str().unwrap().parse().unwrap(),
+            )
+            .await
+            .unwrap();
+        let head = "a".repeat(40);
+        let (status, body) = v1_post(
+            &server,
+            "push",
+            json!({"session_id": session, "path": "/w/g", "branch": "feat/g",
+                   "head": head, "unpushed": false}),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let mut check = check_body(&session, &head, "pass", None);
+        check["specs"] = json!([{"file": short, "name": "login", "run": "cargo test login",
+                                 "expect": "pass", "passed": true}]);
+        let (status, reply) = v1_post(&server, "checks", check).await;
+        assert_eq!(status, 200, "{reply}");
+        // A correction waits on the owner; the old spec's evidence passes.
+        let proposed = ok(
+            &agent,
+            "task_propose_plan",
+            json!({"id": id, "plan": "wrong test", "specs": spec("cargo test login_v2")}),
+        )
+        .await;
+        let proposal: uuid::Uuid = proposed["pending_spec_change"]["proposal"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+
+        // The owner approves it after completion read the evidence, before it writes.
+        let mut hold = paused.pause_at("complete_task");
+        let complete = call(&agent, "task_complete", json!({"id": id, "summary": "x"}));
+        let approve = async {
+            hold.reached().await;
+            server
+                .tasks
+                .decide_spec_change(task, proposal, true, None)
+                .await
+                .unwrap();
+            hold.resume();
+        };
+        let ((is_error, text), ()) = tokio::join!(complete, approve);
+        assert!(is_error, "{text}");
+        assert!(text.contains("changed during completion"), "{text}");
+        // Retried, it is held to the newly approved spec.
+        let (is_error, text) =
+            call(&agent, "task_complete", json!({"id": id, "summary": "x"})).await;
+        assert!(is_error && text.contains("spec `login` is drift"), "{text}");
+    }
+);
+
+store_matrix!(
     task_complete_is_gated_on_a_check_of_the_pushed_head,
     |store: Arc<dyn Store>| async move {
         let server = start(store).await;
