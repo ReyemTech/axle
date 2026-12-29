@@ -5,7 +5,8 @@
 -- vendored files and CHANGELOG.md left out, as `followups::counted_path`). `opened_at`:
 -- when the PR was opened. NULL: not recorded. The delivery engine writes them with each
 -- merge; the backfill reads the stored PR snapshots (pruned after 30 days) and
--- `task_prs.opened_at`, so an older merge stays not recorded. It binds each scope in turn
+-- `task_prs.opened_at`, so an older merge stays not recorded; a snapshot whose file list
+-- was not read (empty and incomplete) records no size. It binds each scope in turn
 -- (row-level security is forced) and fills only what is still unset, so a rerun is a no-op.
 
 SET LOCAL lock_timeout = '5s';
@@ -47,6 +48,10 @@ BEGIN
                        'Package.resolved', 'Podfile.lock', 'pubspec.lock')
                  WHERE ps.scope_id = sc
                    AND jsonb_typeof(ps.snapshot -> 'change' -> 'files') = 'array'
+                   -- A file list was read, as `MergeRecord::write` requires: an empty,
+                   -- incomplete list is no size.
+                   AND ((ps.snapshot -> 'change' ->> 'files_complete')::boolean IS TRUE
+                        OR jsonb_array_length(ps.snapshot -> 'change' -> 'files') > 0)
                  GROUP BY lower(ps.repo_path), ps.number) s
          WHERE m.scope_id = sc AND m.additions IS NULL
            AND m.repo = s.repo AND m.number = s.number;

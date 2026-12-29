@@ -3406,3 +3406,148 @@ async fn task_sizing_defaults_existing_tasks_to_m_postgres() {
     schema.drop().await;
     common::resume(outcome);
 }
+
+const DELIVERY_MERGE_SIZE: i64 = 202612290330;
+
+/// The size backfill's three cases, as `MergeRecord::write` reads a snapshot: an empty file
+/// list never read (`files_complete: false`) is no size; an empty list read is zero lines;
+/// a partial list sums its counted files (the lockfile left out). The opened time comes
+/// from the snapshot. `{scope}` is the scope's id, `{f}`/`{t}` the backend's false/true.
+const MERGE_SIZE_SEED: &str = "
+    INSERT INTO delivery_merges (scope_id, repo, number, title, merged_at, merged_by_kind)
+    VALUES ('{scope}', 'acme/web', 1, 'feat: a', '2026-12-20T00:00:00.000000Z', 'forge'),
+           ('{scope}', 'acme/web', 2, 'feat: b', '2026-12-20T00:00:00.000000Z', 'forge'),
+           ('{scope}', 'acme/web', 3, 'feat: c', '2026-12-20T00:00:00.000000Z', 'forge');
+    INSERT INTO pr_snapshots (scope_id, forge, host, repo_path, number, head_sha, base_sha,
+                              state, draft, ci, merge_state, snapshot, credential, taken_at)
+    VALUES ('{scope}', 'github', 'github.com', 'Acme/Web', 1, 'h', 'b', 'merged', {f},
+            'passing', 'clean',
+            '{\"change\": {\"files\": [], \"files_complete\": false,
+                          \"opened_at\": \"2026-12-19T00:00:00Z\"}}',
+            'c', '2026-12-20T00:00:00.000000Z'),
+           ('{scope}', 'github', 'github.com', 'Acme/Web', 2, 'h', 'b', 'merged', {f},
+            'passing', 'clean', '{\"change\": {\"files\": [], \"files_complete\": true}}',
+            'c', '2026-12-20T00:00:00.000000Z'),
+           ('{scope}', 'github', 'github.com', 'Acme/Web', 3, 'h', 'b', 'merged', {f},
+            'passing', 'clean',
+            '{\"change\": {\"files_complete\": false, \"files\": [
+                {\"path\": \"src/a.rs\", \"additions\": 3, \"deletions\": 1},
+                {\"path\": \"Cargo.lock\", \"additions\": 100, \"deletions\": 90}]}}',
+            'c', '2026-12-20T00:00:00.000000Z');
+";
+
+type SizeRow = (i64, Option<i64>, Option<i64>, bool);
+
+fn merge_size_want() -> Vec<SizeRow> {
+    vec![
+        (1, None, None, true),
+        (2, Some(0), Some(0), false),
+        (3, Some(3), Some(1), false),
+    ]
+}
+
+#[tokio::test]
+async fn delivery_merge_size_backfill_needs_a_read_file_list_sqlite() {
+    let dir = migrations_below("sqlite", DELIVERY_MERGE_SIZE);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .expect("sqlite");
+    Migrator::new(dir.0.as_path())
+        .await
+        .expect("previous migrations")
+        .run(&pool)
+        .await
+        .expect("previous schema");
+    let scope: String = sqlx::query_scalar("SELECT id FROM scopes WHERE name = 'default'")
+        .fetch_one(&pool)
+        .await
+        .expect("default scope");
+    let seed = MERGE_SIZE_SEED
+        .replace("{scope}", &scope)
+        .replace("{f}", "0");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(seed))
+        .execute(&pool)
+        .await
+        .expect("seed");
+    add_migration(&dir, "sqlite", DELIVERY_MERGE_SIZE);
+    Migrator::new(dir.0.as_path())
+        .await
+        .expect("size migration")
+        .run(&pool)
+        .await
+        .expect("size migration applies");
+    let rows: Vec<SizeRow> = sqlx::query_as(
+        "SELECT number, additions, deletions, opened_at IS NOT NULL FROM delivery_merges
+          ORDER BY number",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("rows");
+    assert_eq!(rows, merge_size_want());
+}
+
+#[cfg(feature = "pg-tests")]
+#[tokio::test]
+async fn delivery_merge_size_backfill_needs_a_read_file_list_postgres() {
+    let schema = common::pg_bare_schema().await;
+    let pool = schema.pool().await;
+    let dir = migrations_below("postgres", DELIVERY_MERGE_SIZE);
+    let path = dir.0.clone();
+    let outcome = common::catch_body({
+        let pool = pool.clone();
+        async move {
+            Migrator::new(path.as_path())
+                .await
+                .expect("previous migrations")
+                .run(&pool)
+                .await
+                .expect("previous schema");
+            let scope: uuid::Uuid =
+                sqlx::query_scalar("SELECT id FROM scopes WHERE name = 'default'")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("default scope");
+            let seed = MERGE_SIZE_SEED
+                .replace("{scope}", &scope.to_string())
+                .replace("{f}", "false");
+            let mut tx = pool.begin().await.expect("seed transaction");
+            sqlx::query("SELECT set_config('axl.scope_id', $1, true)")
+                .bind(scope.to_string())
+                .execute(&mut *tx)
+                .await
+                .expect("bind scope");
+            sqlx::raw_sql(sqlx::AssertSqlSafe(seed))
+                .execute(&mut *tx)
+                .await
+                .expect("seed");
+            tx.commit().await.expect("seed commit");
+            add_migration(&dir, "postgres", DELIVERY_MERGE_SIZE);
+            Migrator::new(dir.0.as_path())
+                .await
+                .expect("size migration")
+                .run(&pool)
+                .await
+                .expect("size migration applies");
+            let mut tx = pool.begin().await.expect("read transaction");
+            sqlx::query("SELECT set_config('axl.scope_id', $1, true)")
+                .bind(scope.to_string())
+                .execute(&mut *tx)
+                .await
+                .expect("bind scope");
+            let rows: Vec<SizeRow> = sqlx::query_as(
+                "SELECT number, additions, deletions, opened_at IS NOT NULL FROM delivery_merges
+                  ORDER BY number",
+            )
+            .fetch_all(&mut *tx)
+            .await
+            .expect("rows");
+            assert_eq!(rows, merge_size_want());
+        }
+    })
+    .await;
+    pool.close().await;
+    schema.drop().await;
+    common::resume(outcome);
+}

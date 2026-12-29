@@ -5,7 +5,8 @@
 -- vendored files and CHANGELOG.md left out, as `followups::counted_path`). `opened_at`:
 -- when the PR was opened. NULL: not recorded. The delivery engine writes them with each
 -- merge; the backfill reads the stored PR snapshots (pruned after 30 days) and
--- `task_prs.opened_at`, so an older merge stays not recorded. Idempotent: it fills only
+-- `task_prs.opened_at`, so an older merge stays not recorded; a snapshot whose file list
+-- was not read (empty and incomplete) records no size. Idempotent: it fills only
 -- what is still unset.
 
 ALTER TABLE delivery_merges ADD COLUMN additions INTEGER;
@@ -60,4 +61,8 @@ UPDATE delivery_merges
                 WHERE ps.scope_id = delivery_merges.scope_id
                   AND lower(ps.repo_path) = delivery_merges.repo
                   AND ps.number = delivery_merges.number
-                  AND json_type(ps.snapshot, '$.change.files') = 'array');
+                  AND json_type(ps.snapshot, '$.change.files') = 'array'
+                  -- A file list was read, as `MergeRecord::write` requires: an empty,
+                  -- incomplete list is no size.
+                  AND (json_extract(ps.snapshot, '$.change.files_complete') = 1
+                       OR json_array_length(ps.snapshot, '$.change.files') > 0));
