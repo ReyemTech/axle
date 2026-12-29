@@ -605,3 +605,44 @@ fn service_install_node_writes_the_node_unit_only_on_an_enrolled_machine() {
     assert!(text.contains("node service removed"), "{text}");
     assert!(!unit.exists());
 }
+
+#[test]
+fn service_install_reviewer_writes_the_reviewer_unit() {
+    let home = TempHome::new();
+    let run = |action: ServiceAction| {
+        let rec = Recorder::default();
+        let mut out = Vec::new();
+        let r = service(
+            home.path(),
+            Path::new("/opt/homebrew/bin/axl"),
+            "linux",
+            Box::new(rec.clone()),
+            axle::daemon::UnitKind::Reviewer,
+            action,
+            &mut out,
+        );
+        (
+            r.map_err(|e| e.to_string()),
+            String::from_utf8(out).unwrap(),
+        )
+    };
+    let (r, text) = run(ServiceAction::Install { port: None });
+    r.unwrap();
+    assert!(text.contains("reviewer service installed"), "{text}");
+    assert!(text.contains("reviewer.log"), "{text}");
+    let unit = axle::daemon::unit_path_for(home.path(), axle::daemon::UnitKind::Reviewer);
+    assert!(unit.ends_with("axle-reviewer.service"));
+    let body = std::fs::read_to_string(&unit).unwrap();
+    assert!(
+        body.contains("ExecStart=/opt/homebrew/bin/axl reviewer\n"),
+        "{body}"
+    );
+    assert!(
+        !unit_path(home.path()).exists(),
+        "the server unit is untouched"
+    );
+    let (r, text) = run(ServiceAction::Uninstall { purge: false });
+    r.unwrap();
+    assert!(text.contains("reviewer service removed"), "{text}");
+    assert!(!unit.exists());
+}

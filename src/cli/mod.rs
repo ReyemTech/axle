@@ -25,6 +25,7 @@ pub mod opencode;
 pub mod prompt;
 pub mod registry;
 pub mod report;
+pub mod reviewer;
 pub mod server;
 pub mod service;
 pub mod sources;

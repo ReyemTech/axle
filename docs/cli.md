@@ -1419,6 +1419,8 @@ axl service install [--port PORT]
 axl service uninstall | start | stop | restart | status | logs
 axl service install --node
 axl service uninstall | start | stop | restart | status | logs --node
+axl service install --reviewer
+axl service uninstall | start | stop | restart | status | logs --reviewer
 ```
 
 Runs the server in the background on this machine: a launchd agent
@@ -1431,6 +1433,12 @@ launchd agent `com.reyemtech.axle.node` or a systemd user unit `axle-node.servic
 `axl node run`, beside the server's unit. It needs `axl node enroll` first, keeps the
 installing shell's `PATH` (so it finds `claude`, `codex`, `git` and `gh`), and logs to
 `~/.axl/logs/node.log`. It has no port and no database.
+
+With `--reviewer`, every subcommand acts on the [local reviewer](#axl-reviewer)'s unit: a
+launchd agent `com.reyemtech.axle.reviewer` or a systemd user unit `axle-reviewer.service`
+running `axl reviewer`. Like the node unit it keeps the installing shell's `PATH` (so it
+finds `git`, `codex` and `claude`), has no port and no database, and logs to
+`~/.axl/logs/reviewer.log`.
 
 | Subcommand | Meaning |
 |---|---|
@@ -1474,6 +1482,41 @@ node's executor and any recipe run whose `destroy` has not succeeded yet. See
 [Fleets](fleets.md) for `node.toml`, the [executors](fleets.md#executors-local-docker-kubernetes-or-a-recipe)
 (a Docker node needs `claude setup-token` run once before its first run), the permission
 profiles and what a run does.
+
+## `axl reviewer`
+
+```sh
+axl reviewer [--once] [--repo PATH]... [--reviewer codex|claude]
+```
+
+The local review worker for [`review.source`](configuration.md) `local` or `either`: it
+claims review jobs from the server with this machine's agent token
+([`/v1/review-jobs`](http-api.md#local-reviewer-v1review-jobs)), reviews each pull request
+head, and posts the findings as a receipt. The server never gives it a job of a task its own
+agent claimed.
+
+For each job it finds a local checkout of the job's repository (a `--repo` path, the current
+directory, then the repositories `axl scope bind` recorded, whichever has that repository as
+its `origin`), fetches the head and base commits if they are missing, and checks the head
+out in a detached worktree under the temporary directory, with git hooks off. There it runs
+`codex review --base <base sha>`, or Claude (`claude -p`, no tools) on the diff, with
+`AXL_SESSION=off`, for at most 30 minutes, renewing the job's lease every 3 minutes. It
+reads `[P0]`–`[P3]` findings from the reply (title, body, path and line; paths are made
+relative to the repository), posts them, and removes the worktree, also when it is stopped
+mid-review. It never pushes and never changes the checkout's working tree or branches.
+
+A job it cannot run gets no receipt: no checkout of the repository here, a reviewer that
+fails, times out or loses its lease (a push moved the PR on). Its lease then lapses after
+10 minutes and another worker can take it; this worker does not try that job again. With no
+job it waits 15 seconds, doubling to 5 minutes, between claims.
+
+| Flag | Meaning |
+|---|---|
+| `--once` | Take at most one job, then exit: 0 when there was none or its receipt was posted, 1 otherwise. |
+| `--repo PATH` | A checkout to look for a job's repository in first; repeat for several. |
+| `--reviewer codex\|claude` | Run this reviewer for every job, instead of the one the job asks for (`review.local_reviewer`). |
+
+`axl service install --reviewer` runs it in the background ([`axl service`](#axl-service)).
 
 ## `axl engine`
 

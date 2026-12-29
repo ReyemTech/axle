@@ -1,4 +1,5 @@
-//! Running `axl serve` (or the fleet node daemon, `axl node run`) as a per-user background
+//! Running `axl serve` (or the fleet node daemon, `axl node run`, or the local review worker,
+//! `axl reviewer`) as a per-user background
 //! service: a launchd agent on macOS, a systemd user unit on Linux. Every command goes through a [`Runner`], so tests record
 //! what would run instead of touching the real service manager.
 
@@ -20,13 +21,17 @@ pub const LABEL: &str = "com.reyemtech.axle";
 pub const UNIT_NAME: &str = "axle.service";
 pub const NODE_LABEL: &str = "com.reyemtech.axle.node";
 pub const NODE_UNIT_NAME: &str = "axle-node.service";
+pub const REVIEWER_LABEL: &str = "com.reyemtech.axle.reviewer";
+pub const REVIEWER_UNIT_NAME: &str = "axle-reviewer.service";
 
-/// Which unit: the server (`axl serve`) or the fleet node daemon (`axl node run`).
+/// Which unit: the server (`axl serve`), the fleet node daemon (`axl node run`) or the local
+/// review worker (`axl reviewer`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum UnitKind {
     #[default]
     Server,
     Node,
+    Reviewer,
 }
 
 impl UnitKind {
@@ -35,6 +40,7 @@ impl UnitKind {
         match self {
             Self::Server => LABEL,
             Self::Node => NODE_LABEL,
+            Self::Reviewer => REVIEWER_LABEL,
         }
     }
 
@@ -43,6 +49,7 @@ impl UnitKind {
         match self {
             Self::Server => UNIT_NAME,
             Self::Node => NODE_UNIT_NAME,
+            Self::Reviewer => REVIEWER_UNIT_NAME,
         }
     }
 
@@ -51,6 +58,7 @@ impl UnitKind {
         match self {
             Self::Server => &["serve"],
             Self::Node => &["node", "run"],
+            Self::Reviewer => &["reviewer"],
         }
     }
 
@@ -58,6 +66,7 @@ impl UnitKind {
         match self {
             Self::Server => "Axle coordination server",
             Self::Node => "Axle fleet node",
+            Self::Reviewer => "Axle local reviewer",
         }
     }
 
@@ -66,6 +75,7 @@ impl UnitKind {
         match self {
             Self::Server => "axl.log",
             Self::Node => "node.log",
+            Self::Reviewer => "reviewer.log",
         }
     }
 }
@@ -98,7 +108,7 @@ pub struct UnitSpec {
     pub home: PathBuf,
     pub port: u16,
     pub kind: UnitKind,
-    /// The node unit's `PATH` (the installing shell's), so the daemon finds `claude`,
+    /// The node and reviewer units' `PATH` (the installing shell's), so the daemon finds `claude`,
     /// `codex`, `git` and `gh`; launchd and systemd start units with a bare one.
     pub path: Option<String>,
 }
@@ -125,7 +135,9 @@ impl UnitSpec {
                 ("AXL_BIND", format!("127.0.0.1:{}", self.port)),
                 ("AXL_UI_AUTH", "auto".to_string()),
             ],
-            UnitKind::Node => self.path.iter().map(|p| ("PATH", p.clone())).collect(),
+            UnitKind::Node | UnitKind::Reviewer => {
+                self.path.iter().map(|p| ("PATH", p.clone())).collect()
+            }
         }
     }
 
@@ -250,7 +262,7 @@ pub fn install_unit(
     Ok(())
 }
 
-/// Installs and starts the node unit: no port (the node daemon listens on none).
+/// Installs and starts the node or reviewer unit: no port (neither listens on one).
 pub fn install_node_unit(
     ctl: &dyn ServiceControl,
     dir: &AxlDir,

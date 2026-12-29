@@ -39,6 +39,8 @@ mod cli_opencode;
 mod cli_plain_output;
 #[path = "../cli_report.rs"]
 mod cli_report;
+#[path = "../cli_reviewer.rs"]
+mod cli_reviewer;
 #[path = "../cli_server.rs"]
 mod cli_server;
 #[path = "../cli_sources.rs"]

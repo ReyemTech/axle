@@ -6,7 +6,7 @@
 .SH NAME
 axl\-service\-start
 .SH SYNOPSIS
-\fBaxl service start\fR [\fB\-\-node\fR]
+\fBaxl service start\fR [\fB\-\-node\fR] [\fB\-\-reviewer\fR]
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH DESCRIPTION
@@ -16,6 +16,9 @@ axl\-service\-start
 .TP
 \fB\-\-node\fR
 The fleet node daemon\*(Aqs unit instead of the server\*(Aqs
+.TP
+\fB\-\-reviewer\fR
+The local review worker\*(Aqs unit (`axl reviewer`) instead of the server\*(Aqs
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

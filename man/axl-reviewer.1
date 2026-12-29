@@ -1,0 +1,28 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-reviewer 1  axl 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-reviewer \- Review pull requests for Axle: claim local review jobs, run Codex or Claude on a clean checkout of each head, and post the findings as receipts
+.SH SYNOPSIS
+\fBaxl reviewer\fR [\fB\-\-once\fR] [\fB\-\-repo\fR \fIPATH\fR] [\fB\-\-reviewer\fR \fIREVIEWER\fR]
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Review pull requests for Axle: claim local review jobs, run Codex or Claude on a clean checkout of each head, and post the findings as receipts
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-once\fR
+Take at most one job, then exit (0 when there was none or its receipt was posted)
+.TP
+\fB\-\-repo\fR \fI<PATH>\fR
+A local checkout to look for a job\*(Aqs repository in, before the current directory and the repositories `axl scope bind` bound; repeat for several
+.TP
+\fB\-\-reviewer\fR \fI<REVIEWER>\fR
+Run this reviewer (codex or claude) for every job instead of the one the job asks for
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
