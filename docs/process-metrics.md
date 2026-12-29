@@ -210,7 +210,7 @@ project's own observations.
 
 ## Velocity and feature flow
 
-These numbers are recorded now and shown on the page in a later release. Each one reads a
+These numbers are shown on the [Metrics page](web-ui.md#metrics). Each one reads a
 window (a project or all, a start and an end) and never calls GitHub. Weeks and days are
 trailing: the latest week is the 7 days before the snapshot, the latest day the 24 hours
 before it. Percentiles are nearest rank (p50 is the middle value, p90 the value at or

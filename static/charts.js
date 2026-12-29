@@ -1,9 +1,11 @@
 // The Metrics page's charts, drawn with the vendored uPlot (static/uplot.min.js). Each
-// `[data-chart]` element (`spark` or `bars`) carries its JSON `data-labels` and
-// `data-values` (null for no value) and a `data-unit` (`rate`, `duration` in seconds or
-// `count`). The page says everything in text too (aria-label, tables), so without this
-// script the charts are simply absent. Colours are the theme's ink tokens, re-read on a
-// theme change.
+// `[data-chart]` element (`spark`, `bars`, `stack` or `lines`) carries its JSON
+// `data-labels` and either `data-series` (`[{name, color, values}]`) or one series as
+// `data-values` and `data-color`; values are null for no value, and `data-unit` is `rate`,
+// `duration` in seconds or `count`. A colour is a theme token (`chart-1`..`chart-6`,
+// `sig-red`, `sig-green`, `muted`), re-read on a theme change. The page says everything in
+// text too (aria-label, legends, tables), so without this script the charts are simply
+// absent.
 (() => {
   "use strict";
   if (typeof uPlot !== "function") return;
@@ -29,25 +31,24 @@
 
   function draw(el) {
     plots.get(el)?.plot.destroy();
-    let labels, values;
+    let labels, series;
     try {
       labels = JSON.parse(el.dataset.labels);
-      values = JSON.parse(el.dataset.values);
+      series = el.dataset.series
+        ? JSON.parse(el.dataset.series)
+        : [{ name: "", color: el.dataset.color, values: JSON.parse(el.dataset.values) }];
     } catch {
       return;
     }
     const unit = el.dataset.unit;
-    const spark = el.dataset.chart === "spark";
+    const kind = el.dataset.chart;
+    const spark = kind === "spark";
     const ink = token("--text");
     const muted = token("--muted");
     const rule = token("--rule");
+    const colour = (c) => token(`--${c || "chart-1"}`) || ink;
     const font = `12px ${getComputedStyle(document.body).fontFamily}`;
     const x = labels.map((_, i) => i);
-    // A week with a value but none either side draws no line, so it gets a dot. Empty
-    // weeks stay gaps: they mean no data, not zero.
-    const isolated = x.filter(
-      (i) => values[i] != null && values[i - 1] == null && values[i + 1] == null,
-    );
     const width = Math.max(el.clientWidth, 120);
     const height = spark ? 40 : 160;
     // The hovered point in words; the aria-label already says every value.
@@ -69,12 +70,55 @@
         return lines;
       }, []).join("\n"),
     );
+
+    // What uPlot draws: stacked bars are each series' running total, drawn top first so
+    // the lower ones paint over them.
+    let drawn = series.map((s) => ({ ...s, data: s.values }));
+    if (kind === "stack") {
+      const sums = x.map(() => 0);
+      drawn = series
+        .map((s) => ({
+          ...s,
+          data: s.values.map((v, i) => (sums[i] += v ?? 0)),
+        }))
+        .reverse();
+    }
+    const bars = kind === "bars" || kind === "stack";
+    const plotted = drawn.map((s) => {
+      const c = colour(s.color);
+      if (bars) {
+        return {
+          stroke: c,
+          fill: c,
+          paths: uPlot.paths.bars({ size: [0.6, 48] }),
+          points: { show: false },
+        };
+      }
+      // A value with none either side draws no line, so it gets a dot. Empty periods stay
+      // gaps: they mean no data, not zero.
+      const isolated = x.filter(
+        (i) => s.data[i] != null && s.data[i - 1] == null && s.data[i + 1] == null,
+      );
+      return {
+        stroke: c,
+        width: spark ? 1.5 : 2,
+        spanGaps: false,
+        points: {
+          show: false,
+          size: 5,
+          stroke: c,
+          fill: c,
+          filter: () => (isolated.length ? isolated : null),
+        },
+      };
+    });
+
     const axis = { stroke: muted, font, ticks: { stroke: rule }, grid: { show: false } };
     const opts = {
       width,
       height,
       legend: { show: false },
-      padding: spark ? [4, 4, 4, 4] : [8, 16, 0, 0],
+      padding: spark ? [4, 4, 4, 4] : [8, kind === "lines" ? 40 : 16, 0, 0],
       select: { show: false },
       cursor: { y: false, drag: { x: false, y: false }, points: { show: spark } },
       scales: {
@@ -97,39 +141,51 @@
               size: 64,
             },
           ],
-      series: [
-        {},
-        spark
-          ? {
-              stroke: ink,
-              width: 1.5,
-              spanGaps: false,
-              points: {
-                show: false,
-                size: 5,
-                stroke: ink,
-                fill: ink,
-                filter: () => (isolated.length ? isolated : null),
-              },
-            }
-          : {
-              stroke: ink,
-              fill: ink,
-              paths: uPlot.paths.bars({ size: [0.6, 48] }),
-              points: { show: false },
-            },
-      ],
+      series: [{}, ...plotted],
       hooks: {
         setCursor: [
           (u) => {
             const i = u.cursor.idx;
-            readout.textContent =
-              i == null ? "" : `${labels[i]}: ${words(unit, values[i])}`;
+            if (i == null) {
+              readout.textContent = "";
+              return;
+            }
+            const said = series.map((s) =>
+              series.length > 1
+                ? `${s.name} ${words(unit, s.values[i])}`
+                : words(unit, s.values[i]),
+            );
+            readout.textContent = `${labels[i]}: ${said.join(", ")}`;
           },
         ],
+        // Lines are named at their ends, so no colour has to be matched to the legend.
+        draw:
+          kind === "lines"
+            ? [
+                (u) => {
+                  const ctx = u.ctx;
+                  ctx.save();
+                  ctx.font = `${Math.round(12 * devicePixelRatio)}px ${getComputedStyle(document.body).fontFamily}`;
+                  ctx.fillStyle = ink;
+                  ctx.textBaseline = "middle";
+                  drawn.forEach((s) => {
+                    let i = s.data.length - 1;
+                    while (i >= 0 && s.data[i] == null) i--;
+                    if (i < 0) return;
+                    const px = u.valToPos(i, "x", true) + 6 * devicePixelRatio;
+                    const py = u.valToPos(s.data[i], "y", true);
+                    ctx.fillText(s.name, px, py);
+                  });
+                  ctx.restore();
+                },
+              ]
+            : [],
       },
     };
-    plots.set(el, { plot: new uPlot(opts, [x, values], el), width });
+    plots.set(el, {
+      plot: new uPlot(opts, [x, ...drawn.map((s) => s.data)], el),
+      width,
+    });
   }
 
   const sized = new ResizeObserver((entries) => {

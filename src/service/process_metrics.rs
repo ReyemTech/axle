@@ -287,6 +287,11 @@ impl FollowupPeriod {
     }
 }
 
+/// A day as the charts label it (`Dec 7`).
+pub fn day_label(t: OffsetDateTime) -> String {
+    format!("{} {}", month_abbr(t.month()), t.day())
+}
+
 fn month_abbr(m: time::Month) -> &'static str {
     use time::Month::*;
     match m {

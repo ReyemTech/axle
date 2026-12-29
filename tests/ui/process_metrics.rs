@@ -517,16 +517,32 @@ async fn process_metrics_sections_folds_and_top_ten() {
     assert_eq!(
         classes,
         [
+            "usage-table throughput-types-weeks",
+            "usage-table throughput-lines-weeks",
+            "usage-table lead-time-weeks",
+            "usage-table pr-size-weeks",
+            "usage-table feature-cycle-weeks",
+            "usage-table feature-time-weeks",
+            "usage-table wip-weeks",
             "usage-table followup-weeks",
             "usage-table owner-wait-weeks",
-            "usage-table push-to-deploy-weeks"
+            "usage-table push-to-deploy-weeks",
+            "usage-table queue-weeks",
+            "usage-table releases-weeks",
         ]
     );
     let summary = Selector::parse("details.metric-weeks > summary").unwrap();
+    let summaries: Vec<String> = html
+        .select(&summary)
+        .map(|s| s.text().collect::<String>())
+        .collect();
     assert!(
-        html.select(&summary)
-            .all(|s| s.text().collect::<String>() == "Weekly numbers")
+        summaries
+            .iter()
+            .all(|s| s == "Weekly numbers" || s == "Daily numbers"),
+        "{summaries:?}"
     );
+    assert_eq!(summaries[6], "Daily numbers", "work in progress is per day");
 
     let html = page(format!("project={project}&days=7&rounds=all")).await;
     assert_eq!(rows(&html, "metrics-reviews"), 12);
@@ -628,17 +644,25 @@ async fn process_metrics_charts_carry_data_and_text() {
     let charts: Vec<_> = html.select(&sel("[data-chart]")).collect();
     assert_eq!(
         charts.len(),
-        5 + 2,
-        "five sparklines, the histogram and the stage bars"
+        5 + 2 + 10,
+        "five sparklines, the histogram, the stage bars and ten velocity charts"
     );
     for c in &charts {
         let v = c.value();
         assert_eq!(v.attr("role"), Some("img"));
         assert!(!v.attr("aria-label").unwrap().is_empty());
         let labels: Vec<String> = serde_json::from_str(v.attr("data-labels").unwrap()).unwrap();
-        let values: Vec<Option<f64>> =
-            serde_json::from_str(v.attr("data-values").unwrap()).unwrap();
-        assert_eq!(labels.len(), values.len());
+        let series: Vec<Vec<Option<f64>>> = match v.attr("data-series") {
+            Some(json) => serde_json::from_str::<Vec<serde_json::Value>>(json)
+                .unwrap()
+                .into_iter()
+                .map(|s| serde_json::from_value(s["values"].clone()).unwrap())
+                .collect(),
+            None => vec![serde_json::from_str(v.attr("data-values").unwrap()).unwrap()],
+        };
+        for values in series {
+            assert_eq!(labels.len(), values.len());
+        }
         assert!(["rate", "duration", "count"].contains(&v.attr("data-unit").unwrap()));
     }
 
@@ -650,6 +674,8 @@ async fn process_metrics_charts_carry_data_and_text() {
     assert_eq!(
         tiles,
         [
+            "merged-prs",
+            "feature-cycle",
             "followup-rate",
             "ready_to_merge",
             "plan_approval",
@@ -1004,7 +1030,10 @@ async fn merge_queue_health() {
     };
     let q = "section[aria-labelledby=metrics-queue]";
     assert_eq!(value(&format!("{q} [data-count=runs] .value")), "3");
-    assert_eq!(value(&format!("{q} [data-count=failure-rate] .value")), "33%");
+    assert_eq!(
+        value(&format!("{q} [data-count=failure-rate] .value")),
+        "33%"
+    );
     let reasons: Vec<String> = html
         .select(&sel(&format!("{q} table.queue-reasons tbody tr")))
         .map(|r| {
@@ -1063,13 +1092,20 @@ async fn coloured_series_have_words() {
             assert!(label.contains(name), "{id}: aria-label names {name}");
             let color = s["color"].as_str().unwrap();
             let swatch = format!("li .swatch[data-color=\"{color}\"]");
-            assert!(legend.select(&sel(&swatch)).next().is_some(), "{id}: {color}");
+            assert!(
+                legend.select(&sel(&swatch)).next().is_some(),
+                "{id}: {color}"
+            );
         }
     }
     assert!(multi >= 6, "{multi} multi-series charts");
     let css = include_str!("../../static/app.css");
     for n in 1..=6 {
         let token = format!("--chart-{n}:");
-        assert_eq!(css.matches(&token).count(), 3, "{token} in light and both dark blocks");
+        assert_eq!(
+            css.matches(&token).count(),
+            3,
+            "{token} in light and both dark blocks"
+        );
     }
 }

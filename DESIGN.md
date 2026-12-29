@@ -76,6 +76,18 @@ colors:
   heat-2-dark: "#5f7ea3"
   heat-3-dark: "#9aaec6"
   heat-4-dark: "#f3f5f8"
+  chart-1: "#00739c"
+  chart-2: "#66730a"
+  chart-3: "#8c3aa0"
+  chart-4: "#b5345f"
+  chart-5: "#157a5a"
+  chart-6: "#4b47c4"
+  chart-1-dark: "#4fc3f0"
+  chart-2-dark: "#b8c64a"
+  chart-3-dark: "#d08ae6"
+  chart-4-dark: "#f07aa0"
+  chart-5-dark: "#4fd0a0"
+  chart-6-dark: "#a09ef5"
 typography:
   page-title:
     fontFamily: "Manrope, system-ui, -apple-system, Segoe UI, Roboto, sans-serif"
@@ -244,6 +256,7 @@ The HivePipe palette: a cool Mist field with Navy ink, Signal Orange kept to the
 - **Bar** (#10243b Navy / #071320): the top bar stays navy in both themes, with its own text, field and rule tokens.
 - **Focus** (#1f5fd1 / #7aa7ff): focus rings only. It stays blue: Signal Orange fails 3:1 on Mist.
 - **Heat** (`heat-0` to `heat-4`): a five-step navy ramp from Band to Navy (light #e6eaf0 → #10243b, dark #24405f → #f3f5f8) for the Usage heatmap's levels. It measures amount, like the ink share bars; it never means state or project.
+- **Chart series** (`chart-1` to `chart-6`): six hues for the series of a Metrics chart, apart from the project lines and the signal hues: cyan #00739c, olive #66730a, plum #8c3aa0, rose #b5345f, sea green #157a5a and indigo #4b47c4, each lightened in dark mode (#4fc3f0, #b8c64a, #d08ae6, #f07aa0, #4fd0a0, #a09ef5). Against the card they measure 5.3, 5.2, 6.5, 5.8, 5.3 and 7.0 to 1 in light, and 7.0, 7.6, 5.7, 5.4, 7.3 and 5.9 to 1 in dark. See The Series Keep Their Words Rule.
 
 `tests/ui/contrast.rs` reads these tokens from `static/app.css` and holds them to WCAG AA in the light, system dark and owner dark themes: 4.5:1 for text, muted, accent text and the text-safe twins on the ground, card and band; 3:1 for Rule Strong on the card, the focus ring on the ground and the orange tab underline on the bar. It also checks that the two dark blocks carry the same tokens.
 
@@ -253,6 +266,8 @@ The HivePipe palette: a cool Mist field with Navy ink, Signal Orange kept to the
 **The Orange Is Brand Rule.** Signal Orange (`--brand-orange`) belongs to the logo and to the active tab's underline on the navy top bar, nowhere else. It never reports state, never fills a button or chip, and is never text: text in the brand's hue uses `--brand-accent-text`, and only where the design already has an accent (links). `tests/ui/contrast.rs` fails any other use of `var(--brand-orange)`.
 
 **The Line Is Identity Rule.** Project line colours mark which project something belongs to, as a short swatch or a track rule. They never mean state, and are never used as fills for cards.
+
+**The Series Keep Their Words Rule.** A chart with more than one series colours them from the chart palette (`chart-1` to `chart-6`), plus Occupied Red for blocked or failed and Clear Green for merged (states, so The Signal Is State Rule holds) and Muted for "other". A category keeps one colour on every chart: agents working or claimed is `chart-1`, in review `chart-2`, plan approval `chart-3`, blocked on you `chart-4`, delivering `chart-5`, ready to merge `chart-6`; p50 is `chart-1` and p90 `chart-6`. Every coloured series carries words: a legend names each series beside its swatch, lines are labelled at their ends, the chart's `aria-label` says every value, and a folded "Weekly numbers" table repeats them for reading without the script. Each series colour is at least 3:1 on the card and the ground in every theme, and never a project line colour (`tests/ui/contrast.rs`).
 
 **The Never Glyph Or Colour Alone Rule.** Every state glyph or hue is paired with a visible text label next to it (status word, "live"/"stale", "N blocked", "Held by", "lease 12m"). A glyph or colour by itself is a defect; a screen-reader-only label does not count for sighted reading.
 

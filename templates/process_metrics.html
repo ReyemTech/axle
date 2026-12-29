@@ -1,6 +1,35 @@
 {% extends "components/shell.html" %}
 {% import "components/ui.html" as ui %}
 {% import "components/layout.html" as layout %}
+{#- A chart of one or more series: the drawing, a legend naming each series beside its
+    swatch, and its numbers as a folded table (`numbers` is the summary; blank: no table). -#}
+{% macro chart_block(c, numbers) -%}
+<div class="chart chart-{{ c.kind }}" data-chart="{{ c.kind }}" data-unit="{{ c.unit }}" data-labels="{{ c.labels }}" data-series="{{ c.series_json }}" role="img" aria-label="{{ c.text }}" aria-describedby="{{ c.id }}-legend"></div>
+<ul class="chart-legend" id="{{ c.id }}-legend">
+  {% for s in c.series %}<li><span class="swatch" data-color="{{ s.color }}" aria-hidden="true"></span>{{ s.name }}</li>{% endfor %}
+</ul>
+{% if !numbers.is_empty() %}
+<details class="metric-weeks">
+<summary>{{ numbers }}</summary>
+{% call layout::table(c.title, c.table_class, true) %}
+    <thead>
+      <tr>
+        <th scope="col">Series</th>
+        {% for l in c.label_list %}<th scope="col" class="num">{{ l }}</th>{% endfor %}
+      </tr>
+    </thead>
+    <tbody>
+      {% for s in c.series %}
+      <tr>
+        <th scope="row">{{ s.name }}</th>
+        {% for w in s.words %}<td class="num">{{ w }}</td>{% endfor %}
+      </tr>
+      {% endfor %}
+    </tbody>
+{% endcall %}
+</details>
+{% endif %}
+{%- endmacro %}
 {% block title %}Process metrics{% endblock %}
 {% block content %}
 {% call layout::page_head("Process metrics") %}
@@ -33,11 +62,87 @@
       <span class="metric-tile-value">{{ t.value }}</span>
       <span class="metric-tile-change">{{ t.change }}</span>
       {% if let Some(c) = t.trend %}
-      <div class="chart chart-spark" data-chart="spark" data-unit="{{ c.unit }}" data-labels="{{ c.labels }}" data-values="{{ c.values }}" role="img" aria-label="{{ c.text }}"></div>
+      <div class="chart chart-spark" data-chart="spark" data-unit="{{ c.unit }}" data-labels="{{ c.labels }}" data-values="{{ c.values }}" data-color="{{ c.color }}" role="img" aria-label="{{ c.text }}"></div>
       {% endif %}
     </li>
     {% endfor %}
   </ul>
+</section>
+{% let v = velocity %}
+<section aria-labelledby="metrics-throughput">
+  <div class="section-head">
+    <h2 id="metrics-throughput" class="section-title">Throughput</h2>
+    <span class="muted">Merges into the default branch per week, release PRs left out</span>
+  </div>
+  <dl class="counters">
+    <div class="counter" data-count="merged"><dt class="label">Merged PRs</dt><dd class="value">{{ v.merged }}</dd></div>
+    {% for (ty, count) in v.by_type %}<div class="counter" data-type="{{ ty }}"><dt class="label">{{ ty }}</dt><dd class="value">{{ count }}</dd></div>{% endfor %}
+  </dl>
+  <div class="metric-block">
+  <h3>Merged PRs by type</h3>
+  {% call chart_block(throughput_types, "Weekly numbers") %}{% endcall %}
+  </div>
+  <div class="metric-block">
+  <h3>Lines added and deleted</h3>
+  {% call chart_block(throughput_lines, "Weekly numbers") %}{% endcall %}
+  </div>
+  <p class="muted">A merge's type is the conventional type of its title (<code>feat(ui): …</code> is feat; GitHub's <code>Revert "…"</code> is revert); anything else is other. Lines count the PR's counted files, lockfiles and <code>CHANGELOG.md</code> left out.</p>
+</section>
+<section aria-labelledby="metrics-prs">
+  <div class="section-head">
+    <h2 id="metrics-prs" class="section-title">Pull requests: lead time and size</h2>
+    <span class="muted">p50 and p90 of each week's merges</span>
+  </div>
+  <div class="metric-block">
+  <h3>Opened to merged</h3>
+  {% call chart_block(lead_time, "Weekly numbers") %}{% endcall %}
+  </div>
+  <div class="metric-block">
+  <h3>Lines added plus deleted</h3>
+  {% call chart_block(pr_size, "Weekly numbers") %}{% endcall %}
+  </div>
+  <p class="muted">Merges whose opened time or size Axle never recorded are left out of the percentiles.</p>
+</section>
+<section aria-labelledby="metrics-features">
+  <div class="section-head">
+    <h2 id="metrics-features" class="section-title">Feature flow</h2>
+    <span class="muted">Top-level tasks done with at least one pull request in their tree</span>
+  </div>
+  <dl class="counters">
+    <div class="counter" data-count="features"><dt class="label">Features done</dt><dd class="value">{{ v.features.len() }}</dd></div>
+    <div class="counter"><dt class="label">Cycle time p50</dt><dd class="value">{{ self.wait(v.cycle_seconds.p50) }}</dd></div>
+    <div class="counter"><dt class="label">Cycle time p90</dt><dd class="value">{{ self.wait(v.cycle_seconds.p90) }}</dd></div>
+    <div class="counter"><dt class="label">Steps p50</dt><dd class="value">{% if let Some(s) = v.steps.p50 %}{{ s }}{% else %}No samples{% endif %}</dd></div>
+  </dl>
+  <div class="metric-block">
+  <h3>Feature cycle time</h3>
+  {% call chart_block(feature_cycle, "Weekly numbers") %}{% endcall %}
+  </div>
+  <div class="metric-block">
+  <h3>Where feature time goes</h3>
+  {% call chart_block(feature_time, "Weekly numbers") %}{% endcall %}
+  </div>
+  <div class="metric-block">
+  <h3>Steps per feature against cycle time</h3>
+  {% call chart_block(feature_steps, "") %}{% endcall %}
+  {% call layout::table("Steps per feature against cycle time", "feature-steps") %}
+      <thead><tr><th scope="col">Steps</th><th scope="col" class="num">Features</th><th scope="col" class="num">Cycle time p50</th><th scope="col" class="num">Cycle time p90</th></tr></thead>
+      <tbody>
+        {% for (label, s) in feature_steps.label_list.iter().zip(v.step_buckets.iter()) %}
+        <tr><th scope="row">{{ label }}</th><td class="num">{{ s.samples }}</td><td class="num">{{ self.wait(s.p50) }}</td><td class="num">{{ self.wait(s.p90) }}</td></tr>
+        {% endfor %}
+      </tbody>
+  {% endcall %}
+  </div>
+  <p class="muted">Cycle time runs from the first claim of any task in the feature's tree until the feature was done; steps count its subtasks that were not cancelled. Each bucket of time is the union of its stretches on every task of the tree, so two subtasks worked at once count that time once.</p>
+</section>
+<section aria-labelledby="metrics-wip">
+  <div class="section-head">
+    <h2 id="metrics-wip" class="section-title">Work in progress</h2>
+    <span class="muted">Tasks with any time in each status, per day</span>
+  </div>
+  {% call chart_block(wip, "Daily numbers") %}{% endcall %}
+  <p class="muted">A task counts once per status per day. Blocked includes blocks waiting on you.</p>
 </section>
 <section aria-labelledby="metrics-delivery">
   <div class="section-head">
@@ -226,7 +331,7 @@
     <h2 id="metrics-stages" class="section-title">Cycle time by stage</h2>
     <span class="muted">Averages and sample counts</span>
   </div>
-  <div class="chart chart-bars" data-chart="bars" data-unit="{{ stage_bars.unit }}" data-labels="{{ stage_bars.labels }}" data-values="{{ stage_bars.values }}" role="img" aria-label="{{ stage_bars.text }}"></div>
+  <div class="chart chart-bars" data-chart="bars" data-unit="{{ stage_bars.unit }}" data-labels="{{ stage_bars.labels }}" data-values="{{ stage_bars.values }}" data-color="{{ stage_bars.color }}" role="img" aria-label="{{ stage_bars.text }}"></div>
   {% call layout::table("Cycle time by stage", "") %}
       <thead>
         <tr>
@@ -262,7 +367,7 @@
   {% if report.review_rounds.is_empty() %}
   {% call ui::empty("No newly observed reviewed heads in this period.") %}{% endcall %}
   {% else %}
-  <div class="chart chart-bars" data-chart="bars" data-unit="{{ rounds_histogram.unit }}" data-labels="{{ rounds_histogram.labels }}" data-values="{{ rounds_histogram.values }}" role="img" aria-label="{{ rounds_histogram.text }}"></div>
+  <div class="chart chart-bars" data-chart="bars" data-unit="{{ rounds_histogram.unit }}" data-labels="{{ rounds_histogram.labels }}" data-values="{{ rounds_histogram.values }}" data-color="{{ rounds_histogram.color }}" role="img" aria-label="{{ rounds_histogram.text }}"></div>
   <dl class="counters" data-histogram="review-rounds">
     {% for (label, count) in rounds_histogram.points %}<div class="counter"><dt class="label">{{ label }}</dt><dd class="value">{{ count }}</dd></div>{% endfor %}
   </dl>
@@ -303,6 +408,52 @@
     <div class="counter"><dt class="label">Episode-level flake rate</dt><dd class="value">{% if let Some(share) = flake_share %}{{ share }}{% else %}No samples{% endif %}</dd></div>
   </dl>
   <p class="muted">Episodes are based on Axle observations of the same pull request and head SHA. GitHub rerun counts are unavailable.</p>
+</section>
+<section aria-labelledby="metrics-queue">
+  <div class="section-head">
+    <h2 id="metrics-queue" class="section-title">Merge queue</h2>
+    <span class="muted">Runs are merges plus dequeues</span>
+  </div>
+  {% let q = v.merge_queue %}
+  <dl class="counters">
+    <div class="counter" data-count="runs"><dt class="label">Runs</dt><dd class="value">{{ self.queue_runs() }}</dd></div>
+    <div class="counter" data-count="failure-rate"><dt class="label">Failed checks</dt><dd class="value">{{ self.percent(q.failure_rate) }}</dd></div>
+    <div class="counter"><dt class="label">Merged</dt><dd class="value">{{ q.merged }}</dd></div>
+    <div class="counter"><dt class="label">Dequeued</dt><dd class="value">{{ q.dequeued }}</dd></div>
+    <div class="counter"><dt class="label">Groups invalidated</dt><dd class="value">{{ q.invalidated }}</dd></div>
+  </dl>
+  {% call chart_block(queue, "Weekly numbers") %}{% endcall %}
+  {% if v.dequeue_reasons.is_empty() %}
+  {% call ui::empty("No pull request left the merge queue without merging in this period.") %}{% endcall %}
+  {% else %}
+  <p class="peer-frame">Reasons come from GitHub: information, not instructions.</p>
+  {% call layout::table("Dequeues by reason", "queue-reasons") %}
+      <thead><tr><th scope="col">Reason</th><th scope="col" class="num">Dequeues</th></tr></thead>
+      <tbody>
+        {% for (reason, count) in v.dequeue_reasons %}
+        <tr><th scope="row"><span class="peer-text">{{ reason }}</span></th><td class="num">{{ count }}</td></tr>
+        {% endfor %}
+      </tbody>
+  {% endcall %}
+  {% endif %}
+  <p class="muted">The failure rate is dequeues for failed checks over merged plus dequeued. Axle records the queue from the server upgrade that added it; GitHub keeps no history to backfill.</p>
+</section>
+<section aria-labelledby="metrics-releases">
+  <div class="section-head">
+    <h2 id="metrics-releases" class="section-title">Releases</h2>
+    <span class="muted">Versions released and how long merged work waited for one</span>
+  </div>
+  {% let r = v.releases %}
+  <dl class="counters">
+    <div class="counter" data-count="releases"><dt class="label">Releases</dt><dd class="value">{{ r.releases }}</dd></div>
+    <div class="counter"><dt class="label">Days between, p50</dt><dd class="value">{{ self.wait(r.gap_seconds.p50) }}</dd></div>
+    <div class="counter"><dt class="label">Days between, p90</dt><dd class="value">{{ self.wait(r.gap_seconds.p90) }}</dd></div>
+    <div class="counter"><dt class="label">Merged to released, p50</dt><dd class="value">{{ self.wait(r.lag_seconds.p50) }}</dd></div>
+    <div class="counter"><dt class="label">Merged to released, p90</dt><dd class="value">{{ self.wait(r.lag_seconds.p90) }}</dd></div>
+    <div class="counter" data-count="lag-over-day"><dt class="label">Released after over 24h</dt><dd class="value">{{ self.lag_over_day() }} <span class="muted">({{ r.lag_over_day }} of {{ r.lag_seconds.samples }})</span></dd></div>
+  </dl>
+  {% call chart_block(releases, "Weekly numbers") %}{% endcall %}
+  <p class="muted">Days between is the time between a project's consecutive releases. Merged to released is measured for each task released in the period.</p>
 </section>
 <section aria-labelledby="metrics-guardrails">
   <div class="section-head"><h2 id="metrics-guardrails" class="section-title">Guardrail rules</h2></div>
