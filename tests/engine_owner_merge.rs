@@ -574,3 +574,31 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(merges_a_paused_pr_the_owner_asks_for, |store: Arc<
+    dyn Store,
+>| async move {
+    let (f, prs) = fx(store, 1).await;
+    let task = f.state.store.get_task(f.tasks[0]).await.unwrap().unwrap();
+    let pr = f.state.store.task_prs(&[task.id]).await.unwrap().remove(0);
+    let key = axle::store::PrKey {
+        forge: "github".into(),
+        host: f.host(),
+        repo_path: "acme/web".into(),
+        number: 1,
+    };
+    // Auto-merge paused on the PR: the owner's press still merges it.
+    f.state
+        .delivery
+        .set_auto_merge_paused(None, &task, &pr, &key, true)
+        .await
+        .unwrap();
+    f.press(0, "00000000-0000-4000-8000-0000000000e1").await;
+    f.mergeable(1, &prs[0].3, "main");
+    f.pass().await;
+    assert_eq!(
+        f.merges(),
+        [(1, prs[0].3.clone())],
+        "sent despite the pause"
+    );
+});

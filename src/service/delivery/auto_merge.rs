@@ -1668,6 +1668,11 @@ impl DeliveryService {
         req: &AutoMergeRequest<'_>,
     ) -> Result<Option<i64>, DeliveryError> {
         use crate::delivery::engine::decide::auto_merge::{PAUSE_MARK_RULE, pause_marked};
+        // The owner's merge request passes a pause, as its gate does: not deferred before
+        // the send, nor taken back out of the queue after it.
+        if req.owner {
+            return Ok(None);
+        }
         let keys: Vec<PrKey> = req
             .heads
             .iter()
