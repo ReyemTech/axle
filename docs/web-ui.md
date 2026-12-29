@@ -467,7 +467,10 @@ backlog"), the docs it names, "Parked by Axle: keeps being released" when
 [Axle parked it](configuration.md#fruitless-releases), and who created it when. An epic (a task with subtasks) reads
 "Epic · 2 of 6 started" and expands to its subtasks, the parked ones first with their own
 buttons, the others with their status word. The first 200 items show; **Show all** lists the
-rest. The page updates live as tasks change, except while you drag a row.
+rest. The page updates live as tasks change, except while you drag a row. **Filter this
+page** narrows the rows shown (an epic's row matches on its subtasks too), hides a project
+with no match and says when nothing matches; it searches only the rows on the page, so use
+**Show all** first to search past the first 200. The [Queue](#queue) filters the same way.
 
 Each row's buttons:
 

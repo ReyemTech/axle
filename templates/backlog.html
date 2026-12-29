@@ -6,6 +6,7 @@
 {% block content %}
 {% let csrf = shell.csrf %}
 {% call layout::page_head("Backlog") %}<p class="lede">Work parked until you press Start: no agent claims it, is woken for it or is offered it. Plan this asks an agent for a plan only; the approved plan stays with the task, which comes back here.</p>{% endcall %}
+<p class="filter-empty" data-filter-empty="search" hidden>No task matches "<span data-filter-query></span>".</p>
 <div id="queue-status" class="visually-hidden" role="status" aria-live="polite"></div>
 {#- Live like the Queue: a task change re-reads this region (static/queue.js holds it back
     while a drag is in progress). -#}

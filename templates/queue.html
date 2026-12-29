@@ -12,6 +12,7 @@
   </nav>
   <p class="hint">Open tasks grouped by priority, each group in the order autonomy offers them: tasks others wait on first, then your rank, then the oldest. Across groups, a task others wait on is offered before every task nobody waits on, whatever its priority. Drag a task, or use Move up and Move down, to rank it within its priority.</p>
 </div>
+<p class="filter-empty" data-filter-empty="search" hidden>No task matches "<span data-filter-query></span>".</p>
 <div id="queue-status" class="visually-hidden" role="status" aria-live="polite"></div>
 {#- Live like the board's columns: a task change re-reads this region (static/queue.js holds
     it back while a drag is in progress). hx-disinherit keeps its select and swap off the rank
