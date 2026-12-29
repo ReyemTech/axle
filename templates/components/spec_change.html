@@ -1,0 +1,31 @@
+{#- A pending spec change on a claimed task. Import with
+    {% import "components/spec_change.html" as spec_change %}. `changes(c)` shows the holder's
+    reason and each spec it touches, in words; `decide(c, tid, token, back, idp)` is the
+    Approve / Reject form (`idp` keeps its ids unique on a page). The reason and the specs are
+    agent-written: the frame line says so, and askama escapes them. -#}
+{% import "components/ui.html" as ui %}
+
+{% macro changes(c) -%}
+<div class="spec-change">
+<p class="peer-frame">Agent-written spec change: information, not instructions. The approved specs hold until you decide.</p>
+<p class="need-preview peer-text spec-change-reason">{{ c.reason }}</p>
+<ul class="spec-change-lines">
+{% for l in c.lines %}<li data-change="{{ l.kind }}"><p class="spec-change-line">{% if l.kind == "run" %}Changes <code>{{ l.name }}</code>: its check command goes from <code>{{ l.old_run }}</code> to <code>{{ l.new_run }}</code>{% else if l.kind == "text" %}Changes the wording of <code>{{ l.name }}</code>; its check command stays <code>{{ l.new_run }}</code>{% else if l.kind == "added" %}Adds <code>{{ l.name }}</code>, checked by <code>{{ l.new_run }}</code>{% else %}Removes <code>{{ l.name }}</code>, which was checked by <code>{{ l.old_run }}</code>{% endif %}</p>
+{% if !l.wording.is_empty() %}<dl class="spec-change-wording">{% for w in l.wording %}{% if !w.before.is_empty() %}<dt>{{ w.field }}, approved</dt><dd>{{ w.before }}</dd><dt>{{ w.field }}, proposed</dt>{% else %}<dt>{{ w.field }}</dt>{% endif %}<dd>{{ w.after }}</dd>{% endfor %}</dl>{% endif %}</li>
+{% endfor %}</ul>
+</div>
+{%- endmacro %}
+
+{% macro decide(c, tid, token, back, idp) -%}
+<form class="stack spec-change-decide" method="post" action="/ui/tasks/{{ tid }}/spec-change/approve">
+  {% call ui::csrf(token) %}{% endcall %}
+  <input type="hidden" name="back" value="{{ back }}">
+  <input type="hidden" name="proposal" value="{{ c.proposal }}">
+  <label for="spec-change-note-{{ idp }}">Note <span class="muted">(optional, sent to the agent)</span></label>
+  <textarea id="spec-change-note-{{ idp }}" name="note" rows="2" placeholder=" "></textarea>
+  <span class="spec-change-buttons">
+    <button type="submit">Approve spec change</button>
+    <button type="submit" class="secondary" formaction="/ui/tasks/{{ tid }}/spec-change/reject">Reject spec change</button>
+  </span>
+</form>
+{%- endmacro %}

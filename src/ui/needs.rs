@@ -71,6 +71,8 @@ const PREVIEW: usize = 280;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Need {
     ApprovePlan,
+    /// The holder of a claimed task proposed new acceptance specs for its approved plan.
+    ApproveSpecChange,
     BlockedOnYou,
     Review,
     Reply,
@@ -152,6 +154,7 @@ impl Need {
     pub fn class(&self) -> Class {
         match self {
             Need::ApprovePlan
+            | Need::ApproveSpecChange
             | Need::WorkRequest
             | Need::BlockedOnYou
             | Need::NoProgress
@@ -191,6 +194,7 @@ impl Need {
     pub fn key(&self) -> &'static str {
         match self {
             Need::ApprovePlan => "plan",
+            Need::ApproveSpecChange => "spec-change",
             Need::BlockedOnYou => "blocked",
             Need::Review => "review",
             Need::Reply => "reply",
@@ -230,6 +234,7 @@ impl Need {
     pub fn label(&self) -> &'static str {
         match self {
             Need::ApprovePlan => "Approve plan",
+            Need::ApproveSpecChange => "Approve spec change",
             Need::BlockedOnYou => "Blocked on you",
             Need::Review => "Review",
             Need::Reply => "Reply",
@@ -271,6 +276,7 @@ impl Need {
     pub fn count_label(&self, n: usize) -> String {
         let (one, many) = match self {
             Need::ApprovePlan => ("plan", "plans"),
+            Need::ApproveSpecChange => ("spec change", "spec changes"),
             Need::BlockedOnYou => ("blocked on you", "blocked on you"),
             Need::Review => ("review", "reviews"),
             Need::Reply => ("reply", "replies"),
@@ -629,6 +635,87 @@ pub struct NeedCard {
     pub about: Option<TaskId>,
     /// A structured question attached to a human-waiting task.
     pub question: Option<HumanQuestion>,
+    /// For spec change cards: the pending change, spec by spec.
+    pub spec_change: Option<SpecChangeView>,
+}
+
+/// A pending spec change, ready to show: what Approve or Reject applies to, the holder's
+/// reason (agent-written) and each spec it touches.
+pub struct SpecChangeView {
+    /// The `spec_change_proposed` event's id, sent with the decision.
+    pub proposal: String,
+    pub at: OffsetDateTime,
+    pub reason: String,
+    pub lines: Vec<SpecChangeLine>,
+}
+
+/// One spec a change touches. `kind` is `run` (its check command changes), `text` (only its
+/// Given/When/Then), `added` or `removed`; the runs are blank where there is none.
+pub struct SpecChangeLine {
+    pub name: String,
+    pub kind: &'static str,
+    pub old_run: String,
+    pub new_run: String,
+    /// The Given/When/Then the owner approves: each changed field of a changed spec, every
+    /// field of an added one (`before` blank).
+    pub wording: Vec<SpecWording>,
+}
+
+/// One Given/When/Then field of a spec change, before and after (agent-written).
+pub struct SpecWording {
+    pub field: &'static str,
+    pub before: String,
+    pub after: String,
+}
+
+/// The task's pending spec change against its approved specs, from its history (oldest
+/// first); `None` when nothing waits.
+pub fn spec_change_view(events: &[TaskEvent]) -> Option<SpecChangeView> {
+    use crate::service::specs;
+    let pending = specs::pending_change(events)?;
+    let approved = specs::approved(events).map(specs::of).unwrap_or_default();
+    let lines = specs::diff(&approved, &specs::of(pending))
+        .into_iter()
+        .map(|c| {
+            let run =
+                |s: &Option<specs::Spec>| s.as_ref().map(|s| s.run.clone()).unwrap_or_default();
+            let kind = match (&c.old, &c.new) {
+                (Some(o), Some(n)) if o.run != n.run => "run",
+                (Some(_), Some(_)) => "text",
+                (None, _) => "added",
+                (_, None) => "removed",
+            };
+            let wording = match (&c.old, &c.new) {
+                (old, Some(n)) => [
+                    ("Given", old.as_ref().map(|o| &o.given), &n.given),
+                    ("When", old.as_ref().map(|o| &o.when), &n.when),
+                    ("Then", old.as_ref().map(|o| &o.then), &n.then),
+                ]
+                .into_iter()
+                .filter(|(_, before, after)| *before != Some(*after))
+                .map(|(field, before, after)| SpecWording {
+                    field,
+                    before: before.cloned().unwrap_or_default(),
+                    after: after.clone(),
+                })
+                .collect(),
+                (_, None) => Vec::new(),
+            };
+            SpecChangeLine {
+                kind,
+                old_run: run(&c.old),
+                new_run: run(&c.new),
+                name: c.name,
+                wording,
+            }
+        })
+        .collect();
+    Some(SpecChangeView {
+        proposal: pending.id.to_string(),
+        at: pending.at,
+        reason: specs::reason_of(pending),
+        lines,
+    })
 }
 
 pub struct HumanQuestion {
@@ -875,6 +962,7 @@ pub async fn latest_plan(state: &AppState, task: TaskId) -> StoreResult<Option<M
 enum Source {
     Requests,
     Plans,
+    SpecChanges,
     Blocked,
     PlanningStops,
     KeepsReleasing,
@@ -897,9 +985,10 @@ enum Source {
     Replies,
 }
 
-const EVERY_SOURCE: [Source; 22] = [
+const EVERY_SOURCE: [Source; 23] = [
     Source::Requests,
     Source::Plans,
+    Source::SpecChanges,
     Source::Blocked,
     Source::PlanningStops,
     Source::KeepsReleasing,
@@ -963,6 +1052,7 @@ pub(super) async fn card_by_key(state: &AppState, key: &str) -> StoreResult<Opti
     let (from, tasks): (&[Source], Vec<TaskId>) = match kind {
         "request" => (&[Source::Requests], ids(subject)),
         "plan" => (&[Source::Plans], ids(subject)),
+        "spec-change" => (&[Source::SpecChanges], ids(subject)),
         "blocked" => (&[Source::Blocked], ids(subject)),
         "no-progress" => (&[Source::Blocked, Source::PlanningStops], ids(subject)),
         "keeps-releasing" => (&[Source::KeepsReleasing], ids(subject)),
@@ -1038,6 +1128,7 @@ async fn reply_card(state: &AppState, id: &str) -> StoreResult<Option<NeedCard>>
         return Ok(None);
     }
     Ok(Some(NeedCard {
+        spec_change: None,
         question: None,
         need: Need::Reply,
         class: Need::Reply.class(),
@@ -1133,6 +1224,7 @@ fn source_install_needs(
             )
         };
         cards.push(NeedCard {
+            spec_change: None,
             question: None,
             need,
             class: need.class(),
@@ -1215,6 +1307,7 @@ async fn cards_from(
                 agent.as_deref().unwrap_or("an agent")
             );
             cards.push(NeedCard {
+                spec_change: None,
                 question: None,
                 need: Need::WorkRequest,
                 class: Need::WorkRequest.class(),
@@ -1308,6 +1401,7 @@ async fn cards_from(
             let plan_fp =
                 fingerprint(&[&plan.as_ref().map(|p| p.id.to_string()).unwrap_or_default()]);
             cards.push(NeedCard {
+                spec_change: None,
                 question: None,
                 need: Need::ApprovePlan,
                 class: Need::ApprovePlan.class(),
@@ -1358,6 +1452,9 @@ async fn cards_from(
             });
         }
     }
+    if want(Source::SpecChanges) {
+        cards.extend(spec_changes(state, labels, now).await?);
+    }
     if want(Source::Blocked) {
         cards.extend(blocked_on_you(state, labels, now).await?);
     }
@@ -1390,6 +1487,7 @@ async fn cards_from(
                 None => None,
             };
             cards.push(NeedCard {
+                spec_change: None,
                 question: None,
                 need: Need::Review,
                 // A review the human asked for is a Decision; an agent's is a Problem.
@@ -1550,6 +1648,7 @@ async fn cards_from(
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| clip(&m.body).chars().take(80).collect());
             cards.push(NeedCard {
+                spec_change: None,
                 question: None,
                 need: Need::Reply,
                 class: Need::Reply.class(),
@@ -1895,6 +1994,7 @@ async fn repeated_dequeue_needs(
             &latest,
         ]);
         cards.push(NeedCard {
+            spec_change: None,
             question: None,
             need: Need::RepeatedDequeue,
             class: Need::RepeatedDequeue.class(),
@@ -2015,6 +2115,7 @@ async fn fixer_needs(
             continue;
         }
         cards.push(NeedCard {
+            spec_change: None,
             question: None,
             need: Need::PrFixer,
             class: Need::PrFixer.class(),
@@ -2194,6 +2295,7 @@ async fn delivery_needs(
             pr_fp(pr)
         };
         cards.push(NeedCard {
+            spec_change: None,
             question: None,
             need,
             class: need.class(),
@@ -2360,6 +2462,7 @@ async fn conflict_needs(
             peer_line(&base, 60)
         };
         cards.push(NeedCard {
+            spec_change: None,
             question: None,
             need: Need::PrConflict,
             class: Need::PrConflict.class(),
@@ -2578,6 +2681,7 @@ async fn overlap_needs(
         ]);
         let url = mine_pr.map(|p| p.url);
         cards.push(NeedCard {
+            spec_change: None,
             question: None,
             need: Need::PrOverlap,
             class: Need::PrOverlap.class(),
@@ -2653,6 +2757,7 @@ async fn github_app_needs(state: &AppState, now: OffsetDateTime) -> Vec<NeedCard
     };
     let aud = audience(r, state.instance_admin, &bound);
     let card = |title: String, href: String, key: String, sig: String, list| NeedCard {
+        spec_change: None,
         question: None,
         need: Need::GithubApp,
         class: Need::GithubApp.class(),
@@ -2754,6 +2859,7 @@ async fn config_needs(
                 at: OffsetDateTime,
                 id: uuid::Uuid,
                 config: ConfigCard| NeedCard {
+        spec_change: None,
         question: None,
         need,
         class: need.class(),
@@ -2903,6 +3009,7 @@ async fn sink_needs(
         let project = ProjectId::from(a.project_id);
         let id = format!("{}:{}:{}", a.project_id, a.registry_id, a.name);
         cards.push(NeedCard {
+            spec_change: None,
             question: None,
             need: Need::SinkStopped,
             class: Need::SinkStopped.class(),
@@ -3028,6 +3135,7 @@ async fn review_cap_needs(
     for (t, pr, cap, at) in capped {
         let number = pr.number.unwrap_or_default();
         cards.push(NeedCard {
+            spec_change: None,
             question: None,
             need: Need::ReviewCap,
             class: Need::ReviewCap.class(),
@@ -3081,6 +3189,7 @@ async fn review_cap_needs(
         let head = pr.head_sha.clone().unwrap_or_default();
         let short = &head[..head.len().min(7)];
         cards.push(NeedCard {
+            spec_change: None,
             question: None,
             need: Need::ReviewRound,
             class: Need::ReviewRound.class(),
@@ -3199,6 +3308,7 @@ async fn busy_silence_needs(
             None => None,
         };
         cards.push(NeedCard {
+            spec_change: None,
             question: None,
             need: Need::BusySilence, class: Need::BusySilence.class(), aspect: "stale", title: task.title.clone(),
             href: format!("/ui/tasks/{}", task.id), project: Some(labels.project(task.project_id)),
@@ -3272,6 +3382,7 @@ async fn stalled_needs(
             (None, None) => continue,
         };
         cards.push(NeedCard {
+            spec_change: None,
             question: None,
             need: Need::Stalled,
             class: Need::Stalled.class(),
@@ -3420,6 +3531,7 @@ async fn stale_holder_needs(
         };
         let since = h.quiet_since.format(&Rfc3339).unwrap_or_default();
         cards.push(NeedCard {
+            spec_change: None,
             question: None,
             need: Need::StaleHolder,
             class: Need::StaleHolder.class(),
@@ -3537,6 +3649,7 @@ async fn handoff_needs(
             .and_then(|r| Some((r.driver?, r.pane_id.as_deref()?)));
         let since_at = h.reset_at.unwrap_or(h.updated_at);
         cards.push(NeedCard {
+            spec_change: None,
             question: None,
             need: Need::HandoffReady,
             class: Need::HandoffReady.class(),
@@ -3599,6 +3712,7 @@ async fn handoff_needs(
         let (harness, host) = labels.agent_parts(h.agent_id).await?;
         let since_at = h.consumed_at.unwrap_or(h.updated_at);
         cards.push(NeedCard {
+            spec_change: None,
             question: None,
             need: Need::HandoffLoaded,
             class: Need::HandoffLoaded.class(),
@@ -3702,6 +3816,7 @@ async fn blocked_on_you(
             Need::BlockedOnYou
         };
         cards.push(NeedCard {
+            spec_change: None,
             question: block.ask.as_ref().map(|ask| {
                 let stale_at = block.question_since.and_then(|since| {
                     all_settings
@@ -3784,6 +3899,7 @@ async fn waiting_needs(
     let mut cards = Vec::new();
     for w in &snap.waiting {
         cards.push(NeedCard {
+            spec_change: None,
             question: None,
             need: Need::WaitingOnAgents,
             class: Need::WaitingOnAgents.class(),
@@ -3852,6 +3968,7 @@ fn fleet_card(
     about: Option<TaskId>,
 ) -> NeedCard {
     NeedCard {
+        spec_change: None,
         question: None,
         need,
         class: need.class(),
@@ -4127,6 +4244,7 @@ async fn planning_stops(
         });
         let at = n.next_at.unwrap_or(n.updated_at);
         cards.push(NeedCard {
+            spec_change: None,
             question,
             need: Need::NoProgress,
             class: Need::NoProgress.class(),
@@ -4219,6 +4337,7 @@ async fn keeps_releasing(
             .and_then(|n| n.as_str())
             .map_or_else(|| "none".to_string(), clip);
         cards.push(NeedCard {
+            spec_change: None,
             question: None,
             need: Need::KeepsReleasing,
             class: Need::KeepsReleasing.class(),
@@ -4499,6 +4618,95 @@ pub async fn needs_page(
         scope,
         counters_page,
     })
+}
+
+/// "Approve spec change" cards: claimed tasks with an approved plan whose holder proposed new
+/// specs that wait on the human, the oldest first.
+async fn spec_changes(
+    state: &AppState,
+    labels: &mut Labels<'_>,
+    now: OffsetDateTime,
+) -> StoreResult<Vec<NeedCard>> {
+    let claimed: Vec<Task> = labels
+        .tasks_in(TaskStatus::Claimed)
+        .await?
+        .into_iter()
+        .filter(|t| t.plan_state == PlanState::Approved)
+        .collect();
+    if claimed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<TaskId> = claimed.iter().map(|t| t.id).collect();
+    let proposed: std::collections::HashSet<TaskId> = state
+        .store
+        .latest_task_events(&ids, TaskEventKind::SpecChangeProposed)
+        .await?
+        .into_iter()
+        .map(|e| e.task_id)
+        .collect();
+    let mut found = Vec::new();
+    for t in claimed.into_iter().filter(|t| proposed.contains(&t.id)) {
+        // shortcut: one history read per claimed task that ever proposed a spec change; fine
+        // while those are few, add a kind-filtered read if they are not.
+        let events = state.store.task_events(t.id).await?;
+        if let Some(view) = spec_change_view(&events) {
+            found.push((t, view));
+        }
+    }
+    found.sort_by_key(|(_, v)| v.at);
+    let mut cards = Vec::with_capacity(found.len());
+    for (t, view) in found {
+        let agent = match t.owner_agent_id {
+            Some(a) => Some(labels.agent_label(a).await?),
+            None => None,
+        };
+        let at = view.at;
+        let fp = fingerprint(&[&view.proposal]);
+        cards.push(NeedCard {
+            spec_change: Some(view),
+            question: None,
+            need: Need::ApproveSpecChange,
+            class: Need::ApproveSpecChange.class(),
+            aspect: "plan-submitted",
+            title: t.title.clone(),
+            href: format!("/ui/tasks/{}#spec-change", t.id),
+            project: Some(labels.project(t.project_id)),
+            agent,
+            task_title: None,
+            preview: None,
+            plan_html: None,
+            plan_only: false,
+            plan_model: None,
+            plan_specs: Vec::new(),
+            waited: waited(now, at),
+            since: at.format(&Rfc3339).unwrap_or_default(),
+            task_id: Some(t.id.to_string()),
+            plan_id: None,
+            plan_auto: None,
+            message_id: None,
+            importance: "high",
+            options: Vec::new(),
+            reply: None,
+            reply_task: None,
+            request_head: None,
+            request_version: None,
+            pr_url: None,
+            autonomy_project: None,
+            stall: None,
+            handoff_id: None,
+            app_checklist: None,
+            config: None,
+            key: format!("spec-change:{}", t.id),
+            fingerprint: fp,
+            about: Some(t.id),
+            also_unblocks: Vec::new(),
+            stall_line: None,
+            lost_work: None,
+            subject: Some(t.id),
+            priority: Some(t.priority),
+        });
+    }
+    Ok(cards)
 }
 
 #[cfg(test)]

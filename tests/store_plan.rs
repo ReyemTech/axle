@@ -419,27 +419,247 @@ store_matrix!(proposing_a_plan_submits_it_to_the_human, |store: Arc<
         .collect();
     assert_eq!(plans.len(), 2);
     assert_eq!(plans.last().unwrap().id, second.id);
+});
 
-    // A claimed task is not planning.
-    let plain = env
+fn spec(name: &str, run: &str) -> axle::service::specs::Spec {
+    axle::service::specs::Spec {
+        name: name.into(),
+        given: "a task".into(),
+        when: "it runs".into(),
+        then: "it passes".into(),
+        run: run.into(),
+    }
+}
+
+impl Env {
+    /// A gated task claimed by `lead`, its plan (with one spec `a`) approved.
+    async fn approved_with_specs(&self, lead: &Resolved) -> Task {
+        let gated = self.gated(project_of(lead)).await;
+        self.claimed(lead, &gated).await;
+        let (_, plan) = self
+            .svc
+            .propose_plan_on(
+                lead,
+                gated.id,
+                "the plan".into(),
+                None,
+                None,
+                vec![spec("a", "cargo test a")],
+            )
+            .await
+            .unwrap();
+        self.svc.approve_plan(gated.id, plan.id).await.unwrap()
+    }
+
+    /// `by` proposes `specs` for `task` through `task_propose_plan`'s service call.
+    async fn propose_specs(
+        &self,
+        by: &Resolved,
+        task: &Task,
+        specs: Vec<axle::service::specs::Spec>,
+    ) -> Result<axle::service::tasks::Proposal, TaskError> {
+        self.svc
+            .propose_plan_auto(
+                by,
+                task.id,
+                "the run was wrong".into(),
+                None,
+                None,
+                specs,
+                None,
+            )
+            .await
+    }
+
+    async fn approved_names(&self, task: &Task) -> Vec<String> {
+        let events = self.store.task_events(task.id).await.unwrap();
+        axle::service::specs::approved(&events)
+            .map(axle::service::specs::of)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.run)
+            .collect()
+    }
+}
+
+fn proposal_of(p: axle::service::tasks::Proposal) -> (Task, axle::domain::TaskEvent) {
+    match p {
+        axle::service::tasks::Proposal::SpecChange { task, proposal } => (task, proposal),
+        other => panic!("expected a spec change, got {other:?}"),
+    }
+}
+
+store_matrix!(
+    a_claimed_task_without_a_plan_can_submit_one,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let lead = env.session("mac").await;
+        let plain = env
+            .svc
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: project_of(&lead),
+                    title: "plain".into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        env.claimed(&lead, &plain).await;
+        let (t, plan) = env
+            .svc
+            .propose_plan_on(
+                &lead,
+                plain.id,
+                "a plan after all".into(),
+                None,
+                None,
+                vec![spec("a", "cargo test a")],
+            )
+            .await
+            .unwrap();
+        assert_eq!(t.status, TaskStatus::Planning);
+        assert_eq!(t.plan_state, PlanState::Submitted);
+        assert_eq!(t.lease_expires_at, None, "a submitted plan has no lease");
+        let t = env.svc.approve_plan(plain.id, plan.id).await.unwrap();
+        assert_eq!(t.status, TaskStatus::Claimed);
+        assert_eq!(t.plan_state, PlanState::Approved);
+        assert_eq!(env.approved_names(&t).await, ["cargo test a"]);
+        // With its plan approved, a plain re-plan is refused: specs change through a proposal.
+        assert!(matches!(
+            env.svc
+                .propose_plan(&lead, plain.id, "again".into(), None)
+                .await,
+            Err(TaskError::NotPlanning(TaskStatus::Claimed))
+        ));
+    }
+);
+
+store_matrix!(spec_change_is_proposed_by_the_holder_only, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let lead = env.session("mac").await;
+    let other = env.session("linux").await;
+    let task = env.approved_with_specs(&lead).await;
+    let before = env.task(&task).await;
+
+    assert!(matches!(
+        env.propose_specs(&other, &task, vec![spec("a", "cargo test b")])
+            .await,
+        Err(TaskError::NotOwner)
+    ));
+    // The full new list, different from the approved one.
+    assert!(matches!(
+        env.propose_specs(&lead, &task, vec![spec("a", "cargo test a")])
+            .await,
+        Err(TaskError::InvalidSpecs(_))
+    ));
+    assert!(matches!(
+        env.propose_specs(&lead, &task, Vec::new()).await,
+        Err(TaskError::InvalidSpecs(_))
+    ));
+    assert!(
+        env.kinds(&task)
+            .await
+            .iter()
+            .all(|k| *k != TaskEventKind::SpecChangeProposed)
+    );
+
+    env.clock.advance(Duration::minutes(1));
+    let (t, proposal) = proposal_of(
+        env.propose_specs(&lead, &task, vec![spec("a", "cargo test b")])
+            .await
+            .unwrap(),
+    );
+    // Still claimed by the holder, the lease kept, the approved specs unchanged.
+    assert_eq!(t.status, TaskStatus::Claimed);
+    assert_eq!(t.plan_state, PlanState::Approved);
+    assert_eq!(t.owner_session_id, Some(lead.session.id));
+    assert_eq!(t.lease_expires_at, before.lease_expires_at);
+    assert_eq!(proposal.kind, TaskEventKind::SpecChangeProposed);
+    assert_eq!(env.approved_names(&task).await, ["cargo test a"]);
+    let events = env.store.task_events(task.id).await.unwrap();
+    assert_eq!(
+        axle::service::specs::pending_change(&events).map(|e| e.id),
+        Some(proposal.id)
+    );
+    assert_eq!(
+        axle::service::specs::reason_of(&proposal),
+        "the run was wrong"
+    );
+});
+
+store_matrix!(spec_change_decision_moves_or_keeps_specs, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let lead = env.session("mac").await;
+    let task = env.approved_with_specs(&lead).await;
+
+    let (_, first) = proposal_of(
+        env.propose_specs(&lead, &task, vec![spec("a", "cargo test b")])
+            .await
+            .unwrap(),
+    );
+    let t = env
         .svc
-        .create(
-            Caller::Human,
-            NewTask {
-                project_id: project_of(&lead),
-                title: "plain".into(),
-                ..NewTask::default()
-            },
-        )
+        .decide_spec_change(task.id, first.id, true, Some("good catch"))
         .await
         .unwrap();
-    env.claimed(&lead, &plain).await;
+    assert_eq!(t.status, TaskStatus::Claimed);
+    assert_eq!(env.approved_names(&task).await, ["cargo test b"]);
+    let told = env.inbox_of(&lead).await;
+    let last = told
+        .iter()
+        .find(|m| m.subject.as_deref() == Some("spec change approved"))
+        .unwrap();
+    assert!(last.body.contains("good catch"));
+    // Decided: deciding it again is stale.
     assert!(matches!(
         env.svc
-            .propose_plan(&lead, plain.id, "plan".into(), None)
+            .decide_spec_change(task.id, first.id, false, None)
             .await,
-        Err(TaskError::NotPlanning(TaskStatus::Claimed))
+        Err(TaskError::SpecChangeStale)
     ));
+
+    // A newer proposal replaces a pending one; the replaced one is stale.
+    let (_, second) = proposal_of(
+        env.propose_specs(&lead, &task, vec![spec("a", "cargo test c")])
+            .await
+            .unwrap(),
+    );
+    let (_, third) = proposal_of(
+        env.propose_specs(
+            &lead,
+            &task,
+            vec![spec("a", "cargo test b"), spec("d", "cargo test d")],
+        )
+        .await
+        .unwrap(),
+    );
+    assert!(matches!(
+        env.svc
+            .decide_spec_change(task.id, second.id, true, None)
+            .await,
+        Err(TaskError::SpecChangeStale)
+    ));
+    // Rejected: the last approved change holds.
+    env.svc
+        .decide_spec_change(task.id, third.id, false, None)
+        .await
+        .unwrap();
+    assert_eq!(env.approved_names(&task).await, ["cargo test b"]);
+    assert!(
+        env.inbox_of(&lead)
+            .await
+            .iter()
+            .any(|m| m.subject.as_deref() == Some("spec change rejected"))
+    );
+    let kinds = env.kinds(&task).await;
+    assert!(kinds.contains(&TaskEventKind::SpecChangeApproved));
+    assert!(kinds.contains(&TaskEventKind::SpecChangeRejected));
 });
 
 store_matrix!(a_submitted_plan_lease_does_not_expire, |store: Arc<
@@ -1249,6 +1469,8 @@ mod auto {
                     reason.map(str::to_string),
                 )
                 .await
+                .unwrap()
+                .into_plan()
                 .unwrap()
         }
 

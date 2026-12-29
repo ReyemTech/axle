@@ -5,6 +5,7 @@
 {% import "components/picker.html" as picker %}
 {% import "components/plan_auto.html" as plan_auto %}
 {% import "components/specs.html" as specs %}
+{% import "components/spec_change.html" as spec_change %}
 {% block title %}{{ task.title }}{% endblock %}
 {% block content %}
 <div class="task-page">
@@ -153,6 +154,13 @@
       </form>
     </div>
     {% endif %}{% endif %}{% endif %}
+  </section>
+  {% endif %}
+  {% if let Some(c) = spec_change %}
+  <section id="spec-change" class="panel plan is-waiting" aria-label="Spec change">
+    <h2 class="panel-title">{% call ui::state("plan-submitted", "Spec change awaiting your approval") %}{% endcall %}</h2>
+    {% call spec_change::changes(c) %}{% endcall %}
+    {% if let Some(token) = shell.csrf %}{% call spec_change::decide(c, task.id, token, "", "task") %}{% endcall %}{% endif %}
   </section>
   {% endif %}
   {% if let Some(report) = specs %}

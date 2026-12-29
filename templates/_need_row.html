@@ -21,6 +21,15 @@
           <button type="submit">Approve request</button>
         </form>
       {% endif %}{% endif %}
+      {% else if n.need.key() == "spec-change" %}{% if let Some(tid) = n.task_id %}{% if let Some(c) = n.spec_change %}
+        <form method="post" action="/ui/tasks/{{ tid }}/spec-change/approve">
+          {% call ui::csrf(token) %}{% endcall %}
+          <input type="hidden" name="back" value="{{ back }}">
+          <input type="hidden" name="proposal" value="{{ c.proposal }}">
+          <button type="submit">Approve spec change</button>
+        </form>
+        <a class="button-like" href="{{ n.href }}">Review</a>
+      {% endif %}{% endif %}
       {% else if n.need.key() == "plan" %}{% if let Some(tid) = n.task_id %}{% if let Some(pid) = n.plan_id %}
         {% if let Some(a) = n.plan_auto %}{% call plan_auto::chip(a) %}{% endcall %} {% call plan_auto::stop(a, token, back) %}{% endcall %}{% endif %}
         {% if n.options.is_empty() %}

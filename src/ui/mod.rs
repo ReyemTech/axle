@@ -1022,6 +1022,14 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/tasks/{id}/plan/approve", post(actions::approve_plan))
         .route("/ui/tasks/{id}/plan/stop", post(actions::stop_plan_auto))
         .route(
+            "/ui/tasks/{id}/spec-change/approve",
+            post(actions::approve_spec_change),
+        )
+        .route(
+            "/ui/tasks/{id}/spec-change/reject",
+            post(actions::reject_spec_change),
+        )
+        .route(
             "/ui/tasks/{id}/answer",
             post(actions::answer_human_question),
         )

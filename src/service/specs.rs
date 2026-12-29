@@ -108,18 +108,121 @@ pub fn of_plan(event: Option<&TaskEvent>, plan: MessageId) -> Vec<Spec> {
         .unwrap_or_default()
 }
 
-/// The `plan_submitted` event of the plan the human approved last, from a task's history
-/// (oldest first): the last one before the last `plan_approved`. An approval always names
-/// the newest plan (`approve_plan_with` refuses a stale one), so this is the plan approved.
-/// `None` when no plan was approved. Its specs are `of(event)`.
+/// The event whose specs are the approved ones, from a task's history (oldest first): the
+/// `spec_change_proposed` event the human approved last after the last `plan_approved`, else
+/// the `plan_submitted` event of that plan (the last one before it). An approval always names
+/// the newest plan (`approve_plan_with` refuses a stale one), so this is the plan approved; a
+/// later re-plan's approval starts over from its own specs. `None` when no plan was approved.
+/// Its specs are `of(event)`.
 pub fn approved(events: &[TaskEvent]) -> Option<&TaskEvent> {
     let at = events
         .iter()
         .rposition(|e| e.kind == TaskEventKind::PlanApproved)?;
-    events[..at]
+    let base = events[..at]
         .iter()
         .rev()
-        .find(|e| e.kind == TaskEventKind::PlanSubmitted)
+        .find(|e| e.kind == TaskEventKind::PlanSubmitted)?;
+    let after = &events[at..];
+    let change = after
+        .iter()
+        .rev()
+        .find(|e| e.kind == TaskEventKind::SpecChangeApproved)
+        .and_then(proposal_of)
+        .and_then(|p| {
+            after
+                .iter()
+                .find(|e| e.kind == TaskEventKind::SpecChangeProposed && e.id == p)
+        });
+    Some(change.unwrap_or(base))
+}
+
+/// The `spec_change_proposed` event waiting on the human: the newest one since the last plan
+/// was submitted or approved and the last claim or release, unless a decision names it. A
+/// newer proposal replaces an older one; a new plan or a new holder drops it.
+pub fn pending_change(events: &[TaskEvent]) -> Option<&TaskEvent> {
+    let from = events
+        .iter()
+        .rposition(|e| {
+            matches!(
+                e.kind,
+                TaskEventKind::PlanApproved
+                    | TaskEventKind::PlanSubmitted
+                    | TaskEventKind::Claimed
+                    | TaskEventKind::LeaseExpiredTakeover
+                    | TaskEventKind::Released
+                    | TaskEventKind::ForceReleased
+            )
+        })
+        .map_or(0, |i| i + 1);
+    let after = &events[from..];
+    let i = after
+        .iter()
+        .rposition(|e| e.kind == TaskEventKind::SpecChangeProposed)?;
+    let proposal = &after[i];
+    let decided = after[i..].iter().any(|e| {
+        matches!(
+            e.kind,
+            TaskEventKind::SpecChangeApproved | TaskEventKind::SpecChangeRejected
+        ) && proposal_of(e) == Some(proposal.id)
+    });
+    (!decided).then_some(proposal)
+}
+
+/// The proposal a `spec_change_approved` or `spec_change_rejected` event decided.
+pub fn proposal_of(event: &TaskEvent) -> Option<uuid::Uuid> {
+    event
+        .payload
+        .as_ref()?
+        .get("proposal")?
+        .as_str()?
+        .parse()
+        .ok()
+}
+
+/// The reason a `spec_change_proposed` event gave (agent-written).
+pub fn reason_of(event: &TaskEvent) -> String {
+    event
+        .payload
+        .as_ref()
+        .and_then(|p| p.get("reason"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// One spec that a change touches: both sides when it changed, only `new` when added, only
+/// `old` when removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    pub name: String,
+    pub old: Option<Spec>,
+    pub new: Option<Spec>,
+}
+
+/// What `new` changes against `old`, matched by name: changed and added specs in `new`'s
+/// order, then removed ones in `old`'s. Unchanged specs are left out.
+pub fn diff(old: &[Spec], new: &[Spec]) -> Vec<Change> {
+    let mut out: Vec<Change> = new
+        .iter()
+        .filter_map(|n| match old.iter().find(|o| o.name == n.name) {
+            Some(o) if o == n => None,
+            o => Some(Change {
+                name: n.name.clone(),
+                old: o.cloned(),
+                new: Some(n.clone()),
+            }),
+        })
+        .collect();
+    out.extend(
+        old.iter()
+            .filter(|o| !new.iter().any(|n| n.name == o.name))
+            .map(|o| Change {
+                name: o.name.clone(),
+                old: Some(o.clone()),
+                new: None,
+            }),
+    );
+    out
 }
 
 /// The longest reported `run` accepted, in characters.
@@ -492,6 +595,97 @@ mod tests {
         // An event from before specs has none.
         events[1].payload = None;
         assert_eq!(names(approved(&events)), Some(vec![]));
+    }
+
+    #[test]
+    fn approved_specs_follow_an_approved_change() {
+        let task = crate::domain::TaskId::new();
+        let event = |kind, payload: serde_json::Value| TaskEvent {
+            id: uuid::Uuid::now_v7(),
+            task_id: task,
+            at: time::OffsetDateTime::UNIX_EPOCH,
+            actor: crate::domain::Actor::Human,
+            kind,
+            note: None,
+            payload: Some(payload),
+        };
+        let specs = |names: &[&str]| -> serde_json::Value {
+            serde_json::json!(names.iter().map(|n| spec(n)).collect::<Vec<_>>())
+        };
+        let names = |events: &[TaskEvent]| {
+            approved(events).map(|e| of(e).into_iter().map(|s| s.name).collect::<Vec<_>>())
+        };
+        let plan = |names: &[&str]| {
+            event(
+                TaskEventKind::PlanSubmitted,
+                serde_json::json!({"plan": MessageId::new(), "specs": specs(names)}),
+            )
+        };
+        let propose = |names: &[&str]| {
+            event(
+                TaskEventKind::SpecChangeProposed,
+                serde_json::json!({"specs": specs(names), "reason": "the run was wrong"}),
+            )
+        };
+        let decide = |kind, p: &TaskEvent| event(kind, serde_json::json!({"proposal": p.id}));
+        let mut events = vec![
+            plan(&["a"]),
+            event(TaskEventKind::PlanApproved, serde_json::json!({})),
+        ];
+        // Pending: the plan's specs hold.
+        let first = propose(&["a", "b"]);
+        events.push(first.clone());
+        assert_eq!(pending_change(&events).map(|e| e.id), Some(first.id));
+        assert_eq!(names(&events), Some(vec!["a".to_string()]));
+        // Rejected: still the plan's.
+        events.push(decide(TaskEventKind::SpecChangeRejected, &first));
+        assert!(pending_change(&events).is_none());
+        assert_eq!(names(&events), Some(vec!["a".to_string()]));
+        // A newer proposal replaces an older one; the approved one wins.
+        let stale = propose(&["x"]);
+        let second = propose(&["c"]);
+        events.extend([stale, second.clone()]);
+        assert_eq!(pending_change(&events).map(|e| e.id), Some(second.id));
+        events.push(decide(TaskEventKind::SpecChangeApproved, &second));
+        assert!(pending_change(&events).is_none());
+        assert_eq!(names(&events), Some(vec!["c".to_string()]));
+        // A later re-plan resets to that plan's specs once approved.
+        events.push(plan(&["d"]));
+        assert_eq!(names(&events), Some(vec!["c".to_string()]));
+        events.push(event(TaskEventKind::PlanApproved, serde_json::json!({})));
+        assert_eq!(names(&events), Some(vec!["d".to_string()]));
+        // A new plan drops a pending proposal, and so does a new holder.
+        events.push(propose(&["e"]));
+        events.push(plan(&["f"]));
+        assert!(pending_change(&events).is_none());
+        events.push(event(TaskEventKind::PlanApproved, serde_json::json!({})));
+        events.push(propose(&["g"]));
+        assert!(pending_change(&events).is_some());
+        events.push(event(
+            TaskEventKind::LeaseExpiredTakeover,
+            serde_json::json!({}),
+        ));
+        assert!(pending_change(&events).is_none());
+    }
+
+    #[test]
+    fn diff_names_changed_added_and_removed_specs() {
+        let mut changed = spec("b");
+        changed.run = "cargo test other".into();
+        let got = diff(
+            &[spec("a"), spec("b"), spec("c")],
+            &[spec("a"), changed.clone(), spec("d")],
+        );
+        let shape: Vec<_> = got
+            .iter()
+            .map(|c| (c.name.as_str(), c.old.is_some(), c.new.is_some()))
+            .collect();
+        assert_eq!(
+            shape,
+            [("b", true, true), ("d", false, true), ("c", true, false)]
+        );
+        assert_eq!(got[0].new.as_ref().unwrap().run, "cargo test other");
+        assert!(diff(&[spec("a")], &[spec("a")]).is_empty());
     }
 
     #[test]

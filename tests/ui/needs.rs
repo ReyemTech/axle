@@ -4203,3 +4203,205 @@ async fn a_task_that_keeps_being_released_is_parked_with_start_cancel_and_reply(
     let current = app.state.store.get_task(task.id).await.unwrap().unwrap();
     assert_eq!(current.status, axle::domain::TaskStatus::Open);
 }
+
+#[tokio::test]
+async fn a_spec_change_card_approves_in_one_click() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let spec = |name: &str, run: &str| axle::service::specs::Spec {
+        name: name.into(),
+        given: "a bucket".into(),
+        when: "the app reads it".into(),
+        then: "it gets the file".into(),
+        run: run.into(),
+    };
+    let task = app.task(&a, "Bucket reads", None).await;
+    app.claim(&a, task.id).await;
+    let (_, plan) = app
+        .state
+        .tasks
+        .propose_plan_on(
+            &a,
+            task.id,
+            "1. add the bucket".into(),
+            None,
+            None,
+            vec![
+                spec("reads", "cargo test reads"),
+                spec("gone", "cargo test gone"),
+            ],
+        )
+        .await
+        .unwrap();
+    app.state
+        .tasks
+        .approve_plan(task.id, plan.id)
+        .await
+        .unwrap();
+    let proposal = match app
+        .state
+        .tasks
+        .propose_plan_auto(
+            &a,
+            task.id,
+            "the reads test is named <b>wrong</b>".into(),
+            None,
+            None,
+            vec![
+                axle::service::specs::Spec {
+                    then: "it gets the newest file".into(),
+                    ..spec("reads", "cargo test bucket_reads")
+                },
+                spec("writes", "cargo test bucket_writes"),
+            ],
+            None,
+        )
+        .await
+        .unwrap()
+    {
+        axle::service::tasks::Proposal::SpecChange { proposal, .. } => proposal,
+        other => panic!("expected a spec change, got {other:?}"),
+    };
+
+    // The full card: the reason (escaped, framed), and each spec in words.
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    let card = ".need-card[data-need=spec-change]";
+    assert_eq!(
+        select_texts(&page, &format!("{card} .need-what")),
+        ["Approve spec change"]
+    );
+    assert_eq!(
+        select_texts(&page, &format!("{card} .spec-change-reason")),
+        ["the reads test is named <b>wrong</b>"]
+    );
+    assert_eq!(
+        select_texts(&page, &format!("{card} .spec-change-line")),
+        [
+            "Changes reads: its check command goes from cargo test reads to cargo test bucket_reads",
+            "Adds writes, checked by cargo test bucket_writes",
+            "Removes gone, which was checked by cargo test gone",
+        ]
+    );
+    // The wording the owner approves: a changed field before and after, an added spec whole.
+    assert_eq!(
+        select_texts(
+            &page,
+            &format!("{card} [data-change=run] .spec-change-wording > *")
+        ),
+        [
+            "Then, approved",
+            "it gets the file",
+            "Then, proposed",
+            "it gets the newest file"
+        ]
+    );
+    assert_eq!(
+        select_texts(
+            &page,
+            &format!("{card} [data-change=added] .spec-change-wording > *")
+        ),
+        [
+            "Given",
+            "a bucket",
+            "When",
+            "the app reads it",
+            "Then",
+            "it gets the file"
+        ]
+    );
+    assert!(
+        select_texts(
+            &page,
+            &format!("{card} [data-change=removed] .spec-change-wording")
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        select_texts(&page, &format!("{card} .spec-change-decide button")),
+        ["Approve spec change", "Reject spec change"]
+    );
+    // The task page shows the same panel.
+    let task_page = app
+        .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
+        .await;
+    assert_eq!(
+        select_texts(&task_page, "#spec-change .spec-change-line").len(),
+        3
+    );
+    assert_eq!(
+        select_texts(&task_page, "#spec-change .spec-change-wording dd").len(),
+        5
+    );
+    assert_eq!(
+        input_value(&task_page, "#spec-change input[name=proposal]"),
+        proposal.id.to_string()
+    );
+
+    // The board's row approves it in one click, with CSRF, and returns to the strip.
+    let board = with_rows(&app, "/ui/board", &cookie).await;
+    let row = "#needs-you .need-row[data-need=spec-change]";
+    assert_eq!(
+        attrs(
+            &board,
+            &format!("{row} form:not([action=\"/ui/needs/hide\"])"),
+            "action"
+        ),
+        [format!("/ui/tasks/{}/spec-change/approve", task.id)]
+    );
+    assert_eq!(
+        input_value(&board, &format!("{row} input[name=proposal]")),
+        proposal.id.to_string()
+    );
+    let csrf = csrf_of(&board);
+    let done = app
+        .post_form(
+            &format!("/ui/tasks/{}/spec-change/approve", task.id),
+            Some(&cookie),
+            &form(
+                &csrf,
+                &[
+                    ("proposal", &proposal.id.to_string()),
+                    ("back", "/ui/board"),
+                ],
+            ),
+        )
+        .await;
+    assert_eq!(done.location.as_deref(), Some("/ui/board#needs-you"));
+    let events = app.state.store.task_events(task.id).await.unwrap();
+    let runs: Vec<String> = axle::service::specs::approved(&events)
+        .map(axle::service::specs::of)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.run)
+        .collect();
+    assert_eq!(
+        runs,
+        ["cargo test bucket_reads", "cargo test bucket_writes"]
+    );
+    let task_row = app.state.store.get_task(task.id).await.unwrap().unwrap();
+    assert_eq!(task_row.status, TaskStatus::Claimed);
+    // Decided: the card is gone, and a second click is stale and lands on the task page.
+    let board = with_rows(&app, "/ui/board", &cookie).await;
+    assert!(select_texts(&board, row).is_empty());
+    let again = app
+        .post_form(
+            &format!("/ui/tasks/{}/spec-change/approve", task.id),
+            Some(&cookie),
+            &form(&csrf, &[("proposal", &proposal.id.to_string())]),
+        )
+        .await;
+    assert_eq!(
+        again.location.as_deref(),
+        Some(format!("/ui/tasks/{}#spec-change", task.id).as_str())
+    );
+    // Without CSRF it is refused.
+    let refused = app
+        .post_form(
+            &format!("/ui/tasks/{}/spec-change/reject", task.id),
+            Some(&cookie),
+            &format!("proposal={}", proposal.id),
+        )
+        .await;
+    assert_ne!(refused.status, StatusCode::SEE_OTHER);
+}

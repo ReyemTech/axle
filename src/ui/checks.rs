@@ -48,14 +48,16 @@ pub async fn specs_waits(
     }
 
     let ids: Vec<TaskId> = heads.keys().copied().collect();
-    let mut events = store
-        .task_events_of_kind(&ids, TaskEventKind::PlanSubmitted)
-        .await?;
-    events.extend(
-        store
-            .task_events_of_kind(&ids, TaskEventKind::PlanApproved)
-            .await?,
-    );
+    // What `specs::approved` reads: the plans, their approvals and approved spec changes.
+    let mut events = Vec::new();
+    for kind in [
+        TaskEventKind::PlanSubmitted,
+        TaskEventKind::PlanApproved,
+        TaskEventKind::SpecChangeProposed,
+        TaskEventKind::SpecChangeApproved,
+    ] {
+        events.extend(store.task_events_of_kind(&ids, kind).await?);
+    }
     events.sort_by_key(|event| (event.task_id, event.at, event.id));
     let checks = store
         .task_events_of_kind(&ids, TaskEventKind::Checked)

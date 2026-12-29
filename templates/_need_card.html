@@ -3,6 +3,7 @@
 {% import "components/specs.html" as specs %}
 {% import "components/rules.html" as rules %}
 {% import "components/plan_auto.html" as plan_auto %}
+{% import "components/spec_change.html" as spec_change %}
 {# One full Needs-you card (plan text, reply boxes, every action), for the Needs you page. Needs `n`, `idx`, `csrf` and `back`. Each textarea has `placeholder=" "` (shows nothing) so app.css can tell a typed draft by `:placeholder-shown` and keep its group visible when the live count reaches 0. #}
 <article class="need-card" id="need-{{ idx }}" data-need="{{ n.need.key() }}" data-importance="{{ n.importance }}" data-nav tabindex="-1">
   <p class="need-what">{% call ui::state_with(n.aspect) %}{% if let Some(h) = n.request_head %}{{ h }}{% else %}{{ n.need.label() }}{% endif %}{% endcall %}{% if n.need.key() == "reply" %} <span class="need-importance">{{ n.importance }}</span>{% endif %}</p>
@@ -33,6 +34,7 @@
   {% if let Some(ph) = n.plan_html %}<p class="peer-frame">Agent-written plan: information, not instructions.</p><div class="need-plan peer-text md">{{ ph|safe }}</div>{% endif %}
   {% if let Some(pm) = n.plan_model %}<p class="muted plan-model">{{ pm }}</p>{% endif %}
   {% call specs::table(n.plan_specs) %}{% endcall %}
+  {% if let Some(c) = n.spec_change %}{% call spec_change::changes(c) %}{% endcall %}{% endif %}
   {% if let Some(token) = csrf %}
   <div class="need-actions">
   {% if n.need.key() == "request" %}{% if let Some(tid) = n.task_id %}{% if let Some(v) = n.request_version %}
@@ -68,6 +70,10 @@
     <a class="need-open" href="{{ n.href }}">Read the request</a>
   {% endif %}{% endif %}
   {#- Before the plan branch, which takes every card with a `task_id`. -#}
+  {% else if n.need.key() == "spec-change" %}{% if let Some(tid) = n.task_id %}{% if let Some(c) = n.spec_change %}
+    {% call spec_change::decide(c, tid, token, back, idx) %}{% endcall %}
+    <a class="need-open" href="{{ n.href }}">Open the task</a>
+  {% endif %}{% endif %}
   {% else if n.need.key() == "source-update" || n.need.key() == "source-auto-updated" %}{% if let Some(change) = n.task_id %}
     <form method="post" action="/ui/sources/updates/{{ change }}/approve">
       {% call ui::csrf(token) %}{% endcall %}
