@@ -5911,7 +5911,7 @@ mod tests {
         let gated = KEYS.iter().filter(|s| s.gated).count();
         let never = KEYS.iter().filter(|s| !s.from_file).count();
         let plain = KEYS.iter().filter(|s| s.from_file && !s.gated).count();
-        assert_eq!((gated, never, plain), (40, 8, 41));
+        assert_eq!((gated, never, plain), (40, 8, 42));
         assert!(KEYS.iter().all(|s| s.from_file || !s.gated));
         for key in [
             "delivery.auto_merge_paused",
