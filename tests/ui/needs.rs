@@ -4249,7 +4249,10 @@ async fn a_spec_change_card_approves_in_one_click() {
             None,
             None,
             vec![
-                spec("reads", "cargo test bucket_reads"),
+                axle::service::specs::Spec {
+                    then: "it gets the newest file".into(),
+                    ..spec("reads", "cargo test bucket_reads")
+                },
                 spec("writes", "cargo test bucket_writes"),
             ],
             None,
@@ -4273,12 +4276,46 @@ async fn a_spec_change_card_approves_in_one_click() {
         ["the reads test is named <b>wrong</b>"]
     );
     assert_eq!(
-        select_texts(&page, &format!("{card} .spec-change-lines li")),
+        select_texts(&page, &format!("{card} .spec-change-line")),
         [
             "Changes reads: its check command goes from cargo test reads to cargo test bucket_reads",
             "Adds writes, checked by cargo test bucket_writes",
             "Removes gone, which was checked by cargo test gone",
         ]
+    );
+    // The wording the owner approves: a changed field before and after, an added spec whole.
+    assert_eq!(
+        select_texts(
+            &page,
+            &format!("{card} [data-change=run] .spec-change-wording > *")
+        ),
+        [
+            "Then, approved",
+            "it gets the file",
+            "Then, proposed",
+            "it gets the newest file"
+        ]
+    );
+    assert_eq!(
+        select_texts(
+            &page,
+            &format!("{card} [data-change=added] .spec-change-wording > *")
+        ),
+        [
+            "Given",
+            "a bucket",
+            "When",
+            "the app reads it",
+            "Then",
+            "it gets the file"
+        ]
+    );
+    assert!(
+        select_texts(
+            &page,
+            &format!("{card} [data-change=removed] .spec-change-wording")
+        )
+        .is_empty()
     );
     assert_eq!(
         select_texts(&page, &format!("{card} .spec-change-decide button")),
@@ -4289,8 +4326,12 @@ async fn a_spec_change_card_approves_in_one_click() {
         .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
         .await;
     assert_eq!(
-        select_texts(&task_page, "#spec-change .spec-change-lines li").len(),
+        select_texts(&task_page, "#spec-change .spec-change-line").len(),
         3
+    );
+    assert_eq!(
+        select_texts(&task_page, "#spec-change .spec-change-wording dd").len(),
+        5
     );
     assert_eq!(
         input_value(&task_page, "#spec-change input[name=proposal]"),

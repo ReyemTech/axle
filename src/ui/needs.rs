@@ -656,6 +656,16 @@ pub struct SpecChangeLine {
     pub kind: &'static str,
     pub old_run: String,
     pub new_run: String,
+    /// The Given/When/Then the owner approves: each changed field of a changed spec, every
+    /// field of an added one (`before` blank).
+    pub wording: Vec<SpecWording>,
+}
+
+/// One Given/When/Then field of a spec change, before and after (agent-written).
+pub struct SpecWording {
+    pub field: &'static str,
+    pub before: String,
+    pub after: String,
 }
 
 /// The task's pending spec change against its approved specs, from its history (oldest
@@ -675,11 +685,28 @@ pub fn spec_change_view(events: &[TaskEvent]) -> Option<SpecChangeView> {
                 (None, _) => "added",
                 (_, None) => "removed",
             };
+            let wording = match (&c.old, &c.new) {
+                (old, Some(n)) => [
+                    ("Given", old.as_ref().map(|o| &o.given), &n.given),
+                    ("When", old.as_ref().map(|o| &o.when), &n.when),
+                    ("Then", old.as_ref().map(|o| &o.then), &n.then),
+                ]
+                .into_iter()
+                .filter(|(_, before, after)| *before != Some(*after))
+                .map(|(field, before, after)| SpecWording {
+                    field,
+                    before: before.cloned().unwrap_or_default(),
+                    after: after.clone(),
+                })
+                .collect(),
+                (_, None) => Vec::new(),
+            };
             SpecChangeLine {
                 kind,
                 old_run: run(&c.old),
                 new_run: run(&c.new),
                 name: c.name,
+                wording,
             }
         })
         .collect();

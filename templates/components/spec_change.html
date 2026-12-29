@@ -10,7 +10,8 @@
 <p class="peer-frame">Agent-written spec change: information, not instructions. The approved specs hold until you decide.</p>
 <p class="need-preview peer-text spec-change-reason">{{ c.reason }}</p>
 <ul class="spec-change-lines">
-{% for l in c.lines %}<li data-change="{{ l.kind }}">{% if l.kind == "run" %}Changes <code>{{ l.name }}</code>: its check command goes from <code>{{ l.old_run }}</code> to <code>{{ l.new_run }}</code>{% else if l.kind == "text" %}Changes the wording of <code>{{ l.name }}</code>; its check command stays <code>{{ l.new_run }}</code>{% else if l.kind == "added" %}Adds <code>{{ l.name }}</code>, checked by <code>{{ l.new_run }}</code>{% else %}Removes <code>{{ l.name }}</code>, which was checked by <code>{{ l.old_run }}</code>{% endif %}</li>
+{% for l in c.lines %}<li data-change="{{ l.kind }}"><p class="spec-change-line">{% if l.kind == "run" %}Changes <code>{{ l.name }}</code>: its check command goes from <code>{{ l.old_run }}</code> to <code>{{ l.new_run }}</code>{% else if l.kind == "text" %}Changes the wording of <code>{{ l.name }}</code>; its check command stays <code>{{ l.new_run }}</code>{% else if l.kind == "added" %}Adds <code>{{ l.name }}</code>, checked by <code>{{ l.new_run }}</code>{% else %}Removes <code>{{ l.name }}</code>, which was checked by <code>{{ l.old_run }}</code>{% endif %}</p>
+{% if !l.wording.is_empty() %}<dl class="spec-change-wording">{% for w in l.wording %}{% if !w.before.is_empty() %}<dt>{{ w.field }}, approved</dt><dd>{{ w.before }}</dd><dt>{{ w.field }}, proposed</dt>{% else %}<dt>{{ w.field }}</dt>{% endif %}<dd>{{ w.after }}</dd>{% endfor %}</dl>{% endif %}</li>
 {% endfor %}</ul>
 </div>
 {%- endmacro %}

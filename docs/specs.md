@@ -126,7 +126,7 @@ approved one and hold at least one spec.
 
 The owner sees an **Approve spec change** card in Needs you and the same panel on the task
 page: the reason, then each spec the change touches, in words (a changed check command from
-the old to the new one, a changed wording, a spec added, a spec removed). **Approve spec
+the old to the new one, a changed wording, a spec added, a spec removed), with the approved and proposed Given/When/Then of each changed field and the whole Given/When/Then of an added spec. **Approve spec
 change** makes the new list the approved specs; **Reject spec change** keeps the old ones.
 Either can carry a note. The agent gets the decision as a message and is woken. `task_get`
 shows a waiting change as `pending_spec_change`.

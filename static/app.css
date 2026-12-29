@@ -1209,6 +1209,12 @@ p.peer-frame { margin: 0; }
 .spec-results dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 8px; margin: 6px 0 0; }
 .spec-results dt { color: var(--muted); }
 .spec-results dd { margin: 0; overflow-wrap: anywhere; }
+.spec-change-lines { margin: 6px 0 0; padding-left: 18px; }
+.spec-change-lines > li { padding: 4px 0; }
+.spec-change-line { margin: 0; overflow-wrap: anywhere; }
+.spec-change-wording { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 8px; margin: 4px 0 0; font-size: 12.5px; }
+.spec-change-wording dt { color: var(--muted); }
+.spec-change-wording dd { margin: 0; overflow-wrap: anywhere; }
 .importance { display: inline-flex; gap: 5px; align-items: center; font-size: 12px; font-weight: 600; color: var(--warn); }
 [data-importance="urgent"] .importance { color: var(--danger); }
 .receipt { font-size: 12px; color: var(--muted); }

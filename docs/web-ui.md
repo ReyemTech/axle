@@ -940,7 +940,7 @@ The counts arrive with the top bar's live push (see [The top bar](#the-top-bar))
 An **Approve spec change** card means the holder of a claimed task asks to correct its
 approved acceptance specs. It shows the agent's reason and each spec the change touches, in
 words: a changed check command from the old to the new one, a changed wording, a spec added
-or removed. **Approve spec change** or **Reject spec change** decides it, with an optional
+or removed. Under each changed spec are its approved and proposed Given/When/Then where they differ; an added spec shows its whole Given/When/Then. **Approve spec change** or **Reject spec change** decides it, with an optional
 note to the agent. The task page shows the same panel above its specs. The approved specs
 hold until you decide (see [Correcting an approved spec](specs.md#correcting-an-approved-spec)).
 
