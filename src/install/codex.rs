@@ -102,6 +102,7 @@ pub const MULTI_AGENT_KEY: &str = "features.multi_agent_v2";
 const HOOK_TIMEOUT_SECS: i64 = 10;
 
 struct Paths {
+    home: PathBuf,
     config: PathBuf,
     agents: PathBuf,
     axl_config: PathBuf,
@@ -110,6 +111,7 @@ struct Paths {
 impl Paths {
     fn new(home: &Path) -> Self {
         Self {
+            home: home.to_path_buf(),
             config: home.join(".codex").join("config.toml"),
             agents: home.join(".codex").join("AGENTS.md"),
             axl_config: AxlDir::new(home).config_path(),
@@ -280,6 +282,7 @@ fn plan_config(cx: &mut Ctx) -> Result<(), EditError> {
     })?;
     edit_mcp(cx, &file, &mut doc)?;
     edit_multi_agent(cx, &file, &mut doc);
+    edit_writable_roots(cx, &file, &mut doc);
     adopt_hooks(cx, &file, &mut doc)?;
 
     let body = hooks_body(&cx.axl, cx.delegations);
@@ -439,6 +442,99 @@ fn edit_multi_agent(cx: &mut Ctx, file: &Path, doc: &mut DocumentMut) {
         .find(|e| e.harness == Harness::Codex && e.file == file && e.key == MULTI_AGENT_KEY)
         .and_then(|e| e.original.clone());
     cx.push(file, EntryKind::Added, MULTI_AGENT_KEY, original);
+}
+
+/// The manifest key prefix of one `sandbox_workspace_write.writable_roots` entry install
+/// added; the root's path follows the colon.
+pub const WRITABLE_ROOT_KEY: &str = "sandbox_workspace_write.writable_roots:";
+
+/// The directories Codex's workspace-write sandbox must be able to write so cargo works in
+/// Axle's shared build slots: the slot cache root (`scripts/install-cargo-sweeper.sh` points
+/// `~/.cargo/config.toml`'s `target-dir`/`build-dir` into it, and `scripts/axl-cargo` keeps
+/// its `slot-N.lock` files there) and `~/.cargo`. Only the ones that exist: a missing root
+/// would make Codex's Linux sandbox fail to start.
+pub fn sandbox_roots(home: &Path) -> Vec<PathBuf> {
+    let env = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    // Same lookup order as the scripts.
+    let cache = env("AXLE_CARGO_CACHE_ROOT").unwrap_or_else(|| {
+        env("XDG_CACHE_HOME")
+            .unwrap_or_else(|| home.join(".cache"))
+            .join("axle")
+            .join("cargo")
+    });
+    [cache, home.join(".cargo")]
+        .into_iter()
+        .filter(|p| p.is_dir())
+        .collect()
+}
+
+/// Adds `sandbox_roots` to `[sandbox_workspace_write] writable_roots`, keeping the user's
+/// own entries, and records each root it added (one entry per root, so a re-run that adds
+/// another keeps the first records). A table or array in a shape axl cannot extend is left
+/// alone with a note.
+fn edit_writable_roots(cx: &mut Ctx, file: &Path, doc: &mut DocumentMut) {
+    let roots = sandbox_roots(&cx.paths.home);
+    if roots.is_empty() {
+        return;
+    }
+    let skip = |cx: &mut Ctx, what: &str| {
+        cx.plan.notes.push(format!(
+            "{what} in {} is not in a shape axl can extend, so Codex's sandbox may not write \
+             cargo's build dirs; add {} to `[sandbox_workspace_write] writable_roots` yourself",
+            file.display(),
+            roots
+                .iter()
+                .map(|r| format!("\"{}\"", r.display()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    };
+    let created = doc.get("sandbox_workspace_write").is_none();
+    if created {
+        doc.insert("sandbox_workspace_write", Item::Table(Table::new()));
+    }
+    let Some(table) = doc["sandbox_workspace_write"].as_table_like_mut() else {
+        return skip(cx, "`sandbox_workspace_write`");
+    };
+    if table.get("writable_roots").is_none() {
+        table.insert("writable_roots", toml_edit::value(Array::new()));
+    }
+    let Some(array) = table
+        .get_mut("writable_roots")
+        .and_then(Item::as_value_mut)
+        .and_then(toml_edit::Value::as_array_mut)
+    else {
+        return skip(cx, "`sandbox_workspace_write.writable_roots`");
+    };
+    let mut added = Vec::new();
+    for root in &roots {
+        let root = root.to_string_lossy().into_owned();
+        let key = format!("{WRITABLE_ROOT_KEY}{root}");
+        let present = array.iter().any(|v| v.as_str() == Some(root.as_str()));
+        if !present {
+            array.push(root.as_str());
+            added.push(root.clone());
+        } else if !cx.known(file, &key) {
+            // The user's own entry.
+            continue;
+        }
+        cx.push(
+            file,
+            EntryKind::Added,
+            &key,
+            Some(serde_json::json!({ "created_table": created })),
+        );
+    }
+    if !added.is_empty() {
+        cx.plan.notes.push(format!(
+            "Codex's workspace-write sandbox may now write {} (cargo's shared build slots)",
+            added.join(", ")
+        ));
+    }
 }
 
 /// Removes every `axl hook <event>` handler (any path) for the events this install
@@ -673,7 +769,15 @@ pub fn plan_uninstall(home: &Path, manifest: &Manifest) -> Result<Plan, EditErro
     let mut plan = Plan::default();
 
     let config = &paths.config;
-    if (has(config, MCP_KEY) || has(config, "block") || has(config, MULTI_AGENT_KEY))
+    let roots: Vec<&ManifestEntry> = mine
+        .iter()
+        .copied()
+        .filter(|e| e.file == *config && e.key.starts_with(WRITABLE_ROOT_KEY))
+        .collect();
+    if (has(config, MCP_KEY)
+        || has(config, "block")
+        || has(config, MULTI_AGENT_KEY)
+        || !roots.is_empty())
         && let Some(before) = read(config)?
     {
         let manual = |reason: String| EditError::NeedsManual {
@@ -685,7 +789,7 @@ pub fn plan_uninstall(home: &Path, manifest: &Manifest) -> Result<Plan, EditErro
         if has(config, "block") {
             text = remove_block(&text).map_err(|e| manual(e.describe(config)))?;
         }
-        if has(config, MCP_KEY) || has(config, MULTI_AGENT_KEY) {
+        if has(config, MCP_KEY) || has(config, MULTI_AGENT_KEY) || !roots.is_empty() {
             let mut doc: DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| {
                 manual(format!(
                     "it is not valid TOML ({e}); axl will not rewrite it"
@@ -705,6 +809,9 @@ pub fn plan_uninstall(home: &Path, manifest: &Manifest) -> Result<Plan, EditErro
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 remove_multi_agent(&mut doc, created);
+            }
+            if !roots.is_empty() {
+                remove_writable_roots(&mut doc, &roots);
             }
             text = doc.to_string();
         }
@@ -794,6 +901,42 @@ fn remove_multi_agent(doc: &mut DocumentMut, created_table: bool) {
     };
     if empty && created_table {
         doc.remove("features");
+    }
+}
+
+/// Takes the roots install added out of `sandbox_workspace_write.writable_roots` (the
+/// user's stay), the array once empty, and the table too when install created it and
+/// nothing else is left in it.
+fn remove_writable_roots(doc: &mut DocumentMut, entries: &[&ManifestEntry]) {
+    let created = entries.iter().any(|e| {
+        e.original
+            .as_ref()
+            .and_then(|o| o.get("created_table"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    });
+    let ours: Vec<&str> = entries
+        .iter()
+        .map(|e| &e.key[WRITABLE_ROOT_KEY.len()..])
+        .collect();
+    let Some(table) = doc
+        .get_mut("sandbox_workspace_write")
+        .and_then(Item::as_table_like_mut)
+    else {
+        return;
+    };
+    if let Some(array) = table
+        .get_mut("writable_roots")
+        .and_then(Item::as_value_mut)
+        .and_then(toml_edit::Value::as_array_mut)
+    {
+        array.retain(|v| !v.as_str().is_some_and(|s| ours.contains(&s)));
+        if array.is_empty() {
+            table.remove("writable_roots");
+        }
+    }
+    if created && table.is_empty() {
+        doc.remove("sandbox_workspace_write");
     }
 }
 

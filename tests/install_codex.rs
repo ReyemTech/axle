@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use axle::client::AxlDir;
 use axle::install::codex::{
     delegation_hooks, multi_agent_status, plan_install, plan_launcher, plan_uninstall,
+    sandbox_roots,
 };
 use axle::install::{EditError, Manifest, Plan, apply, render_diff};
 use time::macros::datetime;
@@ -497,6 +498,83 @@ fn orphan_marker_needs_a_manual_step() {
             text
         );
     }
+}
+
+// ---------------------------------------------------------------- sandbox writable_roots
+
+/// Makes `~/.cargo` and Axle's cargo cache root in `home`, and returns the roots install adds.
+fn cargo_dirs(home: &Path) -> Vec<String> {
+    std::fs::create_dir_all(home.join(".cargo")).unwrap();
+    std::fs::create_dir_all(home.join(".cache/axle/cargo")).unwrap();
+    let roots: Vec<String> = sandbox_roots(home)
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    assert!(roots.contains(&home.join(".cargo").to_string_lossy().into_owned()));
+    roots
+}
+
+fn writable_roots(home: &Path) -> Vec<String> {
+    parsed(&config(home))["sandbox_workspace_write"]["writable_roots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn writable_roots_added_to_an_empty_config_and_removed_again() {
+    let home = home_for("empty");
+    let roots = cargo_dirs(home.path());
+    let mut m = Manifest::default();
+    let (plan, _) = install(home.path(), &mut m).unwrap();
+    assert_eq!(writable_roots(home.path()), roots);
+    assert!(
+        plan.notes.iter().any(|n| n.contains("sandbox")),
+        "{:?}",
+        plan.notes
+    );
+    // Re-running changes nothing and records nothing new.
+    let first = config(home.path());
+    let count = m.entries.len();
+    install(home.path(), &mut m).unwrap();
+    assert_eq!(config(home.path()), first);
+    assert_eq!(m.entries.len(), count);
+    let plan = plan_uninstall(home.path(), &m).unwrap();
+    apply(&plan, datetime!(2026-11-27 12:10:00 UTC)).unwrap();
+    assert!(!home.path().join(".codex/config.toml").exists());
+}
+
+#[test]
+fn writable_roots_merge_with_the_users_and_uninstall_keeps_them() {
+    let home = home_for("empty");
+    let roots = cargo_dirs(home.path());
+    let mine = home.path().join(".cargo").to_string_lossy().into_owned();
+    std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+    let before = format!(
+        "[sandbox_workspace_write]\nnetwork_access = true\nwritable_roots = [\"/srv/mine\", \"{mine}\"]  # keep\n"
+    );
+    std::fs::write(home.path().join(".codex/config.toml"), &before).unwrap();
+    let mut m = Manifest::default();
+    install(home.path(), &mut m).unwrap();
+    let got = writable_roots(home.path());
+    assert_eq!(&got[..2], ["/srv/mine", mine.as_str()]);
+    for r in &roots {
+        assert_eq!(got.iter().filter(|g| *g == r).count(), 1, "{got:?}");
+    }
+    // `~/.cargo` was the user's, so only the cache root is recorded.
+    let recorded: Vec<_> = m
+        .entries
+        .iter()
+        .filter(|e| e.key.starts_with("sandbox_workspace_write.writable_roots:"))
+        .collect();
+    assert_eq!(recorded.len(), roots.len() - 1);
+    let plan = plan_uninstall(home.path(), &m).unwrap();
+    apply(&plan, datetime!(2026-11-27 12:10:00 UTC)).unwrap();
+    let after = config(home.path());
+    assert_eq!(writable_roots(home.path()), ["/srv/mine", mine.as_str()]);
+    assert!(after.contains("network_access = true"), "{after}");
 }
 
 // ---------------------------------------------------------------- multi-agent v2
