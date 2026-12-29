@@ -40,15 +40,31 @@ impl Parser for Codex {
         let event = head.payload.and_then(|p| p.kind);
         match (head.kind.as_deref(), event.as_deref()) {
             (Some("session_meta"), _) => {
-                let id = payload::<SessionMeta>(line).and_then(|m| m.id);
-                if let Some(id) = id.filter(|id| !id.is_empty()) {
+                let Some(meta) = payload::<SessionMeta>(line) else {
+                    return Line::Other;
+                };
+                let branch = meta.git.as_ref().and_then(|g| g.get("branch"));
+                let branch = branch.and_then(|b| b.as_str());
+                state.branch_task = super::task_hint(branch, None);
+                state.task = super::task_hint(branch, meta.cwd.as_ref().and_then(|c| c.as_str()));
+                if let Some(id) = meta.id.filter(|id| !id.is_empty()) {
                     state.session_meta_id = Some(id);
                 }
                 Line::Other
             }
             (Some("turn_context"), _) => {
-                let model = payload::<TurnContext>(line).and_then(|t| t.model);
-                if let Some(model) = model.filter(|m| !m.is_empty()) {
+                let Some(turn) = payload::<TurnContext>(line) else {
+                    return Line::Other;
+                };
+                // Each turn's folder sets the hint again (none when it names no task); the
+                // branch from `session_meta` still wins. A turn without a `cwd` keeps it.
+                if let Some(cwd) = turn.cwd.as_ref().and_then(|c| c.as_str()) {
+                    state.task = state
+                        .branch_task
+                        .clone()
+                        .or_else(|| super::task_hint(None, Some(cwd)));
+                }
+                if let Some(model) = turn.model.filter(|m| !m.is_empty()) {
                     state.model = Some(model);
                 }
                 Line::Other
@@ -68,7 +84,7 @@ impl Parser for Codex {
                     return Line::UsageShaped;
                 };
                 state.saw_records = true;
-                Line::Record(record(key, at, model, &usage, false))
+                Line::Record(record(key, at, model, &usage, false, state))
             }
             (Some("event_msg"), Some("token_count")) => {
                 let Some(count) = payload::<TokenCount>(line) else {
@@ -109,7 +125,7 @@ impl Parser for Codex {
                 state.codex_total = Some(total);
                 state.ordinal += 1;
                 let key = format!("{meta_id}:{}", state.ordinal);
-                Line::Record(record(key, at, model, &usage, true))
+                Line::Record(record(key, at, model, &usage, true, state))
             }
             _ => Line::Other,
         }
@@ -133,6 +149,7 @@ fn record(
     model: String,
     usage: &Usage,
     fallback: bool,
+    state: &ParserState,
 ) -> ParsedRecord {
     ParsedRecord {
         key,
@@ -141,6 +158,7 @@ fn record(
         counts: usage.counts(),
         speed: None,
         fallback,
+        task: state.task.clone(),
     }
 }
 
@@ -172,12 +190,19 @@ struct Envelope<T> {
 struct SessionMeta {
     #[serde(default)]
     id: Option<String>,
+    // Values, so an odd shape here never loses the id or the model.
+    #[serde(default)]
+    cwd: Option<serde_json::Value>,
+    #[serde(default)]
+    git: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
 struct TurnContext {
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    cwd: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]

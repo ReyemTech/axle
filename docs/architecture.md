@@ -135,7 +135,7 @@ README, the docs and the Helm chart, pinned in
 
 ### Token usage
 
-The hook (`Stop` and `SessionEnd`) reads the harness's own session logs on the agent machine, turns new lines into usage records and sends them to `POST /v1/usage`. The server stores each record once, with its allocations to the tasks the session held at the time. Costs are derived from the price table when a record is stored and are rewritten only by `axl usage reprice`.
+The hook (`Stop` and `SessionEnd`) reads the harness's own session logs on the agent machine, turns new lines into usage records and sends them to `POST /v1/usage`. The server stores each record once, with its allocations: to the task its short-id hint names, else to the tasks the session held at the time (see [Usage per task](concepts.md#usage-per-task)). Costs are derived from the price table when a record is stored and are rewritten only by `axl usage reprice`.
 
 ### Autonomy status snapshot
 

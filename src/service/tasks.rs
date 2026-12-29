@@ -3881,7 +3881,7 @@ impl TaskService {
         let expected_repo = crate::shared::links::repo_of_key(&project_key)
             .map(|repo| repo.to_string())
             .unwrap_or_default();
-        let id_in_branch = Self::check_task_short_id(branch);
+        let id_in_branch = crate::domain::short_id_in(branch);
         let short_task = if let Some(short) = id_in_branch {
             let short = format!("axl-{short}");
             self.store.task_by_short_id(project, &short).await?
@@ -3953,22 +3953,6 @@ impl TaskService {
             recorded.push(task);
         }
         Ok(recorded)
-    }
-
-    /// A task short id may have a descriptive branch suffix, e.g. `fix/axl-1234abcd-check`.
-    fn check_task_short_id(branch: &str) -> Option<&str> {
-        branch.match_indices("axl-").find_map(|(offset, _)| {
-            let before = branch[..offset].chars().next_back();
-            if before.is_some_and(|c| c.is_ascii_alphanumeric()) {
-                return None;
-            }
-            let rest = branch.get(offset + 4..)?;
-            let id = rest.get(..8)?;
-            let boundary = rest.get(8..).and_then(|tail| tail.chars().next());
-            (id.bytes().all(|b| b.is_ascii_hexdigit())
-                && boundary.is_none_or(|c| matches!(c, '-' | '_' | '.' | '/')))
-            .then_some(id)
-        })
     }
 
     /// Changes the title and/or body (`None` keeps each). Allowed for the creating agent and

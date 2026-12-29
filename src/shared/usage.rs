@@ -25,6 +25,9 @@ pub struct NewUsage {
     pub speed: Option<String>,
     pub billing: Billing,
     pub occurred_at: OffsetDateTime,
+    /// The task the record's own short-id hint resolved to: it gets the whole record,
+    /// before the tasks the session held (`Store::insert_usage`).
+    pub task: Option<TaskId>,
 }
 
 /// Records reported by one session in one request (see `Store::insert_usage`).

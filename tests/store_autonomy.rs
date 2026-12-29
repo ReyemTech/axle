@@ -570,6 +570,7 @@ async fn usage(
         speed: None,
         billing,
         occurred_at: at,
+        task: None,
     }];
     store
         .insert_usage(

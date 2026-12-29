@@ -1634,6 +1634,7 @@ A record:
 | `input`, `output`, `cache_write_5m`, `cache_write_1h`, `cache_read`, `reasoning` | Token counts, 0 to 1 000 000 000. `input` is uncached input only; `reasoning` is part of `output` and never priced twice. |
 | `speed` | Optional, `a-z`, at most 16 bytes (for example `fast`). |
 | `billing` | `subscription`, `api` or `unknown`. |
+| `task` | Optional task short id, `axl-xxxxxxxx`, from the line's git branch or working folder. When it names one task of the agent's project, that task gets the whole record instead of the tasks the session held ([Usage per task](concepts.md#usage-per-task)). An unknown or malformed one is ignored, never rejected. |
 
 `accepted` counts new records, `duplicate` records whose key was already stored. A record
 that fails a check is not stored and is listed in `rejected` as `{"key", "reason"}`, in

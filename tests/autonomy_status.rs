@@ -94,6 +94,7 @@ impl Env {
             speed: None,
             billing,
             occurred_at: at,
+            task: None,
         }];
         self.store
             .insert_usage(

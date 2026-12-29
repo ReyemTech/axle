@@ -22,6 +22,7 @@ fn record() -> NewUsage {
         speed: None,
         billing: Billing::Subscription,
         occurred_at: T0,
+        task: None,
     }
 }
 

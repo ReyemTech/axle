@@ -123,6 +123,7 @@ impl Env {
             speed: None,
             billing: Billing::Subscription,
             occurred_at: self.now(),
+            task: None,
         }];
         self.store
             .insert_usage(

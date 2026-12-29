@@ -849,7 +849,7 @@ rule; its Project filter shows the current scope and can be overridden in the UR
   filters still all apply. No choice means all. In the URL each value repeats its key
   (`?agent=…&agent=…`); a single `?agent=…` still works. Without JavaScript they are plain
   multiple selects. **Model** takes a model id and **Task id** a task id (its subtasks are
-  included) or `none` for usage while holding no task. A value that names nothing gives an empty
+  included) or `none` for usage on no task. A value that names nothing gives an empty
   table ("No usage matches."); only a malformed date is an error ("Dates are YYYY-MM-DD.").
 - **Group by**: project (the default), task, agent, harness, host, model or day.
 
@@ -874,7 +874,7 @@ The page shows, top to bottom:
    API-equivalent cost and its share of the total cost (of the total tokens when nothing
    has a price), as a bar beside the percentage. When some records have no price the column
    is "Share of priced cost", and a row with no priced record shows "no price" there. Projects carry their line colour, tasks
-   link to their page; usage while holding no task is "no task". A cost followed by `est.`
+   link to their page; usage on no task is "no task" ([Usage per task](concepts.md#usage-per-task)): the record named no task and the session held none. A cost followed by `est.`
    was partly or wholly on a subscription or unknown billing; "no price" means the model is
    not in the price table, and "+ N no price" counts the records of a row that had none.
    Rows are sorted by cost, rows with no priced record last.

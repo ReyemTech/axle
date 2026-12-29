@@ -154,6 +154,7 @@ fn rec(key: &str, at: OffsetDateTime, input: i64) -> NewUsage {
         speed: None,
         billing: Billing::Subscription,
         occurred_at: at,
+        task: None,
     }
 }
 
@@ -412,6 +413,42 @@ store_matrix!(usage_allocation_zero_one_three_tasks, |store: Arc<
     )
     .await;
     assert_eq!(env.allocations("rb").await, vec![(None, 1)]);
+});
+
+store_matrix!(usage_task_hint_wins_over_holdings, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session("mac", "claude-code").await;
+    let ta = env.task(&a).await;
+    let tb = env.task(&a).await;
+    let never = env.task(&a).await;
+    env.set_time(Duration::minutes(1));
+    env.claim(&a, &ta).await;
+    env.claim(&a, &tb).await;
+    env.set_time(Duration::minutes(2));
+    let at = T0 + Duration::minutes(2);
+    let hinted = NewUsage {
+        task: Some(ta.id),
+        ..rec("hinted", at, 1)
+    };
+    let unclaimed = NewUsage {
+        task: Some(never.id),
+        ..rec("unclaimed", at, 1)
+    };
+    report(
+        &env,
+        &a,
+        &[hinted, rec("plain", at, 1), unclaimed],
+        &NoPrice,
+    )
+    .await;
+    assert_eq!(env.allocations("hinted").await, vec![(Some(ta.id), 1)]);
+    assert_eq!(env.allocations("plain").await, split(&[&ta, &tb], 2));
+    assert_eq!(
+        env.allocations("unclaimed").await,
+        vec![(Some(never.id), 1)]
+    );
 });
 
 store_matrix!(

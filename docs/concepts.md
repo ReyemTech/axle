@@ -388,6 +388,25 @@ worktree, so the board shows where the work lives.
 | OpenCode | The `task` tool. |
 | Others | The worktree alone; the agent works in it itself. |
 
+### Usage per task
+
+Each token usage record a session reports goes to a task, in this order:
+
+1. The task whose short id (`axl-xxxxxxxx`) is in the git branch of the transcript line that
+   produced it.
+2. The task whose short id names a folder of that line's working directory
+   (`.worktrees/axl-xxxxxxxx`).
+3. The tasks the session held at the record's time, split equally.
+4. No task ("unattributed").
+
+The client reads the branch and folder on the machine and sends only the short id. A short id
+counts only when it names exactly one task of the agent's project; then that task gets the
+whole record. An unknown or malformed one is ignored, and the record falls through to the
+holdings. A coordinator holding several tasks is charged per record, so a subagent working in
+one task's worktree charges that task alone. A checkout still on an old `axl-` branch
+charges that task. Records stored before this rule keep the allocation they got then: the
+server never stored a path or branch to re-attribute them by.
+
 ### File reservations
 
 A claim can also declare the files the work will touch: `paths` on `task_claim` or
