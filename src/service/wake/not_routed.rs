@@ -65,6 +65,9 @@ pub(super) struct Passed {
     pub gave_up: u32,
     /// Idle sessions at their build cap (`work.max_parallel_builds` live claims); router only.
     pub live_claims: u32,
+    /// Idle sessions at their plan cap (`work.max_parallel_plans` live plans), for a task
+    /// that needs a plan; router only.
+    pub live_plans: u32,
     /// The first [`MAX_NAMED`] live sessions in the task's projects, each with its reason.
     pub sessions: Vec<Named>,
     /// Live sessions whose agent's home project is not in the task's scope.
@@ -80,7 +83,7 @@ pub(super) struct Named {
     pub host: String,
     pub harness: String,
     pub reason: &'static str,
-    /// `live_claims`: "held/cap".
+    /// `live_claims` and `live_plans`: "held/cap".
     pub detail: Option<String>,
 }
 
@@ -98,6 +101,7 @@ impl Passed {
             "capped" => &mut self.capped,
             "gave_up" => &mut self.gave_up,
             "live_claims" => &mut self.live_claims,
+            "live_plans" => &mut self.live_plans,
             _ => &mut self.busy,
         };
         *n += 1;
@@ -123,6 +127,7 @@ impl Passed {
             + self.capped
             + self.gave_up
             + self.live_claims
+            + self.live_plans
     }
 
     fn reasons(&self) -> Vec<(&'static str, u32)> {
@@ -137,6 +142,7 @@ impl Passed {
             ("capped", self.capped),
             ("gave_up", self.gave_up),
             ("live_claims", self.live_claims),
+            ("live_plans", self.live_plans),
             ("stale", self.stale),
             ("other_project", self.other_project),
         ]
@@ -179,6 +185,7 @@ fn phrase(reason: &str, n: u32) -> &'static str {
             "already failed a wake for it",
         ),
         "live_claims" => ("is at its build cap", "are at their build cap"),
+        "live_plans" => ("is at its plan cap", "are at their plan cap"),
         _ => ("was passed over", "were passed over"),
     };
     if n == 1 { one } else { many }
@@ -472,14 +479,16 @@ impl WakeService {
         scope.sort_unstable();
         scope.dedup();
         let mut passed = Passed::default();
-        // The router's build cap (`work.max_parallel_builds`), read once.
+        // The router's cap, read once: `work.max_parallel_plans` for a task that needs a plan
+        // (`true`), else the build cap (`work.max_parallel_builds`).
         let claim_cap = if judge.router {
-            Some(
-                crate::service::settings::effective(&*self.store, Some(task.project_id))
-                    .await?
-                    .max_parallel_builds()
-                    .max(1) as usize,
-            )
+            let effective =
+                crate::service::settings::effective(&*self.store, Some(task.project_id)).await?;
+            Some(if task.needs_plan() {
+                (true, effective.max_parallel_plans().max(1) as usize)
+            } else {
+                (false, effective.max_parallel_builds().max(1) as usize)
+            })
         } else {
             None
         };
@@ -547,7 +556,7 @@ impl WakeService {
         session: &Session,
         now: OffsetDateTime,
         live_since: OffsetDateTime,
-        claim_cap: Option<usize>,
+        claim_cap: Option<(bool, usize)>,
         passed: &mut Passed,
     ) -> StoreResult<()> {
         let mut detail = None;
@@ -571,12 +580,16 @@ impl WakeService {
             "capped"
         } else if judge.router && self.gave_up(session.id, task.id).await? {
             "gave_up"
-        } else if let Some(cap) = claim_cap
-            && let held = self.live_claims_held(session.id, task, now).await?
+        } else if let Some((plan, cap)) = claim_cap
+            && let held = if plan {
+                self.live_plans_held(agent.id, session.id, now).await?
+            } else {
+                self.live_claims_held(session.id, task, now).await?
+            }
             && held >= cap
         {
             detail = Some(format!("{held}/{cap}"));
-            "live_claims"
+            if plan { "live_plans" } else { "live_claims" }
         } else {
             // Free when read, taken since: as good as busy.
             "busy"

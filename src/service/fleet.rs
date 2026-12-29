@@ -422,7 +422,7 @@ impl FleetService {
             );
         let purpose = if held {
             RunPurpose::Followup
-        } else if t.plan_only || (t.requires_plan && t.plan_state != PlanState::Approved) {
+        } else if t.needs_plan() {
             RunPurpose::Plan
         } else {
             RunPurpose::Work
@@ -507,7 +507,7 @@ impl FleetService {
             )));
         }
         let settings = effective(&*self.store, Some(t.project_id)).await?;
-        let purpose = if t.plan_only || (t.requires_plan && t.plan_state != PlanState::Approved) {
+        let purpose = if t.needs_plan() {
             RunPurpose::Plan
         } else {
             RunPurpose::Work

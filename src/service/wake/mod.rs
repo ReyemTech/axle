@@ -1276,6 +1276,21 @@ impl WakeService {
             })
             .await?;
         }
+        // A task that needs a plan takes no build slot: `work.max_parallel_plans` caps it
+        // instead, and it goes to the session drafting the fewest plans (ties keep the order).
+        let needs_plan = task.needs_plan();
+        let mut plans: HashMap<SessionId, usize> = HashMap::new();
+        if needs_plan {
+            for (agent, session) in &candidates {
+                plans.insert(
+                    session.id,
+                    self.live_plans_held(agent.id, session.id, now).await?,
+                );
+            }
+            if opts.allow.is_none() {
+                candidates.sort_by_key(|(_, s)| plans.get(&s.id).copied().unwrap_or(0));
+            }
+        }
         if let Some(creator) = opts.creator_last {
             candidates.sort_by_key(|(_, session)| session.id == creator);
         }
@@ -1307,13 +1322,19 @@ impl WakeService {
         } else {
             None
         };
-        // The most live claims a session may hold and still be given this task.
-        let claim_cap = if candidates.is_empty() {
-            1
+        // The most live claims a session may hold and still be given this task (no limit for
+        // a plan), and the most plans it may be drafting.
+        let (claim_cap, plan_cap) = if candidates.is_empty() {
+            (1, 1)
         } else {
-            crate::service::settings::effective(&*self.store, Some(task.project_id))
-                .await?
-                .max_parallel_builds()
+            let effective =
+                crate::service::settings::effective(&*self.store, Some(task.project_id)).await?;
+            let claim_cap = if needs_plan {
+                u32::MAX
+            } else {
+                effective.max_parallel_builds()
+            };
+            (claim_cap, effective.max_parallel_plans().max(1) as usize)
         };
         for (agent, session) in candidates {
             let c = caps.get(&session.id);
@@ -1413,6 +1434,22 @@ impl WakeService {
                         from: requester,
                         outcome: WakeOutcome::Skipped,
                         detail: Some(reason.into()),
+                        at: now,
+                    })
+                    .await?;
+                    continue;
+                }
+            }
+            if needs_plan {
+                let held = plans.get(&session.id).copied().unwrap_or(0);
+                if held >= plan_cap {
+                    self.log(Attempt {
+                        trigger,
+                        task: Some(task.id),
+                        session: Some(session.id),
+                        from: requester,
+                        outcome: WakeOutcome::Skipped,
+                        detail: Some(format!("live_plan_cap: {held}/{plan_cap}")),
                         at: now,
                     })
                     .await?;
@@ -4642,6 +4679,30 @@ impl WakeService {
         )
         .await?;
         Ok(claims.count(session, task))
+    }
+
+    /// The plans `session` (of `agent`) is drafting: its `planning` tasks with a live lease.
+    /// A submitted plan has no lease, so plans waiting on the human do not count.
+    pub(super) async fn live_plans_held(
+        &self,
+        agent: AgentId,
+        session: SessionId,
+        now: OffsetDateTime,
+    ) -> StoreResult<usize> {
+        let planning = self
+            .store
+            .list_tasks(&TaskFilter {
+                status: Some(TaskStatus::Planning),
+                owner: Some(agent),
+                ..TaskFilter::default()
+            })
+            .await?;
+        Ok(planning
+            .iter()
+            .filter(|t| {
+                t.owner_session_id == Some(session) && t.lease_expires_at.is_some_and(|l| l > now)
+            })
+            .count())
     }
 
     /// The wake-cap counts of each of `sessions` (about `task`), in one read: see

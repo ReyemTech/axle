@@ -947,6 +947,14 @@ pub struct Task {
     pub docs: Vec<String>,
 }
 
+impl Task {
+    /// A claim of it now writes a plan (`planning`), not a build: the human's Plan request,
+    /// or a `requires_plan` task without an approved plan. The claim SQL makes the same choice.
+    pub fn needs_plan(&self) -> bool {
+        self.plan_only || (self.requires_plan && self.plan_state != PlanState::Approved)
+    }
+}
+
 /// What a blocked task waits on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WaitingOn {

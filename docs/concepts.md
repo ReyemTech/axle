@@ -471,7 +471,8 @@ ineligible intent. Held intents are reconsidered on each wake tick; caps and rou
 heuristics can delay claimable work but do not permanently strand it. A session is
 **free** for new work when it is live, has reported `idle` for 5 seconds, holds fewer live
 `claimed` leases than the project's `work.max_parallel_builds` (default 3; a plan being drafted,
-`planning`, does not count), can
+`planning`, does not count; a task that needs a plan skips this and is capped by
+`work.max_parallel_plans` instead, default 2, going to the session drafting the fewest), can
 be woken (its harness reports a wake channel), is not already reserved, is eligible for the
 task and is not the agent that asked for it. An idle coordinator with one or two builds
 running in subagents can so be given a second or third; a session mid-turn never is.
@@ -515,7 +516,8 @@ why: `subscription_limit` (its account is at the limit), `unanswered` (the 3 una
 above), `task_gave_up` (a failed or refused wake about this task within the hour, or a held one
 within 5 minutes),
 `live_claim_cap: 3/3` (it already holds as many live `claimed` leases as
-`work.max_parallel_builds` allows; a plan being drafted does not count), or the cap that held it, such as
+`work.max_parallel_builds` allows; a plan being drafted does not count), `live_plan_cap: 2/2`
+(a task that needs a plan, and the session already drafts `work.max_parallel_plans` plans), or the cap that held it, such as
 "session cap: 1 wake per minute", "session cap: 30 wakes per hour" or "task gap: 1 wake per
 task per 5 minutes".
 
