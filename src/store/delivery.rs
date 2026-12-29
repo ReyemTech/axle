@@ -139,6 +139,18 @@ pub(crate) fn link_applies(outcome: &LinkOutcome) -> bool {
     )
 }
 
+/// The direct child's state used to validate an explicit parent completion.
+/// The latest check is for this push's head. Membership and every field are
+/// compared under the completion transaction's locks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildSpecGuard {
+    pub child: TaskId,
+    pub status: TaskStatus,
+    pub version: i64,
+    pub push: Option<super::TaskPush>,
+    pub check: Option<uuid::Uuid>,
+}
+
 /// `task_complete`'s write (see `Store::complete_task`).
 #[derive(Debug, Clone)]
 pub struct CompleteRequest {
@@ -149,6 +161,8 @@ pub struct CompleteRequest {
     /// applies only while the task's recorded push head is still this (`Some(None)`: still
     /// no push). Checked under the task's lock in the same transaction. `None`: no guard.
     pub push_head: Option<Option<String>>,
+    /// All direct children in ID order for child-backed explicit completion.
+    pub child_specs: Option<Vec<ChildSpecGuard>>,
     /// The released sweep's completion (`complete_released`): applies only while
     /// `released_complete` holds under the task's lock; otherwise nothing is written.
     pub released_only: bool,

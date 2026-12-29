@@ -1556,6 +1556,15 @@ pub trait Store: Send + Sync {
         candidates: &[TaskId],
         message: &Message,
     ) -> StoreResult<Option<Message>>;
+    /// Live claims counted by the build cap before excluding an offered task's ancestors.
+    /// Autonomy selects by home project. The reservation and its diagnostics count the
+    /// session's work across projects.
+    async fn build_claims(
+        &self,
+        sessions: &[SessionId],
+        project: Option<ProjectId>,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<(SessionId, TaskId)>>;
     /// Reserves the session for one wake with a single guarded write; `false` when the
     /// session is not free (see `Reservation`) or another reserver won the race.
     async fn reserve_session(&self, r: &Reservation) -> StoreResult<bool>;

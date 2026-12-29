@@ -3,7 +3,10 @@
 use sqlx::Row;
 use time::OffsetDateTime;
 
-use crate::domain::{Agent, Session, SessionId, Task, TaskId, TurnState, WakeChannel, WakeTrigger};
+use crate::domain::{
+    Agent, ProjectId, Session, SessionId, Task, TaskId, TurnState, WakeChannel, WakeTrigger,
+};
+use crate::store::wake_queue::{RECENT_BUILD_PUSH, counted_build};
 use crate::store::{
     OrphanAdoption, PendingWake, Reservation, StoreError, StoreResult, TurnReportOutcome,
 };
@@ -267,6 +270,33 @@ impl SqliteStore {
         })
     }
 
+    pub(super) async fn build_claims(
+        &self,
+        sessions: &[SessionId],
+        project: Option<ProjectId>,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<(SessionId, TaskId)>> {
+        if sessions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query_as::<_, (String, String)>(concat!(
+            "SELECT t.owner_session_id, t.id FROM tasks t WHERE t.scope_id = ?1
+               AND t.owner_session_id IN (SELECT value FROM json_each(?2))
+               AND (?3 IS NULL OR t.project_id = ?3) AND ",
+            counted_build!("?4", "?5")
+        ))
+        .bind(self.db.scope())
+        .bind(serde_json::to_string(sessions).expect("session ids serialize"))
+        .bind(project.map(|p| p.to_string()))
+        .bind(ts::enc(now))
+        .bind(ts::enc(now - RECENT_BUILD_PUSH))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|(s, t)| Ok((uuid_of(s)?, uuid_of(t)?)))
+            .collect()
+    }
+
     pub(super) async fn reserve_session(&self, r: &Reservation) -> StoreResult<bool> {
         let in_scope = self.db.scope();
         // One statement: SQLite takes the write lock before it evaluates the guard, so
@@ -288,9 +318,9 @@ impl SqliteStore {
                 AND (NOT ?9 OR ?16 > (
                         SELECT COUNT(*) FROM tasks t
                          WHERE t.scope_id = ?1 AND t.owner_session_id = sessions.id
-                           AND t.status = 'claimed'
-                           AND t.lease_expires_at > ?8
-                           AND t.id NOT IN (
+                           AND ",
+            counted_build!("?8", "?17"),
+            " AND t.id NOT IN (
                                SELECT p.id FROM tasks c
                                  JOIN tasks p ON p.scope_id = ?1 AND p.id = c.parent_id
                                 WHERE c.scope_id = ?1 AND c.id = ?2
@@ -334,6 +364,7 @@ impl SqliteStore {
         .bind(ts::enc(r.now))
         .bind(ts::enc(r.now))
         .bind(i64::from(r.claim_cap.max(1)))
+        .bind(ts::enc(r.now - RECENT_BUILD_PUSH))
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;

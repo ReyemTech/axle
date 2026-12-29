@@ -3334,13 +3334,27 @@ impl TaskService {
         {
             return Err(TaskError::Unchecked(head));
         }
-        let specs_head = self.specs_head(&task, caller).await?;
-        // Under `block`, or with specs, the completion applies only while the push the gate
-        // approved stands.
-        let push_head = (enforce == "block")
-            .then_some(gated)
-            .flatten()
-            .or(specs_head.map(Some));
+        use super::specs::CompletionEvidence;
+        let evidence = if task.owner_session_id == Some(caller.session.id) {
+            super::specs::completion_evidence(&*self.store, task.id).await?
+        } else {
+            None
+        };
+        let (push_head, child_specs, sources) = match evidence {
+            Some(CompletionEvidence::OwnPush(head)) => (Some(Some(head)), None, None),
+            Some(CompletionEvidence::Children { guards, sources }) => {
+                (Some(None), Some(guards), Some(sources))
+            }
+            None => (None, None, None),
+        };
+        // Both gates must have observed the same push, including its absence.
+        let guardrail_head = (enforce == "block").then_some(gated).flatten();
+        if let (Some(a), Some(b)) = (&push_head, &guardrail_head)
+            && a != b
+        {
+            return Err(TaskError::PushChanged);
+        }
+        let push_head = push_head.or(guardrail_head);
         let link = match self.store.get_project(task.project_id).await? {
             Some(project) => {
                 done.links
@@ -3358,12 +3372,15 @@ impl TaskService {
             }
             None => None,
         };
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "summary": done.summary,
             "changed_files": done.changed_files,
             "tests": done.tests,
             "links": done.links,
         });
+        if let Some(sources) = sources {
+            payload["child_spec_evidence"] = serde_json::json!(sources);
+        }
         let from = [TaskStatus::Claimed, TaskStatus::Review];
         for _ in 0..MAX_GUARD_RETRIES {
             let req = CompleteRequest {
@@ -3392,12 +3409,13 @@ impl TaskService {
                     block: None,
                     unblock: Some(self.unblock_rule()),
                     lease_epoch: Some(task.lease_epoch),
-                    version: None,
+                    version: child_specs.as_ref().map(|_| task.version),
                     sanctioned: None,
                     plan_only: None,
                 },
                 link: link.clone(),
                 push_head: push_head.clone(),
+                child_specs: child_specs.clone(),
                 released_only: false,
             };
             if let Some(completed) = self.store.complete_task(&req).await? {
@@ -3420,6 +3438,9 @@ impl TaskService {
             }
             self.explain_miss(id, caller.session.id, &from, TaskStatus::Done, None)
                 .await?;
+            if child_specs.is_some() {
+                return Err(TaskError::SpecsPending("parent or child evidence changed during completion; retry with current evidence".into()));
+            }
         }
         Err(TaskError::LeaseLost)
     }
@@ -3607,36 +3628,6 @@ impl TaskService {
             Some(Some(push.head.clone())),
             (!passed).then_some(push.head),
         ))
-    }
-
-    /// The pushed head the caller's task's approved acceptance specs all `pass` or `xfail`
-    /// at; `None` when it has no approved specs (or the caller does not hold it: that
-    /// completion fails on ownership anyway). `SpecsPending` when one holds it back, or
-    /// nothing was pushed.
-    async fn specs_head(
-        &self,
-        task: &Task,
-        caller: &Resolved,
-    ) -> Result<Option<String>, TaskError> {
-        if task.owner_session_id != Some(caller.session.id) {
-            return Ok(None);
-        }
-        let head = self.store.task_push(task.id).await?.map(|p| p.head);
-        let statuses =
-            crate::service::specs::status(&*self.store, task.id, head.as_deref().unwrap_or(""))
-                .await?;
-        if statuses.is_empty() {
-            return Ok(None);
-        }
-        let Some(head) = head else {
-            return Err(TaskError::SpecsPending(
-                "the task has approved acceptance specs and no recorded push".into(),
-            ));
-        };
-        match crate::service::specs::pending(&statuses, &head) {
-            Some(why) => Err(TaskError::SpecsPending(why)),
-            None => Ok(Some(head)),
-        }
     }
 
     /// Of `tasks` (the ones a push was just recorded on), those with no passing or

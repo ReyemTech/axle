@@ -1602,6 +1602,19 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn build_claims(
+        &self,
+        sessions: &[SessionId],
+        project: Option<ProjectId>,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<(SessionId, TaskId)>> {
+        self.timed(
+            "build_claims",
+            self.inner.build_claims(sessions, project, now),
+        )
+        .await
+    }
+
     async fn reserve_session(&self, r: &Reservation) -> StoreResult<bool> {
         self.timed("reserve_session", self.inner.reserve_session(r))
             .await

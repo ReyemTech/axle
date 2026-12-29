@@ -968,6 +968,7 @@ impl Fx {
             },
             link,
             push_head: None,
+            child_specs: None,
             released_only: false,
         }
     }
@@ -4640,3 +4641,121 @@ store_matrix!(resume_late_links_needs_a_stage_after_in_pr, |store: Arc<
     );
     assert_eq!(fx.get(task.id).await.status, TaskStatus::Done);
 });
+
+store_matrix_raw!(
+    parent_completion_rechecks_child_evidence_under_race,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let pausing = common::pausing_store::PausingStore::new(store.clone());
+        let fx = Fx::new(pausing.clone()).await;
+        let parent = fx.claimed("coordinator", None).await;
+        let child = fx.claimed("builder", Some(parent.id)).await;
+        let head = "a".repeat(40);
+        let branch = format!("feat/{}-{}", short_id(child.id), short_id(parent.id));
+        raw.execute(&format!(
+            "UPDATE tasks SET pushed_branch='{branch}', pushed_head='{head}',
+        pushed_session=owner_session_id, pushed_unpushed=false, pushed_at=created_at WHERE id='{}'",
+            child.id
+        ))
+        .await;
+        let event = |task_id, kind, payload| TaskEvent {
+            id: Uuid::now_v7(),
+            task_id,
+            kind,
+            at: T0,
+            actor: Actor::Human,
+            note: None,
+            payload: Some(payload),
+        };
+        store
+            .append_task_event(&event(
+                parent.id,
+                TaskEventKind::PlanSubmitted,
+                serde_json::json!({"specs":[
+        {"name":"login","given":"user","when":"login","then":"ok","run":"cargo test login"}]}),
+            ))
+            .await
+            .unwrap();
+        store
+            .append_task_event(&event(
+                parent.id,
+                TaskEventKind::PlanApproved,
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        let check = event(
+            child.id,
+            TaskEventKind::Checked,
+            serde_json::json!({"branch":branch,"head":head,"dirty":false,"passed":true,"specs":[
+        {"file":short_id(parent.id),"name":"login","run":"cargo test login","passed":true,"expect":"pass"}]}),
+        );
+        store.append_task_event(&check).await.unwrap();
+        fx.complete(child.id, T1).await;
+        // The report refers to the parent file; the authoritative push must also
+        // be clean and belong to the branch implementing both tasks.
+        for invalid in ["pushed_unpushed=true", "pushed_branch='feat/unrelated'"] {
+            raw.execute(&format!(
+                "UPDATE tasks SET {invalid} WHERE id='{}'",
+                child.id
+            ))
+            .await;
+            assert!(
+                fx.svc
+                    .complete(&fx.owner, parent.id, Completion::default())
+                    .await
+                    .is_err(),
+                "{invalid}"
+            );
+            raw.execute(&format!(
+                "UPDATE tasks SET pushed_unpushed=false, pushed_branch='{branch}' WHERE id='{}'",
+                child.id
+            ))
+            .await;
+        }
+        for change in ["new check", "new push", "reopened child", "new child"] {
+            let mut pause = pausing.pause_at("complete_task");
+            let completion = fx.svc.complete(&fx.owner, parent.id, Completion::default());
+            tokio::pin!(completion);
+            tokio::select! {
+                early = &mut completion => panic!("fresh child evidence never reached the completion transaction: {early:?}"),
+                () = pause.reached() => {}
+            }
+            match change {
+                // Even a replacement result with the same verdict invalidates the snapshot.
+                "new check" => store
+                    .append_task_event(&TaskEvent {
+                        id: Uuid::now_v7(),
+                        at: T1,
+                        ..check.clone()
+                    })
+                    .await
+                    .unwrap(),
+                "new push" => {
+                    raw.execute(&format!(
+                        "UPDATE tasks SET pushed_head='{}' WHERE id='{}'",
+                        "b".repeat(40),
+                        child.id
+                    ))
+                    .await
+                }
+                "reopened child" => {
+                    raw.execute(&format!(
+                        "UPDATE tasks SET status='open', done_at=NULL WHERE id='{}'",
+                        child.id
+                    ))
+                    .await
+                }
+                "new child" => {
+                    fx.open_child("new sibling", parent.id).await;
+                }
+                _ => unreachable!(),
+            }
+            pause.resume();
+            assert!(completion.await.is_err(), "{change}");
+            assert_eq!(fx.get(parent.id).await.status, TaskStatus::Review);
+            if matches!(change, "new push" | "reopened child") {
+                raw.execute(&format!("UPDATE tasks SET status='done', done_at=created_at, pushed_head='{head}' WHERE id='{}'", child.id)).await;
+            }
+        }
+    }
+);

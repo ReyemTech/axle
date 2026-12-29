@@ -114,7 +114,7 @@ was passed over, and names up to 6 live sessions (`sessions`: host, harness, rea
 | `creator_session` / `creator_agent` | It created or released the task, or its agent asked for it from another project. Creating it does not count once the task has been unblocked, nor does a release before that. | Expected; another session takes it. |
 | `subscription_held` | Its account is at `work.autonomy_limit_percent`. | Wait for the window, or raise the limit. |
 | `capped`, `gave_up` | Over its wake caps, or a wake for this task already failed there. | Wait; the ticker retries capped sessions. |
-| `live_claims` ("is at its build cap (3/3)") | The idle session already holds `work.max_parallel_builds` live `claimed` tasks. | Let it finish or release one, or raise `work.max_parallel_builds`. |
+| `live_claims` ("is at its build cap (3/3)") | The idle session holds `work.max_parallel_builds` [counted claims](concepts.md#wake-ups). Idle coordinator parents are exempt. | Let it finish or release one, or raise `work.max_parallel_builds`. |
 | `busy` | Mid-turn, settling after a turn, or reserved for another wake. | Wait; it is offered the task when its turn ends. |
 | `turn_unknown` | The session never reported a turn. | Send it any prompt. |
 | `stale` | It stopped heartbeating. | Restart it. |

@@ -590,6 +590,38 @@ store_matrix!(pickup_ignores_a_live_planning_claim, |store: Arc<
     assert_eq!(env.reserved_task(&s).await, Some(hot.id));
 });
 
+store_matrix!(
+    autonomy_excludes_idle_coordinator_parent_from_cap,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let author = env.session("author").await;
+        env.to(T0 - Duration::minutes(3));
+        let hot = urgent(&env, &author, "next up").await;
+        env.to(T0);
+        let s = env.session("worker").await;
+        let parent = env.open(&s, "coordinator").await;
+        assert!(matches!(
+            env.tasks.claim(&s, parent.id).await.unwrap(),
+            ClaimOutcome::Claimed(_)
+        ));
+        env.create(
+            &s,
+            NewTask {
+                parent_id: Some(parent.id),
+                title: "child".into(),
+                ..NewTask::default()
+            },
+        )
+        .await;
+        env.idle(&s, 1).await;
+        env.set(&s, "work.autonomy", json!("pickup")).await;
+        env.set(&s, "work.max_parallel_builds", json!(1)).await;
+        let report = env.tick().await;
+        assert_eq!((report.nudged, report.routed), (0, 1));
+        assert_eq!(env.reserved_task(&s).await, Some(hot.id));
+    }
+);
+
 // ---------------------------------------------------------------- chain
 
 /// `s` holds a task and completes it now.
@@ -669,7 +701,11 @@ store_matrix!(chain_ignores_blocked_and_review_tasks, |store: Arc<
 
 /// A worker that just finished a task and holds one live claim, chained under
 /// `work.max_parallel_builds` = `cap`.
-async fn chain_with_a_live_claim(store: Arc<dyn Store>, cap: Option<u32>) -> (Env, Resolved, Task) {
+async fn chain_with_a_live_claim(
+    store: Arc<dyn Store>,
+    cap: Option<u32>,
+    coordinator: bool,
+) -> (Env, Resolved, Task) {
     let env = Env::new(store);
     let author = env.session("author").await;
     let next = env.open(&author, "next up").await;
@@ -685,23 +721,44 @@ async fn chain_with_a_live_claim(store: Arc<dyn Store>, cap: Option<u32>) -> (En
         env.tasks.claim(&s, held.id).await.unwrap(),
         ClaimOutcome::Claimed(_)
     ));
+    if coordinator {
+        env.create(
+            &s,
+            NewTask {
+                title: "child".into(),
+                parent_id: Some(held.id),
+                ..NewTask::default()
+            },
+        )
+        .await;
+    }
     env.idle(&s, 0).await;
     env.clock.advance(Duration::seconds(12));
     env.beat(&s).await;
     (env, s, next)
 }
 
+store_matrix!(
+    chain_excludes_idle_coordinator_parent_from_cap,
+    |store: Arc<dyn Store>| async move {
+        let (env, s, next) = chain_with_a_live_claim(store, Some(1), true).await;
+        assert_eq!(env.tick().await.routed, 1);
+        assert_eq!(env.reserved_task(&s).await, Some(next.id));
+        assert_eq!(env.routes(next.id, WakeTrigger::AutonomyChain).await, 1);
+    }
+);
+
 store_matrix!(chain_waits_for_a_live_claim_at_the_cap, |store: Arc<
     dyn Store,
 >| async move {
-    let (env, _, _) = chain_with_a_live_claim(store, Some(1)).await;
+    let (env, _, _) = chain_with_a_live_claim(store, Some(1), false).await;
     assert_eq!(env.tick().await.routed, 0);
 });
 
 store_matrix!(
     chain_with_a_live_claim_below_the_cap_routes,
     |store: Arc<dyn Store>| async move {
-        let (env, s, next) = chain_with_a_live_claim(store, None).await;
+        let (env, s, next) = chain_with_a_live_claim(store, None, false).await;
         assert_eq!(env.tick().await.routed, 1);
         assert_eq!(env.reserved_task(&s).await, Some(next.id));
         assert_eq!(env.routes(next.id, WakeTrigger::AutonomyChain).await, 1);

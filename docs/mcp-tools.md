@@ -1536,6 +1536,11 @@ is <status> at <sha>: …` (`xpass`, `fail`, `drift` or `unreported`), or `the t
 approved acceptance specs and no recorded push: …`. A task without approved specs is not
 affected. The head is checked again inside the completion's write, as under `block`.
 
+For an explicit parent completion without a recorded push, every direct child must be done
+or cancelled. Each approved parent spec needs a clean `pass` or `xfail` at a done child's
+current pushed head. Different children may supply different specs. The write verifies
+the children and their evidence again. See [child evidence and branch naming](specs.md#completion).
+
 ## Delegations
 
 Axle records the subagents a session dispatches through its harness (Claude Code's `Agent`

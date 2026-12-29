@@ -205,7 +205,9 @@ impl SqliteStore {
         let rows: Vec<String> = sqlx::query_scalar(
             "UPDATE tasks
                 SET pushed_branch = ?3, pushed_head = ?4, pushed_unpushed = ?5, pushed_at = ?6,
-                    pushed_session = ?2
+                    pushed_session = ?2,
+                    build_push_observed_at = CASE WHEN ?8 THEN build_push_observed_at
+                                                  ELSE ?9 END
               WHERE scope_id = ?1 AND owner_session_id = ?2
                 AND status IN ('planning', 'claimed', 'blocked', 'review', 'delivering')
                 AND (NOT ?8 OR pushed_branch IS NULL OR pushed_branch = ?3)
@@ -252,17 +254,16 @@ impl SqliteStore {
         .bind(task.to_string())
         .fetch_optional(&mut *self.db.read().await?)
         .await?;
-        row.map(|r| {
-            let at: String = r.try_get("pushed_at")?;
-            let session: String = r.try_get("pushed_session")?;
-            Ok(TaskPush {
-                session: uuid_of(&session)?,
-                branch: r.try_get("pushed_branch")?,
-                head: r.try_get("pushed_head")?,
-                unpushed: r.try_get("pushed_unpushed")?,
-                at: ts::dec(&at)?,
-            })
-        })
-        .transpose()
+        row.as_ref().map(push_from).transpose()
     }
+}
+
+pub(super) fn push_from(row: &sqlx::sqlite::SqliteRow) -> StoreResult<TaskPush> {
+    Ok(TaskPush {
+        session: uuid_of(row.try_get("pushed_session")?)?,
+        branch: row.try_get("pushed_branch")?,
+        head: row.try_get("pushed_head")?,
+        unpushed: row.try_get("pushed_unpushed")?,
+        at: ts::dec(row.try_get("pushed_at")?)?,
+    })
 }

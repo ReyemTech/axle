@@ -13,12 +13,12 @@ use crate::domain::{
     TaskId, TaskPr, TaskStageRow, TaskStatus, TokenId,
 };
 use crate::store::{
-    CompleteRequest, Completed, DeliveringRow, Finished, LinkOutcome, LinkPrRequest,
-    LinkedTransition, NewTaskPr, SignalInsert, StageMove, StageMoved, StagesApplied, StoreError,
-    StoreResult, TransitionRequest, Transitioned, UnblockRule, completion_event, finished_by,
-    late_link, late_link_resumed_event, link_applies, link_refusal, linked_at_position,
-    marked_done_event, move_delivers, pr_linked_event, pr_unlinked_event, push_moved, stacks,
-    stage_delivered_event, stage_reached_event, stages_delivered_event,
+    ChildSpecGuard, CompleteRequest, Completed, DeliveringRow, Finished, LinkOutcome,
+    LinkPrRequest, LinkedTransition, NewTaskPr, SignalInsert, StageMove, StageMoved, StagesApplied,
+    StoreError, StoreResult, TransitionRequest, Transitioned, UnblockRule, completion_event,
+    finished_by, late_link, late_link_resumed_event, link_applies, link_refusal,
+    linked_at_position, marked_done_event, move_delivers, pr_linked_event, pr_unlinked_event,
+    push_moved, stacks, stage_delivered_event, stage_reached_event, stages_delivered_event,
 };
 
 use super::PostgresStore;
@@ -27,6 +27,45 @@ use super::common::{
     parse_text, pr_from, pr_of, project_stages, prs_of, record_event, record_event_into, task_from,
     task_lock, task_locked, transition_in, unblock_done, upsert_delivery,
 };
+
+async fn child_spec_guards(
+    conn: &mut PgConnection,
+    parent: TaskId,
+) -> StoreResult<Vec<ChildSpecGuard>> {
+    // The parent's FOR UPDATE lock covers new child references. Lock existing children
+    // before the evidence read so pushes, status updates and new checked-event foreign
+    // keys queue behind us. A separate read sees a check that committed while we waited.
+    sqlx::query("SELECT id FROM tasks WHERE scope_id = axl_current_scope() AND parent_id = $1 ORDER BY id FOR UPDATE")
+        .bind(parent.as_uuid())
+        .fetch_all(&mut *conn)
+        .await?;
+    let rows = sqlx::query(
+        "SELECT t.id, t.status, t.version, t.pushed_branch, t.pushed_head, t.pushed_at, t.pushed_session, t.pushed_unpushed,
+                (SELECT e.id FROM task_events e
+                  WHERE e.scope_id = t.scope_id AND e.task_id = t.id AND e.kind = 'checked'
+                    AND e.payload->>'head' = t.pushed_head
+                  ORDER BY e.created_at DESC, e.id DESC LIMIT 1) AS latest_check
+           FROM tasks t WHERE t.scope_id = axl_current_scope() AND t.parent_id = $1 ORDER BY t.id"
+    )
+    .bind(parent.as_uuid())
+    .fetch_all(&mut *conn)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            let push = row
+                .try_get::<Option<&str>, _>("pushed_head")?
+                .map(|_| super::workspace::push_from(row))
+                .transpose()?;
+            Ok(ChildSpecGuard {
+                child: row.try_get::<Uuid, _>("id")?.into(),
+                version: row.try_get("version")?,
+                status: parse_text(row.try_get("status")?)?,
+                push,
+                check: row.try_get("latest_check")?,
+            })
+        })
+        .collect()
+}
 
 /// `unlink_pr`'s guarded write; `delivery_stage` clears when the last PR goes. The task's
 /// own stage (its `task_stages`, read after the row lock) must be before `merged`. Binds:
@@ -1000,6 +1039,12 @@ impl PostgresStore {
                 tx.rollback().await?;
                 return Ok(None);
             }
+        }
+        if let Some(expected) = &req.child_specs
+            && child_spec_guards(&mut tx, task.id).await? != *expected
+        {
+            tx.rollback().await?;
+            return Ok(None);
         }
         if let Some(expected) = &req.push_head {
             let head: Option<String> = sqlx::query_scalar(

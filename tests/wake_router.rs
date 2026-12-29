@@ -146,14 +146,15 @@ impl Env {
     }
 
     async fn task_with(&self, project: ProjectId, title: &str, eligibility: Eligibility) -> Task {
-        self.task_row(project, title, eligibility, false).await
+        self.task_row(project, title, eligibility, false, None)
+            .await
     }
 
     /// `who` claims a new `requires_plan` task, so it holds a live `planning` lease.
     async fn drafting(&self, who: &Resolved, title: &str) -> Task {
         let project = self.project(PROJECT).await;
         let task = self
-            .task_row(project, title, Eligibility::default(), true)
+            .task_row(project, title, Eligibility::default(), true, None)
             .await;
         let held = self.claim(who, task.id).await;
         assert_eq!(held.status, TaskStatus::Planning);
@@ -166,12 +167,13 @@ impl Env {
         title: &str,
         eligibility: Eligibility,
         requires_plan: bool,
+        parent_id: Option<TaskId>,
     ) -> Task {
         let now = self.now();
         let task = Task {
             id: TaskId::new(),
             project_id: project,
-            parent_id: None,
+            parent_id,
             title: title.into(),
             body: String::new(),
             status: TaskStatus::Open,
@@ -2578,6 +2580,39 @@ async fn not_routed_names_a_claim_capped_session() {
     assert!(
         note.ends_with(": Claude (MacMini) is at its build cap (3/3)"),
         "{note}"
+    );
+}
+
+#[tokio::test]
+async fn router_reports_idle_parent_exemption() {
+    let env = Env::new().await;
+    let s = env.session("worker").await;
+    claim_capped(&env, &s).await;
+    let parent = env.task("coordinator").await;
+    env.claim(&s, parent.id).await;
+    env.task_row(
+        parent.project_id,
+        "child",
+        Eligibility::default(),
+        false,
+        Some(parent.id),
+    )
+    .await;
+    let task = env.task("unrelated").await;
+    let outcome = env
+        .wake
+        .route(&task, WakeTrigger::Queue, None)
+        .await
+        .unwrap();
+    assert_eq!(outcome, RouteOutcome::Queued);
+    let events = not_routed(&env, task.id).await;
+    assert_eq!(
+        events[0].payload.as_ref().unwrap()["sessions"][0]["detail"],
+        "3/3"
+    );
+    assert_eq!(
+        skipped_details(&env, s.session.id).await,
+        ["live_claim_cap: 3/3"]
     );
 }
 

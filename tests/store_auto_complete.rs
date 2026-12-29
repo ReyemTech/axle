@@ -157,6 +157,7 @@ impl Fx {
             },
             link: None,
             push_head: None,
+            child_specs: None,
             released_only: false,
         }
     }

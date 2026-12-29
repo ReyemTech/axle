@@ -139,6 +139,10 @@ async fn insert(store: &Arc<dyn Store>, project: ProjectId, title: &str, sanctio
 }
 
 async fn insert_row(store: &Arc<dyn Store>, task: Task) -> Task {
+    insert_row_with_projects(store, task, &[]).await
+}
+
+async fn insert_row_with_projects(store: &Arc<dyn Store>, task: Task, extra: &[ProjectId]) -> Task {
     let event = TaskEvent {
         id: uuid::Uuid::now_v7(),
         task_id: task.id,
@@ -164,7 +168,7 @@ async fn insert_row(store: &Arc<dyn Store>, task: Task) -> Task {
     };
     assert_eq!(
         store
-            .insert_task(&task, &[], None, None, &event, &first, &[])
+            .insert_task(&task, extra, None, None, &event, &first, &[])
             .await
             .unwrap(),
         TaskInsert::Inserted {
@@ -940,6 +944,249 @@ store_matrix!(
     }
 );
 
+async fn child_of(store: &Arc<dyn Store>, parent: &Task) -> Task {
+    insert_row(
+        store,
+        Task {
+            parent_id: Some(parent.id),
+            ..task_in(parent.project_id, "child", true)
+        },
+    )
+    .await
+}
+
+async fn delegate_build(store: &Arc<dyn Store>, s: &Resolved, task: TaskId) {
+    let call_id = task.to_string();
+    let dispatch = store
+        .record_delegation(&axle::store::DelegationDispatch {
+            session: s.session.id,
+            agent: s.agent.id,
+            project: s.agent.project_id,
+            call_id: Some(&call_id),
+            description: "build",
+            brief: "",
+            model: None,
+            subagent_type: None,
+            isolation: None,
+            task_hints: &[axle::store::TaskHint::Full(task)],
+            launch: None,
+            now: T0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(dispatch.task_id, Some(task));
+}
+
+store_matrix!(
+    coordinator_parent_idle_does_not_count_without_recent_work,
+    |store: Arc<dyn Store>| async move {
+        let s = session(&store).await;
+        let project = s.agent.project_id.unwrap();
+        let held = insert(&store, project, "parent", true).await;
+        let closed = child_of(&store, &held).await;
+        cancel_task(&store, closed.id).await;
+        let unrelated = insert(&store, project, "unrelated", true).await;
+        claim(&store, &s, held.id, T0).await;
+        idle(&store, s.session.id, T0 - Duration::minutes(1), T0).await;
+        let offer = reservation(s.session.id, Some(unrelated.id), T0);
+        assert!(
+            !store.reserve_session(&offer).await.unwrap(),
+            "only closed children"
+        );
+        child_of(&store, &held).await;
+        assert!(
+            store.reserve_session(&offer).await.unwrap(),
+            "unfinished direct child"
+        );
+    }
+);
+
+store_matrix_raw!(
+    legacy_push_with_only_an_agent_clock_does_not_consume_a_build_slot,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let s = session(&store).await;
+        let project = s.agent.project_id.unwrap();
+        let parent = insert(&store, project, "parent", true).await;
+        child_of(&store, &parent).await;
+        let offer = insert(&store, project, "unrelated", true).await;
+        claim(&store, &s, parent.id, T0).await;
+        idle(&store, s.session.id, T0 - Duration::minutes(1), T0).await;
+        raw.execute(&format!(
+            "UPDATE tasks SET pushed_at = '2026-11-29T09:00:00.000000Z' WHERE id = '{}'",
+            parent.id
+        ))
+        .await;
+        assert!(
+            store
+                .reserve_session(&reservation(s.session.id, Some(offer.id), T0))
+                .await
+                .unwrap()
+        );
+    }
+);
+
+store_matrix!(
+    coordinator_parent_counts_active_delegation_and_recent_push,
+    |store: Arc<dyn Store>| async move {
+        let s = session(&store).await;
+        let project = s.agent.project_id.unwrap();
+        let held = insert(&store, project, "parent", true).await;
+        child_of(&store, &held).await;
+        let unrelated = insert(&store, project, "unrelated", true).await;
+        claim(&store, &s, held.id, T0).await;
+        idle(&store, s.session.id, T0 - Duration::minutes(1), T0).await;
+        let offer = reservation(s.session.id, Some(unrelated.id), T0);
+        let cutoff = T0 - Duration::minutes(15);
+        store
+            .record_workspace(&axle::store::WorkspaceWrite {
+                session: s.session.id,
+                actor: Actor::Agent(s.agent.id, s.session.id),
+                host: "host",
+                path: "/parent",
+                branch: Some("feature"),
+                now: cutoff - Duration::minutes(1),
+                token: None,
+                explicit: Some((held.id, s.agent.id)),
+            })
+            .await
+            .unwrap();
+        for (offset, counts) in [(0, false), (1, true)] {
+            let observed_server = cutoff + Duration::seconds(offset);
+            assert_eq!(
+                store
+                    .record_push(&axle::store::PushWrite {
+                        session: s.session.id,
+                        path: "/parent",
+                        branch: "feature",
+                        head: "abc",
+                        unpushed: false,
+                        watched: false,
+                        observed: observed_server + Duration::hours(2),
+                        observed_server,
+                    })
+                    .await
+                    .unwrap(),
+                [held.id]
+            );
+            assert_eq!(store.reserve_session(&offer).await.unwrap(), !counts);
+            if !counts {
+                assert!(
+                    store
+                        .clear_session_reservation(s.session.id, offer.task)
+                        .await
+                        .unwrap()
+                );
+            }
+        }
+        let later = T0 + Duration::seconds(2);
+        let offer = reservation(s.session.id, Some(unrelated.id), later);
+        assert_eq!(
+            store
+                .record_push(&axle::store::PushWrite {
+                    session: s.session.id,
+                    path: "/parent",
+                    branch: "feature",
+                    head: "abc",
+                    unpushed: true,
+                    watched: true,
+                    observed: later + Duration::hours(2),
+                    observed_server: later,
+                })
+                .await
+                .unwrap(),
+            [held.id],
+            "a dirty-watch report is not another push"
+        );
+        assert!(store.reserve_session(&offer).await.unwrap());
+        assert!(
+            store
+                .clear_session_reservation(s.session.id, offer.task)
+                .await
+                .unwrap()
+        );
+        delegate_build(&store, &s, held.id).await;
+        assert!(!store.reserve_session(&offer).await.unwrap());
+    }
+);
+
+store_matrix!(idle_leaf_still_counts_toward_build_cap, |store: Arc<
+    dyn Store,
+>| async move {
+    let s = session(&store).await;
+    let project = s.agent.project_id.unwrap();
+    let held = insert(&store, project, "leaf", true).await;
+    let unrelated = insert(&store, project, "unrelated", true).await;
+    claim(&store, &s, held.id, T0 - Duration::minutes(14)).await;
+    idle(&store, s.session.id, T0 - Duration::minutes(1), T0).await;
+    assert!(
+        !store
+            .reserve_session(&reservation(s.session.id, Some(unrelated.id), T0))
+            .await
+            .unwrap()
+    );
+    let expired = T0 + Duration::minutes(1);
+    assert!(
+        store
+            .reserve_session(&reservation(s.session.id, Some(unrelated.id), expired))
+            .await
+            .unwrap()
+    );
+});
+
+store_matrix!(
+    build_claims_respect_the_autonomy_project_and_session_scope,
+    |store: Arc<dyn Store>| async move {
+        let worker = session(&store).await;
+        let other = session_on(&store, "other").await;
+        let home = worker.agent.project_id.unwrap();
+        let foreign = store
+            .upsert_project("github.com/acme/foreign", "foreign", T0)
+            .await
+            .unwrap()
+            .id;
+        // A worker can claim a foreign project's task when the worker's project participates.
+        let held =
+            insert_row_with_projects(&store, task_in(foreign, "shared leaf", true), &[home]).await;
+        claim(&store, &worker, held.id, T0).await;
+        assert_eq!(
+            store
+                .build_claims(&[worker.session.id], None, T0)
+                .await
+                .unwrap(),
+            [(worker.session.id, held.id)]
+        );
+        assert_eq!(
+            store
+                .build_claims(&[worker.session.id], Some(foreign), T0)
+                .await
+                .unwrap(),
+            [(worker.session.id, held.id)]
+        );
+        assert!(
+            store
+                .build_claims(&[worker.session.id], Some(home), T0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .build_claims(&[other.session.id], None, T0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let next = insert(&store, home, "local offer", true).await;
+        idle(&store, worker.session.id, T0 - Duration::minutes(1), T0).await;
+        assert!(
+            !store
+                .reserve_session(&reservation(worker.session.id, Some(next.id), T0))
+                .await
+                .unwrap()
+        );
+    }
+);
+
 store_matrix!(new_job_reserves_below_the_claim_cap, |store: Arc<
     dyn Store,
 >| async move {
@@ -994,6 +1241,8 @@ store_matrix!(new_job_reserves_below_the_claim_cap, |store: Arc<
     for t in [grandparent.id, parent.id, other.id] {
         claim(&store, &c, t, T0 - Duration::minutes(1)).await;
     }
+    delegate_build(&store, &c, parent.id).await;
+    delegate_build(&store, &c, grandparent.id).await;
     let unrelated = insert(&store, project, "unrelated", true).await;
     assert!(
         !store

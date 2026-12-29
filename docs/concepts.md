@@ -455,7 +455,11 @@ heuristics can delay claimable work but do not permanently strand it. A session 
 `planning`, does not count), can
 be woken (its harness reports a wake channel), is not already reserved, is eligible for the
 task and is not the agent that asked for it. An idle coordinator with one or two builds
-running in subagents can so be given a second or third; a session mid-turn never is. A lease
+running in subagents can so be given a second or third; a session mid-turn never is.
+A claimed parent with an unfinished direct child consumes a slot only while it has an active
+delegation or a push newer than 15 minutes ago on the server clock. A push exactly 15 minutes
+old has expired. Older records without a server-normalized push time supply no recent push.
+A claimed leaf consumes a slot until its lease expires, even when idle. A lease
 on the task's parent or the parent's parent does not count: a coordinator holding its parent
 is still free for that parent's own steps. Blocked and review tasks and a submitted plan hold
 no lease. The cap is per session, not per machine. This applies to
@@ -814,7 +818,8 @@ For pickup and chain, a session is held only once it owns `work.max_parallel_bui
 (default 3) `claimed` tasks whose lease is still live, or has that many subagents open: a
 coordinator whose builds run in background subagents keeps taking work up to the cap. A plan
 being drafted (`planning`), blocked, review, delivering, done and cancelled tasks do not count;
-a claimed task stops counting when its lease lapses.
+idle coordinator parents and the offered task’s parent and grandparent follow the
+[router’s build-cap rule](#wake-ups). A claimed task stops counting when its lease lapses.
 
 **Chain** (`chain`). An agent that finished a task of the project (`done`, or `delivering`)
 in the last 10 minutes and holds fewer live claims than `work.max_parallel_builds` gets the next task in the pick order at once,

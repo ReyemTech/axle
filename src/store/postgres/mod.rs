@@ -1604,6 +1604,15 @@ impl Store for PostgresStore {
         .await
     }
 
+    async fn build_claims(
+        &self,
+        sessions: &[SessionId],
+        project: Option<ProjectId>,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<(SessionId, TaskId)>> {
+        PostgresStore::build_claims(self, sessions, project, now).await
+    }
+
     async fn reserve_session(&self, r: &Reservation) -> StoreResult<bool> {
         PostgresStore::reserve_session(self, r).await
     }

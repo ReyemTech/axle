@@ -5,6 +5,26 @@ use uuid::Uuid;
 
 use crate::domain::{AgentId, SessionId, TaskId, WakeTrigger};
 
+pub(crate) const RECENT_BUILD_PUSH: time::Duration = time::Duration::minutes(15);
+
+/// A counted live claim on task alias `t`. Both reservation and advisory reads use this
+/// predicate, including the scope of each child and delegation.
+macro_rules! counted_build {
+    ($now:literal, $cutoff:literal) => {
+        concat!(
+            "t.status = 'claimed' AND t.lease_expires_at > ",
+            $now,
+            " AND (t.build_push_observed_at > ",
+            $cutoff,
+            " OR NOT EXISTS (SELECT 1 FROM tasks c WHERE c.scope_id = t.scope_id
+                               AND c.parent_id = t.id AND c.status NOT IN ('done', 'cancelled'))
+              OR EXISTS (SELECT 1 FROM delegations d WHERE d.scope_id = t.scope_id
+                           AND d.task_id = t.id AND d.status = 'active'))"
+        )
+    };
+}
+pub(crate) use counted_build;
+
 /// Result of accepting a harness turn report. `busy_since` is set only for an accepted
 /// Busy → Idle transition; repeated or stale reports leave it empty.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -22,10 +42,9 @@ impl PartialEq<Option<SessionId>> for TurnReportOutcome {
 /// One guarded reservation of a session for a wake (`Store::reserve_session`). It applies
 /// only while the session is wakeable, `idle` since at or before `idle_before`, heartbeating
 /// at or after `live_since` and unreserved at `now`; with `new_job` the session must also own
-/// fewer than `claim_cap` `claimed` tasks with a live lease (a plan being drafted, `planning`,
-/// does not count), not counting the
-/// task's parent or the parent's parent (a coordinator holding its parent is free for that
-/// parent's own steps).
+/// fewer than `claim_cap` counted builds. A live claim on a task with an unfinished direct
+/// child counts only with an active delegation or a push within the last 15 minutes. The
+/// offered task's parent and grandparent are always exempt.
 /// Blocked, review and lapsed claims do not hold it. It sets `wake_task_id = task`,
 /// `wake_until = until` and `last_woken_at = now`. A new job's task must be sanctioned unless
 /// `allow_unsanctioned`, and no unsatisfied `blocked-by` blocker may gate it.
@@ -40,9 +59,8 @@ pub struct Reservation {
     pub idle_before: OffsetDateTime,
     /// A wake for work the session does not already hold.
     pub new_job: bool,
-    /// With `new_job`: the session is refused once it holds this many live `claimed` leases
-    /// (`work.max_parallel_builds`; 1 is "no live claim at all"); `planning` ones do not
-    /// count. Read as at least 1.
+    /// With `new_job`: the session is refused once it holds this many counted builds
+    /// (`work.max_parallel_builds`, read as at least 1).
     pub claim_cap: u32,
     /// With `new_job`: the task may be unsanctioned (autonomy's pick up and chain); the rest
     /// of the routable rule (open or a lapsed claim, no other live reservation, no
