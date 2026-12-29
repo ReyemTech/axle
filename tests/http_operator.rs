@@ -580,6 +580,13 @@ async fn operator_task_dispatch() {
     assert_eq!(status, StatusCode::OK, "{first}");
     assert_eq!(first["outcome"], "wake_queued");
     assert_eq!(first["target"]["agent"], agent.agent.id.to_string());
+    let pending = app
+        .state
+        .store
+        .pending_wakes(Some(agent.session.id))
+        .await
+        .unwrap();
+    assert!(pending.iter().any(|wake| wake.task == Some(task.id)));
     assert_eq!(
         app.state
             .store
@@ -643,6 +650,62 @@ async fn operator_dispatch_rejects_a_task_already_claimed() {
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["error"], "task_not_dispatchable");
+}
+
+#[tokio::test]
+async fn concurrent_identical_backlog_dispatches_share_the_atomic_acknowledgment() {
+    let app = app().await;
+    let device = app.paired("pixel").await;
+    let agent = app.agent(INFRA, "mac").await;
+    app.state
+        .store
+        .report_turn_at(
+            agent.session.id,
+            Some(axle::domain::TurnState::Idle),
+            Some(axle::domain::WakeChannel::ClaudeSocket),
+            Some(app.clock.now()),
+            app.clock.now(),
+        )
+        .await
+        .unwrap();
+    let task = app
+        .state
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: agent.agent.project_id.unwrap(),
+                title: "Concurrent identical dispatch".into(),
+                requires_plan: Some(false),
+                backlog: true,
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    let path = format!("/v1/operator/tasks/{}/dispatch", task.id);
+    let body = json!({
+        "request_id": uuid::Uuid::now_v7().to_string(),
+        "target": { "type": "agent", "agent": agent.agent.id.to_string() }
+    });
+    let (first, second) = tokio::join!(
+        app.call("POST", &path, Some(&device), Some(body.clone())),
+        app.call("POST", &path, Some(&device), Some(body)),
+    );
+    assert_eq!(first.0, StatusCode::OK, "{}", first.1);
+    assert_eq!(second.0, StatusCode::OK, "{}", second.1);
+    assert_eq!(first.1, second.1);
+    assert_eq!(
+        app.state
+            .store
+            .pending_wakes(Some(agent.session.id))
+            .await
+            .unwrap()
+            .iter()
+            .filter(|wake| wake.task == Some(task.id))
+            .count(),
+        1
+    );
 }
 
 /// Kept under its approved spec name (`device-cannot-write-settings`). Under option C a

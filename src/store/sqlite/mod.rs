@@ -1883,6 +1883,14 @@ impl Store for SqliteStore {
         SqliteStore::start_backlog(self, req).await
     }
 
+    async fn start_backlog_and_assign(
+        &self,
+        req: &crate::store::StartRequest,
+        assignment: &crate::store::BacklogDispatchAssignment,
+    ) -> StoreResult<Vec<Task>> {
+        SqliteStore::start_backlog_and_assign(self, req, assignment).await
+    }
+
     async fn transition_task(&self, req: &TransitionRequest) -> StoreResult<Option<Transitioned>> {
         SqliteStore::transition_task(self, req).await
     }

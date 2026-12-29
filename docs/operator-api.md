@@ -123,8 +123,9 @@ example:
 The target is exactly one of `{ "type": "agent", "agent": "<agent-uuid>" }` or
 `{ "type": "fleet", "harness": "codex", "node": "runner-1" }`. `node` may be omitted
 for a harness-wide fleet queue; when supplied, the run is pinned to that node. A backlog task
-is started as part of accepting the dispatch. The normal plan and task eligibility gates
-still apply. Claimed, blocked, planning, done, cancelled and other non-open states return
+and its selected destination assignment are committed in one database transaction. Session
+wake delivery and fleet execution happen after that durable assignment. The normal plan and
+task eligibility gates still apply. Claimed, blocked, planning, done, cancelled and other non-open states return
 409. An ineligible, unavailable or stale destination returns 409 `target_ineligible`; Axle
 never substitutes another agent or node.
 

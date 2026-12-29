@@ -435,6 +435,85 @@ impl FleetService {
         }
     }
 
+    /// Atomically starts a backlog task and queues its explicit fleet destination. Only the
+    /// durable run assignment is synchronous; fleet admission after queueing remains async.
+    pub async fn start_backlog_and_request_run(
+        &self,
+        task: TaskId,
+        harness: &str,
+        placement: Placement,
+        requested_by: &str,
+        token: TokenId,
+        request_id: uuid::Uuid,
+    ) -> Result<FleetRun, FleetError> {
+        let placement = placement.checked()?;
+        let t = self.store.get_task(task).await?.ok_or(FleetError::NoTask)?;
+        let project = self
+            .store
+            .get_project(t.project_id)
+            .await?
+            .ok_or(FleetError::NoTask)?;
+        if !is_github_key(&project.key) {
+            return Err(FleetError::Refused(
+                "Local projects cannot run on a fleet: the node clones the repository from GitHub."
+                    .into(),
+            ));
+        }
+        if !wire::HARNESSES.contains(&harness) {
+            return Err(FleetError::Refused(format!(
+                "A fleet runs {} only, not {harness}.",
+                wire::HARNESSES.join(" and ")
+            )));
+        }
+        let settings = effective(&*self.store, Some(t.project_id)).await?;
+        let purpose = if t.plan_only || (t.requires_plan && t.plan_state != PlanState::Approved) {
+            RunPurpose::Plan
+        } else {
+            RunPurpose::Work
+        };
+        let run = NewRun {
+            id: FleetRunId::new(),
+            task,
+            harness: harness.to_string(),
+            purpose,
+            requested_by: requested_by.to_string(),
+            reason: "manual".into(),
+            max_runtime_minutes: settings.fleet_max_runtime_minutes(),
+            max_retries: settings.fleet_max_retries(),
+            require_node: if placement.exact {
+                placement.node
+            } else {
+                placement.node.or_else(|| settings.fleet_node())
+            },
+            require_labels: if placement.labels.is_empty() && !placement.exact {
+                settings.fleet_labels()
+            } else {
+                placement.labels
+            },
+            now: self.clock.now(),
+            max_live: None,
+            unreserved_only: false,
+        };
+        self.tasks
+            .start_and_assign(
+                task,
+                &crate::store::BacklogDispatchAssignment::Fleet {
+                    run: run.clone(),
+                    token,
+                    request_id,
+                },
+            )
+            .await
+            .map_err(|error| FleetError::Refused(error.to_string()))?;
+        let queued = self
+            .store
+            .fleet_run(run.id)
+            .await?
+            .ok_or(FleetError::NoRun)?;
+        self.hint("run_queued", None, Some(queued.id), None).await;
+        Ok(queued)
+    }
+
     /// Cancels a live run (the human's **Cancel run**); `None` when it was not live.
     pub async fn cancel_run(
         &self,

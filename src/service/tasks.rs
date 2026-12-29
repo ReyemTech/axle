@@ -34,14 +34,14 @@ use crate::service::wake::guards::{
 };
 use crate::service::wake::{HELD, RouteOutcome, WakeService, held_origin};
 use crate::store::{
-    AddProjectsRequest, BlockWrite, ClaimRequest, Claimant, CompleteRequest, Cover, EditRequest,
-    ExternalRefDraft, InsertParentRequest, LeaseUpdate, LinkOutcome, LinkPrRequest,
-    LinkedTransition, MoveRequest, Moved, NewTaskPr, Overlap, ParentInserted, PathError,
-    PathsDeclaration, PathsDeclared, PriorityOutcome, PriorityRequest, PushWrite, RelateRequest,
-    Related, RequestAdmission, RequestInsert, ReservationSource, StartRequest, Store, StoreError,
-    SubtreeDoneRequest, TaskFilter, TaskInsert, TransitionRequest, Transitioned, UnblockRule,
-    WorkspaceWrite, claim_event, normalize_paths, overlaps_except, overlaps_with, paths_of,
-    pr_file_globs, source_paths, stackable_branch,
+    AddProjectsRequest, BacklogDispatchAssignment, BlockWrite, ClaimRequest, Claimant,
+    CompleteRequest, Cover, EditRequest, ExternalRefDraft, InsertParentRequest, LeaseUpdate,
+    LinkOutcome, LinkPrRequest, LinkedTransition, MoveRequest, Moved, NewTaskPr, Overlap,
+    ParentInserted, PathError, PathsDeclaration, PathsDeclared, PriorityOutcome, PriorityRequest,
+    PushWrite, RelateRequest, Related, RequestAdmission, RequestInsert, ReservationSource,
+    StartRequest, Store, StoreError, SubtreeDoneRequest, TaskFilter, TaskInsert, TransitionRequest,
+    Transitioned, UnblockRule, WorkspaceWrite, claim_event, normalize_paths, overlaps_except,
+    overlaps_with, paths_of, pr_file_globs, source_paths, stackable_branch,
 };
 
 /// A task's live reservations (see `TaskService::reservations`).
@@ -4845,6 +4845,43 @@ impl TaskService {
             return Err(TaskError::BacklogAction(
                 "nothing here is in the backlog, or it sits under a task being planned only: \
                  decide that plan first",
+            ));
+        }
+        moved.sort_by_key(|t| t.id != id);
+        for task in &moved {
+            self.changed(task, TaskEventKind::Started).await;
+        }
+        Ok(moved)
+    }
+
+    /// Starts a backlog subtree and assigns the selected durable destination in one store
+    /// transaction. The target worker may deliver the wake or run after this returns.
+    pub async fn start_and_assign(
+        &self,
+        id: TaskId,
+        assignment: &BacklogDispatchAssignment,
+    ) -> Result<Vec<Task>, TaskError> {
+        if self.store.get_task(id).await?.is_none() {
+            return Err(TaskError::NotFound);
+        }
+        let req = StartRequest {
+            task: id,
+            now: self.clock.now(),
+            event: self.event(
+                id,
+                Actor::Human,
+                TaskEventKind::Started,
+                Some("started by the human and assigned to the selected destination".into()),
+                None,
+            ),
+        };
+        let mut moved = self
+            .store
+            .start_backlog_and_assign(&req, assignment)
+            .await?;
+        if moved.is_empty() {
+            return Err(TaskError::BacklogAction(
+                "nothing here is in the backlog, or it sits under a task being planned only: decide that plan first",
             ));
         }
         moved.sort_by_key(|t| t.id != id);

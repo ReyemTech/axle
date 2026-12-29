@@ -1813,6 +1813,13 @@ pub trait Store: Send + Sync {
     /// returns it to the backlog). A task in the subtree being planned only (the root too) is
     /// not descended into: what is parked under it stays parked.
     async fn start_backlog(&self, req: &StartRequest) -> StoreResult<Vec<Task>>;
+    /// Starts a backlog subtree and durably assigns its selected session wake or fleet run
+    /// in the same transaction. An empty `moved` result means the task was not startable.
+    async fn start_backlog_and_assign(
+        &self,
+        req: &StartRequest,
+        assignment: &BacklogDispatchAssignment,
+    ) -> StoreResult<Vec<Task>>;
     /// Applies `req` (a stale holder's release, `blocked` / `review` / `delivering` → `open`, or its escalation, which keeps the status) only while
     /// `guard` holds, read in the same transaction as the write: `guard.owner` still holds the
     /// task at `guard.version`, the task waits on nobody in Axle (`waiting_on` is not the human

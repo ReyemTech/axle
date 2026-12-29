@@ -605,7 +605,7 @@ pub(super) async fn dispatch_task(
                 .ok_or_else(|| conflict("target_ineligible"))?
         }
         DispatchTarget::Fleet { harness, node } => {
-            let found = targets.fleet.iter().any(|candidate| {
+            let found = targets.response.fleet.iter().any(|candidate| {
                 candidate.harness == *harness && node.as_ref().is_none_or(|n| candidate.node == *n)
             });
             if !found {
@@ -645,23 +645,81 @@ pub(super) async fn dispatch_task(
     }
 
     if task.status == TaskStatus::Backlog {
-        if let Err(error) = state.tasks.start(id).await {
-            let already_started = retrying_pending
-                && state
-                    .store
-                    .get_task(id)
+        let outcome = match &b.target {
+            DispatchTarget::Agent { .. } => {
+                let selected_session =
+                    selected_session.ok_or_else(|| conflict("target_ineligible"))?;
+                if let Err(error) = state
+                    .tasks
+                    .start_and_assign(
+                        id,
+                        &crate::store::BacklogDispatchAssignment::Session {
+                            session: selected_session,
+                            at: state.clock.now(),
+                            token: op.token,
+                            request_id,
+                        },
+                    )
                     .await
-                    .map_err(ApiError::internal)?
-                    .is_some_and(|latest| {
-                        matches!(
-                            latest.status,
-                            TaskStatus::Open | TaskStatus::Planning | TaskStatus::Claimed
-                        )
-                    });
-            if !already_started {
-                return Err(task_err(error));
+                {
+                    if let TaskError::Store(StoreError::Conflict(reason)) = &error {
+                        return Err(conflict(if reason.contains("target") {
+                            "target_ineligible"
+                        } else {
+                            "task_not_dispatchable"
+                        }));
+                    }
+                    let completed = retrying_pending
+                        && state
+                            .store
+                            .operator_task_dispatch(op.token, request_id)
+                            .await
+                            .map_err(ApiError::internal)?
+                            .is_some_and(|previous| previous.completed);
+                    if completed {
+                        return Ok(Json(dispatch_accepted(request_id, b.target)));
+                    }
+                    return Err(task_err(error));
+                }
+                "wake_queued"
             }
-        }
+            DispatchTarget::Fleet { harness, node } => {
+                let placement = crate::service::fleet::Placement {
+                    node: node.clone(),
+                    labels: Vec::new(),
+                    exact: node.is_some(),
+                };
+                let result = crate::http::fleet::service(&state)
+                    .start_backlog_and_request_run(
+                        id,
+                        harness,
+                        placement,
+                        &op.token.to_string(),
+                        op.token,
+                        request_id,
+                    )
+                    .await;
+                if let Err(error) = result {
+                    let completed = retrying_pending
+                        && state
+                            .store
+                            .operator_task_dispatch(op.token, request_id)
+                            .await
+                            .map_err(ApiError::internal)?
+                            .is_some_and(|previous| previous.completed);
+                    if completed {
+                        return Ok(Json(dispatch_accepted(request_id, b.target)));
+                    }
+                    return Err(ApiError::new(StatusCode::CONFLICT, error.to_string()));
+                }
+                "fleet_queued"
+            }
+        };
+        return Ok(Json(DispatchAccepted {
+            request_id: request_id.to_string(),
+            target: b.target,
+            outcome: outcome.into(),
+        }));
     }
     let task = state
         .store

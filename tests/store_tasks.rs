@@ -6,7 +6,7 @@ use axle::clock::{Clock, TestClock};
 use axle::domain::PrLinkedBy;
 use axle::domain::{
     Actor, Address, Eligibility, Importance, Message, MessageId, MessageKind, PlanState, Priority,
-    ProjectId, SessionId, Task, TaskEvent, TaskEventKind, TaskId, TaskStatus, WaitingOn,
+    ProjectId, SessionId, Task, TaskEvent, TaskEventKind, TaskId, TaskStatus, TokenId, WaitingOn,
     WakeAttempt, WakeKind, WakeOutcome, WakeTrigger,
 };
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
@@ -15,9 +15,10 @@ use axle::service::tasks::{
     Placement, Progress, TaskError, TaskService, WorkspaceInput,
 };
 use axle::store::{
-    InboxFilter, LinkOutcome, LinkPrRequest, NewTaskPr, PriorityOutcome, PriorityRequest,
-    Recipient, ReviseTaskEstimateRequest, Store, TaskFilter, TaskInsert, TaskOrder,
-    TaskRequirements, TaskSize, priority_payload,
+    BacklogDispatchAssignment, InboxFilter, LinkOutcome, LinkPrRequest, NewRun, NewTaskPr,
+    OperatorTaskDispatch, PriorityOutcome, PriorityRequest, Recipient, ReviseTaskEstimateRequest,
+    RunPurpose, StartRequest, Store, TaskFilter, TaskInsert, TaskOrder, TaskRequirements, TaskSize,
+    priority_payload,
 };
 
 store_matrix!(estimate_revision_is_atomic_and_append_only, |store: Arc<
@@ -238,6 +239,379 @@ async fn kinds(env: &Env, task: &Task) -> Vec<TaskEventKind> {
         .map(|e| e.kind)
         .collect()
 }
+
+store_matrix!(
+    operator_backlog_dispatch_assignment_failure_rolls_back_start,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let owner = env.session("dispatch-owner", "claude-code").await;
+        let task = env
+            .svc
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: project_of(&owner),
+                    title: "atomic start and dispatch".into(),
+                    requires_plan: Some(false),
+                    backlog: true,
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        let now = env.clock.now();
+        let token = TokenId::new();
+        let request_id = uuid::Uuid::now_v7();
+        assert!(
+            env.store
+                .insert_operator_task_dispatch(&OperatorTaskDispatch {
+                    token,
+                    request_id,
+                    task: task.id,
+                    payload: "session".into(),
+                    completed: false,
+                    created_at: now,
+                })
+                .await
+                .unwrap()
+        );
+        let request = StartRequest {
+            task: task.id,
+            now,
+            event: TaskEvent {
+                id: uuid::Uuid::now_v7(),
+                task_id: task.id,
+                at: now,
+                actor: Actor::Human,
+                kind: TaskEventKind::Started,
+                note: None,
+                payload: None,
+            },
+        };
+        assert!(
+            env.store
+                .start_backlog_and_assign(
+                    &request,
+                    &BacklogDispatchAssignment::Session {
+                        session: SessionId::new(),
+                        at: now,
+                        token,
+                        request_id,
+                    },
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            env.store.get_task(task.id).await.unwrap().unwrap().status,
+            TaskStatus::Backlog
+        );
+        assert!(
+            !env.store
+                .operator_task_dispatch(token, request_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .completed
+        );
+    }
+);
+
+store_matrix!(
+    operator_backlog_dispatch_race_has_one_atomic_assignment,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let one = env.session("dispatch-one", "claude-code").await;
+        let two = env.session("dispatch-two", "claude-code").await;
+        let task = env
+            .svc
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: project_of(&one),
+                    title: "atomic dispatch race".into(),
+                    requires_plan: Some(false),
+                    backlog: true,
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        let request = || {
+            let now = env.clock.now();
+            StartRequest {
+                task: task.id,
+                now,
+                event: TaskEvent {
+                    id: uuid::Uuid::now_v7(),
+                    task_id: task.id,
+                    at: now,
+                    actor: Actor::Human,
+                    kind: TaskEventKind::Started,
+                    note: None,
+                    payload: None,
+                },
+            }
+        };
+        let token_a = TokenId::new();
+        let token_b = TokenId::new();
+        let request_a = uuid::Uuid::now_v7();
+        let request_b = uuid::Uuid::now_v7();
+        for (token, request_id) in [(token_a, request_a), (token_b, request_b)] {
+            assert!(
+                env.store
+                    .insert_operator_task_dispatch(&OperatorTaskDispatch {
+                        token,
+                        request_id,
+                        task: task.id,
+                        payload: "session".into(),
+                        completed: false,
+                        created_at: env.clock.now(),
+                    })
+                    .await
+                    .unwrap()
+            );
+        }
+        let (a, b) = tokio::join!(
+            env.store.start_backlog_and_assign(
+                &request(),
+                &BacklogDispatchAssignment::Session {
+                    session: one.session.id,
+                    at: env.clock.now(),
+                    token: token_a,
+                    request_id: request_a,
+                },
+            ),
+            env.store.start_backlog_and_assign(
+                &request(),
+                &BacklogDispatchAssignment::Session {
+                    session: two.session.id,
+                    at: env.clock.now(),
+                    token: token_b,
+                    request_id: request_b,
+                },
+            ),
+        );
+        assert_ne!(a.is_ok(), b.is_ok());
+        assert_eq!(
+            env.store
+                .pending_wakes(None)
+                .await
+                .unwrap()
+                .iter()
+                .filter(|wake| wake.task == Some(task.id))
+                .count(),
+            1
+        );
+        assert_eq!(
+            env.store.get_task(task.id).await.unwrap().unwrap().status,
+            TaskStatus::Open
+        );
+        let completed = env
+            .store
+            .operator_task_dispatch(
+                if a.is_ok() { token_a } else { token_b },
+                if a.is_ok() { request_a } else { request_b },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(completed.completed);
+    }
+);
+
+store_matrix!(
+    operator_backlog_fleet_admission_failure_rolls_back_start,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let owner = env.session("fleet-dispatch", "claude-code").await;
+        let queued_task = env.task(&owner, Eligibility::default()).await;
+        let now = env.clock.now();
+        let run_id = axle::domain::FleetRunId::new();
+        let existing = NewRun {
+            id: run_id,
+            task: queued_task.id,
+            harness: "codex".into(),
+            purpose: RunPurpose::Work,
+            requested_by: "test".into(),
+            reason: "manual".into(),
+            max_runtime_minutes: 60,
+            max_retries: 0,
+            require_node: None,
+            require_labels: Vec::new(),
+            now,
+            max_live: None,
+            unreserved_only: false,
+        };
+        assert!(env.store.fleet_queue_run(&existing).await.unwrap().is_ok());
+        let backlog = env
+            .svc
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: project_of(&owner),
+                    title: "fleet dispatch rollback".into(),
+                    requires_plan: Some(false),
+                    backlog: true,
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        let request = StartRequest {
+            task: backlog.id,
+            now,
+            event: TaskEvent {
+                id: uuid::Uuid::now_v7(),
+                task_id: backlog.id,
+                at: now,
+                actor: Actor::Human,
+                kind: TaskEventKind::Started,
+                note: None,
+                payload: None,
+            },
+        };
+        let token = TokenId::new();
+        let request_id = uuid::Uuid::now_v7();
+        assert!(
+            env.store
+                .insert_operator_task_dispatch(&OperatorTaskDispatch {
+                    token,
+                    request_id,
+                    task: backlog.id,
+                    payload: "fleet".into(),
+                    completed: false,
+                    created_at: now,
+                })
+                .await
+                .unwrap()
+        );
+        let conflicting = NewRun {
+            task: backlog.id,
+            ..existing
+        };
+        assert!(
+            env.store
+                .start_backlog_and_assign(
+                    &request,
+                    &BacklogDispatchAssignment::Fleet {
+                        run: conflicting,
+                        token,
+                        request_id
+                    },
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            env.store
+                .get_task(backlog.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            TaskStatus::Backlog
+        );
+    }
+);
+
+store_matrix!(
+    operator_backlog_fleet_assignment_commits_with_start,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let owner = env.session("fleet-assignment", "claude-code").await;
+        let backlog = env
+            .svc
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: project_of(&owner),
+                    title: "fleet assignment success".into(),
+                    requires_plan: Some(false),
+                    backlog: true,
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        let now = env.clock.now();
+        let token = TokenId::new();
+        let request_id = uuid::Uuid::now_v7();
+        assert!(
+            env.store
+                .insert_operator_task_dispatch(&OperatorTaskDispatch {
+                    token,
+                    request_id,
+                    task: backlog.id,
+                    payload: "fleet".into(),
+                    completed: false,
+                    created_at: now,
+                })
+                .await
+                .unwrap()
+        );
+        let run = NewRun {
+            id: axle::domain::FleetRunId::new(),
+            task: backlog.id,
+            harness: "codex".into(),
+            purpose: RunPurpose::Work,
+            requested_by: "device".into(),
+            reason: "manual".into(),
+            max_runtime_minutes: 60,
+            max_retries: 0,
+            require_node: None,
+            require_labels: Vec::new(),
+            now,
+            max_live: None,
+            unreserved_only: false,
+        };
+        let request = StartRequest {
+            task: backlog.id,
+            now,
+            event: TaskEvent {
+                id: uuid::Uuid::now_v7(),
+                task_id: backlog.id,
+                at: now,
+                actor: Actor::Human,
+                kind: TaskEventKind::Started,
+                note: None,
+                payload: None,
+            },
+        };
+        env.store
+            .start_backlog_and_assign(
+                &request,
+                &BacklogDispatchAssignment::Fleet {
+                    run: run.clone(),
+                    token,
+                    request_id,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            env.store
+                .get_task(backlog.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            TaskStatus::Open
+        );
+        assert_eq!(
+            env.store.fleet_run(run.id).await.unwrap().unwrap().task_id,
+            backlog.id
+        );
+        assert!(
+            env.store
+                .operator_task_dispatch(token, request_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .completed
+        );
+    }
+);
 
 store_matrix!(concurrent_claims_have_one_winner, |store: Arc<
     dyn Store,

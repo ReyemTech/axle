@@ -1900,6 +1900,14 @@ impl Store for PostgresStore {
         PostgresStore::start_backlog(self, req).await
     }
 
+    async fn start_backlog_and_assign(
+        &self,
+        req: &crate::store::StartRequest,
+        assignment: &crate::store::BacklogDispatchAssignment,
+    ) -> StoreResult<Vec<Task>> {
+        PostgresStore::start_backlog_and_assign(self, req, assignment).await
+    }
+
     async fn transition_task(&self, req: &TransitionRequest) -> StoreResult<Option<Transitioned>> {
         PostgresStore::transition_task(self, req).await
     }

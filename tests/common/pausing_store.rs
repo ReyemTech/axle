@@ -1525,6 +1525,14 @@ impl Store for PausingStore {
         self.before("start_backlog").await;
         self.inner.start_backlog(req).await
     }
+    async fn start_backlog_and_assign(
+        &self,
+        req: &StartRequest,
+        assignment: &BacklogDispatchAssignment,
+    ) -> StoreResult<Vec<Task>> {
+        self.before("start_backlog_and_assign").await;
+        self.inner.start_backlog_and_assign(req, assignment).await
+    }
     async fn transition_task(&self, req: &TransitionRequest) -> StoreResult<Option<Transitioned>> {
         self.before("transition_task").await;
         self.maybe_fail("transition_task")?;

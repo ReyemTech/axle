@@ -2011,6 +2011,18 @@ impl Store for MeteredStore {
         self.timed("start_backlog", self.inner.start_backlog(req))
             .await
     }
+
+    async fn start_backlog_and_assign(
+        &self,
+        req: &StartRequest,
+        assignment: &super::BacklogDispatchAssignment,
+    ) -> StoreResult<Vec<Task>> {
+        self.timed(
+            "start_backlog_and_assign",
+            self.inner.start_backlog_and_assign(req, assignment),
+        )
+        .await
+    }
     async fn transition_task(&self, req: &TransitionRequest) -> StoreResult<Option<Transitioned>> {
         self.timed("transition_task", self.inner.transition_task(req))
             .await

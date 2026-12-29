@@ -1,4 +1,5 @@
-use sqlx::{PgRow, Row};
+use sqlx::Row;
+use sqlx::postgres::PgRow;
 
 use crate::store::{OperatorTaskDispatch, StoreResult};
 

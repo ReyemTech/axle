@@ -42,9 +42,9 @@ impl SqliteStore {
         .await?;
         row.map(|r| {
             Ok(OperatorTaskDispatch {
-                token: uuid_of(r.try_get("token_id")?)?.into(),
+                token: uuid_of::<crate::domain::TokenId>(r.try_get("token_id")?)?,
                 request_id: uuid_of(r.try_get("request_id")?)?,
-                task: uuid_of(r.try_get("task_id")?)?.into(),
+                task: uuid_of::<crate::domain::TaskId>(r.try_get("task_id")?)?,
                 payload: r.try_get("payload")?,
                 completed: r.try_get::<i64, _>("completed")? != 0,
                 created_at: ts::dec(r.try_get("created_at")?)?,
