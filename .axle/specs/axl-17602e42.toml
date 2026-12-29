@@ -1,0 +1,19 @@
+[[spec]]
+name = "worktree-add-safe-inputs"
+run = "cargo test --test cli worktree_add_"
+expect = "fail"
+
+[[spec]]
+name = "worktree-cleanup-preview"
+run = "cargo test --test cli worktree_cleanup_preview_"
+expect = "fail"
+
+[[spec]]
+name = "worktree-cleanup-safe-run"
+run = "cargo test --test cli worktree_cleanup_run_"
+expect = "fail"
+
+[[spec]]
+name = "worktree-cleanup-evidence-scope"
+run = "cargo test --test server worktree_cleanup_evidence_"
+expect = "fail"
