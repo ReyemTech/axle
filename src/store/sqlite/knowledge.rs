@@ -7,8 +7,8 @@ use time::OffsetDateTime;
 
 use crate::domain::{AgentId, FindingId};
 use crate::store::knowledge::{
-    embedding_bytes, embedding_of, fold_previous, query_terms, search_text, status_step,
-    supersedes, unchanged,
+    brings_back, embedding_bytes, embedding_of, fold_previous, query_terms, search_text,
+    status_step, supersedes, unchanged,
 };
 use crate::store::{
     Finding, FindingEmbeddingWrite, FindingEvent, FindingEventKind, FindingFilter, FindingKind,
@@ -149,7 +149,48 @@ impl SqliteStore {
         let now = ts::enc(f.now);
         let task = f.task.map(|t| t.to_string());
         let search = search_text(f.title, f.body);
-        // BEGIN IMMEDIATE holds the one write lock: the open row read here is the one updated.
+        // BEGIN IMMEDIATE holds the one write lock: no forget commits between this check and
+        // the write below, and the open row read here is the one updated.
+        if let Some(since) = f.guard_since {
+            let rows = sqlx::query(
+                "SELECT f.id, f.title, f.fold_key, MAX(e.at) AS at
+                   FROM project_findings f
+                   JOIN project_finding_events e ON e.scope_id = ?1 AND e.finding_id = f.id
+                  WHERE f.scope_id = ?1 AND f.kind = ?3 AND f.status = 'archived'
+                    AND (f.project_id = ?2 OR f.project_id IN
+                         (SELECT id FROM projects WHERE scope_id = ?1 AND merged_into = ?2))
+                    AND e.event = 'archived' AND json_extract(e.previous, '$.forgotten') = 1
+                    AND e.at > ?4
+                  GROUP BY f.id, f.title, f.fold_key
+                  ORDER BY at DESC",
+            )
+            .bind(in_scope)
+            .bind(&project)
+            .bind(f.kind.as_str())
+            .bind(ts::enc(since))
+            .fetch_all(&mut *tx)
+            .await?;
+            for r in &rows {
+                let (id, title, key): (String, String, Option<String>) = (
+                    r.try_get("id")?,
+                    r.try_get("title")?,
+                    r.try_get("fold_key")?,
+                );
+                if brings_back(f, fold.as_deref(), &title, key.as_deref()) {
+                    let at: String = r.try_get("at")?;
+                    let finding = read(&mut tx, in_scope, &id)
+                        .await?
+                        .ok_or_else(|| StoreError::Corrupt(format!("finding {id} vanished")))?;
+                    return Ok(PostedFinding {
+                        finding,
+                        folded: false,
+                        superseded: vec![],
+                        unchanged: false,
+                        forgotten_at: Some(ts::dec(&at)?),
+                    });
+                }
+            }
+        }
         let open: Option<String> = match &fold {
             Some(key) => {
                 sqlx::query_scalar(
@@ -179,6 +220,7 @@ impl SqliteStore {
                         folded: false,
                         superseded: vec![],
                         unchanged: true,
+                        forgotten_at: None,
                     });
                 }
                 sqlx::query(
@@ -297,6 +339,7 @@ impl SqliteStore {
             folded: open.is_some(),
             superseded,
             unchanged: false,
+            forgotten_at: None,
         })
     }
 
@@ -386,14 +429,18 @@ impl SqliteStore {
         Ok(Some((f, events)))
     }
 
-    pub(super) async fn set_finding_status(&self, c: &FindingStatusChange) -> StoreResult<bool> {
+    pub(super) async fn set_finding_status(
+        &self,
+        c: &FindingStatusChange<'_>,
+    ) -> StoreResult<bool> {
         let in_scope = self.db.scope();
         let id = c.id.to_string();
         let mut tx = self.db.write().await?;
         let Some(cur) = read(&mut tx, in_scope, &id).await? else {
             return Ok(false);
         };
-        let Some((status, pinned, kind, prev)) = status_step(c.action, cur.status, cur.pinned)
+        let Some((status, pinned, kind, prev)) =
+            status_step(c.action, cur.status, cur.pinned, c.reason)
         else {
             return Ok(false);
         };

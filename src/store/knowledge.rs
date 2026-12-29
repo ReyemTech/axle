@@ -5,7 +5,14 @@
 //!   and [`fold_key`] (updating it and recording a `folded` event with the replaced values);
 //!   a `failed` note also supersedes the open `patch_summary` with that fold key; a `doc` post
 //!   whose title, body and tags equal the open doc's writes nothing (`unchanged`);
-//! - `set_finding_status` resolves, archives, pins or unpins, guarded on the current state;
+//! - `set_finding_status` resolves, archives, forgets, pins or unpins, guarded on the current
+//!   state; a forget is an archive whose `archived` event records `forgotten` and its reason
+//!   (the event kinds are a CHECK list, so it needs no migration);
+//! - a post with `guard_since` is refused, in the same transaction that would write it, when
+//!   it would bring back a note forgotten after that time ([`brings_back`]): it writes
+//!   nothing and returns the forgotten note with `forgotten_at`. On Postgres a guarded post
+//!   and a forget take the same per-scope lock, so a forget cannot commit between the check
+//!   and the write; on SQLite the one write lock does it;
 //! - `set_finding_embedding` stores a vector only while the note's title and body are the
 //!   ones embedded; a fold clears it, so `list_findings_needing_embedding` lists the note
 //!   again.
@@ -86,6 +93,9 @@ pub enum FindingAction {
     Resolve,
     /// Any status but `archived` to `archived`.
     Archive,
+    /// An archive with a reason ([`FindingStatusChange::reason`]): its event records
+    /// `forgotten`, and the service refuses an agent's re-post of it for a while.
+    Forget,
     /// Unpinned to pinned.
     Pin,
     /// Pinned to unpinned.
@@ -110,6 +120,9 @@ pub struct NewProjectFinding<'a> {
     /// `None`: the owner, through the UI.
     pub author: Option<AgentId>,
     pub now: OffsetDateTime,
+    /// Refuse the post if it would bring back a note forgotten after this time (`None`: no
+    /// guard, as for the owner re-adding one).
+    pub guard_since: Option<OffsetDateTime>,
 }
 
 /// What `post_finding` did.
@@ -122,6 +135,9 @@ pub struct PostedFinding {
     pub superseded: Vec<FindingId>,
     /// A `doc` post equal to the open doc: nothing was written.
     pub unchanged: bool,
+    /// The post would bring back `finding`, forgotten at this time, inside the guard:
+    /// nothing was written.
+    pub forgotten_at: Option<OffsetDateTime>,
 }
 
 /// A stored note's vector.
@@ -194,9 +210,11 @@ pub struct FindingFilter<'a> {
 
 /// A curation step (`set_finding_status`).
 #[derive(Debug, Clone, Copy)]
-pub struct FindingStatusChange {
+pub struct FindingStatusChange<'a> {
     pub id: FindingId,
     pub action: FindingAction,
+    /// What a `Forget` records as its reason; other actions ignore it.
+    pub reason: Option<&'a str>,
     /// `None`: the owner.
     pub agent: Option<AgentId>,
     pub now: OffsetDateTime,
@@ -252,6 +270,32 @@ pub(crate) fn supersedes(kind: FindingKind) -> &'static [FindingKind] {
         FindingKind::Suggestion => &[FindingKind::Suggestion],
         FindingKind::Doc => &[FindingKind::Doc],
     }
+}
+
+/// The reason `e` recorded when it forgot its note; `None` when it is not a forget.
+pub fn forgotten_reason(e: &FindingEvent) -> Option<&str> {
+    let p = e.previous.as_ref()?;
+    if e.event != FindingEventKind::Archived || p.get("forgotten")? != &Value::Bool(true) {
+        return None;
+    }
+    Some(p.get("reason").and_then(Value::as_str).unwrap_or_default())
+}
+
+/// Whether a post of `f` (fold key `fold`) would bring back a forgotten note of its kind with
+/// `title` and `key`: the same fold key, or the same title, case and spacing aside.
+pub(crate) fn brings_back(
+    f: &NewProjectFinding<'_>,
+    fold: Option<&str>,
+    title: &str,
+    key: Option<&str>,
+) -> bool {
+    let norm = |s: &str| {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    (fold.is_some() && fold == key) || norm(f.title) == norm(title)
 }
 
 /// A `doc` post that changes nothing of the open doc (title, body, tags) writes nothing.
@@ -322,9 +366,20 @@ pub(crate) fn status_step(
     action: FindingAction,
     status: FindingStatus,
     pinned: bool,
+    reason: Option<&str>,
 ) -> Option<(FindingStatus, bool, FindingEventKind, Value)> {
     use FindingAction as A;
     match action {
+        A::Forget if status != FindingStatus::Archived => Some((
+            FindingStatus::Archived,
+            pinned,
+            FindingEventKind::Archived,
+            serde_json::json!({
+                "status": status.as_str(),
+                "forgotten": true,
+                "reason": reason.unwrap_or_default(),
+            }),
+        )),
         A::Resolve if status == FindingStatus::Open => Some((
             FindingStatus::Resolved,
             pinned,

@@ -23,6 +23,7 @@ pg_scope_matrix!(
             tags: &[],
             author: Some(w.me.agent.id),
             now: T0,
+            guard_since: None,
         };
         let f = w.a.post_finding(&post).await.unwrap().finding;
         let filter = FindingFilter {
@@ -51,6 +52,7 @@ pg_scope_matrix!(
         let step = FindingStatusChange {
             id: f.id,
             action: FindingAction::Archive,
+            reason: None,
             agent: None,
             now: T0,
         };

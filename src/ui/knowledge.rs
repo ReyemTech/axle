@@ -1,7 +1,7 @@
 //! Knowledge in the UI: the project page's Knowledge section, with **Findings** (each note's
 //! kind, title, paths, evidence, author, age and status in words, filters by kind and status,
-//! a row expanding to its body and history; the owner's Pin, Unpin, Resolve and Archive) and
-//! **Docs** (one row per open doc, by name, with Archive), the doc page (a doc's Markdown
+//! a row expanding to its body and history; the owner's Pin, Unpin, Resolve, Archive and
+//! Forget) and **Docs** (one row per open doc, by name, with Archive and Forget), the doc page (a doc's Markdown
 //! rendered, any version), and the task page's short list of the notes linked to the task.
 //! Titles, bodies, paths and evidence are agent-written: the templates frame them as peer
 //! text, askama escapes them, and Markdown goes through the sanitising renderer.
@@ -149,6 +149,8 @@ pub struct HistoryRow {
     pub at: Stamp,
     /// A fold's replaced title, agent-written.
     pub replaced: Option<String>,
+    /// A forget's reason, agent-written.
+    pub reason: Option<String>,
 }
 
 /// One note on the project page.
@@ -235,8 +237,13 @@ pub async fn panel(
             .unwrap_or_default();
         let mut history = Vec::with_capacity(events.len());
         for e in events {
+            let reason = crate::store::forgotten_reason(&e).map(str::to_string);
             history.push(HistoryRow {
-                event: e.event.as_str(),
+                event: if reason.is_some() {
+                    "forgotten"
+                } else {
+                    e.event.as_str()
+                },
                 by: match e.agent {
                     Some(a) => labels.agent_label(a).await?,
                     None => "you".into(),
@@ -251,6 +258,7 @@ pub async fn panel(
                             .map(str::to_string)
                     })
                     .flatten(),
+                reason,
             });
         }
         rows.push(FindingRow {
@@ -514,15 +522,19 @@ pub async fn for_task(
 
 #[derive(Deserialize)]
 pub struct ActForm {
-    /// `pin`, `unpin`, `resolve` or `archive`.
+    /// `pin`, `unpin`, `resolve`, `archive` or `forget`.
     action: String,
+    /// A forget's reason; empty: the owner's default.
+    #[serde(default)]
+    reason: String,
     #[serde(flatten)]
     filters: FindingsQuery,
 }
 
 /// `POST /ui/projects/{id}/findings/{finding}` (`csrf`, `action`, the filters): the owner
-/// pins, unpins, resolves or archives a note of this project, then back to the section with
-/// the same filters. A step that no longer applies (already resolved) changes nothing.
+/// pins, unpins, resolves, archives or forgets a note of this project, then back to the
+/// section with the same filters. A forget by the owner does not stop the owner re-adding
+/// it; it stops agents for `knowledge::FORGET_GUARD_DAYS`. A step that no longer applies (already resolved) changes nothing.
 pub async fn act(
     State(state): State<AppState>,
     Path((id, finding)): Path<(String, String)>,
@@ -537,6 +549,7 @@ pub async fn act(
         "unpin" => FindingAction::Unpin,
         "resolve" => FindingAction::Resolve,
         "archive" => FindingAction::Archive,
+        "forget" => FindingAction::Forget,
         _ => return Err(UiError::BadRequest("Unknown finding action.")),
     };
     let Some((f, _)) = state.store.get_finding(fid).await? else {
@@ -547,15 +560,35 @@ pub async fn act(
     if home != Some(project.id) {
         return Err(UiError::NotFound("No such finding."));
     }
-    state
-        .store
-        .set_finding_status(&FindingStatusChange {
-            id: fid,
-            action,
-            agent: None,
-            now: state.clock.now(),
-        })
-        .await?;
+    if action == FindingAction::Forget {
+        let reason = Some(form.reason.trim())
+            .filter(|r| !r.is_empty())
+            .unwrap_or("forgotten by the owner");
+        crate::service::knowledge::forget(
+            &*state.store,
+            project.id,
+            None,
+            fid,
+            reason,
+            state.clock.now(),
+        )
+        .await
+        .map_err(|e| match e {
+            crate::service::knowledge::KnowledgeError::Invalid(m) => UiError::Invalid(m),
+            crate::service::knowledge::KnowledgeError::Store(e) => e.into(),
+        })?;
+    } else {
+        state
+            .store
+            .set_finding_status(&FindingStatusChange {
+                id: fid,
+                action,
+                reason: None,
+                agent: None,
+                now: state.clock.now(),
+            })
+            .await?;
+    }
     if f.kind == FindingKind::Doc {
         return Ok(Redirect::to(&format!("/ui/projects/{}#docs", project.id)).into_response());
     }

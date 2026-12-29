@@ -2110,7 +2110,7 @@ pub trait Store: Send + Sync {
     -> StoreResult<Option<(Finding, Vec<FindingEvent>)>>;
     /// Resolves, archives, pins or unpins a note; `false` when the step does not apply to
     /// its current state or the note is missing.
-    async fn set_finding_status(&self, c: &FindingStatusChange) -> StoreResult<bool>;
+    async fn set_finding_status(&self, c: &FindingStatusChange<'_>) -> StoreResult<bool>;
     /// Stores a note's vector; `false` when its text changed since `seen_updated_at`.
     async fn set_finding_embedding(&self, w: &FindingEmbeddingWrite<'_>) -> StoreResult<bool>;
     /// Notes not archived whose vector is missing or from another model, oldest first.

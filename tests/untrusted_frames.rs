@@ -528,6 +528,11 @@ store_matrix!(every_catalog_tool_frames_peer_text, |store: Arc<
             &s.reader,
             json!({"kind": "fact", "title": "reader finding"}),
         ),
+        (
+            "knowledge_forget",
+            &s.reader,
+            json!({"id": s.note, "reason": "no longer true"}),
+        ),
         ("delegation_list", &s.reader, json!({"task": s.task})),
         ("delegation_get", &s.reader, json!({"id": s.delegation})),
         // The seeded task never ran on the fleet: a refusal (the run's own framing is

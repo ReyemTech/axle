@@ -12,7 +12,7 @@
 //! lock: at worst unrelated work serialises.
 //!
 //! The classes differ from every other two-key class (`TASK_LOCK` "axlw", `MERGE_LOCK`
-//! "axlm", the settings, limits, rollup, forge, delivery-merges and import locks, and the
+//! "axlm", the settings, limits, rollup, forge, delivery-merges, findings-forget and import locks, and the
 //! delegation lock "dlgs"). The leader lease uses the one-key form, which Postgres keeps
 //! apart from two-key locks (`objsubid` 1 against 2), so it never meets these either.
 

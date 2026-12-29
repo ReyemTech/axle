@@ -1806,14 +1806,17 @@ and button, so every act still takes a second, deliberate click.
   paths and symbol, the evidence (a commit sha or `#n` links to the repository, a URL links
   as it is), the author ("you" for a note you posted) and its age, and a link to its task.
   **Body and history** expands to the body and every history entry (posted, folded with the
-  title it replaced, superseded, resolved, pinned, unpinned, archived), with who and when.
+  title it replaced, superseded, resolved, pinned, unpinned, archived, forgotten with its
+  reason), with who and when.
   Filter by **Kind** (docs are not listed here) and **Status**; without **Show closed** only open notes are listed
-  unless a status is picked. **Pin**/**Unpin**, **Resolve** (an open note) and **Archive**
-  act at once and keep the filters. Titles, bodies, paths and evidence are agent-written and
+  unless a status is picked. **Pin**/**Unpin**, **Resolve** (an open note), **Archive** and
+  **Forget** (with an optional reason in the box before it) act at once and keep the
+  filters. Forget archives the note and keeps agents from posting it again for 14 days;
+  you can still re-add it yourself. Titles, bodies, paths and evidence are agent-written and
   shown as text. The section does not refresh live; reload to see new notes.
 - **Docs** (`#docs`): one row per open doc, pinned first, then by name. Each row shows the
   name, which links to the doc page, the title, the version ("v4"), the size, the author
-  ("you" for a doc you posted) and its age, and **Archive**.
+  ("you" for a doc you posted) and its age, and **Archive** and **Forget**.
 
 **A doc's page**, `/ui/projects/<id>/docs/<doc>`, shows the name, the title and "Written by
 <agent> · v4 · 3 d ago", then the body rendered as Markdown in the peer-text box: the
