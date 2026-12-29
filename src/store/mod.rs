@@ -45,6 +45,7 @@ mod messages;
 mod metrics;
 mod needs_you;
 mod notices;
+mod operator_dispatch;
 mod options;
 mod patch_drift;
 mod plugin_installs;
@@ -99,6 +100,7 @@ pub use messages::*;
 pub use metrics::*;
 pub use needs_you::*;
 pub use notices::*;
+pub use operator_dispatch::*;
 pub use options::*;
 pub use patch_drift::*;
 pub use plugin_installs::*;
@@ -1201,6 +1203,25 @@ pub trait Store: Send + Sync {
     async fn replace_token(&self, old: TokenId, new_hash: &str) -> StoreResult<()>;
 
     // ---- tasks ----
+
+    /// Inserts an operator dispatch idempotency record once. `false` means the scoped
+    /// `(token, request_id)` already exists; callers compare its stored task and payload.
+    async fn insert_operator_task_dispatch(
+        &self,
+        request: &OperatorTaskDispatch,
+    ) -> StoreResult<bool>;
+    /// Reads an operator dispatch idempotency record by the authenticating token and request.
+    async fn operator_task_dispatch(
+        &self,
+        token: TokenId,
+        request_id: uuid::Uuid,
+    ) -> StoreResult<Option<OperatorTaskDispatch>>;
+    /// Marks a dispatch request complete. Duplicate completion is harmless.
+    async fn complete_operator_task_dispatch(
+        &self,
+        token: TokenId,
+        request_id: uuid::Uuid,
+    ) -> StoreResult<()>;
 
     /// Inserts a new task, its extra participating projects, its `created` event and the first
     /// message of its thread in one transaction. `token` is the writer's token. A child task is

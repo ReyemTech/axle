@@ -1195,6 +1195,42 @@ impl Store for MeteredStore {
         out
     }
 
+    async fn insert_operator_task_dispatch(
+        &self,
+        request: &super::OperatorTaskDispatch,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "insert_operator_task_dispatch",
+            self.inner.insert_operator_task_dispatch(request),
+        )
+        .await
+    }
+
+    async fn operator_task_dispatch(
+        &self,
+        token: TokenId,
+        request_id: uuid::Uuid,
+    ) -> StoreResult<Option<super::OperatorTaskDispatch>> {
+        self.timed(
+            "operator_task_dispatch",
+            self.inner.operator_task_dispatch(token, request_id),
+        )
+        .await
+    }
+
+    async fn complete_operator_task_dispatch(
+        &self,
+        token: TokenId,
+        request_id: uuid::Uuid,
+    ) -> StoreResult<()> {
+        self.timed(
+            "complete_operator_task_dispatch",
+            self.inner
+                .complete_operator_task_dispatch(token, request_id),
+        )
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn insert_task(
         &self,

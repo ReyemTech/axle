@@ -831,6 +831,34 @@ impl Store for PausingStore {
         self.inner.replace_token(old, new_hash).await
     }
 
+    async fn insert_operator_task_dispatch(
+        &self,
+        request: &OperatorTaskDispatch,
+    ) -> StoreResult<bool> {
+        self.before("insert_operator_task_dispatch").await;
+        self.inner.insert_operator_task_dispatch(request).await
+    }
+
+    async fn operator_task_dispatch(
+        &self,
+        token: TokenId,
+        request_id: uuid::Uuid,
+    ) -> StoreResult<Option<OperatorTaskDispatch>> {
+        self.before("operator_task_dispatch").await;
+        self.inner.operator_task_dispatch(token, request_id).await
+    }
+
+    async fn complete_operator_task_dispatch(
+        &self,
+        token: TokenId,
+        request_id: uuid::Uuid,
+    ) -> StoreResult<()> {
+        self.before("complete_operator_task_dispatch").await;
+        self.inner
+            .complete_operator_task_dispatch(token, request_id)
+            .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn insert_task(
         &self,

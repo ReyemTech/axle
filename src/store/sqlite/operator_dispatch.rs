@@ -1,0 +1,73 @@
+use sqlx::Row;
+
+use crate::store::{OperatorTaskDispatch, StoreResult};
+
+use super::SqliteStore;
+use super::common::{ts, uuid_of};
+
+impl SqliteStore {
+    pub(super) async fn insert_operator_task_dispatch(
+        &self,
+        request: &OperatorTaskDispatch,
+    ) -> StoreResult<bool> {
+        let mut tx = self.db.write().await?;
+        let result = sqlx::query(
+            "INSERT INTO operator_task_dispatches (token_id, request_id, task_id, payload, created_at)\n\
+             VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (token_id, request_id) DO NOTHING",
+        )
+        .bind(request.token.to_string())
+        .bind(request.request_id.to_string())
+        .bind(request.task.to_string())
+        .bind(&request.payload)
+        .bind(ts::enc(request.created_at))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub(super) async fn operator_task_dispatch(
+        &self,
+        token: crate::domain::TokenId,
+        request_id: uuid::Uuid,
+    ) -> StoreResult<Option<OperatorTaskDispatch>> {
+        let mut conn = self.db.read().await?;
+        let row = sqlx::query(
+            "SELECT token_id, request_id, task_id, payload, completed, created_at\n\
+             FROM operator_task_dispatches WHERE token_id = ?1 AND request_id = ?2",
+        )
+        .bind(token.to_string())
+        .bind(request_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?;
+        row.map(|r| {
+            Ok(OperatorTaskDispatch {
+                token: uuid_of(r.try_get("token_id")?)?.into(),
+                request_id: uuid_of(r.try_get("request_id")?)?,
+                task: uuid_of(r.try_get("task_id")?)?.into(),
+                payload: r.try_get("payload")?,
+                completed: r.try_get::<i64, _>("completed")? != 0,
+                created_at: ts::dec(r.try_get("created_at")?)?,
+            })
+        })
+        .transpose()
+    }
+
+    pub(super) async fn complete_operator_task_dispatch(
+        &self,
+        token: crate::domain::TokenId,
+        request_id: uuid::Uuid,
+    ) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
+        sqlx::query(
+            "UPDATE operator_task_dispatches SET completed = 1\n\
+             WHERE token_id = ?1 AND request_id = ?2",
+        )
+        .bind(token.to_string())
+        .bind(request_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}

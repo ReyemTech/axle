@@ -22,15 +22,16 @@ use super::{
     ExtensionApprovalWrite, ExtensionAudit, ExtensionAuditWrite, ExtensionConfigReviewWrite,
     ExtensionRegistry, ExtensionRegistryWrite, InFlight, InboxFilter, InsertParentRequest,
     LinkOutcome, LinkPrRequest, LinkedTransition, MessageReceipt, MoveRequest, Moved,
-    NewEnrollment, NewToken, OutboxCursor, OutboxRow, PackSetting, ParentInserted, PendingChange,
-    PendingChangeWrite, PendingWakeEffect, PendingWakeEffectSettlement, PollOutcome, PrSnapshot,
-    Priced, Pricer, PriorityOutcome, PriorityRequest, ProjectActivity, ProjectsAdded, PushWrite,
-    RankWrite, Recipient, RegistryConfigReviewWrite, RelateRequest, Related, RepriceRow,
-    RequestAdmission, RequestInsert, RequirementsOutcome, RequirementsRequest, Reservation,
-    ReviewMarkWrite, ReviewWrite, ReviseTaskEstimateRequest, SignalInsert, SnapshotFileWrite,
-    SourceDisable, StageMove, StageMoved, StagesApplied, Store, StoreResult, StoredUsage,
-    TaskFilter, TaskInsert, TaskPush, TransitionRequest, Transitioned, UnblockRule, UsageBatch,
-    UsageFilter, UsageGroup, UsageRow, UsageWritten, WorkspaceWrite,
+    NewEnrollment, NewToken, OperatorTaskDispatch, OutboxCursor, OutboxRow, PackSetting,
+    ParentInserted, PendingChange, PendingChangeWrite, PendingWakeEffect,
+    PendingWakeEffectSettlement, PollOutcome, PrSnapshot, Priced, Pricer, PriorityOutcome,
+    PriorityRequest, ProjectActivity, ProjectsAdded, PushWrite, RankWrite, Recipient,
+    RegistryConfigReviewWrite, RelateRequest, Related, RepriceRow, RequestAdmission, RequestInsert,
+    RequirementsOutcome, RequirementsRequest, Reservation, ReviewMarkWrite, ReviewWrite,
+    ReviseTaskEstimateRequest, SignalInsert, SnapshotFileWrite, SourceDisable, StageMove,
+    StageMoved, StagesApplied, Store, StoreResult, StoredUsage, TaskFilter, TaskInsert, TaskPush,
+    TransitionRequest, Transitioned, UnblockRule, UsageBatch, UsageFilter, UsageGroup, UsageRow,
+    UsageWritten, WorkspaceWrite,
 };
 use super::{AgentMatch, ForgeRepoSync, ForgeRepoSyncOutcome, OptionSearch, TaskMatch};
 use super::{ClaimReceiver, Cover, ReceiverClaim, ReceiverLease};
@@ -86,6 +87,7 @@ mod messages;
 mod metrics;
 mod needs_you;
 mod notices;
+mod operator_dispatch;
 mod options;
 mod patch_drift;
 mod process_metrics;
@@ -1241,6 +1243,29 @@ impl Store for SqliteStore {
 
     async fn replace_token(&self, old: TokenId, new_hash: &str) -> StoreResult<()> {
         SqliteStore::replace_token(self, old, new_hash).await
+    }
+
+    async fn insert_operator_task_dispatch(
+        &self,
+        request: &OperatorTaskDispatch,
+    ) -> StoreResult<bool> {
+        SqliteStore::insert_operator_task_dispatch(self, request).await
+    }
+
+    async fn operator_task_dispatch(
+        &self,
+        token: TokenId,
+        request_id: uuid::Uuid,
+    ) -> StoreResult<Option<OperatorTaskDispatch>> {
+        SqliteStore::operator_task_dispatch(self, token, request_id).await
+    }
+
+    async fn complete_operator_task_dispatch(
+        &self,
+        token: TokenId,
+        request_id: uuid::Uuid,
+    ) -> StoreResult<()> {
+        SqliteStore::complete_operator_task_dispatch(self, token, request_id).await
     }
 
     #[allow(clippy::too_many_arguments)]
