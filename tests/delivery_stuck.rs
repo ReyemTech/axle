@@ -308,3 +308,134 @@ store_matrix!(
         assert!(found[0].tasks.iter().any(|(id, _)| *id == today.id));
     }
 );
+
+store_matrix!(
+    a_failed_closed_pr_note_is_sent_on_the_next_pass,
+    |store: Arc<dyn Store>| async move {
+        use common::pausing_store::PausingStore;
+        let ps = PausingStore::new(store);
+        let f = fx(ps.clone(), T0).await;
+        let t = f.delivering("Ory prototype", 12).await;
+        f.read(12, PrState::Closed).await;
+        f.store
+            .report_turn(
+                f.owner.session.id,
+                Some(TurnState::Idle),
+                Some(WakeChannel::CodexAppServer),
+                f.clock.now() - Duration::seconds(6),
+            )
+            .await
+            .unwrap();
+        f.clock.advance(Duration::minutes(61));
+        f.store
+            .touch_heartbeat(f.owner.session.id, f.clock.now())
+            .await
+            .unwrap();
+        let notes = || async {
+            f.store
+                .task_thread(t.id)
+                .await
+                .unwrap()
+                .iter()
+                .filter(|m| m.subject.as_deref() == Some("PR #12 closed without merging"))
+                .count()
+        };
+        // The note fails: nothing is posted and nothing marks it sent.
+        ps.fail_once("insert_message_once");
+        assert_eq!(f.delivery.closed_pr_pass().await.unwrap(), 0);
+        assert_eq!(notes().await, 0);
+        // The next pass sends it, once.
+        assert_eq!(f.delivery.closed_pr_pass().await.unwrap(), 1);
+        assert_eq!(f.delivery.closed_pr_pass().await.unwrap(), 0);
+        assert_eq!(notes().await, 1);
+        let wakes = f
+            .store
+            .count_wake_attempts(&AttemptQuery {
+                kind: WakeKind::Wake,
+                outcome: WakeOutcome::Sent,
+                session: None,
+                task: Some(t.id),
+                from_agent: None,
+                triggers: Some(vec![WakeTrigger::PrClosed]),
+                since: T0,
+                per_prompt: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(wakes, 1);
+    }
+);
+
+store_matrix!(
+    a_merged_parent_with_a_child_in_pr_counts_for_no_releases,
+    |store: Arc<dyn Store>| async move {
+        let f = fx(store, T0).await;
+        let mut d = f
+            .store
+            .get_project_delivery(f.project.id)
+            .await
+            .unwrap()
+            .unwrap();
+        d.release_source = ReleaseSource::None;
+        f.store.set_project_delivery(&d, None, None).await.unwrap();
+        let parent = f
+            .tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: f.project.id,
+                    title: "Parent".into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        let child = f
+            .tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: f.project.id,
+                    parent_id: Some(parent.id),
+                    title: "Child".into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        for (t, n) in [(&child, 31), (&parent, 30)] {
+            f.tasks.claim(&f.owner, t.id).await.unwrap();
+            f.delivery
+                .link_pr(
+                    Caller::Agent(&f.owner),
+                    t.id,
+                    &format!("https://github.com/acme/web/pull/{n}"),
+                )
+                .await
+                .unwrap();
+            f.tasks
+                .complete(
+                    &f.owner,
+                    t.id,
+                    Completion {
+                        summary: "shipped".into(),
+                        ..Completion::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        // The parent's own PR merges; its child is still in PR, so it shows In PR.
+        f.delivery.advance(parent.id).await.unwrap();
+        let shown = f.task(&parent).await;
+        assert_eq!(shown.status, TaskStatus::Delivering);
+        assert_eq!(shown.delivery_stage, Some(DeliveryStage::InPr));
+        let found = no_release_projects(&*f.store, f.clock.now()).await.unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(
+            found[0].tasks.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            [parent.id],
+            "the parent counts by its own stage; the child is still in PR"
+        );
+    }
+);

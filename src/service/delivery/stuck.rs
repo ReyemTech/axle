@@ -23,7 +23,8 @@ pub const PR_CLOSED_GRACE: Duration = Duration::hours(1);
 /// How long the oldest task at Merged waits with no release recorded since its merge before
 /// the "No releases" card shows (immediately when the project has no release source).
 pub const NO_RELEASE_AFTER: Duration = Duration::days(3);
-/// The engine mark that makes the closed-PR note and wake once per PR and head.
+/// The engine mark set once the closed-PR note is in the thread, so later passes skip the
+/// PR at that head without reading the thread again.
 pub const PR_CLOSED_RULE: &str = "pr_closed_note";
 
 /// When the last PR of `stack` closed, when every PR in it is closed without merging; `None`
@@ -66,9 +67,10 @@ impl NoReleases {
     }
 }
 
-/// The projects with Released on and a delivering task at its own Merged stage, where either
-/// the release source is `none`, or the oldest such merge is `NO_RELEASE_AFTER` old and no
-/// version has been recorded since it.
+/// The projects with Released on and a delivering task whose own furthest stage (its
+/// `task_stages`, not the `delivery_stage` a parent derives from its children) is Merged,
+/// where either the release source is `none`, or the oldest such merge is
+/// `NO_RELEASE_AFTER` old and no version has been recorded since it.
 pub async fn no_release_projects(
     store: &dyn Store,
     now: OffsetDateTime,
@@ -89,20 +91,30 @@ pub async fn no_release_projects(
         })
         .await?
         .into_iter()
-        .filter(|t| t.delivery_stage == Some(DeliveryStage::Merged))
         .filter(|t| on.iter().any(|d| d.project_id == t.project_id))
         .collect();
     if merged.is_empty() {
         return Ok(Vec::new());
     }
     let ids: Vec<TaskId> = merged.iter().map(|t| t.id).collect();
-    // Its own Merged stage: a parent that only follows its children has none.
-    let at: HashMap<TaskId, OffsetDateTime> = store
-        .task_stages_of(&ids)
-        .await?
+    // Each task's own stages: a parent shows the minimum of its children, so its own PR's
+    // furthest stage decides (none for a parent that only follows its children).
+    let mut own: HashMap<TaskId, (DeliveryStage, Option<OffsetDateTime>)> = HashMap::new();
+    for r in store.task_stages_of(&ids).await? {
+        let e = own.entry(r.task_id).or_insert((r.stage, None));
+        e.0 = e.0.max(r.stage);
+        if r.stage == DeliveryStage::Merged {
+            e.1 = Some(r.reached_at);
+        }
+    }
+    let at: HashMap<TaskId, OffsetDateTime> = own
         .into_iter()
-        .filter(|r| r.stage == DeliveryStage::Merged && !r.implied)
-        .map(|r| (r.task_id, r.reached_at))
+        .filter_map(|(id, (furthest, merged))| {
+            (furthest == DeliveryStage::Merged)
+                .then_some(merged)
+                .flatten()
+                .map(|a| (id, a))
+        })
         .collect();
     let mut found = Vec::new();
     for d in on {
@@ -140,8 +152,11 @@ pub async fn no_release_projects(
 
 impl DeliveryService {
     /// Notes once, and wakes the owner's agent once, for each delivering task whose every PR
-    /// has been closed without merging for `PR_CLOSED_GRACE` (`put_engine_mark` per PR and
-    /// head guards it, so workers running together post it once). Returns how many it noted.
+    /// has been closed without merging for `PR_CLOSED_GRACE`. The note goes in first, keyed
+    /// by its subject (`insert_message_once`, so workers running together post it once and
+    /// only the one that posted it wakes); the `PR_CLOSED_RULE` mark is set after, so a pass
+    /// that fails or stops before the note is in tries again next time. A failure for one
+    /// task is logged and the rest go on. Returns how many it noted.
     pub async fn closed_pr_pass(&self) -> Result<usize, DeliveryError> {
         let now = self.clock.now();
         let delivering = self
@@ -159,7 +174,8 @@ impl DeliveryService {
         for p in self.store.task_prs(&ids).await? {
             stacks.entry(p.task_id).or_default().push(p);
         }
-        let mut noted = 0;
+        // The stuck tasks, each with its current PR and that PR's key.
+        let mut stuck = Vec::new();
         for t in delivering {
             let Some(stack) = stacks.get(&t.id) else {
                 continue;
@@ -173,40 +189,79 @@ impl DeliveryService {
             let (Some(number), Some(key)) = (pr.number, pr_key(pr)) else {
                 continue;
             };
-            let detail = serde_json::json!({ "task": t.id.to_string() });
-            let first = self
-                .store
-                .put_engine_mark(&EngineMarkWrite {
-                    key: &key,
-                    head_sha: pr.head_sha.as_deref().unwrap_or_default(),
-                    rule: PR_CLOSED_RULE,
-                    detail: &detail,
-                    now,
-                })
-                .await?;
-            if !first {
+            stuck.push((t, pr.clone(), number, key));
+        }
+        if stuck.is_empty() {
+            return Ok(0);
+        }
+        let keys: Vec<PrKey> = stuck.iter().map(|(.., k)| k.clone()).collect();
+        let marks = self.store.engine_marks_of(&keys).await?;
+        let mut noted = 0;
+        for (t, pr, number, key) in stuck {
+            let head = pr.head_sha.as_deref().unwrap_or_default();
+            if marks
+                .iter()
+                .any(|m| m.key == key && m.rule == PR_CLOSED_RULE && m.head_sha == head)
+            {
                 continue;
             }
-            self.engine_note(
-                &t,
-                format!("PR #{number} closed without merging"),
-                format!(
-                    "PR #{number} ({}) was closed without merging, and the task has no other \
-                     open or merged PR, so it can never leave In PR on its own. Link a \
-                     replacement PR with `task_update {{ pr }}`, or say in this thread why the \
-                     task is done without one. The owner sees a \"PR closed unmerged\" card \
-                     with Complete anyway, Back to open and Cancel.",
-                    pr.url
-                ),
-                true,
-                WakeTrigger::PrClosed,
-                TaskEventKind::CiChanged,
-                None,
-            )
-            .await?;
-            noted += 1;
+            match self.closed_pr_note(&t, &pr, number, &key, head, now).await {
+                Ok(true) => noted += 1,
+                Ok(false) => {}
+                Err(e) => eprintln!("axl: closed-PR note for task {}: {e}", t.id),
+            }
         }
         Ok(noted)
+    }
+
+    /// The closed-PR note for `task`, its wake when this call posted it, then the mark.
+    /// Whether this call posted the note.
+    async fn closed_pr_note(
+        &self,
+        task: &crate::domain::Task,
+        pr: &TaskPr,
+        number: i64,
+        key: &PrKey,
+        head: &str,
+        now: OffsetDateTime,
+    ) -> Result<bool, DeliveryError> {
+        let held = super::followup::owner_lines(&*self.store, task, now).await;
+        let mut body = format!(
+            "PR #{number} ({}) was closed without merging, and the task has no other open or \
+             merged PR, so it can never leave In PR on its own. Link a replacement PR with \
+             `task_update {{ pr }}`, or say in this thread why the task is done without one. \
+             The owner sees a \"PR closed unmerged\" card with Complete anyway, Back to open \
+             and Cancel.",
+            pr.url
+        );
+        if !held.is_empty() {
+            body = format!("{body}\n{held}");
+        }
+        let note = self.system_note(
+            task,
+            format!("PR #{number} closed without merging"),
+            body,
+            true,
+        );
+        let posted = self.store.insert_message_once(&note).await?;
+        if let Some(note) = &posted {
+            self.notifier().message_created(note).await;
+            self.notifier()
+                .changed(task, TaskEventKind::CiChanged)
+                .await;
+            self.wake_for_github(task, WakeTrigger::PrClosed).await;
+        }
+        let detail = serde_json::json!({ "task": task.id.to_string() });
+        self.store
+            .put_engine_mark(&EngineMarkWrite {
+                key,
+                head_sha: head,
+                rule: PR_CLOSED_RULE,
+                detail: &detail,
+                now,
+            })
+            .await?;
+        Ok(posted.is_some())
     }
 
     /// Turns the project's Released stage off (`set_stages` without it), so its merged tasks
