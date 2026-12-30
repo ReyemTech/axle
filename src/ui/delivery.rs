@@ -448,7 +448,7 @@ pub fn review_status(pr: &TaskPr, max_rounds: i64) -> Option<ReviewStatus> {
     };
     let rounds = if max_rounds <= 0 {
         format!("{} review rounds", pr.review_rounds)
-    } else if pr.review_rounds >= max_rounds {
+    } else if pr.review_rounds >= max_rounds && pr.review_marks.next_counted() {
         format!(
             "review cap reached ({} of {max_rounds} rounds)",
             pr.review_rounds

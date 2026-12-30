@@ -456,6 +456,48 @@ async fn review_cap_shows_in_needs_you_until_the_cap_is_raised() {
 }
 
 #[tokio::test]
+async fn a_clean_round_at_the_cap_is_no_review_cap() {
+    use axle::store::ReviewWrite;
+    let app = with_token().await;
+    let cookie = app.login().await;
+    let (agent, task) = linked(&app).await;
+    read_by_github(&app, &task, "change", CiState::Passing).await;
+    set_setting(&app, &agent, "review.max_rounds", serde_json::json!(1)).await;
+    // One clean review: the next round is a re-check, which Axle still requests.
+    assert!(
+        app.state
+            .store
+            .record_review(&ReviewWrite {
+                task: task.id,
+                number: 12,
+                review_state: axle::domain::ReviewState::Commented,
+                comment_cursor: 0,
+                review_cursor: 0,
+                rounds: Some(1),
+                repo: "acme/web".into(),
+                codex_commits: vec!["aaaaaaa1".into()],
+                codex_clean_commits: vec!["aaaaaaa1".into()],
+                findings: Vec::new(),
+                settled: Vec::new(),
+                note: None,
+                now: app.clock.now(),
+            })
+            .await
+            .unwrap()
+    );
+    let board = app.get("/ui/needs", Some(&cookie)).await;
+    assert!(
+        texts(&board, "article[data-need=review-cap]").is_empty(),
+        "{}",
+        board.body
+    );
+    let page = app
+        .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
+        .await;
+    assert!(!flat(&page).contains("review cap reached"), "{}", page.body);
+}
+
+#[tokio::test]
 async fn a_review_round_without_a_write_token_shows_in_needs_you() {
     use axle::store::{ReviewMark, ReviewMarkWrite};
     let app = with_token().await;

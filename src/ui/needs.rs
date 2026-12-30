@@ -3422,7 +3422,7 @@ async fn review_cap_needs(
         }
         let cap = effective.review_max_rounds();
         let at = pr.checked_at.unwrap_or(task.updated_at);
-        if pr.review_rounds >= cap || pr.review_marks.ceiling_reached(cap) {
+        if pr.review_marks.capped(pr.review_rounds, cap) {
             capped.push((task, pr, cap, at));
         } else if let Some(head) = pr.head_sha.as_deref()
             && pr
@@ -3455,19 +3455,21 @@ async fn review_cap_needs(
                 None => None,
             },
             task_title: None,
-            preview: Some(if pr.review_rounds >= cap {
-                format!(
-                    "{} of {cap} review rounds on PR #{number}",
-                    pr.review_rounds
-                )
-            } else {
-                format!(
-                    "Re-check ceiling reached on PR #{number}: {} reviews, {} of {cap} counted \
+            preview: Some(
+                if pr.review_rounds >= cap && pr.review_marks.next_counted() {
+                    format!(
+                        "{} of {cap} review rounds on PR #{number}",
+                        pr.review_rounds
+                    )
+                } else {
+                    format!(
+                        "Re-check ceiling reached on PR #{number}: {} reviews, {} of {cap} counted \
                      rounds",
-                    pr.review_marks.codex_commits.len(),
-                    pr.review_rounds
-                )
-            }),
+                        pr.review_marks.codex_commits.len(),
+                        pr.review_rounds
+                    )
+                },
+            ),
             plan_html: None,
             plan_only: false,
             plan_model: None,

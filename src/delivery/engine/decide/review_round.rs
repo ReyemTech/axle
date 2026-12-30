@@ -26,7 +26,7 @@ use crate::delivery::engine::model::{CheckRollup, PrSnapshot};
 use crate::delivery::engine::review::{
     ReviewRound as Round, blocking_rounds, distinct_rounds, rechecks, reviewed,
 };
-use crate::domain::review_ceiling;
+use crate::domain::review_capped;
 use crate::service::delivery::review_rounds::{REQUEST_MARKER, request_head};
 use crate::store::EngineMark;
 
@@ -701,7 +701,6 @@ pub fn rule(
     let count = reviews - rechecks(&blocking) as i64;
     let counted = blocking.last().copied().unwrap_or(true);
     let max = ctx.review_max_rounds;
-    let ceiling = review_ceiling(max);
     let pr = pr_label(s);
     let suffix = lapsed.map_or_else(String::new, |at| {
         format!(
@@ -712,7 +711,7 @@ pub fn rule(
     });
     let key_tail = lapsed.map_or_else(String::new, |at| format!(":after:{}", at.unix_timestamp()));
     let capped = counted && count >= max;
-    if capped || reviews >= ceiling {
+    if review_capped(count, max, counted, reviews) {
         let what = if capped {
             format!("review cap reached ({count} of {max} rounds)")
         } else {
