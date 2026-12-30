@@ -1776,7 +1776,8 @@ store_matrix!(plan_auto_gates_each_failure_stays_manual, |store: Arc<
         "add a setting",
     )
     .await;
-    env.set("work.plan_low", serde_json::json!(["docs/**"])).await;
+    env.set("work.plan_low", serde_json::json!(["docs/**"]))
+        .await;
     // Inferred options: lettered paths in the plan text.
     check(
         &["docs/cli.md"],
@@ -1820,27 +1821,28 @@ store_matrix!(plan_auto_gates_each_failure_stays_manual, |store: Arc<
 
 // Only declared paths decide: negated migration and setting words pass, and a literal file
 // is high risk only when a high glob matches it, not merely overlaps it.
-store_matrix!(plan_auto_gates_literal_paths_and_negated_words, |store: Arc<
-    dyn Store,
->| async move {
-    let env = Env::new(store);
-    env.auto("15m").await;
-    env.set(
-        "delivery.auto_merge_tiers",
-        serde_json::json!({"high": ["**/*secret*"], "low": [], "default": "high"}),
-    )
-    .await;
-    let lead = env.session("mac").await;
-    let plan_text = "No migration; no new query, setting or migration.";
-    let task = env.small(&lead, &["docs/web-ui.md"]).await;
-    let (_, _, state) = env.submit(&lead, &task, plan_text, None).await;
-    assert!(matches!(state, PlanAutoState::Pending { .. }), "{state:?}");
-    let task = env.small(&lead, &["docs/secrets.md"]).await;
-    let (_, msg, state) = env.submit(&lead, &task, plan_text, None).await;
-    let reasons = manual(&state);
-    assert!(has(&reasons, "high-risk"), "{reasons:?}");
-    assert!(env.job(&msg).await.is_none());
-});
+store_matrix!(
+    plan_auto_gates_literal_paths_and_negated_words,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        env.auto("15m").await;
+        env.set(
+            "delivery.auto_merge_tiers",
+            serde_json::json!({"high": ["**/*secret*"], "low": [], "default": "high"}),
+        )
+        .await;
+        let lead = env.session("mac").await;
+        let plan_text = "No migration; no new query, setting or migration.";
+        let task = env.small(&lead, &["docs/web-ui.md"]).await;
+        let (_, _, state) = env.submit(&lead, &task, plan_text, None).await;
+        assert!(matches!(state, PlanAutoState::Pending { .. }), "{state:?}");
+        let task = env.small(&lead, &["docs/secrets.md"]).await;
+        let (_, msg, state) = env.submit(&lead, &task, plan_text, None).await;
+        let reasons = manual(&state);
+        assert!(has(&reasons, "high-risk"), "{reasons:?}");
+        assert!(env.job(&msg).await.is_none());
+    }
+);
 
 store_matrix!(plan_auto_gates_unrequested_plan_is_queued, |store: Arc<
     dyn Store,
