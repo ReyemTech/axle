@@ -591,6 +591,151 @@ store_matrix!(pickup_ignores_a_live_planning_claim, |store: Arc<
     assert_eq!(env.reserved_task(&s).await, Some(hot.id));
 });
 
+/// An urgent task `by` created three minutes before `T0`; `plan` makes it need a plan.
+async fn urgent_task(env: &Env, by: &Resolved, title: &str, plan: bool) -> Task {
+    env.to(T0 - Duration::minutes(3));
+    let t = env
+        .create(
+            by,
+            NewTask {
+                title: title.into(),
+                requires_plan: Some(plan),
+                ..NewTask::default()
+            },
+        )
+        .await;
+    let t = env
+        .tasks
+        .set_priority(Caller::Human, t.id, axle::domain::Priority::Urgent)
+        .await
+        .unwrap();
+    assert_eq!(t.needs_plan(), plan);
+    t
+}
+
+/// A worker at `work.max_parallel_builds` = 1 with one live build claim, idle a minute (so
+/// resume does not nudge it first), offered an urgent task (`plan`: one that needs a plan).
+/// `subagent` also opens a subagent, putting it at the subagent cap too; `drafting` also has
+/// it drafting a plan (a live `planning` claim).
+async fn at_the_build_cap(
+    store: Arc<dyn Store>,
+    plan: bool,
+    subagent: bool,
+    drafting: bool,
+) -> (Env, Resolved, Task) {
+    let env = Env::new(store);
+    let author = env.session("author").await;
+    let hot = urgent_task(&env, &author, "next up", plan).await;
+    env.to(T0);
+    let s = env.session("worker").await;
+    let held = env.open(&s, "held work").await;
+    assert!(matches!(
+        env.tasks.claim(&s, held.id).await.unwrap(),
+        ClaimOutcome::Claimed(_)
+    ));
+    if subagent {
+        env.store
+            .record_delegation(&DelegationDispatch {
+                session: s.session.id,
+                agent: s.agent.id,
+                project: s.agent.project_id,
+                call_id: Some("build"),
+                description: "build the held task",
+                brief: "build it",
+                model: None,
+                subagent_type: Some("general-purpose"),
+                isolation: None,
+                task_hints: &[],
+                launch: None,
+                now: env.clock.now(),
+            })
+            .await
+            .unwrap();
+    }
+    // Before the worker is idle, so the new task's own wake does not reserve it.
+    if drafting {
+        let draft = env
+            .create(
+                &s,
+                NewTask {
+                    title: "planning work".into(),
+                    requires_plan: Some(true),
+                    ..NewTask::default()
+                },
+            )
+            .await;
+        let ClaimOutcome::Claimed(claimed) = env.tasks.claim(&s, draft.id).await.unwrap() else {
+            panic!("claim");
+        };
+        assert_eq!(claimed.status, TaskStatus::Planning);
+    }
+    env.idle(&s, 1).await;
+    env.set(&s, "work.autonomy", json!("pickup")).await;
+    env.set(&s, "work.max_parallel_builds", json!(1)).await;
+    (env, s, hot)
+}
+
+// A plan takes no build slot: pick up offers it to a session at its build cap, as `route()`.
+store_matrix!(pickup_offers_a_plan_task_at_the_build_cap, |store: Arc<
+    dyn Store,
+>| async move {
+    let (env, s, hot) = at_the_build_cap(store, true, false, false).await;
+    assert_eq!(env.tick().await.routed, 1);
+    assert_eq!(env.reserved_task(&s).await, Some(hot.id));
+});
+
+store_matrix!(pickup_holds_a_build_task_at_the_build_cap, |store: Arc<
+    dyn Store,
+>| async move {
+    let (env, s, _) = at_the_build_cap(store, false, false, false).await;
+    assert_eq!(env.tick().await.routed, 0);
+    assert_eq!(env.reserved_task(&s).await, None);
+});
+
+// Nor does the subagent cap hold a plan back (`pickup_waits_for_a_live_claim_at_the_cap`
+// holds a build task there).
+store_matrix!(
+    pickup_offers_a_plan_task_at_the_subagent_cap,
+    |store: Arc<dyn Store>| async move {
+        let (env, s, hot) = at_the_build_cap(store, true, true, false).await;
+        assert_eq!(env.tick().await.routed, 1);
+        assert_eq!(env.reserved_task(&s).await, Some(hot.id));
+    }
+);
+
+store_matrix!(
+    pickup_respects_the_plan_cap_at_the_build_cap,
+    |store: Arc<dyn Store>| async move {
+        let (env, s, _) = at_the_build_cap(store, true, false, true).await;
+        env.set(&s, "work.max_parallel_plans", json!(1)).await;
+        assert_eq!(env.tick().await.routed, 0);
+        assert_eq!(env.reserved_task(&s).await, None);
+        let skipped = env
+            .store
+            .wake_attempts(
+                &AttemptQuery {
+                    kind: WakeKind::Wake,
+                    outcome: WakeOutcome::Skipped,
+                    session: Some(s.session.id),
+                    task: None,
+                    from_agent: None,
+                    triggers: None,
+                    since: T0 - Duration::days(1),
+                    per_prompt: false,
+                },
+                50,
+            )
+            .await
+            .unwrap();
+        assert!(
+            skipped
+                .iter()
+                .any(|a| a.detail.as_deref() == Some("live_plan_cap: 1/1")),
+            "{skipped:?}"
+        );
+    }
+);
+
 store_matrix!(
     autonomy_excludes_idle_coordinator_parent_from_cap,
     |store: Arc<dyn Store>| async move {

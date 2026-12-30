@@ -1,0 +1,11 @@
+[[spec]]
+name = "pickup-offers-plan-task-at-build-cap"
+run = "cargo nextest run --features pg-tests -E 'test(/^autonomy_pickup::pickup_offers_a_plan_task_at_the_build_cap/)'"
+
+[[spec]]
+name = "pickup-holds-build-task-at-build-cap"
+run = "cargo nextest run --features pg-tests -E 'test(/^autonomy_pickup::pickup_holds_a_build_task_at_the_build_cap/)'"
+
+[[spec]]
+name = "pickup-respects-plan-cap-at-build-cap"
+run = "cargo nextest run --features pg-tests -E 'test(/^autonomy_pickup::pickup_respects_the_plan_cap_at_the_build_cap/)'"
