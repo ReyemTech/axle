@@ -15,7 +15,7 @@ impl PostgresStore {
     ) -> StoreResult<()> {
         let mut tx = self.db.write().await?;
         // A sync holding the row keeps it; finishing sees the new commit and reads again.
-        sqlx::query("INSERT INTO effects_queue(scope_id,id,kind,effect_key,payload_ref,max_attempts,next_attempt_at,created_at,updated_at) VALUES($1,gen_random_uuid(),$2,$3,$4,10,$5,$5,$5) ON CONFLICT(scope_id,kind,effect_key) DO UPDATE SET payload_ref=excluded.payload_ref,state=CASE WHEN effects_queue.state='leased' THEN 'leased' ELSE 'pending' END,attempts=CASE WHEN effects_queue.state='leased' THEN effects_queue.attempts ELSE 0 END,next_attempt_at=CASE WHEN effects_queue.state='leased' THEN effects_queue.next_attempt_at ELSE excluded.next_attempt_at END,updated_at=excluded.updated_at")
+        sqlx::query("INSERT INTO effects_queue(scope_id,id,kind,effect_key,payload_ref,max_attempts,next_attempt_at,created_at,updated_at) VALUES($1,gen_random_uuid(),$2,$3,$4,10,$5,$5,$5) ON CONFLICT(scope_id,kind,effect_key) DO UPDATE SET payload_ref=excluded.payload_ref,state=CASE WHEN effects_queue.state='leased' THEN 'leased' ELSE 'pending' END,attempts=CASE WHEN effects_queue.state='leased' THEN effects_queue.attempts ELSE 0 END,next_attempt_at=CASE WHEN effects_queue.state='leased' THEN effects_queue.next_attempt_at ELSE excluded.next_attempt_at END,last_error_message=CASE WHEN effects_queue.payload_ref<>excluded.payload_ref THEN NULL ELSE effects_queue.last_error_message END,updated_at=excluded.updated_at")
             .bind(self.db.scope_id().as_uuid()).bind(PROJECT_CONFIG_SYNC)
             .bind(project.as_uuid().to_string()).bind(commit).bind(now)
             .execute(&mut *tx).await?;
@@ -56,12 +56,25 @@ impl PostgresStore {
     ) -> StoreResult<bool> {
         let mut tx = self.db.write().await?;
         // Every right-hand side reads the row as it was, so `payload_ref<>$4` is a newer push.
-        let n = sqlx::query("UPDATE effects_queue SET state=CASE WHEN payload_ref<>$4 THEN 'pending' WHEN $5::boolean AND attempts>=max_attempts THEN 'dead' ELSE 'pending' END,attempts=CASE WHEN payload_ref<>$4 OR NOT $5::boolean THEN 0 ELSE attempts END,next_attempt_at=CASE WHEN payload_ref<>$4 THEN $7 ELSE $6 END,payload_ref=CASE WHEN payload_ref=$4 THEN '' ELSE payload_ref END,last_error_class=CASE WHEN $5::boolean THEN $8 END,lease_token=NULL,lease_until=NULL,updated_at=$7 WHERE scope_id=$1 AND id=$2 AND lease_token=$3 AND state='leased'")
+        let n = sqlx::query("UPDATE effects_queue SET state=CASE WHEN payload_ref<>$4 THEN 'pending' WHEN $5::boolean AND attempts>=max_attempts THEN 'dead' ELSE 'pending' END,attempts=CASE WHEN payload_ref<>$4 OR NOT $5::boolean THEN 0 ELSE attempts END,next_attempt_at=CASE WHEN payload_ref<>$4 THEN $7 ELSE $6 END,payload_ref=CASE WHEN payload_ref=$4 THEN '' ELSE payload_ref END,last_error_class=CASE WHEN $5::boolean THEN $8 END,last_error_message=CASE WHEN payload_ref<>$4 THEN NULL WHEN $5::boolean THEN $9 ELSE NULL END,lease_token=NULL,lease_until=NULL,updated_at=$7 WHERE scope_id=$1 AND id=$2 AND lease_token=$3 AND state='leased'")
             .bind(self.db.scope_id().as_uuid()).bind(f.id).bind(f.token).bind(&f.seen).bind(f.failed)
-            .bind(f.next).bind(f.now).bind(PROJECT_CONFIG_SYNC)
+            .bind(f.next).bind(f.now).bind(PROJECT_CONFIG_SYNC).bind(&f.error_message)
             .execute(&mut *tx).await?.rows_affected();
         tx.commit().await?;
         Ok(n == 1)
+    }
+
+    pub(super) async fn project_config_sync_error(
+        &self,
+        project: crate::domain::ProjectId,
+    ) -> StoreResult<Option<String>> {
+        Ok(sqlx::query_scalar("SELECT last_error_message FROM effects_queue WHERE scope_id=$1 AND kind=$2 AND effect_key=$3")
+            .bind(self.db.scope_id().as_uuid())
+            .bind(PROJECT_CONFIG_SYNC)
+            .bind(project.as_uuid().to_string())
+            .fetch_optional(&mut *self.db.read().await?)
+            .await?
+            .flatten())
     }
 
     pub(super) async fn enqueue_effect(&self, effect: &NewQueuedEffect) -> StoreResult<bool> {

@@ -1030,7 +1030,7 @@ async fn page_with(
             )
         }
     };
-    let file_errors = state
+    let mut file_errors: Vec<FileError> = state
         .store
         .refused_config_snapshots()
         .await?
@@ -1039,6 +1039,29 @@ async fn page_with(
         .filter(|(p, _)| p.is_none_or(|p| Some(p) == project_of(scope)))
         .map(|(_, e)| e)
         .collect();
+    if let Some(project) = project_of(scope) {
+        let message = state.store.project_config_sync_error(project).await?;
+        let last_good = ctx
+            .live
+            .iter()
+            .filter(|snapshot| {
+                snapshot.project_id == Some(project.as_uuid())
+                    && snapshot.path == crate::settings::ConfigFile::Repo.path()
+            })
+            .max_by_key(|snapshot| snapshot.created_at);
+        if let Some((message, last_good)) = message.zip(last_good) {
+            file_errors.push(FileError {
+                head: "The project repository is currently unreadable:".into(),
+                reasons: vec![format!(
+                    "Axle cannot currently read this repository. Check that the GitHub App can access it. {message}"
+                )],
+                in_use: format!(
+                    "The last good project config, @ {}, is still in use until the repository can be read again.",
+                    short(&last_good.commit)
+                ),
+            });
+        }
+    }
     let lock_pending = ctx.pending_rows(None);
     let registry_pending = ctx
         .pending

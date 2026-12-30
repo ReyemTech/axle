@@ -3481,6 +3481,8 @@ pub trait Store: Send + Sync {
         &self,
         finish: &ProjectConfigSyncFinish,
     ) -> StoreResult<bool>;
+    /// The most recent project config repository read failure, if any.
+    async fn project_config_sync_error(&self, project: ProjectId) -> StoreResult<Option<String>>;
     /// In one transaction, only while the source still serves `poll.expect_rev`: the seen
     /// commit, `apply`, and `change` (superseding every open change of its kind and subject).
     /// `false`: the source moved or is gone and nothing was written.

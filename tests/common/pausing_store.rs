@@ -4375,6 +4375,9 @@ impl Store for PausingStore {
         self.before("finish_project_config_sync").await;
         self.inner.finish_project_config_sync(finish).await
     }
+    async fn project_config_sync_error(&self, project: ProjectId) -> StoreResult<Option<String>> {
+        self.inner.project_config_sync_error(project).await
+    }
     async fn record_source_poll(&self, poll: &SourcePollWrite) -> StoreResult<bool> {
         self.before("record_source_poll").await;
         self.inner.record_source_poll(poll).await

@@ -3728,6 +3728,9 @@ impl Store for PostgresStore {
     ) -> StoreResult<bool> {
         PostgresStore::finish_project_config_sync(self, finish).await
     }
+    async fn project_config_sync_error(&self, project: ProjectId) -> StoreResult<Option<String>> {
+        PostgresStore::project_config_sync_error(self, project).await
+    }
     async fn record_source_poll(&self, poll: &crate::store::SourcePollWrite) -> StoreResult<bool> {
         PostgresStore::record_source_poll(self, poll).await
     }

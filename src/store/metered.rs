@@ -5295,6 +5295,13 @@ impl Store for MeteredStore {
         )
         .await
     }
+    async fn project_config_sync_error(&self, project: ProjectId) -> StoreResult<Option<String>> {
+        self.timed(
+            "project_config_sync_error",
+            self.inner.project_config_sync_error(project),
+        )
+        .await
+    }
     async fn record_source_poll(&self, poll: &SourcePollWrite) -> StoreResult<bool> {
         self.timed("record_source_poll", self.inner.record_source_poll(poll))
             .await

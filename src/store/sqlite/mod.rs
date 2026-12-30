@@ -3711,6 +3711,9 @@ impl Store for SqliteStore {
     ) -> StoreResult<bool> {
         SqliteStore::finish_project_config_sync(self, finish).await
     }
+    async fn project_config_sync_error(&self, project: ProjectId) -> StoreResult<Option<String>> {
+        SqliteStore::project_config_sync_error(self, project).await
+    }
     async fn record_source_poll(&self, poll: &crate::store::SourcePollWrite) -> StoreResult<bool> {
         SqliteStore::record_source_poll(self, poll).await
     }
