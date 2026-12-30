@@ -1,8 +1,9 @@
-//! Attention page benchmarks: what `/ui/`, `/ui/board` and `/ui/needs` cost on a server with
-//! history. Ignored by default; they seed a production-shaped dataset (`tests/common/bench.rs`:
-//! 500 tasks across every status with their PRs, 20,000 more task events, 5,000 messages,
-//! engine marks, process observations and the wake log, all times `AXL_BENCH_SCALE` / 0.1) and
-//! print each page's wall time and its store calls by method:
+//! UI page benchmarks: what `/ui/`, `/ui/board`, `/ui/needs` and `/ui/metrics` (`metrics_page`,
+//! with `Seeder::metrics`' velocity history and, on Postgres, its statements' plans) cost on a
+//! server with history. Ignored by default; they seed a production-shaped dataset
+//! (`tests/common/bench.rs`: 500 tasks across every status with their PRs, 20,000 more task
+//! events, 5,000 messages, engine marks, process observations and the wake log, all times
+//! `AXL_BENCH_SCALE` / 0.1) and print each page's wall time and its store calls by method:
 //!
 //! ```sh
 //! cargo test --release --test misc bench_ui:: -- --ignored --nocapture
@@ -655,5 +656,144 @@ mod scope_filter {
                 .await
                 .expect("reset");
         }
+    }
+}
+
+// `/ui/metrics` on a server with delivery history: `attention_pages`' tasks with the
+// delivery facts (`Seeder::delivery`), the process observations and wake log
+// (`Seeder::process`), and the velocity history (`Seeder::metrics`: feature trees, spans,
+// `checked` events, merge files, merge-queue events, releases). GETs the page over 30 and
+// 90 days, for every project and for one, printing each like `attention_pages`. On
+// Postgres it then prints `EXPLAIN (ANALYZE, BUFFERS)` of the page's heaviest statements,
+// run on the raw pool (scope bound) with the store's own SQL over 30 days (the follow-up
+// days over the 90-day page's 180).
+//
+// ```sh
+// AXL_BENCH_SCALE=1 AXL_TEST_PG_URL=… cargo test --release --features pg-tests --test misc bench_ui::metrics_page -- --ignored --nocapture
+// ```
+bench_matrix!(
+    metrics_page,
+    |store: Arc<dyn axle::store::Store>, raw: common::RawDb| async move {
+        let token = common::token(&*store).await;
+        let scale = common::bench::scale() / 0.1;
+        let n = |x: f64| (x * scale) as i64;
+        let mut sizes = Sizes::at(0.0);
+        sizes.tasks = n(500.0);
+        sizes.sessions = n(600.0);
+        sizes.observations = n(20_000.0);
+        sizes.merges = n(20_000.0);
+        sizes.waits = n(10_000.0);
+        let seeder = Seeder::new(raw.clone(), token, sizes).await;
+        let backend = seeder.backend();
+        let started = Instant::now();
+        seeder.base().await;
+        seeder.tasks().await;
+        seeder.metrics().await;
+        seeder.task_flow(&*store).await;
+        seeder.delivery().await;
+        seeder.process().await;
+        seeder.analyze().await;
+        println!(
+            "SEED {backend} {sizes:?} in {:.1}s",
+            started.elapsed().as_secs_f64()
+        );
+        let clock = Arc::new(axle::clock::TestClock::new(seeder.now));
+        let config = ServerConfig::from_lookup(|k| match k {
+            "DATABASE_URL" => Some("sqlite::memory:".into()),
+            "AXL_UI_AUTH" => Some("none".into()),
+            _ => None,
+        })
+        .unwrap();
+        let state = AppState::new(store, clock, config);
+        let one = seeder.project_id(0);
+        for page in [
+            "/ui/metrics?days=30".to_string(),
+            "/ui/metrics?days=90".to_string(),
+            format!("/ui/metrics?days=30&project={one}"),
+            format!("/ui/metrics?days=90&project={one}"),
+        ] {
+            let mut best = f64::MAX;
+            let mut worst = 0.0f64;
+            let mut first = None;
+            for _ in 0..RUNS {
+                let (ms, calls) = get(&state, &page).await;
+                best = best.min(ms);
+                worst = worst.max(ms);
+                first.get_or_insert((ms, calls));
+            }
+            let (first_ms, calls) = first.unwrap();
+            let total: u64 = calls.iter().map(|c| c.1).sum();
+            let label = page.replace(&one.to_string(), "<one>");
+            println!(
+                "BENCH {backend:<8} {label:<40} best {best:>9.1} ms  first {first_ms:>9.1} ms  worst {worst:>9.1} ms  {total} calls"
+            );
+            for (m, n, ms) in calls.iter().take(12) {
+                println!("      {m:<40} {n:>5} calls {ms:>9.1} ms");
+            }
+        }
+        #[cfg(feature = "pg-tests")]
+        if let common::RawDb::Postgres(pool) = &raw {
+            metrics_plans(pool, seeder.now).await;
+        }
+    }
+);
+
+/// `EXPLAIN (ANALYZE, BUFFERS)` of `/ui/metrics`' heaviest Postgres statements, every
+/// project, over 30 days (the follow-up days over 180, as the 90-day page reads them).
+#[cfg(feature = "pg-tests")]
+async fn metrics_plans(pool: &sqlx::PgPool, now: time::OffsetDateTime) {
+    use axle::store::postgres::{PROCESS_METRICS_QUERIES as Q, metrics_sql as sql};
+    use time::Duration;
+    let scope: uuid::Uuid = sqlx::query_scalar("SELECT axl_current_scope()")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let since = now - Duration::days(30);
+    let window: [(&str, &str); 3] = [
+        ("feature_flow FEATURES", sql::FEATURES.as_str()),
+        ("feature_flow SPANS", sql::SPANS.as_str()),
+        ("wip_spans", sql::WIP_SPANS),
+    ];
+    let process: [(&str, &str); 3] = [
+        ("GUARDRAIL_RULES", sql::GUARDRAIL_RULES),
+        ("claim_activity", Q.claim_activity),
+        ("refused_wakes", Q.refused_wakes),
+    ];
+    let explain = |s: &str| sqlx::AssertSqlSafe(format!("EXPLAIN (ANALYZE, BUFFERS) {s}"));
+    let print = |label: &str, plan: Vec<String>| {
+        println!("      EXPLAIN {label}");
+        for line in plan {
+            println!("        {line}");
+        }
+    };
+    let plan: Vec<String> = sqlx::query_scalar(explain(sql::FOLLOWUP_DAYS))
+        .bind(now - Duration::days(180))
+        .bind(now)
+        .bind(None::<uuid::Uuid>)
+        .bind(axle::store::DAY_US)
+        .fetch_all(pool)
+        .await
+        .expect("explain");
+    print("delivery_followup_days (180 days)", plan);
+    for (label, s) in window {
+        let plan: Vec<String> = sqlx::query_scalar(explain(s))
+            .bind(since)
+            .bind(now)
+            .bind(None::<uuid::Uuid>)
+            .fetch_all(pool)
+            .await
+            .expect("explain");
+        print(label, plan);
+    }
+    for (label, s) in process {
+        let plan: Vec<String> = sqlx::query_scalar(explain(s))
+            .bind(scope)
+            .bind(None::<uuid::Uuid>)
+            .bind(since)
+            .bind(now)
+            .fetch_all(pool)
+            .await
+            .expect("explain");
+        print(label, plan);
     }
 }

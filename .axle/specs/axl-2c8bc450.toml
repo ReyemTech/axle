@@ -6,7 +6,6 @@
 [[spec]]
 name = "metrics-budget-holds-with-history"
 run = "cargo nextest run --features pg-tests -E 'test(/^query_count::metrics_calls_do_not_grow_with_history/)'"
-expect = "fail"
 
 # given: merges with and without files, and possibles older than the window
 # when: delivery_followup_days is read on both backends
@@ -14,7 +13,6 @@ expect = "fail"
 [[spec]]
 name = "followup-days-unchanged"
 run = "cargo nextest run --features pg-tests -E 'test(/^store_delivery_merges::followup_days_match_outcomes_with_files_and_old_possibles/)'"
-expect = "fail"
 
 # given: a root with a PR and 3 children, one cancelled and one unclaimed
 # when: feature_flow is read on both backends
@@ -22,7 +20,6 @@ expect = "fail"
 [[spec]]
 name = "feature-flow-unchanged"
 run = "cargo nextest run --features pg-tests -E 'test(/feature_flow_counts_steps_and_start_over_a_tree/)'"
-expect = "fail"
 
 # given: 4 and 8 backlog tasks, two with a child and one blocked by a backlog task
 # when: the bulk Start review is rendered
@@ -30,7 +27,6 @@ expect = "fail"
 [[spec]]
 name = "bulk-review-not-n-plus-one"
 run = "cargo nextest run --features pg-tests -E 'test(/^query_count::bulk_review_calls_do_not_grow_per_task/)'"
-expect = "fail"
 
 # given: 4 and 8 leaf backlog tasks
 # when: bulk Start is applied
@@ -38,7 +34,6 @@ expect = "fail"
 [[spec]]
 name = "bulk-apply-cost-pinned"
 run = "cargo nextest run --features pg-tests -E 'test(/^query_count::bulk_apply_calls_are_linear/)'"
-expect = "fail"
 
 # given: an overlapping selection, a plan-only subtree, parked blockers inside and outside a root's subtree
 # when: start_previews is computed for the selection
@@ -46,4 +41,3 @@ expect = "fail"
 [[spec]]
 name = "batch-preview-equals-single"
 run = "cargo nextest run --features pg-tests -E 'test(/start_previews_match_single_previews/)'"
-expect = "fail"

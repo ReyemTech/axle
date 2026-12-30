@@ -21,11 +21,13 @@ const TREES: &str = "WITH RECURSIVE roots AS (
         SELECT id, id, 'done' FROM roots
         UNION ALL
         SELECT tree.root, t.id, t.status FROM tree
-          JOIN tasks t ON t.scope_id = ?1 AND t.parent_id = tree.id
+          JOIN tasks t ON +t.scope_id = ?1 AND t.parent_id = tree.id
     ), features AS (
         SELECT DISTINCT x.root FROM tree x
-          JOIN task_prs p ON p.scope_id = ?1 AND p.task_id = x.id
+          JOIN task_prs p ON +p.scope_id = ?1 AND p.task_id = x.id
     )";
+// `+scope_id`: seek the parent and task indexes. Without statistics SQLite seeks the scope
+// prefix instead and reads every task (every PR) of the scope for each row of the tree.
 
 fn opt_ts(row: &sqlx::sqlite::SqliteRow, col: &str) -> StoreResult<Option<time::OffsetDateTime>> {
     row.try_get::<Option<String>, _>(col)?
@@ -94,14 +96,15 @@ impl SqliteStore {
         static FEATURES: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
             format!(
                 "{TREES}
-                 SELECT t.id, t.project_id, t.title, t.done_at,
-                        (SELECT MIN(f.claimed_at) FROM tree x
-                           JOIN task_flow f ON f.scope_id = ?1 AND f.task_id = x.id
-                          WHERE x.root = t.id) AS started_at,
-                        (SELECT COUNT(*) FROM tree x
-                          WHERE x.root = t.id AND x.id <> t.id
-                            AND x.status <> 'cancelled') AS steps
-                   FROM features r JOIN tasks t ON t.scope_id = ?1 AND t.id = r.root
+                 , agg AS (
+                     SELECT x.root, MIN(f.claimed_at) AS started_at,
+                            COUNT(*) FILTER (WHERE x.id <> x.root AND x.status <> 'cancelled')
+                                AS steps
+                       FROM features r JOIN tree x ON x.root = r.root
+                       LEFT JOIN task_flow f ON f.scope_id = ?1 AND f.task_id = x.id
+                      GROUP BY x.root)
+                 SELECT t.id, t.project_id, t.title, t.done_at, a.started_at, a.steps
+                   FROM agg a JOIN tasks t ON t.scope_id = ?1 AND t.id = a.root
                   ORDER BY t.done_at, t.id"
             )
         });
@@ -131,10 +134,15 @@ impl SqliteStore {
                 })
             })
             .collect::<StoreResult<Vec<_>>>()?;
+        let at: std::collections::HashMap<crate::domain::TaskId, usize> = out
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.task_id, i))
+            .collect();
         for r in &spans {
             let root: crate::domain::TaskId = uuid_of(r.try_get("root")?)?;
-            if let Some(f) = out.iter_mut().find(|f| f.task_id == root) {
-                f.spans.push(span_from(r)?);
+            if let Some(&i) = at.get(&root) {
+                out[i].spans.push(span_from(r)?);
             }
         }
         Ok(out)

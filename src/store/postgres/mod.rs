@@ -93,6 +93,13 @@ mod velocity;
 /// The process-metrics statements, for the stats benches only.
 #[doc(hidden)]
 pub use process_metrics::QUERIES as PROCESS_METRICS_QUERIES;
+/// The `/ui/metrics` statements the UI bench explains, for the benches only.
+#[doc(hidden)]
+pub mod metrics_sql {
+    pub use super::delivery_merges::FOLLOWUP_DAYS;
+    pub use super::process_metrics::GUARDRAIL_RULES;
+    pub use super::velocity::{FEATURES, SPANS, WIP_SPANS};
+}
 mod ci_episodes;
 mod plan_auto;
 mod plugin_installs;

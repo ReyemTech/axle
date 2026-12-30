@@ -809,7 +809,9 @@ impl SqliteStore {
                     COALESCE(SUM(f.fixed_by_hunk), 0)
                     , COALESCE(SUM((SELECT COUNT(*) FROM delivery_merges p
                          WHERE p.scope_id = ?1 AND p.repo = m.repo AND p.followup_of_number = m.number
-                           AND p.merged_at >= ?2 AND p.followup_kind = 'fix_forward'
+                           -- `+`: seek the follow-up index; on the repo's merges index this
+                           -- read every later merge of the repo for each merge.
+                           AND +p.merged_at >= ?2 AND p.followup_kind = 'fix_forward'
                            AND p.followup_link_of IS NULL
                            AND (p.followup_hunk_of IS NULL
                                 OR p.followup_hunk_of <> p.followup_of_number))), 0)

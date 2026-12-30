@@ -3,6 +3,7 @@
 //! Every guarded write is a single store call; this layer decides *what* to write and
 //! explains a guard miss by re-reading the task.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use time::Duration;
@@ -5366,52 +5367,117 @@ impl TaskService {
     /// task still in the backlog (for the Start confirmation).
     pub async fn start_preview(&self, id: TaskId) -> Result<(u32, u32), TaskError> {
         let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
-        let mut parked: Vec<TaskId> = Vec::new();
-        if task.status == TaskStatus::Backlog {
-            parked.push(task.id);
-        }
+        let mut out = self.start_previews(std::slice::from_ref(&task)).await?;
+        Ok(out.remove(&id).unwrap_or_default())
+    }
+
+    /// `start_preview` for each of `roots`, in a bounded number of reads: one
+    /// `children_of` per depth of the deepest tree, one blockers read for every parked task
+    /// and one read of those blockers. Each root is judged as `start_preview` judges it
+    /// alone: a blocker still in the backlog gates a task unless that root's Start moves it
+    /// too.
+    pub async fn start_previews(
+        &self,
+        roots: &[Task],
+    ) -> Result<HashMap<TaskId, (u32, u32)>, TaskError> {
         // As `Store::start_backlog` walks: not below a task being planned only (the root too).
         let planned =
             |t: &Task| t.plan_only && matches!(t.status, TaskStatus::Open | TaskStatus::Planning);
-        let mut queue: Vec<TaskId> = if planned(&task) { Vec::new() } else { vec![id] };
-        let mut seen = std::collections::HashSet::from([id]);
-        while let Some(parent) = queue.pop() {
-            let kids = self
-                .store
-                .list_tasks(&TaskFilter {
-                    parent: Some(parent),
-                    ..TaskFilter::default()
-                })
-                .await?;
-            for kid in kids {
-                if !seen.insert(kid.id) {
-                    continue;
-                }
-                if kid.status == TaskStatus::Backlog {
-                    parked.push(kid.id);
-                }
-                if !planned(&kid) {
-                    queue.push(kid.id);
+        let mut kids: HashMap<TaskId, Vec<Task>> = HashMap::new();
+        let mut expanded: HashSet<TaskId> = HashSet::new();
+        let mut frontier: Vec<TaskId> = roots
+            .iter()
+            .filter(|t| !planned(t))
+            .map(|t| t.id)
+            .filter(|id| expanded.insert(*id))
+            .collect();
+        while !frontier.is_empty() {
+            let children = self.store.children_of(&frontier).await?;
+            frontier = children
+                .iter()
+                .filter(|k| !planned(k))
+                .map(|k| k.id)
+                .filter(|id| expanded.insert(*id))
+                .collect();
+            for kid in children {
+                if let Some(parent) = kid.parent_id {
+                    kids.entry(parent).or_default().push(kid);
                 }
             }
         }
-        let pairs = self.store.unsatisfied_blockers_of(&parked).await?;
-        let ids: Vec<TaskId> = pairs.iter().map(|(_, b)| b.id).collect();
-        let parked_blockers: Vec<TaskId> = self
-            .store
-            .get_tasks(&ids)
-            .await?
-            .into_iter()
-            .filter(|b| b.status == TaskStatus::Backlog && !parked.contains(&b.id))
-            .map(|b| b.id)
-            .collect();
-        let mut blocked: Vec<TaskId> = pairs
+        // Each root's parked tasks, walked in memory as `start_preview` walked the store.
+        let parked_of: Vec<(TaskId, HashSet<TaskId>)> = roots
             .iter()
-            .filter(|(_, b)| parked_blockers.contains(&b.id))
-            .map(|(t, _)| *t)
+            .map(|root| {
+                let mut parked = HashSet::new();
+                if root.status == TaskStatus::Backlog {
+                    parked.insert(root.id);
+                }
+                let mut queue = if planned(root) {
+                    Vec::new()
+                } else {
+                    vec![root.id]
+                };
+                let mut seen = HashSet::from([root.id]);
+                while let Some(parent) = queue.pop() {
+                    for kid in kids.get(&parent).into_iter().flatten() {
+                        if !seen.insert(kid.id) {
+                            continue;
+                        }
+                        if kid.status == TaskStatus::Backlog {
+                            parked.insert(kid.id);
+                        }
+                        if !planned(kid) {
+                            queue.push(kid.id);
+                        }
+                    }
+                }
+                (root.id, parked)
+            })
             .collect();
-        blocked.dedup();
-        Ok((parked.len() as u32, blocked.len() as u32))
+        let all: Vec<TaskId> = parked_of
+            .iter()
+            .flat_map(|(_, p)| p.iter().copied())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let pairs = if all.is_empty() {
+            Vec::new()
+        } else {
+            self.store.unsatisfied_blockers_of(&all).await?
+        };
+        let ids: Vec<TaskId> = pairs
+            .iter()
+            .map(|(_, b)| b.id)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let backlog_blockers: HashSet<TaskId> = if ids.is_empty() {
+            HashSet::new()
+        } else {
+            self.store
+                .get_tasks(&ids)
+                .await?
+                .into_iter()
+                .filter(|b| b.status == TaskStatus::Backlog)
+                .map(|b| b.id)
+                .collect()
+        };
+        Ok(parked_of
+            .into_iter()
+            .map(|(root, parked)| {
+                let gated: HashSet<TaskId> = pairs
+                    .iter()
+                    .filter(|(t, b)| {
+                        parked.contains(t)
+                            && backlog_blockers.contains(&b.id)
+                            && !parked.contains(&b.id)
+                    })
+                    .map(|(t, _)| *t)
+                    .collect();
+                (root, (parked.len() as u32, gated.len() as u32))
+            })
+            .collect())
     }
 
     /// The human's **Move to backlog**: an `open` task nobody holds, or a plan-only task

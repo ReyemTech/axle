@@ -516,14 +516,19 @@ pub async fn report(
     };
     let project_id = project.as_ref().map(|p| p.id);
     let since = now - Duration::days(i64::from(days));
-    let metrics = store
-        .process_metrics(&ProcessMetricsFilter {
-            project: project_id,
-            since,
-            now,
-        })
-        .await?;
-    let effective = settings::all_effective(store).await?;
+    let filter = ProcessMetricsFilter {
+        project: project_id,
+        since,
+        now,
+    };
+    // Independent reads, run at once: the page waits for the slowest, not their sum.
+    let (metrics, effective, followups, owner_waits, push_to_deploy) = tokio::try_join!(
+        store.process_metrics(&filter),
+        settings::all_effective(store),
+        followups(store, project_id, days, now),
+        owner_waits(store, project_id, days, now),
+        push_to_deploy(store, project_id, days, now),
+    )?;
     let stalled_tasks = metrics
         .claim_activity
         .into_iter()
@@ -540,9 +545,6 @@ pub async fn report(
             })
         })
         .collect();
-    let followups = followups(store, project_id, days, now).await?;
-    let owner_waits = owner_waits(store, project_id, days, now).await?;
-    let push_to_deploy = push_to_deploy(store, project_id, days, now).await?;
     let flake_rate = (metrics.flakes.failure_episodes > 0)
         .then_some(metrics.flakes.recovered as f64 / metrics.flakes.failure_episodes as f64);
 

@@ -161,6 +161,41 @@ The SQLite ranges come from a machine running other builds at the same time. A
 rollup is worth adding only if these miss their targets on a real server: under
 100 ms for the three reads and under 300 ms for the page.
 
+### What the page costs
+
+`/ui/metrics` makes 10 store calls whatever the history (the session, the process
+report's four reads, run at once, and velocity's five), pinned by
+`query_count::metrics_calls_do_not_grow_with_history`. None of its statements reads
+more than its window: the follow-up days check each merge's changed files by key and
+count possible follow-ups only from the window, the feature flow aggregates each tree
+once, and the guardrail rules read the `checked` events through their own partial
+index (`task_events_checked`).
+
+`tests/bench_ui.rs` (`metrics_page`) GETs the page over 30 and 90 days, for every
+project and for one, on `Seeder::metrics`' history (feature trees, six spans per
+task, two `checked` events per task, eight files per merge, merge-queue events and
+releases), and on Postgres prints the plans of its heaviest statements:
+
+```sh
+AXL_BENCH_SCALE=1 AXL_TEST_PG_URL=… cargo test --release --features pg-tests --test misc bench_ui::metrics_page -- --ignored --nocapture
+```
+
+At full scale (5,000 tasks, 200,000 merges, 1.6 million merge files), best of five in
+a release build on a machine running other builds:
+
+| Page | Postgres before | Postgres after | SQLite before | SQLite after |
+|---|---|---|---|---|
+| 30 days | 858 ms | 225 ms | 52.8 s | 262 ms |
+| 90 days | 1,150 ms | 586 ms | not run | 486 ms |
+| 30 days, one project | 831 ms | 585 ms | not run | 193 ms |
+| 90 days, one project | 1,254 ms | 941 ms | not run | 423 ms |
+
+The SQLite page spent almost all of its 52.8 seconds counting possible follow-ups: the
+planner sought the repository's merges by time instead of the follow-up index, so each
+merge read every later merge of its repository. A one-project page still spends most of
+its time choosing the window's merges of that project (`delivery_followup_days` and
+`velocity_merges` on Postgres).
+
 ## Cycle time
 
 The page shows the number of samples and the average duration for each interval.

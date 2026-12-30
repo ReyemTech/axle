@@ -979,3 +979,76 @@ store_matrix!(
         }
     }
 );
+
+// The bulk review's batched preview gives each selected task exactly what its own Start
+// preview gives: on an overlapping selection (an epic and tasks inside it), a plan-only
+// subtree the walk stops at, and parked blockers inside and outside a root's subtree.
+store_matrix!(start_previews_match_single_previews, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let agent = env.session("mac").await;
+    let p = project_of(&agent);
+    let blocked = |title: &str, parent: Option<TaskId>, by: TaskId| {
+        let svc = env.svc.clone();
+        let title = title.to_string();
+        async move {
+            svc.create(
+                Caller::Human,
+                NewTask {
+                    project_id: p,
+                    parent_id: parent,
+                    title,
+                    body: "phase goal".into(),
+                    requires_plan: Some(false),
+                    backlog: true,
+                    blocked_by: vec![by],
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let outside = env.create(Caller::Human, p, "outside", None, true).await;
+    let epic = env.create(Caller::Human, p, "epic", None, true).await;
+    let first = env
+        .create(Caller::Human, p, "first", Some(epic.id), true)
+        .await;
+    let gated = blocked("gated", Some(epic.id), outside.id).await;
+    let after = blocked("after first", Some(epic.id), first.id).await;
+    let planned = env
+        .create(Caller::Human, p, "planned", Some(epic.id), true)
+        .await;
+    let under = env
+        .create(Caller::Human, p, "under planned", Some(planned.id), true)
+        .await;
+    env.svc.plan_this(planned.id).await.unwrap();
+    let ids = [
+        epic.id, gated.id, first.id, after.id, outside.id, planned.id, under.id,
+    ];
+    let mut roots = Vec::new();
+    for id in ids {
+        roots.push(env.task(id).await);
+    }
+    let batch = env.svc.start_previews(&roots).await.unwrap();
+    for id in ids {
+        let single = env.svc.start_preview(id).await.unwrap();
+        assert_eq!(
+            batch.get(&id),
+            Some(&single),
+            "{}",
+            env.task(id).await.title
+        );
+    }
+    // The epic moves itself, first, gated and after first (not below the planned task);
+    // only gated waits on a task its Start leaves parked.
+    assert_eq!(batch[&epic.id], (4, 1));
+    assert_eq!(
+        batch[&after.id],
+        (1, 1),
+        "first stays parked without the epic"
+    );
+    assert_eq!(batch[&first.id], (1, 0));
+    assert_eq!(batch[&planned.id], (0, 0));
+});

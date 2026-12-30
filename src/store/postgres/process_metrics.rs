@@ -44,7 +44,7 @@ const IN_PROGRESS_PROJECT: &str = in_progress_query!(
 /// Each guardrail rule's blocks and overrides in the period, from the `checked` events'
 /// rule results. A run recorded on several tasks counts once: by its `run_id`, or for an
 /// event written before `run_id`, by its head, base, session and second.
-const GUARDRAIL_RULES: &str = "WITH params AS (
+pub const GUARDRAIL_RULES: &str = "WITH params AS (
         SELECT CAST($1 AS UUID) AS scope_id, CAST($2 AS UUID) AS project,
                CAST($3 AS TIMESTAMPTZ) AS since, CAST($4 AS TIMESTAMPTZ) AS snapshot
     )

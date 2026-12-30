@@ -541,6 +541,56 @@ pub(super) async fn relink_tasks(tx: &mut PgConnection, tasks: &[TaskId]) -> Sto
     relink_merges(tx, &prs).await
 }
 
+/// `delivery_followup_days`' statement. Binds: since, until, project, the day in µs.
+pub const FOLLOWUP_DAYS: &str = "WITH f AS (
+         SELECT repo, followup_of_number AS number,
+                bool_or(followup_kind = 'revert') AS reverted,
+                bool_or(followup_kind = 'fix_forward') AS fixed_forward,
+                bool_or(followup_kind = 'fix_forward'
+                        AND followup_hunk_of = followup_of_number) AS fixed_by_hunk
+           FROM delivery_merges
+          WHERE scope_id = axl_current_scope() AND followup_of_number IS NOT NULL
+            AND merged_at >= $1
+            AND (followup_kind = 'revert' OR followup_link_of = followup_of_number
+                 OR followup_hunk_of = followup_of_number)
+          GROUP BY repo, followup_of_number),
+     p AS (
+         SELECT repo, followup_of_number AS number, count(*) AS possible
+           FROM delivery_merges
+          WHERE scope_id = axl_current_scope() AND followup_of_number IS NOT NULL
+            AND merged_at >= $1
+            AND followup_kind = 'fix_forward' AND followup_link_of IS NULL
+            AND (followup_hunk_of IS NULL OR followup_hunk_of <> followup_of_number)
+          GROUP BY repo, followup_of_number),
+     m AS (
+         SELECT m.repo, m.number,
+                ((extract(epoch FROM ($2 - m.merged_at)) * 1000000)::bigint - 1) / $4
+                    AS day
+           FROM delivery_merges m
+          WHERE m.scope_id = axl_current_scope() AND NOT m.is_release
+            AND m.merged_at >= $1 AND m.merged_at < $2
+            AND ($3::uuid IS NULL OR EXISTS (
+             SELECT 1 FROM projects p
+              WHERE p.scope_id = axl_current_scope()
+                AND (p.id = $3::uuid OR p.merged_into = $3::uuid)
+                AND p.id = COALESCE(
+                    (SELECT t.project_id FROM task_prs t
+                      WHERE t.scope_id = axl_current_scope() AND t.repo = m.repo
+                        AND t.number = m.number
+                      LIMIT 1),
+                    m.project_id))))
+     SELECT m.day, count(*), count(f.number),
+            count(*) FILTER (WHERE f.reverted), count(*) FILTER (WHERE f.fixed_forward),
+            count(*) FILTER (WHERE f.fixed_by_hunk),
+            COALESCE(SUM(p.possible), 0)::bigint,
+            count(*) FILTER (WHERE EXISTS (
+                SELECT 1 FROM delivery_merge_files mf
+                 WHERE mf.scope_id = axl_current_scope() AND mf.repo = m.repo
+                   AND mf.number = m.number))
+       FROM m LEFT JOIN f ON f.repo = m.repo AND f.number = m.number
+               LEFT JOIN p ON p.repo = m.repo AND p.number = m.number
+      GROUP BY m.day ORDER BY m.day";
+
 impl PostgresStore {
     pub(super) async fn delivery_merge_hunks(
         &self,
@@ -702,64 +752,13 @@ impl PostgresStore {
         &self,
         filter: &DeliveryMergeFilter,
     ) -> StoreResult<Vec<FollowupDay>> {
-        let rows: Vec<crate::store::FollowupDayRow> = sqlx::query_as(
-            "WITH f AS (
-                 SELECT repo, followup_of_number AS number,
-                        bool_or(followup_kind = 'revert') AS reverted,
-                        bool_or(followup_kind = 'fix_forward') AS fixed_forward,
-                        bool_or(followup_kind = 'fix_forward'
-                                AND followup_hunk_of = followup_of_number) AS fixed_by_hunk
-                   FROM delivery_merges
-                  WHERE scope_id = axl_current_scope() AND followup_of_number IS NOT NULL
-                    AND merged_at >= $1
-                    AND (followup_kind = 'revert' OR followup_link_of = followup_of_number
-                         OR followup_hunk_of = followup_of_number)
-                  GROUP BY repo, followup_of_number),
-             p AS (
-                 SELECT repo, followup_of_number AS number, count(*) AS possible
-                   FROM delivery_merges
-                  WHERE scope_id = axl_current_scope() AND followup_of_number IS NOT NULL
-                    AND followup_kind = 'fix_forward' AND followup_link_of IS NULL
-                    AND (followup_hunk_of IS NULL OR followup_hunk_of <> followup_of_number)
-                  GROUP BY repo, followup_of_number),
-             fr AS (
-                 SELECT repo, number
-                   FROM delivery_merge_files
-                  WHERE scope_id = axl_current_scope()
-                  GROUP BY repo, number),
-             m AS (
-                 SELECT m.repo, m.number,
-                        ((extract(epoch FROM ($2 - m.merged_at)) * 1000000)::bigint - 1) / $4
-                            AS day
-                   FROM delivery_merges m
-                  WHERE m.scope_id = axl_current_scope() AND NOT m.is_release
-                    AND m.merged_at >= $1 AND m.merged_at < $2
-                    AND ($3::uuid IS NULL OR EXISTS (
-                     SELECT 1 FROM projects p
-                      WHERE p.scope_id = axl_current_scope()
-                        AND (p.id = $3::uuid OR p.merged_into = $3::uuid)
-                        AND p.id = COALESCE(
-                            (SELECT t.project_id FROM task_prs t
-                              WHERE t.scope_id = axl_current_scope() AND t.repo = m.repo
-                                AND t.number = m.number
-                              LIMIT 1),
-                            m.project_id))))
-             SELECT m.day, count(*), count(f.number),
-                    count(*) FILTER (WHERE f.reverted), count(*) FILTER (WHERE f.fixed_forward),
-                    count(*) FILTER (WHERE f.fixed_by_hunk),
-                    COALESCE(SUM(p.possible), 0)::bigint,
-                    count(*) FILTER (WHERE fr.number IS NOT NULL)
-               FROM m LEFT JOIN f ON f.repo = m.repo AND f.number = m.number
-                       LEFT JOIN p ON p.repo = m.repo AND p.number = m.number
-                       LEFT JOIN fr ON fr.repo = m.repo AND fr.number = m.number
-              GROUP BY m.day ORDER BY m.day",
-        )
-        .bind(filter.since)
-        .bind(filter.until)
-        .bind(filter.project.map(|p| p.as_uuid()))
-        .bind(DAY_US)
-        .fetch_all(&mut *self.db.read().await?)
-        .await?;
+        let rows: Vec<crate::store::FollowupDayRow> = sqlx::query_as(FOLLOWUP_DAYS)
+            .bind(filter.since)
+            .bind(filter.until)
+            .bind(filter.project.map(|p| p.as_uuid()))
+            .bind(DAY_US)
+            .fetch_all(&mut *self.db.read().await?)
+            .await?;
         Ok(rows
             .into_iter()
             .map(
