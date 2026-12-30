@@ -3456,7 +3456,10 @@ async fn review_cap_needs(
             },
             task_title: None,
             preview: Some(if pr.review_rounds >= cap {
-                format!("{} of {cap} review rounds on PR #{number}", pr.review_rounds)
+                format!(
+                    "{} of {cap} review rounds on PR #{number}",
+                    pr.review_rounds
+                )
             } else {
                 format!(
                     "Re-check ceiling reached on PR #{number}: {} reviews, {} of {cap} counted \

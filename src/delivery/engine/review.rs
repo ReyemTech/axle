@@ -209,9 +209,10 @@ const FINDING_SLACK: time::Duration = time::Duration::minutes(2);
 
 /// For each of `rounds` (oldest first), whether it left valid blocking findings: it was not
 /// clean, and a thread the reviewer opened in its window (after the round before it, up to
-/// its own time) has a finding at or above `cutoff` whose last reply is no rejection by
-/// someone else (`reply_verdict`). A round whose window or threads are unknown (no time, not
-/// every thread read) is blocking: unknown data counts.
+/// its own time) has a finding at or above `cutoff` whose last reply is no trusted rejection
+/// (`reply_verdict` in a reply Axle posted, or one by the PR's author: the agent replying as
+/// the owner; anyone else could copy the marker). A round whose window or threads are
+/// unknown (no time, not every thread read) is blocking: unknown data counts.
 pub fn blocking_rounds(
     rounds: &[ReviewRound],
     s: &PrSnapshot,
@@ -238,12 +239,18 @@ pub fn blocking_rounds(
                 let in_window = first.created_at <= at + FINDING_SLACK
                     && after.is_none_or(|a| first.created_at > a);
                 let rejected = t.last.as_ref().is_some_and(|l| {
-                    !l.author.as_ref().is_some_and(|a| reviewer.is_reviewer(a))
-                        && reply_verdict(&l.body).is_some()
+                    let trusted = is_axle_reply(l)
+                        || l.author.as_ref().is_some_and(|a| {
+                            !reviewer.is_reviewer(a)
+                                && s.change.author.as_ref().is_some_and(|o| o.login == a.login)
+                        });
+                    trusted && reply_verdict(&l.body).is_some()
                 });
                 in_window
                     && !rejected
-                    && reviewer.finding(first).is_some_and(|sev| sev.blocks(cutoff))
+                    && reviewer
+                        .finding(first)
+                        .is_some_and(|sev| sev.blocks(cutoff))
             })
         })
         .collect()
@@ -590,22 +597,24 @@ pub(crate) mod tests {
         let t1 = datetime!(2026-12-09 10:00 UTC);
         let t2 = datetime!(2026-12-09 11:00 UTC);
         let mut s = snapshot("cccccccc3");
-        s.reviews.items.push(review(codex(), "aaaaaaaa1", Some(1), t1));
-        s.reviews.items.push(review(codex(), "bbbbbbbb2", Some(2), t2));
+        s.reviews
+            .items
+            .push(review(codex(), "aaaaaaaa1", Some(1), t1));
+        s.reviews
+            .items
+            .push(review(codex(), "bbbbbbbb2", Some(2), t2));
         let reject = |v: &str| {
             Some(comment(
                 "r",
-                person("mario", false),
+                person("octo", false),
                 &format!("Wrong.\n\n{}", verdict_marker(v)),
                 t2 + time::Duration::minutes(5),
             ))
         };
         // Round 1: a P1 (its comment a second after the review, as GitHub stamps them).
-        s.threads.items.push(finding_thread(
-            "P1",
-            t1 + time::Duration::seconds(1),
-            None,
-        ));
+        s.threads
+            .items
+            .push(finding_thread("P1", t1 + time::Duration::seconds(1), None));
         // Round 2: two P1s, both rejected.
         s.threads
             .items
@@ -621,11 +630,30 @@ pub(crate) mod tests {
         // A third round after round 2 would be a re-check; so far none was.
         assert_eq!(rechecks(&blocking), 0);
         assert_eq!(rechecks(&[true, false, true, false, false]), 2);
-        // The reviewer's own reply with the marker is no rejection.
+        // Neither is a stranger's copy of the marker, nor the reviewer's own.
+        s.threads.items[1].last.as_mut().unwrap().author = Some(person("mallory", false));
+        assert_eq!(
+            blocking_rounds(&rounds, &s, &Codex, Severity::P2),
+            [true, true]
+        );
         s.threads.items[1].last.as_mut().unwrap().author = Some(codex());
         assert_eq!(
             blocking_rounds(&rounds, &s, &Codex, Severity::P2),
             [true, true]
+        );
+        // Axle's own attributed reply (the App's) is trusted.
+        s.threads.items[1].last = Some(comment(
+            "r2",
+            person("axle-engine[bot]", true),
+            &format!(
+                "Wrong.\n\n{}\n\n— mac/claude-code · axl-0123abcd\n{AXLE_REVIEW_REPLY_MARKER}",
+                verdict_marker("invalid")
+            ),
+            t2 + time::Duration::minutes(6),
+        ));
+        assert_eq!(
+            blocking_rounds(&rounds, &s, &Codex, Severity::P2),
+            [true, false]
         );
         // Below the cutoff a finding does not block.
         assert_eq!(

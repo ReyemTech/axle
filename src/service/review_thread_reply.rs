@@ -163,10 +163,37 @@ impl ReviewThreadReplyService {
         {
             return Err(ReplyError::NotOwner);
         }
-        match self.github.reply_review_thread(&repo, thread, &attributed, resolve, poster).await {
-            Ok(resolved) => Ok(ReplyOutcome { reply_as, replied: true, resolved, fallback: None, partial: false, verdict_marker: marker.clone() }),
-            Err(GhError::MissingPullRequestWrite) if reply_as == "app" => Ok(ReplyOutcome { reply_as: "agent", replied: false, resolved: false, fallback: Some(fallback("The GitHub App lacks Pull requests: write; reply and resolve with your GitHub login.")), partial: false, verdict_marker: marker.clone() }),
-            Err(GhError::ReplyPostedResolveFailed) => Ok(ReplyOutcome { reply_as, replied: true, resolved: false, fallback: Some("The reply was posted, but resolving the thread failed.".into()), partial: true, verdict_marker: marker.clone() }),
+        match self
+            .github
+            .reply_review_thread(&repo, thread, &attributed, resolve, poster)
+            .await
+        {
+            Ok(resolved) => Ok(ReplyOutcome {
+                reply_as,
+                replied: true,
+                resolved,
+                fallback: None,
+                partial: false,
+                verdict_marker: marker.clone(),
+            }),
+            Err(GhError::MissingPullRequestWrite) if reply_as == "app" => Ok(ReplyOutcome {
+                reply_as: "agent",
+                replied: false,
+                resolved: false,
+                fallback: Some(fallback(
+                    "The GitHub App lacks Pull requests: write; reply and resolve with your GitHub login.",
+                )),
+                partial: false,
+                verdict_marker: marker.clone(),
+            }),
+            Err(GhError::ReplyPostedResolveFailed) => Ok(ReplyOutcome {
+                reply_as,
+                replied: true,
+                resolved: false,
+                fallback: Some("The reply was posted, but resolving the thread failed.".into()),
+                partial: true,
+                verdict_marker: marker.clone(),
+            }),
             Err(e) => Err(e.into()),
         }
     }

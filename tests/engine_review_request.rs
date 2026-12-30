@@ -403,26 +403,24 @@ async fn request_after_round(f: &Fx, clean: bool) -> (String, i64) {
     (posted, f.pr().await.review_rounds)
 }
 
-store_matrix!(
-    recheck_after_clean_round_is_not_counted,
-    |store: Arc<dyn Store>| async move {
-        let f = fx(store).await;
-        let (body, rounds) = request_after_round(&f, true).await;
-        assert!(
-            body.contains("re-check (not counted; 1 of 5 rounds used), head `bbbbbbb`"),
-            "{body}"
-        );
-        assert!(!body.contains("round 2 of 5"), "{body}");
-        assert_eq!(rounds, 1);
-    }
-);
+store_matrix!(recheck_after_clean_round_is_not_counted, |store: Arc<
+    dyn Store,
+>| async move {
+    let f = fx(store).await;
+    let (body, rounds) = request_after_round(&f, true).await;
+    assert!(
+        body.contains("re-check (not counted; 1 of 5 rounds used), head `bbbbbbb`"),
+        "{body}"
+    );
+    assert!(!body.contains("round 2 of 5"), "{body}");
+    assert_eq!(rounds, 1);
+});
 
-store_matrix!(
-    round_after_blocking_findings_is_counted,
-    |store: Arc<dyn Store>| async move {
-        let f = fx(store).await;
-        let (body, rounds) = request_after_round(&f, false).await;
-        assert!(body.contains("round 2 of 5, head `bbbbbbb`"), "{body}");
-        assert_eq!(rounds, 2);
-    }
-);
+store_matrix!(round_after_blocking_findings_is_counted, |store: Arc<
+    dyn Store,
+>| async move {
+    let f = fx(store).await;
+    let (body, rounds) = request_after_round(&f, false).await;
+    assert!(body.contains("round 2 of 5, head `bbbbbbb`"), "{body}");
+    assert_eq!(rounds, 2);
+});

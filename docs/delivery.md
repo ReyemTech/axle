@@ -1284,9 +1284,10 @@ effect while requests are off; its saved value is retained for when requests are
   findings: it was not clean, and a thread the reviewer opened in that round's window (after
   the round before, up to its own time, with two minutes of slack for GitHub stamping inline
   comments a second after the review) has a finding at or above `review.blocking_severity`
-  that was not rejected. A finding is rejected when its thread's last reply, by someone other
-  than the reviewer, carries a verdict from [`pr_thread_reply`](mcp-tools.md#pr_thread_reply)
-  (`invalid` or `stale`). Every other round, for example the review after a CI fix pushed on a
+  that was not rejected. A finding is rejected when its thread's last reply carries a verdict
+  from [`pr_thread_reply`](mcp-tools.md#pr_thread_reply) (`invalid` or `stale`) and was posted
+  by Axle (with its attribution line) or by the PR's author; a marker copied by anyone else
+  is ignored. Every other round, for example the review after a CI fix pushed on a
   clean-reviewed head, is a re-check: it is requested as usual, its comment says
   `re-check (not counted; 2 of 5 rounds used)` instead of `round 3 of 5`, and it does not
   count. When a round's time or threads are unknown, it counts. Re-checks are bounded too:

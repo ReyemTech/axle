@@ -578,8 +578,10 @@ impl ActionKind {
             } => {
                 let mut v = json!({ "round": round });
                 if let Some(at) = ignored_at {
-                    v["ignored_at"] =
-                        json!(at.format(&time::format_description::well_known::Rfc3339).ok());
+                    v["ignored_at"] = json!(
+                        at.format(&time::format_description::well_known::Rfc3339)
+                            .ok()
+                    );
                 }
                 if !counted {
                     v["counted"] = json!(false);

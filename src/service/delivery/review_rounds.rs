@@ -85,7 +85,10 @@ impl RoundAsk {
         if self.counted {
             format!("round {} of {max}", self.round)
         } else {
-            format!("re-check (not counted; {} of {max} rounds used)", self.round)
+            format!(
+                "re-check (not counted; {} of {max} rounds used)",
+                self.round
+            )
         }
     }
 }

@@ -716,7 +716,9 @@ pub fn rule(
         let what = if capped {
             format!("review cap reached ({count} of {max} rounds)")
         } else {
-            format!("review re-check ceiling reached ({reviews} reviews, {count} of {max} counted rounds)")
+            format!(
+                "review re-check ceiling reached ({reviews} reviews, {count} of {max} counted rounds)"
+            )
         };
         if s.conversation
             .comments
@@ -1501,7 +1503,14 @@ pub(crate) mod tests {
         let mut c = ctx(TaskStatus::Claimed);
         c.review_max_rounds = 1;
         let a = act(rule(&due(), &[], &c, NOW));
-        assert_eq!(a.kind, ActionKind::NoteReviewCap { rounds: 1, max: 1, reviews: None });
+        assert_eq!(
+            a.kind,
+            ActionKind::NoteReviewCap {
+                rounds: 1,
+                max: 1,
+                reviews: None
+            }
+        );
         let mut s = due();
         s.conversation.comments.push(comment(
             "c1",
@@ -1525,7 +1534,11 @@ pub(crate) mod tests {
         let seen = mark(json!({"codex_commits": ["9999999"]}));
         assert!(matches!(
             act(rule(&due(), &[seen], &c, NOW)).kind,
-            ActionKind::NoteReviewCap { rounds: 2, max: 2, reviews: None }
+            ActionKind::NoteReviewCap {
+                rounds: 2,
+                max: 2,
+                reviews: None
+            }
         ));
     }
 
