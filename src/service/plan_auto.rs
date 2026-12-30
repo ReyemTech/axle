@@ -306,10 +306,11 @@ pub fn evaluate(i: &Input<'_>) -> Verdict {
                 }
             }
         }
-        // A file name matches a high glob exactly; anything broader may reach one.
+        // A file name must match a high glob, or sit above a glob that names its inside (a
+        // dotted directory); anything broader is high when it may overlap one.
         let high = |h: &&str| {
             if is_file(p) {
-                TierGlob::new(h).is_match(p)
+                TierGlob::new(h).is_match(p) || under(&literal_prefix(h), p)
             } else {
                 crate::store::globs_overlap(p, h)
             }
@@ -485,6 +486,27 @@ mod tests {
                 v.failures
             );
         }
+        // A dotted directory still meets a high glob that names its inside.
+        let dotted = RiskTiers::new(&["vendor.v1/secrets/**"], &["vendor.v1/**"], Tier::High);
+        let task = owner_task();
+        let v = evaluate(&Input {
+            task: &task,
+            imported: false,
+            plan: "Tidy.",
+            options: &[],
+            specs: &[],
+            reason: None,
+            creator_home: false,
+            open_questions: 0,
+            declared: &["vendor.v1".to_string()],
+            tiers: &dotted,
+            plan_low: &[],
+        });
+        assert!(
+            v.failures.iter().any(|f| f.code == "path_high"),
+            "{:?}",
+            v.failures
+        );
         let v = check("src/settings.rs");
         assert!(
             v.failures.iter().any(|f| f.code == "setting"),
