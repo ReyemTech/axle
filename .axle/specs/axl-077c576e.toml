@@ -1,0 +1,23 @@
+# given: the results are written
+# when: the 2026-12-25 doc is checked
+# then: it has ### M6, ### M7, ### M8 and ### M10 sections
+[[spec]]
+name = "phase3-sections-exist"
+run = "f=docs/superpowers/specs/2026-12-25-build-time-and-workspace-split.md; for s in M6 M7 M8 M10; do grep -q \"^### $s\" $f || exit 1; done"
+expect = "fail"
+
+# given: the results are written
+# when: the doc is checked
+# then: it ends in a Phase 3 recommendation and records the nightly version and the machine load
+[[spec]]
+name = "recommendation-and-conditions"
+run = "f=docs/superpowers/specs/2026-12-25-build-time-and-workspace-split.md; grep -q '^### Recommendation (Phase 3)' $f && grep -qE 'rustc 1\\.[0-9]+\\.0-nightly' $f && grep -qi 'load' $f"
+expect = "fail"
+
+# given: the PR branch
+# when: its diff against origin/main is listed
+# then: only docs/ and scripts/dev/ changed, and the stale 'not installed' note is gone
+[[spec]]
+name = "no-product-code"
+run = "test -z \"$(git diff --name-only origin/main... | grep -vE '^(docs/|scripts/dev/)')\" && ! grep -q 'none was installed for this' docs/superpowers/specs/2026-12-25-build-time-and-workspace-split.md"
+expect = "fail"
