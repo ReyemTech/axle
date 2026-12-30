@@ -1,0 +1,41 @@
+# .axle/specs/axl-2db60254.toml: an extension ticks a PR checklist item
+
+# given: delivery.pr_checklist_items
+# when: an item sets check to "extension:<name>", another names no extension, a bad name, or check with reset_on_push true
+# then: the first is kept with its check; the others are refused; an item without check is saved without it
+[[spec]]
+name = "check-field-names-an-extension"
+run = "cargo nextest run --features pg-tests -E 'test(/^settings::tests::checklist_item_check_names_an_extension/)'"
+expect = "fail"
+
+# given: an item with check "extension:qa" on a PR at head B
+# when: the rule renders with no mark, a mark at another head, a mark from another extension, a mark with ticked false, then a matching mark at B
+# then: only the last renders the item ticked
+[[spec]]
+name = "extension-item-ticks-only-from-its-mark"
+run = "cargo nextest run --features pg-tests -E 'test(/^engine_pr_checklist::an_extension_item_ticks_only_from_its_mark/)'"
+expect = "fail"
+
+# given: an extension item and a plain item, both ticked by a person in the PR body
+# when: the checklist handler rewrites the section
+# then: the plain item's tick is kept and recorded; the extension item is unticked and not recorded
+[[spec]]
+name = "human-tick-on-extension-item-ignored"
+run = "cargo nextest run --features pg-tests -E 'test(/^engine_pr_checklist::a_human_tick_on_an_extension_item_is_not_kept/)'"
+expect = "fail"
+
+# given: a PR and the axle.pr_checklist_item handler
+# when: it runs with {item, extension} at a head, and with a bad item or extension name
+# then: the pr_checklist_item:<item> mark at that head holds {extension, ticked: true} and the PR is queued; bad names fail and write nothing
+[[spec]]
+name = "extension-tick-writes-item-mark"
+run = "cargo nextest run --features pg-tests -E 'test(/^engine_pr_checklist::extension_tick_writes_the_item_mark/)'"
+expect = "fail"
+
+# given: a server with its default handlers
+# when: a Human posts axle.pr_checklist_item to /v1/engine/actions, repeats it with the same Idempotency-Key, and a viewer posts it
+# then: the first answers done, the repeat is replayed, and the viewer is refused
+[[spec]]
+name = "extension-tick-over-http"
+run = "cargo nextest run --features pg-tests -E 'test(/^engine_api::checklist_item_action_is_performed_over_http/)'"
+expect = "fail"
