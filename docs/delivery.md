@@ -2219,7 +2219,8 @@ facts arrive. Axle rewrites only the text between `<!-- axl:verification:start -
 `<!-- axl:verification:end -->`; everything else in the body is kept as written (line ends
 normalised to LF). A body without the markers gets the section appended once at the end. If
 someone removes it later, Axle records that and never puts it back. A body that would exceed
-65,536 characters is skipped with a reason.
+65,536 characters is not written: the action fails with that reason and is retried
+later, so a shortened body gets the checklist.
 
 Each pass compares the render's digest with the one in the rule's `pr_checklist` mark at the
 head: an unchanged render makes no GitHub request; a changed one costs two (a GET of the full

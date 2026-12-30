@@ -421,3 +421,20 @@ fn an_incomplete_thread_listing_is_not_all_resolved() {
         "{text}"
     );
 }
+
+#[tokio::test]
+async fn an_oversized_body_is_not_written_and_not_marked() {
+    let f = fixture().await;
+    f.stub.get(
+        "/repos/acme/web/pulls/4",
+        vec![StubResponse::ok(json!({"body": "x".repeat(65_536)}))],
+    );
+    let a = acted(decide(&snapshot(HEAD_A, "passing"), &[], ticked()));
+    assert!(matches!(f.run(&a).await, HandlerOutcome::Failed { .. }));
+    assert!(f.patches().is_empty());
+    let marks = f.store.engine_marks(&f.key).await.unwrap();
+    assert!(
+        marks.iter().all(|m| m.rule != "pr_checklist"),
+        "no mark: it retries"
+    );
+}

@@ -111,9 +111,11 @@ impl ActionHandler for PrChecklistHandler {
                 reason: "the verification section is already current".into(),
             }
         } else if next.chars().count() > BODY_MAX {
-            HandlerOutcome::Skipped {
-                reason: format!("the PR body would be over {BODY_MAX} characters"),
-            }
+            // No mark: the render is not current, so a later pass (a shorter body) retries.
+            return HandlerOutcome::Failed {
+                class: "body_too_long".into(),
+                message: format!("the PR body would be over {BODY_MAX} characters"),
+            };
         } else {
             match self
                 .client
