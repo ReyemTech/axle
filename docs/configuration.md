@@ -272,15 +272,18 @@ goes idle; it does not escalate to you. Both settings apply only when autonomy i
 
 <a id="automatic-plan-approval"></a>**Automatic plan approval.** `work.plan_auto_approve`
 (per project; `off`, `immediate`, `5m`, `15m` or `1h`; default `off`) lets a small,
-low-risk plan go ahead without your **Approve**. It applies only to a plan whose planner
-asked for it ([`task_propose_plan`](mcp-tools.md#task_propose_plan) with `auto_ok` and
-`auto_reason`) and that passes every gate Axle checks itself: a task you created directly
-(no agent, peer request or import), sized XS or S, with no options and no open question to
+low-risk plan go ahead without your **Approve**. Axle checks every submitted plan
+([`task_propose_plan`](mcp-tools.md#task_propose_plan); no opt-in is needed, and an optional
+`auto_reason` is shown to you) and approves one that passes every gate it checks itself: a
+task you created, or one an agent in the task's own project created (a peer request from
+another project, a task another project's agent filed and an import still need you), sized
+XS or S, with no options and no open question to
 you, at least one declared path and every declared path explicitly low risk, and no
 migration, contract, rebuild or new-setting step. With `5m`, `15m` or `1h` the plan waits
 that long with a countdown and a **Stop** button on the board, the task page and Needs you;
-`immediate` approves it right after it is saved, so there is no veto window (15 minutes is a
-good first choice). Plans submitted before you turn it on stay manual. Every submission sends
+`immediate` approves it right after it is saved, so there is no veto window. Since agents
+size their own tasks and declare their own paths, keep `work.plan_low` narrow (docs, tests)
+and use a window of `15m` or more. Plans submitted before you turn it on stay manual. Every submission sends
 you one plan notification, naming the deadline when one is set. At the deadline Axle reads
 every gate and this setting again in one transaction: a failed gate, a changed setting, your
 Stop, a new plan, a manual decision or a cancellation leaves the plan for manual review, and

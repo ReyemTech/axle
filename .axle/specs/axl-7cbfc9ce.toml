@@ -1,0 +1,36 @@
+# .axle/specs/axl-7cbfc9ce.toml: Plan auto-approval without opt-in; own-project agent tasks count
+
+# given: work.plan_auto_approve 15m, docs/** in work.plan_low, an owner-filed S task declaring docs/cli.md
+# when: the planner submits a plan without auto_ok or auto_reason
+# then: state is Pending, one plan_auto job is queued at the deadline, and evidence why names docs/cli.md (docs/**)
+[[spec]]
+name = "unrequested-plan-is-queued"
+run = "cargo nextest run --features pg-tests -E 'test(/^store_plan::plan_auto_gates_unrequested_plan_is_queued/)'"
+
+# given: the same settings and an S task created by an agent whose home project is the task's project, declaring docs/cli.md
+# when: that agent submits its plan and the window ends
+# then: the plan is Pending at submission and tick_plan_auto approves it after the window
+[[spec]]
+name = "own-agent-task-is-queued"
+run = "cargo nextest run --features pg-tests -E 'test(/^store_plan::plan_auto_gates_own_agent_task_is_queued/)'"
+
+# given: the same settings, a task from task_request (depth, chain, dedupe key set) and a task created by another project's agent
+# when: a plan is submitted on each
+# then: both stay Manual with the not_owner_task reason and no job is queued
+[[spec]]
+name = "peer-and-foreign-tasks-stay-manual"
+run = "cargo nextest run --features pg-tests -E 'test(/^store_plan::plan_auto_gates_peer_and_foreign_tasks_stay_manual/)'"
+
+# given: the same settings and owner-filed tasks each breaking one gate (size M, options, open question, no paths, non-low path, high path, migration or setting words, invalid reason)
+# when: a plan is submitted on each
+# then: each stays Manual with that gate's reason and nothing is queued
+[[spec]]
+name = "other-gates-unchanged"
+run = "cargo nextest run --features pg-tests -E 'test(/^store_plan::plan_auto_gates_each_failure_stays_manual/)'"
+
+# given: the same settings and a claimed owner S task declaring docs/cli.md
+# when: task_propose_plan is called with only id and plan
+# then: the response has auto = pending with auto_due, never not_requested
+[[spec]]
+name = "mcp-reports-pending-without-opt-in"
+run = "cargo nextest run --features pg-tests -E 'test(/^mcp_tools::plan_auto_via_mcp/)'"

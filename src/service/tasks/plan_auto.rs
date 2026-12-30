@@ -27,8 +27,6 @@ use crate::store::{
 pub enum PlanAutoState {
     /// `work.plan_auto_approve` is `off`: ordinary manual review.
     Off,
-    /// The setting is on, but the planner did not ask (`auto_ok`).
-    NotRequested,
     /// It stays for manual review, for these reasons.
     Manual(Vec<String>),
     /// Axle approves it at `due` unless the owner stops it first.
@@ -51,10 +49,12 @@ pub enum PlanAutoStop {
 /// What a card or plan panel shows about a plan's automatic approval.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlanAutoView {
-    /// Due at `due`; `retry_at` is set after a transient failure.
+    /// Due at `due`; `retry_at` is set after a transient failure. `why` is the submission's
+    /// one-line reason (the planner's, or the paths it touches).
     Pending {
         due: OffsetDateTime,
         retry_at: Option<OffsetDateTime>,
+        why: String,
     },
     /// The owner stopped it.
     Stopped,
@@ -103,9 +103,10 @@ pub fn utc_minute(at: OffsetDateTime) -> String {
 /// The owner-facing text of a stopped job's reason code.
 fn code_text(code: &str) -> &'static str {
     match code {
-        "not_requested" => "The planner did not request automatic approval.",
         "reason" => "The planner's reason is invalid.",
-        "not_owner_task" => "The task was not filed directly by the owner.",
+        "not_owner_task" => {
+            "The task was not filed by the owner or by an agent in its own project."
+        }
         "size" => "The task is not sized XS or S.",
         "options" => "The plan offers options for the owner to choose from.",
         "open_question" => "The task has an open question for the owner.",
@@ -157,6 +158,7 @@ pub fn view_of(e: &QueuedEffect) -> Option<PlanAutoView> {
             due: job.due,
             retry_at: (e.last_error_class.is_some() && e.next_attempt_at > job.due)
                 .then_some(e.next_attempt_at),
+            why: String::new(),
         },
         "cancelled" if e.last_error_class.as_deref() == Some(gates::STOPPED) => {
             PlanAutoView::Stopped
@@ -174,6 +176,8 @@ pub fn view_of(e: &QueuedEffect) -> Option<PlanAutoView> {
 /// The gates' inputs that come from the store, read fresh.
 struct Gathered {
     imported: bool,
+    /// The task's creator is an agent whose home project is the task's.
+    creator_home: bool,
     open_mail: Vec<Message>,
     declared: Vec<String>,
     settings: crate::settings::Effective,
@@ -184,6 +188,12 @@ impl TaskService {
         let imported = crate::service::task_sources::import_source_of(&*self.store, task)
             .await?
             .is_some();
+        let creator_home = match task.created_by {
+            Actor::Agent(a, _) => {
+                self.store.get_agent(a).await?.and_then(|a| a.project_id) == Some(task.project_id)
+            }
+            Actor::Human => false,
+        };
         let open_mail = self.store.open_owner_mail(task.id).await?;
         let mut declared: Vec<String> = self
             .store
@@ -201,6 +211,7 @@ impl TaskService {
                 .await?;
         Ok(Gathered {
             imported,
+            creator_home,
             open_mail,
             declared,
             settings,
@@ -224,6 +235,7 @@ impl TaskService {
             options,
             specs,
             reason,
+            creator_home: g.creator_home,
             open_questions: g.open_mail.iter().filter(|m| gates::is_question(m)).count(),
             declared: &g.declared,
             tiers: &tiers,
@@ -264,13 +276,12 @@ impl TaskService {
         if let Some(r) = &reason {
             evidence["reason"] = gates::check_reason(r).unwrap_or(r.trim()).into();
         }
-        if reason.is_none() {
-            return Ok(Offer {
-                evidence: Some(evidence),
-                effect: None,
-                state: PlanAutoState::NotRequested,
-            });
-        }
+        // Never written to `/auto/reason`: the decision feeds that key back into the gates.
+        evidence["why"] = reason
+            .as_deref()
+            .and_then(|r| gates::check_reason(r).ok())
+            .map_or_else(|| gates::summary(&verdict.matched), str::to_string)
+            .into();
         if !verdict.eligible() {
             evidence["failures"] = serde_json::json!(verdict.reasons());
             evidence["codes"] = verdict.codes().into();
@@ -504,6 +515,10 @@ impl TaskService {
         let Some(token) = e.lease_token else {
             return Ok(false);
         };
+        let why = reason
+            .as_deref()
+            .and_then(|r| gates::check_reason(r).ok())
+            .map_or_else(|| gates::summary(&verdict.matched), str::to_string);
         let back = task.plan_only;
         let evidence = serde_json::json!({
             "plan": plan,
@@ -511,12 +526,13 @@ impl TaskService {
             "due": job.due.format(&time::format_description::well_known::Rfc3339).unwrap_or_default(),
             "decided_at": now.format(&time::format_description::well_known::Rfc3339).unwrap_or_default(),
             "reason": reason,
+            "why": why,
             "size": task.size,
             "paths": verdict.matched.iter().map(|(p, r)| serde_json::json!({"path": p, "rule": r})).collect::<Vec<_>>(),
         });
         let note = format!(
             "Approved automatically by Axle: every low-risk gate passed and the {} window \
-             ended.",
+             ended. {why}.",
             job.mode
         );
         let body = if back {
@@ -738,6 +754,15 @@ pub async fn plan_auto_views_of<'a>(
             .get(plan.to_string().as_str())
             .and_then(|e| view_of(e))
         {
+            Some(PlanAutoView::Pending { due, retry_at, .. }) => PlanAutoView::Pending {
+                due,
+                retry_at,
+                why: payload
+                    .pointer("/auto/why")
+                    .and_then(|w| w.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+            },
             Some(v) => v,
             None => match payload.pointer("/auto/failures").and_then(|f| f.as_array()) {
                 Some(failures) => PlanAutoView::Manual(

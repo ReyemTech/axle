@@ -1394,8 +1394,8 @@ Only the task's holder may call it; anyone else gets `NotOwner`.
 | `model` | string | The model the plan was written on, as `task_claim`'s `next_step` named it; at most 100 characters, one line. Shown with the plan as "Planned on &lt;model&gt;"; without it the human sees "Model not reported" (the plan is still accepted). |
 | `specs` | object array | Acceptance specs, at most 20: `{ name, given, when, then, run }` each. `name` is 1 to 60 of `a-z`, `0-9` and `-`, unique in the plan; `given`, `when`, `then` and `run` are one line of 1 to 500 characters each. Shown to the human as a table under the plan and approved with it; a new plan replaces them. See [Acceptance specs](specs.md). |
 | `options` | string array | The paths the plan offers: 2 to 4 labels, one line and at most 80 characters each, no duplicates. Each becomes an **Approve &lt;label&gt;** button. Omitted or empty: read from the plan text (below). An invalid set is refused. |
-| `auto_ok` | boolean | Ask Axle to approve the plan without the owner when it is low risk. Takes effect only when the owner set `work.plan_auto_approve` (see below). Needs `auto_reason`. |
-| `auto_reason` | string | With `auto_ok`: why the plan is low risk, one line of at most 240 characters without control or invisible characters, shown to the owner. A missing or invalid reason leaves the plan for manual review; it never refuses the plan. |
+| `auto_ok` | boolean | Deprecated and ignored: every plan is checked for automatic approval when the owner set `work.plan_auto_approve` (see below). |
+| `auto_reason` | string | Optional: why the plan is low risk, one line of at most 240 characters without control or invisible characters, shown to the owner. Without it the owner sees the declared paths the plan touches. An invalid reason leaves the plan for manual review; it never refuses the plan. |
 
 ```json
 { "id": "01a21e49-40a5-7705-a660-7c73118af37c", "plan": "1. Add a sessions table. 2. Dual-write. 3. Backfill." }
@@ -1426,19 +1426,20 @@ Returns the task object (`plan_state: "submitted"`, `lease_expires_at: null`) pl
 
 **Automatic approval of low-risk plans.** When the owner sets `work.plan_auto_approve`
 (`immediate`, `5m`, `15m` or `1h`; `off` by default, see
-[configuration](configuration.md#automatic-plan-approval)) and the planner sends `auto_ok`
-with a valid `auto_reason`, Axle checks every gate itself, never the planner's word:
+[configuration](configuration.md#automatic-plan-approval)), Axle checks every submitted plan
+against every gate itself, never the planner's word:
 
 | Gate | What Axle reads |
 |---|---|
-| Owner task | The owner created it directly: no agent creator, peer request (depth, chain, origin or dedupe key) or import. |
+| Owner task | The owner created it, or an agent whose home project is the task's project did. No peer request (depth, chain, origin or dedupe key), no task another project's agent created, no import. |
+| Reason | An `auto_reason`, when given, is one valid line. |
 | Size | XS or S. |
 | No decision | No explicit or inferred `options`. |
 | No open question | No open mail to the owner on the task that asks something (quick replies, a `?` or decision wording), read or not. |
 | Declared scope | At least one declared path, each covered by an explicit `low` glob of `delivery.auto_merge_tiers` or by `work.plan_low`. The tiers' default never counts, a possible `high` match always wins, and a glob Axle cannot prove contained stays manual. |
 | No schema or settings step | No path that can touch `migrations/**` or `src/settings.rs`, and no migration, contract, rebuild or new-setting wording in the task, plan, reason or specs. |
 
-`auto` reports the outcome: `off` (the setting is off), `not_requested`, `manual` (with
+`auto` reports the outcome: `off` (the setting is off), `manual` (with
 `auto_reasons`, the failed gates), `pending` (with `auto_due`, an RFC 3339 time, and
 `auto_mode`: Axle approves at that time unless the owner presses **Stop**; `next_step` says to
 wait) or `approved` (`immediate` approved it in the same request: `next_step` says to go

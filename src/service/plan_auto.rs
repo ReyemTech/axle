@@ -1,8 +1,9 @@
 //! Automatic approval of low-risk plans (`work.plan_auto_approve`).
 //!
-//! A planner may ask for it (`task_propose_plan` with `auto_ok` and a one-line
-//! `auto_reason`); Axle then checks every gate itself from durable data, never from the
-//! planner's word. An eligible submission gets one `plan_auto` row in the shared effects
+//! Every submitted plan is checked; a planner may add a one-line `auto_reason` (checked
+//! like the rest of the plan). Axle checks every gate itself from durable data, never from
+//! the planner's word. The task must be the owner's or filed by an agent whose home project
+//! is the task's. An eligible submission gets one `plan_auto` row in the shared effects
 //! queue, keyed to the exact plan message, due when its veto window ends. The decision
 //! re-reads every gate, and the store approves only while the job's lease, the task's
 //! version, its declared paths and the owner's open mail are what was checked.
@@ -121,8 +122,10 @@ pub struct Input<'a> {
     /// The plan's explicit or inferred options.
     pub options: &'a [String],
     pub specs: &'a [Spec],
-    /// The planner's reason; `None` when it did not ask (`auto_ok` not true).
+    /// The planner's optional `auto_reason`; `None` when it gave none.
     pub reason: Option<&'a str>,
+    /// The task was created by an agent whose home project is the task's project.
+    pub creator_home: bool,
     /// Open questions to the owner on this task (see [`is_question`]).
     pub open_questions: usize,
     /// The task's declared paths (normalised).
@@ -223,25 +226,35 @@ fn covers(low: &str, p: &str) -> bool {
         && TierGlob::new(low).is_match(p)
 }
 
+/// The audit's one-line why of an eligible plan with no planner reason: the first three
+/// declared paths and their low rules, e.g. `Touches only docs/cli.md (docs/**)`.
+pub fn summary(matched: &[(String, String)]) -> String {
+    let mut s = matched
+        .iter()
+        .take(3)
+        .map(|(p, r)| format!("{p} ({r})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if matched.len() > 3 {
+        s.push_str(&format!(" and {} more", matched.len() - 3));
+    }
+    format!("Touches only {s}")
+}
+
 /// Every gate, in a stable order. A planner's vote alone never passes them.
 pub fn evaluate(i: &Input<'_>) -> Verdict {
     let mut v = Verdict::default();
     let t = i.task;
-    match i.reason {
-        None => v.failures.push(fail(
-            "not_requested",
-            "The planner did not request automatic approval (auto_ok with auto_reason).",
-        )),
-        Some(r) => {
-            if let Err(why) = check_reason(r) {
-                v.failures.push(fail(
-                    "reason",
-                    format!("The planner's reason is invalid: {why}."),
-                ));
-            }
-        }
+    if let Some(r) = i.reason
+        && let Err(why) = check_reason(r)
+    {
+        v.failures.push(fail(
+            "reason",
+            format!("The planner's reason is invalid: {why}."),
+        ));
     }
-    if t.created_by != Actor::Human
+    let own = t.created_by == Actor::Human || i.creator_home;
+    if !own
         || i.imported
         || t.request_depth > 0
         || t.origin_task_id.is_some()
@@ -250,7 +263,8 @@ pub fn evaluate(i: &Input<'_>) -> Verdict {
     {
         v.failures.push(fail(
             "not_owner_task",
-            "The task was not filed directly by the owner (agent, peer request or import).",
+            "The task was not filed by the owner or by an agent in its own project (peer request, \
+             import or another project's agent).",
         ));
     }
     if !matches!(t.size, TaskSize::Xs | TaskSize::S) {
@@ -426,6 +440,7 @@ mod tests {
                 options: &[],
                 specs: &[],
                 reason: Some("Small tidy-up."),
+                creator_home: false,
                 open_questions: 0,
                 declared: &[declared.to_string()],
                 tiers: &tiers,
@@ -439,6 +454,20 @@ mod tests {
                 v.failures
             );
         }
+    }
+
+    #[test]
+    fn summary_names_three_paths_then_counts() {
+        let m = |n: usize| -> Vec<(String, String)> {
+            (0..n)
+                .map(|i| (format!("docs/{i}.md"), "docs/**".to_string()))
+                .collect()
+        };
+        assert_eq!(summary(&m(1)), "Touches only docs/0.md (docs/**)");
+        assert_eq!(
+            summary(&m(5)),
+            "Touches only docs/0.md (docs/**), docs/1.md (docs/**), docs/2.md (docs/**) and 2 more"
+        );
     }
 
     #[test]
