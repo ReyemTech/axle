@@ -435,8 +435,7 @@ impl GithubEventRules {
                             let result = self
                                 .observe_alert_body(&project, rule, &repo, kind, body.clone())
                                 .await;
-                            let Some(n) =
-                                skip_bad_alert(result, kind, number.unwrap_or(0), &repo)?
+                            let Some(n) = skip_bad_alert(result, kind, number.unwrap_or(0), &repo)?
                             else {
                                 break;
                             };
