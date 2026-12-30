@@ -19,8 +19,8 @@ use axle::service::wake::WakeService;
 use axle::settings::SettingScope;
 use axle::store::{
     AccountKey, FleetNode, FleetRun, HarnessOffer, HeartbeatReport, LimitReport, LimitSource,
-    LimitWindow, NewEnrollment, NewToken, NewUsage, Priced, Pricer, RunFilter, Store, UsageBatch,
-    UsageCounts,
+    LimitWindow, NewEnrollment, NewToken, NewUsage, Priced, Pricer, RunFilter, RunStatus, Store,
+    UsageBatch, UsageCounts,
 };
 use serde_json::{Value, json};
 use time::macros::datetime;
@@ -447,6 +447,67 @@ store_matrix!(
             env.runs(t.id).await.is_empty(),
             "the node's account is spent"
         );
+    }
+);
+
+/// Queues an autonomy run on `macmini`, then records a spent claude-code reading under
+/// `host` and has the node claim with claude-code signed in (no vault key).
+async fn claim_after_slot_reading(
+    store: Arc<dyn Store>,
+    host: &str,
+) -> (
+    TaskId,
+    Option<axle::shared::fleet::ClaimedRun>,
+    Vec<FleetRun>,
+) {
+    let env = Env::new(store);
+    let author = env.session("author").await;
+    let t = env.open(&author, "loose").await;
+    env.clock.advance(Duration::hours(1));
+    let node = env.node("macmini").await;
+    env.beat_with(&node, &["claude-code"]).await;
+    env.set(&author, "work.autonomy", json!("pickup")).await;
+    env.set(&author, "fleet.auto_dispatch", json!(true)).await;
+    env.autonomy.tick().await.unwrap();
+    assert_eq!(env.runs(t.id).await.len(), 1, "queued before the reading");
+
+    env.reading(&author, host, "claude-code", 100.0).await;
+    let fleet = axle::service::fleet::FleetService::new(
+        env.store.clone(),
+        env.clock.clone(),
+        EventBus::new(env.store.clone(), env.clock.clone()),
+        env.tasks.clone(),
+        None,
+        None,
+    );
+    let req = axle::shared::fleet::ClaimRequest {
+        free: 1,
+        harnesses: vec![HarnessOffer {
+            name: "claude-code".into(),
+            version: "9.9.9".into(),
+            login: "ok".into(),
+        }],
+    };
+    let claimed = fleet.claim(&node, &req).await.unwrap();
+    (t.id, claimed, env.runs(t.id).await)
+}
+
+store_matrix!(
+    a_node_slot_reading_over_the_limit_refuses_the_claim,
+    |store: Arc<dyn Store>| async move {
+        let (_, claimed, runs) = claim_after_slot_reading(store, "macmini.f1").await;
+        assert!(claimed.is_none(), "the node's slot account is spent");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, RunStatus::Queued, "the run stays queued");
+    }
+);
+
+store_matrix!(
+    another_nodes_slot_reading_does_not_refuse_the_claim,
+    |store: Arc<dyn Store>| async move {
+        let (task, claimed, _) = claim_after_slot_reading(store, "macminix.f1").await;
+        let claimed = claimed.expect("another node's slot does not hold this node");
+        assert_eq!(claimed.task, task.as_uuid());
     }
 );
 
