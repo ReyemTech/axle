@@ -266,7 +266,7 @@ a failed merge; the card then comes back. The answer is `MergeAccepted`
 | `card_changed` | The stack is not the one `fingerprint` names (a push, a PR became ready). Nothing is sent. |
 | `not_ready` | Nothing from the bottom up is ready. |
 | `approval_required` | A PR of the run is high risk and `approve_high_risk` is not true. |
-| `merge_unavailable` | `delivery.allow_ui_merge` is off, or no merge credential covers the repository. |
+| `merge_unavailable` | `delivery.allow_ui_merge` is off, no merge credential covers the repository, or the delivery engine cannot track the repository. When available, `detail` explains the refusal. |
 | `merge_in_progress` | A run is already under way on the stack. |
 | `request_id_reused` | The id was used before with another task or body. |
 

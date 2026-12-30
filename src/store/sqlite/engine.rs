@@ -1179,6 +1179,86 @@ impl SqliteStore {
         Ok(n == 1)
     }
 
+    pub(super) async fn put_engine_mark_and_enqueue(
+        &self,
+        marks: &[EngineMarkWrite<'_>],
+        w: &NewEngineWork<'_>,
+    ) -> StoreResult<()> {
+        let in_scope = self.db.scope();
+        let mut tx = self.db.write().await?;
+        for m in marks {
+            sqlx::query(
+                "INSERT INTO engine_marks
+                     (scope_id, id, forge, host, repo_path, number, head_sha, rule, detail, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT (scope_id, forge, host, repo_path, number, head_sha, rule)
+                 DO UPDATE SET detail = excluded.detail",
+            )
+            .bind(in_scope)
+            .bind(Uuid::now_v7().to_string())
+            .bind(&m.key.forge)
+            .bind(&m.key.host)
+            .bind(&m.key.repo_path)
+            .bind(m.key.number)
+            .bind(m.head_sha)
+            .bind(m.rule)
+            .bind(m.detail.to_string())
+            .bind(ts::enc(m.now))
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query(
+            "INSERT INTO engine_work
+                 (scope_id, id, forge, host, repo_path, number, reason, priority, origin,
+                  origin_detail, state, not_before, attempts, requeue, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?10, ?11, ?12, 'queued', ?8, 0, 0, ?9, ?9)
+             ON CONFLICT (scope_id, forge, host, repo_path, number) DO UPDATE SET
+                 reason = CASE WHEN engine_work.state = 'queued' AND excluded.reason = 'nudge'
+                               THEN 'nudge' ELSE engine_work.reason END,
+                 priority = CASE WHEN engine_work.state = 'leased' THEN engine_work.priority
+                                 ELSE MAX(engine_work.priority, excluded.priority) END,
+                 origin = CASE WHEN engine_work.state = 'queued'
+                                    AND excluded.priority >= engine_work.priority
+                               THEN excluded.origin ELSE engine_work.origin END,
+                 origin_detail = CASE WHEN engine_work.state = 'queued'
+                                           AND excluded.priority >= engine_work.priority
+                                      THEN excluded.origin_detail ELSE engine_work.origin_detail END,
+                 next_priority = CASE WHEN engine_work.state = 'leased'
+                                      THEN MAX(COALESCE(engine_work.next_priority, -1), excluded.priority)
+                                      ELSE engine_work.next_priority END,
+                 next_origin = CASE WHEN engine_work.state = 'leased'
+                                         AND excluded.priority >= COALESCE(engine_work.next_priority, -1)
+                                    THEN excluded.origin ELSE engine_work.next_origin END,
+                 next_origin_detail = CASE WHEN engine_work.state = 'leased'
+                                                AND excluded.priority >= COALESCE(engine_work.next_priority, -1)
+                                           THEN excluded.origin_detail ELSE engine_work.next_origin_detail END,
+                 not_before = CASE WHEN engine_work.state = 'leased' AND NOT engine_work.requeue
+                                   THEN excluded.not_before
+                                   WHEN excluded.reason = 'nudge'
+                                   THEN MIN(engine_work.not_before, excluded.not_before)
+                                   ELSE engine_work.not_before END,
+                 requeue = CASE WHEN engine_work.state = 'leased' THEN 1 ELSE engine_work.requeue END,
+                 updated_at = CASE WHEN engine_work.state = 'leased' OR excluded.reason = 'nudge'
+                                   THEN excluded.updated_at ELSE engine_work.updated_at END",
+        )
+        .bind(in_scope)
+        .bind(Uuid::now_v7().to_string())
+        .bind(&w.key.forge)
+        .bind(&w.key.host)
+        .bind(&w.key.repo_path)
+        .bind(w.key.number)
+        .bind(w.reason.as_str())
+        .bind(ts::enc(w.not_before))
+        .bind(ts::enc(w.now))
+        .bind(w.origin.priority())
+        .bind(w.origin.as_str())
+        .bind(w.origin_detail)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub(super) async fn put_engine_mark_capped(
         &self,
         m: &EngineMarkWrite<'_>,

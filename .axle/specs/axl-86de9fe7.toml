@@ -1,0 +1,23 @@
+[[spec]]
+name = "owner-merge-wakes-idle-repo"
+run = "cargo test --test server http_operator_merge::owner_merge_wakes_idle_repo"
+expect = "fail"
+timeout = 600
+
+[[spec]]
+name = "owner-merge-survives-engine-restart"
+run = "cargo test --test server http_operator_merge::owner_merge_survives_engine_restart"
+expect = "fail"
+timeout = 600
+
+[[spec]]
+name = "owner-merge-refuses-untracked-repo"
+run = "cargo test --test server http_operator_merge::owner_merge_refuses_untracked_repo"
+expect = "fail"
+timeout = 600
+
+[[spec]]
+name = "owner-merge-enqueue-failure"
+run = "cargo test --test server http_operator_merge::owner_merge_enqueue_failure"
+expect = "fail"
+timeout = 600

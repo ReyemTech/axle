@@ -1372,6 +1372,7 @@ pub fn readiness_json(state: &AppState, ready: bool) -> serde_json::Value {
 pub struct ApiError {
     status: StatusCode,
     message: String,
+    detail: Option<String>,
 }
 
 impl ApiError {
@@ -1379,7 +1380,13 @@ impl ApiError {
         Self {
             status,
             message: message.into(),
+            detail: None,
         }
+    }
+
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
     }
 
     /// A 500 whose detail goes to the server log, not to the client.
@@ -1391,7 +1398,11 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.status, Json(json!({ "error": self.message }))).into_response()
+        let mut body = json!({ "error": self.message });
+        if let Some(detail) = self.detail {
+            body["detail"] = json!(detail);
+        }
+        (self.status, Json(body)).into_response()
     }
 }
 

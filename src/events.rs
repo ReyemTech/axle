@@ -518,7 +518,7 @@ impl EventBus {
         host: &str,
         repo: &RepoRef,
         origin: crate::store::WorkOrigin,
-    ) -> StoreResult<()> {
+    ) -> StoreResult<bool> {
         // Keep nudges within the same set of repositories the engine reconciles. This
         // avoids creating durable work for projects that are untracked or no longer
         // eligible for delivery.
@@ -532,7 +532,7 @@ impl EventBus {
         if !qualifying.iter().any(|candidate| {
             candidate.forge == target.forge && candidate.path.eq_ignore_ascii_case(&target.path)
         }) {
-            return Ok(());
+            return Ok(false);
         }
         // Queue the actual work before broadcasting a hint. That keeps Recheck durable even
         // when the elected engine is starting or temporarily disconnected from this bus.
@@ -541,7 +541,7 @@ impl EventBus {
             repo: repo.to_string(),
         })
         .await;
-        Ok(())
+        Ok(true)
     }
 
     /// `publish` for callers whose write has already committed: a failure is logged, not
