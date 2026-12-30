@@ -3,27 +3,22 @@
 [[spec]]
 name = "checklist-rewrites-only-marked-section"
 run = "cargo nextest run --features pg-tests -E 'test(/^engine_pr_checklist::rewrites_only_the_marked_section/)'"
-expect = "fail"
 
 [[spec]]
 name = "checklist-inserted-once-at-end"
 run = "cargo nextest run --features pg-tests -E 'test(/^engine_pr_checklist::inserts_once_and_never_again/)'"
-expect = "fail"
 
 [[spec]]
 name = "checklist-items-from-head-facts"
 run = "cargo nextest run --features pg-tests -E 'test(/^engine_pr_checklist::renders_items_from_facts_at_the_head/)'"
-expect = "fail"
 
 [[spec]]
 name = "checklist-new-head-unticks"
 run = "cargo nextest run --features pg-tests -E 'test(/^engine_pr_checklist::a_new_head_unticks_head_items/)'"
-expect = "fail"
 
 [[spec]]
 name = "checklist-unchanged-sends-nothing"
 run = "cargo nextest run --features pg-tests -E 'test(/^engine_pr_checklist::unchanged_render_and_setting_off_send_nothing/)'"
-expect = "fail"
 
 [[spec]]
 name = "check-review-recorded-at-head"
@@ -33,7 +28,6 @@ expect = "fail"
 [[spec]]
 name = "checklist-ci-tick-is-sticky"
 run = "cargo nextest run --features pg-tests -E 'test(/^engine_pr_checklist::ci_tick_holds_while_pending_at_the_same_head/)'"
-expect = "fail"
 
 [[spec]]
 name = "extra-item-tick-survives-rerender"
