@@ -2,7 +2,8 @@
 //!
 //! Every submitted plan is checked; a planner may add a one-line `auto_reason` (checked
 //! like the rest of the plan). Axle checks every gate itself from durable data, never from
-//! the planner's word. The task must be the owner's or filed by an agent whose home project
+//! the planner's word, and the schema and settings gates read only the declared paths, never
+//! the plan's wording. The task must be the owner's or filed by an agent whose home project
 //! is the task's. An eligible submission gets one `plan_auto` row in the shared effects
 //! queue, keyed to the exact plan message, due when its veto window ends. The decision
 //! re-reads every gate, and the store approves only while the job's lease, the task's
@@ -33,29 +34,12 @@ pub const BATCH: u32 = 100;
 /// The `last_error_class` of a job the owner stopped.
 pub const STOPPED: &str = "stopped";
 
-/// Paths no risk tier can make low risk: the schema and the settings registry.
+/// Paths no risk tier can make low risk: the schema and the settings registry. Only declared
+/// paths decide these gates; plan wording never does.
 const FORBIDDEN: &[(&str, &str)] = &[
     ("migrations/**", "migration"),
     ("src/settings.rs", "setting"),
 ];
-
-/// Wording that marks a migration, contract or rebuild step (matched lowercased).
-const MIGRATION_WORDS: &[&str] = &[
-    "migration",
-    "axl:contract",
-    "axl:rebuild",
-    "contract step",
-    "rebuild step",
-    "alter table",
-    "create table",
-    "drop table",
-    "add column",
-    "drop column",
-];
-
-/// Wording that marks a settings change (matched lowercased). Deliberately broad: any
-/// mention of a setting or configuration key leaves the plan for manual review.
-const SETTING_WORDS: &[&str] = &["setting", "configuration key", "config key", "keyspec"];
 
 /// Wording that asks the owner for a decision (matched lowercased).
 const DECISION_WORDS: &[&str] = &[
@@ -191,6 +175,12 @@ fn literal_prefix(g: &str) -> String {
         .join("/")
 }
 
+/// A literal file name: no wildcard, and its last segment has an extension. A literal path
+/// without one may be a directory and names everything beneath it.
+fn is_file(p: &str) -> bool {
+    !has_wild(p) && p.rsplit('/').next().is_some_and(|last| last.contains('.'))
+}
+
 fn under(path: &str, dir: &str) -> bool {
     path == dir
         || path
@@ -223,9 +213,7 @@ fn covers(low: &str, p: &str) -> bool {
     }
     // A literal declaration also names everything beneath it; only a file name (its last
     // segment has an extension) is safe to test against a wildcard rule.
-    !has_wild(p)
-        && p.rsplit('/').next().is_some_and(|last| last.contains('.'))
-        && TierGlob::new(low).is_match(p)
+    is_file(p) && TierGlob::new(low).is_match(p)
 }
 
 /// The audit's one-line why of an eligible plan with no planner reason: the first three
@@ -289,19 +277,8 @@ pub fn evaluate(i: &Input<'_>) -> Verdict {
             "The task has an open question for the owner.",
         ));
     }
-    let mut text = format!(
-        "{}\n{}\n{}\n{}",
-        t.title,
-        t.body,
-        i.plan,
-        i.reason.unwrap_or("")
-    );
-    for s in i.specs {
-        text.push_str(&format!("\n{}\n{}\n{}\n{}", s.given, s.when, s.then, s.run));
-    }
-    let text = text.to_lowercase();
-    let mut migration = MIGRATION_WORDS.iter().any(|w| text.contains(w));
-    let mut setting = SETTING_WORDS.iter().any(|w| text.contains(w));
+    let mut migration = false;
+    let mut setting = false;
     if i.declared.is_empty() {
         v.failures.push(fail(
             "no_paths",
@@ -329,11 +306,15 @@ pub fn evaluate(i: &Input<'_>) -> Verdict {
                 }
             }
         }
-        if let Some(h) = i
-            .tiers
-            .high_globs()
-            .find(|h| crate::store::globs_overlap(p, h))
-        {
+        // A file name matches a high glob exactly; anything broader may reach one.
+        let high = |h: &&str| {
+            if is_file(p) {
+                TierGlob::new(h).is_match(p)
+            } else {
+                crate::store::globs_overlap(p, h)
+            }
+        };
+        if let Some(h) = i.tiers.high_globs().find(high) {
             v.failures.push(fail(
                 "path_high",
                 format!("Declared path {p} may touch high-risk files ({h})."),
@@ -461,6 +442,55 @@ mod tests {
                 v.failures
             );
         }
+    }
+
+    #[test]
+    fn literal_files_match_high_globs_exactly() {
+        use crate::delivery::engine::risk_tiers::{RiskTiers, Tier};
+        let tiers = RiskTiers::new(
+            &["**/*secret*", "**/Cargo.toml", "**/migrations/**"],
+            &["**/*.md", "src/**", "tests/**"],
+            Tier::High,
+        );
+        let check = |declared: &str| {
+            let task = owner_task();
+            evaluate(&Input {
+                task: &task,
+                imported: false,
+                plan: "No migration; no new query, setting or migration.",
+                options: &[],
+                specs: &[],
+                reason: None,
+                creator_home: false,
+                open_questions: 0,
+                declared: &[declared.to_string()],
+                tiers: &tiers,
+                plan_low: &[],
+            })
+        };
+        for p in [
+            "docs/web-ui.md",
+            "src/service/velocity.rs",
+            "src/ui/process_metrics.rs",
+            "tests/ui/process_metrics.rs",
+        ] {
+            let v = check(p);
+            assert!(v.eligible(), "{p}: {:?}", v.failures);
+        }
+        for p in ["src/secrets.rs", "src", "docs/*.md"] {
+            let v = check(p);
+            assert!(
+                v.failures.iter().any(|f| f.code == "path_high"),
+                "{p}: {:?}",
+                v.failures
+            );
+        }
+        let v = check("src/settings.rs");
+        assert!(
+            v.failures.iter().any(|f| f.code == "setting"),
+            "{:?}",
+            v.failures
+        );
     }
 
     #[test]
