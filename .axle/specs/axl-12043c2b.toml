@@ -6,7 +6,6 @@
 [[spec]]
 name = "line-end-labels-keep-apart"
 run = "cargo nextest run --features pg-tests -E 'test(/^process_metrics::line_end_labels_keep_apart/)'"
-expect = "fail"
 
 # Given the Metrics page, when it renders, then its charts still carry their data and
 # text (a regression guard; passes before the change).
