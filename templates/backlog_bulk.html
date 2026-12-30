@@ -13,7 +13,7 @@
   <h2 class="panel-title" id="bulk-title" role="status">{{ summary }}</h2>
   <ul class="child-list" data-bulk-results>
   {% for l in acts %}
-    <li class="child"><a class="child-title" href="/ui/tasks/{{ l.id }}"><span class="peer-text">{{ l.title }}</span></a> {% call ui::short_id(l.short) %}{% endcall %} <span class="child-owner" data-bulk-outcome>{{ l.note }}</span></li>
+    <li class="child"><span class="child-gap" aria-hidden="true"></span><a class="child-title" href="/ui/tasks/{{ l.id }}"><span class="peer-text">{{ l.title }}</span></a><span class="child-owner">{% call ui::short_id(l.short) %}{% endcall %} <span data-bulk-outcome>{{ l.note }}</span></span></li>
   {% endfor %}
   </ul>
   <div class="button-row"><a class="button-like" href="{{ back }}">Back to the backlog</a></div>
@@ -24,7 +24,7 @@
   <h2 class="panel-title" id="bulk-title">{% if action == "start" %}Will start{% else %}Will ask a plan for{% endif %}</h2>
   <ul class="child-list" data-bulk-acts>
   {% for l in acts %}
-    <li class="child"><a class="child-title" href="/ui/tasks/{{ l.id }}"><span class="peer-text">{{ l.title }}</span></a> {% call ui::short_id(l.short) %}{% endcall %}{% if !l.note.is_empty() %} <span class="child-owner">{{ l.note }}</span>{% endif %}</li>
+    <li class="child"><span class="child-gap" aria-hidden="true"></span><a class="child-title" href="/ui/tasks/{{ l.id }}"><span class="peer-text">{{ l.title }}</span></a><span class="child-owner">{% call ui::short_id(l.short) %}{% endcall %}{% if !l.note.is_empty() %} {{ l.note }}{% endif %}</span></li>
   {% endfor %}
   </ul>
   {% endif %}
@@ -32,7 +32,7 @@
   <h3 class="backlog-sub">Skipped</h3>
   <ul class="child-list" data-bulk-skipped>
   {% for l in skipped %}
-    <li class="child">{% if l.title.is_empty() %}<code>{{ l.id }}</code>{% else %}<a class="child-title" href="/ui/tasks/{{ l.id }}"><span class="peer-text">{{ l.title }}</span></a> {% call ui::short_id(l.short) %}{% endcall %}{% endif %} <span class="child-owner">{{ l.note }}</span></li>
+    <li class="child"><span class="child-gap" aria-hidden="true"></span>{% if l.title.is_empty() %}<code>{{ l.id }}</code>{% else %}<a class="child-title" href="/ui/tasks/{{ l.id }}"><span class="peer-text">{{ l.title }}</span></a>{% endif %}<span class="child-owner">{% if !l.title.is_empty() %}{% call ui::short_id(l.short) %}{% endcall %} {% endif %}{{ l.note }}</span></li>
   {% endfor %}
   </ul>
   {% endif %}
