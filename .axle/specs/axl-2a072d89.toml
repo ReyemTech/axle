@@ -1,0 +1,24 @@
+# .axle/specs/axl-2a072d89.toml: /ui/engine store calls stay flat as projects grow
+
+# Given fresh servers with 5 and 50 projects, auto-merge on in the owner's defaults and
+# cold caches; when GET /ui/engine is the first request; then no store method is called
+# more often at 50 projects than at 5.
+[[spec]]
+name = "engine-calls-stay-flat"
+run = "cargo nextest run --features pg-tests -E 'test(/^query_count::engine_calls_do_not_grow_with_projects/)'"
+expect = "fail"
+
+# Given merges in three projects, one project merged into another and one merge with no
+# project; when the grouped outcomes are read; then each project's rows equal the
+# filtered read for that project.
+[[spec]]
+name = "grouped-outcomes-match"
+run = "cargo nextest run --features pg-tests -E 'test(/^store_delivery_merges::outcomes_by_project_match_the_filtered_read/)'"
+expect = "fail"
+
+# Given the seeded board; when each route is measured; then the engine page stays at or
+# under its budget of 13 store calls.
+[[spec]]
+name = "engine-route-budget-holds"
+run = "cargo nextest run --features pg-tests -E 'test(/^query_count::store_calls_per_route/)'"
+expect = "fail"
