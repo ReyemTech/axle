@@ -39,7 +39,7 @@ fn owner_dark() -> BTreeMap<String, String> {
 }
 
 /// The three themes by name.
-fn themes() -> [(&'static str, BTreeMap<String, String>); 3] {
+pub(super) fn themes() -> [(&'static str, BTreeMap<String, String>); 3] {
     [
         ("light", light()),
         ("system dark", system_dark()),
@@ -53,6 +53,38 @@ fn rgb(hex: &str) -> [f64; 3] {
     std::array::from_fn(|i| {
         f64::from(u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()) / 255.0
     })
+}
+
+/// The CIE76 colour difference (deltaE*ab) between two `#rrggbb` colours: their
+/// distance in CIE L*a*b* under D65.
+pub(super) fn delta_e(a: &str, b: &str) -> f64 {
+    let lab = |hex: &str| {
+        let [r, g, b] = rgb(hex).map(|v| {
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        let x = (0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.95047;
+        let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        let z = (0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.08883;
+        let f = |t: f64| {
+            if t > 216.0 / 24389.0 {
+                t.cbrt()
+            } else {
+                (24389.0 / 27.0 * t + 16.0) / 116.0
+            }
+        };
+        let (fx, fy, fz) = (f(x), f(y), f(z));
+        [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+    };
+    let (p, q) = (lab(a), lab(b));
+    p.iter()
+        .zip(q)
+        .map(|(m, n)| (m - n).powi(2))
+        .sum::<f64>()
+        .sqrt()
 }
 
 /// WCAG 2 relative luminance.
@@ -72,7 +104,7 @@ fn ratio(a: &str, b: &str) -> f64 {
     (x.max(y) + 0.05) / (x.min(y) + 0.05)
 }
 
-fn token<'a>(theme: &'a BTreeMap<String, String>, name: &str, which: &str) -> &'a str {
+pub(super) fn token<'a>(theme: &'a BTreeMap<String, String>, name: &str, which: &str) -> &'a str {
     theme
         .get(name)
         .unwrap_or_else(|| panic!("{which}: no --{name}"))
@@ -90,6 +122,13 @@ fn assert_pairs(fgs: &[&str], bgs: &[&str], min: f64) {
             }
         }
     }
+}
+
+#[test]
+fn delta_e_is_cie76() {
+    assert_eq!(delta_e("#ffffff", "#ffffff"), 0.0);
+    // White to black is L* 100 to 0.
+    assert!((delta_e("#ffffff", "#000000") - 100.0).abs() < 0.01);
 }
 
 #[test]

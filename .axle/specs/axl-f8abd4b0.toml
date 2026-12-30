@@ -6,7 +6,6 @@
 [[spec]]
 name = "series-that-touch-are-told-apart"
 run = "cargo nextest run --features pg-tests -E 'test(/^process_metrics::series_that_touch_are_told_apart/)'"
-expect = "fail"
 
 # Given the new rose, when measured on the card and the ground, then every series colour
 # still meets 3:1 in every theme (a regression guard; passes before the change).
@@ -18,4 +17,3 @@ run = "cargo nextest run --features pg-tests -E 'test(/^contrast::chart_series_m
 [[spec]]
 name = "old-rose-is-gone"
 run = "! grep -rqiE 'b5345f|f07aa0' static/app.css DESIGN.md"
-expect = "fail"
