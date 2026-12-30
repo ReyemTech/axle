@@ -1,0 +1,31 @@
+# .axle/specs/axl-1d366f99.toml: accurate retry eligibility for one-shot manual engine sends
+
+# Given a dead engine_send with key manual:k1 and a dead engine_send with key ci_note:acme/web#1@abc.
+# When the owner opens /ui/effects.
+# Then the manual row has no retry form and shows the refusal reason; the rule row has a Retry form.
+[[spec]]
+name = "manual-send-shows-reason-not-retry"
+run = "cargo nextest run --features pg-tests -E 'test(/^effects::manual_send_shows_reason_not_retry$/)'"
+expect = "fail"
+
+# Given the dead manual:k1 engine_send. When the owner posts /ui/effects/{id}/retry with a valid csrf.
+# Then the answer is a conflict naming the refused kind, and the row stays dead.
+[[spec]]
+name = "manual-send-retry-post-is-refused"
+run = "cargo nextest run --features pg-tests -E 'test(/^effects::manual_send_retry_post_is_refused$/)'"
+expect = "fail"
+
+# Given a one-shot send in the production shape (rule manual@digest, send_key manual:k1) that failed.
+# When the operator retries its dead effect.
+# Then retry_dead_effect returns false on both backends and a later claim still returns GaveUp.
+[[spec]]
+name = "manual-idempotency-send-not-operator-retried"
+run = "cargo nextest run --features pg-tests -E 'test(/^store_engine_sends::manual_idempotency_send_is_not_operator_retried::(sqlite|postgres)$/)'"
+expect = "fail"
+
+# Given the dead manual:k1 engine_send. When GET /v1/admin/effects, then POST its retry.
+# Then the row has retryable: false and the reason in retry_refusal, and the retry answers 409.
+[[spec]]
+name = "effects-list-reports-retry-eligibility"
+run = "cargo nextest run --features pg-tests -E 'test(/^github_admin::effects_list_reports_retry_eligibility$/)'"
+expect = "fail"
