@@ -2555,10 +2555,10 @@ fn enqueue_refusal(errors: &[GqlError]) -> MergeRefused {
         .any(|phrase| message.contains(phrase));
         if denied || blocked {
             let detail = admission_detail(&error.message);
-            return if !detail.is_empty() {
-                MergeRefused::QueueBlocked(detail)
-            } else if error.kind.as_deref() == Some("NOT_FOUND") {
+            return if error.kind.as_deref() == Some("NOT_FOUND") {
                 MergeRefused::NoAccess
+            } else if !detail.is_empty() {
+                MergeRefused::QueueBlocked(detail)
             } else {
                 MergeRefused::Forbidden
             };
@@ -2769,6 +2769,13 @@ mod tests {
             refusal("Base branch rules require approval"),
             MergeRefused::QueueBlocked(_)
         ));
+        assert_eq!(
+            enqueue_refusal(&[GqlError {
+                kind: Some("NOT_FOUND".into()),
+                message: "Resource not found".into(),
+            }]),
+            MergeRefused::NoAccess
+        );
         assert_eq!(
             refusal("Expected head oid changed"),
             MergeRefused::HeadMoved
