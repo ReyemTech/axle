@@ -21,8 +21,8 @@ Each route takes a least role. A token below it gets 403 `{"error":"insufficient
 
 | Role | May |
 |---|---|
-| `teammate` | Read: who it is, projects, tasks, a task with its plan, history and thread, Needs you, your inbox, settings, autonomy, usage, stats, whether wake-ups are paused. |
-| `device` | Everything a teammate may, plus read direct agent chats and act as you: create tasks, post, approve plans and ask for changes, approve, decline and answer work requests, start, plan, park, reprioritise, cancel and ack tasks, dispatch tasks to an explicitly selected eligible agent or fleet destination, merge a stack's ready PRs and approve high-risk ones, send and archive mail, snooze and restore Needs you cards, pause wake-ups, write and reset settings, turn a project's autonomy off or wake its waiting tasks. |
+| `teammate` | Read: who it is, projects, tasks, a task with its plan, history and thread, what a bulk Start or Plan this would do, Needs you, your inbox, settings, autonomy, usage, stats, whether wake-ups are paused. |
+| `device` | Everything a teammate may, plus read direct agent chats and act as you: create tasks, post, approve plans and ask for changes, approve, decline and answer work requests, start, plan, park, reprioritise, cancel and ack tasks (backlog tasks several at once too), dispatch tasks to an explicitly selected eligible agent or fleet destination, merge a stack's ready PRs and approve high-risk ones, send and archive mail, snooze and restore Needs you cards, pause wake-ups, write and reset settings, turn a project's autonomy off or wake its waiting tasks. |
 | `owner` | Everything a device may, and list and revoke paired devices, rename and hide projects. |
 
 What a stolen device token can and cannot do is in
@@ -45,7 +45,7 @@ Every error is `{"error": "<text>"}`.
 | 401 | No live operator token. |
 | 403 | `insufficient_role`, or `wrong_token_kind` (not an operator token). |
 | 404 | `unknown task`, `unknown project`, `unknown device`, … |
-| 409 | The state does not allow it, or what you read changed: `plan_changed` (a newer plan was submitted), `request_changed` (the request moved past the version you read), `card_changed` (the Needs you card is not the situation you saw), `task_not_dispatchable`, `target_ineligible`, `request_id_reused` (a dispatch or merge request id was reused with a changed task, target or fingerprint), and for Merge `not_ready`, `approval_required`, `merge_unavailable` and `merge_in_progress` (see [Merge](#merge-a-ready-stack)). A reused id does not perform a second action. |
+| 409 | The state does not allow it, or what you read changed: `plan_changed` (a newer plan was submitted), `request_changed` (the request moved past the version you read), `card_changed` (the Needs you card is not the situation you saw), `task_not_dispatchable`, `target_ineligible`, `request_id_reused` (a dispatch or merge request id was reused with a changed task, target or fingerprint), and for Merge `not_ready`, `approval_required`, `merge_unavailable` and `merge_in_progress` (see [Merge](#merge-a-ready-stack)), and `bulk_in_progress` (see [Several backlog tasks at once](#several-backlog-tasks-at-once)). A reused id does not perform a second action. |
 | 422 | A value the action cannot use (an empty title, an unknown priority, a setting value the key refuses). |
 
 Stale guards are not optional: a plan decision names the plan you read (`plan`), a request
@@ -64,6 +64,7 @@ RFC 3339.
 | `GET /v1/operator/tasks/{id}` | `teammate` | | `TaskDetail`: the task, its latest plan, its last 100 events, its thread |
 | `GET /v1/operator/tasks/{id}/dispatch-targets` | `device` | | `DispatchTargets`: eligible live agent sessions and online fleet nodes for this task |
 | `GET /v1/operator/tasks/{id}/merge` | `teammate` | | `MergeStatusView`: whether the stack holding the task's PR is ready to merge, and a run's progress |
+| `GET /v1/operator/backlog/bulk` | `teammate` | query `action` (`start` or `plan`), `ids` (comma-separated, at most 50) | `BulkPreview`: what the action would do to each task; changes nothing |
 | `GET /v1/operator/needs` | `teammate` | | `Needs`: the cards Needs you shows now; a `ready-to-merge` card has `merge` |
 | `GET /v1/operator/inbox` | `teammate` | query `project`, `limit` | `Inbox`: your unarchived mail |
 | `GET /v1/operator/settings` | `teammate` | query `project` (a key) | As [`GET /v1/settings`](http-api.md#get-v1settings) |
@@ -86,6 +87,7 @@ RFC 3339.
 | `POST /v1/operator/tasks/{id}/merge` | `device` | `MergeRequest` (`request_id`, `fingerprint`, `approve_high_risk`) | `MergeAccepted` |
 | `POST /v1/operator/tasks/{id}/merge/approve` | `device` | `MergeApprove` (`fingerprint`) | `MergeApproved`: the high-risk PRs approved for auto-merge |
 | `POST /v1/operator/tasks/{id}/merge/cancel` | `device` | none | `Done` |
+| `POST /v1/operator/backlog/bulk` | `device` | `BulkRequest` (`request_id`, `action`, `ids`) | `BulkResult`: each task's outcome and the counts |
 | `POST /v1/operator/tasks/{id}/plan-this` | `device` | none | `TaskView` |
 | `POST /v1/operator/tasks/{id}/backlog` | `device` | none | `TaskView` |
 | `POST /v1/operator/tasks/{id}/priority` | `device` | `SetPriority` | `TaskView` |
@@ -205,6 +207,61 @@ when retrying, and the same `MergeAccepted` comes back, even after a cancel. Axl
 run's high-risk PRs for auto-merge (on) to take them, as **Approve merge** on the task page.
 `POST …/merge/cancel` withdraws the run; a request GitHub already accepted is still followed.
 History records each merge as `merged_from_ui` (or `queued_from_ui`), by you via the device.
+
+## Several backlog tasks at once
+
+The Backlog page's **Start selected** and **Plan selected**, for a client. Read first:
+`GET /v1/operator/backlog/bulk?action=start&ids=<id>,<id>` answers a `BulkPreview` and
+changes nothing. Each task is `eligible`, or has a `reason`; for Start an eligible one also
+has `starts` (how many tasks it moves, its parked subtasks included), `gated` (how many of
+those wait on a blocker still in the backlog) and `plan_first` (it requires a plan with none
+approved, so an agent plans it first). `eligible` and `skipped` count them.
+
+Then act, as a `device`:
+
+```http
+POST /v1/operator/backlog/bulk
+{"request_id": "0193f0c2-…", "action": "start", "ids": ["<epic>", "<its subtask>", "<task>"]}
+```
+
+```json
+{"request_id": "0193f0c2-…", "action": "start",
+ "outcomes": [{"id": "<epic>", "outcome": "started", "moved": 2},
+              {"id": "<its subtask>", "outcome": "started_with", "with": "<epic>"},
+              {"id": "<task>", "outcome": "skipped", "reason": "not_in_backlog"}],
+ "summary": {"started": 2, "plan_requested": 0, "skipped": 1, "failed": 0}}
+```
+
+`ids` holds 1 to 50 task ids once duplicates are dropped (more, none, or an action other than
+`start` or `plan` is a 422, and nothing is done). Axle runs Start or Plan this on each in
+order, each in its own guarded change, so one refusal never stops the rest. Wakes follow the
+usual caps, as for one task.
+
+| `outcome` | When |
+|---|---|
+| `started` | Started; `moved` counts the tasks it moved, itself included. |
+| `started_with` | An earlier task's Start in the same request moved it (`with`). Counted under `started`. |
+| `plan_requested` | Sent to be planned. |
+| `skipped` | Left alone; `reason` says why. |
+| `failed` | A store error; the rest still ran. Retry those ids with a new `request_id`. |
+
+| `reason` | When |
+|---|---|
+| `not_found` | No such task. |
+| `not_in_backlog` | It is not in the backlog. |
+| `plan_approved` | Plan: its plan is already approved (Start builds it). |
+| `nothing_to_start` | Start: it sits under a task being planned only, so nothing moves. |
+| `changed` | It changed while the request ran. |
+
+`request_id` is a client-generated UUID that names one press: keep it and the body unchanged
+when retrying, and the same `BulkResult` comes back, even when every task was skipped. The
+same id with another action or other ids is a 409 `request_id_reused`. Axle reserves the id
+before it acts: a second request with it while the first still runs is a 409
+`bulk_in_progress`. A reservation that is still unsettled after 2 minutes (the server stopped
+mid-loop) is taken over by the next retry, which runs the loop again: what the first run
+already did reads as `not_in_backlog` (or `started_with`) the second time, so a client that
+lost the first answer does not learn from the retry which tasks that run moved; their
+history does (`started` or `plan_requested`, by you via the device).
 
 ## Direct chats
 

@@ -39,7 +39,6 @@ run = "cargo nextest run --features pg-tests -E 'test(/^backlog::bulk_refuses_mo
 [[spec]]
 name = "operator-bulk-preview-is-a-read"
 run = "cargo nextest run --features pg-tests -E 'test(/^http_operator::bulk_preview_is_a_teammates_read/)'"
-expect = "fail"
 
 # given: a device token; E, E1, T, C and an unknown id
 # when: POST /v1/operator/backlog/bulk action=start
@@ -47,7 +46,6 @@ expect = "fail"
 [[spec]]
 name = "operator-bulk-start-coded-outcomes"
 run = "cargo nextest run --features pg-tests -E 'test(/^http_operator::bulk_start_answers_coded_outcomes/)'"
-expect = "fail"
 
 # given: a device token and a request_id
 # when: the same request posted twice, reused with another body, pending fresh and stale
@@ -55,4 +53,3 @@ expect = "fail"
 [[spec]]
 name = "operator-bulk-request-id-acts-once"
 run = "cargo nextest run --features pg-tests -E 'test(/^http_operator::bulk_request_id_acts_once/)'"
-expect = "fail"
