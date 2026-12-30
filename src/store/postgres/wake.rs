@@ -306,9 +306,10 @@ impl PostgresStore {
                                        AND (outcome IN ('failed', 'refused')
                                             OR (outcome = 'held' AND created_at >= $5))),
                     COUNT(*) FILTER (WHERE outcome = 'expired' AND task_id IS NOT NULL
+                                       AND trigger <> 'force_wake'
                                        AND detail IS NULL AND created_at >= $6
                                        AND (answered IS NULL OR created_at > answered))
-               FROM (SELECT session_id, outcome, detail, task_id, created_at,
+               FROM (SELECT session_id, outcome, detail, task_id, trigger, created_at,
                             MAX(CASE WHEN outcome IN ('claimed', 'delivered')
                                      THEN created_at END)
                                 OVER (PARTITION BY session_id) AS answered

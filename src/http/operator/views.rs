@@ -186,6 +186,41 @@ pub struct DispatchAccepted {
     pub outcome: String,
 }
 
+/// `POST /v1/operator/tasks/{id}/wake`: wake one agent about the task, in any live state,
+/// without reassigning it. With neither `target` nor `agent`: the holder when it can be
+/// reached, else whoever is available.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ForceWakeRequest {
+    /// UUID generated once by the client and kept across retries: a retry answers the same
+    /// `ForceWakeAccepted`; the id named again for another task or body is a 409
+    /// `request_id_reused`.
+    pub request_id: String,
+    /// `holder`: only the task's holder.
+    #[serde(default)]
+    pub target: Option<String>,
+    /// This agent (an id from `dispatch-targets`, or any live agent eligible for the task).
+    #[serde(default)]
+    pub agent: Option<String>,
+}
+
+/// A forced wake Axle sent, or holds for its session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ForceWakeAccepted {
+    pub request_id: String,
+    /// The agent woken.
+    pub agent: String,
+    /// Whether it holds the task.
+    pub holder: bool,
+    /// `holder`, `available` (whoever was free) or `you` (the agent you named).
+    pub chosen_by: String,
+    /// `sent`, `deferred` (busy: sent when its turn ends) or `held_offline` (sent when it
+    /// heartbeats again).
+    pub outcome: String,
+    /// `the holder is offline` when someone else was woken for that reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
 /// `POST /v1/operator/messages`: a message as you.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SendMessage {

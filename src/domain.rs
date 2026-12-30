@@ -554,11 +554,15 @@ pub enum WakeTrigger {
     /// Every PR of the delivering task was closed without merging for an hour: sent once
     /// per PR and head, with the note asking for a replacement PR or why.
     PrClosed,
+    /// The human owner forced a wake of one session about one task, in any live state
+    /// (`POST /v1/operator/tasks/{id}/wake`, the task page's Wake). It never reassigns the
+    /// task; it skips quiet hours and the caps, not paused wake-ups.
+    ForceWake,
 }
 
 impl WakeTrigger {
     /// Every trigger (a match in `every_trigger_is_listed` keeps it complete).
-    pub const ALL: [WakeTrigger; 27] = [
+    pub const ALL: [WakeTrigger; 28] = [
         WakeTrigger::HumanPost,
         WakeTrigger::HumanReply,
         WakeTrigger::HumanDecision,
@@ -586,6 +590,7 @@ impl WakeTrigger {
         WakeTrigger::Dequeued,
         WakeTrigger::PrClosed,
         WakeTrigger::LimitResetContinue,
+        WakeTrigger::ForceWake,
     ];
 }
 
@@ -617,6 +622,7 @@ text_enum!(WakeTrigger {
     DependencyReady => "dependency_ready",
     Dequeued => "dequeued",
     PrClosed => "pr_closed",
+    ForceWake => "force_wake",
 });
 
 /// How an attempt turned out. Stored as unchecked text so later plans can add outcomes.
@@ -1867,6 +1873,10 @@ pub enum TaskEventKind {
     /// message id; `applied`, each reordered task's `id`, `group`, `priority` and `rank`, each
     /// `{from, to}`; `skipped`, the ids that had left their group or been made urgent).
     OrderApplied,
+    /// The human owner forced a wake of one session about the task (payload: `session_id`,
+    /// `agent_id`, `chosen_by` (`holder`, `available` or `you`) and `outcome` (`sent`,
+    /// `deferred` or `held_offline`)). It never reassigns the task.
+    WakeForced,
 }
 
 impl TaskEventKind {
@@ -1948,6 +1958,7 @@ text_enum!(TaskEventKind {
     SpecChangeApproved => "spec_change_approved",
     SpecChangeRejected => "spec_change_rejected",
     OrderApplied => "order_applied",
+    WakeForced => "wake_forced",
 });
 
 /// Where a task's work lives: the host, the absolute path (repo checkout or worktree root)
@@ -2890,8 +2901,9 @@ mod handoff_tests {
                 WakeTrigger::Dequeued => {}
                 WakeTrigger::PrClosed => {}
                 WakeTrigger::LimitResetContinue => {}
+                WakeTrigger::ForceWake => {}
             }
         }
-        assert_eq!(WakeTrigger::ALL.len(), 27);
+        assert_eq!(WakeTrigger::ALL.len(), 28);
     }
 }

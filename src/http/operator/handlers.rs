@@ -835,46 +835,21 @@ async fn dispatch_targets_for(
     state: &AppState,
     task: &crate::domain::Task,
 ) -> Result<DispatchTargetSet, ApiError> {
-    let id = task.id;
-    let projects = state
-        .store
-        .task_projects(id)
-        .await
-        .map_err(ApiError::internal)?;
     let now = state.clock.now();
-    let candidates = state
-        .store
-        .wake_candidates(
-            now - state.config.presence_stale,
-            now - crate::service::wake::IDLE_SETTLE,
-            now,
-        )
-        .await
-        .map_err(ApiError::internal)?;
     let mut agents = Vec::new();
     let mut agent_sessions = Vec::new();
-    let mut seen_agents = std::collections::HashSet::new();
-    for (agent, session) in candidates {
-        if crate::store::eligible(
-            task,
-            &projects,
-            &crate::store::Claimant {
-                agent: agent.id,
-                session: session.id,
-                token: session.token_id,
-                project: agent.project_id,
-                harness: agent.harness.clone(),
-                host: agent.host.clone(),
-            },
-        ) && seen_agents.insert(agent.id)
-        {
-            agents.push(DispatchAgentTarget {
-                agent: agent.id.to_string(),
-                host: agent.host,
-                harness: agent.harness,
-            });
-            agent_sessions.push((agent.id, session.id));
-        }
+    for (agent, session) in state
+        .wake
+        .eligible_idle_agents(task)
+        .await
+        .map_err(ApiError::internal)?
+    {
+        agents.push(DispatchAgentTarget {
+            agent: agent.id.to_string(),
+            host: agent.host,
+            harness: agent.harness,
+        });
+        agent_sessions.push((agent.id, session.id));
     }
     let mut fleet = Vec::new();
     if state
@@ -920,6 +895,189 @@ async fn dispatch_targets_for(
 struct DispatchTargetSet {
     response: DispatchTargets,
     agent_sessions: Vec<(AgentId, SessionId)>,
+}
+
+/// How long a forced wake's reservation may stand unsettled before a retry takes it over.
+const WAKE_RESERVATION_TTL: time::Duration = time::Duration::minutes(2);
+
+pub(super) async fn force_wake(
+    State(state): State<AppState>,
+    Extension(op): Extension<Operator>,
+    Path(raw_id): Path<String>,
+    b: Result<Json<ForceWakeRequest>, JsonRejection>,
+) -> ApiResult<ForceWakeAccepted> {
+    use crate::service::wake::force::ForceTarget;
+    let id: TaskId = parse(&raw_id, "task")?;
+    let b = body(b)?;
+    let request_id = b
+        .request_id
+        .parse::<uuid::Uuid>()
+        .map_err(|_| invalid("request_id must be a UUID"))?;
+    let target = match (b.target.as_deref(), b.agent.as_deref()) {
+        (None, None) => ForceTarget::Default,
+        (Some("holder"), None) => ForceTarget::Holder,
+        (None, Some(agent)) => ForceTarget::Agent(parse(agent, "agent")?),
+        _ => return Err(invalid("target is \"holder\", or name an agent; not both")),
+    };
+    let asked = serde_json::json!({ "target": b.target, "agent": b.agent });
+    // Whether this request holds the id's reservation: taken over from an abandoned one.
+    let mut held = false;
+    if let Some(p) = state
+        .store
+        .operator_task_dispatch(op.token, request_id)
+        .await
+        .map_err(ApiError::internal)?
+    {
+        match recorded_wake(&state, &op, &p, id, &asked).await? {
+            Some(answer) => return Ok(Json(answer)),
+            None => held = true,
+        }
+    }
+    let task = state
+        .store
+        .get_task(id)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| not_found("task"))?;
+    // Reserved before the wake: of two requests with one id, exactly one goes on.
+    let reserved = crate::store::OperatorTaskDispatch {
+        token: op.token,
+        request_id,
+        task: id,
+        payload: serde_json::json!({ "wake": asked }).to_string(),
+        completed: false,
+        created_at: state.clock.now(),
+    };
+    if !held
+        && !state
+            .store
+            .insert_operator_task_dispatch(&reserved)
+            .await
+            .map_err(ApiError::internal)?
+    {
+        let p = state
+            .store
+            .operator_task_dispatch(op.token, request_id)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(|| ApiError::internal("wake idempotency row disappeared"))?;
+        if let Some(answer) = recorded_wake(&state, &op, &p, id, &asked).await? {
+            return Ok(Json(answer));
+        }
+    }
+    let woken = match state
+        .wake
+        .force_wake(&task, target, Some(&request_id.to_string()))
+        .await
+    {
+        Ok(woken) => woken,
+        Err(e) => {
+            // Refused: nothing was sent, so the id may be used again.
+            state
+                .store
+                .settle_operator_task_dispatch(op.token, request_id, None)
+                .await
+                .map_err(ApiError::internal)?;
+            return Err(force_wake_err(e));
+        }
+    };
+    let answer = ForceWakeAccepted {
+        request_id: request_id.to_string(),
+        agent: woken.choice.agent.id.to_string(),
+        holder: woken.choice.holder,
+        chosen_by: woken.choice.chosen_by.as_str().into(),
+        outcome: woken.outcome.as_str().into(),
+        note: woken
+            .choice
+            .holder_offline
+            .then(|| "the holder is offline".into()),
+    };
+    settle_wake(&state, &op, request_id, &asked, &answer).await?;
+    Ok(Json(answer))
+}
+
+fn force_wake_err(e: crate::service::wake::force::ForceWakeError) -> ApiError {
+    use crate::service::wake::force::ForceWakeError as E;
+    match e {
+        E::Store(e) => ApiError::internal(e),
+        E::NoTarget(why) => conflict(&format!("no_target_available: {why}")),
+        e => conflict(e.code()),
+    }
+}
+
+async fn settle_wake(
+    state: &AppState,
+    op: &Operator,
+    request_id: uuid::Uuid,
+    asked: &serde_json::Value,
+    answer: &ForceWakeAccepted,
+) -> Result<(), ApiError> {
+    let payload = serde_json::json!({ "wake": asked, "answer": answer }).to_string();
+    state
+        .store
+        .settle_operator_task_dispatch(op.token, request_id, Some(&payload))
+        .await
+        .map_err(ApiError::internal)
+}
+
+/// What a forced-wake request meeting the ledger row `p` of its id answers: another task or
+/// body, `request_id_reused`; completed, its stored answer; reserved under
+/// `WAKE_RESERVATION_TTL`, `wake_in_progress`. An older reservation was abandoned: if its
+/// wake went out (a `wake_forced` event carrying this request id), the row is settled with
+/// it and nothing is sent again; else `Ok(None)`, this request took it over and goes on.
+async fn recorded_wake(
+    state: &AppState,
+    op: &Operator,
+    p: &crate::store::OperatorTaskDispatch,
+    id: TaskId,
+    asked: &serde_json::Value,
+) -> Result<Option<ForceWakeAccepted>, ApiError> {
+    let stored: serde_json::Value =
+        serde_json::from_str(&p.payload).unwrap_or(serde_json::Value::Null);
+    if p.task != id || stored.get("wake") != Some(asked) {
+        return Err(conflict("request_id_reused"));
+    }
+    if p.completed {
+        return serde_json::from_value(stored["answer"].clone())
+            .map(Some)
+            .map_err(ApiError::internal);
+    }
+    let now = state.clock.now();
+    if p.created_at + WAKE_RESERVATION_TTL >= now {
+        return Err(conflict("wake_in_progress"));
+    }
+    // Its own wake, if it went out: the `wake_forced` event naming this request id.
+    let request = p.request_id.to_string();
+    let own = state
+        .store
+        .task_events_of_kind(&[id], crate::domain::TaskEventKind::WakeForced)
+        .await
+        .map_err(ApiError::internal)?
+        .into_iter()
+        .filter_map(|e| e.payload)
+        .find(|p| p["request_id"].as_str() == Some(request.as_str()));
+    if let Some(payload) = own {
+        let words = |k: &str| payload[k].as_str().unwrap_or_default().to_string();
+        let answer = ForceWakeAccepted {
+            request_id: request,
+            agent: words("agent_id"),
+            holder: payload["holder"].as_bool().unwrap_or(false),
+            chosen_by: words("chosen_by"),
+            outcome: words("outcome"),
+            note: None,
+        };
+        settle_wake(state, op, p.request_id, asked, &answer).await?;
+        return Ok(Some(answer));
+    }
+    if state
+        .store
+        .take_over_operator_task_dispatch(op.token, p.request_id, p.created_at, now)
+        .await
+        .map_err(ApiError::internal)?
+    {
+        return Ok(None);
+    }
+    Err(conflict("wake_in_progress"))
 }
 
 pub(super) async fn plan_this(

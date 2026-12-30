@@ -6,6 +6,7 @@
 //! reservation only stops Axle waking two sessions for one task.
 
 pub mod decide;
+pub mod force;
 pub mod fruitless;
 pub mod guards;
 mod held;
@@ -116,6 +117,13 @@ fn wake_event(
             model,
         }
     } else {
+        // Bridges older than `force_wake` cannot read it and would drop the wake; on the wire
+        // it is a human post (not mail, never steers: `steer_ok` is already decided).
+        let trigger = if trigger == WakeTrigger::ForceWake {
+            WakeTrigger::HumanPost
+        } else {
+            trigger
+        };
         Event::WakeRequested {
             session,
             task,
@@ -2035,7 +2043,9 @@ impl WakeService {
             self.publish_restack_wake(session, task, restack_id.unwrap_or("restack"))
                 .await?;
         } else {
-            self.request_wake(session, Some(task), trigger, true).await;
+            // A forced wake may go to a session that does not hold the task.
+            let owns = trigger != WakeTrigger::ForceWake || task.owner_session_id == Some(session);
+            self.request_wake(session, Some(task), trigger, owns).await;
         }
         Ok(Some(session))
     }
@@ -2391,6 +2401,10 @@ impl WakeService {
                     if row.trigger == WakeTrigger::NewTask {
                         // A new-task wake stands while nobody has claimed the task.
                         new_task::claimable(t)
+                    } else if row.trigger == WakeTrigger::ForceWake {
+                        // The owner chose this session, holder or not: it stands while the
+                        // task is live.
+                        !matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled)
                     } else {
                         t.owner_session_id == Some(session) && HELD.contains(&t.status)
                     }
@@ -4608,7 +4622,11 @@ impl WakeService {
         let hours = crate::service::settings::effective(&*self.store, project)
             .await?
             .quiet_hours();
-        if hours.ranges.is_empty() || (hours.human_mail_only && human_trigger(trigger)) {
+        // The owner forcing a wake asked for it now: quiet hours never hold it.
+        if hours.ranges.is_empty()
+            || trigger == WakeTrigger::ForceWake
+            || (hours.human_mail_only && human_trigger(trigger))
+        {
             return Ok(false);
         }
         Ok(hours.quiet_at(self.clock.local_now().time()))
@@ -5216,6 +5234,7 @@ fn ignored_for_routing(kind: TaskEventKind) -> bool {
             | TaskEventKind::SpecChangeApproved
             | TaskEventKind::SpecChangeRejected
             | TaskEventKind::OrderApplied
+            | TaskEventKind::WakeForced
     )
 }
 
@@ -5277,6 +5296,9 @@ fn reason(trigger: WakeTrigger) -> &'static str {
             "every PR of your task was closed without merging; link a replacement PR with \
              task_update { pr } or say in the task thread why it is done without one"
         }
+        WakeTrigger::ForceWake => {
+            "the human owner forced a wake about this task; it is not reassigned to you"
+        }
     }
 }
 
@@ -5291,6 +5313,7 @@ pub fn human_trigger(trigger: WakeTrigger) -> bool {
             | WakeTrigger::StartNow
             | WakeTrigger::RequestApproved
             | WakeTrigger::DirectMessage
+            | WakeTrigger::ForceWake
     )
 }
 
@@ -5323,7 +5346,8 @@ pub fn steer_ok(trigger: WakeTrigger, owns_task: bool) -> bool {
         | WakeTrigger::AutonomyChain
         | WakeTrigger::NewTask
         | WakeTrigger::PeerMessage
-        | WakeTrigger::DependencyReady => false,
+        | WakeTrigger::DependencyReady
+        | WakeTrigger::ForceWake => false,
         // Session handoff: a compose request mid-turn would cut into running work, and a
         // continue prompt only goes to a fresh session.
         WakeTrigger::HandoffCompose
@@ -5411,6 +5435,8 @@ pub fn wake_text_ready(
         new_task::next_line(id, &flatten(project, LABEL_CHARS), task.plan_only)
     } else if trigger == WakeTrigger::DependencyReady {
         dependency_next_line(id, ready)
+    } else if trigger == WakeTrigger::ForceWake {
+        force::next_line(task)
     } else if new_job(trigger) {
         let why = if trigger == WakeTrigger::RequestApproved {
             "The approval lets you take this task"

@@ -85,7 +85,8 @@ pub struct WakeCaps {
     pub task_gave_up: u32,
     /// `expired` task wakes with no detail since `unanswered_since` and after the session's
     /// newest `claimed` or `delivered` row: wakes that reached the harness and that the
-    /// session left unanswered.
+    /// session left unanswered. A forced wake (`force_wake`) is left out: it asks for no
+    /// claim.
     pub unanswered: u32,
 }
 

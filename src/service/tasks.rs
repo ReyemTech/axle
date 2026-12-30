@@ -5597,6 +5597,7 @@ impl TaskService {
                         | TaskEventKind::WakeFailed
                         | TaskEventKind::WakeDeferred
                         | TaskEventKind::AutonomyNudged
+                        | TaskEventKind::WakeForced
                 )
         });
         if newest.is_some_and(|e| e.kind == TaskEventKind::StallEscalated) {
