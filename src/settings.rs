@@ -353,7 +353,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 91] = [
+pub static KEYS: [KeySpec; 92] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -768,6 +768,21 @@ pub static KEYS: [KeySpec; 91] = [
         gated: false,
         from_file: true,
         default: || json!({"mode": "shadow", "names": {}}),
+    },
+    KeySpec {
+        key: "delivery.pr_checklist",
+        label: "PR verification checklist",
+        help: "Keep a verification checklist in each linked pull request's body: specs, \
+               guardrails, local review, CI and review threads at the PR's head, between \
+               the axl:verification markers (appended once when the body has none; never \
+               put back once removed). Cosmetic: no gate reads it. Requires a write \
+               credential with Pull requests: write.",
+        kind: Kind::Bool,
+        per_project: true,
+        enforced: true,
+        gated: false,
+        from_file: true,
+        default: || json!(true),
     },
     KeySpec {
         key: "delivery.auto_merge_release_prs",
@@ -3167,6 +3182,13 @@ impl Effective {
     /// `delivery.register_stacks`.
     pub fn register_stacks(&self) -> bool {
         self.value("delivery.register_stacks")
+            .as_bool()
+            .unwrap_or(true)
+    }
+
+    /// `delivery.pr_checklist`.
+    pub fn pr_checklist(&self) -> bool {
+        self.value("delivery.pr_checklist")
             .as_bool()
             .unwrap_or(true)
     }
@@ -5932,7 +5954,7 @@ mod tests {
         let gated = KEYS.iter().filter(|s| s.gated).count();
         let never = KEYS.iter().filter(|s| !s.from_file).count();
         let plain = KEYS.iter().filter(|s| s.from_file && !s.gated).count();
-        assert_eq!((gated, never, plain), (41, 8, 42));
+        assert_eq!((gated, never, plain), (41, 8, 43));
         assert!(KEYS.iter().all(|s| s.from_file || !s.gated));
         for key in [
             "delivery.auto_merge_paused",

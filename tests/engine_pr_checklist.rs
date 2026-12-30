@@ -1,0 +1,360 @@
+//! The PR verification checklist: the `pr_checklist` rule's render from facts at the head,
+//! and its handler's body rewrite against a stub GitHub.
+
+use crate::common;
+
+use axle::clock::TestClock;
+use axle::delivery::engine::checklist::PrChecklistHandler;
+use axle::delivery::engine::decide::pr_checklist::{
+    ChecklistFacts, END, PrChecklist, START, facts,
+};
+use axle::delivery::engine::decide::{
+    Action, Decision, DeliveryContext, RuleContext, TaskLink, auto_merge, stack_order,
+};
+use axle::delivery::engine::model::PrSnapshot;
+use axle::delivery::engine::registry::{ActionHandler, ActionTarget, HandlerOutcome, Rule};
+use axle::delivery::engine::review::Codex;
+use axle::delivery::github::client::GithubClient;
+use axle::delivery::github::credentials::{SecretToken, StaticToken};
+use axle::domain::{Actor, TaskEvent, TaskEventKind, TaskId};
+use axle::store::{EngineMark, PrKey};
+use common::github_stub::{GithubStub, StubResponse};
+use serde_json::json;
+use std::sync::Arc;
+use time::macros::datetime;
+use uuid::Uuid;
+
+const HEAD_A: &str = "aaaaaaa1111111111111111111111111111111111";
+const HEAD_B: &str = "bbbbbbb2222222222222222222222222222222222";
+
+fn snapshot(head: &str, rollup: &str) -> PrSnapshot {
+    serde_json::from_value(json!({
+        "repo": {"forge":"github", "host":"github.com", "path":"acme/web"},
+        "change": {
+            "number":4, "state":"open", "draft":false, "title":"feat: endpoint",
+            "author":{"login":"octo","bot":false}, "source_branch":"feature",
+            "target_branch":"main", "default_branch":"main", "head_sha":head,
+            "base_sha":"base", "mergeable":true, "merge_state":"clean",
+            "commits":[], "commits_complete":true, "files":[], "files_complete":true,
+            "patch_hash":null, "merge_commit_sha":null, "merged_at":null,
+            "merge_method":null
+        },
+        "checks":{"rollup":rollup,"complete":true,"items":[]},
+        "reviews":{"items":[],"complete":true},
+        "threads":{"items":[],"complete":true},
+        "conversation":{"comments":[],"complete":true},
+        "taken_at":"2026-12-15T10:00:00Z", "observed_with":"test"
+    }))
+    .unwrap()
+}
+
+fn decide(s: &PrSnapshot, marks: &[EngineMark], checklist: ChecklistFacts) -> Decision {
+    let delivery = DeliveryContext {
+        checklist,
+        ..DeliveryContext::default()
+    };
+    let context = RuleContext {
+        task: Some(TaskLink {
+            task_id: Uuid::nil(),
+            status: axle::domain::TaskStatus::Review,
+            stage: None,
+            completed_at: None,
+            live_children: 0,
+            expected_prs: None,
+            specs_pending: None,
+        }),
+        review_max_rounds: 0,
+        review_timeout: time::Duration::minutes(30),
+        first_round_wait: time::Duration::minutes(15),
+        can_write: true,
+        reviewer: &Codex,
+        auto_complete: false,
+        retarget_stacked: false,
+        register_stacks: false,
+        stack: &[],
+        parents: &[],
+        unlinked_parents: &[],
+        unread_bases: &[],
+        siblings: &[],
+        unlinked_siblings: &[],
+        stack_members: &[],
+        delivery: &delivery,
+        extensions: &Default::default(),
+        auto_merge: auto_merge::off(),
+        stack_order: stack_order::none(),
+    };
+    PrChecklist.decide(s, marks, &context, datetime!(2026-12-15 10:05 UTC))
+}
+
+fn ticked() -> ChecklistFacts {
+    ChecklistFacts {
+        enabled: true,
+        specs: Some((3, 3)),
+        guardrails: Some(true),
+        local_review: Some(("codex".into(), "clean".into())),
+    }
+}
+
+fn acted(d: Decision) -> Action {
+    match d {
+        Decision::Act(a) => a,
+        other => panic!("expected an action, got {other:?}"),
+    }
+}
+
+fn section(a: &Action) -> String {
+    a.kind.detail()["section"].as_str().unwrap().to_string()
+}
+
+/// The mark the handler would write after performing `a` at `head`.
+fn mark_of(a: &Action, head: &str) -> EngineMark {
+    let d = a.kind.detail();
+    EngineMark {
+        key: snapshot(head, "none").key(),
+        head_sha: head.into(),
+        rule: "pr_checklist".into(),
+        detail: json!({
+            "digest": d["digest"], "ci_green_head": d["ci_green_head"],
+            "action_key": a.idempotency_key, "inserted": true, "removed": false,
+        }),
+        created_at: datetime!(2026-12-15 10:00 UTC),
+    }
+}
+
+fn event(task: TaskId, kind: TaskEventKind, payload: serde_json::Value) -> TaskEvent {
+    TaskEvent {
+        id: Uuid::now_v7(),
+        task_id: task,
+        at: datetime!(2026-12-15 10:00 UTC),
+        actor: Actor::Human,
+        kind,
+        note: None,
+        payload: Some(payload),
+    }
+}
+
+#[test]
+fn renders_items_from_facts_at_the_head() {
+    let task = TaskId::new();
+    let spec = |n: &str| json!({"name": n, "given": "g", "when": "w", "then": "t", "run": format!("run {n}")});
+    let reported = |n: &str, passed: bool| {
+        json!({"name": n, "run": format!("run {n}"), "expect": "pass", "passed": passed})
+    };
+    let events = vec![
+        event(
+            task,
+            TaskEventKind::PlanSubmitted,
+            json!({"plan": Uuid::nil(), "specs": [spec("a"), spec("b"), spec("c")]}),
+        ),
+        event(task, TaskEventKind::PlanApproved, json!({})),
+        event(
+            task,
+            TaskEventKind::Checked,
+            json!({"head": HEAD_A, "dirty": false, "passed": true,
+                   "specs": [reported("a", true), reported("b", true), reported("c", false)]}),
+        ),
+    ];
+    let f = facts(true, &events, task, HEAD_A, &[]);
+    assert_eq!(f.specs, Some((2, 3)));
+    let text = section(&acted(decide(&snapshot(HEAD_A, "passing"), &[], f)));
+    assert!(text.starts_with(START) && text.ends_with(END), "{text}");
+    assert!(text.contains("- [ ] Specs: 2 of 3 pass at `aaaaaaa`"), "{text}");
+    assert!(text.contains("- [x] Guardrails: `axl check` passed at `aaaaaaa`"), "{text}");
+    assert!(text.contains("- [ ] Local review: none recorded at `aaaaaaa`"), "{text}");
+    assert!(text.contains("- [x] CI: green at `aaaaaaa`"), "{text}");
+    assert!(text.contains("- [x] Review threads: all resolved"), "{text}");
+
+    // Step 2's recorded review on the checked event is read when present.
+    let mut with_review = events.clone();
+    with_review[2].payload.as_mut().unwrap()["review"] =
+        json!({"reviewer": "codex", "outcome": "clean"});
+    let f = facts(true, &with_review, task, HEAD_A, &[]);
+    assert_eq!(f.local_review, Some(("codex".into(), "clean".into())));
+
+    let no_specs = facts(true, &events[2..], task, HEAD_A, &[]);
+    assert_eq!(no_specs.specs, None);
+    let text = section(&acted(decide(&snapshot(HEAD_A, "passing"), &[], no_specs)));
+    assert!(!text.contains("Specs:"), "{text}");
+}
+
+#[test]
+fn a_new_head_unticks_head_items() {
+    let a = acted(decide(&snapshot(HEAD_A, "passing"), &[], ticked()));
+    assert!(!section(&a).contains("- [ ]"), "{}", section(&a));
+    let mark = mark_of(&a, HEAD_A);
+    let at_b = ChecklistFacts {
+        enabled: true,
+        specs: Some((0, 3)),
+        guardrails: None,
+        local_review: None,
+    };
+    let text = section(&acted(decide(&snapshot(HEAD_B, "pending"), &[mark], at_b)));
+    for line in [
+        "- [ ] Specs: 0 of 3 pass at `bbbbbbb`",
+        "- [ ] Guardrails: no `axl check` at `bbbbbbb`",
+        "- [ ] Local review: none recorded at `bbbbbbb`",
+        "- [ ] CI: pending at `bbbbbbb`",
+    ] {
+        assert!(text.contains(line), "{line}\n{text}");
+    }
+}
+
+#[test]
+fn unchanged_render_and_setting_off_send_nothing() {
+    let s = snapshot(HEAD_A, "passing");
+    let mark = mark_of(&acted(decide(&s, &[], ticked())), HEAD_A);
+    assert!(
+        matches!(
+            decide(&s, std::slice::from_ref(&mark), ticked()),
+            Decision::Satisfied { .. }
+        ),
+        "the same render at the same head is satisfied"
+    );
+    let off = ChecklistFacts {
+        enabled: false,
+        ..ticked()
+    };
+    match decide(&s, &[mark], off) {
+        Decision::Skip { reason, .. } => assert!(reason.contains("delivery.pr_checklist")),
+        other => panic!("expected a skip, got {other:?}"),
+    }
+}
+
+#[test]
+fn ci_tick_holds_while_pending_at_the_same_head() {
+    let green = acted(decide(&snapshot(HEAD_A, "passing"), &[], ticked()));
+    let mark = mark_of(&green, HEAD_A);
+    assert_eq!(mark.detail["ci_green_head"], json!(HEAD_A));
+    assert!(matches!(
+        decide(
+            &snapshot(HEAD_A, "pending"),
+            std::slice::from_ref(&mark),
+            ticked()
+        ),
+        Decision::Satisfied { .. }
+    ));
+    let failing = acted(decide(&snapshot(HEAD_A, "failing"), &[mark], ticked()));
+    assert!(section(&failing).contains("- [ ] CI: failing at `aaaaaaa`"));
+}
+
+struct Fixture {
+    stub: GithubStub,
+    store: Arc<dyn axle::store::Store>,
+    handler: PrChecklistHandler,
+    key: PrKey,
+    _db: common::TempDb,
+}
+
+async fn fixture() -> Fixture {
+    let (store, db) = common::sqlite_store().await;
+    let stub = GithubStub::start().await;
+    let clock = Arc::new(TestClock::new(datetime!(2026-12-15 10:00 UTC)));
+    let client = Arc::new(GithubClient::new(
+        stub.url.clone(),
+        Arc::new(StaticToken(Some(SecretToken::new("merge-token".into())))),
+        store.clone(),
+        clock.clone(),
+    ));
+    Fixture {
+        handler: PrChecklistHandler::new(client, store.clone(), clock),
+        stub,
+        store,
+        key: snapshot(HEAD_A, "none").key(),
+        _db: db,
+    }
+}
+
+impl Fixture {
+    async fn run(&self, a: &Action) -> HandlerOutcome {
+        self.handler
+            .execute(
+                a,
+                &ActionTarget {
+                    key: &self.key,
+                    head_sha: HEAD_A,
+                    task_id: None,
+                },
+            )
+            .await
+    }
+
+    fn patches(&self) -> Vec<String> {
+        self.stub
+            .requests()
+            .into_iter()
+            .filter(|r| r.method == "PATCH")
+            .map(|r| {
+                serde_json::from_str::<serde_json::Value>(&r.body).unwrap()["body"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn rewrites_only_the_marked_section() {
+    let f = fixture().await;
+    let before = "Intro *text*\r\nline two\r\n\r\n";
+    let after = "\r\n\r\n## Notes\r\ntrailing  ";
+    let body = format!("{before}{START}\r\n- [x] stale\r\n{END}{after}");
+    f.stub.get(
+        "/repos/acme/web/pulls/4",
+        vec![StubResponse::ok(json!({"body": body}))],
+    );
+    f.stub
+        .on("PATCH", "/repos/acme/web/pulls/4", vec![StubResponse::ok(json!({}))]);
+    let a = acted(decide(&snapshot(HEAD_A, "passing"), &[], ticked()));
+    assert_eq!(f.run(&a).await, HandlerOutcome::Done);
+    let patches = f.patches();
+    assert_eq!(patches.len(), 1);
+    let lf = |s: &str| s.replace("\r\n", "\n");
+    assert_eq!(
+        patches[0],
+        format!("{}{}{}", lf(before), section(&a), lf(after))
+    );
+    let marks = f.store.engine_marks(&f.key).await.unwrap();
+    let mark = marks.iter().find(|m| m.rule == "pr_checklist").unwrap();
+    assert_eq!(mark.detail["digest"], a.kind.detail()["digest"]);
+
+    // The same body again sends no PATCH.
+    f.stub.get(
+        "/repos/acme/web/pulls/4",
+        vec![StubResponse::ok(json!({"body": patches[0]}))],
+    );
+    assert!(matches!(f.run(&a).await, HandlerOutcome::Skipped { .. }));
+    assert_eq!(f.patches().len(), 1);
+}
+
+#[tokio::test]
+async fn inserts_once_and_never_again() {
+    let f = fixture().await;
+    f.stub.get(
+        "/repos/acme/web/pulls/4",
+        vec![StubResponse::ok(json!({"body": "Summary of the change."}))],
+    );
+    f.stub
+        .on("PATCH", "/repos/acme/web/pulls/4", vec![StubResponse::ok(json!({}))]);
+    let first = acted(decide(&snapshot(HEAD_A, "pending"), &[], ticked()));
+    assert_eq!(f.run(&first).await, HandlerOutcome::Done);
+    assert_eq!(
+        f.patches(),
+        [format!("Summary of the change.\n\n{}\n", section(&first))]
+    );
+
+    // Someone removed the section (the GET still answers the body without it); CI went
+    // green, so the rule acts again.
+    let marks = f.store.engine_marks(&f.key).await.unwrap();
+    let second = acted(decide(&snapshot(HEAD_A, "passing"), &marks, ticked()));
+    assert_eq!(second.kind.detail()["inserted"], json!(true));
+    assert!(matches!(f.run(&second).await, HandlerOutcome::Skipped { .. }));
+    assert_eq!(f.patches().len(), 1, "no second PATCH");
+    let marks = f.store.engine_marks(&f.key).await.unwrap();
+    let mark = marks.iter().find(|m| m.rule == "pr_checklist").unwrap();
+    assert_eq!(mark.detail["removed"], json!(true));
+    assert!(matches!(
+        decide(&snapshot(HEAD_A, "failing"), &marks, ticked()),
+        Decision::Skip { .. }
+    ));
+}

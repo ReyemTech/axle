@@ -2196,3 +2196,32 @@ is unchanged. Repeated observations of the same head and label set are idempoten
 labels already match, Axle retains a skipped reconciliation in its internal action audit, but
 does not show it as Engine Activity because no label write occurred. The Activity row appears
 for completed label changes, and failed writes remain visible for diagnosis.
+
+## Verification checklist
+
+With `delivery.pr_checklist` on (the default), the delivery engine keeps a short checklist in
+the body of every open PR linked to a task, from facts at the PR's current head:
+
+- **Specs:** "Specs: N of M pass at `<sha7>`", from the task's latest `axl check` at the head
+  (only when the task has approved specs). An `expect = "fail"` spec that fails counts as
+  passing, as it does for `task_complete`.
+- **Guardrails:** whether that `axl check` passed.
+- **Local review:** the reviewer and outcome, from a local review receipt at the head, else
+  from the review the check recorded; unticked when none is recorded.
+- **CI:** the rollup at the head. Once green, the tick holds while CI is pending again at the
+  same head, so editing the body (which may re-run CI) never loops; a failure or a new head
+  unticks it.
+- **Review threads:** all resolved.
+
+The head's short sha is in each head-tied line, so a push unticks them until the new head's
+facts arrive. Axle rewrites only the text between `<!-- axl:verification:start -->` and
+`<!-- axl:verification:end -->`; everything else in the body is kept as written (line ends
+normalised to LF). A body without the markers gets the section appended once at the end. If
+someone removes it later, Axle records that and never puts it back. A body that would exceed
+65,536 characters is skipped with a reason.
+
+Each pass compares the render's digest with the one in the rule's `pr_checklist` mark at the
+head: an unchanged render makes no GitHub request; a changed one costs two (a GET of the full
+body and, when it differs, one PATCH with the write credential). The checklist is cosmetic:
+no gate reads it, and merge readiness and auto-merge do not change. To opt out, set
+`delivery.pr_checklist = false` for the project (Settings, or the repo config file).

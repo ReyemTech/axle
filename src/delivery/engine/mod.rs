@@ -15,6 +15,7 @@ pub mod forge;
 pub mod github;
 pub mod handle;
 pub mod hints;
+pub mod checklist;
 pub mod labels;
 pub mod local_review;
 pub mod log;

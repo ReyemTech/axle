@@ -1196,6 +1196,58 @@ impl GithubClient {
         Err(classify(resp.status(), resp.headers(), self.clock.now()))
     }
 
+    /// A PR's full body (`GET /pulls/N`, fresh, with the write credential): the snapshot
+    /// keeps only its first `BODY_MAX` characters. `None` for an empty body.
+    pub async fn pr_body(&self, repo: &RepoRef, number: i64) -> Result<Option<String>, GhError> {
+        #[derive(serde::Deserialize)]
+        struct WireBody {
+            body: Option<String>,
+        }
+        if !plain_segment(&repo.owner) || !plain_segment(&repo.name) || number <= 0 {
+            return Err(GhError::NotFound);
+        }
+        match self
+            .get_fresh_for_merge::<WireBody>(repo, &format!("/pulls/{number}"))
+            .await?
+        {
+            Fetched::Fresh { body, .. } => Ok(body.body),
+            Fetched::NotModified => Err(GhError::Decode),
+        }
+    }
+
+    /// Replace a PR's body with the write-capable credential. `body` is JSON data.
+    pub async fn set_pr_body(&self, repo: &RepoRef, number: i64, body: &str) -> Result<(), GhError> {
+        if !plain_segment(&repo.owner) || !plain_segment(&repo.name) || number <= 0 {
+            return Err(GhError::NotFound);
+        }
+        let Resolved { token, source } = self
+            .creds
+            .resolve(repo, TokenPurpose::Merge)
+            .await
+            .map_err(cred_err)?
+            .ok_or(GhError::NoToken)?;
+        let path = format!("/repos/{}/{}/pulls/{number}", repo.owner, repo.name);
+        let req = self
+            .http
+            .patch(format!("{}{path}", self.api_url))
+            .header(ACCEPT, "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header(USER_AGENT, "axle")
+            .header(AUTHORIZATION, format!("Bearer {}", token.expose()))
+            .json(&serde_json::json!({ "body": body }));
+        drop(token);
+        let resp = self
+            .timed_send("pr_body", req)
+            .await
+            .map_err(|_| GhError::Unreachable)?;
+        self.read_rate(resp.headers());
+        self.reject(&source, resp.status()).await;
+        if resp.status().is_success() {
+            return Ok(());
+        }
+        Err(classify(resp.status(), resp.headers(), self.clock.now()))
+    }
+
     /// The stack holding PR `number` (`GET /stacks?pull_request=N`) with the read
     /// credential; `None` when it is in none.
     pub async fn stack_for_pr(
