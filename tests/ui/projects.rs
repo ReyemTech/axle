@@ -1334,12 +1334,21 @@ async fn reprioritize_files_one_plan_first_task() {
     // One task is nothing to order: text, no button.
     let first = app.task(&infra, "Rotate the certs", None).await;
     let page = app.get(&detail(id), Some(&cookie)).await;
-    assert!(page.html().select(&sel(".project-reorder")).next().is_none());
+    assert!(
+        page.html()
+            .select(&sel(".project-reorder"))
+            .next()
+            .is_none()
+    );
     assert!(page.text().contains("Reprioritizing needs at least 2"));
 
     let second = app.task(&infra, "Patch the kernel", None).await;
     let page = app.get(&detail(id), Some(&cookie)).await;
-    assert!(page.text().contains("Reprioritize backlog"), "{}", page.body);
+    assert!(
+        page.text().contains("Reprioritize backlog"),
+        "{}",
+        page.body
+    );
     let path = format!("/ui/projects/{id}/reprioritize");
     let res = app
         .post_form(&path, Some(&cookie), &form(&csrf_of(&page), &[]))
@@ -1349,7 +1358,11 @@ async fn reprioritize_files_one_plan_first_task() {
     let again = app
         .post_form(&path, Some(&cookie), &form(&csrf_of(&page), &[]))
         .await;
-    assert_eq!(again.location.as_deref(), Some(to.as_str()), "the same task");
+    assert_eq!(
+        again.location.as_deref(),
+        Some(to.as_str()),
+        "the same task"
+    );
 
     let filed: Vec<Task> = app
         .state

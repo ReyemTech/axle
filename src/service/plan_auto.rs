@@ -506,7 +506,11 @@ mod tests {
             plan_low: &[],
             order: true,
         });
-        let f = v.failures.iter().find(|f| f.code == "order").expect("order gate");
+        let f = v
+            .failures
+            .iter()
+            .find(|f| f.code == "order")
+            .expect("order gate");
         assert_eq!(f.detail, "A reorder always needs the owner.");
     }
 }

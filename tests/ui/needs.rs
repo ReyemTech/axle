@@ -4999,7 +4999,11 @@ async fn an_order_plan_card_previews_and_applies_in_one_click() {
             Vec::new(),
             None,
             vec![
-                item(&b, Some(axle::domain::Priority::High), "users cannot sign in"),
+                item(
+                    &b,
+                    Some(axle::domain::Priority::High),
+                    "users cannot sign in",
+                ),
                 item(&a, None, "<b>docs</b> can wait"),
             ],
         )
@@ -5018,9 +5022,15 @@ async fn an_order_plan_card_previews_and_applies_in_one_click() {
     assert!(rows[0].contains("was 2"), "{rows:?}");
     assert!(rows[0].contains("Raised from normal to high"), "{rows:?}");
     assert!(rows[0].contains("users cannot sign in"), "{rows:?}");
-    assert!(rows[1].contains("was 1") && rows[1].contains("Stays normal"), "{rows:?}");
+    assert!(
+        rows[1].contains("was 1") && rows[1].contains("Stays normal"),
+        "{rows:?}"
+    );
     assert!(!page.body.contains("<b>docs</b>"), "escaped");
-    assert!(rows[1].contains("<b>docs</b> can wait"), "shown as text: {rows:?}");
+    assert!(
+        rows[1].contains("<b>docs</b> can wait"),
+        "shown as text: {rows:?}"
+    );
     let frame = page.body.find("Agent-written order").unwrap();
     assert!(frame < page.body.find("users cannot sign in").unwrap());
     let button = page
@@ -5028,7 +5038,10 @@ async fn an_order_plan_card_previews_and_applies_in_one_click() {
         .select(&Selector::parse(".need-card form[action$='/plan/approve'] button").unwrap())
         .map(|b| shown_text(b, ""))
         .collect::<Vec<_>>();
-    assert!(button.iter().any(|b| b == "Approve and apply order"), "{button:?}");
+    assert!(
+        button.iter().any(|b| b == "Approve and apply order"),
+        "{button:?}"
+    );
 
     let res = app
         .post_form(

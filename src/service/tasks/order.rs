@@ -407,8 +407,16 @@ fn brief<'a>(
          applies the order; then call task_complete, there is nothing to build.\n",
     );
     for (name, len, rows) in [
-        ("Queue (open tasks, in pick order)", queue_len, queue.collect::<Vec<_>>()),
-        ("Backlog (parked tasks, in rank order)", backlog_len, backlog.collect()),
+        (
+            "Queue (open tasks, in pick order)",
+            queue_len,
+            queue.collect::<Vec<_>>(),
+        ),
+        (
+            "Backlog (parked tasks, in rank order)",
+            backlog_len,
+            backlog.collect(),
+        ),
     ] {
         s.push_str(&format!("\n{name}:\n"));
         if rows.is_empty() {
@@ -416,7 +424,12 @@ fn brief<'a>(
         }
         for (t, unblocks) in rows.iter().take(ORDER_MAX) {
             let waits = unblocks.map_or(String::new(), |n| format!(" · unblocks {n}"));
-            s.push_str(&format!("{} · {}{waits} · {}\n", t.id, t.priority, clip(&t.title)));
+            s.push_str(&format!(
+                "{} · {}{waits} · {}\n",
+                t.id,
+                t.priority,
+                clip(&t.title)
+            ));
         }
         if len > ORDER_MAX {
             s.push_str(&format!("({} more not listed)\n", len - ORDER_MAX));

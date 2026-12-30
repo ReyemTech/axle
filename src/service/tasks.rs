@@ -2569,21 +2569,21 @@ impl TaskService {
                         || !order.is_empty()
                         || offer.evidence.is_some())
                     .then(|| {
-                            let mut p = serde_json::json!({"plan": message.id});
-                            if let Some(m) = model {
-                                p["model"] = m.into();
-                            }
-                            if !specs.is_empty() {
-                                p["specs"] = serde_json::json!(specs);
-                            }
-                            if !order.is_empty() {
-                                p["order"] = serde_json::json!(order);
-                            }
-                            if let Some(e) = &offer.evidence {
-                                p["auto"] = e.clone();
-                            }
-                            p
-                        }),
+                        let mut p = serde_json::json!({"plan": message.id});
+                        if let Some(m) = model {
+                            p["model"] = m.into();
+                        }
+                        if !specs.is_empty() {
+                            p["specs"] = serde_json::json!(specs);
+                        }
+                        if !order.is_empty() {
+                            p["order"] = serde_json::json!(order);
+                        }
+                        if let Some(e) = &offer.evidence {
+                            p["auto"] = e.clone();
+                        }
+                        p
+                    }),
                     effect: offer.effect.clone(),
                     ..Guarded::new(TaskEventKind::PlanSubmitted)
                 },

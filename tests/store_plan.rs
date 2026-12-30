@@ -2389,90 +2389,98 @@ async fn order_applied(env: &Env, carrier: &Task) -> Vec<axle::domain::TaskEvent
         .collect()
 }
 
-store_matrix!(an_order_proposal_is_validated, |store: Arc<dyn Store>| async move {
-    let env = Env::new(store);
-    let lead = env.session("mac").await;
-    let project = project_of(&lead);
-    let elsewhere = project_of(&env.session_in(OTHER, "mac").await);
-    let carrier = env.gated(project).await;
-    env.claimed(&lead, &carrier).await;
-    let a = plain(&env, project, "a", false).await;
-    let b = plain(&env, project, "b", false).await;
-    let hot = plain(&env, project, "hot", false).await;
-    env.svc
-        .set_priority(Caller::Human, hot.id, Priority::Urgent)
-        .await
-        .unwrap();
-    let foreign = plain(&env, elsewhere, "foreign", false).await;
+store_matrix!(
+    an_order_proposal_is_validated,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let lead = env.session("mac").await;
+        let project = project_of(&lead);
+        let elsewhere = project_of(&env.session_in(OTHER, "mac").await);
+        let carrier = env.gated(project).await;
+        env.claimed(&lead, &carrier).await;
+        let a = plain(&env, project, "a", false).await;
+        let b = plain(&env, project, "b", false).await;
+        let hot = plain(&env, project, "hot", false).await;
+        env.svc
+            .set_priority(Caller::Human, hot.id, Priority::Urgent)
+            .await
+            .unwrap();
+        let foreign = plain(&env, elsewhere, "foreign", false).await;
 
-    for bad in [
-        vec![item(&a, None, "first"), item(&foreign, None, "not ours")],
-        vec![item(&a, Some(Priority::Urgent), "now")],
-        vec![item(&hot, Some(Priority::High), "calm down")],
-        vec![item(&a, None, "first"), item(&a, None, "again")],
-        vec![item(&a, None, "two\nlines")],
-        vec![item(&a, None, &"x".repeat(241))],
-        vec![item(&carrier, None, "not open")],
-        // The Queue orders by priority first: a raised task may not follow a lower one.
-        vec![item(&a, None, "normal"), item(&b, Some(Priority::High), "high")],
-    ] {
-        let e = order_plan(&env, &lead, &carrier, bad).await.unwrap_err();
+        for bad in [
+            vec![item(&a, None, "first"), item(&foreign, None, "not ours")],
+            vec![item(&a, Some(Priority::Urgent), "now")],
+            vec![item(&hot, Some(Priority::High), "calm down")],
+            vec![item(&a, None, "first"), item(&a, None, "again")],
+            vec![item(&a, None, "two\nlines")],
+            vec![item(&a, None, &"x".repeat(241))],
+            vec![item(&carrier, None, "not open")],
+            // The Queue orders by priority first: a raised task may not follow a lower one.
+            vec![
+                item(&a, None, "normal"),
+                item(&b, Some(Priority::High), "high"),
+            ],
+        ] {
+            let e = order_plan(&env, &lead, &carrier, bad).await.unwrap_err();
+            assert!(matches!(e, TaskError::InvalidOrder(_)), "{e:?}");
+        }
+        // A reorder never goes with auto_ok.
+        let e = env
+            .svc
+            .propose_plan_auto(
+                &lead,
+                carrier.id,
+                "plan".into(),
+                None,
+                None,
+                Vec::new(),
+                Some("low risk".into()),
+                vec![item(&a, None, "first")],
+            )
+            .await
+            .unwrap_err();
         assert!(matches!(e, TaskError::InvalidOrder(_)), "{e:?}");
-    }
-    // A reorder never goes with auto_ok.
-    let e = env
-        .svc
-        .propose_plan_auto(
+        assert!(
+            !env.kinds(&carrier)
+                .await
+                .contains(&TaskEventKind::PlanSubmitted),
+            "nothing stored"
+        );
+
+        let before: Vec<Task> = env.store.get_tasks(&[a.id, b.id, hot.id]).await.unwrap();
+        order_plan(
+            &env,
             &lead,
-            carrier.id,
-            "plan".into(),
-            None,
-            None,
-            Vec::new(),
-            Some("low risk".into()),
-            vec![item(&a, None, "first")],
+            &carrier,
+            vec![
+                item(&hot, None, "on fire"),
+                item(&b, Some(Priority::High), "unblocks the release"),
+                item(&a, None, "can wait"),
+            ],
         )
         .await
-        .unwrap_err();
-    assert!(matches!(e, TaskError::InvalidOrder(_)), "{e:?}");
-    assert!(
-        !env.kinds(&carrier)
-            .await
-            .contains(&TaskEventKind::PlanSubmitted),
-        "nothing stored"
-    );
-
-    let before: Vec<Task> = env.store.get_tasks(&[a.id, b.id, hot.id]).await.unwrap();
-    order_plan(
-        &env,
-        &lead,
-        &carrier,
-        vec![
-            item(&hot, None, "on fire"),
-            item(&b, Some(Priority::High), "unblocks the release"),
-            item(&a, None, "can wait"),
-        ],
-    )
-    .await
-    .unwrap();
-    let events = env.store.task_events(carrier.id).await.unwrap();
-    let submitted = events
-        .iter()
-        .rev()
-        .find(|e| e.kind == TaskEventKind::PlanSubmitted)
         .unwrap();
-    let order = &submitted.payload.as_ref().unwrap()["order"];
-    assert_eq!(order.as_array().unwrap().len(), 3);
-    assert_eq!(order[1]["id"], b.id.to_string());
-    assert_eq!(order[1]["priority"], "high");
-    assert_eq!(order[1]["group"], "queue");
-    let after: Vec<Task> = env.store.get_tasks(&[a.id, b.id, hot.id]).await.unwrap();
-    for (x, y) in before.iter().zip(&after) {
-        assert_eq!((x.id, x.priority, &x.rank), (y.id, y.priority, &y.rank));
+        let events = env.store.task_events(carrier.id).await.unwrap();
+        let submitted = events
+            .iter()
+            .rev()
+            .find(|e| e.kind == TaskEventKind::PlanSubmitted)
+            .unwrap();
+        let order = &submitted.payload.as_ref().unwrap()["order"];
+        assert_eq!(order.as_array().unwrap().len(), 3);
+        assert_eq!(order[1]["id"], b.id.to_string());
+        assert_eq!(order[1]["priority"], "high");
+        assert_eq!(order[1]["group"], "queue");
+        let after: Vec<Task> = env.store.get_tasks(&[a.id, b.id, hot.id]).await.unwrap();
+        for (x, y) in before.iter().zip(&after) {
+            assert_eq!((x.id, x.priority, &x.rank), (y.id, y.priority, &y.rank));
+        }
     }
-});
+);
 
-store_matrix!(approving_an_order_plan_applies_it, |store: Arc<dyn Store>| async move {
+store_matrix!(approving_an_order_plan_applies_it, |store: Arc<
+    dyn Store,
+>| async move {
     let env = Env::new(store);
     let lead = env.session("mac").await;
     let project = project_of(&lead);
@@ -2528,12 +2536,10 @@ store_matrix!(approving_an_order_plan_applies_it, |store: Arc<dyn Store>| async 
     assert_eq!(p["applied"][0]["priority"]["from"], "normal");
     assert_eq!(p["applied"][0]["priority"]["to"], "high");
     assert!(p["skipped"].as_array().unwrap().is_empty());
-    assert!(
-        env.inbox_of(&lead)
-            .await
-            .iter()
-            .any(|m| m.body.contains("Axle applied the order; call task_complete"))
-    );
+    assert!(env.inbox_of(&lead).await.iter().any(|m| {
+        m.body
+            .contains("Axle applied the order; call task_complete")
+    }));
 });
 
 store_matrix!(an_applied_order_skips_tasks_no_longer_open, |store: Arc<
@@ -2568,7 +2574,11 @@ store_matrix!(an_applied_order_skips_tasks_no_longer_open, |store: Arc<
 
     env.svc.approve_plan(carrier.id, plan.id).await.unwrap();
     assert_eq!(env.task(&a).await.priority, Priority::High);
-    assert_eq!(env.task(&c).await.priority, Priority::Urgent, "urgent stands");
+    assert_eq!(
+        env.task(&c).await.priority,
+        Priority::Urgent,
+        "urgent stands"
+    );
     assert_eq!(env.task(&b).await.status, TaskStatus::Claimed);
     let applied = order_applied(&env, &carrier).await;
     assert_eq!(applied.len(), 1);
@@ -2617,44 +2627,45 @@ store_matrix!(rejecting_an_order_plan_changes_nothing, |store: Arc<
     assert_eq!(queue_ids(&env, project).await, [a.id, b.id]);
 });
 
-store_matrix!(an_approved_backlog_order_reranks_the_backlog, |store: Arc<
-    dyn Store,
->| async move {
-    let env = Env::new(store);
-    let lead = env.session("mac").await;
-    let project = project_of(&lead);
-    let carrier = env.gated(project).await;
-    env.claimed(&lead, &carrier).await;
-    let p1 = plain(&env, project, "p1", true).await;
-    let p2 = plain(&env, project, "p2", true).await;
-    let p3 = plain(&env, project, "p3", true).await;
-    let open = plain(&env, project, "open", false).await;
-    let plan = order_plan(
-        &env,
-        &lead,
-        &carrier,
-        vec![
-            item(&p3, Some(Priority::High), "most asked for"),
-            item(&p2, None, "next"),
-        ],
-    )
-    .await
-    .unwrap();
-    env.svc.approve_plan(carrier.id, plan.id).await.unwrap();
-    let mut backlog = env.store.get_tasks(&[p1.id, p2.id, p3.id]).await.unwrap();
-    rank::backlog_order(&mut backlog);
-    // Left out, p1 follows the named ones.
-    assert_eq!(
-        backlog.iter().map(|t| t.id).collect::<Vec<_>>(),
-        [p3.id, p2.id, p1.id]
-    );
-    let prio = |t: &Task| backlog.iter().find(|x| x.id == t.id).unwrap().priority;
-    assert_eq!(prio(&p3), Priority::High);
-    assert_eq!(prio(&p2), Priority::Normal);
-    assert_eq!(prio(&p1), Priority::Normal);
-    // The Queue was not part of the order.
-    assert_eq!(env.task(&open).await.rank, None);
-});
+store_matrix!(
+    an_approved_backlog_order_reranks_the_backlog,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let lead = env.session("mac").await;
+        let project = project_of(&lead);
+        let carrier = env.gated(project).await;
+        env.claimed(&lead, &carrier).await;
+        let p1 = plain(&env, project, "p1", true).await;
+        let p2 = plain(&env, project, "p2", true).await;
+        let p3 = plain(&env, project, "p3", true).await;
+        let open = plain(&env, project, "open", false).await;
+        let plan = order_plan(
+            &env,
+            &lead,
+            &carrier,
+            vec![
+                item(&p3, Some(Priority::High), "most asked for"),
+                item(&p2, None, "next"),
+            ],
+        )
+        .await
+        .unwrap();
+        env.svc.approve_plan(carrier.id, plan.id).await.unwrap();
+        let mut backlog = env.store.get_tasks(&[p1.id, p2.id, p3.id]).await.unwrap();
+        rank::backlog_order(&mut backlog);
+        // Left out, p1 follows the named ones.
+        assert_eq!(
+            backlog.iter().map(|t| t.id).collect::<Vec<_>>(),
+            [p3.id, p2.id, p1.id]
+        );
+        let prio = |t: &Task| backlog.iter().find(|x| x.id == t.id).unwrap().priority;
+        assert_eq!(prio(&p3), Priority::High);
+        assert_eq!(prio(&p2), Priority::Normal);
+        assert_eq!(prio(&p1), Priority::Normal);
+        // The Queue was not part of the order.
+        assert_eq!(env.task(&open).await.rank, None);
+    }
+);
 
 store_matrix!(an_order_plan_stays_manual_under_plan_auto, |store: Arc<
     dyn Store,
@@ -2686,7 +2697,9 @@ store_matrix!(an_order_plan_stays_manual_under_plan_auto, |store: Arc<
     let (_, plan, state) = proposed.into_plan().unwrap();
     match state {
         PlanAutoState::Manual(reasons) => assert!(
-            reasons.iter().any(|r| r == "A reorder always needs the owner."),
+            reasons
+                .iter()
+                .any(|r| r == "A reorder always needs the owner."),
             "{reasons:?}"
         ),
         other => panic!("expected manual, got {other:?}"),
