@@ -6,7 +6,6 @@
 [[spec]]
 name = "step-pr-shows-parent-specs"
 run = "cargo nextest run --features pg-tests -E 'test(/^engine_pr_checklist::a_step_pr_shows_its_parents_specs/)'"
-expect = "fail"
 
 # given: the same step and parent, and the step's checked event reports the specs without a file
 # when: the checklist is rendered at the head
@@ -14,4 +13,3 @@ expect = "fail"
 [[spec]]
 name = "step-pr-unreported-parent-specs-unticked"
 run = "cargo nextest run --features pg-tests -E 'test(/^engine_pr_checklist::a_step_pr_without_a_parent_file_report_is_unticked/)'"
-expect = "fail"

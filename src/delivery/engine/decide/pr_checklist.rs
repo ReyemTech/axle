@@ -31,6 +31,8 @@ pub struct ChecklistFacts {
     pub enabled: bool,
     /// Approved specs that are ok at the head, of all approved; `None`: no approved specs.
     pub specs: Option<(usize, usize)>,
+    /// The task whose specs `specs` counts when not this one's: a step's parent, `axl-…`.
+    pub specs_of: Option<String>,
     /// Whether the latest `checked` event at the head passed; `None`: no check there.
     pub guardrails: Option<bool>,
     /// The local review at the head: reviewer and outcome (`clean`, `findings`).
@@ -131,13 +133,15 @@ pub fn digest(section: &str) -> String {
 }
 
 /// The facts at `head` from the task's `events` (oldest first) and the PR's review
-/// `receipts`.
+/// `receipts`. A task with no approved specs of its own shows its direct `parent`'s (id and
+/// events), as the task's check at the head reported them under the parent's short id.
 pub fn facts(
     enabled: bool,
     events: &[TaskEvent],
     task: TaskId,
     head: &str,
     receipts: &[ReviewReceipt],
+    parent: Option<(TaskId, &[TaskEvent])>,
 ) -> ChecklistFacts {
     use crate::service::specs;
     let head = head.trim().to_ascii_lowercase();
@@ -149,14 +153,39 @@ pub fn facts(
                 .and_then(|h| h.as_str())
                 == Some(head.as_str())
     });
-    let approved = specs::approved(events).map(specs::of).unwrap_or_default();
-    let specs = (!approved.is_empty()).then(|| {
-        let outcomes = specs::outcomes(&approved, &crate::domain::short_id(task), check);
+    let count = |outcomes: Vec<(String, specs::Status)>| {
         (
             outcomes.iter().filter(|(_, s)| s.ok()).count(),
             outcomes.len(),
         )
-    });
+    };
+    let approved = specs::approved(events).map(specs::of).unwrap_or_default();
+    let parent_specs = parent
+        .filter(|_| approved.is_empty())
+        .map(|(id, events)| {
+            let approved = specs::approved(events).map(specs::of).unwrap_or_default();
+            (crate::domain::short_id(id), approved)
+        })
+        .filter(|(_, approved)| !approved.is_empty());
+    let (specs, specs_of) = match parent_specs {
+        // A file-less report names the step's own file, never the parent's.
+        Some((file, approved)) => (
+            Some(count(specs::outcomes_for_file(
+                &approved, &file, check, false,
+            ))),
+            Some(file),
+        ),
+        None => (
+            (!approved.is_empty()).then(|| {
+                count(specs::outcomes(
+                    &approved,
+                    &crate::domain::short_id(task),
+                    check,
+                ))
+            }),
+            None,
+        ),
+    };
     let receipt = receipts
         .iter()
         .filter(|r| r.head_sha.eq_ignore_ascii_case(&head))
@@ -178,6 +207,7 @@ pub fn facts(
     ChecklistFacts {
         enabled,
         specs,
+        specs_of,
         guardrails: check.map(crate::service::guardrails::event_passed),
         local_review: receipt.or(recorded),
         items: Vec::new(),
@@ -206,7 +236,12 @@ pub fn render(
          this section are replaced.\n\n"
     );
     if let Some((ok, all)) = facts.specs {
-        out += &item(ok == all, format!("Specs: {ok} of {all} pass at {at}"));
+        let of = facts
+            .specs_of
+            .as_ref()
+            .map(|p| format!(" ({p})"))
+            .unwrap_or_default();
+        out += &item(ok == all, format!("Specs{of}: {ok} of {all} pass at {at}"));
     }
     out += &match facts.guardrails {
         Some(true) => item(true, format!("Guardrails: `axl check` passed at {at}")),

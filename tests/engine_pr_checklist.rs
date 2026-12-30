@@ -159,7 +159,7 @@ fn renders_items_from_facts_at_the_head() {
                    "specs": [reported("a", true), reported("b", true), reported("c", false)]}),
         ),
     ];
-    let f = facts(true, &events, task, HEAD_A, &[]);
+    let f = facts(true, &events, task, HEAD_A, &[], None);
     assert_eq!(f.specs, Some((2, 3)));
     let text = section(&acted(decide(&snapshot(HEAD_A, "passing"), &[], f)));
     assert!(text.starts_with(START) && text.ends_with(END), "{text}");
@@ -185,13 +185,131 @@ fn renders_items_from_facts_at_the_head() {
     let mut with_review = events.clone();
     with_review[2].payload.as_mut().unwrap()["review"] =
         json!({"reviewer": "codex", "outcome": "clean"});
-    let f = facts(true, &with_review, task, HEAD_A, &[]);
+    let f = facts(true, &with_review, task, HEAD_A, &[], None);
     assert_eq!(f.local_review, Some(("codex".into(), "clean".into())));
 
-    let no_specs = facts(true, &events[2..], task, HEAD_A, &[]);
+    let no_specs = facts(true, &events[2..], task, HEAD_A, &[], None);
     assert_eq!(no_specs.specs, None);
     let text = section(&acted(decide(&snapshot(HEAD_A, "passing"), &[], no_specs)));
     assert!(!text.contains("Specs:"), "{text}");
+}
+
+/// A parent with approved specs a, b and c, and its step's events at `HEAD_A`: a check
+/// reporting `reports`.
+fn step_with_parent(
+    reports: serde_json::Value,
+) -> (TaskId, Vec<TaskEvent>, TaskId, Vec<TaskEvent>) {
+    let spec = |n: &str| json!({"name": n, "given": "g", "when": "w", "then": "t", "run": format!("run {n}")});
+    let (parent, step) = (TaskId::new(), TaskId::new());
+    let parent_events = vec![
+        event(
+            parent,
+            TaskEventKind::PlanSubmitted,
+            json!({"plan": Uuid::nil(), "specs": [spec("a"), spec("b"), spec("c")]}),
+        ),
+        event(parent, TaskEventKind::PlanApproved, json!({})),
+    ];
+    let step_events = vec![event(
+        step,
+        TaskEventKind::Checked,
+        json!({"head": HEAD_A, "dirty": false, "passed": true, "specs": reports}),
+    )];
+    (parent, parent_events, step, step_events)
+}
+
+#[test]
+fn a_step_pr_shows_its_parents_specs() {
+    let (parent, parent_events, step, mut events) = step_with_parent(json!([]));
+    let file = axle::domain::short_id(parent);
+    let reported = |n: &str, passed: bool| json!({"name": n, "run": format!("run {n}"), "expect": "pass", "passed": passed, "file": file});
+    events[0].payload.as_mut().unwrap()["specs"] = json!([
+        reported("a", true),
+        reported("b", true),
+        reported("c", false)
+    ]);
+    let f = facts(
+        true,
+        &events,
+        step,
+        HEAD_A,
+        &[],
+        Some((parent, &parent_events)),
+    );
+    assert_eq!(f.specs, Some((2, 3)));
+    assert_eq!(f.specs_of.as_deref(), Some(file.as_str()));
+    let text = section(&acted(decide(&snapshot(HEAD_A, "passing"), &[], f)));
+    let line = format!("- [ ] Specs ({file}): 2 of 3 pass at `aaaaaaa`");
+    assert!(text.contains(&line), "{line}\n{text}");
+
+    // All three reported: ticked.
+    events[0].payload.as_mut().unwrap()["specs"] = json!([
+        reported("a", true),
+        reported("b", true),
+        reported("c", true)
+    ]);
+    let f = facts(
+        true,
+        &events,
+        step,
+        HEAD_A,
+        &[],
+        Some((parent, &parent_events)),
+    );
+    let text = section(&acted(decide(&snapshot(HEAD_A, "passing"), &[], f)));
+    let line = format!("- [x] Specs ({file}): 3 of 3 pass at `aaaaaaa`");
+    assert!(text.contains(&line), "{line}\n{text}");
+}
+
+#[test]
+fn a_step_pr_without_a_parent_file_report_is_unticked() {
+    // File-less reports belong to the step itself, never to its parent.
+    let fileless =
+        |n: &str| json!({"name": n, "run": format!("run {n}"), "expect": "pass", "passed": true});
+    let (parent, parent_events, step, events) =
+        step_with_parent(json!([fileless("a"), fileless("b"), fileless("c")]));
+    let file = axle::domain::short_id(parent);
+    let f = facts(
+        true,
+        &events,
+        step,
+        HEAD_A,
+        &[],
+        Some((parent, &parent_events)),
+    );
+    assert_eq!(f.specs, Some((0, 3)));
+    let text = section(&acted(decide(&snapshot(HEAD_A, "passing"), &[], f)));
+    let line = format!("- [ ] Specs ({file}): 0 of 3 pass at `aaaaaaa`");
+    assert!(text.contains(&line), "{line}\n{text}");
+
+    // A task with approved specs of its own renders them, whatever its parent has.
+    let spec = |n: &str| json!({"name": n, "given": "g", "when": "w", "then": "t", "run": format!("run {n}")});
+    let own = vec![
+        event(
+            step,
+            TaskEventKind::PlanSubmitted,
+            json!({"plan": Uuid::nil(), "specs": [spec("x")]}),
+        ),
+        event(step, TaskEventKind::PlanApproved, json!({})),
+        event(
+            step,
+            TaskEventKind::Checked,
+            json!({"head": HEAD_A, "dirty": false, "passed": true, "specs": [fileless("x")]}),
+        ),
+    ];
+    let f = facts(
+        true,
+        &own,
+        step,
+        HEAD_A,
+        &[],
+        Some((parent, &parent_events)),
+    );
+    assert_eq!((f.specs, f.specs_of.as_deref()), (Some((1, 1)), None));
+    let text = section(&acted(decide(&snapshot(HEAD_A, "passing"), &[], f)));
+    assert!(
+        text.contains("- [x] Specs: 1 of 1 pass at `aaaaaaa`"),
+        "{text}"
+    );
 }
 
 #[test]

@@ -296,7 +296,8 @@ pub fn outcomes(approved: &[Spec], file: &str, check: Option<&TaskEvent>) -> Vec
     outcomes_for_file(approved, file, check, true)
 }
 
-fn outcomes_for_file(
+/// [`outcomes`] for `file`; `allow_fileless` counts a report that names no file.
+pub(crate) fn outcomes_for_file(
     approved: &[Spec],
     file: &str,
     check: Option<&TaskEvent>,
