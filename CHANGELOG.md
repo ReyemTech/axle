@@ -7,6 +7,85 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.4.2](https://github.com/ReyemTech/axle/compare/v0.4.1...v0.4.2) - 2026-12-30
+
+### Added
+
+- *(check)* record local PR review outcomes
+- configurable extra items in the PR verification checklist
+- keep an Axle-owned verification checklist in linked PR bodies
+- configure automatic merge queue admission attempts per project
+- show merged-until-released time in Where feature time goes
+- wake an agent about a task from the task page
+- 12-week sparklines for the Merged PRs and Feature cycle time tiles
+- force-wake an agent about a task from the operator API
+- reprioritize a project's backlog through an approved order plan
+- start or plan several backlog tasks from the operator API
+- start or plan several backlog tasks at once
+- check every plan for auto-approval and count own-project agent tasks
+
+### Fixed
+
+- read unknown task event kinds instead of failing the task (axl-cad70b9f)
+- offer plan tasks to sessions at their build or subagent cap in autonomy pickup (axl-a4fa33d3)
+- metrics chart end labels, duration ticks, integer count ticks and distinct chore colour
+- treat dot directories as directories in plan auto-approval path gates
+- keep dotted directory declarations high when a high glob names their inside
+- decide plan auto-approval schema and settings gates on declared paths only
+- fold the check --review rule into the local review instruction
+- *(check)* ignore dirty local review outcomes
+- isolate PR review data per checked task
+- reset a reset_on_push tick made after the last render when the head moves
+- read the PR body with the read credential
+- retry an oversized PR body instead of marking the checklist current
+- re-render the checklist on a return to an earlier head and read threads in full
+- preserve GitHub not found merge refusals
+- include the queue attempt setting in the registry length
+- surface sanitized queue refusals and escalate definitive errors immediately
+- reclaim only matching legacy admission failures under the send lease
+- *(store)* ack a folded agent's own mail without the task-mail watermark
+- worktree cleanup preview keeps a branch checked out elsewhere
+- keep a branch another worktree is rebasing or bisecting
+- worktree cleanup removes every PR worktree of a task, not only the recorded one
+- keep the task page's Wake panel from inheriting the live region's hx-select
+- retry an alert webhook whose alert cannot be re-read
+- skip a malformed security alert instead of aborting the reconcile pass
+- serialize a forced wake's cooldown and never queue a paused one
+- apply an approved order idempotently from a recorded target
+- apply an approved order on completion when the approval did not
+- keep a reprioritize Queue order in priority order and settle too-few requests
+- refuse retries of one-shot manual engine sends and show why
+- remove redundant SQL concat macros
+- make owner merge run enqueue atomic
+- enqueue owner merges durably
+- keep the bulk form on an empty backlog for rows a refresh brings
+- start a selected parent after a child that lifted it
+- hold the backlog return link to its path
+- keep backlog selections across live refreshes
+- add no auto-merged label for an unconfirmed request at label time
+- keep the auto-merged mark confirmed when the audit stays open
+- label auto-merged PRs only once GitHub merged or queued them
+
+### Other
+
+- Merge pull request #900 from ReyemTech/axl-5a2e58fd
+- Merge pull request #873 from ReyemTech/fix/axl-86de9fe7-owner-merge
+- Merge pull request #899 from ReyemTech/axl-cad70b9f
+- batch stack reads and run one top-bar computation at a time (axl-5a2e58fd)
+- Merge pull request #885 from ReyemTech/feat/axl-830f21e3-check-review
+- set order on plan_auto gate test inputs
+- drop a needless borrow in the checklist handler
+- format the PR checklist rule
+- expect the live-task indexes in the tasks rebuild check
+- *(store)* bound task-mail inbox reads by a per-agent watermark for closed tasks
+- load the task page's wake target only when Wake is opened
+- format the alert skip
+- format the idempotent order apply
+- format the reprioritize changes
+- regenerate the MCP tool catalog
+- Merge pull request #870 from ReyemTech/feat/axl-fa254aa6-bulk-backlog-ui
+- format the plan auto-approval tests
+
 ## [0.4.1](https://github.com/ReyemTech/axle/compare/v0.4.0...v0.4.1) - 2026-12-30
 
 ### Added
