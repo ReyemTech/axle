@@ -174,5 +174,8 @@ async fn manual_send_retry_post_is_refused() {
         })
         .await
         .unwrap();
-    assert!(rows.iter().any(|row| row.id == ids[0] && row.state == "dead"));
+    assert!(
+        rows.iter()
+            .any(|row| row.id == ids[0] && row.state == "dead")
+    );
 }
