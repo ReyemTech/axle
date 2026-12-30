@@ -1254,6 +1254,8 @@ async fn event_view(
                 == Some("fruitless")
         {
             "parked by Axle: keeps being released".into()
+        } else if let crate::domain::TaskEventKind::Unknown(raw) = e.kind {
+            format!("Unknown event ({raw})")
         } else {
             e.kind.as_str().replace('_', " ")
         },

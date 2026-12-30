@@ -197,7 +197,7 @@ pub(super) fn event_from(row: &SqliteRow) -> StoreResult<TaskEvent> {
             opt_uuid(row, "actor_agent_id")?,
             opt_uuid(row, "actor_session_id")?,
         ),
-        kind: parse_text(row.try_get("kind")?)?,
+        kind: TaskEventKind::from_stored(row.try_get("kind")?),
         note: row.try_get("note")?,
         payload: payload
             .map(serde_json::from_str)

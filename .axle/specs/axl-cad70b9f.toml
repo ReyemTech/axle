@@ -1,14 +1,11 @@
 [[spec]]
 name = "unknown-event-kind-reads"
 run = "cargo nextest run --features pg-tests -E 'test(/^store_tasks::unknown_event_kind_reads/)'"
-expect = "fail"
 
 [[spec]]
 name = "unknown-event-kind-renders-neutral"
 run = "cargo nextest run --features pg-tests -E 'test(/^tasks::unknown_event_kind_renders_neutral/)'"
-expect = "fail"
 
 [[spec]]
 name = "unknown-task-changed-kind-decodes"
 run = "cargo nextest run --features pg-tests -E 'test(/unknown_task_changed_kind_decodes/)'"
-expect = "fail"

@@ -792,6 +792,28 @@ mod tests {
     }
 
     #[test]
+    fn unknown_task_changed_kind_decodes() {
+        let event = Event::TaskChanged {
+            id: TaskId::new(),
+            project_id: ProjectId::new(),
+            status: TaskStatus::Open,
+            kind: TaskEventKind::Created,
+            audience: None,
+        };
+        let mut payload = serde_json::to_value(&event).unwrap();
+        payload["kind"] = "from_the_future".into();
+        let back = Event::from_outbox("TaskChanged", payload).unwrap();
+        let Event::TaskChanged { kind, .. } = back else {
+            panic!("{back:?}");
+        };
+        assert_eq!(kind, TaskEventKind::Unknown("from_the_future"));
+        assert_eq!(
+            serde_json::to_value(kind).unwrap(),
+            serde_json::json!("from_the_future")
+        );
+    }
+
+    #[test]
     fn engine_activity_round_trips_and_has_no_project() {
         let e = Event::EngineActivity {
             enqueued: 2,
