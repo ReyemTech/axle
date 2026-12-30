@@ -13,6 +13,8 @@ mod brew_formula;
 mod check;
 #[path = "../cli.rs"]
 mod cli;
+#[path = "../cli_accounts.rs"]
+mod cli_accounts;
 #[path = "../cli_config.rs"]
 mod cli_config;
 #[path = "../cli_db.rs"]

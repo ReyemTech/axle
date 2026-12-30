@@ -1,8 +1,10 @@
 //! Client commands that run on the user's machine (`axl install`, `axl login`, `axl logout`,
 //! `axl service`).
 
+pub mod account;
 pub mod check;
 pub(crate) mod check_client;
+pub mod claude;
 pub mod codex;
 pub mod config;
 pub mod copilot;

@@ -322,6 +322,16 @@ both ways update the same windows (with no named account, or several, they stay 
 and no Codex traffic goes through Axle. Sending a reading is fail-open: a refusal or an outage
 is dropped quietly, and the next reading follows.
 
+## Several accounts
+
+With two ChatGPT plans on one machine, `axl account add codex work` signs in with `codex
+login` inside `~/.axl/accounts/codex/work/` (`-- --device-auth` on a headless host), and
+`axl codex --account work` starts the app-server and the TUI with `CODEX_HOME` there. The
+account dir links `config.toml`, `AGENTS.md`, `prompts` and `skills` from `~/.codex`, so
+Axle's MCP server and hooks reach it; its `auth.json` and sessions are its own. Start a named
+account through `axl codex`: the managed app-server daemon and the `cx` shell function use
+`~/.codex`. See [`axl account`](../cli.md#axl-account).
+
 ## Fleet runs
 
 On a [fleet node](../fleets.md) whose `permission_profile` is `full`, `axl node` starts Codex

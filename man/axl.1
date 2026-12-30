@@ -49,6 +49,9 @@ Undo `axl install`: remove what it added to each harness (optionally also the lo
 .TP
 \fBaxl\-logout\fR(1)
 Forget this machine's token (optionally revoking it on the server)
+.TP
+\fBaxl\-account\fR(1)
+Several subscription accounts per harness on this machine: add (signs in with the harness's own login), list, remove, default
 .SS "Projects & work"
 .TP
 \fBaxl\-project\fR(1)
@@ -141,8 +144,11 @@ The git pre\-commit and pre\-push guards `axl install \-\-git\-guard` installs: 
 \fBaxl statusline\fR
 What Claude Code's statusline runs after `axl install \-\-statusline`: prints your own statusline unchanged and passes the rate\-limit windows and the context in use to Axle. `axl statusline \-\- <command>` runs <command> as your line instead of the one the install manifest recorded
 .TP
+\fBaxl\-claude\fR(1)
+Start Claude Code on one of this machine's accounts: `\-\-account <name>` sets CLAUDE_CONFIG_DIR to that account's dir (see `axl account`); every other argument goes to `claude`
+.TP
 \fBaxl\-codex\fR(1)
-Start Codex so Axle can wake it when the managed app\-server daemon is not available: runs `codex app\-server \-\-listen ws://127.0.0.1:<port>` and `codex \-\-remote <url> [args…]`. Only \-c/\-\-config flags also go to the app\-server. Refused under Conductor and T3 Code
+Start Codex so Axle can wake it when the managed app\-server daemon is not available: runs `codex app\-server \-\-listen ws://127.0.0.1:<port>` and `codex \-\-remote <url> [args…]`. Only \-c/\-\-config flags also go to the app\-server. Refused under Conductor and T3 Code. `\-\-account <name>` runs it on that account's CODEX_HOME (see `axl account`)
 .TP
 \fBaxl\-copilot\fR(1)
 Start the GitHub Copilot CLI so Axle can wake it: runs `copilot \-\-ui\-server \-\-port <free> [args…]` and exports AXL_COPILOT_SERVER (Copilot 1.0.100+; older versions start plain, with hooks only). The server is unauthenticated loopback while it runs

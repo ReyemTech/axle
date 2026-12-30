@@ -574,6 +574,17 @@ This machine coordinates with other agents through the `axle` MCP tools.
 - When Axle says axl is outdated, ask the user whether to upgrade; only after a yes, run `axl upgrade --yes` (nothing else), then ask them to restart the session.
 ```
 
+## Several accounts
+
+With two Claude subscriptions on one machine, add each as an account and pick one per
+session: `axl account add claude work` signs in with `claude auth login --claudeai` inside
+`~/.axl/accounts/claude/work/`, and `axl claude --account work` starts Claude Code there
+(`CLAUDE_CONFIG_DIR`). The account dir links `settings.json`, `CLAUDE.md`, `skills`,
+`commands`, `agents` and `plugins` from `~/.claude`, so Axle's plugin, hooks and statusline
+reach it; its login, `.claude.json` and sessions are its own. An install in user-scope mode
+keeps the MCP server in `~/.claude.json`, which named accounts do not share. See
+[`axl account`](../cli.md#axl-account).
+
 ## Fleet runs
 
 On a [fleet node](../fleets.md), `axl node` starts Claude Code headless for each run:

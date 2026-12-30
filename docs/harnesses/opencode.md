@@ -177,6 +177,11 @@ matching bridge configuration. The launcher passes the selected server to both A
 and the TUI. A user `--server` option is also used for both; it must match
 `AXL_OPENCODE_SERVER` when that variable is set.
 
+## Several accounts
+
+[`axl account`](../cli.md#axl-account) does not cover OpenCode: `axl opencode` shares one
+OpenCode server, and so one login, across its chats.
+
 ## On the roadmap
 
 `axl adapters install | status | doctor`.

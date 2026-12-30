@@ -66,10 +66,21 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Start Claude Code on one of this machine's accounts: `--account <name>` sets
+    /// CLAUDE_CONFIG_DIR to that account's dir (see `axl account`); every other argument
+    /// goes to `claude`
+    Claude {
+        /// `--account <name>` and the arguments for Claude Code
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Several subscription accounts per harness on this machine: add (signs in with the
+    /// harness's own login), list, remove, default
+    Account(axle::cli::account::AccountArgs),
     /// Start Codex so Axle can wake it when the managed app-server daemon is not available:
     /// runs `codex app-server --listen ws://127.0.0.1:<port>` and `codex --remote <url>
     /// [args…]`. Only -c/--config flags also go to the app-server. Refused under Conductor
-    /// and T3 Code
+    /// and T3 Code. `--account <name>` runs it on that account's CODEX_HOME (see `axl account`)
     Codex {
         /// Arguments for the Codex TUI
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -1056,6 +1067,8 @@ async fn run() -> ExitCode {
             // shutdown after a signal. The bridge fails open, so this is always success.
             std::process::exit(0);
         }
+        Command::Claude { args } => return axle::cli::claude::run(args).await,
+        Command::Account(args) => return axle::cli::account::run(args).await,
         Command::Codex { args } => {
             return axle::cli::codex::run(args, std::env::var_os("PATH")).await;
         }
@@ -2875,7 +2888,7 @@ mod tests {
             .to_string();
         assert!(help.contains(install.lines().next().unwrap()), "{help}");
         assert!(help.contains(
-            "  bridge, hook, watch, guard, statusline, codex, copilot, opencode, gemini"
+            "  bridge, hook, watch, guard, statusline, claude, codex, copilot, opencode, gemini"
         ));
         assert!(!help.contains("  man "), "the man command stays hidden");
         assert!(help.contains("--server <NAME>"));

@@ -1,0 +1,28 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-account-add 1  axl 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-account\-add \- Create (or sign in again to) a named account and run the harness\*(Aqs own login inside it: `claude auth login \-\-claudeai` or `codex login`. Extra arguments after `\-\-` go to that login (e.g. `\-\- \-\-device\-auth` for Codex on a headless host)
+.SH SYNOPSIS
+\fBaxl account add\fR \fIHARNESS\fR \fINAME\fR [\fILOGIN_ARGS\fR...]
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Create (or sign in again to) a named account and run the harness\*(Aqs own login inside it: `claude auth login \-\-claudeai` or `codex login`. Extra arguments after `\-\-` go to that login (e.g. `\-\- \-\-device\-auth` for Codex on a headless host)
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIHARNESS\fR>
+claude or codex
+.TP
+<\fINAME\fR>
+The account name: a\-z, 0\-9, \- and _
+.TP
+[\fILOGIN_ARGS\fR]
+Extra arguments for the harness\*(Aqs login
