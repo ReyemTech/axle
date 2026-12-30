@@ -149,7 +149,7 @@ impl ActionHandler for PrChecklistHandler {
             }
         };
         if let Err(message) = self
-            .mark(action, target, &section, &ticks, inserted, removed)
+            .mark(action, target, section, &ticks, inserted, removed)
             .await
         {
             return HandlerOutcome::Failed {
