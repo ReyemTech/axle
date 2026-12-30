@@ -525,7 +525,7 @@ fn velocity_charts(v: &VelocityReport, until: OffsetDateTime) -> VelocityCharts 
         p50_p90(v.feature_weeks.iter().map(|w| &w.cycle_seconds)),
     );
     let bucket = |name, color, pick: fn(&FeatureTime) -> i64| {
-        let values = v.feature_weeks.iter().map(|w| n(pick(&w.time))).collect();
+        let values: Vec<_> = v.feature_weeks.iter().map(|w| n(pick(&w.time))).collect();
         (name, color, values)
     };
     let feature_time = Chart::series(
@@ -547,7 +547,16 @@ fn velocity_charts(v: &VelocityReport, until: OffsetDateTime) -> VelocityCharts 
             }),
             bucket("In review or delivering", colour::REVIEW, |t| t.delivering),
             bucket("Ready to merge", colour::READY, |t| t.ready_to_merge),
-        ],
+            bucket("Merged, waiting for release", colour::DELIVERING, |t| {
+                t.merged_to_released
+            }),
+        ]
+        .into_iter()
+        // Hidden where nothing waited for a release (Released off).
+        .filter(|(name, _, values)| {
+            *name != "Merged, waiting for release" || values.iter().any(|v| *v != Some(0.0))
+        })
+        .collect(),
     );
     let feature_steps = Chart::series(
         "bars",

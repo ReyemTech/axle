@@ -151,6 +151,52 @@ fn feature_time_buckets_union_their_intervals() {
     assert_eq!(late.work, 3 * 3600);
 }
 
+/// Child A delivers 4..12 and merges at 6; child B merges at 8 and is released at 11.
+fn merged_to_released_spans(released: bool) -> Vec<axle::store::TaskSpan> {
+    use axle::store::SpanLane::{Agent, Delivery};
+    let (a, b) = (
+        axle::domain::TaskId::from(uuid::Uuid::now_v7()),
+        axle::domain::TaskId::from(uuid::Uuid::now_v7()),
+    );
+    let mut spans = vec![
+        span(a, Agent, "delivering", 4, Some(12)),
+        span(a, Delivery, "merged", 6, Some(6)),
+        span(b, Delivery, "merged", 8, Some(8)),
+    ];
+    if released {
+        spans.push(span(b, Delivery, "released", 11, Some(11)));
+    }
+    spans
+}
+
+#[test]
+fn feature_time_splits_merged_to_released_out_of_delivering() {
+    use axle::service::velocity::feature_time;
+    let t0 = datetime!(2026-12-01 00:00 UTC);
+    let time = feature_time(
+        &merged_to_released_spans(true),
+        t0,
+        t0 + Duration::hours(12),
+    );
+    // The last merge (B at 8) to its release (11).
+    assert_eq!(time.merged_to_released, 3 * 3600);
+    // 4..8 before the merge plus 11..12 after the release.
+    assert_eq!(time.delivering, 5 * 3600);
+}
+
+#[test]
+fn feature_time_without_a_release_has_no_bucket() {
+    use axle::service::velocity::feature_time;
+    let t0 = datetime!(2026-12-01 00:00 UTC);
+    let time = feature_time(
+        &merged_to_released_spans(false),
+        t0,
+        t0 + Duration::hours(12),
+    );
+    assert_eq!(time.merged_to_released, 0);
+    assert_eq!(time.delivering, 8 * 3600);
+}
+
 #[test]
 fn merge_queue_failure_rate() {
     use axle::service::velocity::merge_queue_health;

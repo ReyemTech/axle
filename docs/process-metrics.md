@@ -230,8 +230,13 @@ above 90% of them).
   that were not cancelled.
 - **Where feature time goes** splits a feature's cycle time into buckets: agents working,
   blocked on another task or outside party, waiting on your plan approval, blocked on you,
-  ready to merge, and in review or delivering. A bucket is the union of its stretches on
-  every task of the tree, so two subtasks worked at once count that time once.
+  ready to merge, in review or delivering, and merged, waiting for release. Merged, waiting
+  for release runs from the tree's last merge until that task was released, and is taken
+  out of in review or delivering; it is shown only when a week has some (the project has
+  the Released stage). A merged stage Axle filled in at release time counts 0, and a
+  released stage filled in at deploy time counts merged to deployed. A bucket is the union
+  of its stretches on every task of the tree, so two subtasks worked at once count that time
+  once.
 - **WIP by status** counts, for each day, the tasks that spent any time claimed (or
   planning), blocked (on anything, you included), in review or delivering that day; a task
   counts once per status per day. Review and delivering stretches are recorded since this
