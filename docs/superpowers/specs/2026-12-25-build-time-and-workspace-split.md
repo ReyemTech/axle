@@ -527,6 +527,46 @@ askama's `include_bytes!` also embeds 1.75 MB of templates and static files.
   the 128 → 39 s comparison included the dependency build in the threads=1 time.
 - **Cranelift** halves cold builds. Decide on it for edits only after the idle rerun.
 
+## TLS provider (axl-b75aaf12)
+
+**Result: no-go.** Building reqwest and rmcp on ring instead of aws-lc-rs saves a median of
+**4.6 s** per cold build (baseline median 173.6 s, ring median 169.0 s). The gate was 10 s,
+so the manifest stays on aws-lc-rs.
+
+**Critical path.** In baseline, aws-lc-sys's build script (about 18 s, starting at 6 s) is on
+the critical path: aws-lc-sys → aws-lc-rs → rustls (its second, aws-lc build) → reqwest →
+rmcp → the axle-mcp lib, which starts at about 31.7 s. With ring the lib starts at about
+26.9 s. The other dependencies fill most of the 18 s at `-j4`, so the lib starts only about
+4.8 s earlier. The axle-mcp lib itself (about 139 s, the same in both variants) is about 80%
+of the build. Shaving dependencies cannot move cold builds much further.
+
+**Method.** Same machine and toolchain as Phase 2 (Apple M4, rustc 1.101.0), on
+main `9576dbd17` (plus this task's spec file, no source change), 2026-12-30. The ring variant changed
+only the manifest: reqwest `rustls` → `rustls-no-provider`, and rmcp `reqwest` →
+`reqwest-tls-no-provider`. It compiles unchanged and would panic at the first client build.
+We ran 3 cold `cargo build --timings -j4` runs per variant, interleaved (baseline, ring, …),
+with `CARGO_INCREMENTAL=1`. Each variant had its own target dir and build dir
+(`/Volumes/ReyemTech/cargo-target/agent-coordination/tls-measure/{baseline,ring}`), deleted
+before each run. Before each run, `pgrep -x cargo` and `pgrep -x rustc` were empty, and a
+watcher found no other cargo during any run. Times are cargo's own `Total time`.
+
+| Run | Variant | Total (s) | axle-mcp lib starts (s) | aws-lc-sys build script (s) |
+|-----|----------|-----------|-------------------------|-----------------------------|
+| 1 | baseline | 173.4 | 31.6 | 18.0 |
+| 1 | ring | 169.0 | 26.9 | — |
+| 2 | baseline | 173.8 | 31.6 | 17.7 |
+| 2 | ring | 168.3 | 26.7 | — |
+| 3 | baseline | 173.6 | 31.8 | 18.0 |
+| 3 | ring | 171.7 | 27.5 | — |
+| **median** | baseline | **173.6** | 31.6 | 18.0 |
+| **median** | ring | **169.0** | 26.9 | — |
+
+Switching would also have cost runtime code: a provider-install helper at every
+`reqwest::Client` construction site (about 87), a clippy ban, and losing X25519MLKEM768 on
+outbound TLS. Those costs are not worth 4.6 s. The `cmake clang` lines in the Dockerfiles
+stay. Revisit only if the axle-mcp lib shrinks enough to make dependencies dominate a cold
+build.
+
 ## Measurement plan (to run on a quiet machine)
 
 Run on one idle machine (`pgrep -x cargo` empty), on main at one commit, with the toolchain
