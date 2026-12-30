@@ -40,7 +40,17 @@ impl AppState {
             has_github: self.github.is_some(),
             runtime: self.engine.clone(),
             rules: self.engine_rules.clone(),
-            handlers: self.action_handlers.clone(),
+            handlers: {
+                // Axle's own manual kinds, unless an embedder registered the same kind.
+                let mut handlers = (*self.action_handlers).clone();
+                let _ = handlers.register(std::sync::Arc::new(
+                    crate::delivery::engine::checklist::PrChecklistItemHandler::new(
+                        self.store.clone(),
+                        self.clock.clone(),
+                    ),
+                ));
+                std::sync::Arc::new(handlers)
+            },
             bus: self.bus.clone(),
         }
     }

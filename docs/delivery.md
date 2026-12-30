@@ -2256,6 +2256,16 @@ including a tick made after Axle's last write and one made between the push and 
 write (Axle cannot tell those apart from a tick on the old head).
 Renaming an item's `text` keeps its tick (the `id` names it); removing the item from the
 setting removes its line on the next write. The ids, the 20-item limit and the 120-character
-text limit are checked when the setting is saved. A `check` field (such as
-`"extension:<name>"`) is reserved for items an extension will tick in a later release; it is
-refused for now.
+text limit are checked when the setting is saved.
+
+An item with `"check": "extension:<name>"` (a name of at most 64 lowercase letters, digits,
+`.`, `_` and `-`) is ticked by that extension instead of by people: Axle drops a tick someone
+makes on it, and ticks it only when the extension recorded a tick for it at the PR's current
+head. The extension posts the `axle.pr_checklist_item` action to
+[`POST /v1/engine/actions`](http-api.md#delivery-engine-v1engine) with `params` `{"item": "<id>", "extension":
+"<name>", "ticked": true}` (`ticked` defaults to true; `false` unticks) and the PR's `repo`,
+`pr` and `head_sha`. Axle records it in the `pr_checklist_item:<id>` mark at that head and
+rereads the PR, so the next write shows it. A push unticks the item until the extension ticks
+it again at the new head, so such an item cannot also set `reset_on_push`. Any caller with
+the human role can post a tick under any extension name: the name says which extension the
+item waits for, not who may tick it.

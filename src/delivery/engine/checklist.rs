@@ -2,19 +2,22 @@
 //! PR's full body, rewrites only its verification section (or appends it once), and records
 //! the render in the rule's mark. An unchanged body sends no PATCH; a removed section is
 //! never put back.
+//!
+//! Performs `axle.pr_checklist_item` too ([`PrChecklistItemHandler`]): an extension's tick on
+//! an item whose `check` names it, by `POST /v1/engine/actions`.
 
 use std::sync::Arc;
 
 use super::decide::Action;
 use super::decide::pr_checklist::{
-    BODY_MAX, ExtraItem, RULE, Ticks, append_section, digest, replace_section, ticks_after,
-    with_ticks,
+    BODY_MAX, ExtraItem, ITEM_RULE_PREFIX, RULE, Ticks, append_section, digest, replace_section,
+    ticks_after, with_ticks,
 };
 use super::registry::{ActionHandler, ActionTarget, HandlerOutcome};
 use crate::clock::Clock;
 use crate::delivery::github::client::GithubClient;
 use crate::delivery::links::RepoRef;
-use crate::store::{EngineMarkWrite, Store};
+use crate::store::{EngineMarkWrite, NewEngineWork, Store, WorkOrigin, WorkReason};
 
 pub struct PrChecklistHandler {
     client: Arc<GithubClient>,
@@ -101,10 +104,14 @@ impl ActionHandler for PrChecklistHandler {
         };
         // Ticks people made on the PR's extra items are kept: read them from the body, so a
         // re-render never unticks them (`reset_on_push` items untick on a new head).
+        // An extension item's tick is the render's (its mark), never a person's.
         let items: Vec<ExtraItem> = planned
             .get("items")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
+            .and_then(|v| serde_json::from_value::<Vec<ExtraItem>>(v.clone()).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|i| i.check.is_none())
+            .collect();
         let previous: Ticks = planned
             .get("ticks")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -159,5 +166,104 @@ impl ActionHandler for PrChecklistHandler {
             };
         }
         outcome
+    }
+}
+
+/// The kind an extension posts to tick (or untick) an extra item at a head.
+pub const ITEM_KIND: &str = "axle.pr_checklist_item";
+
+/// Performs [`ITEM_KIND`] `{item, extension, ticked?}` (`ticked` defaults to true): records
+/// the tick in the `pr_checklist_item:<item>` mark at the action's head and queues the PR,
+/// so the checklist renders it. The render ticks the item only when its `check` names this
+/// extension. shortcut: any Human-role caller may tick any item under any extension name;
+/// bind extension names to callers if extensions get their own principals.
+pub struct PrChecklistItemHandler {
+    store: Arc<dyn Store>,
+    clock: Arc<dyn Clock>,
+}
+
+impl PrChecklistItemHandler {
+    pub fn new(store: Arc<dyn Store>, clock: Arc<dyn Clock>) -> Self {
+        Self { store, clock }
+    }
+}
+
+fn item_id_ok(id: &str) -> bool {
+    (1..=60).contains(&id.len())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+fn extension_name_ok(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
+}
+
+#[async_trait::async_trait]
+impl ActionHandler for PrChecklistItemHandler {
+    fn kind(&self) -> &str {
+        ITEM_KIND
+    }
+
+    async fn execute(&self, action: &Action, target: &ActionTarget<'_>) -> HandlerOutcome {
+        let params = action.kind.detail();
+        let text = |field: &str| params.get(field).and_then(|v| v.as_str());
+        let (Some(item), Some(extension)) = (
+            text("item").filter(|i| item_id_ok(i)),
+            text("extension").filter(|e| extension_name_ok(e)),
+        ) else {
+            return HandlerOutcome::Failed {
+                class: "invalid_params".into(),
+                message: "send params {\"item\": an item id, \"extension\": a name of lowercase \
+                          letters, digits, ., _ and -, \"ticked\": true or false}"
+                    .into(),
+            };
+        };
+        let ticked = match params.get("ticked") {
+            None => true,
+            Some(t) => match t.as_bool() {
+                Some(t) => t,
+                None => {
+                    return HandlerOutcome::Failed {
+                        class: "invalid_params".into(),
+                        message: "ticked must be true or false".into(),
+                    };
+                }
+            },
+        };
+        let now = self.clock.now();
+        let rule = format!("{ITEM_RULE_PREFIX}{item}");
+        let detail = serde_json::json!({"extension": extension, "ticked": ticked});
+        let mark = EngineMarkWrite {
+            key: target.key,
+            head_sha: target.head_sha,
+            rule: &rule,
+            detail: &detail,
+            now,
+        };
+        if let Err(e) = self.store.merge_engine_mark(&mark).await {
+            return HandlerOutcome::Failed {
+                class: "store".into(),
+                message: e.to_string(),
+            };
+        }
+        let work = NewEngineWork {
+            key: target.key,
+            reason: WorkReason::Nudge,
+            origin: WorkOrigin::Manual,
+            origin_detail: Some("checklist item tick"),
+            not_before: now,
+            now,
+        };
+        if let Err(e) = self.store.enqueue_engine_work(&work).await {
+            return HandlerOutcome::Failed {
+                class: "store".into(),
+                message: e.to_string(),
+            };
+        }
+        HandlerOutcome::Done
     }
 }

@@ -4,7 +4,7 @@
 use crate::common;
 
 use axle::clock::TestClock;
-use axle::delivery::engine::checklist::PrChecklistHandler;
+use axle::delivery::engine::checklist::{PrChecklistHandler, PrChecklistItemHandler};
 use axle::delivery::engine::decide::pr_checklist::{
     ChecklistFacts, END, ExtraItem, PrChecklist, START, facts,
 };
@@ -572,6 +572,7 @@ fn with_items(items: &[(&str, &str, bool)]) -> ChecklistFacts {
                 id: id.to_string(),
                 text: text.to_string(),
                 reset_on_push: *reset,
+                check: None,
             })
             .collect(),
         ..ticked()
@@ -677,3 +678,153 @@ async fn a_reset_item_ticked_after_the_last_render_resets_on_push() {
     let patched = f.patches().pop().unwrap();
     assert!(patched.contains(&line(" ")), "{patched}");
 }
+
+/// `qa` ticked only by the `acme.qa` extension, and `notes` a person ticks.
+fn with_extension_item() -> ChecklistFacts {
+    let mut facts = with_items(&[("qa", "QA passed", false), ("notes", "Notes read", false)]);
+    facts.items[0].check = Some("extension:acme.qa".into());
+    facts
+}
+
+fn item_mark(head: &str, extension: &str, ticked: bool) -> EngineMark {
+    EngineMark {
+        key: snapshot(head, "none").key(),
+        head_sha: head.into(),
+        rule: "pr_checklist_item:qa".into(),
+        detail: json!({"extension": extension, "ticked": ticked}),
+        created_at: datetime!(2026-12-15 10:00 UTC),
+    }
+}
+
+#[test]
+fn an_extension_item_ticks_only_from_its_mark() {
+    let qa = |x: &str| format!("- [{x}] QA passed <!-- axl:item:qa -->");
+    let render = |marks: &[EngineMark]| {
+        section(&acted(decide(
+            &snapshot(HEAD_B, "passing"),
+            marks,
+            with_extension_item(),
+        )))
+    };
+    let wrong_rule = EngineMark {
+        rule: "pr_checklist_item:notes".into(),
+        ..item_mark(HEAD_B, "acme.qa", true)
+    };
+    for (why, marks) in [
+        ("no mark", vec![]),
+        ("another head", vec![item_mark(HEAD_A, "acme.qa", true)]),
+        (
+            "another extension",
+            vec![item_mark(HEAD_B, "acme.ci", true)],
+        ),
+        ("unticked", vec![item_mark(HEAD_B, "acme.qa", false)]),
+        ("another item's mark", vec![wrong_rule]),
+    ] {
+        let text = render(&marks);
+        assert!(text.contains(&qa(" ")), "{why}\n{text}");
+    }
+    let text = render(&[item_mark(HEAD_B, "acme.qa", true)]);
+    assert!(text.contains(&qa("x")), "{text}");
+    assert!(
+        text.contains("- [ ] Notes read <!-- axl:item:notes -->"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn a_human_tick_on_an_extension_item_is_not_kept() {
+    let f = fixture().await;
+    let qa = |x: &str| format!("- [{x}] QA passed <!-- axl:item:qa -->");
+    let notes = |x: &str| format!("- [{x}] Notes read <!-- axl:item:notes -->");
+    let first = acted(decide(
+        &snapshot(HEAD_A, "passing"),
+        &[],
+        with_extension_item(),
+    ));
+    let ticked = section(&first)
+        .replace(&qa(" "), &qa("x"))
+        .replace(&notes(" "), &notes("x"));
+    f.stub.get(
+        "/repos/acme/web/pulls/4",
+        vec![StubResponse::ok(
+            json!({"body": format!("Summary\n\n{ticked}\n")}),
+        )],
+    );
+    f.stub.on(
+        "PATCH",
+        "/repos/acme/web/pulls/4",
+        vec![StubResponse::ok(json!({}))],
+    );
+    assert_eq!(f.run(&first).await, HandlerOutcome::Done);
+    let patched = f.patches().pop().unwrap();
+    assert!(patched.contains(&qa(" ")), "{patched}");
+    assert!(patched.contains(&notes("x")), "{patched}");
+    let marks = f.store.engine_marks(&f.key).await.unwrap();
+    let mark = marks.iter().find(|m| m.rule == "pr_checklist").unwrap();
+    assert_eq!(mark.detail["ticks"], json!({"notes": HEAD_A}));
+}
+
+store_matrix!(extension_tick_writes_the_item_mark, |store: Arc<
+    dyn axle::store::Store,
+>| async move {
+    let clock = Arc::new(TestClock::new(datetime!(2026-12-15 10:00 UTC)));
+    let handler = PrChecklistItemHandler::new(store.clone(), clock);
+    let key = snapshot(HEAD_A, "none").key();
+    let run = |params: serde_json::Value| {
+        let (handler, key) = (&handler, &key);
+        async move {
+            let action = Action {
+                rule: axle::delivery::engine::decide::RuleId("manual"),
+                kind: axle::delivery::engine::decide::ActionKind::Custom {
+                    kind: "axle.pr_checklist_item".into(),
+                    payload: params,
+                },
+                idempotency_key: "manual:k".into(),
+                reason: "test".into(),
+            };
+            let target = ActionTarget {
+                key,
+                head_sha: HEAD_A,
+                task_id: None,
+            };
+            handler.execute(&action, &target).await
+        }
+    };
+    for bad in [
+        json!({"item": "Q A", "extension": "acme.qa"}),
+        json!({"item": "qa", "extension": "Acme"}),
+        json!({"item": "qa"}),
+        json!({"item": "qa", "extension": "acme.qa", "ticked": "yes"}),
+    ] {
+        assert!(
+            matches!(run(bad.clone()).await, HandlerOutcome::Failed { ref class, .. } if class == "invalid_params"),
+            "{bad}"
+        );
+    }
+    assert!(store.engine_marks(&key).await.unwrap().is_empty());
+    assert!(store.engine_work(&key).await.unwrap().is_none());
+
+    assert_eq!(
+        run(json!({"item": "qa", "extension": "acme.qa"})).await,
+        HandlerOutcome::Done
+    );
+    let marks = store.engine_marks(&key).await.unwrap();
+    assert_eq!(marks.len(), 1);
+    assert_eq!(marks[0].rule, "pr_checklist_item:qa");
+    assert_eq!(marks[0].head_sha, HEAD_A);
+    assert_eq!(
+        marks[0].detail,
+        json!({"extension": "acme.qa", "ticked": true})
+    );
+    assert!(
+        store.engine_work(&key).await.unwrap().is_some(),
+        "the PR is queued"
+    );
+
+    // An untick replaces the same mark.
+    let untick = json!({"item": "qa", "extension": "acme.qa", "ticked": false});
+    assert_eq!(run(untick).await, HandlerOutcome::Done);
+    let marks = store.engine_marks(&key).await.unwrap();
+    assert_eq!(marks.len(), 1);
+    assert_eq!(marks[0].detail["ticked"], json!(false));
+});
