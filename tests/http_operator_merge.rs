@@ -576,6 +576,12 @@ store_matrix!(
                             "headRefName": "f9", "headRefOid": head.clone(),
                             "baseRefName": "main", "baseRefOid": "base",
                             "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+                            "reviews": {"totalCount": 1, "nodes": [{
+                                "id": "R_9", "author": {"__typename": "Bot",
+                                    "login": "chatgpt-codex-connector[bot]"},
+                                "state": "COMMENTED", "submittedAt": "2026-12-29T09:00:00Z",
+                                "commit": {"oid": head.clone()}, "comments": {"totalCount": 0}
+                            }]},
                             "latestHeadCheck": {"nodes": [{"commit": {
                                 "statusCheckRollup": {"state": "SUCCESS",
                                     "contexts": {"pageInfo": {"hasNextPage": false}, "nodes": []}}
@@ -721,6 +727,12 @@ store_matrix!(owner_merge_survives_engine_restart, |store: Arc<
                         "headRefName": "f9", "headRefOid": sha('a'),
                         "baseRefName": "main", "baseRefOid": "base",
                         "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+                        "reviews": {"totalCount": 1, "nodes": [{
+                            "id": "R_9", "author": {"__typename": "Bot",
+                                "login": "chatgpt-codex-connector[bot]"},
+                            "state": "COMMENTED", "submittedAt": "2026-12-29T09:00:00Z",
+                            "commit": {"oid": sha('a')}, "comments": {"totalCount": 0}
+                        }]},
                         "latestHeadCheck": {"nodes": [{"commit": {
                             "statusCheckRollup": {"state": "SUCCESS",
                                 "contexts": {"pageInfo": {"hasNextPage": false}, "nodes": []}}
