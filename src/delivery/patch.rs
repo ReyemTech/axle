@@ -75,6 +75,8 @@ mod tests {
             previous_filename: None,
             status: Some("modified".into()),
             patch: Some(PATCH.into()),
+            additions: 0,
+            deletions: 0,
         };
         let via_rounds = review_rounds::file_digest(&pr_file);
         let via_patch = file_digest(&FilePatch {

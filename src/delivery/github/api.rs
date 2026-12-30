@@ -77,6 +77,11 @@ pub struct PrFile {
     /// The file's unified diff hunks; GitHub leaves it out for a binary or very large file.
     #[serde(default)]
     pub patch: Option<String>,
+    /// Lines added and deleted in this file.
+    #[serde(default)]
+    pub additions: i64,
+    #[serde(default)]
+    pub deletions: i64,
 }
 
 /// `GET /repos/{o}/{r}`: the merge methods the repository allows.

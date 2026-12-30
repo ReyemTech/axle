@@ -1,0 +1,22 @@
+# .axle/specs/axl-1743047c.toml: merge line counts
+
+# given: an open PR whose /pulls/7/files lists src/a.rs with 12 additions and 3 deletions
+# when: the engine builds its snapshot
+# then: change.files[0] has additions 12 and deletions 3
+[[spec]]
+name = "listed-files-keep-line-counts"
+run = "cargo nextest run --features pg-tests -E 'test(/^engine_github::listed_files_keep_their_line_counts/)'"
+
+# given: that PR merged into the default branch
+# when: MergeRecord::of(&snap) is written
+# then: additions == Some(12) and deletions == Some(3), lockfile lines left out
+[[spec]]
+name = "merged-listed-pr-records-size"
+run = "cargo nextest run --features pg-tests -E 'test(/^engine_github::merged_listed_pr_records_its_size/)'"
+
+# given: pre-cutoff merges with (0,0) and files, with (5,2), with (0,0) and no files, and a post-cutoff (0,0)
+# when: the unzero migration runs, then runs again
+# then: only the first becomes NULL/NULL, and the rerun changes nothing, on both backends
+[[spec]]
+name = "merge-size-unzero-migration"
+run = "cargo nextest run --features pg-tests -E 'test(/^migrations::delivery_merge_size_unzero/)'"
