@@ -1236,3 +1236,96 @@ async fn sparkline_window_leaves_the_previous_period_alone() {
         serde_json::from_str(throughput.value().attr("data-labels").unwrap()).unwrap();
     assert_eq!(weeks.len(), 1, "{weeks:?}");
 }
+
+/// A feature released 2 hours after its merge shows the wait as its own series; a project
+/// without a Released stage keeps the six series.
+#[tokio::test]
+async fn feature_time_chart_shows_merged_waiting_for_release() {
+    use super::stage_board::{delivering, set_stages};
+    use axle::domain::DeliveryStage::{InPr, Merged, Released};
+    let app = app().await;
+    let alice = app.agent(INFRA, "mac", "codex").await;
+    set_stages(&app, &alice, &[InPr, Merged, Released]).await;
+    let task = delivering(
+        &app,
+        &alice,
+        "Released feature",
+        "https://github.com/acme/platform-infra/pull/1",
+    )
+    .await;
+    app.clock.advance(time::Duration::hours(1));
+    app.state.delivery.advance(task.id).await.unwrap();
+    app.clock.advance(time::Duration::hours(2));
+    app.state.delivery.advance(task.id).await.unwrap();
+    let bob = app.agent(WEB_APP, "mac", "codex").await;
+    set_stages(&app, &bob, &[InPr, Merged]).await;
+    let task = delivering(
+        &app,
+        &bob,
+        "Merged feature",
+        "https://github.com/acme/web-app/pull/2",
+    )
+    .await;
+    app.clock.advance(time::Duration::hours(1));
+    app.state.delivery.advance(task.id).await.unwrap();
+    app.clock.advance(time::Duration::minutes(1));
+
+    let cookie = app.login().await;
+    let sel = |css: &str| Selector::parse(css).unwrap();
+    let chart = |project: &str| {
+        let (app, cookie) = (&app, &cookie);
+        let url = format!("/ui/metrics?project={project}&days=30");
+        async move {
+            let ui = app.get(&url, Some(cookie)).await;
+            assert_eq!(ui.status, StatusCode::OK, "{}", ui.body);
+            ui.html()
+        }
+    };
+    let html = chart(INFRA).await;
+    let c = html
+        .select(&sel("[data-chart][aria-describedby=feature-time-legend]"))
+        .next()
+        .unwrap();
+    let series: Vec<serde_json::Value> =
+        serde_json::from_str(c.value().attr("data-series").unwrap()).unwrap();
+    let wait = series
+        .iter()
+        .find(|s| s["name"] == "Merged, waiting for release")
+        .expect("the series");
+    assert_eq!(wait["color"], "chart-5");
+    assert!(
+        c.value()
+            .attr("aria-label")
+            .unwrap()
+            .contains("Merged, waiting for release")
+    );
+    let legend: Vec<String> = html
+        .select(&sel("#feature-time-legend li"))
+        .filter(|li| {
+            li.select(&sel(".swatch[data-color=\"chart-5\"]"))
+                .next()
+                .is_some()
+        })
+        .map(|li| li.text().collect::<String>().trim().to_string())
+        .collect();
+    assert_eq!(legend, ["Merged, waiting for release"]);
+    let row = html
+        .select(&sel("table.feature-time-weeks tbody tr"))
+        .find(|tr| tr.text().any(|t| t == "Merged, waiting for release"))
+        .expect("weekly row");
+    assert!(row.text().any(|t| t == "2h 0m"), "{}", row.html());
+
+    let html = chart(WEB_APP).await;
+    let c = html
+        .select(&sel("[data-chart][aria-describedby=feature-time-legend]"))
+        .next()
+        .unwrap();
+    let series: Vec<serde_json::Value> =
+        serde_json::from_str(c.value().attr("data-series").unwrap()).unwrap();
+    assert_eq!(series.len(), 6);
+    let names: Vec<String> = html
+        .select(&sel("#feature-time-legend li"))
+        .map(|li| li.text().collect::<String>().trim().to_string())
+        .collect();
+    assert!(!names.iter().any(|n| n == "Merged, waiting for release"));
+}

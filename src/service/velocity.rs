@@ -178,8 +178,12 @@ pub struct FeatureTime {
     pub plan_approval: i64,
     pub blocked_on_you: i64,
     pub ready_to_merge: i64,
-    /// In review or delivering (`agent`/`review`, `agent`/`delivering`).
+    /// In review or delivering (`agent`/`review`, `agent`/`delivering`), less
+    /// `merged_to_released`.
     pub delivering: i64,
+    /// The tree's last merge until that task's release (`delivery`/`merged` to
+    /// `delivery`/`released`); 0 without a release.
+    pub merged_to_released: i64,
 }
 
 /// `spans`' buckets between `from` and `to`; an open span runs to `to`.
@@ -196,15 +200,37 @@ pub fn feature_time(spans: &[TaskSpan], from: OffsetDateTime, to: OffsetDateTime
     };
     let agent = |k: &'static str| move |s: &TaskSpan| s.lane == SpanLane::Agent && s.kind == k;
     let owner = |k: &'static str| move |s: &TaskSpan| s.lane == SpanLane::Owner && s.kind == k;
+    let point = |kind: &'static str| {
+        spans
+            .iter()
+            .filter(move |s| s.lane == SpanLane::Delivery && s.kind == kind)
+    };
+    // The last merge in the tree, and that task's release.
+    let wait = point("merged").max_by_key(|m| m.started_at).and_then(|m| {
+        point("released")
+            .find(|r| r.task_id == m.task_id)
+            .map(|r| (m.started_at, r.started_at))
+    });
+    let delivering = spans
+        .iter()
+        .filter(|s| s.lane == SpanLane::Agent && (s.kind == "review" || s.kind == "delivering"))
+        .map(|s| (s.started_at, s.ended_at.unwrap_or(to)));
+    let (delivering, merged_to_released) = match wait {
+        Some((merged, released)) => (
+            union_seconds(delivering.clone(), from, merged.min(to))
+                + union_seconds(delivering, released.max(merged).max(from), to),
+            union_seconds([(merged, released)], from, to),
+        ),
+        None => (union_seconds(delivering, from, to), 0),
+    };
     FeatureTime {
         work: bucket(&agent("work")),
         blocked_on_others: bucket(&agent("blocked")),
         plan_approval: bucket(&owner("plan_approval")),
         blocked_on_you: bucket(&owner("blocked_on_you")),
         ready_to_merge: bucket(&owner("ready_to_merge")),
-        delivering: bucket(&|s: &TaskSpan| {
-            s.lane == SpanLane::Agent && (s.kind == "review" || s.kind == "delivering")
-        }),
+        delivering,
+        merged_to_released,
     }
 }
 
@@ -521,6 +547,7 @@ pub async fn velocity_report(
             t.blocked_on_you += f.time.blocked_on_you;
             t.ready_to_merge += f.time.ready_to_merge;
             t.delivering += f.time.delivering;
+            t.merged_to_released += f.time.merged_to_released;
         }
     }
     for (w, cycles) in feature_weeks.iter_mut().zip(feature_cycles) {
