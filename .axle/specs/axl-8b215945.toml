@@ -6,7 +6,6 @@
 [[spec]]
 name = "finding-doc-has-verdict"
 run = "grep -nE '^Verdict: ' docs/superpowers/specs/2026-12-30-inbox-generic-plan-outlier.md"
-expect = "fail"
 
 # given: the finding doc
 # when: it is checked for the measured modes
@@ -14,7 +13,6 @@ expect = "fail"
 [[spec]]
 name = "finding-doc-has-evidence"
 run = "[ \"$(grep -cE 'force_generic_plan|force_custom_plan|jit_above_cost|plan_cache_mode = auto' docs/superpowers/specs/2026-12-30-inbox-generic-plan-outlier.md)\" -ge 4 ]"
-expect = "fail"
 
 # given: the watermark design doc
 # when: its open 31 ms remark is checked
@@ -22,7 +20,6 @@ expect = "fail"
 [[spec]]
 name = "watermark-doc-points-to-finding"
 run = "grep -n 'inbox-generic-plan-outlier' docs/superpowers/specs/2026-12-30-inbox-task-watermark-design.md"
-expect = "fail"
 
 # given: the task_history bench
 # when: its source is checked
@@ -30,4 +27,3 @@ expect = "fail"
 [[spec]]
 name = "bench-has-jit-off-pass"
 run = "grep -n 'jit = off' tests/bench_ui.rs"
-expect = "fail"

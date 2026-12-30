@@ -511,7 +511,10 @@ mod scope_filter {
     /// that history (`1x`), then again after thirty more acked posts in every closed task
     /// (`4x`), with the same unread mail; each phase reads the inbox once untimed first, as
     /// the orchestrator's previous read would have. Prints `EXPLAIN (ANALYZE, BUFFERS)` of
-    /// the agent `unread_count` under a custom and a generic plan in each phase.
+    /// the agent `unread_count` in each phase, with costs and the JIT footer: three runs each
+    /// under `force_custom_plan`, `force_generic_plan` and `force_generic_plan` with
+    /// `SET jit = off`, one custom run at watermark 0 with JIT on and off, and one under `plan_cache_mode = auto`
+    /// after six executions.
     ///
     /// ```sh
     /// AXL_BENCH_SCALE=1 AXL_TEST_PG_URL=… cargo test --release --features pg-tests --test misc bench_ui::scope_filter::task_history -- --ignored --nocapture
@@ -627,33 +630,75 @@ mod scope_filter {
                 ))
                 .await;
             let mut conn = app.acquire().await.expect("app connection");
-            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-                "DEALLOCATE ALL; PREPARE agent_unread(uuid, uuid, bigint) AS {AGENT_UNREAD}"
-            )))
-            .execute(&mut *conn)
-            .await
-            .expect("prepare");
-            for mode in ["force_custom_plan", "force_generic_plan"] {
-                sqlx::raw_sql(sqlx::AssertSqlSafe(format!("SET plan_cache_mode = {mode}")))
+            for setting in ["jit", "jit_above_cost"] {
+                let v =
+                    sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!("SHOW {setting}")))
+                        .fetch_one(&mut *conn)
+                        .await
+                        .expect("show");
+                println!("      SHOW {setting} = {v}");
+            }
+            let execute = |wm: i64| format!("EXECUTE agent_unread('{agent}', '{session}', {wm})");
+            // Costs and the JIT footer print; three samples per mode to tell noise from cause.
+            for (mode, jit, wm, runs) in [
+                ("force_custom_plan", "on", watermark, 3),
+                ("force_generic_plan", "on", watermark, 3),
+                ("force_generic_plan", "off", watermark, 3),
+                // Watermark 0: an agent's first `materialize_for`, and `ack_own_mail`.
+                ("force_custom_plan", "on", 0, 1),
+                ("force_custom_plan", "off", 0, 1),
+            ] {
+                prepare_agent_unread(&mut conn).await;
+                let set = format!("SET plan_cache_mode = {mode}; SET jit = {jit}");
+                sqlx::raw_sql(sqlx::AssertSqlSafe(set))
                     .execute(&mut *conn)
                     .await
                     .expect("plan mode");
-                let plan = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
-                    "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF)
-                     EXECUTE agent_unread('{agent}', '{session}', {watermark})"
-                )))
-                .fetch_all(&mut *conn)
-                .await
-                .expect("explain");
-                println!("      EXPLAIN unread_count(agent) [{mode}, history {phase}]");
-                for line in plan {
-                    println!("        {line}");
+                for run in 1..=runs {
+                    let what = format!("{mode}, jit {jit}, watermark {wm}, run {run}");
+                    explain(&mut conn, &execute(wm), &what, phase).await;
                 }
             }
-            sqlx::raw_sql("RESET plan_cache_mode; DEALLOCATE ALL")
+            // What the server picks itself: five custom plans, then generic if it is cheaper.
+            prepare_agent_unread(&mut conn).await;
+            sqlx::raw_sql("SET plan_cache_mode = auto; SET jit = on")
+                .execute(&mut *conn)
+                .await
+                .expect("plan mode");
+            for _ in 0..6 {
+                sqlx::raw_sql(sqlx::AssertSqlSafe(execute(watermark)))
+                    .execute(&mut *conn)
+                    .await
+                    .expect("execute");
+            }
+            let what = "plan_cache_mode = auto after 6 executions ($3 in the plan = generic)";
+            explain(&mut conn, &execute(watermark), what, phase).await;
+            sqlx::raw_sql("RESET plan_cache_mode; RESET jit; DEALLOCATE ALL")
                 .execute(&mut *conn)
                 .await
                 .expect("reset");
+        }
+    }
+
+    async fn prepare_agent_unread(conn: &mut sqlx::PgConnection) {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "DEALLOCATE ALL; PREPARE agent_unread(uuid, uuid, bigint) AS {AGENT_UNREAD}"
+        )))
+        .execute(conn)
+        .await
+        .expect("prepare");
+    }
+
+    async fn explain(conn: &mut sqlx::PgConnection, execute: &str, what: &str, phase: &str) {
+        let plan = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (ANALYZE, BUFFERS) {execute}"
+        )))
+        .fetch_all(conn)
+        .await
+        .expect("explain");
+        println!("      EXPLAIN unread_count(agent) [{what}, history {phase}]");
+        for line in plan {
+            println!("        {line}");
         }
     }
 }
