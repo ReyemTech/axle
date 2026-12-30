@@ -1002,6 +1002,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
         )
         .route("/ui/tasks/{id}/force-release", post(actions::force_release))
         .route(
+            "/ui/tasks/{id}/wake",
+            get(task_page::wake_panel).post(actions::force_wake),
+        )
+        .route(
             "/ui/stalls/{kind}/{id}/redispatch",
             post(actions::stall_redispatch),
         )

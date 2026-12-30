@@ -395,3 +395,107 @@ async fn plan_changes_while_busy_wake_the_agent_once_it_is_idle() {
     let events = select_texts(&app.get(&path, Some(&cookie)).await, ".event");
     assert!(events.iter().any(|e| e.contains("wake sent")), "{events:?}");
 }
+
+/// The task page's **Wake** names who it wakes, **Choose…** picks with the searchable picker,
+/// and the forced wake shows in the timeline without reassigning the task.
+#[tokio::test]
+async fn the_task_page_wake_form_uses_the_picker_and_records_it() {
+    use axle::clock::Clock;
+    use axle::domain::{TurnState, WakeChannel};
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let a = app.agent(INFRA, "mac", "claude-code").await;
+    let new = |title: &str| NewTask {
+        project_id: a.agent.project_id.unwrap(),
+        title: title.into(),
+        requires_plan: Some(false),
+        ..NewTask::default()
+    };
+    let task = app
+        .state
+        .tasks
+        .create(Caller::Human, new("Wake me"))
+        .await
+        .unwrap();
+    app.state.tasks.claim(&a, task.id).await.unwrap();
+    let now = app.clock.now();
+    app.state
+        .store
+        .report_turn(
+            a.session.id,
+            Some(TurnState::Idle),
+            Some(WakeChannel::ClaudeSocket),
+            now - time::Duration::seconds(10),
+        )
+        .await
+        .unwrap();
+    app.state
+        .store
+        .touch_heartbeat(a.session.id, now)
+        .await
+        .unwrap();
+
+    let path = format!("/ui/tasks/{}", task.id);
+    // The page renders Wake… with no dry run; opening it loads the panel naming the target.
+    let page = app.get(&path, Some(&cookie)).await;
+    assert_eq!(select_texts(&page, "details.task-wake summary"), ["Wake…"]);
+    assert!(
+        page.body.contains(&format!(
+            "hx-get=\"{path}/wake\" hx-trigger=\"toggle once from:closest details\" \
+             hx-select=\"unset\""
+        )),
+        // Inside #task-live, whose hx-select="#task-live" would otherwise be inherited
+        // and swap in nothing from the panel fragment.
+        "{}",
+        page.body
+    );
+    assert!(select_texts(&page, &format!("form[action='{path}/wake']")).is_empty());
+    let panel = app.get(&format!("{path}/wake"), Some(&cookie)).await;
+    assert_eq!(panel.status, StatusCode::OK, "{}", panel.body);
+    assert_eq!(
+        select_texts(&panel, ".task-wake-title"),
+        ["Wake Claude (mac), the holder?"]
+    );
+    assert!(
+        select_texts(&panel, "select[data-picker][name=target] option")
+            .contains(&"Holder only".to_string()),
+        "{}",
+        panel.body
+    );
+
+    let refused = app
+        .post_form(&format!("{path}/wake"), Some(&cookie), "target=")
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    let woke = app
+        .post_form(&format!("{path}/wake"), Some(&cookie), &form(&csrf, &[]))
+        .await;
+    assert_eq!(woke.status, StatusCode::SEE_OTHER, "{}", woke.body);
+    let page = app.get(&path, Some(&cookie)).await;
+    assert!(
+        page.text().contains("Owner forced a wake of Claude (mac)"),
+        "{}",
+        page.body
+    );
+    let t = app.state.store.get_task(task.id).await.unwrap().unwrap();
+    assert_eq!(t.owner_session_id, Some(a.session.id));
+
+    // A finished task has no Wake.
+    let done = app
+        .state
+        .tasks
+        .create(Caller::Human, new("Over"))
+        .await
+        .unwrap();
+    app.state
+        .tasks
+        .cancel(Caller::Human, done.id)
+        .await
+        .unwrap();
+    let page = app
+        .get(&format!("/ui/tasks/{}", done.id), Some(&cookie))
+        .await;
+    assert!(select_texts(&page, "details.task-wake").is_empty());
+    assert!(select_texts(&page, &format!("form[action='/ui/tasks/{}/wake']", done.id)).is_empty());
+}

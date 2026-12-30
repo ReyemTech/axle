@@ -1,0 +1,27 @@
+{#- The task page's Wake panel (`GET /ui/tasks/{id}/wake`), swapped in when Wake… is opened:
+    who Wake wakes, or why nobody can be, and Choose…'s searchable picker. -#}
+{% import "components/ui.html" as ui %}
+{% import "components/picker.html" as picker %}
+<div class="stack task-wake-panel" data-component="task-wake">
+  {% if paused %}
+  <p><button type="button" class="secondary" disabled>Wake</button> <span class="muted">Wake-ups are paused</span></p>
+  {% else %}
+  {% if let Some(title) = title %}
+  <form method="post" action="/ui/tasks/{{ task_id }}/wake" class="stack task-action-form">
+    {% call ui::csrf(csrf) %}{% endcall %}
+    <h3 class="task-wake-title">{{ title }}</h3>
+    <p class="hint">Axle wakes that session about this task now, even in quiet hours. The task is not reassigned: its holder, status and lease stay as they are.</p>
+    <button type="submit">Wake</button>
+  </form>
+  {% else if let Some(why) = why %}
+  <p class="muted task-wake-none">{{ why }}</p>
+  {% endif %}
+  {% if !choices.is_empty() %}
+  <form method="post" action="/ui/tasks/{{ task_id }}/wake" class="stack task-action-form">
+    {% call ui::csrf(csrf) %}{% endcall %}
+    <span class="field">{% call picker::select("task-wake-target", "target", "Choose who to wake", choices, placeholder = "Search agents", required = true) %}{% endcall %}</span>
+    <button type="submit" class="secondary">Wake</button>
+  </form>
+  {% endif %}
+  {% endif %}
+</div>

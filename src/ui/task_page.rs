@@ -862,6 +862,92 @@ struct TaskPage {
     parent_targets: PickerOptions,
     /// The task pickers' server search.
     task_src: String,
+    /// **Wake…**, whose panel (`GET /ui/tasks/{id}/wake`) loads when it is opened: not for
+    /// a done, cancelled or backlog task.
+    can_wake: bool,
+}
+
+/// The task page's Wake panel, loaded when **Wake…** is opened: who **Wake** wakes (the same
+/// choice `force_wake` makes, as a dry run), and **Choose…**'s picker.
+#[derive(Template)]
+#[template(path = "_task_wake.html")]
+struct WakePanel {
+    task_id: String,
+    csrf: String,
+    /// Wake-ups are paused: Wake shows, disabled.
+    paused: bool,
+    /// Names who **Wake** wakes; `None` when nobody can be (`why`).
+    title: Option<String>,
+    why: Option<String>,
+    /// Holder only (when held), then the eligible idle agents.
+    choices: PickerOptions,
+}
+
+/// Whether the task page offers **Wake…** for `task`.
+fn wakeable(task: &Task) -> bool {
+    !matches!(
+        task.status,
+        TaskStatus::Done | TaskStatus::Cancelled | TaskStatus::Backlog
+    )
+}
+
+/// `GET /ui/tasks/{id}/wake`: the Wake panel (see [`WakePanel`]).
+pub async fn wake_panel(
+    State(state): State<AppState>,
+    Extension(session): Extension<SessionCtx>,
+    Path(id): Path<String>,
+) -> UiResult<Response> {
+    use crate::service::wake::force::{ChosenBy, ForceTarget, ForceWakeError};
+    let id: TaskId = id.parse().map_err(|_| UiError::NotFound("No such task."))?;
+    let task = state
+        .store
+        .get_task(id)
+        .await?
+        .ok_or(UiError::NotFound("No such task."))?;
+    let (title, why, paused) = match state.wake.force_choice(&task, ForceTarget::Default).await {
+        Ok(c) => {
+            let who = match c.chosen_by {
+                ChosenBy::Holder => ", the holder",
+                _ if c.holder_offline => ": the holder is offline",
+                _ => ", who is available",
+            };
+            (Some(format!("Wake {}{who}?", c.label())), None, false)
+        }
+        Err(ForceWakeError::Paused) => (None, None, true),
+        Err(ForceWakeError::NoTarget(why)) => (None, Some(format!("Nobody to wake: {why}")), false),
+        Err(ForceWakeError::NotWakeable) => (
+            None,
+            Some("This task is done, cancelled or in the backlog.".into()),
+            false,
+        ),
+        Err(ForceWakeError::Store(e)) => return Err(UiError::Internal(e.to_string())),
+        Err(e) => (None, Some(e.code().replace('_', " ")), false),
+    };
+    let mut choices = PickerOptions::new();
+    if wakeable(&task) && !paused {
+        if task.owner_session_id.is_some() {
+            choices = choices.option("holder", "Holder only", false);
+        }
+        for (agent, _) in state.wake.eligible_idle_agents(&task).await? {
+            choices = choices.option(
+                agent.id,
+                format!(
+                    "{} ({})",
+                    crate::service::autonomy::limits::harness_name(&agent.harness),
+                    agent.host
+                ),
+                false,
+            );
+        }
+    }
+    html(&WakePanel {
+        task_id: id.to_string(),
+        csrf: session.csrf,
+        paused,
+        title,
+        why,
+        choices,
+    })
 }
 
 struct LimitWaitView {
@@ -2065,6 +2151,7 @@ pub(super) async fn render_task_page_with(
         link_targets,
         parent_targets,
         task_src: super::options::task_src(id),
+        can_wake: wakeable(&task),
         plan,
         specs,
         spec_change,
