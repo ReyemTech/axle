@@ -6,7 +6,6 @@
 [[spec]]
 name = "rules-stay-under-byte-cap"
 run = "cargo nextest run --features pg-tests -E 'test(/^hook::rules_stay_under_their_byte_cap/)'"
-expect = "fail"
 
 # Given owner and project instructions at 4,000 bytes each, 8 held human-created tasks,
 #   one human message and 100 urgent peer messages
@@ -16,4 +15,3 @@ expect = "fail"
 [[spec]]
 name = "session-start-keeps-owner-text"
 run = "cargo nextest run --features pg-tests -E 'test(/^hook::session_start_keeps_150_bytes_of_owner_instructions/)'"
-expect = "fail"

@@ -4228,25 +4228,72 @@ impl Live {
     }
 }
 
+impl Live {
+    /// The crowded start both owner-block tests share: owner and project instructions at
+    /// their 4,000-byte cap, 8 held human-created tasks, one human message, 100 urgent peers.
+    async fn crowd_the_start(&self) {
+        // Both layers at their cap, with quotes that grow when escaped.
+        let layer =
+            |who: &str| format!("{who} says \"do this\".\n").repeat(200)[..4_000].to_string();
+        self.instruct(&layer("owner"), &layer("project")).await;
+        // Eight: each held task's thread message leads with its short id, the human's mail
+        // goes first, and nine of them (with the `axl check --review` rule) left no room for
+        // the owner's instructions.
+        for i in 0..8 {
+            self.hold(&format!("{i} {}", "a \"long\" task title ".repeat(9)))
+                .await;
+        }
+        self.send("from the owner", "keep this one", Importance::Normal)
+            .await;
+        self.flood(100, Importance::Urgent).await;
+    }
+}
+
+#[test]
+fn rules_stay_under_their_byte_cap() {
+    let bytes = axle::hook::budget::json_len(axle::install::INSTRUCTIONS.trim_end());
+    assert!(
+        bytes <= 4_500,
+        "the harness rules take {bytes} bytes escaped, {} over 4,500; each byte costs the \
+         owner block half a byte at session start: trim a rule; do not drop held tasks from \
+         the fixture",
+        bytes - 4_500
+    );
+}
+
+store_matrix!(
+    session_start_keeps_150_bytes_of_owner_instructions,
+    |store: Arc<dyn Store>| async move {
+        let home = TempDir::new();
+        let l = live(store, &home.0).await;
+        l.crowd_the_start().await;
+        let (h, t) = (home.0.clone(), l.token.clone());
+        let o = tokio::task::spawn_blocking(move || {
+            let input = json!({"source": "startup"}).to_string();
+            hook_envs(&h, &["session-start"], &input, Some(&t), SLOW_OK)
+        })
+        .await
+        .unwrap();
+        assert!(o.stdout.len() <= HOOK_BUDGET, "{} bytes", o.stdout.len());
+        let ctx = within_budget(&o, "SessionStart");
+        assert!(
+            ctx.starts_with(axle::install::INSTRUCTIONS.trim_end()),
+            "{ctx}"
+        );
+        let head = "; follow them with the rules above:";
+        let start = ctx.find(head).expect("owner header") + head.len();
+        let end = ctx.find(axle::hook::instructions::CUT).expect("cut marker");
+        let owner = ctx[start..end].trim();
+        assert!(owner.len() >= 150, "{} bytes: {owner:?}", owner.len());
+    }
+);
+
 store_matrix!(
     session_start_fits_the_budget_with_full_instructions_and_keeps_the_handoff,
     |store: Arc<dyn Store>| async move {
         let home = TempDir::new();
         let l = live(store, &home.0).await;
-        // Both layers at their cap, with quotes that grow when escaped.
-        let layer =
-            |who: &str| format!("{who} says \"do this\".\n").repeat(200)[..4_000].to_string();
-        l.instruct(&layer("owner"), &layer("project")).await;
-        // Eight: each held task's thread message leads with its short id, the human's mail
-        // goes first, and nine of them (with the `axl check --review` rule) left no room for
-        // the owner's instructions.
-        for i in 0..8 {
-            l.hold(&format!("{i} {}", "a \"long\" task title ".repeat(9)))
-                .await;
-        }
-        l.send("from the owner", "keep this one", Importance::Normal)
-            .await;
-        l.flood(100, Importance::Urgent).await;
+        l.crowd_the_start().await;
         let run = |input: Value| {
             let (h, t) = (home.0.clone(), l.token.clone());
             async move {
