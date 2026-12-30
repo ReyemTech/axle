@@ -4989,7 +4989,7 @@ async fn admission_card(hostile: bool) {
     if hostile {
         assert!(cards[0].contains("after 3 queue attempts"));
         assert!(cards[0].contains("<script>alert(1)</script>"));
-        assert!(!page.contains("<script>alert(1)</script>"));
+        assert!(!page.body.contains("<script>alert(1)</script>"));
         // Disabling the button must not hide an existing queue refusal.
         axle::service::settings::set(
             &*app.state.store,
