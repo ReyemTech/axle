@@ -409,6 +409,10 @@ impl Fx {
                 json!({ "status": "merged", "details": { "sha": "c".repeat(40) } }),
             )],
         );
+        self.stub.get(
+            "/repos/acme/web/pulls?state=all&sort=updated&direction=desc&per_page=50",
+            vec![StubResponse::ok(json!([]))],
+        );
     }
 
     fn puts(&self) -> Vec<Value> {
@@ -571,7 +575,11 @@ store_matrix!(
                             "isDraft": false, "author": {"__typename": "User", "login": "octo"},
                             "headRefName": "f9", "headRefOid": head.clone(),
                             "baseRefName": "main", "baseRefOid": "base",
-                            "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN"
+                            "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+                            "latestHeadCheck": {"nodes": [{"commit": {
+                                "statusCheckRollup": {"state": "SUCCESS",
+                                    "contexts": {"pageInfo": {"hasNextPage": false}, "nodes": []}}
+                            }}]}
                         }]}
                 }
             }}))],
@@ -704,7 +712,11 @@ store_matrix!(owner_merge_survives_engine_restart, |store: Arc<
                         "isDraft": false, "author": {"__typename": "User", "login": "octo"},
                         "headRefName": "f9", "headRefOid": sha('a'),
                         "baseRefName": "main", "baseRefOid": "base",
-                        "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN"
+                        "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+                        "latestHeadCheck": {"nodes": [{"commit": {
+                            "statusCheckRollup": {"state": "SUCCESS",
+                                "contexts": {"pageInfo": {"hasNextPage": false}, "nodes": []}}
+                        }}]}
                     }]}
             }
         }}))],
