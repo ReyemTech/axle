@@ -862,34 +862,49 @@ struct TaskPage {
     parent_targets: PickerOptions,
     /// The task pickers' server search.
     task_src: String,
-    /// **Wake** and **Choose…**; `None` for a done, cancelled or backlog task.
-    wake: Option<WakeAction>,
+    /// **Wake…**, whose panel (`GET /ui/tasks/{id}/wake`) loads when it is opened: not for
+    /// a done, cancelled or backlog task.
+    can_wake: bool,
 }
 
-/// The owner's forced wake of one agent about this task (`POST /ui/tasks/{id}/wake`).
-struct WakeAction {
-    /// Wake-ups are paused: the button shows, disabled.
+/// The task page's Wake panel, loaded when **Wake…** is opened: who **Wake** wakes (the same
+/// choice `force_wake` makes, as a dry run), and **Choose…**'s picker.
+#[derive(Template)]
+#[template(path = "_task_wake.html")]
+struct WakePanel {
+    task_id: String,
+    csrf: String,
+    /// Wake-ups are paused: Wake shows, disabled.
     paused: bool,
-    /// The confirm's title naming who **Wake** wakes; `None` when nobody can be (`why`).
+    /// Names who **Wake** wakes; `None` when nobody can be (`why`).
     title: Option<String>,
     why: Option<String>,
-    /// **Choose…**'s picker: Holder only (when held), then the eligible idle agents.
+    /// Holder only (when held), then the eligible idle agents.
     choices: PickerOptions,
 }
 
-const WAKE_CONSEQUENCE: &str = "Axle wakes that session about this task now, even in quiet \
-     hours. The task is not reassigned: its holder, status and lease stay as they are.";
-
-/// [`WakeAction`] for `task`, from the same choice `force_wake` makes (a dry run).
-async fn wake_action(state: &AppState, task: &Task) -> UiResult<Option<WakeAction>> {
-    use crate::service::wake::force::{ChosenBy, ForceTarget, ForceWakeError};
-    if matches!(
+/// Whether the task page offers **Wake…** for `task`.
+fn wakeable(task: &Task) -> bool {
+    !matches!(
         task.status,
         TaskStatus::Done | TaskStatus::Cancelled | TaskStatus::Backlog
-    ) {
-        return Ok(None);
-    }
-    let (title, why, paused) = match state.wake.force_choice(task, ForceTarget::Default).await {
+    )
+}
+
+/// `GET /ui/tasks/{id}/wake`: the Wake panel (see [`WakePanel`]).
+pub async fn wake_panel(
+    State(state): State<AppState>,
+    Extension(session): Extension<SessionCtx>,
+    Path(id): Path<String>,
+) -> UiResult<Response> {
+    use crate::service::wake::force::{ChosenBy, ForceTarget, ForceWakeError};
+    let id: TaskId = id.parse().map_err(|_| UiError::NotFound("No such task."))?;
+    let task = state
+        .store
+        .get_task(id)
+        .await?
+        .ok_or(UiError::NotFound("No such task."))?;
+    let (title, why, paused) = match state.wake.force_choice(&task, ForceTarget::Default).await {
         Ok(c) => {
             let who = match c.chosen_by {
                 ChosenBy::Holder => ", the holder",
@@ -900,30 +915,39 @@ async fn wake_action(state: &AppState, task: &Task) -> UiResult<Option<WakeActio
         }
         Err(ForceWakeError::Paused) => (None, None, true),
         Err(ForceWakeError::NoTarget(why)) => (None, Some(format!("Nobody to wake: {why}")), false),
+        Err(ForceWakeError::NotWakeable) => (
+            None,
+            Some("This task is done, cancelled or in the backlog.".into()),
+            false,
+        ),
         Err(ForceWakeError::Store(e)) => return Err(UiError::Internal(e.to_string())),
         Err(e) => (None, Some(e.code().replace('_', " ")), false),
     };
     let mut choices = PickerOptions::new();
-    if task.owner_session_id.is_some() {
-        choices = choices.option("holder", "Holder only", false);
+    if wakeable(&task) && !paused {
+        if task.owner_session_id.is_some() {
+            choices = choices.option("holder", "Holder only", false);
+        }
+        for (agent, _) in state.wake.eligible_idle_agents(&task).await? {
+            choices = choices.option(
+                agent.id,
+                format!(
+                    "{} ({})",
+                    crate::service::autonomy::limits::harness_name(&agent.harness),
+                    agent.host
+                ),
+                false,
+            );
+        }
     }
-    for (agent, _) in state.wake.eligible_idle_agents(task).await? {
-        choices = choices.option(
-            agent.id,
-            format!(
-                "{} ({})",
-                crate::service::autonomy::limits::harness_name(&agent.harness),
-                agent.host
-            ),
-            false,
-        );
-    }
-    Ok(Some(WakeAction {
+    html(&WakePanel {
+        task_id: id.to_string(),
+        csrf: session.csrf,
         paused,
         title,
         why,
         choices,
-    }))
+    })
 }
 
 struct LimitWaitView {
@@ -952,10 +976,6 @@ struct ExtensionTaskLink {
 }
 
 impl TaskPage {
-    fn wake_consequence(&self) -> &'static str {
-        WAKE_CONSEQUENCE
-    }
-
     /// What Mark done does, for its confirm dialog.
     fn mark_done_consequence(&self) -> String {
         match &self.task.owner {
@@ -2131,7 +2151,7 @@ pub(super) async fn render_task_page_with(
         link_targets,
         parent_targets,
         task_src: super::options::task_src(id),
-        wake: wake_action(state, &task).await?,
+        can_wake: wakeable(&task),
         plan,
         specs,
         spec_change,

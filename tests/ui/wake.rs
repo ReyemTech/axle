@@ -437,19 +437,28 @@ async fn the_task_page_wake_form_uses_the_picker_and_records_it() {
         .unwrap();
 
     let path = format!("/ui/tasks/{}", task.id);
+    // The page renders Wake… with no dry run; opening it loads the panel naming the target.
     let page = app.get(&path, Some(&cookie)).await;
+    assert_eq!(select_texts(&page, "details.task-wake summary"), ["Wake…"]);
+    assert!(
+        page.body.contains(&format!(
+            "hx-get=\"{path}/wake\" hx-trigger=\"toggle once from:closest details\""
+        )),
+        "{}",
+        page.body
+    );
+    assert!(select_texts(&page, &format!("form[action='{path}/wake']")).is_empty());
+    let panel = app.get(&format!("{path}/wake"), Some(&cookie)).await;
+    assert_eq!(panel.status, StatusCode::OK, "{}", panel.body);
     assert_eq!(
-        select_texts(&page, "dialog#task-wake .dialog-title"),
+        select_texts(&panel, ".task-wake-title"),
         ["Wake Claude (mac), the holder?"]
     );
     assert!(
-        select_texts(
-            &page,
-            "dialog#task-wake-choose select[data-picker][name=target] option"
-        )
-        .contains(&"Holder only".to_string()),
+        select_texts(&panel, "select[data-picker][name=target] option")
+            .contains(&"Holder only".to_string()),
         "{}",
-        page.body
+        panel.body
     );
 
     let refused = app
@@ -484,5 +493,6 @@ async fn the_task_page_wake_form_uses_the_picker_and_records_it() {
     let page = app
         .get(&format!("/ui/tasks/{}", done.id), Some(&cookie))
         .await;
+    assert!(select_texts(&page, "details.task-wake").is_empty());
     assert!(select_texts(&page, &format!("form[action='/ui/tasks/{}/wake']", done.id)).is_empty());
 }
