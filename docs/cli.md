@@ -1138,7 +1138,9 @@ Automatic retries use capped exponential backoff; attempt limits depend on the e
 Retry requeues eligible dead effects; the kind-specific handler rechecks current domain state
 before performing its side effect. A stopped event sink must be approved again in Registry.
 One-shot manual engine API sends are excluded because replaying their idempotency key must return
-the original result rather than repeat the action. Commands act as
+the original result rather than repeat the action. `list` prints the reason under each dead
+effect that cannot be retried, and `--json` carries it as `retryable` and `retry_refusal`
+(the same fields as `GET /v1/admin/effects`). Commands act as
 the owner using `AXL_ADMIN_SECRET` when set,
 otherwise a one-hour `effects` grant approved in the browser. The same list and retry action
 are available under **Engine → Effects** in the web UI.

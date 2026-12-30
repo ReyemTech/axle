@@ -199,14 +199,16 @@ store_matrix!(
 store_matrix!(
     manual_idempotency_send_is_not_operator_retried,
     |store: Arc<dyn Store>| async move {
+        // The production shape (`service::engine_api`): rule `manual@<digest>`, key
+        // `manual:<Idempotency-Key>`.
         let k = key();
         let request = EngineSendClaim {
             key: &k,
             head_sha: "aaa",
-            rule: "manual",
+            rule: "manual@digest",
             action_kind: "custom_manual_action",
             task_id: None,
-            send_key: "manual@digest",
+            send_key: "manual:k1",
             lease: LEASE,
             max_attempts: 1,
             now: T0,
@@ -215,15 +217,19 @@ store_matrix!(
             store.claim_engine_send(&request).await.unwrap(),
             SendClaim::Claimed { attempt: 1, .. }
         ));
-        assert!(finish(&store, "manual@digest", 1, SendState::Failed, Some(T0), T0).await);
+        assert!(finish(&store, "manual:k1", 1, SendState::Failed, Some(T0), T0).await);
         let effect = store
             .list_stuck_effects(axle::store::StuckEffectsQuery { now: T0, limit: 10 })
             .await
             .unwrap()
             .into_iter()
-            .find(|effect| effect.kind == "engine_send" && effect.effect_key == "manual@digest")
+            .find(|effect| effect.kind == "engine_send" && effect.effect_key == "manual:k1")
             .expect("failed one-shot send is dead-lettered");
         assert!(!store.retry_dead_effect(effect.id, T0).await.unwrap());
+        assert!(matches!(
+            store.claim_engine_send(&request).await.unwrap(),
+            SendClaim::GaveUp(_)
+        ));
     }
 );
 

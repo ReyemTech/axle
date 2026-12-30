@@ -37,7 +37,7 @@ use crate::store::{
 /// The rule a manual action is recorded under (`engine_actions.rule`, `engine_sends.rule`).
 pub const MANUAL_RULE: &str = "manual";
 /// The send-ledger key prefix of a manual action: `manual:<Idempotency-Key>`.
-pub const MANUAL_PREFIX: &str = "manual:";
+pub use crate::store::MANUAL_PREFIX;
 /// How long a manual action's handler may run: well inside the send's lease (`SEND_LEASE`).
 pub const MANUAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 /// The longest `Idempotency-Key` accepted.

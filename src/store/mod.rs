@@ -462,7 +462,8 @@ pub trait Store: Send + Sync {
     async fn hold_effect(&self, settlement: &EffectSettlement) -> StoreResult<bool>;
     /// Extends a live lease only for its current fencing token.
     async fn renew_effect(&self, renewal: EffectRenewal) -> StoreResult<bool>;
-    /// Reopens a dead row for an authorized, audited manual retry.
+    /// Reopens a dead row for an authorized, audited manual retry; refuses the rows
+    /// `retry_refusal` names.
     async fn retry_dead_effect(&self, id: uuid::Uuid, now: OffsetDateTime) -> StoreResult<bool>;
     /// Reopens a dead row and records its owner retry audit in the same transaction.
     async fn retry_dead_effect_audited(

@@ -22,6 +22,9 @@ pub struct EffectRow {
     pub max_attempts: i64,
     pub next_attempt_at: String,
     pub last_error_class: Option<String>,
+    /// Why this dead row cannot be retried; absent from older servers.
+    #[serde(default)]
+    pub retry_refusal: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -83,6 +86,9 @@ pub async fn run(
                         effect.next_attempt_at,
                         effect.last_error_class.as_deref().unwrap_or("—")
                     )?;
+                    if let Some(reason) = &effect.retry_refusal {
+                        writeln!(env.out, "{:<36} not retryable: {reason}", "")?;
+                    }
                 }
             }
         }

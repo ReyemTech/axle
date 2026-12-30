@@ -652,7 +652,9 @@ the handler checks current domain state before it acts. A stopped event sink mus
 again in Registry. The matching owner command is
 [`axl effects`](cli.md#axl-effects).
 One-shot manual engine API sends cannot be requeued because their idempotency key must return
-the original result instead of repeating the action.
+the original result instead of repeating the action. A dead effect that cannot be retried
+(an event sink, an automatic plan approval or a manual send) shows its reason in place of the
+**Retry** button.
 
 The **Registry** tab lists built-in rules, their descriptions, settings keys and project
 configuration; each entry is marked **built-in** and shows whether the engine acts for it.
