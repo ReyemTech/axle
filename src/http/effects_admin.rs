@@ -29,11 +29,21 @@ struct EffectItem {
     max_attempts: i64,
     next_attempt_at: String,
     last_error_class: Option<String>,
+    /// Whether `POST .../retry` would requeue it: dead and not a refused kind.
+    retryable: bool,
+    /// Why a dead row cannot be retried (`store::retry_refusal`).
+    retry_refusal: Option<String>,
 }
 
 impl From<QueuedEffect> for EffectItem {
     fn from(effect: QueuedEffect) -> Self {
+        let dead = effect.state == "dead";
+        let refusal = crate::store::retry_refusal(&effect.kind, &effect.effect_key)
+            .filter(|_| dead)
+            .map(str::to_string);
         Self {
+            retryable: dead && refusal.is_none(),
+            retry_refusal: refusal,
             id: effect.id.to_string(),
             kind: effect.kind,
             key: effect.effect_key,
@@ -89,7 +99,7 @@ async fn retry(
         Ok(true) => Json(json!({ "requeued": true })).into_response(),
         Ok(false) => super::ApiError::new(
             StatusCode::CONFLICT,
-            "effect is not dead or was already retried",
+            "effect is not dead, or its kind cannot be retried",
         )
         .into_response(),
         Err(error) => super::ApiError::internal(error).into_response(),

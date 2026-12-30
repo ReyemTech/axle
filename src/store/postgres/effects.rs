@@ -163,7 +163,7 @@ impl PostgresStore {
         now: time::OffsetDateTime,
     ) -> StoreResult<bool> {
         let mut tx = self.db.write().await?;
-        let n = sqlx::query("UPDATE effects_queue q SET state='pending',attempts=0,next_attempt_at=$3,last_error_class=NULL,lease_token=NULL,lease_until=NULL,updated_at=$3 WHERE q.scope_id=$1 AND q.id=$2 AND q.state='dead' AND q.kind NOT IN ('event_sink','plan_auto') AND NOT (q.kind='engine_send' AND EXISTS (SELECT 1 FROM engine_sends s WHERE s.scope_id=q.scope_id AND s.send_key=q.effect_key AND s.rule='manual'))")
+        let n = sqlx::query("UPDATE effects_queue q SET state='pending',attempts=0,next_attempt_at=$3,last_error_class=NULL,lease_token=NULL,lease_until=NULL,updated_at=$3 WHERE q.scope_id=$1 AND q.id=$2 AND q.state='dead' AND q.kind NOT IN ('event_sink','plan_auto') AND NOT (q.kind='engine_send' AND q.effect_key LIKE 'manual:%')")
             .bind(self.db.scope_id().as_uuid()).bind(id).bind(now).execute(&mut *tx).await?.rows_affected();
         tx.commit().await?;
         Ok(n == 1)
@@ -176,7 +176,7 @@ impl PostgresStore {
         audit: &crate::store::ExtensionAuditWrite,
     ) -> StoreResult<bool> {
         let mut tx = begin(&self.db).await?;
-        let n = sqlx::query("UPDATE effects_queue q SET state='pending',attempts=0,next_attempt_at=$2,last_error_class=NULL,lease_token=NULL,lease_until=NULL,updated_at=$2 WHERE q.scope_id=axl_current_scope() AND q.id=$1 AND q.state='dead' AND q.kind NOT IN ('event_sink','plan_auto') AND NOT (q.kind='engine_send' AND EXISTS (SELECT 1 FROM engine_sends s WHERE s.scope_id=q.scope_id AND s.send_key=q.effect_key AND s.rule='manual'))")
+        let n = sqlx::query("UPDATE effects_queue q SET state='pending',attempts=0,next_attempt_at=$2,last_error_class=NULL,lease_token=NULL,lease_until=NULL,updated_at=$2 WHERE q.scope_id=axl_current_scope() AND q.id=$1 AND q.state='dead' AND q.kind NOT IN ('event_sink','plan_auto') AND NOT (q.kind='engine_send' AND q.effect_key LIKE 'manual:%')")
             .bind(id).bind(now).execute(&mut *tx).await?.rows_affected();
         if n == 1 {
             sqlx::query("INSERT INTO extension_audit(scope_id,id,project_id,registry_id,extension_name,action,outcome,actor,created_at) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,$7,$8)")

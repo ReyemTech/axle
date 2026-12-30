@@ -31,8 +31,8 @@
           <button class="secondary" type="submit">Retry</button>
         </form>
         {% endif %}
-      {% else if row.dead && row.kind == "event_sink" %}
-        <span class="muted">Approve again in Registry</span>
+      {% else if row.dead %}
+        {% if let Some(reason) = row.refusal %}<span class="muted">{{ reason }}</span>{% endif %}
       {% endif %}
       </td>
     </tr>

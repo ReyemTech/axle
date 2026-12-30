@@ -33,23 +33,26 @@ struct EffectRow {
     next: String,
     error: String,
     retryable: bool,
+    /// Why a dead row cannot be retried (`store::retry_refusal`).
+    refusal: Option<&'static str>,
 }
 
 impl From<QueuedEffect> for EffectRow {
     fn from(effect: QueuedEffect) -> Self {
-        let retryable = effect.state == "dead" && effect.kind != "event_sink";
+        let dead = effect.state == "dead";
+        let refusal = crate::store::retry_refusal(&effect.kind, &effect.effect_key);
         Self {
             id: effect.id.to_string(),
             kind: effect.kind,
             key: effect.effect_key,
             state: effect.state.clone(),
-            dead: effect.state == "dead",
+            dead,
             attempts: effect.attempts,
             max_attempts: effect.max_attempts,
             next: effect.next_attempt_at.to_string(),
             error: effect.last_error_class.unwrap_or_else(|| "—".into()),
-            // A stopped sink resumes only when its owner approves the extension again.
-            retryable,
+            retryable: dead && refusal.is_none(),
+            refusal,
         }
     }
 }
@@ -100,7 +103,7 @@ pub async fn retry_dead(
         .await?
     {
         return Err(UiError::Conflict(
-            "This effect is no longer dead. Refresh the list before retrying it.".into(),
+            "This effect is no longer dead, or its kind cannot be retried.".into(),
         ));
     }
     Ok(Redirect::to("/ui/effects").into_response())

@@ -294,6 +294,72 @@ async fn effects_grant_can_retry_dead_effect_and_records_audit() {
 }
 
 #[tokio::test]
+async fn effects_list_reports_retry_eligibility() {
+    let s = server().await;
+    let now = s.state.clock.now();
+    let effect = axle::store::NewQueuedEffect {
+        id: uuid::Uuid::now_v7(),
+        kind: "engine_send".into(),
+        effect_key: "manual:k1".into(),
+        payload_ref: "engine-send:manual:k1".into(),
+        max_attempts: 1,
+        next_attempt_at: now,
+        created_at: now,
+    };
+    s.state.store.enqueue_effect(&effect).await.unwrap();
+    let claimed = s
+        .state
+        .store
+        .claim_effects(axle::store::EffectClaim {
+            now,
+            lease: time::Duration::seconds(10),
+            limit: 1,
+        })
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    s.state
+        .store
+        .settle_effect(&axle::store::EffectSettlement {
+            id: claimed.id,
+            lease_token: claimed.lease_token.unwrap(),
+            now: now + time::Duration::seconds(1),
+            next_attempt_at: Some(now + time::Duration::seconds(1)),
+            error_class: Some("temporary".into()),
+        })
+        .await
+        .unwrap();
+
+    let grant = grant(&s.state, GrantPurpose::Effects).await;
+    let (status, body) = s
+        .call("GET", "/v1/admin/effects", Auth::Bearer(&grant), None)
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let row = body["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == effect.id.to_string())
+        .expect("dead manual send listed");
+    assert_eq!(row["state"], "dead", "{row}");
+    assert_eq!(row["retryable"], false, "{row}");
+    assert_eq!(
+        row["retry_refusal"],
+        "one-shot manual send: press the action again instead"
+    );
+    let (status, body) = s
+        .call(
+            "POST",
+            &format!("/v1/admin/effects/{}/retry", effect.id),
+            Auth::Bearer(&grant),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, 409, "{body}");
+}
+
+#[tokio::test]
 async fn store_token_checks_and_stores() {
     let s = server().await;
     s.github_ok();
