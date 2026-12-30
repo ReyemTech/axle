@@ -400,6 +400,9 @@ fn trailing(at: OffsetDateTime, until: OffsetDateTime, len: Duration, n: i64) ->
         .map(|w| (n - 1 - w) as usize)
 }
 
+/// The weeks of the tiles' sparklines, whatever the window.
+pub const TREND_WEEKS: i64 = 12;
+
 /// Velocity and feature flow over one window.
 #[derive(Debug, Clone, Serialize)]
 pub struct VelocityReport {
@@ -418,6 +421,11 @@ pub struct VelocityReport {
     pub step_features: Vec<i64>,
     /// The cycle times of the features done in the previous window.
     pub previous_cycle_seconds: Spread,
+    /// Merges per trailing week over the last `TREND_WEEKS` weeks, oldest first.
+    pub merged_trend: Vec<i64>,
+    /// Features' cycle time p50 per trailing week over the last `TREND_WEEKS` weeks (by
+    /// done), oldest first; `None` for a week with none.
+    pub cycle_trend: Vec<Option<i64>>,
     /// Releases per trailing week, oldest first.
     pub release_weeks: Vec<i64>,
     /// Merge-queue outcomes per trailing week, oldest first.
@@ -435,8 +443,8 @@ pub struct VelocityReport {
 }
 
 /// The report for `filter`'s window: whole trailing weeks and days ending at `filter.until`.
-/// Merges and features are read over the window before it too, for the comparisons; the
-/// five reads run at once.
+/// Merges and features are read over the window before it too, for the comparisons, and over
+/// at least `TREND_WEEKS` weeks, for the sparklines; the five reads run at once.
 pub async fn velocity_report(
     store: &dyn Store,
     filter: &DeliveryMergeFilter,
@@ -444,8 +452,10 @@ pub async fn velocity_report(
     let span = filter.until - filter.since;
     let weeks = span.whole_weeks().max(1);
     let days = span.whole_days().max(1);
+    let before = filter.since - span;
+    let week = Duration::weeks(1);
     let wide = DeliveryMergeFilter {
-        since: filter.since - span,
+        since: before.min(filter.until - week * TREND_WEEKS as i32),
         ..*filter
     };
     let (merges, flows, wip_spans, cadence, events) = tokio::try_join!(
@@ -455,8 +465,15 @@ pub async fn velocity_report(
         store.release_cadence(filter),
         store.merge_queue_events(filter),
     )?;
+    let mut merged_trend = vec![0; TREND_WEEKS as usize];
+    for m in &merges {
+        if let Some(i) = trailing(m.merged_at, filter.until, week, TREND_WEEKS) {
+            merged_trend[i] += 1;
+        }
+    }
     let (merges, previous): (Vec<_>, Vec<_>) = merges
         .into_iter()
+        .filter(|m| m.merged_at >= before)
         .partition(|m| m.merged_at >= filter.since);
     let all: Vec<FeatureReport> = flows
         .into_iter()
@@ -473,12 +490,23 @@ pub async fn velocity_report(
             }
         })
         .collect();
-    let (features, before): (Vec<_>, Vec<_>) =
-        all.into_iter().partition(|f| f.done_at >= filter.since);
+    let mut trend_cycles = vec![Vec::new(); TREND_WEEKS as usize];
+    for f in &all {
+        if let Some(i) = trailing(f.done_at, filter.until, week, TREND_WEEKS) {
+            trend_cycles[i].extend(f.cycle_seconds);
+        }
+    }
+    let cycle_trend = trend_cycles
+        .into_iter()
+        .map(|c| percentile(c, 50))
+        .collect();
+    let (features, previous_features): (Vec<_>, Vec<_>) = all
+        .into_iter()
+        .filter(|f| f.done_at >= before)
+        .partition(|f| f.done_at >= filter.since);
     let wip = wip_days(&wip_spans, filter.until, days);
     let releases = release_report(&cadence);
     let merge_queue = merge_queue_health(&events);
-    let week = Duration::weeks(1);
     let mut feature_cycles = vec![Vec::new(); weeks as usize];
     let mut feature_weeks = vec![FeatureWeek::default(); weeks as usize];
     let (step_buckets, step_features) = step_rows(&features);
@@ -541,7 +569,14 @@ pub async fn velocity_report(
         feature_weeks,
         step_buckets,
         step_features,
-        previous_cycle_seconds: Spread::of(before.iter().filter_map(|f| f.cycle_seconds).collect()),
+        previous_cycle_seconds: Spread::of(
+            previous_features
+                .iter()
+                .filter_map(|f| f.cycle_seconds)
+                .collect(),
+        ),
+        merged_trend,
+        cycle_trend,
         release_weeks,
         queue_weeks,
         dequeue_reasons: reasons,

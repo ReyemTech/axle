@@ -520,11 +520,10 @@ On the board, a started epic's subtask stations mark the ones still parked "back
 ## Metrics
 
 **Metrics** (`/ui/metrics`) opens with **At a glance**: a tile each for merged
-PRs and the feature cycle time p50 (each against the previous period, with no
-sparkline), follow-ups per 1,000 merges, the owner wait p50 of each kind (Ready to merge, Plan approval,
+PRs and the feature cycle time p50 (each against the previous period), follow-ups per 1,000 merges, the owner wait p50 of each kind (Ready to merge, Plan approval,
 Blocked on you), first push to deployed p50, review rounds p95, the flake rate and
 the tasks stalled now. A tile shows the value for the period and its change from
-the previous one in words, and the next five a 12-week sparkline (review rounds,
+the previous one in words, and the first seven a 12-week sparkline (review rounds,
 flake rate and stalled work keep no weekly history, so their tiles have neither).
 The Cycle time section adds a bar per stage, and Review rounds a histogram of
 pull requests by rounds (1, 2, 3, 4, 5+) with the counts written out beside it.

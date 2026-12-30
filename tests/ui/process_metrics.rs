@@ -644,8 +644,8 @@ async fn process_metrics_charts_carry_data_and_text() {
     let charts: Vec<_> = html.select(&sel("[data-chart]")).collect();
     assert_eq!(
         charts.len(),
-        5 + 2 + 10,
-        "five sparklines, the histogram, the stage bars and ten velocity charts"
+        7 + 2 + 10,
+        "seven sparklines, the histogram, the stage bars and ten velocity charts"
     );
     for c in &charts {
         let v = c.value();
@@ -1108,4 +1108,131 @@ async fn coloured_series_have_words() {
             "{token} in light and both dark blocks"
         );
     }
+}
+
+/// A tile's sparkline: its labels, values, unit and aria-label.
+fn tile_spark(html: &Html, key: &str) -> (Vec<String>, Vec<Option<f64>>, String, String) {
+    let sel = Selector::parse(&format!("[data-tile={key}] [data-chart=spark]")).unwrap();
+    let spark = html
+        .select(&sel)
+        .next()
+        .unwrap_or_else(|| panic!("no {key} spark"));
+    let v = spark.value();
+    assert_eq!(v.attr("role"), Some("img"));
+    (
+        serde_json::from_str(v.attr("data-labels").unwrap()).unwrap(),
+        serde_json::from_str(v.attr("data-values").unwrap()).unwrap(),
+        v.attr("data-unit").unwrap().to_string(),
+        v.attr("aria-label").unwrap().to_string(),
+    )
+}
+
+/// The Merged PRs tile draws merges per week over 12 weeks, whatever the period.
+#[tokio::test]
+async fn merged_prs_tile_has_a_12_week_sparkline() {
+    let app = app().await;
+    velocity_merge(&app, 1, 3, "feat: a").await;
+    velocity_merge(&app, 2, 10, "fix: b").await;
+    velocity_merge(&app, 3, 80, "feat: old").await;
+    let cookie = app.login().await;
+    let ui = app.get("/ui/metrics?days=7", Some(&cookie)).await;
+    assert_eq!(ui.status, StatusCode::OK, "{}", ui.body);
+    let (labels, values, unit, label) = tile_spark(&ui.html(), "merged-prs");
+    assert_eq!(labels.len(), 12);
+    let mut want = [Some(0.0); 12];
+    want[0] = Some(1.0);
+    want[10] = Some(1.0);
+    want[11] = Some(1.0);
+    assert_eq!(values, want);
+    assert_eq!(unit, "count");
+    assert!(
+        label.starts_with("Merged PRs per week, last 12 weeks:"),
+        "{label}"
+    );
+}
+
+/// The Feature cycle time tile draws the weekly p50, a gap for a week with no feature.
+#[tokio::test]
+async fn feature_cycle_tile_has_a_12_week_sparkline() {
+    let app = app().await;
+    let alice = app.agent(INFRA, "mac", "codex").await;
+    let feature = app.task(&alice, "Feature", None).await;
+    app.claim(&alice, feature.id).await;
+    app.state
+        .delivery
+        .link_pr(
+            Caller::Agent(&alice),
+            feature.id,
+            "https://github.com/acme/platform-infra/pull/7",
+        )
+        .await
+        .unwrap();
+    app.clock.advance(time::Duration::hours(5));
+    app.state
+        .tasks
+        .complete(
+            &alice,
+            feature.id,
+            Completion {
+                summary: "done".into(),
+                ..Completion::default()
+            },
+        )
+        .await
+        .unwrap();
+    app.clock.advance(time::Duration::days(2));
+    let cookie = app.login().await;
+    let ui = app.get("/ui/metrics?days=30", Some(&cookie)).await;
+    assert_eq!(ui.status, StatusCode::OK, "{}", ui.body);
+    let (labels, values, unit, label) = tile_spark(&ui.html(), "feature-cycle");
+    assert_eq!(labels.len(), 12);
+    let mut want = [None; 12];
+    want[11] = Some(5.0 * 3_600.0);
+    assert_eq!(values, want);
+    assert_eq!(unit, "duration");
+    assert!(
+        label.starts_with("Feature cycle time p50, last 12 weeks:"),
+        "{label}"
+    );
+    assert!(label.contains("No samples"), "{label}");
+}
+
+/// Reading 12 weeks for the sparkline leaves the previous period at one period.
+#[tokio::test]
+async fn sparkline_window_leaves_the_previous_period_alone() {
+    let app = app().await;
+    velocity_merge(&app, 1, 3, "feat: a").await;
+    velocity_merge(&app, 2, 10, "fix: b").await;
+    velocity_merge(&app, 3, 40, "feat: older").await;
+    let cookie = app.login().await;
+    let ui = app.get("/ui/metrics?days=7", Some(&cookie)).await;
+    assert_eq!(ui.status, StatusCode::OK, "{}", ui.body);
+    let html = ui.html();
+    let sel = |css: &str| Selector::parse(css).unwrap();
+    let text = |css: &str| {
+        html.select(&sel(css))
+            .next()
+            .unwrap_or_else(|| panic!("no {css}"))
+            .text()
+            .collect::<String>()
+            .trim()
+            .to_string()
+    };
+    assert_eq!(text("[data-tile=merged-prs] .metric-tile-value"), "1");
+    // One merge now against the one 10 days ago; the one 40 days ago is only in the spark.
+    assert_eq!(
+        text("[data-tile=merged-prs] .metric-tile-change"),
+        "no change"
+    );
+    let (_, values, _, _) = tile_spark(&html, "merged-prs");
+    assert_eq!(values[6], Some(1.0), "{values:?}");
+    let throughput = html
+        .select(&sel(
+            "section[aria-labelledby=metrics-throughput] [data-chart]",
+        ))
+        .next()
+        .unwrap();
+    let weeks: Vec<String> =
+        serde_json::from_str(throughput.value().attr("data-labels").unwrap()).unwrap();
+    assert_eq!(weeks.len(), 1, "{weeks:?}");
 }
