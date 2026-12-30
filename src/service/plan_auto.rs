@@ -177,8 +177,12 @@ fn literal_prefix(g: &str) -> String {
 
 /// A literal file name: no wildcard, and its last segment has an extension. A literal path
 /// without one may be a directory and names everything beneath it.
+/// A leading dot (`.github`, `.cargo`) or a trailing one names a directory, not an extension.
 fn is_file(p: &str) -> bool {
-    !has_wild(p) && p.rsplit('/').next().is_some_and(|last| last.contains('.'))
+    !has_wild(p)
+        && p.rsplit('/')
+            .next()
+            .is_some_and(|last| last.rfind('.').is_some_and(|i| i > 0 && i + 1 < last.len()))
 }
 
 fn under(path: &str, dir: &str) -> bool {
@@ -507,6 +511,32 @@ mod tests {
             "{:?}",
             v.failures
         );
+        // A dot directory is a directory: it may hold a high-risk workflow.
+        let workflows = RiskTiers::new(&["**/workflows/**"], &[".github/**"], Tier::High);
+        for declared in [".github", ".github/workflows/ci.yml", ".github/workflows"] {
+            let task = owner_task();
+            let v = evaluate(&Input {
+                task: &task,
+                imported: false,
+                plan: "Tidy.",
+                options: &[],
+                specs: &[],
+                reason: None,
+                creator_home: false,
+                open_questions: 0,
+                declared: &[declared.to_string()],
+                tiers: &workflows,
+                plan_low: &[],
+            });
+            assert!(
+                v.failures.iter().any(|f| f.code == "path_high"),
+                "{declared}: {:?}",
+                v.failures
+            );
+        }
+        assert!(is_file("docs/web-ui.md") && is_file(".github/x.yml"));
+        assert!(!is_file(".github") && !is_file(".cargo") && !is_file("docs.") && !is_file("docs"));
+        assert!(!covers("**/*.yml", ".github"));
         let v = check("src/settings.rs");
         assert!(
             v.failures.iter().any(|f| f.code == "setting"),
