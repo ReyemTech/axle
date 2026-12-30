@@ -2160,6 +2160,7 @@ html:not(.js) [data-js-only] { display: none; }
 .swatch[data-color="sig-red"] { background: var(--sig-red); }
 .swatch[data-color="sig-green"] { background: var(--sig-green); }
 .swatch[data-color="muted"] { background: var(--muted); }
+.swatch[data-color="text"] { background: var(--text); }
 .chart-stack, .chart-lines { margin: 4px 0 0; }
 .chart-readout { margin: 0; min-height: 1.4em; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 

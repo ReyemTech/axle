@@ -65,7 +65,7 @@ struct Tile {
 struct Series {
     name: String,
     /// A series colour (DESIGN.md, The Series Keep Their Words Rule): `chart-1`..`chart-6`,
-    /// `sig-red` (blocked, failed), `sig-green` (merged) or `muted` (other).
+    /// `sig-red` (blocked, failed), `sig-green` (merged), `muted` (other) or `text` (chore).
     color: &'static str,
     values: Vec<Option<f64>>,
     #[serde(skip)]
@@ -87,12 +87,12 @@ mod colour {
     pub const FAILED: &str = "sig-red";
     pub const MERGED: &str = "sig-green";
     pub const OTHER: &str = "muted";
+    pub const CHORE: &str = "text";
     pub const ADDED: &str = "chart-5";
     pub const DELETED: &str = "chart-4";
     /// Merge types: feat, fix, perf, refactor, docs, test, chore, revert, other.
     pub const TYPES: [&str; 9] = [
-        "chart-1", "chart-2", "chart-3", "chart-4", "chart-5", "chart-6", "muted", "sig-red",
-        "muted",
+        "chart-1", "chart-2", "chart-3", "chart-4", "chart-5", "chart-6", CHORE, "sig-red", OTHER,
     ];
 }
 

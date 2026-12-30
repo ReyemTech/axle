@@ -3,7 +3,7 @@
 // `data-labels` and either `data-series` (`[{name, color, values}]`) or one series as
 // `data-values` and `data-color`; values are null for no value, and `data-unit` is `rate`,
 // `duration` in seconds or `count`. A colour is a theme token (`chart-1`..`chart-6`,
-// `sig-red`, `sig-green`, `muted`), re-read on a theme change. The page says everything in
+// `sig-red`, `sig-green`, `muted`, `text`), re-read on a theme change. The page says everything in
 // text too (aria-label, legends, tables), so without this script the charts are simply
 // absent.
 (() => {
@@ -137,8 +137,13 @@
             {
               ...axis,
               grid: { stroke: rule, width: 1 },
-              values: (_, ticks) => ticks.map((v) => words(unit, v)),
-              size: 64,
+              // A count has no half steps; the filter drops them (null splits draw nothing).
+              ...(unit === "count" && {
+                filter: (_, splits) => splits.map((v) => (Number.isInteger(v) ? v : null)),
+              }),
+              values: (_, ticks) => ticks.map((v) => (v == null ? null : words(unit, v))),
+              // Durations read "115d 17h", wider than a count or a rate.
+              size: unit === "duration" ? 80 : 64,
             },
           ],
       series: [{}, ...plotted],
@@ -168,6 +173,7 @@
                   ctx.font = `${Math.round(12 * devicePixelRatio)}px ${getComputedStyle(document.body).fontFamily}`;
                   ctx.fillStyle = ink;
                   ctx.textBaseline = "middle";
+                  ctx.textAlign = "left";
                   drawn.forEach((s) => {
                     let i = s.data.length - 1;
                     while (i >= 0 && s.data[i] == null) i--;

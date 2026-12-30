@@ -1,0 +1,15 @@
+# .axle/specs/axl-7c9058f9.toml: metrics chart fixes (end labels, duration ticks, integer count ticks, chore colour)
+
+# Given the branch.
+# When static/charts.js is syntax-checked.
+# Then it parses.
+[[spec]]
+name = "charts-js-parses"
+run = "node --check static/charts.js"
+
+# Given the branch.
+# When the process_metrics ui tests run.
+# Then they pass.
+[[spec]]
+name = "charts-markup-and-legends"
+run = "cargo nextest run -E 'test(/^process_metrics::/)'"

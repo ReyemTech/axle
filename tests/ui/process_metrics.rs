@@ -1004,6 +1004,33 @@ async fn throughput_by_type() {
     );
     // The tile, against the previous period's one merge.
     assert_eq!(value("[data-tile=merged-prs] .metric-tile-value"), "3");
+    // Every merge type has its own colour (no colour carries meaning alone, but two types
+    // sharing one would make the stack ambiguous): chore and other differ.
+    let chart = html
+        .select(&sel(
+            "[data-chart][aria-describedby=throughput-types-legend]",
+        ))
+        .next()
+        .expect("throughput-types chart");
+    let series: Vec<serde_json::Value> =
+        serde_json::from_str(chart.value().attr("data-series").unwrap()).unwrap();
+    let color = |name: &str| {
+        series
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no {name} series"))["color"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_ne!(color("chore"), color("other"));
+    let mut colors: Vec<_> = series
+        .iter()
+        .map(|s| s["color"].as_str().unwrap())
+        .collect();
+    colors.sort_unstable();
+    colors.dedup();
+    assert_eq!(colors.len(), series.len(), "{series:?}");
 }
 
 /// Merge queue: runs, the failure rate and dequeues by reason.
