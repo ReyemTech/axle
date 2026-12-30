@@ -4,7 +4,6 @@
 [[spec]]
 name = "slot-reading-refuses-claim"
 run = "cargo nextest run --features pg-tests -E 'test(/^autonomy_fleet::a_node_slot_reading_over_the_limit_refuses_the_claim/)'"
-expect = "fail"
 
 # given: the same queued run with the 100% reading only under macminix.f1
 # when: FleetService::claim(&node, &req) is called
@@ -12,4 +11,3 @@ expect = "fail"
 [[spec]]
 name = "other-node-slot-does-not-refuse"
 run = "cargo nextest run --features pg-tests -E 'test(/^autonomy_fleet::another_nodes_slot_reading_does_not_refuse_the_claim/)'"
-expect = "fail"
