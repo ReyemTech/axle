@@ -21,7 +21,7 @@ run = "cargo nextest run --features pg-tests -E 'test(/^store_plan::plan_auto_ga
 name = "peer-and-foreign-tasks-stay-manual"
 run = "cargo nextest run --features pg-tests -E 'test(/^store_plan::plan_auto_gates_peer_and_foreign_tasks_stay_manual/)'"
 
-# given: the same settings and owner-filed tasks each breaking one gate (size M, options, open question, no paths, non-low path, high path, migration or setting words, invalid reason)
+# given: the same settings and owner-filed tasks each breaking one gate (size M, options, open question, no paths, non-low path, high path, migrations/** or src/settings.rs path, invalid reason)
 # when: a plan is submitted on each
 # then: each stays Manual with that gate's reason and nothing is queued
 [[spec]]
