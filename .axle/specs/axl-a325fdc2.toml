@@ -1,0 +1,13 @@
+# .axle/specs/axl-a325fdc2.toml: 12-week sparklines for the Merged PRs and Feature cycle time tiles
+
+[[spec]]
+name = "merged-prs-tile-12-week-spark"
+run = "cargo nextest run --features pg-tests -E 'test(/^process_metrics::merged_prs_tile_has_a_12_week_sparkline/)'"
+
+[[spec]]
+name = "feature-cycle-tile-12-week-spark"
+run = "cargo nextest run --features pg-tests -E 'test(/^process_metrics::feature_cycle_tile_has_a_12_week_sparkline/)'"
+
+[[spec]]
+name = "spark-window-keeps-previous-period"
+run = "cargo nextest run --features pg-tests -E 'test(/^process_metrics::sparkline_window_leaves_the_previous_period_alone/)'"

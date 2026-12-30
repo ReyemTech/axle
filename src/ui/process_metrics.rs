@@ -255,17 +255,26 @@ fn tiles(
     report: &ProcessMetricsReport,
     velocity: &VelocityReport,
     flake_share: Option<&str>,
+    until: OffsetDateTime,
 ) -> Vec<Tile> {
     let d = &report.delivery;
     let f = &d.followups;
-    // shortcut: velocity keeps no 12-week series, so these two tiles have no sparkline.
+    let trend_weeks = period_labels(until, Duration::weeks(1), velocity.merged_trend.len());
     let mut tiles = vec![
         Tile {
             key: "merged-prs",
             label: "Merged PRs".into(),
             value: velocity.merged.to_string(),
             change: count_change_words(velocity.merged, velocity.previous_merged),
-            trend: None,
+            trend: Some(Chart::new(
+                "Merged PRs per week, last 12 weeks",
+                "count",
+                trend_weeks
+                    .iter()
+                    .zip(&velocity.merged_trend)
+                    .map(|(l, n)| (l.clone(), Some(*n as f64), n.to_string()))
+                    .collect(),
+            )),
         },
         Tile {
             key: "feature-cycle",
@@ -275,7 +284,15 @@ fn tiles(
                 velocity.cycle_seconds.p50,
                 velocity.previous_cycle_seconds.p50,
             ),
-            trend: None,
+            trend: Some(Chart::new(
+                "Feature cycle time p50, last 12 weeks",
+                "duration",
+                trend_weeks
+                    .iter()
+                    .zip(&velocity.cycle_trend)
+                    .map(|(l, p50)| (l.clone(), p50.map(|s| s as f64), wait_words(*p50)))
+                    .collect(),
+            )),
         },
     ];
     tiles.push(Tile {
@@ -785,7 +802,7 @@ pub(super) async fn metrics_page(
         releases,
     } = velocity_charts(&velocity, now);
     html(&MetricsPage {
-        tiles: tiles(&report, &velocity, flake_share.as_deref()),
+        tiles: tiles(&report, &velocity, flake_share.as_deref(), now),
         throughput_types,
         throughput_lines,
         lead_time,
