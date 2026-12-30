@@ -42,7 +42,7 @@ impl AutoChip {
             detail: Vec::new(),
         };
         match view {
-            PlanAutoView::Pending { due, retry_at } => {
+            PlanAutoView::Pending { due, retry_at, why } => {
                 chip.pending = true;
                 chip.at = plan_auto_utc(*due);
                 chip.at_iso = due
@@ -57,6 +57,9 @@ impl AutoChip {
                 } else {
                     "Auto-approval overdue".into()
                 };
+                if !why.is_empty() {
+                    chip.detail.push(format!("{why}."));
+                }
                 if let Some(r) = retry_at {
                     chip.detail.push(format!(
                         "The last attempt failed; next try at {}.",
@@ -130,6 +133,7 @@ mod tests {
         let view = PlanAutoView::Pending {
             due,
             retry_at: None,
+            why: String::new(),
         };
         let at = |now| AutoChip::of(t, p, &view, now).text;
         assert_eq!(at(due - Duration::minutes(15)), "Auto-approves in 15 min");

@@ -633,13 +633,15 @@ pub struct TaskProposePlanParams {
     /// it (exit 0 = holds). At most 20; shown to the human as a table under the plan and
     /// approved with it. A new plan replaces them. Optional; see docs/specs.md.
     pub specs: Option<Vec<crate::service::specs::Spec>>,
-    /// Ask Axle to approve this plan without the owner when it is low risk. Axle checks
-    /// every gate itself (owner-filed XS or S task, no options or open owner question,
-    /// every declared path explicitly low risk, no migration or new setting) and only acts
-    /// when the owner turned on `work.plan_auto_approve`. Needs `auto_reason`.
+    /// Deprecated and ignored: when the owner turned on `work.plan_auto_approve`, Axle checks
+    /// every submitted plan itself (XS or S task filed by the owner or by an agent in its own
+    /// project, no options or open owner question, every declared path explicitly low risk,
+    /// no migration or new setting).
     pub auto_ok: Option<bool>,
-    /// With `auto_ok`: one line (at most 240 characters) saying why the plan is low risk,
-    /// shown to the owner, e.g. "Corrects one example in docs/cli.md."
+    /// Optional: one line (at most 240 characters) saying why the plan is low risk, shown to
+    /// the owner, e.g. "Corrects one example in docs/cli.md." An invalid one (several lines,
+    /// over 240 characters) leaves the plan for manual review. Without it, the owner sees
+    /// the declared paths it touches.
     pub auto_reason: Option<String>,
 }
 
@@ -3053,9 +3055,8 @@ impl AxleMcp {
 
     async fn task_propose_plan_impl(&self, me: &Resolved, p: TaskProposePlanParams) -> ToolResult {
         let id: TaskId = parse_id("task", &p.id)?;
-        // The reason travels only with an explicit opt-in; a blank one still opts in and
-        // is refused by the gates, leaving the plan manual.
-        let auto = (p.auto_ok == Some(true)).then(|| p.auto_reason.clone().unwrap_or_default());
+        // `auto_ok` is ignored: every plan is checked. A blank reason counts as none.
+        let auto = p.auto_reason.clone().filter(|r| !r.trim().is_empty());
         let proposed = self
             .state
             .tasks
@@ -3101,7 +3102,6 @@ impl AxleMcp {
                     until the task is `claimed` (approved).";
         let (state, next) = match auto {
             PlanAutoState::Off => ("off", wait.to_string()),
-            PlanAutoState::NotRequested => ("not_requested", wait.to_string()),
             PlanAutoState::Manual(reasons) => {
                 v["auto_reasons"] = json!(reasons);
                 ("manual", wait.to_string())

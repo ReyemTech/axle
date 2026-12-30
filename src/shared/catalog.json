@@ -1514,14 +1514,14 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "auto_ok": {
-          "description": "Ask Axle to approve this plan without the owner when it is low risk. Axle checks\nevery gate itself (owner-filed XS or S task, no options or open owner question,\nevery declared path explicitly low risk, no migration or new setting) and only acts\nwhen the owner turned on `work.plan_auto_approve`. Needs `auto_reason`.",
+          "description": "Deprecated and ignored: when the owner turned on `work.plan_auto_approve`, Axle checks\nevery submitted plan itself (XS or S task filed by the owner or by an agent in its own\nproject, no options or open owner question, every declared path explicitly low risk,\nno migration or new setting).",
           "type": [
             "boolean",
             "null"
           ]
         },
         "auto_reason": {
-          "description": "With `auto_ok`: one line (at most 240 characters) saying why the plan is low risk,\nshown to the owner, e.g. \"Corrects one example in docs/cli.md.\"",
+          "description": "Optional: one line (at most 240 characters) saying why the plan is low risk, shown to\nthe owner, e.g. \"Corrects one example in docs/cli.md.\" An invalid one (several lines,\nover 240 characters) leaves the plan for manual review. Without it, the owner sees\nthe declared paths it touches.",
           "type": [
             "string",
             "null"

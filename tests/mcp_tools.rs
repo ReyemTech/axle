@@ -7231,8 +7231,8 @@ store_matrix!(
     }
 );
 
-// `task_propose_plan`'s opt-in to automatic approval: old callers keep working, the opt-in
-// needs `auto_ok` and a valid reason, and the response says what actually happened.
+// `task_propose_plan` and automatic approval: every plan is checked without an opt-in,
+// `auto_ok` is ignored, an invalid reason stays manual, and the response says what happened.
 store_matrix!(plan_auto_via_mcp, |store: Arc<dyn Store>| async move {
     let server = start(store).await;
     let lead = server.agent("mac", "claude-code").await;
@@ -7309,7 +7309,7 @@ store_matrix!(plan_auto_via_mcp, |store: Arc<dyn Store>| async move {
 
     set("work.plan_auto_approve", json!("15m")).await;
     set("work.plan_low", json!(["docs/**"])).await;
-    // A legacy caller (no opt-in) stays manual.
+    // Only id and plan: checked all the same, and pending.
     let id = small().await;
     let legacy = ok(
         &lead,
@@ -7317,15 +7317,17 @@ store_matrix!(plan_auto_via_mcp, |store: Arc<dyn Store>| async move {
         json!({"id": id, "plan": "Fix the example."}),
     )
     .await;
-    assert_eq!(legacy["auto"], "not_requested");
-    // A reason without `auto_ok` is not an opt-in; a blank or multiline one is invalid.
+    assert_eq!(legacy["auto"], "pending", "{legacy}");
+    assert_eq!(legacy["auto_due"], "2026-11-27T09:15:00Z");
+    // A reason without `auto_ok` counts; a multiline one is invalid.
     let reason_only = ok(
         &lead,
         "task_propose_plan",
         json!({"id": id, "plan": "Fix the example.", "auto_reason": "Small."}),
     )
     .await;
-    assert_eq!(reason_only["auto"], "not_requested");
+    assert_eq!(reason_only["auto"], "pending", "{reason_only}");
+    assert!(reason_only.get("auto_due").is_some());
     let bad = ok(
         &lead,
         "task_propose_plan",

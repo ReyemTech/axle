@@ -2418,8 +2418,7 @@ impl TaskService {
             .map(|(task, message, _)| (task, message))
     }
 
-    /// `propose_plan_on`, with the planner's request for automatic approval: `auto` is its
-    /// `auto_reason` when it sent `auto_ok: true`. Under `work.plan_auto_approve` other than
+    /// `propose_plan_on`, with the planner's optional `auto_reason` (`auto`). Under `work.plan_auto_approve` other than
     /// `off`, an eligible submission (see `service::plan_auto`) is queued for approval when
     /// its veto window ends, in the same transaction as the plan; `immediate` decides it
     /// right after the commit. Returns what happened to the request.
