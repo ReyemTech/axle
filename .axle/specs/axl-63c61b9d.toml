@@ -1,0 +1,16 @@
+# .axle/specs/axl-63c61b9d.toml: merged-until-released time in Where feature time goes
+
+[[spec]]
+name = "merged-to-released-carved-from-delivering"
+run = "cargo nextest run --features pg-tests -E 'test(/^service_process_metrics::feature_time_splits_merged_to_released_out_of_delivering/)'"
+expect = "fail"
+
+[[spec]]
+name = "no-release-no-bucket"
+run = "cargo nextest run --features pg-tests -E 'test(/^service_process_metrics::feature_time_without_a_release_has_no_bucket/)'"
+expect = "fail"
+
+[[spec]]
+name = "chart-shows-merged-waiting-for-release"
+run = "cargo nextest run --features pg-tests -E 'test(/^process_metrics::feature_time_chart_shows_merged_waiting_for_release/)'"
+expect = "fail"
