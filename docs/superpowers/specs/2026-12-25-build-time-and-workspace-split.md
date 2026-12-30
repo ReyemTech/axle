@@ -382,9 +382,8 @@ median of 3:
 | `src/store/sqlite/tasks.rs` | 95.9 | 172.9 | 103.2 |
 | `src/ui/home.rs` | 96.1 | 175.8 | 103.1 |
 
-Not measured (needs a nightly toolchain, none installed, and none was installed for this):
-M6 Cranelift, M7 `-Ztime-passes` (so **no direct front end / codegen / link split and no
-test-binary link time**), M8 `-Zmacro-stats`, M10 `-Zthreads`. M11 needs `cargo-llvm-lines`
+Not measured in Phase 2 (they need a nightly toolchain): M6 Cranelift, M7 `-Ztime-passes`,
+M8 `-Zmacro-stats`, M10 `-Zthreads`. Phase 3 below covers them. M11 needs `cargo-llvm-lines`
 (not installed). M9 is Linux only.
 
 Other findings from the `--timings` HTML:
@@ -438,6 +437,95 @@ Other findings from the `--timings` HTML:
    for 4–7 agent-days of work. Before deciding, run M7 (`-Ztime-passes`) with a nightly to
    see how much of the 13 s is front end; if most of it is link or fixed overhead, the split
    buys almost nothing.
+
+## Measured (Phase 3: nightly)
+
+Run on 2026-12-30 at `f162cc3d4` on an Apple Silicon Mac (10 CPUs) with
+`scripts/dev/build-timings.sh` (`cranelift`, `passes`, and a `-Zthreads` stage). Toolchains:
+stable `rustc 1.101.0` (the `incr-on` baseline) and nightly `rustc 1.103.0-nightly (86e1353db
+2026-12-29)`. Machine load at each stage start was 5 to 10 (1-minute average). Edit rows are
+the mean of 3 runs and cold rows are single runs, all in seconds. Raw data:
+`/Volumes/ReyemTech/cargo-build/timings-nightly/results.tsv`.
+
+### M6 Cranelift vs incremental on
+
+Every dependency built with the Cranelift backend.
+
+| Step | incr-on (stable) | Cranelift (nightly) |
+|---|---|---|
+| Cold `cargo build` | 300.8 | **123.0** |
+| Cold `cargo test --no-run` | 414.3 | **246.1** |
+| Cold thin build (`-p axl`) | 25.3 | 24.8 |
+| Store edit: build / all tests / `--test ui` | 15.4 / 28.4 / 14.8 | 20.6 / 52.0 / 32.2 |
+| Service edit: build / all tests / `--test ui` | 15.6 / 27.4 / 14.7 | 26.3 / 53.9 / 33.0 |
+| UI edit: build / all tests / `--test ui` | 15.1 / 27.7 / 15.4 | 34.5 / 61.7 / 27.0 |
+
+**Caveat: the Cranelift edit rows are not a verdict on edits.** During that stage, other
+builders' `cargo nextest` and `cargo check` runs started on the same machine, and load
+rose to 11–13. The incr-on baseline ran earlier with no other builds running. Cold builds
+roughly halve, a gap large enough to hold up under the noise. **Open item:** rerun M6 edits
+on an idle machine.
+
+### M10 Parallel front end (`-Zthreads`, lib only)
+
+| `-Zthreads` | Full lib rebuild | Lib edit (mean of 3) |
+|---|---|---|
+| 1 | 128.5 (invalid, see below) | **14.3** |
+| 4 | 39.3 | 17.7 |
+| 8 | 52.3 | 24.4 |
+
+**The full-rebuild column does not compare like with like.** The script deleted the target
+dir just before the threads=1 run, so that run's 128.5 s also compiled every dependency. The
+threads=4 and threads=8 runs reused those dependencies. Between 4 and 8, the comparison is
+fair: threads=8 is slower, because `codegen_crate` grows from 25 s to 34 s. The script now
+builds the dependencies once, untimed, before the loop. The edit column was measured warm
+and stands: on an edit, every value above 1 costs time. **Open item:** rerun the threads
+stage with warm dependencies to get a valid threads=1 rebuild time.
+
+### M7 Front end vs codegen vs link (`-Ztime-passes`, one-line lib edit)
+
+A lib edit takes about **10–12 s** in total:
+
+| Pass | Seconds |
+|---|---|
+| `expand_crate` (macro expansion) | **2.9** |
+| `generate_crate_metadata` | **2.5** |
+| Incremental save (`serialize_dep_graph`, result cache) | about 1.5 |
+| Monomorphization and symbol partitioning | about 1.6 |
+| Name resolution | 0.5 |
+| `type_check_crate` | 0.3 |
+| `codegen_crate` + `LLVM_passes` | 0.1 |
+| `link_binary` | 0.2–1.0 |
+
+The `ui` test binary rebuilds in about 2.5 s after an edit (`link_binary` takes 0.6 s of
+that). In a cold lib build (63 s), type check takes 16 s and codegen plus LLVM take 27 s.
+
+### M8 Macro volume (`-Zmacro-stats`, lib)
+
+| Macro | Uses | Lines generated |
+|---|---|---|
+| `#[derive(Template)]` (askama) | 76 | **168,281** |
+| `#[derive(Deserialize)]` | 740 | **157,956** |
+| `#[async_trait]` | 55 | 70,433 |
+| `serde_json::json_internal!` | 10,765 | 45,735 |
+| `#[derive(Debug)]` | 1,836 | 20,887 |
+| `#[derive(Clone)]` | 1,504 | 19,753 |
+| `format!` | 4,799 | 17,770 |
+
+askama's `include_bytes!` also embeds 1.75 MB of templates and static files.
+
+### Recommendation (Phase 3)
+
+- **The per-edit lib cost is macro expansion and metadata, not type check or codegen.** Of
+  the 10–12 s, about 5.4 s is `expand_crate` plus `generate_crate_metadata`, and under
+  0.5 s is type check plus codegen.
+- **Candidates to move out of the hot crate:** askama `Template` (168k lines) and serde
+  `Deserialize` (158k). A crate that holds the templates or the wire types would take this
+  expansion off every edit elsewhere.
+- **More `-Zthreads` slow the edit loop** (14.3 → 17.7 → 24.4 s for 1, 4, 8), so do not
+  recommend it there. Whether it helps full rebuilds is unproven until the warm-deps rerun:
+  the 128 → 39 s comparison included the dependency build in the threads=1 time.
+- **Cranelift** halves cold builds. Decide on it for edits only after the idle rerun.
 
 ## Measurement plan (to run on a quiet machine)
 

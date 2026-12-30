@@ -9,6 +9,8 @@
 #   scripts/dev/build-timings.sh incr-off       # the ui and store edits with CARGO_INCREMENTAL=0
 #   scripts/dev/build-timings.sh cranelift      # cold + ui edit with the Cranelift dev backend (nightly)
 #   scripts/dev/build-timings.sh passes         # nightly -Ztime-passes: frontend vs codegen vs link
+#   scripts/dev/build-timings.sh threads        # nightly -Zthreads=1/4/8 on the axle-mcp lib (M10)
+#   scripts/dev/build-timings.sh edits ui store # only some edit areas
 #
 # Env: OUT (default target/build-timings), RUNS (default 3), FORCE=1 to run beside other cargo.
 set -euo pipefail
@@ -52,7 +54,8 @@ use_target() {
 note_env() {
   {
     echo "# $(date -u +%FT%TZ) $(git rev-parse --short HEAD) $(uname -sm) cpus=$(getconf _NPROCESSORS_ONLN)"
-    echo "# $(rustc -V) | $(cargo -V)"
+    echo "# $(rustc -V) | $(cargo -V) | nightly: $(rustc +nightly -V 2>/dev/null || echo none)"
+    echo "# load: $(uptime | sed 's/.*load averages*: //') | other cargo: $(pgrep -x cargo | wc -l | tr -d ' ')"
     env | grep -E '^(CARGO_|RUSTFLAGS|RUSTC_WRAPPER)' | sed 's/^/# /' || true
   } >>"$RESULTS"
 }
@@ -122,40 +125,70 @@ cranelift() {
   export CARGO_PROFILE_DEV_CODEGEN_BACKEND=cranelift CARGO_UNSTABLE_CODEGEN_BACKEND=true
   export RUSTUP_TOOLCHAIN=nightly
   cold cranelift
-  edits cranelift ui store
+  edits cranelift ui store service
 }
 
 # Where the time goes inside the axle-mcp crate and in the ui test binary's link.
 passes() {
   export RUSTUP_TOOLCHAIN=nightly
   use_target passes
-  cargo build >/dev/null 2>&1
-  touch src/lib.rs
-  cargo rustc --lib -- -Ztime-passes >"$OUT/passes-lib.txt" 2>&1
-  cargo test --no-run --test ui >/dev/null 2>&1
-  touch tests/ui/main.rs
-  cargo rustc --profile test --test ui -- -Ztime-passes >"$OUT/passes-ui.txt" 2>&1
+  rm -rf "$CARGO_TARGET_DIR"
+  # cold: the clean front end / codegen split of the whole lib
+  cargo rustc --lib -- -Ztime-passes >"$OUT/passes-lib-cold.txt" 2>&1
+  cargo rustc --profile test --test ui -- -Ztime-passes >"$OUT/passes-ui-cold.txt" 2>&1
+  local f=src/service/tasks.rs i
+  for ((i = 1; i <= RUNS; i++)); do
+    probe "$f" "$i"
+    time_it passes-edit-lib passes cargo rustc --lib -- -Ztime-passes || { restore "$f"; return 1; }
+    cp "$OUT/last.log" "$OUT/passes-lib-edit-$i.txt"
+    time_it passes-edit-ui passes cargo rustc --profile test --test ui -- -Ztime-passes || { restore "$f"; return 1; }
+    cp "$OUT/last.log" "$OUT/passes-ui-edit-$i.txt"
+    restore "$f"
+  done
   touch src/lib.rs
   cargo rustc --lib -- -Zmacro-stats >"$OUT/macro-stats.txt" 2>&1 || true
   grep -E '^time: .*(total|type_check|MIR_borrow|codegen_crate|LLVM_passes|link_binary|expand_crate)' \
-    "$OUT/passes-lib.txt" "$OUT/passes-ui.txt" | tee -a "$RESULTS"
+    "$OUT"/passes-{lib,ui}-*.txt | tee -a "$RESULTS"
 }
 
-case ${1:-all} in cold | edits | incr-off | cranelift | passes | all) note_env ;; esac
+# M10: the parallel front end on the axle-mcp lib alone; a flag change rebuilds only it.
+threads() {
+  export RUSTUP_TOOLCHAIN=nightly
+  use_target threads
+  rm -rf "$CARGO_TARGET_DIR"
+  # Untimed: build the dependencies once, so every timed config rebuilds only the lib.
+  cargo rustc --lib >"$OUT/threads-warm.txt" 2>&1 || return 1
+  local n i f=src/service/tasks.rs
+  for n in 1 4 8; do
+    touch src/lib.rs
+    time_it threads-lib-rebuild "threads-$n" cargo rustc --lib -- -Zthreads=$n -Ztime-passes
+    cp "$OUT/last.log" "$OUT/threads-$n-rebuild.txt"
+    for ((i = 1; i <= RUNS; i++)); do
+      probe "$f" "$i"
+      time_it threads-edit-lib "threads-$n" cargo rustc --lib -- -Zthreads=$n -Ztime-passes || { restore "$f"; return 1; }
+      cp "$OUT/last.log" "$OUT/threads-$n-edit-$i.txt"
+      restore "$f"
+    done
+  done
+}
+
+case ${1:-all} in cold | edits | incr-off | cranelift | passes | threads | all) note_env ;; esac
 case ${1:-all} in
   cold) cold ;;
-  edits) edits ;;
+  edits) edits incr-on "${@:2}" ;;
   incr-off) incr_off ;;
   cranelift) cranelift ;;
   passes) passes ;;
+  threads) threads ;;
   # One stage per line: `set -e` is off inside functions called from an && list.
   all)
     cold
     edits
     incr_off
     passes
+    threads
     cranelift
     ;;
-  *) sed -n '2,13p' "$0"; exit 2 ;;
+  *) sed -n '2,15p' "$0"; exit 2 ;;
 esac
 echo "results: $RESULTS"
