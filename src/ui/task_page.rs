@@ -784,6 +784,8 @@ struct TaskPage {
     /// "Why this did not auto-merge" and each PR's Pause auto-merge, while auto-merge is
     /// not off for the project.
     auto_merge: Option<super::auto_merge::AutoMergePanel>,
+    /// "Your merge request": the owner's run under way (or stopped) on this task's stack.
+    owner_merge: Option<crate::service::delivery::owner_merge::MergeStatus>,
     /// **Run on fleet** and the task's fleet runs; `None` with no node and no run.
     fleet: Option<super::fleet::TaskFleetPanel>,
     shell: Shell,
@@ -1946,6 +1948,19 @@ pub(super) async fn render_task_page_with(
         .latest_engine_actions_for_task(task.id.as_uuid())
         .await?;
     let auto_merge = super::auto_merge::panel(state, &task, &actions).await?;
+    let owner_merge = if task.status == TaskStatus::Delivering {
+        state
+            .delivery
+            .merge_status(state.merger.as_deref(), task.id)
+            .await
+            .map_err(|e| UiError::Internal(e.to_string()))?
+            .filter(|s| {
+                use crate::service::delivery::owner_merge::MergeState;
+                matches!(s.state, MergeState::Merging | MergeState::Stopped)
+            })
+    } else {
+        None
+    };
     let engine = actions
         .into_iter()
         .map(|a| EngineDecisionRow::of(now, &state.engine_rules, a))
@@ -1962,6 +1977,7 @@ pub(super) async fn render_task_page_with(
         checks: super::checks::panel(state, &task, now).await?,
         engine,
         auto_merge,
+        owner_merge,
         fleet,
         delivery: DeliveryPanel {
             followups,

@@ -144,6 +144,45 @@ pub fn judge(
     Judgement::Kept { follow_up: !same }
 }
 
+/// Why a lapsed judgement asks again, in words (after "PR #n changed since …: "), naming at
+/// most `shown` of the paths outside the scope. `None` for a kept one.
+pub fn lapse_words(j: &Judgement, shown: usize) -> Option<String> {
+    let Judgement::Lapsed {
+        outside,
+        incomplete,
+        lines_then,
+        lines_now,
+    } = j
+    else {
+        return None;
+    };
+    let mut outside = outside.clone();
+    outside.dedup();
+    let mut paths = outside
+        .iter()
+        .take(shown)
+        .map(|p| format!("`{p}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = outside.len().saturating_sub(shown);
+    if more > 0 {
+        paths = format!("{paths}, and {more} more");
+    }
+    Some(if *incomplete {
+        format!("file list incomplete; {lines_then} → {lines_now} changed lines")
+    } else if outside.is_empty() {
+        format!(
+            "changed lines exceeded the approved growth; {lines_then} → {lines_now} changed lines"
+        )
+    } else {
+        let noun = if outside.len() == 1 { "file" } else { "files" };
+        format!(
+            "{} {noun} outside the approved scope ({paths}); {lines_then} → {lines_now} changed lines",
+            outside.len(),
+        )
+    })
+}
+
 /// The scope of the PR's standing approval: its newest [`APPROVAL_MARK_RULE`] mark, when
 /// that approves and its scope reads. `None`: never approved, or withdrawn.
 pub fn approval_of(marks: &[EngineMark]) -> Option<Scope> {

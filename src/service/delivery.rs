@@ -13,6 +13,7 @@ pub mod hooks;
 pub mod landing;
 pub mod merge;
 pub mod merge_guard;
+pub mod owner_merge;
 pub mod readiness;
 pub mod review_rounds;
 pub mod signals;

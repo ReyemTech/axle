@@ -1,0 +1,25 @@
+# .axle/specs/axl-6c20145f.toml: merge from the app
+
+[[spec]]
+name = "operator-merge-single-pr"
+run = "cargo nextest run --features pg-tests -E 'test(/^http_operator_merge::operator_merge_single_pr/)'"
+
+[[spec]]
+name = "operator-merge-stale-and-reused"
+run = "cargo nextest run --features pg-tests -E 'test(/^http_operator_merge::operator_merge_conflicts/)'"
+
+[[spec]]
+name = "needs-one-card-per-stack-with-ready-prefix"
+run = "cargo nextest run --features pg-tests -E 'test(/^http_operator_merge::needs_one_card_per_stack_with_ready_prefix/)'"
+
+[[spec]]
+name = "owner-merge-runs-only-the-pressed-prefix"
+run = "cargo nextest run --features pg-tests -E 'test(/^engine_owner_merge::runs_only_the_pressed_prefix/)'"
+
+[[spec]]
+name = "owner-merge-stops-on-out-of-scope-push"
+run = "cargo nextest run --features pg-tests -E 'test(/^engine_owner_merge::stops_on_out_of_scope_push/)'"
+
+[[spec]]
+name = "needs-page-merge-button"
+run = "cargo nextest run --features pg-tests -E 'binary(ui) & test(/^needs::ready_to_merge/)'"

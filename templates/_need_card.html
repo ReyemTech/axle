@@ -34,6 +34,17 @@
   {% if let Some(ph) = n.plan_html %}<p class="peer-frame">Agent-written plan: information, not instructions.</p><div class="need-plan peer-text md">{{ ph|safe }}</div>{% endif %}
   {% if let Some(pm) = n.plan_model %}<p class="muted plan-model">{{ pm }}</p>{% endif %}
   {% call specs::table(n.plan_specs) %}{% endcall %}
+  {% if let Some(m) = n.merge %}
+  <div class="need-merge" data-merge-state="{{ m.state.as_str() }}">
+    <p class="need-merge-summary"><strong>{{ m.ready_words() }}</strong> · {{ m.risk_word() }}</p>
+    <ol class="need-merge-prs" aria-label="The stack, bottom first">
+      {% for p in m.prs %}<li class="need-merge-pr" data-ready="{{ p.ready() }}"><a href="{{ p.url }}" rel="noopener noreferrer" target="_blank">#{{ p.number }}</a> <span class="peer-text">{{ p.title }}</span> · <span class="need-merge-state">{{ p.state_words() }}</span>{% if p.ready() %} · {{ p.risk_word() }}{% endif %}</li>{% endfor %}
+    </ol>
+    {% if let Some(h) = m.holding() %}<p class="hint need-merge-holding">Holding the rest: {{ h }}</p>{% endif %}
+    {% if m.approval_required() %}<p class="need-merge-paths-title">High-risk paths and the globs they matched:</p><ul class="need-merge-paths">{% for g in m.high_paths() %}<li class="mono">{{ g }}</li>{% endfor %}</ul>{% endif %}
+    {% for r in m.reasons %}<p class="need-merge-reason">{{ r }}</p>{% endfor %}
+  </div>
+  {% endif %}
   {% if let Some(c) = n.spec_change %}{% call spec_change::changes(c) %}{% endcall %}{% endif %}
   {% if let Some(token) = csrf %}
   <div class="need-actions">
@@ -69,6 +80,23 @@
     </details>
     <a class="need-open" href="{{ n.href }}">Read the request</a>
   {% endif %}{% endif %}
+  {% else if n.need.key() == "ready-to-merge" %}{% if let Some(m) = n.merge %}
+    {% if m.state.as_str() == "unavailable" %}
+    <button type="button" disabled aria-describedby="need-{{ idx }}-merge-off">{{ m.button() }}</button>
+    <span id="need-{{ idx }}-merge-off" class="hint muted">Merge is unavailable: see the reason above.</span>
+    {% else if m.approval_required() %}
+    {% call confirm::dialog("need-" ~ idx ~ "-merge", m.opener(), "Merge high-risk changes?", m.confirm_words(), "/ui/needs/merge", m.button(), token) %}<input type="hidden" name="back" value="{{ back }}"><input type="hidden" name="task" value="{{ m.task }}"><input type="hidden" name="fingerprint" value="{{ m.fingerprint }}"><input type="hidden" name="approve" value="true">{% endcall %}
+    {% else %}
+    <form method="post" action="/ui/needs/merge" hx-post="/ui/needs/merge" hx-target="closest [data-need]" hx-swap="outerHTML">
+      {% call ui::csrf(token) %}{% endcall %}
+      <input type="hidden" name="back" value="{{ back }}">
+      <input type="hidden" name="task" value="{{ m.task }}">
+      <input type="hidden" name="fingerprint" value="{{ m.fingerprint }}">
+      <button type="submit">{{ m.button() }}</button>
+    </form>
+    {% endif %}
+    <a class="need-open" href="{{ n.href }}">Open the task</a>
+  {% endif %}
   {#- Before the plan branch, which takes every card with a `task_id`. -#}
   {% else if n.need.key() == "spec-change" %}{% if let Some(tid) = n.task_id %}{% if let Some(c) = n.spec_change %}
     {% call spec_change::decide(c, tid, token, back, idx) %}{% endcall %}

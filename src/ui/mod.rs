@@ -42,6 +42,7 @@ pub mod nav;
 pub mod needs;
 pub mod offers;
 pub mod options;
+pub mod owner_merge;
 pub mod plan_auto;
 mod process_metrics;
 pub mod projects;
@@ -1016,6 +1017,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/tasks/{id}/merge", post(actions::merge_pr))
         .route("/ui/tasks/{id}/auto-merge", post(auto_merge::pause))
         .route("/ui/tasks/{id}/approval", post(auto_merge::approve))
+        .route("/ui/tasks/{id}/merge/cancel", post(owner_merge::cancel))
         .route("/ui/delivery/banner", get(delivery::banner))
         .route("/ui/tasks/{id}/ack", post(actions::ack_task))
         .route("/ui/done/ack", post(actions::ack_done))
@@ -1078,6 +1080,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/needs", get(needs::needs_page))
         .route("/ui/needs/hide", post(actions::needs_hide))
         .route("/ui/needs/unhide", post(actions::needs_unhide))
+        .route("/ui/needs/merge", post(owner_merge::merge))
         .route("/ui/github-app/check", post(github_app::check_again))
         .route("/ui/inbox", get(activity::inbox_redirect))
         .route("/ui/inbox/{id}/archive", post(actions::archive))

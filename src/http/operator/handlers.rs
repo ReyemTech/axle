@@ -247,6 +247,7 @@ pub(super) async fn needs(State(state): State<AppState>) -> ApiResult<Needs> {
                     question_revision: question.as_ref().map(|q| q.revision),
                     stale_at: question.and_then(|q| q.stale_at),
                     stale,
+                    merge: c.merge.as_ref().map(MergeStatusView::from),
                 }
             })
             .collect(),
@@ -1317,4 +1318,254 @@ pub(super) async fn set_hidden(
         e => ApiError::internal(e),
     })?;
     Ok(Json(ProjectView::from(&project(&state, &id).await?)))
+}
+
+// ---------------------------------------------------------------- merge from the app
+
+fn merge_err(e: crate::service::delivery::owner_merge::OwnerMergeError) -> ApiError {
+    use crate::service::delivery::owner_merge::OwnerMergeError as E;
+    match e {
+        E::Unavailable(_) => conflict("merge_unavailable"),
+        E::InProgress => conflict("merge_in_progress"),
+        E::CardChanged => conflict("card_changed"),
+        E::NotReady(_) | E::NoStack => conflict("not_ready"),
+        E::ApprovalRequired => conflict("approval_required"),
+        E::Delivery(crate::service::delivery::DeliveryError::NotNow(_)) => conflict("not_ready"),
+        E::Delivery(e) => ApiError::internal(e),
+    }
+}
+
+/// The part of a merge request a retry must send again.
+fn merge_request_json(b: &MergeRequest) -> serde_json::Value {
+    serde_json::json!({ "fingerprint": b.fingerprint, "approve_high_risk": b.approve_high_risk })
+}
+
+pub(super) async fn merge_status(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+) -> ApiResult<MergeStatusView> {
+    let id: TaskId = parse(&raw_id, "task")?;
+    let status = state
+        .delivery
+        .merge_status(state.merger.as_deref(), id)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| not_found("task"))?;
+    Ok(Json(MergeStatusView::from(&status)))
+}
+
+/// `POST /v1/operator/tasks/{id}/merge`, idempotent on `request_id` through the operator
+/// request ledger (the dispatch's): the first call writes the run's marks, a retry answers
+/// the same acknowledgment.
+pub(super) async fn merge(
+    State(state): State<AppState>,
+    Extension(op): Extension<Operator>,
+    Path(raw_id): Path<String>,
+    b: Result<Json<MergeRequest>, JsonRejection>,
+) -> ApiResult<MergeAccepted> {
+    let id: TaskId = parse(&raw_id, "task")?;
+    let b = body(b)?;
+    let request_id = b
+        .request_id
+        .parse::<uuid::Uuid>()
+        .map_err(|_| invalid("request_id must be a UUID"))?;
+    let asked = merge_request_json(&b);
+    let accepted = |prs: Vec<i64>| {
+        Json(MergeAccepted {
+            request_id: request_id.to_string(),
+            task_id: id.to_string(),
+            prs,
+        })
+    };
+    // Whether this request holds the id's reservation: taken over from an abandoned one.
+    let mut held = false;
+    if let Some(p) = state
+        .store
+        .operator_task_dispatch(op.token, request_id)
+        .await
+        .map_err(ApiError::internal)?
+    {
+        match recorded_merge(&state, &op, &p, id, &asked).await? {
+            Some(prs) => return Ok(accepted(prs)),
+            None => held = true,
+        }
+    }
+    if state
+        .store
+        .get_task(id)
+        .await
+        .map_err(ApiError::internal)?
+        .is_none()
+    {
+        return Err(not_found("task"));
+    }
+    // The id is reserved before any mark is written: of two requests with one id, the
+    // ledger's unique insert lets exactly one go on.
+    let reserved = crate::store::OperatorTaskDispatch {
+        token: op.token,
+        request_id,
+        task: id,
+        payload: serde_json::json!({ "merge": asked }).to_string(),
+        completed: false,
+        created_at: state.clock.now(),
+    };
+    if !held
+        && !state
+            .store
+            .insert_operator_task_dispatch(&reserved)
+            .await
+            .map_err(ApiError::internal)?
+    {
+        let p = state
+            .store
+            .operator_task_dispatch(op.token, request_id)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(|| ApiError::internal("merge idempotency row disappeared"))?;
+        if let Some(prs) = recorded_merge(&state, &op, &p, id, &asked).await? {
+            return Ok(accepted(prs));
+        }
+        // Taken over from an abandoned holder: this request goes on with it.
+    }
+    let status = match state
+        .delivery
+        .start_owner_merge(
+            state.merger.as_deref(),
+            id,
+            &b.fingerprint,
+            b.approve_high_risk,
+            &request_id.to_string(),
+            Some(op.token),
+        )
+        .await
+    {
+        Ok(status) => status,
+        Err(e) => {
+            // Refused: nothing was written, so the id may be used again.
+            state
+                .store
+                .settle_operator_task_dispatch(op.token, request_id, None)
+                .await
+                .map_err(ApiError::internal)?;
+            return Err(merge_err(e));
+        }
+    };
+    let prs = status.run_numbers();
+    settle_merge(&state, &op, request_id, &asked, &prs).await?;
+    if state.engine_handle.is_some()
+        && let Some(repo) = status
+            .prs
+            .first()
+            .and_then(|p| crate::delivery::links::RepoRef::parse(&p.repo))
+    {
+        let host = crate::delivery::engine::github::github_host(&state.config.github.api_url);
+        let _ = state
+            .bus
+            .nudge_engine(&host, &repo, crate::store::WorkOrigin::Manual)
+            .await;
+    }
+    Ok(accepted(prs))
+}
+
+/// Completes the reserved merge request with the PRs it accepted: what a retry answers.
+async fn settle_merge(
+    state: &AppState,
+    op: &Operator,
+    request_id: uuid::Uuid,
+    asked: &serde_json::Value,
+    prs: &[i64],
+) -> Result<(), ApiError> {
+    let payload = serde_json::json!({ "merge": asked, "prs": prs }).to_string();
+    state
+        .store
+        .settle_operator_task_dispatch(op.token, request_id, Some(&payload))
+        .await
+        .map_err(ApiError::internal)
+}
+
+/// How long a reservation may stand with no mark written before a retry takes it over: a
+/// request runs in seconds, so one older than this was abandoned (the server stopped).
+const MERGE_RESERVATION_TTL: time::Duration = time::Duration::minutes(2);
+
+/// What a request meeting the ledger row `p` of its id answers. Another task or body:
+/// `request_id_reused`. Completed: the PRs it accepted. Still reserved: `merge_in_progress`,
+/// unless its marks are in (the stack's bottom PR, written last, carries its id), when the
+/// row is completed now. None of these writes a mark. `Ok(None)`: this request took over an
+/// abandoned reservation (older than `MERGE_RESERVATION_TTL`, no mark) and goes on with it.
+async fn recorded_merge(
+    state: &AppState,
+    op: &Operator,
+    p: &crate::store::OperatorTaskDispatch,
+    id: TaskId,
+    asked: &serde_json::Value,
+) -> Result<Option<Vec<i64>>, ApiError> {
+    let stored: serde_json::Value =
+        serde_json::from_str(&p.payload).unwrap_or(serde_json::Value::Null);
+    if p.task != id || stored.get("merge") != Some(asked) {
+        return Err(conflict("request_id_reused"));
+    }
+    if p.completed {
+        return Ok(Some(
+            stored["prs"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|n| n.as_i64()).collect())
+                .unwrap_or_default(),
+        ));
+    }
+    let intent = p.request_id.to_string();
+    let Some(current) = state
+        .delivery
+        .merge_status(state.merger.as_deref(), id)
+        .await
+        .map_err(ApiError::internal)?
+        .filter(|s| s.intent.as_deref() == Some(intent.as_str()))
+    else {
+        // Abandoned: taken over only while it is still the reservation read, so of two
+        // retries racing for it one goes on and the other waits.
+        let now = state.clock.now();
+        if p.created_at + MERGE_RESERVATION_TTL < now
+            && state
+                .store
+                .take_over_operator_task_dispatch(op.token, p.request_id, p.created_at, now)
+                .await
+                .map_err(ApiError::internal)?
+        {
+            return Ok(None);
+        }
+        return Err(conflict("merge_in_progress"));
+    };
+    let prs = current.run_numbers();
+    settle_merge(state, op, p.request_id, asked, &prs).await?;
+    Ok(Some(prs))
+}
+
+pub(super) async fn merge_approve(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+    b: Result<Json<MergeApprove>, JsonRejection>,
+) -> ApiResult<MergeApproved> {
+    let id: TaskId = parse(&raw_id, "task")?;
+    let b = body(b)?;
+    let prs = state
+        .delivery
+        .approve_owner_merge(state.merger.as_deref(), id, &b.fingerprint)
+        .await
+        .map_err(merge_err)?;
+    Ok(Json(MergeApproved { prs }))
+}
+
+pub(super) async fn merge_cancel(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+) -> ApiResult<Done> {
+    let id: TaskId = parse(&raw_id, "task")?;
+    state
+        .delivery
+        .cancel_owner_merge(state.merger.as_deref(), id)
+        .await
+        .map_err(|e| match e {
+            crate::service::delivery::owner_merge::OwnerMergeError::NoStack => not_found("task"),
+            e => merge_err(e),
+        })?;
+    Ok(Json(Done { ok: true }))
 }

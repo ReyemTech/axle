@@ -859,6 +859,31 @@ impl Store for PausingStore {
             .await
     }
 
+    async fn settle_operator_task_dispatch(
+        &self,
+        token: TokenId,
+        request_id: uuid::Uuid,
+        payload: Option<&str>,
+    ) -> StoreResult<()> {
+        self.before("settle_operator_task_dispatch").await;
+        self.inner
+            .settle_operator_task_dispatch(token, request_id, payload)
+            .await
+    }
+
+    async fn take_over_operator_task_dispatch(
+        &self,
+        token: TokenId,
+        request_id: uuid::Uuid,
+        seen_at: time::OffsetDateTime,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.before("take_over_operator_task_dispatch").await;
+        self.inner
+            .take_over_operator_task_dispatch(token, request_id, seen_at, now)
+            .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn insert_task(
         &self,

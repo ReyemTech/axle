@@ -96,6 +96,10 @@ pub enum Need {
     ReviewCap,
     /// A linked PR has been removed from its merge queue at least twice on the current head.
     RepeatedDequeue,
+    /// A stack's bottom PRs are ready and auto-merge won't take them (off, shadow, paused,
+    /// high risk, a release PR): one card per stack, with Merge
+    /// (`service::delivery::owner_merge`).
+    ReadyToMerge,
     /// A review round is due on an open PR and Axle has no write token to request it.
     ReviewRound,
     /// Autonomy nudged the holder `work.autonomy_max_nudges` times without progress. The
@@ -178,6 +182,7 @@ impl Need {
             | Need::WaitingOnAgents
             | Need::ReviewCap
             | Need::RepeatedDequeue
+            | Need::ReadyToMerge
             | Need::ReviewRound
             | Need::NodeNeedsLogin
             | Need::ConfigChange
@@ -215,6 +220,7 @@ impl Need {
             Need::PrOverlap => "pr-overlap",
             Need::ReviewCap => "review-cap",
             Need::RepeatedDequeue => "repeated-dequeue",
+            Need::ReadyToMerge => "ready-to-merge",
             Need::ReviewRound => "review-round",
             Need::NoProgress => "no-progress",
             Need::KeepsReleasing => "keeps-releasing",
@@ -256,6 +262,7 @@ impl Need {
             Need::PrOverlap => "PR overlap",
             Need::ReviewCap => "Review cap reached",
             Need::RepeatedDequeue => "Repeated queue removals",
+            Need::ReadyToMerge => "Ready to merge",
             Need::ReviewRound => "Review round needed",
             Need::NoProgress => "No progress",
             Need::KeepsReleasing => "Keeps being released",
@@ -299,6 +306,7 @@ impl Need {
             Need::PrOverlap => ("PR overlap", "PR overlaps"),
             Need::ReviewCap => ("review cap reached", "review caps reached"),
             Need::RepeatedDequeue => ("repeated queue removal", "repeated queue removals"),
+            Need::ReadyToMerge => ("ready to merge", "ready to merge"),
             Need::ReviewRound => ("review round needed", "review rounds needed"),
             Need::NoProgress => ("no progress", "no progress"),
             Need::KeepsReleasing => ("keeps being released", "keep being released"),
@@ -651,6 +659,8 @@ pub struct NeedCard {
     pub about: Option<TaskId>,
     /// A structured question attached to a human-waiting task.
     pub question: Option<HumanQuestion>,
+    /// For ready-to-merge cards: the stack, its ready run and Merge's state.
+    pub merge: Option<crate::service::delivery::owner_merge::MergeStatus>,
     /// For spec change cards: the pending change, spec by spec.
     pub spec_change: Option<SpecChangeView>,
 }
@@ -989,6 +999,7 @@ enum Source {
     Overlap,
     ReviewCap,
     RepeatedDequeue,
+    ReadyToMerge,
     Fixers,
     BusySilence,
     Stalled,
@@ -1002,7 +1013,7 @@ enum Source {
     Replies,
 }
 
-const EVERY_SOURCE: [Source; 24] = [
+const EVERY_SOURCE: [Source; 25] = [
     Source::Requests,
     Source::Plans,
     Source::SpecChanges,
@@ -1016,6 +1027,7 @@ const EVERY_SOURCE: [Source; 24] = [
     Source::Overlap,
     Source::ReviewCap,
     Source::RepeatedDequeue,
+    Source::ReadyToMerge,
     Source::Fixers,
     Source::BusySilence,
     Source::Stalled,
@@ -1065,6 +1077,14 @@ pub(super) async fn card_by_key(state: &AppState, key: &str) -> StoreResult<Opti
         )
         .into_iter()
         .find(|c| c.key == key));
+    }
+    // A stack spans tasks the key does not name: built with every task, then found.
+    if kind == Need::ReadyToMerge.key() {
+        let mut labels = Labels::load(&*state.store).await?;
+        return Ok(ready_to_merge_needs(state, &mut labels, state.clock.now())
+            .await?
+            .into_iter()
+            .find(|c| c.key == key));
     }
     let ids = |s: &str| -> Vec<TaskId> { s.split(':').filter_map(|p| p.parse().ok()).collect() };
     let (from, tasks): (&[Source], Vec<TaskId>) = match kind {
@@ -1147,6 +1167,7 @@ async fn reply_card(state: &AppState, id: &str) -> StoreResult<Option<NeedCard>>
         return Ok(None);
     }
     Ok(Some(NeedCard {
+        merge: None,
         spec_change: None,
         question: None,
         need: Need::Reply,
@@ -1243,6 +1264,7 @@ fn source_install_needs(
             )
         };
         cards.push(NeedCard {
+            merge: None,
             spec_change: None,
             question: None,
             need,
@@ -1326,6 +1348,7 @@ async fn cards_from(
                 agent.as_deref().unwrap_or("an agent")
             );
             cards.push(NeedCard {
+                merge: None,
                 spec_change: None,
                 question: None,
                 need: Need::WorkRequest,
@@ -1420,6 +1443,7 @@ async fn cards_from(
             let plan_fp =
                 fingerprint(&[&plan.as_ref().map(|p| p.id.to_string()).unwrap_or_default()]);
             cards.push(NeedCard {
+                merge: None,
                 spec_change: None,
                 question: None,
                 need: Need::ApprovePlan,
@@ -1506,6 +1530,7 @@ async fn cards_from(
                 None => None,
             };
             cards.push(NeedCard {
+                merge: None,
                 spec_change: None,
                 question: None,
                 need: Need::Review,
@@ -1587,6 +1612,9 @@ async fn cards_from(
     }
     if want(Source::RepeatedDequeue) {
         cards.extend(repeated_dequeue_needs(state, labels, now).await?);
+    }
+    if want(Source::ReadyToMerge) {
+        cards.extend(ready_to_merge_needs(state, labels, now).await?);
     }
     if want(Source::StaleHolders) {
         for c in stale_holder_needs(state, labels, &all, now).await? {
@@ -1670,6 +1698,7 @@ async fn cards_from(
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| clip(&m.body).chars().take(80).collect());
             cards.push(NeedCard {
+                merge: None,
                 spec_change: None,
                 question: None,
                 need: Need::Reply,
@@ -2016,6 +2045,7 @@ async fn repeated_dequeue_needs(
             &latest,
         ]);
         cards.push(NeedCard {
+            merge: None,
             spec_change: None,
             question: None,
             need: Need::RepeatedDequeue,
@@ -2063,6 +2093,99 @@ async fn repeated_dequeue_needs(
         });
     }
     cards.sort_by_key(|card| card.since.clone());
+    Ok(cards)
+}
+
+/// "Ready to merge": one card per stack whose bottom PRs are ready and that auto-merge won't
+/// take (`owner_merge::MergeStatus::card`), keyed on the bottom PR's task. Its fingerprint
+/// covers the ready run's PRs and heads, the risk and the ready count, so a push or a PR that
+/// becomes ready brings back a snoozed card.
+async fn ready_to_merge_needs(
+    state: &AppState,
+    labels: &mut Labels<'_>,
+    now: OffsetDateTime,
+) -> StoreResult<Vec<NeedCard>> {
+    // The in-flight tasks and their PRs come from the reads the other PR cards share.
+    if labels.tasks_in(TaskStatus::Delivering).await?.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut tasks = Vec::new();
+    for status in crate::service::delivery::owner_merge::IN_FLIGHT {
+        tasks.extend(labels.tasks_in(status).await?);
+    }
+    let ids: Vec<TaskId> = tasks.iter().map(|t| t.id).collect();
+    let prs = labels.task_prs(&ids).await?;
+    let stacks = match state
+        .delivery
+        .stacks_of(state.merger.as_deref(), &tasks, prs)
+        .await
+    {
+        Ok(s) => s,
+        Err(crate::service::delivery::DeliveryError::Store(e)) => return Err(e),
+        Err(e) => {
+            eprintln!("axl: ready-to-merge cards skipped: {e}");
+            return Ok(Vec::new());
+        }
+    };
+    let mut cards = Vec::new();
+    for s in stacks.into_iter().filter(|s| s.card()) {
+        let Some(task) = tasks.iter().find(|t| t.id == s.task) else {
+            continue;
+        };
+        let chain = s
+            .prs
+            .iter()
+            .map(|p| format!("#{}", p.number))
+            .collect::<Vec<_>>()
+            .join(" → ");
+        let preview = format!("{} · {} · {chain}", s.ready_words(), s.risk_word());
+        let pr_url = s.prs.first().map(|p| p.url.clone());
+        let fingerprint = s.fingerprint.clone();
+        cards.push(NeedCard {
+            spec_change: None,
+            merge: Some(s),
+            question: None,
+            need: Need::ReadyToMerge,
+            class: Need::ReadyToMerge.class(),
+            aspect: "plan-submitted",
+            title: peer_line(&task.title, TITLE_CUT),
+            href: format!("/ui/tasks/{}", task.id),
+            project: Some(labels.project(task.project_id)),
+            agent: None,
+            task_title: None,
+            preview: Some(preview),
+            plan_html: None,
+            plan_only: false,
+            plan_model: None,
+            plan_specs: Vec::new(),
+            waited: waited(now, task.updated_at),
+            since: task.updated_at.format(&Rfc3339).unwrap_or_default(),
+            task_id: None,
+            plan_id: None,
+            plan_auto: None,
+            message_id: None,
+            importance: "high",
+            options: Vec::new(),
+            reply: None,
+            reply_task: None,
+            request_head: None,
+            request_version: None,
+            pr_url,
+            autonomy_project: None,
+            stall: None,
+            handoff_id: None,
+            app_checklist: None,
+            config: None,
+            priority: Some(task.priority),
+            also_unblocks: Vec::new(),
+            stall_line: None,
+            lost_work: None,
+            subject: Some(task.id),
+            key: format!("ready-to-merge:{}", task.id),
+            fingerprint,
+            about: Some(task.id),
+        });
+    }
     Ok(cards)
 }
 
@@ -2137,6 +2260,7 @@ async fn fixer_needs(
             continue;
         }
         cards.push(NeedCard {
+            merge: None,
             spec_change: None,
             question: None,
             need: Need::PrFixer,
@@ -2336,6 +2460,7 @@ async fn delivery_needs(
             pr_fp(pr)
         };
         cards.push(NeedCard {
+            merge: None,
             spec_change: None,
             question: None,
             need,
@@ -2442,6 +2567,7 @@ async fn no_release_needs(
             peer_line(&oldest_title, TITLE_CUT)
         );
         cards.push(NeedCard {
+            merge: None,
             question: None,
             spec_change: None,
             need: Need::NoReleases,
@@ -2603,6 +2729,7 @@ async fn conflict_needs(
             peer_line(&base, 60)
         };
         cards.push(NeedCard {
+            merge: None,
             spec_change: None,
             question: None,
             need: Need::PrConflict,
@@ -2822,6 +2949,7 @@ async fn overlap_needs(
         ]);
         let url = mine_pr.map(|p| p.url);
         cards.push(NeedCard {
+            merge: None,
             spec_change: None,
             question: None,
             need: Need::PrOverlap,
@@ -2898,6 +3026,7 @@ async fn github_app_needs(state: &AppState, now: OffsetDateTime) -> Vec<NeedCard
     };
     let aud = audience(r, state.instance_admin, &bound);
     let card = |title: String, href: String, key: String, sig: String, list| NeedCard {
+        merge: None,
         spec_change: None,
         question: None,
         need: Need::GithubApp,
@@ -3000,6 +3129,7 @@ async fn config_needs(
                 at: OffsetDateTime,
                 id: uuid::Uuid,
                 config: ConfigCard| NeedCard {
+        merge: None,
         spec_change: None,
         question: None,
         need,
@@ -3150,6 +3280,7 @@ async fn sink_needs(
         let project = ProjectId::from(a.project_id);
         let id = format!("{}:{}:{}", a.project_id, a.registry_id, a.name);
         cards.push(NeedCard {
+            merge: None,
             spec_change: None,
             question: None,
             need: Need::SinkStopped,
@@ -3276,6 +3407,7 @@ async fn review_cap_needs(
     for (t, pr, cap, at) in capped {
         let number = pr.number.unwrap_or_default();
         cards.push(NeedCard {
+            merge: None,
             spec_change: None,
             question: None,
             need: Need::ReviewCap,
@@ -3330,6 +3462,7 @@ async fn review_cap_needs(
         let head = pr.head_sha.clone().unwrap_or_default();
         let short = &head[..head.len().min(7)];
         cards.push(NeedCard {
+            merge: None,
             spec_change: None,
             question: None,
             need: Need::ReviewRound,
@@ -3449,6 +3582,7 @@ async fn busy_silence_needs(
             None => None,
         };
         cards.push(NeedCard {
+            merge: None,
             spec_change: None,
             question: None,
             need: Need::BusySilence, class: Need::BusySilence.class(), aspect: "stale", title: task.title.clone(),
@@ -3523,6 +3657,7 @@ async fn stalled_needs(
             (None, None) => continue,
         };
         cards.push(NeedCard {
+            merge: None,
             spec_change: None,
             question: None,
             need: Need::Stalled,
@@ -3672,6 +3807,7 @@ async fn stale_holder_needs(
         };
         let since = h.quiet_since.format(&Rfc3339).unwrap_or_default();
         cards.push(NeedCard {
+            merge: None,
             spec_change: None,
             question: None,
             need: Need::StaleHolder,
@@ -3790,6 +3926,7 @@ async fn handoff_needs(
             .and_then(|r| Some((r.driver?, r.pane_id.as_deref()?)));
         let since_at = h.reset_at.unwrap_or(h.updated_at);
         cards.push(NeedCard {
+            merge: None,
             spec_change: None,
             question: None,
             need: Need::HandoffReady,
@@ -3853,6 +3990,7 @@ async fn handoff_needs(
         let (harness, host) = labels.agent_parts(h.agent_id).await?;
         let since_at = h.consumed_at.unwrap_or(h.updated_at);
         cards.push(NeedCard {
+            merge: None,
             spec_change: None,
             question: None,
             need: Need::HandoffLoaded,
@@ -3957,6 +4095,7 @@ async fn blocked_on_you(
             Need::BlockedOnYou
         };
         cards.push(NeedCard {
+            merge: None,
             spec_change: None,
             question: block.ask.as_ref().map(|ask| {
                 let stale_at = block.question_since.and_then(|since| {
@@ -4040,6 +4179,7 @@ async fn waiting_needs(
     let mut cards = Vec::new();
     for w in &snap.waiting {
         cards.push(NeedCard {
+            merge: None,
             spec_change: None,
             question: None,
             need: Need::WaitingOnAgents,
@@ -4109,6 +4249,7 @@ fn fleet_card(
     about: Option<TaskId>,
 ) -> NeedCard {
     NeedCard {
+        merge: None,
         spec_change: None,
         question: None,
         need,
@@ -4385,6 +4526,7 @@ async fn planning_stops(
         });
         let at = n.next_at.unwrap_or(n.updated_at);
         cards.push(NeedCard {
+            merge: None,
             spec_change: None,
             question,
             need: Need::NoProgress,
@@ -4478,6 +4620,7 @@ async fn keeps_releasing(
             .and_then(|n| n.as_str())
             .map_or_else(|| "none".to_string(), clip);
         cards.push(NeedCard {
+            merge: None,
             spec_change: None,
             question: None,
             need: Need::KeepsReleasing,
@@ -4804,6 +4947,7 @@ async fn spec_changes(
         let at = view.at;
         let fp = fingerprint(&[&view.proposal]);
         cards.push(NeedCard {
+            merge: None,
             spec_change: Some(view),
             question: None,
             need: Need::ApproveSpecChange,

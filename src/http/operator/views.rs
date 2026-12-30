@@ -611,6 +611,9 @@ pub struct NeedView {
     /// Visual stale deadline; no age-driven task change occurs.
     pub stale_at: Option<String>,
     pub stale: bool,
+    /// For `ready-to-merge` cards: the stack and what Merge takes. POST
+    /// `tasks/{merge.task_id}/merge` with `merge.fingerprint`.
+    pub merge: Option<MergeStatusView>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -733,4 +736,140 @@ pub struct PublicEvent {
     pub project: String,
     /// Ids and states only, by `type`.
     pub data: Value,
+}
+
+// ---------------------------------------------------------------- merge from the app
+
+/// `POST /v1/operator/tasks/{id}/merge`: merge the ready run of the stack holding the task's
+/// PR, as the card (or `GET …/merge`) showed it.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct MergeRequest {
+    /// UUID generated once by the client and kept across retries: a retry answers the same
+    /// `MergeAccepted`, and the id named again for another task or fingerprint is a 409
+    /// `request_id_reused`.
+    pub request_id: String,
+    /// The `fingerprint` you read: a changed stack is a 409 `card_changed`, nothing sent.
+    pub fingerprint: String,
+    /// Required (true) when `approval_required`: the press also approves the high-risk
+    /// changes; else a 409 `approval_required`.
+    #[serde(default)]
+    pub approve_high_risk: bool,
+}
+
+/// `POST /v1/operator/tasks/{id}/merge/approve`: approve the ready run's high-risk PRs, for
+/// auto-merge (on) to take them.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct MergeApprove {
+    pub fingerprint: String,
+}
+
+/// A merge request Axle took: the delivery engine merges these PRs, bottom first.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct MergeAccepted {
+    pub request_id: String,
+    pub task_id: String,
+    /// The run, bottom first: the PRs that were ready when you pressed.
+    pub prs: Vec<i64>,
+}
+
+/// The high-risk PRs approved.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MergeApproved {
+    pub prs: Vec<i64>,
+}
+
+/// One open PR of the stack.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MergePrView {
+    pub number: i64,
+    pub repo: String,
+    pub url: String,
+    pub title: String,
+    pub task_id: String,
+    pub head_sha: String,
+    pub ready: bool,
+    /// `ready`, or why not (`CI is failing`).
+    pub state: String,
+    /// `low` or `high` (high without a standing approval).
+    pub risk: String,
+    /// The high-risk paths and the globs they matched.
+    pub high_paths: Vec<String>,
+    /// Merge takes it now (it is in the ready run).
+    pub in_run: bool,
+}
+
+/// How far a run got: `merged` of `total` PRs no longer open.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MergeProgressView {
+    pub merged: usize,
+    pub total: usize,
+}
+
+/// `GET /v1/operator/tasks/{id}/merge`, and a ready-to-merge card's `merge`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MergeStatusView {
+    /// `ready`, `not_ready`, `merging`, `stopped`, `merged` or `unavailable`.
+    pub state: String,
+    /// The stack's bottom task.
+    pub task_id: String,
+    /// Send it with Merge: it applies only while the stack is unchanged.
+    pub fingerprint: String,
+    /// How many PRs from the bottom up are ready, of `total` open.
+    pub ready: usize,
+    pub total: usize,
+    /// `high` when a PR of the ready run is high risk, else `low`.
+    pub risk: String,
+    /// Merge needs `approve_high_risk`.
+    pub approval_required: bool,
+    /// The button's words: `Merge PR`, `Merge stack (3 PRs)`, `Merge 2 PRs`.
+    pub button: String,
+    /// What holds the PR above the ready run: `PR #14: CI is failing`.
+    pub holding: Option<String>,
+    /// Why it cannot merge now, or why a run stopped.
+    pub reasons: Vec<String>,
+    pub progress: Option<MergeProgressView>,
+    /// The run's `request_id` while one is under way or stopped.
+    pub request_id: Option<String>,
+    /// The stack's open PRs, bottom first.
+    pub prs: Vec<MergePrView>,
+}
+
+impl From<&crate::service::delivery::owner_merge::MergeStatus> for MergeStatusView {
+    fn from(s: &crate::service::delivery::owner_merge::MergeStatus) -> Self {
+        Self {
+            state: s.state.as_str().into(),
+            task_id: s.task.to_string(),
+            fingerprint: s.fingerprint.clone(),
+            ready: s.ready,
+            total: s.prs.len(),
+            risk: if s.approval_required() { "high" } else { "low" }.into(),
+            approval_required: s.approval_required(),
+            button: s.button(),
+            holding: s.holding(),
+            reasons: s.reasons.clone(),
+            progress: s.progress.map(|p| MergeProgressView {
+                merged: p.merged,
+                total: p.total,
+            }),
+            request_id: s.intent.clone(),
+            prs: s
+                .prs
+                .iter()
+                .enumerate()
+                .map(|(i, p)| MergePrView {
+                    number: p.number,
+                    repo: p.repo.clone(),
+                    url: p.url.clone(),
+                    title: p.title.clone(),
+                    task_id: p.task_id.to_string(),
+                    head_sha: p.head.clone(),
+                    ready: p.ready(),
+                    state: p.state_words().into(),
+                    risk: if p.high { "high" } else { "low" }.into(),
+                    high_paths: p.high_paths.clone(),
+                    in_run: i < s.ready,
+                })
+                .collect(),
+        }
+    }
 }

@@ -1285,6 +1285,25 @@ impl Store for PostgresStore {
         PostgresStore::complete_operator_task_dispatch(self, token, request_id).await
     }
 
+    async fn settle_operator_task_dispatch(
+        &self,
+        token: TokenId,
+        request_id: uuid::Uuid,
+        payload: Option<&str>,
+    ) -> StoreResult<()> {
+        PostgresStore::settle_operator_task_dispatch(self, token, request_id, payload).await
+    }
+
+    async fn take_over_operator_task_dispatch(
+        &self,
+        token: TokenId,
+        request_id: uuid::Uuid,
+        seen_at: time::OffsetDateTime,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<bool> {
+        PostgresStore::take_over_operator_task_dispatch(self, token, request_id, seen_at, now).await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn insert_task(
         &self,

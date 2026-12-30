@@ -124,6 +124,7 @@ impl ServicePerformer {
             stack,
             task,
             requested_at,
+            owner,
         } = &action.kind
         {
             let Some(client) = &self.write else {
@@ -155,6 +156,8 @@ impl ServicePerformer {
                 // says when): an earlier request's at the same heads is not this one's.
                 since: requested_at.or(t.resumed_from),
                 origin: origin.or(Some(t.task.id)),
+                owner: *owner,
+                owner_intent: None,
             };
             return Some(
                 match self
@@ -184,17 +187,22 @@ impl ServicePerformer {
                 },
             );
         }
-        let (up_to, heads, evidence, stack) = match &action.kind {
-            ActionKind::MergePr { head, evidence } => {
+        let (up_to, heads, evidence, stack, owner) = match &action.kind {
+            ActionKind::MergePr {
+                head,
+                evidence,
+                owner,
+            } => {
                 let number = t.pr.number.unwrap_or(t.key.number);
                 single = [(number, head.clone())];
-                (number, &single[..], evidence, false)
+                (number, &single[..], evidence, false, *owner)
             }
             ActionKind::MergeStack {
                 up_to,
                 heads,
                 evidence,
-            } => (*up_to, &heads[..], evidence, true),
+                owner,
+            } => (*up_to, &heads[..], evidence, true, *owner),
             _ => return None,
         };
         let row_at_head =
@@ -217,6 +225,12 @@ impl ServicePerformer {
             stack,
             since: t.resumed_from,
             origin: Some(t.task.id),
+            owner,
+            // The decision's key ends with the request it was decided for.
+            owner_intent: action
+                .idempotency_key
+                .rsplit_once(":owner:")
+                .map(|(_, intent)| intent),
         };
         Some(
             match self
