@@ -168,7 +168,9 @@ For a child that supplies evidence, put its short ID first and the parent's shor
 same branch name, for example `feat/axl-1234abcd-axl-5678ef90-login`. Pin the child's
 workspace to that branch, commit the spec file, run `axl check --all` from a clean worktree
 and push the checked commit before closing the child. The completion event records which
-child and commit covered each spec. A parent with a recorded push uses its own head.
+child and commit covered each spec. A parent with a recorded push uses its own head. A child
+without approved specs of its own shows the parent's on its PR checklist, as its check at
+the head reported them: "Specs (axl-<parent>): N of M".
 
 The result is the agent's own report. The CI job below runs the same commands where nobody
 can skip them; until a repository has it, treat a status as the agent's claim.

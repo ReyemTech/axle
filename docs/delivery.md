@@ -2218,7 +2218,9 @@ the body of every open PR linked to a task, from facts at the PR's current head:
 
 - **Specs:** "Specs: N of M pass at `<sha7>`", from the task's latest `axl check` at the head
   (only when the task has approved specs). An `expect = "fail"` spec that fails counts as
-  passing, as it does for `task_complete`.
+  passing, as it does for `task_complete`. A step task with no approved specs of its own
+  shows its direct parent's instead, as "Specs (axl-<parent>): N of M pass at `<sha7>`",
+  counting only the step check's reports that name the parent's spec file.
 - **Guardrails:** whether that `axl check` passed.
 - **Local review:** the reviewer and outcome, from a local review receipt at the head, else
   from the review the check recorded; unticked when none is recorded.

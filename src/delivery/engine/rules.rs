@@ -1943,12 +1943,26 @@ impl RulePass {
             } else {
                 Vec::new()
             };
+            // A step task without its own specs shows its direct parent's.
+            let parent_events = match f.task.parent_id {
+                Some(parent)
+                    if enabled
+                        && crate::service::specs::approved(&events)
+                            .map(crate::service::specs::of)
+                            .unwrap_or_default()
+                            .is_empty() =>
+                {
+                    Some((parent, self.store.task_events(parent).await?))
+                }
+                _ => None,
+            };
             delivery.checklist = super::decide::pr_checklist::facts(
                 enabled,
                 &events,
                 f.task.id,
                 &snap.change.head_sha,
                 &receipts,
+                parent_events.as_ref().map(|(id, e)| (*id, e.as_slice())),
             );
             // Validated when saved, so a value that does not read is only an older shape.
             delivery.checklist.items =

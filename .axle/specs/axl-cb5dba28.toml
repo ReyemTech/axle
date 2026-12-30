@@ -1,0 +1,15 @@
+# .axle/specs/axl-cb5dba28.toml: step PRs show the parent's specs
+
+# given: a step task with no approved specs of its own, whose parent has approved specs a, b, c
+# when: the step's checked event at the head reports a and b passing under the parent's short id as file
+# then: the checklist reads "Specs (axl-<parent>): 2 of 3 pass at <sha>", unticked
+[[spec]]
+name = "step-pr-shows-parent-specs"
+run = "cargo nextest run --features pg-tests -E 'test(/^engine_pr_checklist::a_step_pr_shows_its_parents_specs/)'"
+
+# given: the same step and parent, and the step's checked event reports the specs without a file
+# when: the checklist is rendered at the head
+# then: it reads "Specs (axl-<parent>): 0 of 3", unticked; a task with its own specs still renders "Specs: N of M"
+[[spec]]
+name = "step-pr-unreported-parent-specs-unticked"
+run = "cargo nextest run --features pg-tests -E 'test(/^engine_pr_checklist::a_step_pr_without_a_parent_file_report_is_unticked/)'"
