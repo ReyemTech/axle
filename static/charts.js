@@ -62,8 +62,17 @@
       el.after(readout);
     }
     readout.textContent = "";
-    // Category labels wrapped onto lines that fit a slot (uPlot draws "\n" as a new line).
-    const slot = Math.max(Math.floor(width / labels.length / 7), 6);
+    // What the axes take from the width: the y axis (durations read "115d 17h", wider than
+    // a count or a rate) and the right padding (lines are named past their ends).
+    const yAxis = unit === "duration" ? 80 : 64;
+    const padRight = kind === "lines" ? 40 : 16;
+    // Category labels wrapped onto lines that fit a period's share of the plot, at about
+    // 7 px a character (uPlot draws "\n" as a new line). Where even wrapped labels are
+    // wider than that share, every step-th is drawn, counted back from the newest; a few
+    // categories (the stage bars) keep every label.
+    const per = (width - yAxis - padRight) / labels.length;
+    const MIN_SLOT = 3;
+    const slot = Math.max(Math.floor(per / 7), MIN_SLOT);
     const ticks = labels.map((l) =>
       l.split(" ").reduce((lines, w) => {
         const last = lines.length - 1;
@@ -72,6 +81,9 @@
         return lines;
       }, []).join("\n"),
     );
+    const widest = Math.max(...ticks.flatMap((t) => t.split("\n").map((l) => l.length))) * 7 + 6;
+    const step = labels.length <= 8 ? 1 : Math.max(1, Math.ceil(widest / per));
+    const shown = x.filter((i) => (x.length - 1 - i) % step === 0);
 
     // What uPlot draws: stacked bars are each series' running total, drawn top first so
     // the lower ones paint over them.
@@ -120,7 +132,7 @@
       width,
       height,
       legend: { show: false },
-      padding: spark ? [4, 4, 4, 4] : [8, kind === "lines" ? 40 : 16, 0, 0],
+      padding: spark ? [4, 4, 4, 4] : [8, padRight, 0, 0],
       select: { show: false },
       cursor: { y: false, drag: { x: false, y: false }, points: { show: spark } },
       scales: {
@@ -132,8 +144,8 @@
         : [
             {
               ...axis,
-              splits: () => x,
-              values: () => ticks,
+              splits: () => shown,
+              values: (_, s) => s.map((i) => ticks[i]),
               size: 20 + 15 * Math.max(...ticks.map((t) => t.split("\n").length)),
             },
             {
@@ -144,8 +156,7 @@
                 filter: (_, splits) => splits.map((v) => (Number.isInteger(v) ? v : null)),
               }),
               values: (_, ticks) => ticks.map((v) => (v == null ? null : words(unit, v))),
-              // Durations read "115d 17h", wider than a count or a rate.
-              size: unit === "duration" ? 80 : 64,
+              size: yAxis,
             },
           ],
       series: [{}, ...plotted],

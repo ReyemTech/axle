@@ -1374,3 +1374,26 @@ fn line_end_labels_keep_apart() {
         "fillText no longer takes the raw last-value position"
     );
 }
+
+/// Twelve weekly labels at 390 px overprinted: the wrap slot came from the element's
+/// width (not the plot's) with a 6-character floor, and every label was drawn. Labels now
+/// wrap to the plot width with a 3-character floor and, where even that collides, only
+/// every step-th is drawn, counted back from the newest.
+#[test]
+fn x_labels_wrap_and_thin_to_fit() {
+    let js = include_str!("../../static/charts.js");
+    assert!(js.contains("const MIN_SLOT = 3;"), "a 3-character floor");
+    assert!(
+        js.contains("const per = (width - yAxis - padRight) / labels.length;"),
+        "the slot comes from the plot width"
+    );
+    assert!(
+        js.contains("splits: () => shown"),
+        "the axis draws only the shown labels"
+    );
+    assert!(
+        !js.contains("splits: () => x"),
+        "every label is no longer drawn"
+    );
+    assert!(!js.contains("/ 7), 6)"), "the 6-character floor is gone");
+}
