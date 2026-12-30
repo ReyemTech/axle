@@ -274,6 +274,26 @@ fn managed(fx: &Fx, id: TaskId) -> PathBuf {
     fx.wt(&short)
 }
 
+/// `axl worktree add <short> --branch <branch> --path <path>`: another managed worktree of
+/// the task.
+fn managed_on(fx: &Fx, id: TaskId, branch: &str) -> PathBuf {
+    let path = fx.wt(branch);
+    let out = isolated(&mut Command::new(AXL), fx, &fx.repo())
+        .args([
+            "worktree",
+            "add",
+            &short_id(id),
+            "--branch",
+            branch,
+            "--path",
+        ])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    path
+}
+
 /// A plain `git worktree add -b <branch>`.
 fn legacy(fx: &Fx, branch: &str) -> PathBuf {
     let path = fx.root.join(branch);
@@ -713,4 +733,58 @@ async fn worktree_cleanup_keeps_a_branch_checked_out_in_another_worktree() {
     let l = line(&o, &other);
     assert!(l.starts_with("kept") && l.contains("unknown"), "{l}");
     assert!(other.exists());
+}
+
+/// A done task with stacked branches `<short>` and `<short>-2`, each in its own managed
+/// worktree with a merged PR of acme/app at its head; the workspace records the first.
+async fn stacked(fx: &Fx, head: &str) -> (TaskId, [(PathBuf, String); 2]) {
+    let id = task(fx, "stacked").await;
+    let b1 = short_id(id);
+    let b2 = format!("{b1}-2");
+    let wt1 = managed(fx, id);
+    let wt2 = managed_on(fx, id, &b2);
+    workspace(fx, id, &wt1, &b1).await;
+    pr(fx, id, 1, &b1, head, PrState::Merged).await;
+    pr(fx, id, 2, &b2, head, PrState::Merged).await;
+    done(fx, id).await;
+    (id, [(wt1, b1), (wt2, b2)])
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worktree_cleanup_removes_every_pr_worktree_of_a_task() {
+    let fx = setup(Arc::new(SystemClock)).await;
+    let head = git(&fx, &fx.repo(), &["rev-parse", "HEAD"]);
+    let (_, wts) = stacked(&fx, &head).await;
+
+    let out = cleanup(&fx, "run").await;
+    let o = text(&out);
+    assert!(out.status.success(), "{o}");
+    for (wt, b) in &wts {
+        let l = line(&o, wt);
+        assert!(l.starts_with("removed") && l.contains("is done"), "{l}");
+        assert!(!wt.exists());
+        assert!(
+            o.contains(&format!("branch {b}: deleted (was {head})")),
+            "{o}"
+        );
+        assert_eq!(git(&fx, &fx.repo(), &["branch", "--list", b]), "", "{o}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worktree_cleanup_keeps_a_second_worktree_without_a_pr() {
+    let fx = setup(Arc::new(SystemClock)).await;
+    let head = git(&fx, &fx.repo(), &["rev-parse", "HEAD"]);
+    let (id, _) = stacked(&fx, &head).await;
+    // A third worktree of the task, on a branch no PR names.
+    let b3 = format!("{}-3", short_id(id));
+    let wt3 = managed_on(&fx, id, &b3);
+
+    let out = cleanup(&fx, "run").await;
+    let o = text(&out);
+    assert!(out.status.success(), "{o}");
+    let l = line(&o, &wt3);
+    assert!(l.starts_with("kept") && l.contains("mismatch: task"), "{l}");
+    assert!(wt3.exists());
+    assert_eq!(git(&fx, &fx.repo(), &["rev-parse", &b3]), head);
 }
