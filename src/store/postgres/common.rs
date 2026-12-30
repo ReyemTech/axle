@@ -1572,7 +1572,10 @@ macro_rules! pending_messages {
 
 /// The task-mail watermark of `agent` (`agents.task_mail_seq`), to bind into
 /// `pending_messages!`; 0 (everything) for the human or an unknown agent.
-pub(super) async fn task_mail_seq(conn: &mut PgConnection, agent: Option<Uuid>) -> StoreResult<i64> {
+pub(super) async fn task_mail_seq(
+    conn: &mut PgConnection,
+    agent: Option<Uuid>,
+) -> StoreResult<i64> {
     Ok(
         sqlx::query_scalar("SELECT task_mail_seq FROM agents WHERE id = $1")
             .bind(agent)

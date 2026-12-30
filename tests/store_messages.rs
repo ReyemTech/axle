@@ -2410,58 +2410,57 @@ store_matrix!(
 
 // An agent that claims a live task gets the task's whole earlier thread as unread, even
 // when its watermark has moved past those posts.
-store_matrix!(
-    claimed_live_task_thread_is_due_in_full,
-    |store: Arc<dyn Store>| async move {
-        let env = Env::new(store);
-        let b = env.session(INFRA, "linux").await;
-        let c = env.session(INFRA, "mac").await;
-        let filler = env.session(WEB_APP, "laptop-01").await;
-        let task = env
-            .tasks
-            .create(
-                Caller::Agent(&b),
-                NewTask {
-                    project_id: project_of(&b),
-                    title: "live".into(),
-                    body: "b".into(),
-                    ..NewTask::default()
-                },
-            )
-            .await
-            .unwrap();
-        let mut posts = Vec::new();
-        for i in 0..3 {
-            posts.push(
-                env.send(&b, Address::Task(task.id), &format!("post {i}"))
-                    .await,
-            );
-        }
-        task_mail_past_slack(&env, &filler).await;
-        assert!(env.inbox_ids(&c).await.is_empty());
-
-        assert!(matches!(
-            env.tasks.claim(&c, task.id).await.unwrap(),
-            ClaimOutcome::Claimed(_)
-        ));
-        let own = env.send(&c, Address::Task(task.id), "own").await;
-        let got = env.inbox_ids(&c).await;
-        for p in &posts {
-            assert!(got.contains(p), "{p} missing from {got:?}");
-        }
-        assert!(!got.contains(&own));
-        let mut due: Vec<_> = env
-            .msgs
-            .thread(task.id)
-            .await
-            .unwrap()
-            .iter()
-            .filter(|m| !matches!(m.from, Actor::Agent(agent, _) if agent == c.agent.id))
-            .map(|m| m.id)
-            .collect();
-        let mut got = got;
-        got.sort_by_key(|id| id.to_string());
-        due.sort_by_key(|id| id.to_string());
-        assert_eq!(got, due);
+store_matrix!(claimed_live_task_thread_is_due_in_full, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let b = env.session(INFRA, "linux").await;
+    let c = env.session(INFRA, "mac").await;
+    let filler = env.session(WEB_APP, "laptop-01").await;
+    let task = env
+        .tasks
+        .create(
+            Caller::Agent(&b),
+            NewTask {
+                project_id: project_of(&b),
+                title: "live".into(),
+                body: "b".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mut posts = Vec::new();
+    for i in 0..3 {
+        posts.push(
+            env.send(&b, Address::Task(task.id), &format!("post {i}"))
+                .await,
+        );
     }
-);
+    task_mail_past_slack(&env, &filler).await;
+    assert!(env.inbox_ids(&c).await.is_empty());
+
+    assert!(matches!(
+        env.tasks.claim(&c, task.id).await.unwrap(),
+        ClaimOutcome::Claimed(_)
+    ));
+    let own = env.send(&c, Address::Task(task.id), "own").await;
+    let got = env.inbox_ids(&c).await;
+    for p in &posts {
+        assert!(got.contains(p), "{p} missing from {got:?}");
+    }
+    assert!(!got.contains(&own));
+    let mut due: Vec<_> = env
+        .msgs
+        .thread(task.id)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|m| !matches!(m.from, Actor::Agent(agent, _) if agent == c.agent.id))
+        .map(|m| m.id)
+        .collect();
+    let mut got = got;
+    got.sort_by_key(|id| id.to_string());
+    due.sort_by_key(|id| id.to_string());
+    assert_eq!(got, due);
+});

@@ -461,7 +461,9 @@ mod scope_filter {
             .await;
             println!("      rows: human unread {n}, agent unread {a}, in flight {f}");
             let watermark = raw
-                .count(&format!("SELECT task_mail_seq FROM agents WHERE id = '{agent}'"))
+                .count(&format!(
+                    "SELECT task_mail_seq FROM agents WHERE id = '{agent}'"
+                ))
                 .await;
             for (shape, sql, binds) in [
                 ("unread_count(Human)", HUMAN_UNREAD, false),
@@ -599,7 +601,9 @@ mod scope_filter {
                 .await;
             println!("      rows: task messages {total}, inbox {items}, agent unread {unread}");
             let watermark = raw
-                .count(&format!("SELECT task_mail_seq FROM agents WHERE id = '{agent}'"))
+                .count(&format!(
+                    "SELECT task_mail_seq FROM agents WHERE id = '{agent}'"
+                ))
                 .await;
             let mut conn = app.acquire().await.expect("app connection");
             sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
