@@ -1,0 +1,46 @@
+# .axle/specs/axl-1821062e.toml: auto-merge enqueue refusals and the auto-merged label
+
+# Given pr_labels live, auto-merge on, clean low-risk PR #9; merge-async fails for merge params;
+# enqueuePullRequest answers an unknown error. When the engine passes until the send gives up for now.
+# Then no POST /repos/acme/web/issues/9/labels was sent and the auto_merged_label mark has confirmed: false.
+[[spec]]
+name = "refused-enqueue-leaves-no-label"
+run = "cargo nextest run --features pg-tests -E 'test(/^engine_auto_merge_live::a_refused_enqueue_leaves_no_auto_merged_label::(sqlite|postgres)$/)'"
+
+# Given the same setup, but enqueuePullRequest returns a queue entry. When one pass runs.
+# Then the label POST comes after the enqueue request and the mark has confirmed: true, pending: false.
+[[spec]]
+name = "label-after-confirmed-enqueue"
+run = "cargo nextest run --features pg-tests -E 'test(/^engine_auto_merge_live::live_labels_add_auto_merged_as_auto_merge_enqueues::(sqlite|postgres)$/)'"
+
+# Given auto-merge on, PR #9 on a queue base; enqueuePullRequest answers an unknown error twice, then an entry.
+# When three passes run with the backoff elapsed between them.
+# Then three enqueues were sent, the newest action is done with 'merge queue' in its reason,
+# and the first two have class queue_pending.
+[[spec]]
+name = "unexplained-refusal-retried"
+run = "cargo nextest run --features pg-tests -E 'test(/^engine_auto_merge_live::an_unexplained_enqueue_refusal_is_tried_again::(sqlite|postgres)$/)'"
+
+# Given PR #9 whose enqueue was refused three times, so the send gave up for now.
+# When a pass runs 10 minutes later, then another 31 minutes after the give-up.
+# Then the first pass sends no enqueue and records 'next attempt at'; the second sends a fourth
+# enqueue at the same head.
+[[spec]]
+name = "given-up-retried-after-cool-down"
+run = "cargo nextest run --features pg-tests -E 'test(/^engine_auto_merge_live::a_given_up_merge_is_tried_again_after_the_cool_down::(sqlite|postgres)$/)'"
+
+# Given an open PR snapshot and an auto_merged_label mark {pending: true, confirmed: false, head}.
+# When the pr_labels rule decides.
+# Then desired labels lack auto-merged; with confirmed: true and a queue entry made after the
+# request, they include it.
+[[spec]]
+name = "unconfirmed-request-plans-no-label"
+run = "cargo nextest run --features pg-tests -E 'test(/^engine_labels::an_unconfirmed_auto_merge_request_never_plans_the_label$/)'"
+
+# Given auto-merge on, a delivering task whose ready low-risk PR's newest auto_merge action at its
+# head gave up for now. When the owner opens Needs you.
+# Then a ready-to-merge card shows with the failure in its preview and a Merge button; without that
+# failed action there is no card.
+[[spec]]
+name = "given-up-merge-shows-ready-card"
+run = "cargo nextest run --features pg-tests -E 'test(/^needs::a_failed_auto_merge_shows_a_ready_to_merge_card$/)'"

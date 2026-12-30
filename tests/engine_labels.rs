@@ -578,9 +578,51 @@ fn a_pr_queued_or_merged_by_hand_is_never_labelled_auto_merged() {
 }
 
 #[test]
-fn a_pending_async_merge_keeps_auto_merged_until_github_answers() {
-    // GitHub is still processing the direct merge: open, not queued, the request unanswered.
-    // The same mark is on every PR of a stacked run, so a lower PR keeps it too.
+fn an_unconfirmed_auto_merge_request_never_plans_the_label() {
+    let has = |labels: &[String]| labels.iter().any(|l| l == "auto-merged");
+    // Sent, not yet merged or queued by GitHub (it may refuse): no label, pending or not.
+    let unconfirmed = mark(
+        "auto_merged_label",
+        serde_json::json!({
+            "requested_at": "2026-12-15T10:00:00Z", "pending": true, "confirmed": false,
+            "head": "head"
+        }),
+    );
+    let snapshot = queue_snapshot("open", serde_json::json!({"entry": null}));
+    let (labels, _) = planned(&snapshot, std::slice::from_ref(&unconfirmed)).unwrap();
+    assert!(!has(&labels), "{labels:?}");
+    let mut early = snapshot.clone();
+    early.taken_at = datetime!(2026-12-15 9:59 UTC);
+    let (labels, _) = planned(&early, std::slice::from_ref(&unconfirmed)).unwrap();
+    assert!(
+        !has(&labels),
+        "a snapshot older than the request: {labels:?}"
+    );
+
+    // GitHub queued it: confirmed, and the entry is the request's.
+    let confirmed = mark(
+        "auto_merged_label",
+        serde_json::json!({
+            "requested_at": "2026-12-15T10:00:00Z", "pending": false, "confirmed": true,
+            "head": "head"
+        }),
+    );
+    let queued = serde_json::json!({"entry": {
+        "state": "queued", "position": 1, "enqueued_at": "2026-12-15T10:00:03Z"
+    }});
+    let (labels, _) = planned(
+        &queue_snapshot("open", queued),
+        std::slice::from_ref(&confirmed),
+    )
+    .unwrap();
+    assert!(has(&labels), "{labels:?}");
+}
+
+#[test]
+fn a_pending_mark_from_before_confirmed_keeps_auto_merged_until_github_answers() {
+    // A mark written before `confirmed` existed keeps its older reading: GitHub is still
+    // processing the direct merge, open, not queued, the request unanswered. The same mark
+    // is on every PR of a stacked run, so a lower PR keeps it too.
     let pending = mark(
         "auto_merged_label",
         serde_json::json!({"requested_at": "2026-12-15T10:00:00Z", "pending": true, "head": "head"}),

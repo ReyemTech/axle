@@ -992,7 +992,11 @@ mod tests {
         ] {
             assert_eq!(risk_of(&unknown, "aaaaaaaa1"), None, "{}", unknown.reason);
         }
-        let mut failed = decision(Some("merge_pr"), "failed for good: 405", none);
+        let gave_up = format!(
+            "attempt 3 failed: {}405; next attempt at 2026-12-13T09:30:00Z",
+            crate::delivery::engine::execute::GAVE_UP_FOR_NOW
+        );
+        let mut failed = decision(Some("merge_pr"), &gave_up, none);
         failed.outcome = ActionOutcome::Failed;
         assert_eq!(risk_of(&failed, "aaaaaaaa1"), None);
     }

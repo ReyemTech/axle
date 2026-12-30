@@ -17,7 +17,14 @@
 //! A base branch with a merge queue takes no custom merge parameters (`sha`,
 //! `merge_method`): such a PR is enqueued through GraphQL (`enqueuePullRequest` with
 //! `expectedHeadOid`, so the head stays guarded), and a request whose parameters the queue
-//! refused anyway is followed by that enqueue, once.
+//! refused anyway is followed by that enqueue, once. An enqueue the queue refuses for a
+//! reason Axle does not know reads as `queue_pending`: tried again, up to
+//! `execute::MAX_QUEUE_PENDING_ATTEMPTS`, then given up for now (the executor's cool-down).
+//!
+//! The `auto-merged` label: the request first writes its mark unconfirmed
+//! (`labels::AUTO_MERGED_CONFIRMED` false), so the label rule plans no label for it; once
+//! GitHub merged or queued the run its audit adds the label and confirms the mark. A
+//! refusal leaves the mark unconfirmed and the PR unlabelled.
 
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -141,7 +148,9 @@ fn failed(e: MergeError) -> MergeEffect {
             MergeRefused::MethodNotAllowed => ("method_not_allowed".to_string(), false),
             MergeRefused::QueueRequired => ("queue_refused".to_string(), false),
             MergeRefused::QueuePending => ("queue_pending".to_string(), true),
-            MergeRefused::QueueRefused => ("queue_refused".to_string(), false),
+            // GitHub gave no reason the enqueue cannot go (its words are logged): tried
+            // again like a pending queue, up to `MAX_QUEUE_PENDING_ATTEMPTS`.
+            MergeRefused::QueueRefused => ("queue_pending".to_string(), true),
             MergeRefused::NoAccess => ("no_access".to_string(), false),
             MergeRefused::HeadMoved => unreachable!("handled above"),
             MergeRefused::Gh(g) => (gh_class(g), true),
@@ -309,10 +318,13 @@ impl DeliveryService {
                         self.mark_audited(req, &outcome).await;
                         MergeEffect::Done(outcome.words(req))
                     }
-                    Err(e) => MergeEffect::Done(format!(
-                        "{} (its audit could not be recorded: {e})",
-                        outcome.words(req)
-                    )),
+                    Err(e) => {
+                        self.confirm_auto_merged(req).await;
+                        MergeEffect::Done(format!(
+                            "{} (its audit could not be recorded: {e})",
+                            outcome.words(req)
+                        ))
+                    }
                 };
             }
         }
@@ -458,7 +470,7 @@ impl DeliveryService {
         // The request, recorded before it is sent: should its result arrive only through a
         // later observation (GitHub finished it between passes), the rule finds the PR
         // merged or queued at this head with the audit not recorded, and records it.
-        self.label_auto_merged(client, &repo, task, req).await;
+        self.label_auto_merged(req).await;
         let previous_request = self.open_request_for_send(req).await;
         let (head, mut method, result) = match self
             .merge_pr(
@@ -552,53 +564,24 @@ impl DeliveryService {
             .await
     }
 
-    /// Just before the request goes: marks each PR of the run as auto-merge's (the
-    /// `auto-merged` label rule reads the mark) and, with `delivery.pr_labels` live, adds the
-    /// label now, as a direct merge closes the PR before the label rule runs again. A request
-    /// that does not merge or queue it gets the label taken off by that rule. Best effort: a
-    /// failure here never stops the merge.
-    async fn label_auto_merged(
-        &self,
-        client: &GithubClient,
-        repo: &RepoRef,
-        task: &Task,
-        req: &AutoMergeRequest<'_>,
-    ) {
+    /// Just before the request goes: marks each PR of the run as auto-merge's request
+    /// (the `auto-merged` label rule reads the mark), unconfirmed: the label goes on only
+    /// once GitHub merged or queued the PR (`add_auto_merged_label`, from the audit), so a
+    /// refused request leaves none behind. Best effort: a failure here never stops the merge.
+    async fn label_auto_merged(&self, req: &AutoMergeRequest<'_>) {
         use crate::delivery::engine::decide::auto_merge::REQUESTED_AT;
         use crate::delivery::engine::labels::{
-            AUTO_MERGED_HEAD, AUTO_MERGED_MARK_HEAD, AUTO_MERGED_MARK_RULE, AUTO_MERGED_PENDING,
+            AUTO_MERGED_CONFIRMED, AUTO_MERGED_HEAD, AUTO_MERGED_MARK_HEAD, AUTO_MERGED_MARK_RULE,
+            AUTO_MERGED_PENDING,
         };
-        let now = self.clock.now();
-        let at = now
-            .format(&time::format_description::well_known::Rfc3339)
-            .unwrap_or_default();
-        let settings =
-            match crate::service::settings::effective(&*self.store, Some(task.project_id)).await {
-                Ok(settings) => settings,
-                Err(e) => {
-                    eprintln!("axl: auto-merged label skipped, settings unread: {e}");
-                    return;
-                }
-            };
         // The owner's merge is not auto-merge's: no `auto-merged` label.
         if req.owner {
             return;
         }
-        // The label goes on before the mark: a label pass that reads the mark then finds it.
-        if settings.pr_labels_live() {
-            let name = settings.pr_labels()["names"]["auto-merged"]
-                .as_str()
-                .unwrap_or("auto-merged")
-                .to_string();
-            for (n, _) in req.heads {
-                if let Err(e) = client
-                    .add_pr_labels(repo, *n, std::slice::from_ref(&name))
-                    .await
-                {
-                    eprintln!("axl: auto-merged label on PR #{n} not added: {e}");
-                }
-            }
-        }
+        let now = self.clock.now();
+        let at = now
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_default();
         for (n, head) in req.heads {
             let key = PrKey {
                 number: *n,
@@ -608,6 +591,7 @@ impl DeliveryService {
             let detail = serde_json::json!({
                 REQUESTED_AT: at,
                 AUTO_MERGED_PENDING: true,
+                AUTO_MERGED_CONFIRMED: false,
                 AUTO_MERGED_HEAD: head,
             });
             let mark = EngineMarkWrite {
@@ -625,11 +609,17 @@ impl DeliveryService {
 
     /// The request is answered (merged, queued, or refused for certain): each PR of the run
     /// stops holding the `auto-merged` label on the request alone (`labels::AUTO_MERGED_PENDING`).
-    async fn settle_auto_merged(&self, req: &AutoMergeRequest<'_>) {
+    /// `confirmed`: GitHub merged or queued it, so the label rule may plan the label
+    /// (`labels::AUTO_MERGED_CONFIRMED`); a refusal leaves it unconfirmed.
+    async fn settle_auto_merged(&self, req: &AutoMergeRequest<'_>, confirmed: bool) {
         use crate::delivery::engine::labels::{
-            AUTO_MERGED_MARK_HEAD, AUTO_MERGED_MARK_RULE, AUTO_MERGED_PENDING,
+            AUTO_MERGED_CONFIRMED, AUTO_MERGED_MARK_HEAD, AUTO_MERGED_MARK_RULE,
+            AUTO_MERGED_PENDING,
         };
-        let detail = serde_json::json!({ AUTO_MERGED_PENDING: false });
+        let mut detail = serde_json::json!({ AUTO_MERGED_PENDING: false });
+        if confirmed {
+            detail[AUTO_MERGED_CONFIRMED] = serde_json::json!(true);
+        }
         for (n, _) in req.heads {
             let key = PrKey {
                 number: *n,
@@ -645,6 +635,15 @@ impl DeliveryService {
             if let Err(e) = self.store.merge_engine_mark(&mark).await {
                 eprintln!("axl: auto-merged label mark on PR #{n} not settled: {e}");
             }
+        }
+    }
+
+    /// GitHub merged or queued the run, but its audit is not closed (its record or a pause's
+    /// dequeue failed): the label mark is confirmed anyway, so the label the audit added stays
+    /// while the request mark waits for recovery (a later settle leaves `confirmed` alone).
+    async fn confirm_auto_merged(&self, req: &AutoMergeRequest<'_>) {
+        if !req.owner {
+            self.settle_auto_merged(req, true).await;
         }
     }
 
@@ -743,6 +742,7 @@ impl DeliveryService {
             let recorded = self
                 .record_auto_merge(client, repo, task, pr, req, method, &outcome)
                 .await;
+            self.confirm_auto_merged(req).await;
             return MergeEffect::Failed {
                 class: "dequeue_failed".into(),
                 message: match recorded {
@@ -762,6 +762,7 @@ impl DeliveryService {
             Ok(()) => self.mark_audited(req, &outcome).await,
             // The merge happened; a failed record is not a failed merge.
             Err(e) => {
+                self.confirm_auto_merged(req).await;
                 return MergeEffect::Done(format!(
                     "{} (its audit could not be recorded: {e})",
                     words
@@ -821,13 +822,13 @@ impl DeliveryService {
     /// evidence, and whether its audit is recorded. A failed write is not a failed merge;
     /// at worst a result that arrives between passes goes without its audit.
     async fn mark_request(&self, req: &AutoMergeRequest<'_>, audited: bool) {
-        let _ = self.mark_request_with(req, audited, false).await;
+        let _ = self.mark_request_with(req, audited, false, false).await;
     }
 
     /// Opens a fresh request mark immediately before sending, retaining the old same-run
     /// detail so a pre-send read failure can restore its audit window.
     async fn open_request_for_send(&self, req: &AutoMergeRequest<'_>) -> Option<serde_json::Value> {
-        self.mark_request_with(req, false, false).await
+        self.mark_request_with(req, false, false, false).await
     }
 
     /// Closes the request mark once its audit is recorded, saying in the same write whether
@@ -835,20 +836,22 @@ impl DeliveryService {
     /// so the retry writes both.
     async fn mark_audited(&self, req: &AutoMergeRequest<'_>, outcome: &Outcome) {
         let queued = matches!(outcome, Outcome::Queued { .. });
-        let _ = self.mark_request_with(req, true, queued).await;
+        let _ = self.mark_request_with(req, true, queued, true).await;
     }
 
+    /// `confirmed`: GitHub merged or queued the run (only [`Self::mark_audited`]).
     async fn mark_request_with(
         &self,
         req: &AutoMergeRequest<'_>,
         audited: bool,
         queued: bool,
+        confirmed: bool,
     ) -> Option<serde_json::Value> {
         use crate::delivery::engine::decide::auto_merge::{
             AUDITED, QUEUED, REQUEST_ID, REQUEST_MARK_RULE, REQUESTED_AT,
         };
         if audited {
-            self.settle_auto_merged(req).await;
+            self.settle_auto_merged(req, confirmed).await;
         }
         // On the top PR: the request merges the run only once the top lands (a stack's
         // bottom can merge before it), so the top's own merge or enqueue owes the audit.
@@ -1053,14 +1056,22 @@ impl DeliveryService {
         // A note an earlier attempt (or the request itself) wrote is not written again.
         let since = req.since.or(Some(OffsetDateTime::UNIX_EPOCH));
         let req = AutoMergeRequest { since, ..*req };
-        self.record_auto_merge(client, &repo, task, pr, &req, None, &outcome)
-            .await?;
+        if let Err(e) = self
+            .record_auto_merge(client, &repo, task, pr, &req, None, &outcome)
+            .await
+        {
+            self.confirm_auto_merged(&req).await;
+            return Err(e);
+        }
         // A request GitHub took before a pause, queued only after the pause read the queue.
         let extra = match outcome {
             Outcome::Queued { .. } if unverified => String::new(),
             Outcome::Queued { .. } => match self.dequeue_if_paused_since(client, &repo, &req).await
             {
-                Some(Err(why)) => return Ok(Err(format!("{}{why}", outcome.words(&req)))),
+                Some(Err(why)) => {
+                    self.confirm_auto_merged(&req).await;
+                    return Ok(Err(format!("{}{why}", outcome.words(&req))));
+                }
                 Some(Ok(words)) => words,
                 None => String::new(),
             },
@@ -1068,6 +1079,44 @@ impl DeliveryService {
         };
         self.mark_audited(&req, &outcome).await;
         Ok(Ok(format!("{}{extra}", outcome.words(&req))))
+    }
+
+    /// GitHub merged or queued the run: with `delivery.pr_labels` live, each PR gets the
+    /// `auto-merged` label now, as a direct merge closes the PR before the label rule runs
+    /// again. Never for the owner's merge. Best effort, and idempotent on a retried audit.
+    async fn add_auto_merged_label(
+        &self,
+        client: &GithubClient,
+        repo: &RepoRef,
+        task: &Task,
+        req: &AutoMergeRequest<'_>,
+    ) {
+        if req.owner {
+            return;
+        }
+        let settings =
+            match crate::service::settings::effective(&*self.store, Some(task.project_id)).await {
+                Ok(settings) => settings,
+                Err(e) => {
+                    eprintln!("axl: auto-merged label skipped, settings unread: {e}");
+                    return;
+                }
+            };
+        if !settings.pr_labels_live() {
+            return;
+        }
+        let name = settings.pr_labels()["names"]["auto-merged"]
+            .as_str()
+            .unwrap_or("auto-merged")
+            .to_string();
+        for (n, _) in req.heads {
+            if let Err(e) = client
+                .add_pr_labels(repo, *n, std::slice::from_ref(&name))
+                .await
+            {
+                eprintln!("axl: auto-merged label on PR #{n} not added: {e}");
+            }
+        }
     }
 
     /// The audit of a merge, enqueue or accepted request: comments, the note, the event.
@@ -1082,6 +1131,7 @@ impl DeliveryService {
         method: Option<MergeMethod>,
         outcome: &Outcome,
     ) -> Result<(), DeliveryError> {
+        self.add_auto_merged_label(client, repo, task, req).await;
         let subject = outcome.words(req);
         let kind = match (outcome, req.owner) {
             (Outcome::Merged(_), false) => TaskEventKind::AutoMerged,

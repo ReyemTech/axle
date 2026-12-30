@@ -252,12 +252,30 @@ impl Fx {
     /// One live rule pass a minute after the last: every built-in rule acts, writes with the
     /// merge credential.
     async fn pass(&self) {
+        self.pass_with(ActionHandlers::new()).await;
+    }
+
+    /// One pass as [`Fx::pass`], with Axle's pull-request label handler registered.
+    async fn pass_with_labels(&self) {
+        let handlers = ActionHandlers::new()
+            .with(Arc::new(
+                axle::delivery::engine::labels::PullRequestLabelHandler::new(
+                    self.state.merger.clone().expect("a merge credential"),
+                    self.state.store.clone(),
+                    self.state.clock.clone(),
+                ),
+            ))
+            .unwrap();
+        self.pass_with(handlers).await;
+    }
+
+    async fn pass_with(&self, handlers: ActionHandlers) {
         self.clock.advance(time::Duration::minutes(1));
         let providers = self.state.github.clone().expect("a GitHub credential");
         let performer = Arc::new(ServicePerformer::new(
             self.state.delivery.clone(),
             self.state.merger.clone(),
-            Arc::new(ActionHandlers::new()),
+            Arc::new(handlers),
         ));
         let log: LogSink = Arc::new(|_| {});
         RulePass::new(
@@ -625,11 +643,14 @@ store_matrix!(
             f.clock.advance(time::Duration::hours(2));
             f.store_snap(&s).await;
         }
-        for _ in 0..3 {
+        for i in 0..3 {
             f.queue(StubResponse::ok(json!({
                 "errors": [{"message": "Pull request was not added to the merge queue"}]
             })));
             f.pass().await;
+            if i == 2 {
+                break;
+            }
             f.clock.advance(time::Duration::hours(2));
             f.store_snap(&s).await;
             if f.enqueues().len() == 1 {
@@ -651,12 +672,105 @@ store_matrix!(
         let row = f.newest(9).await;
         assert_eq!(row.error_class.as_deref(), Some("queue_pending"), "{row:?}");
         assert!(
-            row.reason.contains("gave up after 3 queue attempts"),
+            row.reason
+                .contains("gave up for now: after 3 queue attempts"),
             "{}",
             row.reason
         );
+        f.store_snap(&s).await;
         f.pass().await;
-        assert_eq!(f.enqueues().len(), 3, "terminal head is not retried");
+        assert_eq!(
+            f.enqueues().len(),
+            3,
+            "not retried at this head inside the cool-down"
+        );
+    }
+);
+
+/// GitHub's answer to an enqueue it refuses without a reason Axle knows.
+fn unexplained() -> StubResponse {
+    StubResponse::ok(json!({ "errors": [{"message": "Something went wrong"}] }))
+}
+
+/// PR 9 on a queue base, its enqueues answered by `answers` in turn.
+async fn on_queue_base(store: Arc<dyn Store>, answers: Vec<StubResponse>) -> (Fx, PrSnapshot) {
+    let head = sha('a');
+    let f = fx(store, &lone(&head)).await;
+    f.mode("on").await;
+    let mut s = snap(9, "feat-a", "main", &head);
+    s.change.merge_state = serde_json::from_value(json!("blocked")).unwrap();
+    f.store_snap(&s).await;
+    f.live(9, &head, "blocked");
+    f.stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(json!({
+            "data": {"repository": {"mergeQueue": {"id": "MQ_main"}}}
+        }))],
+    );
+    f.stub
+        .on_body("POST", "/graphql", "enqueuePullRequest", answers);
+    (f, s)
+}
+
+store_matrix!(
+    an_unexplained_enqueue_refusal_is_tried_again,
+    |store: Arc<dyn Store>| async move {
+        let (f, s) = on_queue_base(store, vec![unexplained(), unexplained(), enqueued(1)]).await;
+        for i in 0..3 {
+            if i > 0 {
+                f.clock.advance(time::Duration::hours(2));
+                f.store_snap(&s).await;
+            }
+            f.pass().await;
+        }
+        assert_eq!(f.enqueues().len(), 3);
+        let row = f.newest(9).await;
+        assert_eq!(row.outcome, ActionOutcome::Done, "{row:?}");
+        assert!(row.reason.contains("merge queue"), "{}", row.reason);
+        let refused = f
+            .rows(9)
+            .await
+            .into_iter()
+            .filter(|r| r.error_class.as_deref() == Some("queue_pending"))
+            .count();
+        assert_eq!(refused, 2, "{:?}", f.rows(9).await);
+    }
+);
+
+store_matrix!(
+    a_given_up_merge_is_tried_again_after_the_cool_down,
+    |store: Arc<dyn Store>| async move {
+        let (f, s) = on_queue_base(store, vec![unexplained()]).await;
+        for i in 0..3 {
+            if i > 0 {
+                f.clock.advance(time::Duration::hours(2));
+                f.store_snap(&s).await;
+            }
+            f.pass().await;
+        }
+        assert_eq!(f.enqueues().len(), 3);
+        let row = f.newest(9).await;
+        assert!(
+            row.reason
+                .contains(axle::delivery::engine::execute::GAVE_UP_FOR_NOW),
+            "{}",
+            row.reason
+        );
+        // Ten minutes after giving up: inside the cool-down, nothing is sent.
+        f.clock.advance(time::Duration::minutes(9));
+        f.store_snap(&s).await;
+        f.pass().await;
+        assert_eq!(f.enqueues().len(), 3);
+        let row = f.newest(9).await;
+        assert!(row.reason.contains("next attempt at"), "{}", row.reason);
+        // 31 minutes after: tried again at the same head.
+        f.clock.advance(time::Duration::minutes(20));
+        f.store_snap(&s).await;
+        f.pass().await;
+        let sent = f.enqueues();
+        assert_eq!(sent.len(), 4, "{:?}", f.newest(9).await);
+        assert_eq!(sent[3], json!({ "id": "PR_kwDOacme9", "head": sha('a') }));
     }
 );
 
@@ -2327,8 +2441,8 @@ store_matrix!(
             2,
             "the earlier request is read before anything else"
         );
-        // Final: not tried again at this head.
-        f.clock.advance(time::Duration::hours(2));
+        // Given up for now: not tried again at this head inside the cool-down.
+        f.clock.advance(time::Duration::minutes(10));
         f.pass().await;
         assert_eq!((f.puts().len(), reads(&f)), (1, 2));
         assert!(
@@ -2413,9 +2527,13 @@ store_matrix!(a_request_pending_too_long_is_given_up, |store: Arc<
     assert!(row.reason.contains("stops waiting"), "{}", row.reason);
     assert_eq!(f.puts().len(), 1, "never a second request");
     let before = f.stub.requests().len();
-    f.clock.advance(time::Duration::hours(2));
+    f.clock.advance(time::Duration::minutes(10));
     f.pass().await;
-    assert_eq!(f.stub.requests().len(), before, "given up: nothing more");
+    assert_eq!(
+        f.stub.requests().len(),
+        before,
+        "given up for now: nothing more inside the cool-down"
+    );
 });
 
 store_matrix!(
@@ -2917,52 +3035,141 @@ async fn auto_merged_mark(f: &Fx) -> Option<axle::store::EngineMark> {
         .find(|m| m.rule == "auto_merged_label")
 }
 
+/// Labels live (`auto-merged` renamed), PR 9 clean, so a merge request goes with its
+/// parameters; the queue refuses them, and the enqueue that follows is answered `enqueue`.
+async fn labelled_params_refused(store: Arc<dyn Store>, enqueue: StubResponse) -> Fx {
+    let head = sha('a');
+    let f = fx(store, &lone(&head)).await;
+    f.mode("on").await;
+    f.set(
+        SettingScope::Project(f.project),
+        "delivery.pr_labels",
+        json!({"mode": "live", "names": {"auto-merged": "merged-by-axle"}}),
+    )
+    .await;
+    f.store_snap(&snap(9, "feat-a", "main", &head)).await;
+    f.live(9, &head, "clean");
+    f.stub.on(
+        "PUT",
+        "/repos/acme/web/pulls/9/merge-async",
+        vec![StubResponse::json(
+            202,
+            json!({ "uuid": UUID, "details": { "merge_method": "merge", "expected_head_sha": head } }),
+        )],
+    );
+    f.stub.get(
+        &format!("/repos/acme/web/pulls/9/merge-async/{UUID}"),
+        vec![StubResponse::ok(
+            json!({ "status": "failed", "details": { "message": QUEUE_PARAMS } }),
+        )],
+    );
+    f.queue(enqueue);
+    f.stub.get(
+        "/repos/acme/web/labels/merged-by-axle",
+        vec![StubResponse::status(404)],
+    );
+    f.stub.on(
+        "POST",
+        "/repos/acme/web/labels",
+        vec![StubResponse::status(201)],
+    );
+    f.stub.on(
+        "POST",
+        "/repos/acme/web/issues/9/labels",
+        vec![StubResponse::ok(json!([]))],
+    );
+    f
+}
+
 store_matrix!(
     live_labels_add_auto_merged_as_auto_merge_enqueues,
     |store: Arc<dyn Store>| async move {
-        let head = sha('a');
-        let f = fx(store, &lone(&head)).await;
-        f.mode("on").await;
-        f.set(
-            SettingScope::Project(f.project),
-            "delivery.pr_labels",
-            json!({"mode": "live", "names": {"auto-merged": "merged-by-axle"}}),
-        )
-        .await;
-        let mut s = snap(9, "feat-a", "main", &head);
-        s.change.merge_state = serde_json::from_value(json!("blocked")).unwrap();
-        f.store_snap(&s).await;
-        f.live(9, &head, "blocked");
-        f.queue(enqueued(1));
-        f.stub.get(
-            "/repos/acme/web/labels/merged-by-axle",
-            vec![StubResponse::status(404)],
-        );
-        f.stub.on(
-            "POST",
-            "/repos/acme/web/labels",
-            vec![StubResponse::status(201)],
-        );
-        f.stub.on(
-            "POST",
-            "/repos/acme/web/issues/9/labels",
-            vec![StubResponse::ok(json!([]))],
-        );
+        let f = labelled_params_refused(store, enqueued(1)).await;
         f.pass().await;
         assert_eq!(f.enqueues().len(), 1);
         assert_eq!(
             label_adds(&f, 9),
             [json!({"labels": ["merged-by-axle"]})],
-            "the renamed label, added before the enqueue"
+            "the renamed label"
         );
+        let requests = f.stub.requests();
+        let at = |pred: &dyn Fn(&RecordedRequest) -> bool| requests.iter().position(pred).unwrap();
+        let enqueue = at(&|r| r.body.contains("enqueuePullRequest"));
+        let label =
+            at(&|r| r.method == "POST" && r.path_and_query == "/repos/acme/web/issues/9/labels");
+        assert!(enqueue < label, "the label goes on after GitHub queued it");
         let m = auto_merged_mark(&f).await.expect("the auto-merged mark");
         assert!(m.detail["requested_at"].is_string(), "{:?}", m.detail);
         assert_eq!(
-            m.detail["pending"],
-            json!(false),
+            (&m.detail["pending"], &m.detail["confirmed"]),
+            (&json!(false), &json!(true)),
             "the enqueue answered the request: {:?}",
             m.detail
         );
+    }
+);
+
+store_matrix!(
+    a_refused_enqueue_leaves_no_auto_merged_label,
+    |store: Arc<dyn Store>| async move {
+        let f = labelled_params_refused(store, unexplained()).await;
+        for i in 0..6 {
+            if i > 0 {
+                f.clock.advance(time::Duration::hours(2));
+                f.store_snap(&snap(9, "feat-a", "main", &sha('a'))).await;
+            }
+            f.pass().await;
+            if f.newest(9)
+                .await
+                .reason
+                .contains(axle::delivery::engine::execute::GAVE_UP_FOR_NOW)
+            {
+                break;
+            }
+        }
+        let row = f.newest(9).await;
+        assert!(
+            row.reason
+                .contains(axle::delivery::engine::execute::GAVE_UP_FOR_NOW),
+            "{}",
+            row.reason
+        );
+        assert!(
+            label_adds(&f, 9).is_empty(),
+            "no label without a merge or entry"
+        );
+        let m = auto_merged_mark(&f).await.expect("the auto-merged mark");
+        assert_eq!(m.detail["confirmed"], json!(false), "{:?}", m.detail);
+    }
+);
+
+store_matrix!(
+    a_label_pass_after_a_refused_enqueue_adds_no_auto_merged_label,
+    |store: Arc<dyn Store>| async move {
+        // One pass: auto-merge's enqueue is refused, and the label rule, decided before it,
+        // still has its own labels to add when it acts after it.
+        let f = labelled_params_refused(store, unexplained()).await;
+        f.stub.get(
+            "/repos/acme/web/issues/9/labels?per_page=100&page=1",
+            vec![StubResponse::ok(json!([]))],
+        );
+        f.pass_with_labels().await;
+        assert_eq!(f.enqueues().len(), 1);
+        let adds = label_adds(&f, 9);
+        assert!(
+            !adds.is_empty(),
+            "the label rule acted in the same pass: {:?}",
+            f.stub.paths()
+        );
+        for add in &adds {
+            assert!(
+                !add["labels"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("merged-by-axle")),
+                "no auto-merged label for a refused enqueue: {add}"
+            );
+        }
     }
 );
 

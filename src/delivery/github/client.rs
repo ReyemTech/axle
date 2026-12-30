@@ -1934,12 +1934,18 @@ impl GithubClient {
                 other => MergeRefused::Gh(other),
             })?;
         if !body.errors.is_empty() {
+            let words: Vec<&str> = body.errors.iter().map(|e| e.message.as_str()).collect();
+            log_enqueue_refusal(repo, node_id, &words.join("; "));
             return Err(enqueue_refusal(&body.errors));
         }
-        body.data
+        let entry = body
+            .data
             .and_then(|data| data.enqueue_pull_request)
-            .and_then(|payload| payload.merge_queue_entry)
-            .ok_or(MergeRefused::QueueRefused)
+            .and_then(|payload| payload.merge_queue_entry);
+        if entry.is_none() {
+            log_enqueue_refusal(repo, node_id, "no queue entry in the answer");
+        }
+        entry.ok_or(MergeRefused::QueueRefused)
     }
 
     /// Takes PR `node_id` out of its merge queue with the merge credential (auto-merge's
@@ -2451,6 +2457,18 @@ fn valid_sha(value: &str) -> bool {
 }
 
 /// Classify GraphQL enqueue errors using only stable codes and expected-head wording.
+/// GitHub's own words for a refused enqueue, once per refusal: the engine's records keep
+/// only the class. Peer-controlled text, so defused and kept to one line.
+fn log_enqueue_refusal(repo: &RepoRef, node_id: &str, words: &str) {
+    let words = crate::shared::protocol::defuse(words);
+    eprintln!(
+        "axl: enqueue of {}/{} ({node_id}) refused: {}",
+        repo.owner,
+        repo.name,
+        words.escape_debug()
+    );
+}
+
 fn enqueue_refusal(errors: &[GqlError]) -> MergeRefused {
     if errors
         .iter()
