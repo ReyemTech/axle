@@ -11,6 +11,8 @@
   if (typeof uPlot !== "function") return;
 
   const plots = new Map();
+  // The least vertical distance, in CSS px, between two line end labels.
+  const LABEL_GAP = 12;
 
   // The same words as the server's duration_words: its two largest units.
   const duration = (s) => {
@@ -174,14 +176,26 @@
                   ctx.fillStyle = ink;
                   ctx.textBaseline = "middle";
                   ctx.textAlign = "left";
+                  const ends = [];
                   drawn.forEach((s) => {
                     let i = s.data.length - 1;
                     while (i >= 0 && s.data[i] == null) i--;
                     if (i < 0) return;
-                    const px = u.valToPos(i, "x", true) + 6 * devicePixelRatio;
-                    const py = u.valToPos(s.data[i], "y", true);
-                    ctx.fillText(s.name, px, py);
+                    ends.push({
+                      name: s.name,
+                      px: u.valToPos(i, "x", true) + 6 * devicePixelRatio,
+                      py: u.valToPos(s.data[i], "y", true),
+                    });
                   });
+                  // Equal or close ends would overprint: bottom first, lift each label
+                  // clear of the one below (y max x 1.1 leaves headroom above).
+                  ends.sort((a, b) => b.py - a.py);
+                  let below = Infinity;
+                  for (const e of ends) {
+                    e.py = Math.min(e.py, below - LABEL_GAP * devicePixelRatio);
+                    below = e.py;
+                    ctx.fillText(e.name, e.px, e.py);
+                  }
                   ctx.restore();
                 },
               ]

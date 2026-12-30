@@ -1,0 +1,14 @@
+# .axle/specs/axl-12043c2b.toml: line chart end labels keep apart
+
+# Given a line chart whose series end on equal or close values (p50 = p90 = 0),
+# when the chart draws each series name at its line's end,
+# then a label within 12 px of the one below it is lifted, so no two overprint.
+[[spec]]
+name = "line-end-labels-keep-apart"
+run = "cargo nextest run --features pg-tests -E 'test(/^process_metrics::line_end_labels_keep_apart/)'"
+
+# Given the Metrics page, when it renders, then its charts still carry their data and
+# text (a regression guard; passes before the change).
+[[spec]]
+name = "charts-still-carry-data-and-text"
+run = "cargo nextest run --features pg-tests -E 'test(/^process_metrics::process_metrics_charts_carry_data_and_text/)'"

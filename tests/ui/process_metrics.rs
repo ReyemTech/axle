@@ -1356,3 +1356,21 @@ async fn feature_time_chart_shows_merged_waiting_for_release() {
         .collect();
     assert!(!names.iter().any(|n| n == "Merged, waiting for release"));
 }
+
+/// Line charts name each series at its line's end; equal last values (p50 = p90 = 0)
+/// must not overprint, so the script lifts a label within `LABEL_GAP` of the one below
+/// instead of writing it at the raw position of its last value.
+#[test]
+fn line_end_labels_keep_apart() {
+    let js = include_str!("../../static/charts.js");
+    assert!(js.contains("const LABEL_GAP = 12;"), "a 12 px gap");
+    assert!(
+        js.contains("Math.min(e.py, below - LABEL_GAP * devicePixelRatio)"),
+        "a label is lifted clear of the one below"
+    );
+    assert!(
+        !js.contains(r#"fillText(s.name, px, u.valToPos(s.data[i], "y", true))"#)
+            && !js.contains(r#"const py = u.valToPos(s.data[i], "y", true);"#),
+        "fillText no longer takes the raw last-value position"
+    );
+}
