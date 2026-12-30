@@ -7,7 +7,6 @@
 [[spec]]
 name = "every-pr-worktree-removed"
 run = "cargo nextest run -E 'test(/^worktree_cleanup::worktree_cleanup_removes_every_pr_worktree_of_a_task/)'"
-expect = "fail"
 
 # Given the same task with a third managed worktree on a branch no PR names.
 # When axl worktree cleanup run.
@@ -15,7 +14,6 @@ expect = "fail"
 [[spec]]
 name = "second-worktree-without-pr-is-mismatch"
 run = "cargo nextest run -E 'test(/^worktree_cleanup::worktree_cleanup_keeps_a_second_worktree_without_a_pr/)'"
-expect = "fail"
 
 # Given the current moved and far fixtures.
 # When preview and run.
@@ -23,4 +21,3 @@ expect = "fail"
 [[spec]]
 name = "existing-guards-hold"
 run = "cargo nextest run -E 'test(/^worktree_cleanup::/)'"
-expect = "fail"
