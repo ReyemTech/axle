@@ -1,0 +1,25 @@
+# .axle/specs/axl-b75aaf12.toml: build reqwest on the ring TLS provider
+
+# given: the measurement ran
+# when: the build-time doc is checked
+# then: it has a TLS provider (axl-b75aaf12) section with medians and the critical-path finding
+[[spec]]
+name = "results-recorded"
+run = "grep -n -A12 'TLS provider (axl-b75aaf12)' docs/superpowers/specs/2026-12-25-build-time-and-workspace-split.md | grep -qE 'median|critical path'"
+expect = "fail"
+
+# given: the switch went ahead (past the 10 s gate)
+# when: the build graph is listed
+# then: aws-lc-sys is not in it
+[[spec]]
+name = "aws-lc-gone-if-switched"
+run = "! cargo tree --locked --target all -i aws-lc-sys 2>/dev/null | grep -q aws-lc-sys"
+expect = "fail"
+
+# given: the switch went ahead
+# when: the client-building test files run
+# then: they pass with the ring provider installed
+[[spec]]
+name = "clients-still-work"
+run = "cargo nextest run -E 'test(/^latest_release::/) | test(/^mcp_proxy::/) | test(/^bridge::/)'"
+expect = "fail"
