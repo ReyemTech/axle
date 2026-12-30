@@ -280,8 +280,9 @@ mod scope_filter {
          WHERE r.scope_id = axl_current_scope() AND r.recipient_agent_id IS NULL
            AND r.recipient_session_id IS NULL AND r.acked_at IS NULL
            AND m.from_agent_id IS NOT NULL";
-    /// A copy of the Postgres agent `unread_count` (`$1` agent, `$2` session, no importance
-    /// filter), its macros expanded. No explicit scope filter: only the policies scope it.
+    /// A copy of the Postgres agent `unread_count` (`$1` agent, `$2` session, `$3` its
+    /// task-mail watermark, no importance filter), its macros expanded. No explicit scope
+    /// filter: only the policies scope it.
     const AGENT_UNREAD: &str = "SELECT (SELECT COUNT(*) FROM message_recipients r
                  JOIN messages m ON m.id = r.message_id
                  WHERE r.acked_at IS NULL AND ((recipient_session_id IS NULL
@@ -302,20 +303,28 @@ mod scope_filter {
                               AND r2.recipient_agent_id IN
                                   (SELECT f.id FROM agents f WHERE f.merged_into = $1::uuid)))))
               ) + (SELECT COUNT(*) FROM (SELECT m.* FROM agent_cursors c
-            JOIN messages m ON m.to_kind = 'project' AND m.to_id = c.project_id
-                           AND m.seq > c.acked_seq
-           WHERE c.agent_id = $1::uuid
-          UNION ALL
-          SELECT m.* FROM tasks t
-            JOIN messages m ON m.task_id = t.id AND m.to_kind = 'task'
-           WHERE t.owner_agent_id = $1::uuid
-              OR t.created_by_agent_id IS NOT DISTINCT FROM $1::uuid) m
-         WHERE m.from_agent_id IS DISTINCT FROM $1::uuid
-         AND NOT EXISTS (SELECT 1 FROM message_recipients r
-                         WHERE r.message_id = m.id AND r.recipient_session_id IS NULL
-                           AND (r.recipient_agent_id IS NOT DISTINCT FROM $1::uuid
-                                OR r.recipient_agent_id IN
-                                   (SELECT f.id FROM agents f WHERE f.merged_into = $1::uuid))))";
+                JOIN messages m ON m.to_kind = 'project' AND m.to_id = c.project_id
+                               AND m.seq > c.acked_seq
+               WHERE c.agent_id = $1::uuid
+              UNION ALL
+              SELECT m.* FROM tasks t
+                CROSS JOIN LATERAL (SELECT * FROM messages m
+                                     WHERE m.task_id = t.id AND m.to_kind = 'task' OFFSET 0) m
+               WHERE t.status NOT IN ('done', 'cancelled')
+                 AND (t.owner_agent_id = $1::uuid OR t.created_by_agent_id = $1::uuid)
+              UNION ALL
+              SELECT m.* FROM messages m
+                JOIN tasks t ON t.id = m.task_id
+               WHERE m.to_kind = 'task' AND m.seq > $3::bigint
+                 AND t.status IN ('done', 'cancelled')
+                 AND (t.owner_agent_id = $1::uuid OR t.created_by_agent_id = $1::uuid)) m
+             WHERE m.from_agent_id IS DISTINCT FROM $1::uuid
+             AND NOT EXISTS (SELECT 1 FROM message_recipients r
+                             WHERE r.message_id = m.id AND r.recipient_session_id IS NULL
+                               AND (r.recipient_agent_id IS NOT DISTINCT FROM $1::uuid
+                                    OR r.recipient_agent_id IN
+                                       (SELECT f.id FROM agents f WHERE f.merged_into = $1::uuid))
+                             OFFSET 0))";
 
     async fn admin_run(admin: &sqlx::PgPool, sql: &str) {
         sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_string()))
@@ -451,6 +460,9 @@ mod scope_filter {
             })
             .await;
             println!("      rows: human unread {n}, agent unread {a}, in flight {f}");
+            let watermark = raw
+                .count(&format!("SELECT task_mail_seq FROM agents WHERE id = '{agent}'"))
+                .await;
             for (shape, sql, binds) in [
                 ("unread_count(Human)", HUMAN_UNREAD, false),
                 ("unread_count(agent)", AGENT_UNREAD, true),
@@ -459,7 +471,7 @@ mod scope_filter {
                     "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF) {sql}"
                 )));
                 if binds {
-                    q = q.bind(agent).bind(session);
+                    q = q.bind(agent).bind(session).bind(watermark);
                 }
                 let plan = q.fetch_all(&app).await.expect("explain");
                 println!("      EXPLAIN {shape} [{name}]");
@@ -586,9 +598,12 @@ mod scope_filter {
                 })
                 .await;
             println!("      rows: task messages {total}, inbox {items}, agent unread {unread}");
+            let watermark = raw
+                .count(&format!("SELECT task_mail_seq FROM agents WHERE id = '{agent}'"))
+                .await;
             let mut conn = app.acquire().await.expect("app connection");
             sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-                "DEALLOCATE ALL; PREPARE agent_unread(uuid, uuid) AS {AGENT_UNREAD}"
+                "DEALLOCATE ALL; PREPARE agent_unread(uuid, uuid, bigint) AS {AGENT_UNREAD}"
             )))
             .execute(&mut *conn)
             .await
@@ -600,7 +615,7 @@ mod scope_filter {
                     .expect("plan mode");
                 let plan = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
                     "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF)
-                     EXECUTE agent_unread('{agent}', '{session}')"
+                     EXECUTE agent_unread('{agent}', '{session}', {watermark})"
                 )))
                 .fetch_all(&mut *conn)
                 .await

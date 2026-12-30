@@ -1524,27 +1524,62 @@ pub(super) async fn task_locked(conn: &mut PgConnection, id: TaskId) -> StoreRes
 ///
 /// Expands to `<derived table> m WHERE …`: use it after `FROM`, and extend it with `AND`.
 /// The candidates are driven from the agent's few cursors and tasks (a scan of `messages`
-/// with the two rules OR-ed took 110+ ms in production to find nothing). The branches never
-/// yield the same message: `to_kind` differs, a cursor is one per (agent, project) and a
-/// message names one task.
+/// with the two rules OR-ed took 110+ ms in production to find nothing). Threads of live
+/// tasks are read in full (`tasks_live_owner_agent`, `tasks_live_creator_agent`); threads of
+/// closed tasks only after the agent's task-mail watermark, bound as `$wm` (read it with
+/// `task_mail_seq`; see `store::TASK_MAIL_SLACK`), so the scan does not grow with the
+/// agent's history. The branches never yield the same message: `to_kind` differs, a cursor
+/// is one per (agent, project), a message names one task and a task is either live or
+/// closed. The human (`$1` NULL) matches no task: its rows are all written at send time.
+///
+/// The plan shape is pinned, as the candidates are few but the tables grow: each live task's
+/// thread is read through its own index probe (the `OFFSET 0` keeps the lateral subquery from
+/// being flattened into a join that may scan every task message), and the receipt check is a
+/// probe per candidate (an `OFFSET 0` sublink is not turned into an anti-join, which may hash
+/// every receipt). The watermark is a bind, not a subquery, so the planner sees how few
+/// messages follow it.
 macro_rules! pending_messages {
-    () => {
-        "(SELECT m.* FROM agent_cursors c
-            JOIN messages m ON m.to_kind = 'project' AND m.to_id = c.project_id
-                           AND m.seq > c.acked_seq
-           WHERE c.agent_id = $1::uuid
-          UNION ALL
-          SELECT m.* FROM tasks t
-            JOIN messages m ON m.task_id = t.id AND m.to_kind = 'task'
-           WHERE t.owner_agent_id = $1::uuid
-              OR t.created_by_agent_id IS NOT DISTINCT FROM $1::uuid) m
-         WHERE m.from_agent_id IS DISTINCT FROM $1::uuid
-         AND NOT EXISTS (SELECT 1 FROM message_recipients r
-                         WHERE r.message_id = m.id AND r.recipient_session_id IS NULL
-                           AND (r.recipient_agent_id IS NOT DISTINCT FROM $1::uuid
-                                OR r.recipient_agent_id IN
-                                   (SELECT f.id FROM agents f WHERE f.merged_into = $1::uuid)))"
+    ($wm:literal) => {
+        concat!(
+            "(SELECT m.* FROM agent_cursors c
+                JOIN messages m ON m.to_kind = 'project' AND m.to_id = c.project_id
+                               AND m.seq > c.acked_seq
+               WHERE c.agent_id = $1::uuid
+              UNION ALL
+              SELECT m.* FROM tasks t
+                CROSS JOIN LATERAL (SELECT * FROM messages m
+                                     WHERE m.task_id = t.id AND m.to_kind = 'task' OFFSET 0) m
+               WHERE t.status NOT IN ('done', 'cancelled')
+                 AND (t.owner_agent_id = $1::uuid OR t.created_by_agent_id = $1::uuid)
+              UNION ALL
+              SELECT m.* FROM messages m
+                JOIN tasks t ON t.id = m.task_id
+               WHERE m.to_kind = 'task' AND m.seq > ",
+            $wm,
+            "::bigint
+                 AND t.status IN ('done', 'cancelled')
+                 AND (t.owner_agent_id = $1::uuid OR t.created_by_agent_id = $1::uuid)) m
+             WHERE m.from_agent_id IS DISTINCT FROM $1::uuid
+             AND NOT EXISTS (SELECT 1 FROM message_recipients r
+                             WHERE r.message_id = m.id AND r.recipient_session_id IS NULL
+                               AND (r.recipient_agent_id IS NOT DISTINCT FROM $1::uuid
+                                    OR r.recipient_agent_id IN
+                                       (SELECT f.id FROM agents f WHERE f.merged_into = $1::uuid))
+                             OFFSET 0)"
+        )
     };
+}
+
+/// The task-mail watermark of `agent` (`agents.task_mail_seq`), to bind into
+/// `pending_messages!`; 0 (everything) for the human or an unknown agent.
+pub(super) async fn task_mail_seq(conn: &mut PgConnection, agent: Option<Uuid>) -> StoreResult<i64> {
+    Ok(
+        sqlx::query_scalar("SELECT task_mail_seq FROM agents WHERE id = $1")
+            .bind(agent)
+            .fetch_optional(&mut *conn)
+            .await?
+            .unwrap_or(0),
+    )
 }
 
 pub(super) async fn insert_message(
@@ -1616,20 +1651,42 @@ pub(super) async fn insert_message(
     Ok(live)
 }
 
-/// `materialize` for the agent `agent`.
+/// `materialize` for the agent `agent`, then moves its task-mail watermark up to
+/// `store::TASK_MAIL_SLACK` behind the newest task message seen before the insert.
 pub(super) async fn materialize_for(
     conn: &mut PgConnection,
     agent: Option<Uuid>,
 ) -> StoreResult<()> {
+    let (newest, watermark): (Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT (SELECT MAX(seq) FROM messages WHERE to_kind = 'task'),
+                (SELECT task_mail_seq FROM agents WHERE id = $1)",
+    )
+    .bind(agent)
+    .fetch_one(&mut *conn)
+    .await?;
     sqlx::query(concat!(
         "INSERT INTO message_recipients (message_id, recipient_agent_id)
          SELECT m.id, $1::uuid FROM ",
-        pending_messages!(),
+        pending_messages!("$2"),
         " ON CONFLICT ON CONSTRAINT message_recipients_unique DO NOTHING"
     ))
     .bind(agent)
+    .bind(watermark.unwrap_or(0))
     .execute(&mut *conn)
     .await?;
+    if let (Some(agent), Some(newest)) = (agent, newest) {
+        // A watermark left behind only costs a longer scan, so a row another transaction
+        // holds is skipped rather than waited for.
+        sqlx::query(
+            "UPDATE agents SET task_mail_seq = $2
+              WHERE id = (SELECT id FROM agents WHERE id = $1 AND task_mail_seq < $2
+                          FOR UPDATE SKIP LOCKED)",
+        )
+        .bind(agent)
+        .bind(newest - crate::store::TASK_MAIL_SLACK)
+        .execute(&mut *conn)
+        .await?;
+    }
     Ok(())
 }
 

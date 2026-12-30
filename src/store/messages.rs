@@ -7,6 +7,19 @@ use time::OffsetDateTime;
 
 use super::{StoreError, StoreResult};
 
+/// How far behind the newest task message an agent's task-mail watermark
+/// (`agents.task_mail_seq`) is set when it reads its inbox: the pending-mail scan reads
+/// threads of closed (done or cancelled) tasks only after the watermark, live tasks' threads
+/// in full. `seq` is allocated at insert, not at commit, so a post can commit after later
+/// ones; the slack keeps it in the scan. Two windows are accepted:
+/// 1. a closed-task post is missed if this many later task messages commit before it does;
+/// 2. an agent that claims a task that closes before its next inbox read misses the posts
+///    from before its claim that are behind its watermark.
+///
+/// shortcut: a fixed slack, not the oldest in-flight insert; track in-flight seqs (or
+/// assign seq at commit) if a post is ever seen missing.
+pub const TASK_MAIL_SLACK: i64 = 1000;
+
 /// A free pusher announcement whose eligibility must still hold when it is written.
 #[derive(Debug, Clone)]
 pub struct PusherNoteRequest {

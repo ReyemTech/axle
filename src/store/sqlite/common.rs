@@ -1118,6 +1118,8 @@ pub(super) async fn task_locked(
 /// its row: a fold moves task ownership and creation to the survivor, and a post the folded
 /// agent already acked must not come back unread. A delivery that was separately due to the
 /// survivor is not hidden: the merge gives it its own row before the fold.
+/// Threads of closed tasks count only after the agent's task-mail watermark (see
+/// `store::TASK_MAIL_SLACK`); live tasks' threads in full.
 macro_rules! pending_messages {
     () => {
         "m.from_agent_id IS NOT ?2
@@ -1129,7 +1131,11 @@ macro_rules! pending_messages {
               OR (m.to_kind = 'task'
                   AND EXISTS (SELECT 1 FROM tasks t
                               WHERE t.scope_id = ?1 AND t.id = m.task_id
-                                AND (t.owner_agent_id = ?2 OR t.created_by_agent_id IS ?2))))
+                                AND (t.owner_agent_id = ?2 OR t.created_by_agent_id IS ?2)
+                                AND (t.status NOT IN ('done', 'cancelled')
+                                     OR m.seq > COALESCE((SELECT a.task_mail_seq FROM agents a
+                                                          WHERE a.scope_id = ?1
+                                                            AND a.id = ?2), 0)))))
          AND NOT EXISTS (SELECT 1 FROM message_recipients r
                          WHERE r.scope_id = ?1 AND r.message_id = m.id
                            AND r.recipient_session_id IS NULL
@@ -1208,11 +1214,24 @@ pub(super) async fn insert_message(
     Ok(live)
 }
 
+/// `materialize` for the agent `agent`, then moves its task-mail watermark up to
+/// `store::TASK_MAIL_SLACK` behind the newest task message seen before the insert.
 pub(super) async fn materialize_for(
     conn: &mut SqliteConnection,
     in_scope: &str,
     agent: Option<&str>,
 ) -> StoreResult<()> {
+    let newest: Option<i64> = match agent {
+        Some(_) => {
+            sqlx::query_scalar(
+                "SELECT MAX(seq) FROM messages WHERE scope_id = ?1 AND to_kind = 'task'",
+            )
+            .bind(in_scope)
+            .fetch_one(&mut *conn)
+            .await?
+        }
+        None => None,
+    };
     sqlx::query(concat!(
         "INSERT INTO message_recipients (scope_id, message_id, recipient_agent_id)
          SELECT m.scope_id, m.id, ?2 FROM messages m WHERE m.scope_id = ?1 AND ",
@@ -1223,6 +1242,17 @@ pub(super) async fn materialize_for(
     .bind(agent)
     .execute(&mut *conn)
     .await?;
+    if let (Some(agent), Some(newest)) = (agent, newest) {
+        sqlx::query(
+            "UPDATE agents SET task_mail_seq = ?3
+              WHERE scope_id = ?1 AND id = ?2 AND task_mail_seq < ?3",
+        )
+        .bind(in_scope)
+        .bind(agent)
+        .bind(newest - crate::store::TASK_MAIL_SLACK)
+        .execute(&mut *conn)
+        .await?;
+    }
     Ok(())
 }
 

@@ -10,7 +10,7 @@ use crate::store::{
 };
 
 use super::PostgresStore;
-use super::common::{MERGE_LOCK, materialize_for, scope_lock, task_lock};
+use super::common::{MERGE_LOCK, materialize_for, scope_lock, task_lock, task_mail_seq};
 
 /// The project `local_project` finds for (host `$h`, folder `$f`), as an SQL expression: the
 /// live local project, else the newest folder alias to a still-local project, else the newest
@@ -435,17 +435,19 @@ async fn ack_own_mail(
     own: &[Uuid],
     now: OffsetDateTime,
 ) -> StoreResult<()> {
+    let watermark = task_mail_seq(c, Some(target)).await?;
     for sender in own {
         sqlx::query(concat!(
             "INSERT INTO message_recipients
                  (message_id, recipient_agent_id, delivered_at, read_at, acked_at)
              SELECT m.id, $1::uuid, $3, $3, $3 FROM ",
-            pending_messages!(),
+            pending_messages!("$4"),
             " AND m.from_agent_id = $2 ON CONFLICT ON CONSTRAINT message_recipients_unique DO NOTHING"
         ))
         .bind(target)
         .bind(sender)
         .bind(now)
+        .bind(watermark)
         .execute(&mut *c)
         .await?;
     }

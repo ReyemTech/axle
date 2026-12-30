@@ -2349,3 +2349,119 @@ store_matrix!(materialize_matches_every_due_rule, |store: Arc<
     assert_eq!(got, due, "old {old}, acked {acked}, own {own:?}");
     assert_eq!(env.msgs.unread_count(&x).await.unwrap(), due.len() as u32);
 });
+
+/// More task mail than the watermark's slack (`store::TASK_MAIL_SLACK`), in a thread of a
+/// task `filler` created and posts in alone, so the next inbox read of any other agent moves
+/// its watermark past everything sent before this.
+async fn task_mail_past_slack(env: &Env, filler: &Resolved) {
+    let task = env
+        .tasks
+        .create(
+            Caller::Agent(filler),
+            NewTask {
+                project_id: project_of(filler),
+                title: "filler".into(),
+                body: "b".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    for i in 0..axle::store::TASK_MAIL_SLACK + 5 {
+        env.send(filler, Address::Task(task.id), &format!("filler {i}"))
+            .await;
+    }
+}
+
+// A post in a closed task's thread after the creator's watermark moved is still due to it,
+// exactly once.
+store_matrix!(
+    closed_task_post_reaches_creator_after_watermark,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session(INFRA, "mac").await;
+        let b = env.session(INFRA, "linux").await;
+        let filler = env.session(WEB_APP, "laptop-01").await;
+        let task = env
+            .tasks
+            .create(
+                Caller::Agent(&a),
+                NewTask {
+                    project_id: project_of(&a),
+                    title: "created".into(),
+                    body: "b".into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        let early = env.send(&b, Address::Task(task.id), "early").await;
+        task_mail_past_slack(&env, &filler).await;
+        assert_eq!(env.inbox_ids(&a).await, vec![early]);
+        env.msgs.ack(Caller::Agent(&a), &[early]).await.unwrap();
+        env.tasks.cancel(Caller::Human, task.id).await.unwrap();
+
+        let late = env.send(&b, Address::Task(task.id), "late").await;
+        assert_eq!(env.msgs.unread_count(&a).await.unwrap(), 1);
+        assert_eq!(env.inbox_ids(&a).await, vec![late]);
+        assert_eq!(env.msgs.unread_count(&a).await.unwrap(), 1);
+    }
+);
+
+// An agent that claims a live task gets the task's whole earlier thread as unread, even
+// when its watermark has moved past those posts.
+store_matrix!(
+    claimed_live_task_thread_is_due_in_full,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let b = env.session(INFRA, "linux").await;
+        let c = env.session(INFRA, "mac").await;
+        let filler = env.session(WEB_APP, "laptop-01").await;
+        let task = env
+            .tasks
+            .create(
+                Caller::Agent(&b),
+                NewTask {
+                    project_id: project_of(&b),
+                    title: "live".into(),
+                    body: "b".into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        let mut posts = Vec::new();
+        for i in 0..3 {
+            posts.push(
+                env.send(&b, Address::Task(task.id), &format!("post {i}"))
+                    .await,
+            );
+        }
+        task_mail_past_slack(&env, &filler).await;
+        assert!(env.inbox_ids(&c).await.is_empty());
+
+        assert!(matches!(
+            env.tasks.claim(&c, task.id).await.unwrap(),
+            ClaimOutcome::Claimed(_)
+        ));
+        let own = env.send(&c, Address::Task(task.id), "own").await;
+        let got = env.inbox_ids(&c).await;
+        for p in &posts {
+            assert!(got.contains(p), "{p} missing from {got:?}");
+        }
+        assert!(!got.contains(&own));
+        let mut due: Vec<_> = env
+            .msgs
+            .thread(task.id)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|m| !matches!(m.from, Actor::Agent(agent, _) if agent == c.agent.id))
+            .map(|m| m.id)
+            .collect();
+        let mut got = got;
+        got.sort_by_key(|id| id.to_string());
+        due.sort_by_key(|id| id.to_string());
+        assert_eq!(got, due);
+    }
+);
