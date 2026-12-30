@@ -801,7 +801,8 @@ put back, the worktree is kept and reported, and the command exits 1.
 
 After removing a worktree, `run` deletes its **local** branch only when a merged PR of the
 project's repository has exactly that head branch and its full head SHA is the branch's
-current commit, no worktree has the branch checked out, and git's old-value guard
+current commit, no other worktree has the branch checked out or is rebasing or bisecting it
+(`preview` reports the same), and git's old-value guard
 (`git update-ref -d refs/heads/<branch> <sha>`) still matches. Otherwise the branch stays,
 with the reason. It never deletes a default branch or a remote branch, and nothing runs in
 the background.
