@@ -706,6 +706,66 @@ impl SqliteStore {
             .collect()
     }
 
+    pub(super) async fn delivery_merge_outcomes_by_project(
+        &self,
+        since: OffsetDateTime,
+        until: OffsetDateTime,
+    ) -> StoreResult<Vec<(ProjectId, MergeOutcome)>> {
+        let in_scope = self.db.scope();
+        // The project the filtered read's `EXISTS` matches: the merge's project, or the
+        // project it was merged into.
+        let rows = sqlx::query(
+            "SELECT COALESCE(p.merged_into, p.id) AS project, m.repo, m.number, m.merged_at,
+                    EXISTS (SELECT 1 FROM delivery_merges f
+                             WHERE f.scope_id = ?1 AND f.repo = m.repo
+                               AND f.followup_of_number = m.number
+                               AND f.followup_kind = 'revert') AS reverted,
+                    EXISTS (SELECT 1 FROM delivery_merges f
+                             WHERE f.scope_id = ?1 AND f.repo = m.repo
+                               AND f.followup_of_number = m.number
+                               AND f.followup_kind = 'fix_forward'
+                               AND (f.followup_link_of = f.followup_of_number
+                                    OR f.followup_hunk_of = f.followup_of_number))
+                        AS fixed_forward,
+                    EXISTS (SELECT 1 FROM delivery_merges f
+                             WHERE f.scope_id = ?1 AND f.repo = m.repo
+                               AND f.followup_of_number = m.number
+                               AND f.followup_kind = 'fix_forward'
+                               AND f.followup_hunk_of = f.followup_of_number) AS fixed_by_hunk
+               FROM delivery_merges m
+               JOIN projects p
+                 ON p.scope_id = ?1
+                AND p.id = COALESCE(
+                    (SELECT t.project_id FROM task_prs t
+                      WHERE t.scope_id = ?1 AND t.repo = m.repo AND t.number = m.number
+                      LIMIT 1),
+                    m.project_id)
+              WHERE m.scope_id = ?1 AND m.is_release = 0
+                AND m.merged_at >= ?2 AND m.merged_at < ?3
+              ORDER BY m.merged_at, m.repo, m.number",
+        )
+        .bind(in_scope)
+        .bind(ts::enc(since))
+        .bind(ts::enc(until))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok((
+                    uuid_of(r.try_get("project")?)?,
+                    MergeOutcome {
+                        repo: r.try_get("repo")?,
+                        number: r.try_get("number")?,
+                        merged_at: ts::dec(r.try_get("merged_at")?)?,
+                        reverted: r.try_get("reverted")?,
+                        fixed_forward: r.try_get("fixed_forward")?,
+                        fixed_by_hunk: r.try_get("fixed_by_hunk")?,
+                    },
+                ))
+            })
+            .collect()
+    }
+
     /// `delivery_merge_outcomes` counted by whole day before `until` in SQL: the
     /// follow-ups of the window's merges grouped once (a follow-up is merged after what it
     /// follows up, so at or after `since`), joined, then summed per day. The day comes from

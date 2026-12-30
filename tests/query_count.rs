@@ -944,6 +944,44 @@ async fn needs_you_calls_do_not_grow_with_items() {
     assert!(grew.is_empty(), "calls that grow with the items: {grew:?}");
 }
 
+/// The engine page's store calls do not grow with the number of projects: with auto-merge
+/// on in the owner's defaults (so every project's merge guard is watched) and cold caches,
+/// the first `GET /ui/engine` costs the same calls by method at 5 and at 50 projects.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn engine_calls_do_not_grow_with_projects() {
+    let mut costs = Vec::new();
+    for n in [5, 50] {
+        let (board, _db) = seed_n(n).await;
+        board
+            .state
+            .store
+            .put_setting(
+                axle::settings::SettingScope::User,
+                "delivery.auto_merge",
+                Some(&json!("on")),
+                "test",
+                T0,
+            )
+            .await
+            .unwrap();
+        let cost = board.ui("/ui/engine").await;
+        println!(
+            "engine n={n}: {} calls, {:.0} ms, {:?}",
+            cost.calls, cost.millis, cost.by_method
+        );
+        costs.push(cost);
+    }
+    let grew: Vec<_> = costs[1]
+        .by_method
+        .iter()
+        .filter(|(m, n)| costs[0].by_method.get(*m).copied().unwrap_or(0) < **n)
+        .collect();
+    assert!(
+        grew.is_empty(),
+        "calls that grow with the projects: {grew:?}"
+    );
+}
+
 /// Adds to each of the first `projects` projects of `board` a stack of three open PRs
 /// (`s1` on `main`, `s2` on `s1`, `s3` on `s2`), one delivering task each, with Axle's PR
 /// rows and the engine's snapshots: open, CI passing, mergeable (ready to merge).

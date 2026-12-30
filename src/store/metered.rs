@@ -2879,6 +2879,18 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn delivery_merge_outcomes_by_project(
+        &self,
+        since: OffsetDateTime,
+        until: OffsetDateTime,
+    ) -> StoreResult<Vec<(ProjectId, MergeOutcome)>> {
+        self.timed(
+            "delivery_merge_outcomes_by_project",
+            self.inner.delivery_merge_outcomes_by_project(since, until),
+        )
+        .await
+    }
+
     async fn delivery_followup_days(
         &self,
         filter: &DeliveryMergeFilter,

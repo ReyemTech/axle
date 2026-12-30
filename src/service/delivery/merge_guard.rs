@@ -23,7 +23,7 @@ use crate::domain::{
 };
 use crate::events::Event;
 use crate::settings::{Effective, SettingScope, StoredSetting};
-use crate::store::{DeliveryMergeFilter, Store, StoreError};
+use crate::store::{Store, StoreError};
 
 /// The rolling window the guard judges, in days.
 pub const GUARD_DAYS: i64 = 30;
@@ -122,34 +122,33 @@ impl GuardView {
     }
 }
 
-/// The guard's view of `project` under `settings`, with its stored state from `rows` (the
-/// project's own settings rows); `None` when the guard or auto-merge is off there.
-pub async fn view(
-    store: &dyn Store,
+/// Whether the guard watches a project under `settings`: it and auto-merge are on there.
+fn watched(settings: &Effective) -> bool {
+    settings.auto_merge_guard() != "off" && settings.auto_merge() != "off"
+}
+
+/// The guard's view of `project` under `settings`, from its merges of the last
+/// `GUARD_DAYS` (`outcomes`) and its stored state from `rows` (the project's own settings
+/// rows); `None` when the guard or auto-merge is off there.
+pub fn view(
     project: &Project,
     settings: &Effective,
     rows: &[StoredSetting],
+    outcomes: &[MergeOutcome],
     now: OffsetDateTime,
-) -> Result<Option<GuardView>, StoreError> {
-    let mode = settings.auto_merge_guard();
-    if mode == "off" || settings.auto_merge() == "off" {
-        return Ok(None);
+) -> Option<GuardView> {
+    if !watched(settings) {
+        return None;
     }
+    let mode = settings.auto_merge_guard();
     let since = now - Duration::days(GUARD_DAYS);
-    let outcomes: Vec<MergeOutcome> = store
-        .delivery_merge_outcomes(&DeliveryMergeFilter {
-            project: Some(project.id),
-            since,
-            until: now,
-        })
-        .await?;
-    Ok(Some(GuardView {
+    Some(GuardView {
         project: project.id,
         project_name: project.display_name.clone(),
         mode,
         threshold: settings.auto_merge_guard_rate(),
         min_merges: settings.auto_merge_guard_min_merges(),
-        counts: crate::delivery::followups::count(&outcomes, since, now),
+        counts: crate::delivery::followups::count(outcomes, since, now),
         followed: outcomes
             .iter()
             .filter(|o| o.reverted || o.fixed_forward)
@@ -159,11 +158,12 @@ pub async fn view(
             .iter()
             .find(|r| r.key == STATE_KEY)
             .and_then(|r| serde_json::from_value(r.value.clone()).ok()),
-    }))
+    })
 }
 
 /// Every project's guard (those with it and auto-merge on), and whether
-/// `delivery.auto_merge_paused` is on: one settings read, one merge read per watched project.
+/// `delivery.auto_merge_paused` is on: one settings read, and one merge read for every
+/// watched project.
 pub async fn views(
     store: &dyn Store,
     now: OffsetDateTime,
@@ -189,13 +189,25 @@ async fn views_and_stale(
     let live = store.live_config_snapshots().await?;
     let workspace = crate::service::config_files::file_layers(&live, None);
     let paused = Effective::resolve_layers(&user, None, &workspace).auto_merge_paused();
-    let mut out = Vec::new();
-    let mut stale = Vec::new();
+    let mut resolved = Vec::new();
     for p in store.list_projects().await? {
         let rows = own.remove(&p.id).unwrap_or_default();
         let files = crate::service::config_files::file_layers(&live, Some(p.id));
         let settings = Effective::resolve_layers(&user, Some(&rows), &files);
-        match view(store, &p, &settings, &rows, now).await? {
+        resolved.push((p, settings, rows));
+    }
+    let mut merges: std::collections::HashMap<ProjectId, Vec<MergeOutcome>> = Default::default();
+    if resolved.iter().any(|(_, s, _)| watched(s)) {
+        let since = now - Duration::days(GUARD_DAYS);
+        for (p, o) in store.delivery_merge_outcomes_by_project(since, now).await? {
+            merges.entry(p).or_default().push(o);
+        }
+    }
+    let mut out = Vec::new();
+    let mut stale = Vec::new();
+    for (p, settings, rows) in resolved {
+        let outcomes = merges.get(&p.id).map_or(&[][..], Vec::as_slice);
+        match view(&p, &settings, &rows, outcomes, now) {
             Some(v) => out.push(v),
             None if rows.iter().any(|r| r.key == STATE_KEY) => stale.push(p.id),
             None => {}

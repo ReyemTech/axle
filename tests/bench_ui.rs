@@ -126,11 +126,15 @@ bench_matrix!(
         sizes.sessions = n(600.0);
         sizes.observations = n(20_000.0);
         sizes.snapshots = n(500.0);
+        // The engine page's merge guard reads the last 30 days' merges.
+        sizes.merges = n(20_000.0);
         let seeder = Seeder::new(raw, token, sizes).await;
         let backend = seeder.backend();
         let started = Instant::now();
         seeder.base().await;
         seeder.tasks().await;
+        seeder.task_flow(&*store).await;
+        seeder.delivery().await;
         seeder.engine().await;
         seeder.process().await;
         seeder.ui(n(20_000.0), n(5_000.0), n(3_000.0)).await;
@@ -147,8 +151,25 @@ bench_matrix!(
             _ => None,
         })
         .unwrap();
+        // Auto-merge on in the owner's defaults: every project's merge guard is watched.
+        store
+            .put_setting(
+                axle::settings::SettingScope::User,
+                "delivery.auto_merge",
+                Some(&serde_json::json!("on")),
+                "bench",
+                seeder.now,
+            )
+            .await
+            .unwrap();
         let state = AppState::new(store, clock, config);
-        for page in ["/ui/", "/ui/board", "/ui/needs", "/ui/projects"] {
+        for page in [
+            "/ui/",
+            "/ui/board",
+            "/ui/needs",
+            "/ui/projects",
+            "/ui/engine",
+        ] {
             let mut best = f64::MAX;
             let mut worst = 0.0f64;
             let mut first = None;

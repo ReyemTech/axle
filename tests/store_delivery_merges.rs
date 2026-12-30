@@ -11,7 +11,7 @@ use axle::clock::TestClock;
 use axle::delivery::followups::{
     FOLLOWUP_WINDOW, FollowUp, FollowupKind, FollowupLink, MergedByKind, RevertMarks, revert_marks,
 };
-use axle::domain::{LinkKind, ProjectId, SessionId, TaskId};
+use axle::domain::{LinkKind, ProjectDelivery, ProjectId, SessionId, TaskId};
 use axle::service::delivery::DeliveryService;
 use axle::service::identity::{IdentityInput, IdentityService};
 use axle::service::tasks::{Caller, NewTask, TaskService};
@@ -182,6 +182,7 @@ store_matrix!(
 );
 
 struct Pr<'a> {
+    repo: &'a str,
     number: i64,
     at: OffsetDateTime,
     title: &'a str,
@@ -194,6 +195,7 @@ struct Pr<'a> {
 impl<'a> Pr<'a> {
     fn new(number: i64, at: OffsetDateTime, title: &'a str, files: &'a [&'a str]) -> Self {
         Pr {
+            repo: REPO,
             number,
             at,
             title,
@@ -210,12 +212,12 @@ fn sha(number: i64) -> String {
 }
 
 async fn record(store: &dyn Store, pr: Pr<'_>) {
-    let revert: RevertMarks = revert_marks(pr.title, pr.body, REPO);
+    let revert: RevertMarks = revert_marks(pr.title, pr.body, pr.repo);
     let files: Vec<String> = pr.files.iter().map(|s| s.to_string()).collect();
     let merge_sha = sha(pr.number);
     store
         .record_delivery_merge(&DeliveryMergeWrite {
-            repo: REPO,
+            repo: pr.repo,
             number: pr.number,
             title: pr.title,
             merge_sha: Some(&merge_sha),
@@ -1588,4 +1590,85 @@ store_matrix!(fix_forward_hunk_links, |store: Arc<dyn Store>| async move {
         (c.fixed_forward, c.fixed_by_hunk, c.possible_followups),
         (2, 2, 2)
     );
+});
+
+/// A project resolved from `key` (`folder` set for a local one) whose delivery repo is
+/// `repo`, so merges there are recorded as its own.
+async fn project_with_repo(
+    store: &Arc<dyn Store>,
+    key: &str,
+    folder: Option<&str>,
+    repo: &str,
+) -> ProjectId {
+    let project = IdentityService::resolve(
+        &**store,
+        &TestClock::new(T0),
+        IdentityInput {
+            project_key: Some(key.into()),
+            host: "mac".into(),
+            harness: "codex".into(),
+            session: SessionId::new(),
+            token: common::token(&**store).await,
+            folder: folder.map(Into::into),
+        },
+    )
+    .await
+    .unwrap()
+    .project
+    .unwrap();
+    let mut d = ProjectDelivery::defaults(&project, T0);
+    d.repo = Some(repo.into());
+    store.set_project_delivery(&d, None, None).await.unwrap();
+    project.id
+}
+
+// The grouped read keys each merge by the project the filtered read would match it to
+// (a merged project's merges under its survivor), and drops merges with no project.
+store_matrix!(outcomes_by_project_match_the_filtered_read, |store: Arc<
+    dyn Store,
+>| async move {
+    // Three projects: `a` holds its merges through a task's PR link, `b` and the local
+    // `l` through their delivery repos; `l` is then merged into `a`.
+    let (a, _) = tracked(&store, 1).await;
+    tracked(&store, 2).await;
+    let b = project_with_repo(&store, "github.com/o/b", None, "o/b").await;
+    let l = project_with_repo(&store, "local/mac/l", Some("0123456789abcdef"), "o/l").await;
+    let merges = [(REPO, 1), (REPO, 2), ("o/b", 3), ("o/l", 4), ("o/none", 5)];
+    for (repo, n) in merges {
+        let mut pr = Pr::new(n, T0 + Duration::hours(n), "feat: x", &["src/a.rs"]);
+        pr.repo = repo;
+        record(&*store, pr).await;
+    }
+    store.move_project(l, a, T0).await.unwrap();
+    let (since, until) = (T0 - Duration::days(1), T0 + Duration::days(1));
+    let grouped = store
+        .delivery_merge_outcomes_by_project(since, until)
+        .await
+        .unwrap();
+    let numbers = |p: ProjectId| {
+        grouped
+            .iter()
+            .filter(|(q, _)| *q == p)
+            .map(|(_, o)| o.number)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(numbers(a), [1, 2, 4], "l's merge under a");
+    assert_eq!(numbers(b), [3]);
+    assert_eq!(grouped.len(), 4, "merge 5 has no project");
+    for p in store.list_projects().await.unwrap() {
+        let filtered = store
+            .delivery_merge_outcomes(&DeliveryMergeFilter {
+                project: Some(p.id),
+                since,
+                until,
+            })
+            .await
+            .unwrap();
+        let mine: Vec<_> = grouped
+            .iter()
+            .filter(|(q, _)| *q == p.id)
+            .map(|(_, o)| o.clone())
+            .collect();
+        assert_eq!(mine, filtered, "project {}", p.key);
+    }
 });

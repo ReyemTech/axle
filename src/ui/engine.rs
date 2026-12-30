@@ -514,13 +514,22 @@ async fn owners(
             why: r.why,
         })
         .collect();
+    // One read of every scope's rows (cached), not one per project.
+    let own: std::collections::HashMap<_, _> = state
+        .store
+        .all_settings()
+        .await?
+        .into_iter()
+        .filter_map(|(scope, row)| match scope {
+            crate::settings::SettingScope::Project(p) if row.key == "delivery.engine_rules" => {
+                Some((p, row))
+            }
+            _ => None,
+        })
+        .collect();
     let mut overrides = Vec::new();
     for p in state.store.list_projects().await? {
-        let own = state
-            .store
-            .list_settings(crate::settings::SettingScope::Project(p.id))
-            .await?;
-        if let Some(row) = own.iter().find(|r| r.key == "delivery.engine_rules") {
+        if let Some(row) = own.get(&p.id) {
             let rules = row
                 .value
                 .as_object()

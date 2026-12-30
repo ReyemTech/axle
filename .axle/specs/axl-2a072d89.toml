@@ -6,7 +6,6 @@
 [[spec]]
 name = "engine-calls-stay-flat"
 run = "cargo nextest run --features pg-tests -E 'test(/^query_count::engine_calls_do_not_grow_with_projects/)'"
-expect = "fail"
 
 # Given merges in three projects, one project merged into another and one merge with no
 # project; when the grouped outcomes are read; then each project's rows equal the
@@ -14,11 +13,9 @@ expect = "fail"
 [[spec]]
 name = "grouped-outcomes-match"
 run = "cargo nextest run --features pg-tests -E 'test(/^store_delivery_merges::outcomes_by_project_match_the_filtered_read/)'"
-expect = "fail"
 
 # Given the seeded board; when each route is measured; then the engine page stays at or
 # under its budget of 13 store calls.
 [[spec]]
 name = "engine-route-budget-holds"
 run = "cargo nextest run --features pg-tests -E 'test(/^query_count::store_calls_per_route/)'"
-expect = "fail"
