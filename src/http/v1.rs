@@ -153,6 +153,9 @@ pub struct PrThreadReplyRequest {
     pub body: String,
     #[serde(default)]
     pub resolve: bool,
+    /// `invalid` or `stale`: see `pr_thread_reply`.
+    #[serde(default)]
+    pub verdict: Option<String>,
 }
 
 async fn pr_thread_reply(
@@ -173,7 +176,14 @@ async fn pr_thread_reply(
         state.clock.clone(),
     );
     let result = svc
-        .reply(&me, req.task, &req.thread, &req.body, req.resolve)
+        .reply(
+            &me,
+            req.task,
+            &req.thread,
+            &req.body,
+            req.resolve,
+            req.verdict.as_deref(),
+        )
         .await
         .map_err(reply_api_error)?;
     Ok(Json(result))
@@ -185,7 +195,7 @@ fn reply_api_error(error: crate::service::review_thread_reply::ReplyError) -> Ap
     let status = match &error {
         ReplyError::NotOwner => StatusCode::FORBIDDEN,
         ReplyError::NotFound | ReplyError::GitHub(GhError::NotFound) => StatusCode::NOT_FOUND,
-        ReplyError::InvalidBody => StatusCode::BAD_REQUEST,
+        ReplyError::InvalidBody | ReplyError::InvalidVerdict => StatusCode::BAD_REQUEST,
         ReplyError::NoLinkedPr | ReplyError::ThreadMismatch => StatusCode::CONFLICT,
         ReplyError::GitHub(GhError::RateLimited { .. } | GhError::Secondary) => {
             StatusCode::TOO_MANY_REQUESTS

@@ -396,25 +396,56 @@ impl ServicePerformer {
                     .collect();
                 d.engine_findings_note(task, pr, &items, since).await?
             }
-            ActionKind::RequestReview { round, .. } => {
+            ActionKind::RequestReview { round, counted, .. } => {
                 let Some(client) = &self.write else {
                     return Ok(None);
                 };
                 // A key scoped `:after:<ts>` is the replacement for a lapsed request.
                 let again = action.idempotency_key.contains(":after:");
                 let settled = crate::delivery::engine::model::settled_threads(t.snapshot);
-                d.engine_request_review(client, t.key, &settled, task, pr, head, *round, again)
-                    .await?
+                d.engine_request_review(
+                    client,
+                    t.key,
+                    &settled,
+                    task,
+                    pr,
+                    head,
+                    crate::service::delivery::review_rounds::RoundAsk {
+                        round: *round,
+                        counted: *counted,
+                    },
+                    again,
+                )
+                .await?
             }
-            ActionKind::NoteReviewWanted { round, ignored_at } => {
-                d.engine_review_wanted(task, pr, head, *round, t.review_max_rounds, *ignored_at)
-                    .await?
+            ActionKind::NoteReviewWanted {
+                round,
+                counted,
+                ignored_at,
+            } => {
+                d.engine_review_wanted(
+                    task,
+                    pr,
+                    head,
+                    crate::service::delivery::review_rounds::RoundAsk {
+                        round: *round,
+                        counted: *counted,
+                    },
+                    t.review_max_rounds,
+                    *ignored_at,
+                )
+                .await?
             }
-            ActionKind::NoteReviewCap { rounds, max } => {
+            ActionKind::NoteReviewCap {
+                rounds,
+                max,
+                reviews,
+            } => {
                 let Some(client) = &self.write else {
                     return Ok(None);
                 };
-                d.engine_review_cap(client, task, pr, *rounds, *max).await?
+                d.engine_review_cap(client, task, pr, *rounds, *max, *reviews)
+                    .await?
             }
             ActionKind::RetargetPr { parent, base } => {
                 let Some(client) = &self.write else {

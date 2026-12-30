@@ -187,6 +187,96 @@ pub fn distinct_rounds(rounds: &[ReviewRound], extra: &[String]) -> usize {
     seen.len()
 }
 
+/// The verdicts `pr_thread_reply` takes: the finding was wrong, or no longer applied.
+pub const VERDICTS: &[&str] = &["invalid", "stale"];
+
+/// The hidden marker a reply carries for `verdict` (one of `VERDICTS`).
+pub fn verdict_marker(verdict: &str) -> String {
+    format!("<!-- axl:verdict={verdict} -->")
+}
+
+/// The verdict a reply's `body` carries (`verdict_marker`), if any.
+pub fn reply_verdict(body: &str) -> Option<&'static str> {
+    VERDICTS
+        .iter()
+        .copied()
+        .find(|v| body.contains(&verdict_marker(v)))
+}
+
+/// How long after a review's submitted time GitHub may stamp its inline comments (seen: 1s
+/// later on Codex reviews).
+const FINDING_SLACK: time::Duration = time::Duration::minutes(2);
+
+/// The round of `rounds` a thread opened at `t` belongs to: the newest round at or before
+/// `t` when `t` is within `FINDING_SLACK` of it (GitHub stamps a review's comments with it or
+/// just after), else the first round after `t` (a comment drafted before its review was
+/// submitted). Each thread has at most one round, so the slack never takes a later round's
+/// own findings. Rounds without a time get none.
+fn round_of(rounds: &[ReviewRound], t: OffsetDateTime) -> Option<usize> {
+    let timed = || {
+        rounds
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| Some((i, r.at?)))
+    };
+    timed()
+        .filter(|(_, at)| *at <= t)
+        .max_by_key(|(_, at)| *at)
+        .filter(|(_, at)| t - *at <= FINDING_SLACK)
+        .or_else(|| timed().filter(|(_, at)| *at > t).min_by_key(|(_, at)| *at))
+        .map(|(i, _)| i)
+}
+
+/// For each of `rounds` (oldest first), whether it left valid blocking findings: it was not
+/// clean, and a thread the reviewer opened in it (`round_of`) has a finding at or above
+/// `cutoff` whose last reply is no trusted rejection (`reply_verdict` in a reply Axle posted,
+/// or one by the PR's author: the agent replying as the owner; anyone else could copy the
+/// marker). A round whose time or threads are unknown (no time, not every thread read) is
+/// blocking: unknown data counts.
+pub fn blocking_rounds(
+    rounds: &[ReviewRound],
+    s: &PrSnapshot,
+    reviewer: &dyn ReviewService,
+    cutoff: Severity,
+) -> Vec<bool> {
+    let mut blocking: Vec<bool> = rounds
+        .iter()
+        .map(|r| !r.clean && (r.at.is_none() || !s.threads.complete))
+        .collect();
+    for t in &s.threads.items {
+        let Some(first) = &t.first else { continue };
+        if !reviewer
+            .finding(first)
+            .is_some_and(|sev| sev.blocks(cutoff))
+        {
+            continue;
+        }
+        let rejected = t.last.as_ref().is_some_and(|l| {
+            let trusted = is_axle_reply(l)
+                || l.author.as_ref().is_some_and(|a| {
+                    !reviewer.is_reviewer(a)
+                        && s.change.author.as_ref().is_some_and(|o| o.login == a.login)
+                });
+            trusted && reply_verdict(&l.body).is_some()
+        });
+        if rejected {
+            continue;
+        }
+        if let Some(i) = round_of(rounds, first.created_at)
+            && !rounds[i].clean
+        {
+            blocking[i] = true;
+        }
+    }
+    blocking
+}
+
+/// How many of `rounds` were re-checks: a round after one that was not blocking
+/// (`blocking_rounds`) does not count toward `review.max_rounds`.
+pub fn rechecks(blocking: &[bool]) -> usize {
+    blocking.windows(2).filter(|w| !w[0]).count()
+}
+
 /// A review bot on GitHub as `cfg` names it: its account's reviews and receipts are its
 /// rounds, a request is Axle's marker or its request words, a finding is its comment with a
 /// P-badge. Codex by default (`ReviewerConfig::default`).
@@ -484,6 +574,148 @@ pub(crate) mod tests {
 
     pub(crate) fn codex() -> Person {
         person("chatgpt-codex-connector[bot]", true)
+    }
+
+    #[test]
+    fn reply_verdict_reads_the_marker() {
+        assert_eq!(verdict_marker("invalid"), "<!-- axl:verdict=invalid -->");
+        assert_eq!(
+            reply_verdict("Not a bug: the lock is held.\n\n<!-- axl:verdict=invalid -->"),
+            Some("invalid")
+        );
+        assert_eq!(reply_verdict("<!-- axl:verdict=stale -->"), Some("stale"));
+        assert_eq!(reply_verdict("<!-- axl:verdict=bogus -->"), None);
+        assert_eq!(reply_verdict("fixed in abc1234"), None);
+    }
+
+    fn finding_thread(sev: &str, at: OffsetDateTime, last: Option<Comment>) -> Thread {
+        Thread {
+            resolved: true,
+            outdated: false,
+            path: None,
+            line: None,
+            side: None,
+            first: Some(comment(
+                "f",
+                codex(),
+                &format!("![{sev} Badge](https://img.shields.io/badge/{sev}-orange) fix"),
+                at,
+            )),
+            number: None,
+            repliers: Vec::new(),
+            last,
+        }
+    }
+
+    #[test]
+    fn rounds_whose_findings_were_all_rejected_are_not_blocking() {
+        let t1 = datetime!(2026-12-09 10:00 UTC);
+        let t2 = datetime!(2026-12-09 11:00 UTC);
+        let mut s = snapshot("cccccccc3");
+        s.reviews
+            .items
+            .push(review(codex(), "aaaaaaaa1", Some(1), t1));
+        s.reviews
+            .items
+            .push(review(codex(), "bbbbbbbb2", Some(2), t2));
+        let reject = |v: &str| {
+            Some(comment(
+                "r",
+                person("octo", false),
+                &format!("Wrong.\n\n{}", verdict_marker(v)),
+                t2 + time::Duration::minutes(5),
+            ))
+        };
+        // Round 1: a P1 (its comment a second after the review, as GitHub stamps them).
+        s.threads
+            .items
+            .push(finding_thread("P1", t1 + time::Duration::seconds(1), None));
+        // Round 2: two P1s, both rejected.
+        s.threads
+            .items
+            .push(finding_thread("P1", t2, reject("invalid")));
+        s.threads.items.push(finding_thread(
+            "P1",
+            t2 - time::Duration::seconds(3),
+            reject("stale"),
+        ));
+        let rounds = Codex.rounds(&s);
+        let blocking = blocking_rounds(&rounds, &s, &Codex, Severity::P2);
+        assert_eq!(blocking, [true, false]);
+        // A third round after round 2 would be a re-check; so far none was.
+        assert_eq!(rechecks(&blocking), 0);
+        assert_eq!(rechecks(&[true, false, true, false, false]), 2);
+        // Neither is a stranger's copy of the marker, nor the reviewer's own.
+        s.threads.items[1].last.as_mut().unwrap().author = Some(person("mallory", false));
+        assert_eq!(
+            blocking_rounds(&rounds, &s, &Codex, Severity::P2),
+            [true, true]
+        );
+        s.threads.items[1].last.as_mut().unwrap().author = Some(codex());
+        assert_eq!(
+            blocking_rounds(&rounds, &s, &Codex, Severity::P2),
+            [true, true]
+        );
+        // Axle's own attributed reply (the App's) is trusted.
+        s.threads.items[1].last = Some(comment(
+            "r2",
+            person("axle-engine[bot]", true),
+            &format!(
+                "Wrong.\n\n{}\n\n— mac/claude-code · axl-0123abcd\n{AXLE_REVIEW_REPLY_MARKER}",
+                verdict_marker("invalid")
+            ),
+            t2 + time::Duration::minutes(6),
+        ));
+        assert_eq!(
+            blocking_rounds(&rounds, &s, &Codex, Severity::P2),
+            [true, false]
+        );
+        // Below the cutoff a finding does not block.
+        assert_eq!(
+            blocking_rounds(&rounds, &s, &Codex, Severity::P0),
+            [false, false]
+        );
+        // Threads not all read: unknown, so blocking.
+        s.threads.complete = false;
+        assert_eq!(
+            blocking_rounds(&rounds, &s, &Codex, Severity::P0),
+            [true, true]
+        );
+    }
+
+    #[test]
+    fn a_review_soon_after_another_keeps_its_own_findings() {
+        // A clean review at 10:00, then one with a P1 at 10:01 (inside the slack).
+        let t1 = datetime!(2026-12-09 10:00 UTC);
+        let t2 = datetime!(2026-12-09 10:01 UTC);
+        let mut s = snapshot("cccccccc3");
+        s.reviews
+            .items
+            .push(review(codex(), "aaaaaaaa1", Some(0), t1));
+        s.reviews
+            .items
+            .push(review(codex(), "bbbbbbbb2", Some(1), t2));
+        s.threads.items.push(finding_thread("P1", t2, None));
+        let rounds = Codex.rounds(&s);
+        assert_eq!(
+            blocking_rounds(&rounds, &s, &Codex, Severity::P2),
+            [false, true]
+        );
+        // Stamped a second after its review, it still belongs to it.
+        s.threads.items[0].first.as_mut().unwrap().created_at = t2 + time::Duration::seconds(1);
+        assert_eq!(
+            blocking_rounds(&rounds, &s, &Codex, Severity::P2),
+            [false, true]
+        );
+        // Drafted before its review was submitted: the round after it.
+        s.threads.items[0].first.as_mut().unwrap().created_at = t1 + time::Duration::seconds(30);
+        let mut late = s.clone();
+        late.reviews.items[0].submitted_at = Some(t1 - time::Duration::minutes(5));
+        let rounds = Codex.rounds(&late);
+        assert_eq!(
+            blocking_rounds(&rounds, &late, &Codex, Severity::P2),
+            [false, true]
+        );
     }
 
     #[test]

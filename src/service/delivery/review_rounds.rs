@@ -61,24 +61,59 @@ pub fn file_digest(f: &PrFile) -> String {
 
 pub use crate::delivery::patch::patch_hash;
 
-/// The comment asking for review round `round` of `max` on `head`: the owner's `message`,
-/// then Axle's attribution line naming `owner`, `INCREMENTAL_GUIDANCE` (after round 1),
-/// `note` (why it was not posted as asked) when there is one, and `REQUEST_MARKER`.
+/// The round a request asks for: `round` of `review.max_rounds`, or with `counted: false` a
+/// re-check after a round without valid blocking findings, which does not count (`round` is
+/// then the rounds used so far). A bare number is a counted round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoundAsk {
+    pub round: i64,
+    pub counted: bool,
+}
+
+impl From<i64> for RoundAsk {
+    fn from(round: i64) -> Self {
+        Self {
+            round,
+            counted: true,
+        }
+    }
+}
+
+impl RoundAsk {
+    /// "round 2 of 5", or "re-check (not counted; 1 of 5 rounds used)".
+    pub fn label(self, max: i64) -> String {
+        if self.counted {
+            format!("round {} of {max}", self.round)
+        } else {
+            format!(
+                "re-check (not counted; {} of {max} rounds used)",
+                self.round
+            )
+        }
+    }
+}
+
+/// The comment asking for review round `round` of `max` on `head` (or a re-check,
+/// `RoundAsk::label`): the owner's `message`, then Axle's attribution line naming `owner`,
+/// `INCREMENTAL_GUIDANCE` (after round 1), `note` (why it was not posted as asked) when there
+/// is one, and `REQUEST_MARKER`.
 pub fn request_body(
     message: &str,
     owner: &str,
-    round: i64,
+    round: impl Into<RoundAsk>,
     max: i64,
     head: &str,
     note: Option<&str>,
 ) -> String {
+    let round = round.into();
     let short = &head[..head.len().min(7)];
     let mut body = format!(
-        "{}\n\n_Requested by Axle on behalf of {owner}, round {round} of {max}, head `{short}`_",
-        message.trim()
+        "{}\n\n_Requested by Axle on behalf of {owner}, {}, head `{short}`_",
+        message.trim(),
+        round.label(max)
     );
     // Round 1 has no earlier round to build on: it reviews the whole PR.
-    if round > 1 {
+    if round.round > 1 || !round.counted {
         body.push_str(&format!("\n_{INCREMENTAL_GUIDANCE}_"));
     }
     if let Some(note) = note {
@@ -167,8 +202,10 @@ impl DeliveryService {
         task: &Task,
         pr: &TaskPr,
         head: &str,
-        rounds: i64,
+        round: impl Into<RoundAsk>,
     ) -> Result<Requested, DeliveryError> {
+        let round = round.into();
+        let rounds = round.round;
         if crate::service::settings::effective_or_defaults(&*self.store, Some(task.project_id))
             .await
             .review_request_as()
@@ -194,7 +231,7 @@ impl DeliveryService {
             return Ok(Requested::Lost);
         }
         let posted = self
-            .post_request(client, task, &repo, number, head, rounds)
+            .post_request(client, task, &repo, number, head, round)
             .await;
         if let Requested::Failed(_) = &posted {
             self.store
@@ -224,8 +261,10 @@ impl DeliveryService {
         task: &Task,
         pr: &TaskPr,
         head: &str,
-        rounds: i64,
+        round: impl Into<RoundAsk>,
     ) -> Result<Requested, DeliveryError> {
+        let round = round.into();
+        let rounds = round.round;
         if crate::service::settings::effective_or_defaults(&*self.store, Some(task.project_id))
             .await
             .review_request_as()
@@ -251,7 +290,7 @@ impl DeliveryService {
             return Ok(Requested::Lost);
         }
         let posted = self
-            .post_request(client, task, &repo, number, head, rounds)
+            .post_request(client, task, &repo, number, head, round)
             .await;
         if matches!(posted, Requested::Posted | Requested::PostedWithApp(_)) {
             // Only the timeline's round: a failed write must not turn the post into an error.
@@ -282,7 +321,7 @@ impl DeliveryService {
         repo: &RepoRef,
         number: i64,
         head: &str,
-        rounds: i64,
+        round: RoundAsk,
     ) -> Requested {
         let settings =
             crate::service::settings::effective_or_defaults(&*self.store, Some(task.project_id))
@@ -327,7 +366,7 @@ impl DeliveryService {
         };
         let message = settings.review_request_message();
         let max = settings.review_max_rounds();
-        let body = request_body(&message, &owner, rounds, max, head, note.as_deref());
+        let body = request_body(&message, &owner, round, max, head, note.as_deref());
         match client.post_comment_as(repo, number, &body, poster).await {
             Ok(()) => match note {
                 Some(note) => Requested::PostedWithApp(note),
@@ -343,7 +382,7 @@ impl DeliveryService {
                 let note = "Posted with the GitHub App: review.request_as is pat, but GitHub \
                             refused your token on this repository (the server log says why)."
                     .to_string();
-                let body = request_body(&message, &owner, rounds, max, head, Some(&note));
+                let body = request_body(&message, &owner, round, max, head, Some(&note));
                 match client
                     .post_comment_as(repo, number, &body, Poster::Write)
                     .await
@@ -388,7 +427,10 @@ impl DeliveryService {
         max: i64,
     ) -> Result<bool, DeliveryError> {
         Ok(
-            match self.post_review_cap(client, task, pr, rounds, max).await? {
+            match self
+                .post_review_cap(client, task, pr, rounds, max, None)
+                .await?
+            {
                 CapNote::Marked => true,
                 CapNote::Already => false,
                 CapNote::Failed(e) => {
@@ -400,7 +442,8 @@ impl DeliveryService {
         )
     }
 
-    /// `note_review_cap`, saying what happened.
+    /// `note_review_cap`, saying what happened. `reviews`: the re-check ceiling
+    /// (`domain::review_ceiling`) was reached at that many reviews, under the cap.
     pub async fn post_review_cap(
         &self,
         client: Option<&GithubClient>,
@@ -408,6 +451,7 @@ impl DeliveryService {
         pr: &TaskPr,
         rounds: i64,
         max: i64,
+        reviews: Option<i64>,
     ) -> Result<CapNote, DeliveryError> {
         let (Some(number), Some(repo)) = (pr.number, RepoRef::parse(&pr.repo)) else {
             return Ok(CapNote::Already);
@@ -427,9 +471,14 @@ impl DeliveryService {
             return Ok(CapNote::Already);
         }
         if let Some(client) = client {
+            let what = match reviews {
+                Some(n) => format!(
+                    "Review re-check ceiling reached ({n} reviews, {rounds} of {max} counted rounds)"
+                ),
+                None => format!("Review cap reached ({rounds} of {max} rounds)"),
+            };
             let body = format!(
-                "Review cap reached ({rounds} of {max} rounds): Axle stops requesting reviews; \
-                 the owner decides.\n\n{CAP_MARKER}"
+                "{what}: Axle stops requesting reviews; the owner decides.\n\n{CAP_MARKER}"
             );
             if let Err(e) = client.post_comment(&repo, number, &body).await {
                 self.store
@@ -458,10 +507,11 @@ impl DeliveryService {
         task: &Task,
         pr: &TaskPr,
         head: &str,
-        rounds: i64,
+        round: impl Into<RoundAsk>,
         max: i64,
         ignored_at: Option<time::OffsetDateTime>,
     ) -> Result<bool, DeliveryError> {
+        let round = round.into();
         let Some(number) = pr.number else {
             return Ok(false);
         };
@@ -475,7 +525,7 @@ impl DeliveryService {
         let message = settings.review_request_message();
         let at = super::auto_complete::place(pr);
         // Round 1 reviews the whole PR (`request_body`).
-        let incremental = if rounds > 1 {
+        let incremental = if round.round > 1 || !round.counted {
             format!(", with this line under it: {INCREMENTAL_GUIDANCE}")
         } else {
             String::new()
@@ -497,11 +547,16 @@ impl DeliveryService {
             task,
             format!("Review round needed on PR #{number}{at}"),
             format!(
-                "Review round needed on PR #{number}{at} ({}): the reviewer's last round had \
-                 findings, they are resolved, and the head `{short}` has not been reviewed \
-                 (round {rounds} of {max}). {why} comment `{message}` on the PR yourself (as \
+                "Review round needed on PR #{number}{at} ({}): {}, and the head `{short}` has \
+                 not been reviewed ({}). {why} comment `{message}` on the PR yourself (as \
                  the owner, not as a bot), once{incremental}.",
-                pr.url
+                pr.url,
+                if round.counted {
+                    "the reviewer's last round had findings, they are resolved"
+                } else {
+                    "the reviewer's last round had no valid blocking findings"
+                },
+                round.label(max)
             ),
             true,
         );

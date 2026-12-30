@@ -3369,7 +3369,8 @@ async fn sink_needs(
 }
 
 /// "Review cap reached" cards: open tasks whose open PR has as many review rounds as its
-/// project's `review.max_rounds`, or more. Derived on each read, so a card shows once per PR
+/// project's `review.max_rounds`, or more, or reached the re-check ceiling
+/// (`ReviewMarks::ceiling_reached`). Derived on each read, so a card shows once per PR
 /// and goes away when the cap is raised above the count, requests are turned off, the PR
 /// closes or merges, or the task ends. Oldest first. Then "Review round needed" cards: open
 /// PRs under the cap whose head needs a round Axle could not request (no write token), until
@@ -3421,7 +3422,7 @@ async fn review_cap_needs(
         }
         let cap = effective.review_max_rounds();
         let at = pr.checked_at.unwrap_or(task.updated_at);
-        if pr.review_rounds >= cap {
+        if pr.review_marks.capped(pr.review_rounds, cap) {
             capped.push((task, pr, cap, at));
         } else if let Some(head) = pr.head_sha.as_deref()
             && pr
@@ -3454,10 +3455,21 @@ async fn review_cap_needs(
                 None => None,
             },
             task_title: None,
-            preview: Some(format!(
-                "{} of {cap} review rounds on PR #{number}",
-                pr.review_rounds
-            )),
+            preview: Some(
+                if pr.review_rounds >= cap && pr.review_marks.next_counted() {
+                    format!(
+                        "{} of {cap} review rounds on PR #{number}",
+                        pr.review_rounds
+                    )
+                } else {
+                    format!(
+                        "Re-check ceiling reached on PR #{number}: {} reviews, {} of {cap} counted \
+                     rounds",
+                        pr.review_marks.codex_commits.len(),
+                        pr.review_rounds
+                    )
+                },
+            ),
             plan_html: None,
             plan_only: false,
             plan_model: None,

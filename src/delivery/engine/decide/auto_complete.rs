@@ -2031,7 +2031,11 @@ mod tests {
             p.ci_state = ci_of(s).0;
             p.review_state = review_state_of(s);
             p.checked_at = Some(s.taken_at);
-            let facts = crate::delivery::engine::project::review_facts(s, c.reviewer);
+            let facts = crate::delivery::engine::project::review_facts(
+                s,
+                c.reviewer,
+                c.review_blocking_severity,
+            );
             p.review_marks.codex_commits = facts.codex_commits;
             p.review_marks.codex_clean_commits = facts.codex_clean_commits;
             p.review_marks.requested_head = head_of(marks, REQUESTED_HEAD);

@@ -104,6 +104,7 @@ fn kind(rule: &str) -> ActionKind {
         "review_round" => ActionKind::RequestReview {
             service: "codex",
             round: 2,
+            counted: true,
         },
         "stack_retarget" => ActionKind::RetargetPr {
             parent: 8,

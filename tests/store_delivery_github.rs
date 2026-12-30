@@ -1378,6 +1378,8 @@ store_matrix!(record_reviews_scopes_findings_by_repo, |store: Arc<
                 state: web.review_state,
                 codex_commits: vec![],
                 codex_clean_commits: vec![],
+                rechecks: 0,
+                next_counted: true,
                 findings: Vec::new(),
                 settled: Vec::new(),
                 present: Some(Vec::new()),

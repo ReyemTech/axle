@@ -600,6 +600,15 @@
     "name": "pr_thread_reply",
     "description": "Identity is automatic; never pass ids or tokens for yourself. Identity is automatic; never pass ids or tokens for yourself. Reply to and optionally resolve a review thread on a PR linked to a task you actively own. The server checks ownership and thread-to-PR linkage. If reply_as is agent, or the App lacks write permission, it returns the GitHub CLI fallback.",
     "inputSchema": {
+      "$defs": {
+        "ReplyVerdictParam": {
+          "enum": [
+            "invalid",
+            "stale"
+          ],
+          "type": "string"
+        }
+      },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "body": {
@@ -620,6 +629,17 @@
         "thread": {
           "description": "GitHub GraphQL review-thread node id.",
           "type": "string"
+        },
+        "verdict": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReplyVerdictParam"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Your verdict on the finding when you reject it: `invalid` (the reviewer was wrong) or\n`stale` (it no longer applies). Written as a hidden marker in the reply, so a round\nwhose blocking findings were all rejected does not count toward `review.max_rounds`.\nOmit it when you fixed the finding."
         }
       },
       "required": [

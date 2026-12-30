@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use super::auto_complete::{AutoOutcome, place};
 use super::github::{MAX_REVIEW_ITEMS, quote};
-use super::review_rounds::{CapNote, Requested};
+use super::review_rounds::{CapNote, Requested, RoundAsk};
 use super::{DeliveryError, DeliveryService};
 use crate::delivery::engine::decide::ReopenFindings;
 use crate::delivery::github::client::{GhError, GithubClient, StackError};
@@ -786,13 +786,15 @@ impl DeliveryService {
         task: &Task,
         pr: &TaskPr,
         head: &str,
-        round: i64,
+        round: impl Into<RoundAsk>,
         again: bool,
     ) -> Result<Effect, DeliveryError> {
+        let ask = round.into();
+        let round = ask.round;
         let requested = if again {
-            self.rerequest_round(client, task, pr, head, round).await?
+            self.rerequest_round(client, task, pr, head, ask).await?
         } else {
-            self.request_round(client, task, pr, head, round).await?
+            self.request_round(client, task, pr, head, ask).await?
         };
         if matches!(requested, Requested::Posted | Requested::PostedWithApp(_)) {
             // The engine's own record that it posted this request and of the threads resolved
@@ -815,11 +817,14 @@ impl DeliveryService {
                 );
             }
         }
+        let what = if ask.counted {
+            format!("review round {round}")
+        } else {
+            format!("a review re-check ({round} rounds used)")
+        };
         Ok(match requested {
-            Requested::Posted => Effect::Done(format!("requested review round {round}")),
-            Requested::PostedWithApp(note) => {
-                Effect::Done(format!("requested review round {round} ({note})"))
-            }
+            Requested::Posted => Effect::Done(format!("requested {what}")),
+            Requested::PostedWithApp(note) => Effect::Done(format!("requested {what} ({note})")),
             Requested::Lost => Effect::Already("a request for this head is marked already".into()),
             Requested::Failed(e) => Effect::Forge(e),
         })
@@ -832,16 +837,21 @@ impl DeliveryService {
         task: &Task,
         pr: &TaskPr,
         head: &str,
-        round: i64,
+        round: impl Into<RoundAsk>,
         max: i64,
         ignored_at: Option<OffsetDateTime>,
     ) -> Result<Effect, DeliveryError> {
+        let round = round.into();
         Ok(
             if self
                 .review_round_wanted(task, pr, head, round, max, ignored_at)
                 .await?
             {
-                Effect::Done(format!("told the owner review round {round} is needed"))
+                Effect::Done(if round.counted {
+                    format!("told the owner review round {} is needed", round.round)
+                } else {
+                    "told the owner a review re-check is needed".to_string()
+                })
             } else {
                 Effect::Already("the owner was told for this head already".into())
             },
@@ -856,13 +866,14 @@ impl DeliveryService {
         pr: &TaskPr,
         rounds: i64,
         max: i64,
+        reviews: Option<i64>,
     ) -> Result<Effect, DeliveryError> {
         if !pr.review_marks.cap_reached {
             self.reach_review_cap(task, pr).await?;
         }
         Ok(
             match self
-                .post_review_cap(Some(client), task, pr, rounds, max)
+                .post_review_cap(Some(client), task, pr, rounds, max, reviews)
                 .await?
             {
                 CapNote::Marked => {

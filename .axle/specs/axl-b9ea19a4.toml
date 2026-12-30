@@ -1,0 +1,20 @@
+# given: an open PR whose reviewer round on the previous head was clean, review.max_rounds 5, stored review_rounds 1, and a new head with a changed patch
+# when: Axle requests a review on the new head
+# then: the comment says 're-check (not counted; 1 of 5 rounds used)' with the head, has no 'round 2 of 5', and stored review_rounds stays 1
+[[spec]]
+name = "recheck-after-clean-round-is-not-counted"
+run = "cargo nextest run --features pg-tests -E 'test(/^engine_review_request::recheck_after_clean_round_is_not_counted/)'"
+
+# given: an open PR whose last reviewer round left a resolved P1 thread and a new head with a changed patch
+# when: Axle requests the next review
+# then: the comment says 'round 2 of 5' and stored review_rounds becomes 2
+[[spec]]
+name = "round-after-blocking-findings-is-counted"
+run = "cargo nextest run --features pg-tests -E 'test(/^engine_review_request::round_after_blocking_findings_is_counted/)'"
+
+# given: a PR snapshot with three reviewer rounds: P1 finding, clean, then (after a push) a P3-only finding, with blocking severity P2
+# when: the engine projects the snapshot's review facts onto the task's PR
+# then: review_rounds is 2 while all three commits are recorded as reviewed
+[[spec]]
+name = "stored-rounds-skip-rechecks"
+run = "cargo nextest run --features pg-tests -E 'test(/^engine_project::stored_rounds_skip_rechecks/)'"

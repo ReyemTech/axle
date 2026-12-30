@@ -1168,7 +1168,9 @@ CI escalation applies using the configured delay.
   actions, not task-thread note text.
 - **Review cap reached**: an open task whose open PR has as many review rounds (commits Codex
   reviewed, counted by the [GitHub source](delivery.md#review-rounds-and-findings)) as its
-  project's [`review.max_rounds`](#settings), or more: "5 of 5 review rounds on PR #12", with
+  project's [`review.max_rounds`](#settings), or more: "5 of 5 review rounds on PR #12", or
+  that reached the re-check ceiling (twice the cap in reviews, re-checks included): "Re-check
+  ceiling reached on PR #12: 10 reviews, 2 of 5 counted rounds", with
   **Open the PR** and a link to the task. Axle stops requesting reviews at the cap and never
   auto-completes the task. The card
   shows once per PR and goes away when you raise the setting above the count, the PR closes
@@ -1380,7 +1382,8 @@ conversation. The **Timeline** panel spans the page below both.
   review work: an **Open PR to merge** link and a status line, for example
   "CI passing · mergeable · approved · 2 of 5 review rounds" (CI state, whether GitHub can
   merge it, review state, review rounds against [`review.max_rounds`](#settings), or "review
-  cap reached"). Under it, the PR's open review findings (Codex comments with a P0 to P3
+  cap reached", or "review re-check ceiling reached"). Re-checks after a round without valid
+  blocking findings do not count. Under it, the PR's open review findings (Codex comments with a P0 to P3
   badge) in two lists: **Blocking** (at or above the project's
   [`review.blocking_severity`](#settings), most severe first) and **Not blocking**, each with
   its severity, title, file and line, linking to the comment; findings answered in their

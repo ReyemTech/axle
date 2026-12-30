@@ -38,6 +38,12 @@ pub struct ReviewFacts {
     pub codex_commits: Vec<String>,
     /// The commits of those whose round was clean (no findings in its summary).
     pub codex_clean_commits: Vec<String>,
+    /// How many of `codex_commits` were re-checks (`engine::review::rechecks`): they do not
+    /// count toward `review.max_rounds`.
+    pub rechecks: usize,
+    /// Whether a round requested now would count (the last round had valid blocking
+    /// findings, or none is known).
+    pub next_counted: bool,
     /// Review threads whose first comment carries a severity badge.
     pub findings: Vec<crate::store::NewFinding>,
     /// Findings settled now: answered (a reply by someone else) or outdated.
@@ -630,7 +636,10 @@ impl DeliveryService {
         );
         let new_commits = known.len() > pr.review_marks.codex_commits.len()
             || clean != pr.review_marks.codex_clean_commits;
-        let rounds = known.len() as i64 + i64::from(pending);
+        // Re-checks do not count; a pending request counts only when it asks for a counted
+        // round. Commits known only from earlier reads count.
+        let rounds = (known.len() - facts.rechecks.min(known.len())) as i64
+            + i64::from(pending && facts.next_counted);
         let stored = self.store.review_findings(task.id).await?;
         let findings: Vec<_> = facts
             .findings

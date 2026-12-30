@@ -148,7 +148,7 @@ async fn rejects_non_owner_before_github_mutation() {
     );
     assert!(matches!(
         service
-            .reply(&f.other, f.task, "thread", "fixed", true)
+            .reply(&f.other, f.task, "thread", "fixed", true, None)
             .await,
         Err(ReplyError::NotOwner)
     ));
@@ -183,7 +183,7 @@ async fn rejects_sibling_session_before_github_mutation() {
     );
     assert!(matches!(
         service
-            .reply(&sibling, f.task, "thread", "fixed", true)
+            .reply(&sibling, f.task, "thread", "fixed", true, None)
             .await,
         Err(ReplyError::NotOwner)
     ));
@@ -202,7 +202,7 @@ async fn rejects_lapsed_claim_before_github_mutation() {
     );
     assert!(matches!(
         service
-            .reply(&f.owner, f.task, "thread", "fixed", true)
+            .reply(&f.owner, f.task, "thread", "fixed", true, None)
             .await,
         Err(ReplyError::NotOwner)
     ));
@@ -221,7 +221,7 @@ async fn rejects_thread_for_another_linked_pull_request() {
     );
     assert!(matches!(
         service
-            .reply(&f.owner, f.task, "thread", "fixed", true)
+            .reply(&f.owner, f.task, "thread", "fixed", true, None)
             .await,
         Err(ReplyError::ThreadMismatch)
     ));
@@ -249,7 +249,7 @@ async fn agent_mode_returns_fallback_without_posting() {
         f.clock.clone(),
     );
     let result = service
-        .reply(&f.owner, f.task, "thread", "fixed", true)
+        .reply(&f.owner, f.task, "thread", "fixed", true, None)
         .await
         .unwrap();
     assert_eq!(result.reply_as, "agent");
@@ -284,7 +284,7 @@ async fn agent_mode_returns_fallback_with_read_only_server_credentials() {
     let service = ReviewThreadReplyService::new(f.store.clone(), github, f.clock.clone());
 
     let result = service
-        .reply(&f.owner, f.task, "thread", "fixed", true)
+        .reply(&f.owner, f.task, "thread", "fixed", true, None)
         .await
         .unwrap();
 
@@ -312,7 +312,7 @@ async fn app_permission_failure_returns_agent_fallback() {
         f.clock.clone(),
     );
     let result = service
-        .reply(&f.owner, f.task, "thread", "fixed", true)
+        .reply(&f.owner, f.task, "thread", "fixed", true, None)
         .await
         .unwrap();
     assert_eq!(result.reply_as, "agent");
@@ -347,7 +347,7 @@ async fn app_http_permission_failure_returns_agent_fallback() {
         f.clock.clone(),
     );
     let result = service
-        .reply(&f.owner, f.task, "thread", "fixed", true)
+        .reply(&f.owner, f.task, "thread", "fixed", true, None)
         .await
         .unwrap();
     assert_eq!(result.reply_as, "agent");
@@ -393,7 +393,7 @@ async fn pat_mode_posts_with_selected_pat_credential() {
     ));
     let service = ReviewThreadReplyService::new(f.store.clone(), github, f.clock.clone());
     let result = service
-        .reply(&f.owner, f.task, "thread", "fixed", false)
+        .reply(&f.owner, f.task, "thread", "fixed", false, None)
         .await
         .unwrap();
     assert_eq!(result.reply_as, "pat");

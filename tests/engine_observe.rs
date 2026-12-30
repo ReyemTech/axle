@@ -1367,6 +1367,7 @@ store_matrix!(deployments_failure_keeps_the_release_facts, |store: Arc<
         review_max_rounds: 3,
         review_timeout: Duration::minutes(30),
         first_round_wait: Duration::minutes(15),
+        review_blocking_severity: axle::domain::Severity::P2,
         can_write: false,
         reviewer: &Codex,
         auto_complete: true,

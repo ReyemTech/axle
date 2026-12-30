@@ -94,12 +94,18 @@ mod tests {
             ActionKind::RequestReview {
                 service: "codex",
                 round: 2,
+                counted: true,
             },
             ActionKind::NoteReviewWanted {
                 round: 2,
+                counted: true,
                 ignored_at: None,
             },
-            ActionKind::NoteReviewCap { rounds: 3, max: 3 },
+            ActionKind::NoteReviewCap {
+                rounds: 3,
+                max: 3,
+                reviews: None,
+            },
             ActionKind::NoteConflict {
                 base: "main".into(),
                 parent: None,

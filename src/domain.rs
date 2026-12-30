@@ -1562,6 +1562,32 @@ impl ReviewMarks {
         sha_listed(&self.codex_clean_commits, sha)
     }
 
+    /// Whether the reviewer reviewed `review_ceiling(max)` commits or more: re-checks don't
+    /// count toward `review.max_rounds`, but Axle stops requesting there anyway.
+    pub fn ceiling_reached(&self, max: i64) -> bool {
+        max > 0 && self.codex_commits.len() as i64 >= review_ceiling(max)
+    }
+
+    /// Whether the next round would count toward `review.max_rounds`, as far as the stored
+    /// marks tell: not after a clean round (the newest reviewed commit is clean). The engine
+    /// also skips counting after findings below the cutoff or all rejected, which the marks
+    /// do not keep.
+    pub fn next_counted(&self) -> bool {
+        self.codex_commits
+            .last()
+            .is_none_or(|last| !self.codex_clean(last))
+    }
+
+    /// `review_capped` for a PR with `rounds` counted rounds and these marks.
+    pub fn capped(&self, rounds: i64, max: i64) -> bool {
+        review_capped(
+            rounds,
+            max,
+            self.next_counted(),
+            self.codex_commits.len() as i64,
+        )
+    }
+
     /// `codex_commits` as stored: space-separated.
     pub fn codex_text(&self) -> String {
         self.codex_commits.join(" ")
@@ -1571,6 +1597,20 @@ impl ReviewMarks {
     pub fn parse_codex(text: &str) -> Vec<String> {
         text.split_whitespace().map(str::to_string).collect()
     }
+}
+
+/// How many reviews (counted rounds and re-checks together) a PR gets at most under
+/// `review.max_rounds = max`: twice the cap.
+pub fn review_ceiling(max: i64) -> i64 {
+    max.saturating_mul(2)
+}
+
+/// Whether Axle stops requesting reviews on a PR (the cap note, never auto-complete): the
+/// next round would count (`next_counted`) and `rounds` counted rounds reach `max`
+/// (`review.max_rounds`), or `reviews` (counted rounds and re-checks) reach the re-check
+/// ceiling. A re-check due at the cap is still requested.
+pub fn review_capped(rounds: i64, max: i64, next_counted: bool, reviews: i64) -> bool {
+    (next_counted && rounds >= max) || (max > 0 && reviews >= review_ceiling(max))
 }
 
 /// Whether `sha` is in `list`, a prefix of either side matching (receipts may give 7+ chars).

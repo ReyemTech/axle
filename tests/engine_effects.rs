@@ -874,6 +874,7 @@ store_matrix!(engine_effect_no_write_credential_is_named, |store: Arc<
         kind: ActionKind::RequestReview {
             service: "codex",
             round: 2,
+            counted: true,
         },
         idempotency_key: "k".into(),
         reason: "r".into(),
