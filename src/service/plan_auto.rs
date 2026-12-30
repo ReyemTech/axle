@@ -471,6 +471,7 @@ mod tests {
                 declared: &[declared.to_string()],
                 tiers: &tiers,
                 plan_low: &[],
+                order: false,
             })
         };
         for p in [
@@ -505,6 +506,7 @@ mod tests {
             declared: &["vendor.v1".to_string()],
             tiers: &dotted,
             plan_low: &[],
+            order: false,
         });
         assert!(
             v.failures.iter().any(|f| f.code == "path_high"),
@@ -527,6 +529,7 @@ mod tests {
                 declared: &[declared.to_string()],
                 tiers: &workflows,
                 plan_low: &[],
+                order: false,
             });
             assert!(
                 v.failures.iter().any(|f| f.code == "path_high"),
