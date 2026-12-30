@@ -1,0 +1,26 @@
+# .axle/specs/axl-8e3049fe.toml: worktree cleanup removes every PR worktree of a task, not only the recorded one
+
+# Given a done task with two managed worktrees on this host on branches <short> and <short>-2, the
+# workspace recording the first, each branch with a merged acme/app PR at its head.
+# When axl worktree cleanup run.
+# Then exit 0, both lines start with removed, both directories are gone, both branches are deleted.
+[[spec]]
+name = "every-pr-worktree-removed"
+run = "cargo nextest run -E 'test(/^worktree_cleanup::worktree_cleanup_removes_every_pr_worktree_of_a_task/)'"
+expect = "fail"
+
+# Given the same task with a third managed worktree on a branch no PR names.
+# When axl worktree cleanup run.
+# Then its line starts with kept and contains 'mismatch: task', and the directory and branch remain.
+[[spec]]
+name = "second-worktree-without-pr-is-mismatch"
+run = "cargo nextest run -E 'test(/^worktree_cleanup::worktree_cleanup_keeps_a_second_worktree_without_a_pr/)'"
+expect = "fail"
+
+# Given the current moved and far fixtures.
+# When preview and run.
+# Then the existing worktree_cleanup tests pass unchanged.
+[[spec]]
+name = "existing-guards-hold"
+run = "cargo nextest run -E 'test(/^worktree_cleanup::/)'"
+expect = "fail"
