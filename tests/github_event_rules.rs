@@ -570,6 +570,31 @@ async fn security_alert_webhook_skips_a_malformed_alert() {
 }
 
 #[tokio::test]
+async fn security_alert_webhook_fails_when_an_alert_cannot_be_re_read() {
+    let f = fixture().await;
+    axle::service::settings::set(
+        &*f.store,
+        f.clock.now(),
+        SettingScope::Project(f.project.id),
+        "work.triggers",
+        &json!({"security": {"on": "security_alert", "min_severity": "low"}}),
+    )
+    .await
+    .unwrap();
+    f.stub.get(
+        "/repos/acme/web/dependabot/alerts/41",
+        vec![StubResponse::status(502)],
+    );
+    let hints = vec![WebhookHint::Alert {
+        kind: "dependabot".into(),
+        number: 41,
+    }];
+    // An error makes the forge worker retry the delivery instead of settling it.
+    assert!(f.rules.observe(&repo(), &hints).await.is_err());
+    assert!(f.tasks().await.is_empty());
+}
+
+#[tokio::test]
 async fn security_alert_reconcile_catches_up_missed_closures() {
     let f = fixture().await;
     axle::service::settings::set(

@@ -113,7 +113,8 @@ struct RepoRow {
 }
 
 /// Logs and skips an alert GitHub answered badly (`None`), so one alert cannot end the pass;
-/// it is not marked handled, so the next pass retries it. Store and task errors propagate.
+/// it is not marked handled, so the next pass retries it. Store and task errors propagate. The
+/// reconcile pass uses it; the webhook path propagates a failed re-read so the delivery retries.
 fn skip_bad_alert(
     result: Result<usize, TaskSourceError>,
     kind: &str,
@@ -122,12 +123,16 @@ fn skip_bad_alert(
 ) -> Result<Option<usize>, TaskSourceError> {
     match result {
         Ok(n) => Ok(Some(n)),
-        Err(TaskSourceError::Adapter(e)) => {
-            eprintln!("axl: security_alert rules: skip {kind} alert #{number} for {repo}: {e}");
+        Err(e @ TaskSourceError::Adapter(_)) => {
+            log_skip(kind, number, repo, &e);
             Ok(None)
         }
         Err(e) => Err(e),
     }
+}
+
+fn log_skip(kind: &str, number: i64, repo: &RepoRef, e: &TaskSourceError) {
+    eprintln!("axl: security_alert rules: skip {kind} alert #{number} for {repo}: {e}");
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -365,13 +370,10 @@ impl GithubEventRules {
         }) {
             for (project, _, rules) in &targets {
                 for rule in rules.iter().filter(|r| r.on == "security_alert") {
-                    let result = self
+                    // A failed re-read propagates, so the delivery is retried.
+                    changed += self
                         .observe_alert(project, rule, repo, alert.0, alert.1)
-                        .await;
-                    let Some(n) = skip_bad_alert(result, alert.0, alert.1, repo)? else {
-                        break;
-                    };
-                    changed += n;
+                        .await?;
                 }
             }
         }
@@ -657,7 +659,15 @@ impl GithubEventRules {
         if !matches!(kind, "dependabot" | "code_scanning") || number <= 0 {
             return Ok(0);
         }
-        let alert = alert_state(kind, body)?;
+        // A malformed alert is skipped, not fatal: it is not marked handled, so a later
+        // read retries it.
+        let alert = match alert_state(kind, body) {
+            Ok(alert) => alert,
+            Err(e) => {
+                log_skip(kind, number, repo, &e);
+                return Ok(0);
+            }
+        };
         let host = format!("{}/{}/{repo}/{kind}/{number}", project.id, rule.name);
         let previous = self
             .store
