@@ -470,12 +470,17 @@ on an idle machine.
 
 | `-Zthreads` | Full lib rebuild | Lib edit (mean of 3) |
 |---|---|---|
-| 1 | 128.5 | **14.3** |
-| 4 | **39.3** | 17.7 |
+| 1 | 128.5 (invalid, see below) | **14.3** |
+| 4 | 39.3 | 17.7 |
 | 8 | 52.3 | 24.4 |
 
-threads=8 is slower than threads=4: `codegen_crate` grows from 25 s to 34 s. On an edit,
-every value above 1 costs time.
+**The full-rebuild column does not compare like with like.** The script deleted the target
+dir just before the threads=1 run, so that run's 128.5 s also compiled every dependency. The
+threads=4 and threads=8 runs reused those dependencies. Between 4 and 8, the comparison is
+fair: threads=8 is slower, because `codegen_crate` grows from 25 s to 34 s. The script now
+builds the dependencies once, untimed, before the loop. The edit column was measured warm
+and stands: on an edit, every value above 1 costs time. **Open item:** rerun the threads
+stage with warm dependencies to get a valid threads=1 rebuild time.
 
 ### M7 Front end vs codegen vs link (`-Ztime-passes`, one-line lib edit)
 
@@ -517,8 +522,9 @@ askama's `include_bytes!` also embeds 1.75 MB of templates and static files.
 - **Candidates to move out of the hot crate:** askama `Template` (168k lines) and serde
   `Deserialize` (158k). A crate that holds the templates or the wire types would take this
   expansion off every edit elsewhere.
-- **`-Zthreads=4` helps only full rebuilds** (128 → 39 s). It slows edits, so do not
-  recommend it for the edit loop.
+- **More `-Zthreads` slow the edit loop** (14.3 → 17.7 → 24.4 s for 1, 4, 8), so do not
+  recommend it there. Whether it helps full rebuilds is unproven until the warm-deps rerun:
+  the 128 → 39 s comparison included the dependency build in the threads=1 time.
 - **Cranelift** halves cold builds. Decide on it for edits only after the idle rerun.
 
 ## Measurement plan (to run on a quiet machine)

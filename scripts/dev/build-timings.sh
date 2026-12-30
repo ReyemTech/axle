@@ -156,8 +156,11 @@ threads() {
   export RUSTUP_TOOLCHAIN=nightly
   use_target threads
   rm -rf "$CARGO_TARGET_DIR"
+  # Untimed: build the dependencies once, so every timed config rebuilds only the lib.
+  cargo rustc --lib >"$OUT/threads-warm.txt" 2>&1 || return 1
   local n i f=src/service/tasks.rs
   for n in 1 4 8; do
+    touch src/lib.rs
     time_it threads-lib-rebuild "threads-$n" cargo rustc --lib -- -Zthreads=$n -Ztime-passes
     cp "$OUT/last.log" "$OUT/threads-$n-rebuild.txt"
     for ((i = 1; i <= RUNS; i++)); do
