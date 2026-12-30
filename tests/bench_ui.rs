@@ -324,14 +324,9 @@ mod scope_filter {
             .unwrap_or_else(|e| panic!("bench variant step failed: {e}"));
     }
 
-    #[ignore = "benchmark: run with --ignored --nocapture"]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn postgres() {
-        let (store, schema) = crate::common::pg_store().await;
-        let raw = crate::common::RawDb::Postgres(schema.pool().await);
-        let admin = schema.admin_pool().await;
-        // The app role with the default scope bound, as the store's reads run.
-        let app = sqlx::postgres::PgPoolOptions::new()
+    /// The app role with the default scope bound, as the store's reads run.
+    async fn app_pool(schema: &crate::common::pg::TestSchema) -> sqlx::PgPool {
+        sqlx::postgres::PgPoolOptions::new()
             .max_connections(1)
             .after_connect(|conn, _| {
                 Box::pin(async move {
@@ -346,7 +341,16 @@ mod scope_filter {
             })
             .connect_with(schema.options_as(crate::common::APP_ROLE))
             .await
-            .expect("connect as the app role");
+            .expect("connect as the app role")
+    }
+
+    #[ignore = "benchmark: run with --ignored --nocapture"]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn postgres() {
+        let (store, schema) = crate::common::pg_store().await;
+        let raw = crate::common::RawDb::Postgres(schema.pool().await);
+        let admin = schema.admin_pool().await;
+        let app = app_pool(&schema).await;
         let outcome =
             crate::common::catch_body(body(store, raw.clone(), admin.clone(), app.clone())).await;
         app.close().await;
@@ -463,6 +467,153 @@ mod scope_filter {
                     println!("        {line}");
                 }
             }
+        }
+    }
+
+    /// Task-thread history: an orchestrator (agent 2) that created every closed task and one
+    /// live task in a hundred, ten posts by agent 7 in every task thread, all acked by the
+    /// orchestrator but its twenty newest. Times `inbox(agent)` and `unread_count(agent)` at
+    /// that history (`1x`), then again after thirty more acked posts in every closed task
+    /// (`4x`), with the same unread mail; each phase reads the inbox once untimed first, as
+    /// the orchestrator's previous read would have. Prints `EXPLAIN (ANALYZE, BUFFERS)` of
+    /// the agent `unread_count` under a custom and a generic plan in each phase.
+    ///
+    /// ```sh
+    /// AXL_BENCH_SCALE=1 AXL_TEST_PG_URL=… cargo test --release --features pg-tests --test misc bench_ui::scope_filter::task_history -- --ignored --nocapture
+    /// ```
+    #[ignore = "benchmark: run with --ignored --nocapture"]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn task_history() {
+        let (store, schema) = crate::common::pg_store().await;
+        let raw = crate::common::RawDb::Postgres(schema.pool().await);
+        let app = app_pool(&schema).await;
+        let outcome =
+            crate::common::catch_body(task_history_body(store, raw.clone(), app.clone())).await;
+        app.close().await;
+        raw.close().await;
+        schema.drop().await;
+        crate::common::resume(outcome);
+    }
+
+    async fn task_history_body(
+        store: Arc<dyn axle::store::Store>,
+        raw: common::RawDb,
+        app: sqlx::PgPool,
+    ) {
+        let token = common::token(&*store).await;
+        let scale = common::bench::scale() / 0.1;
+        let n = |x: f64| (x * scale) as i64;
+        let mut sizes = Sizes::at(0.0);
+        sizes.tasks = n(500.0);
+        sizes.sessions = n(600.0);
+        let seeder = Seeder::new(raw.clone(), token, sizes).await;
+        seeder.base().await;
+        seeder.tasks().await;
+        let (agent, session) = (common::bench::id_of(2, 2), common::bench::id_of(3, 2));
+        let (poster, poster_session) = (common::bench::id_of(2, 7), common::bench::id_of(3, 7));
+        let tasks = seeder.sizes.tasks;
+        raw.execute(&format!(
+            "UPDATE tasks SET created_by_agent_id = '{agent}'
+               FROM generate_series(0::bigint, {tasks} - 1) n(i)
+              WHERE tasks.id = ('00000014-0000-4000-8000-' || lpad(to_hex(i), 12, '0'))::uuid
+                AND (i % 20 < 15 OR i % 100 = 15)"
+        ))
+        .await;
+        // `posts` posts in each thread `which` selects, oldest task first; the orchestrator
+        // acks each but `unread` of the newest.
+        let post = |posts: i64, which: &str, unread: i64| {
+            format!(
+                "WITH new AS (
+                   INSERT INTO messages (scope_id, id, project_id, from_agent_id, from_session_id,
+                                         to_kind, to_id, task_id, subject, body, importance,
+                                         created_at, kind)
+                   SELECT t.scope_id, gen_random_uuid(), t.project_id, '{poster}',
+                          '{poster_session}', 'task', t.id, t.id, 'post', 'bench task post',
+                          'normal', t.created_at + k * interval '1 minute', 'message'
+                     FROM tasks t CROSS JOIN generate_series(1, {posts}) k
+                    WHERE {which}
+                    ORDER BY t.created_at, k
+                   RETURNING id, seq, task_id, scope_id)
+                 INSERT INTO message_recipients (scope_id, message_id, recipient_agent_id,
+                                                 delivered_at, read_at, acked_at)
+                 SELECT new.scope_id, new.id, '{agent}', now(), now(), now()
+                   FROM new JOIN tasks t ON t.id = new.task_id
+                  WHERE (t.owner_agent_id = '{agent}' OR t.created_by_agent_id = '{agent}')
+                    AND new.seq NOT IN (
+                        SELECT n2.seq FROM new n2 JOIN tasks t2 ON t2.id = n2.task_id
+                         WHERE t2.owner_agent_id = '{agent}' OR t2.created_by_agent_id = '{agent}'
+                         ORDER BY n2.seq DESC LIMIT {unread})"
+            )
+        };
+        let to_agent = axle::store::Recipient::Agent {
+            agent: axle::domain::AgentId::from(agent),
+            session: axle::domain::SessionId::from(session),
+        };
+        let filter = axle::store::InboxFilter {
+            limit: Some(axle::ui::activity::INBOX_LIMIT),
+            ..Default::default()
+        };
+        for (phase, posts, which, unread) in [
+            ("1x", 10, "TRUE", 20),
+            ("4x", 30, "t.status IN ('done', 'cancelled')", 0),
+        ] {
+            raw.execute(&post(posts, which, unread)).await;
+            raw.execute("ANALYZE").await;
+            let total = raw
+                .count("SELECT COUNT(*) FROM messages WHERE to_kind = 'task'")
+                .await;
+            // The orchestrator's previous read.
+            store
+                .inbox(to_agent, &filter, time::OffsetDateTime::now_utc())
+                .await
+                .unwrap();
+            let label = |what: &str| format!("task-mail {what} history {phase}");
+            let items = common::bench::timed("postgres", &label("inbox(agent)"), RUNS, || {
+                let (store, filter) = (store.clone(), filter.clone());
+                async move {
+                    store
+                        .inbox(to_agent, &filter, time::OffsetDateTime::now_utc())
+                        .await
+                        .unwrap()
+                        .len()
+                }
+            })
+            .await;
+            let unread =
+                common::bench::timed("postgres", &label("unread_count(agent)"), RUNS, || {
+                    let store = store.clone();
+                    async move { store.unread_count(to_agent, None).await.unwrap() }
+                })
+                .await;
+            println!("      rows: task messages {total}, inbox {items}, agent unread {unread}");
+            let mut conn = app.acquire().await.expect("app connection");
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "DEALLOCATE ALL; PREPARE agent_unread(uuid, uuid) AS {AGENT_UNREAD}"
+            )))
+            .execute(&mut *conn)
+            .await
+            .expect("prepare");
+            for mode in ["force_custom_plan", "force_generic_plan"] {
+                sqlx::raw_sql(sqlx::AssertSqlSafe(format!("SET plan_cache_mode = {mode}")))
+                    .execute(&mut *conn)
+                    .await
+                    .expect("plan mode");
+                let plan = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
+                    "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF)
+                     EXECUTE agent_unread('{agent}', '{session}')"
+                )))
+                .fetch_all(&mut *conn)
+                .await
+                .expect("explain");
+                println!("      EXPLAIN unread_count(agent) [{mode}, history {phase}]");
+                for line in plan {
+                    println!("        {line}");
+                }
+            }
+            sqlx::raw_sql("RESET plan_cache_mode; DEALLOCATE ALL")
+                .execute(&mut *conn)
+                .await
+                .expect("reset");
         }
     }
 }
