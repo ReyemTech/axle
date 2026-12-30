@@ -1546,7 +1546,9 @@ head counts: it passes when no rule blocks (an overridden rule does not block). 
 completes and adds a thread note saying so. Under `block` the head is checked again inside the
 completion's write: a push recorded meanwhile refuses it with `the task's pushed head changed
 while it was completed: …`; check the new head and call it again. Each recorded check is a `checked` event in
-the task's history.
+the task's history. A check can include a local review from
+`axl check --review <codex|claude>:<clean|findings>`; Axle carries it forward at the same head, unless a worker
+receipt exists for that head, which takes precedence.
 
 **Acceptance specs.** A task whose approved plan has [acceptance specs](specs.md#completion)
 completes only when each is `pass` or `xfail` in the newest `axl check` result recorded for

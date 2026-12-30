@@ -160,6 +160,11 @@ is in the branch name. It stores the host and token label with the `checked` eve
 each rule override reason as a thread note. Only checks of the current PR head satisfy the
 spec gate; a later head is read separately. One line on stderr says what happened:
 
+Add `--review codex:clean`, `--review codex:findings`, `--review claude:clean` or
+`--review claude:findings` to record the local review outcome on the same `checked` event.
+Axle carries that review forward when the check is repeated at the same head. A worker receipt,
+when present, takes precedence over the local review record.
+
 - `axl check: recorded on axl-1a2b3c4d`;
 - `axl check: recorded on axl-1a2b3c4d` for a linked PR or task id;
 - `axl check: not recorded: no matching open PR or task id`;

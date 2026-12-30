@@ -19,6 +19,29 @@ const MAX_REASON_CHARS: usize = 2000;
 /// The longest `base_ref` accepted.
 const MAX_REF_CHARS: usize = 200;
 
+/// Why a local PR review record is refused.
+pub fn validate_review(review: &Value) -> Result<(), &'static str> {
+    let Some(object) = review.as_object() else {
+        return Err("review must be an object");
+    };
+    if object.len() != 2 || !object.contains_key("reviewer") || !object.contains_key("outcome") {
+        return Err("review must have reviewer and outcome");
+    }
+    if !matches!(
+        object.get("reviewer").and_then(Value::as_str),
+        Some("codex" | "claude")
+    ) {
+        return Err("reviewer must be codex or claude");
+    }
+    if !matches!(
+        object.get("outcome").and_then(Value::as_str),
+        Some("clean" | "findings")
+    ) {
+        return Err("outcome must be clean or findings");
+    }
+    Ok(())
+}
+
 fn is_sha(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.chars().all(|c| c.is_ascii_hexdigit())
 }
@@ -192,5 +215,13 @@ mod tests {
         assert!(validate(&r).is_err());
         let r = report(vec![("", Status::Pass, None)]);
         assert!(validate(&r).is_err());
+    }
+
+    #[test]
+    fn review_records_only_known_reviewers_and_outcomes() {
+        assert!(validate_review(&json!({"reviewer":"codex","outcome":"clean"})).is_ok());
+        assert!(validate_review(&json!({"reviewer":"claude","outcome":"findings"})).is_ok());
+        assert!(validate_review(&json!({"reviewer":"other","outcome":"clean"})).is_err());
+        assert!(validate_review(&json!({"reviewer":"codex","outcome":"unknown"})).is_err());
     }
 }

@@ -709,6 +709,122 @@ async fn sessionless_checks_use_remote_project_enrollment_for_authorization() {
 }
 
 #[tokio::test]
+async fn checks_reject_unknown_reviewers_and_outcomes() {
+    let app = app().await;
+    let token = app.token().await;
+    app.register(&token, "github.com/acme/platform-infra").await;
+    let report = json!({
+        "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "base_ref": "origin/main",
+        "changed_files": [],
+        "rules": []
+    });
+    for review in [
+        json!({"reviewer": "other", "outcome": "clean"}),
+        json!({"reviewer": "codex", "outcome": "unknown"}),
+    ] {
+        let mut body = json!({
+            "project_key": "github.com/acme/platform-infra",
+            "host": "mac",
+            "branch": "fix/axl-12345678-check",
+            "review": review
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(report.as_object().unwrap().clone());
+        let (status, _) = app.post(&token, "/v1/checks", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test]
+async fn check_review_is_recorded_and_carried_at_the_same_head() {
+    let app = app().await;
+    let token = app.token().await;
+    let (session, _) = app.register(&token, "github.com/acme/platform-infra").await;
+    let caller = IdentityService::load(&*app.state.store, session)
+        .await
+        .unwrap()
+        .unwrap();
+    let task = app
+        .state
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: caller.project_id.unwrap(),
+                title: "record a review result".into(),
+                requires_plan: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    app.state.tasks.claim(&caller, task.id).await.unwrap();
+    app.state
+        .tasks
+        .capture_workspace(
+            &caller,
+            &axle::service::tasks::WorkspaceInput {
+                path: "/w/axle".into(),
+                branch: Some("feat/review-check".into()),
+            },
+        )
+        .await
+        .unwrap();
+    let report = json!({
+        "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "base_ref": "origin/main",
+        "changed_files": [],
+        "rules": []
+    });
+    let body = |review: Option<Value>| {
+        let mut body = json!({
+            "session_id": session,
+            "branch": "feat/review-check"
+        });
+        if let Some(review) = review {
+            body["review"] = review;
+        }
+        body.as_object_mut()
+            .unwrap()
+            .extend(report.as_object().unwrap().clone());
+        body
+    };
+    let (status, response) = app
+        .post(
+            &token,
+            "/v1/checks",
+            body(Some(json!({"reviewer":"codex","outcome":"clean"}))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let (status, response) = app.post(&token, "/v1/checks", body(None)).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+
+    let events = app
+        .state
+        .store
+        .task_events_page(task.id, Some(TaskEventKind::Checked), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(
+        events[0].payload.as_ref().unwrap()["review"]["outcome"],
+        "clean"
+    );
+    assert_eq!(
+        events[1].payload.as_ref().unwrap()["review"],
+        json!({
+            "reviewer": "codex",
+            "outcome": "clean"
+        })
+    );
+}
+
+#[tokio::test]
 async fn event_stream_follows_a_merge_to_the_surviving_ids() {
     let app = app().await;
     let token = app.token().await;

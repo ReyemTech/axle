@@ -2412,6 +2412,9 @@ pub struct ChecksRequest {
     /// The acceptance specs' results (`axl check`'s `specs`); absent: none ran.
     #[serde(default)]
     pub specs: Vec<crate::service::specs::Reported>,
+    /// Optional local PR review result (`axl check --review`).
+    #[serde(default)]
+    pub review: Option<serde_json::Value>,
     /// `axl check`'s report (`check::Report`), flattened.
     #[serde(flatten)]
     pub report: crate::check::Report,
@@ -2431,11 +2434,23 @@ async fn checks(
     Extension(crate::http::AuthKind(kind)): Extension<crate::http::AuthKind>,
     Json(req): Json<ChecksRequest>,
 ) -> Result<Json<ChecksReply>, ApiError> {
+    if let Some(review) = req.review.as_ref() {
+        crate::service::guardrails::validate_review(review).map_err(|reason| {
+            ApiError::new(StatusCode::BAD_REQUEST, format!("invalid review: {reason}"))
+        })?;
+    }
     let tasks = if let Some(session) = req.session_id {
         let r = session_for(&state, token, session).await?;
         state
             .tasks
-            .record_check(&r, &req.branch, &req.report, &req.specs, req.dirty)
+            .record_check_with_review(
+                &r,
+                &req.branch,
+                &req.report,
+                &req.specs,
+                req.dirty,
+                req.review.as_ref(),
+            )
             .await
     } else {
         if !matches!(
@@ -2486,6 +2501,7 @@ async fn checks(
                 report: &req.report,
                 specs: &req.specs,
                 dirty: req.dirty,
+                review: req.review.as_ref(),
             })
             .await
     }
