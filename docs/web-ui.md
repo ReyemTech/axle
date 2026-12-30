@@ -168,7 +168,9 @@ An act you cannot take back (cancel or force-release a task, unlink a PR or a de
 revoke a token, scope or code, cancel a handoff, turn autonomy off) opens a small dialog that
 names it and says what happens next, with the act's own verb on the button. `Esc` or
 **Close** leaves everything as it was and puts focus back on the button you pressed. Without
-JavaScript the same button opens the dialog's text and form in place.
+JavaScript the same button opens the dialog's text and form in place. Acting on several
+backlog tasks at once is the exception: it opens a review page instead
+([Several at once](#backlog)), which lists every task before you confirm.
 
 ### Moving around without reloads
 
@@ -488,6 +490,20 @@ Each row's buttons:
   with subtasks wait as containers.
 - **drag**, **Move up**, **Move down** and **Clear rank**, as in the [Queue](#queue), within
   the project (or within the epic for its subtasks).
+
+**Several at once.** Each parked row (an epic's parked subtasks too) has a checkbox; the bar
+above the list counts what you ticked ("3 selected", and "1 hidden by the filter" when the
+filter hides some of it) and offers **Start selected**, **Plan selected** and **Select all
+shown** (the visible top-level rows). Ticks survive the live refresh. Either button opens a
+review page that changes nothing: the tasks the action will take, with what each starts
+(subtasks included, blocked ones, and "It requires a plan: an agent plans it first"), the
+ones it skips and why (not in the backlog, plan already approved, nothing to start under a
+task being planned only), and one button, **Start N tasks** or **Request N plans**, beside
+**Cancel**. Confirming runs Start or Plan this on each task in turn, each on its own, so one
+refusal never stops the rest, and lists what happened to each ("Started (+2 subtasks)",
+"Started with axl-…" for a subtask an epic above it started, "Plan requested", "Skipped: …")
+under a count such as "3 started, 2 skipped". At most 50 tasks go at once. Wakes follow the
+usual caps, as for one task.
 
 **Cancel task** and **Move to backlog** are on the [task page](#task-page): Move to backlog
 takes an open task nobody holds, or one being planned from the backlog. A backlog task's page

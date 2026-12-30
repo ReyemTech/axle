@@ -8,7 +8,11 @@ use std::sync::Arc;
 use time::Duration;
 use uuid::Uuid;
 
+mod bulk;
 mod plan_auto;
+pub use bulk::{
+    BULK_MAX, BulkAction, BulkApplied, BulkInputError, BulkItem, BulkOutcome, SkipReason, bulk_ids,
+};
 pub use plan_auto::{
     PlanAutoState, PlanAutoStop, PlanAutoView, plan_auto_views, plan_auto_views_of,
     utc_minute as plan_auto_utc,

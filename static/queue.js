@@ -77,10 +77,47 @@
     if (target) target.focus();
   });
 
+  // The Backlog's bulk bar (templates/backlog.html): the ticked rows survive the live
+  // refresh, the count says how many (and how many the page filter hides), both buttons
+  // wait for a tick, and Select all shown ticks every visible top-level row.
+  var picked = new Set();
+  var pickedOn = null;
+  function bulkSync(fromDom) {
+    var bar = document.getElementById('backlog-bulk');
+    if (!bar) return;
+    // A new page (a boosted navigation) starts from its own ticks, not the last page's.
+    if (bar !== pickedOn) { pickedOn = bar; fromDom = true; }
+    var next = new Set();
+    var hidden = 0;
+    Array.prototype.forEach.call(document.querySelectorAll('[data-bulk-pick]'), function (b) {
+      if (!fromDom) b.checked = picked.has(b.value);
+      if (!b.checked) return;
+      next.add(b.value);
+      if (b.closest('[hidden]')) hidden += 1;
+    });
+    picked = next;
+    bar.querySelector('[data-bulk-count]').textContent = picked.size + ' selected' +
+      (hidden ? ', ' + hidden + ' hidden by the filter' : '');
+    Array.prototype.forEach.call(bar.querySelectorAll('[data-bulk-act]'), function (btn) {
+      btn.disabled = picked.size === 0;
+    });
+  }
+  document.addEventListener('change', function () { bulkSync(true); });
+  // The page filter hides rows on input: count after it ran.
+  document.addEventListener('input', function () { setTimeout(function () { bulkSync(true); }, 0); });
+  document.addEventListener('htmx:afterSettle', function () { bulkSync(false); });
+  document.addEventListener('click', function (e) {
+    if (!e.target.closest || !e.target.closest('[data-bulk-all]')) return;
+    var rows = document.querySelectorAll('.backlog-list > .backlog-row > .backlog-line [data-bulk-pick]');
+    Array.prototype.forEach.call(rows, function (b) { if (!b.closest('[hidden]')) b.checked = true; });
+    bulkSync(true);
+  });
+
   document.addEventListener('htmx:load', function (e) { init(e.target); });
+  function boot() { init(document); bulkSync(true); }
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', function () { init(document); });
+    document.addEventListener('DOMContentLoaded', boot);
   } else {
-    init(document);
+    boot();
   }
 })();

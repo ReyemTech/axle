@@ -26,7 +26,7 @@ use super::views::{BoardQuery, Labels, ProjectLabel, UiError, UiResult, ago, boa
 use crate::domain::{PlanState, Priority, ProjectId, Task, TaskId, TaskStatus, short_id};
 use crate::http::AppState;
 use crate::service::rank;
-use crate::service::tasks::TaskError;
+use crate::service::tasks::{BulkAction, BulkOutcome, TaskError, bulk_ids};
 use crate::store::TaskFilter;
 
 /// Top-level rows shown per project before **Show all**.
@@ -516,14 +516,17 @@ pub(super) async fn backlog_page(
 /// Where a backlog action returns: the page it came from when that is the Backlog, else
 /// the task page.
 fn back(raw: &str, id: TaskId) -> String {
-    if raw.starts_with("/ui/backlog")
-        && !raw.contains("//")
-        && raw.bytes().all(|b| b.is_ascii_graphic())
-    {
+    if is_backlog_link(raw) {
         raw.to_string()
     } else {
         format!("/ui/tasks/{id}")
     }
+}
+
+fn is_backlog_link(raw: &str) -> bool {
+    raw.starts_with("/ui/backlog")
+        && !raw.contains("//")
+        && raw.bytes().all(|b| b.is_ascii_graphic())
 }
 
 #[derive(Deserialize, Default)]
@@ -692,4 +695,210 @@ fn capitalised(s: &str) -> String {
         Some(f) => format!("{}{}.", f.to_uppercase(), c.as_str()),
         None => String::new(),
     }
+}
+
+/// One task on the bulk review or result page.
+pub struct BulkLine {
+    pub id: String,
+    pub short: String,
+    /// Blank for an id that names no task.
+    pub title: String,
+    /// What will happen, why it is skipped, or what happened.
+    pub note: String,
+}
+
+/// `GET /ui/backlog/bulk` (the review) and `POST /ui/backlog/bulk` (the result).
+#[derive(Template)]
+#[template(path = "backlog_bulk.html")]
+struct BulkPage {
+    shell: Shell,
+    action: &'static str,
+    done: bool,
+    heading: String,
+    wake: &'static str,
+    /// Review: the tasks the action applies to; result: every task with its outcome.
+    acts: Vec<BulkLine>,
+    skipped: Vec<BulkLine>,
+    button: String,
+    summary: String,
+    back: String,
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// The bulk form's fields: the action, the selected ids, and where to return.
+fn bulk_fields(
+    fields: &[(String, String)],
+    back_key: &str,
+) -> UiResult<(BulkAction, Vec<TaskId>, String)> {
+    let field = |k: &str| fields.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    let action = field("action")
+        .and_then(BulkAction::parse)
+        .ok_or(UiError::BadRequest("Choose Start or Plan this."))?;
+    let ids = bulk_ids(fields.iter().filter(|(n, _)| n == "id").map(|(_, v)| v))
+        .map_err(|e| UiError::Invalid(format!("{e}.")))?;
+    let raw = field(back_key).unwrap_or_default();
+    let back = if back_key == "project" {
+        format!("/ui/backlog?project={}", urlencoding(raw))
+    } else if is_backlog_link(raw) {
+        raw.to_string()
+    } else {
+        "/ui/backlog".to_string()
+    };
+    Ok((action, ids, back))
+}
+
+/// A project id or blank: only id characters go into the return link.
+fn urlencoding(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect()
+}
+
+fn wake_words(action: BulkAction) -> &'static str {
+    match action {
+        BulkAction::Start => {
+            "Started tasks become work agents can claim. Nobody is woken directly: the wake \
+             queue places each on the next idle session, under the usual caps."
+        }
+        BulkAction::Plan => {
+            "Each becomes plan-only work: Axle wakes an agent to write its plan, under the usual \
+             wake caps, and approving the plan returns the task to the backlog."
+        }
+    }
+}
+
+/// `GET /ui/backlog/bulk?action=start|plan&id=…&project=`: what the action would do to each
+/// selected task. Changes nothing.
+pub(super) async fn bulk_review(
+    State(state): State<AppState>,
+    Extension(session): Extension<SessionCtx>,
+    Query(q): Query<Vec<(String, String)>>,
+) -> UiResult<Response> {
+    let (action, ids, back) = bulk_fields(&q, "project")?;
+    let items = state
+        .tasks
+        .bulk_preview(action, &ids)
+        .await
+        .map_err(refused)?;
+    let (mut acts, mut skipped) = (Vec::new(), Vec::new());
+    for i in items {
+        let title = i.task.as_ref().map(|t| t.title.clone()).unwrap_or_default();
+        let line = |note: String| BulkLine {
+            id: i.id.to_string(),
+            short: short_id(i.id),
+            title: title.clone(),
+            note,
+        };
+        match i.skip {
+            Some(reason) => skipped.push(line(reason.to_string())),
+            None => {
+                let mut notes = Vec::new();
+                if i.starts > 1 {
+                    notes.push(format!(
+                        "Starts {}, subtasks included",
+                        plural(i.starts as usize, "task", "tasks")
+                    ));
+                }
+                if i.gated > 0 {
+                    notes.push(format!(
+                        "{} blocked by tasks still in the backlog",
+                        plural(i.gated as usize, "is", "are")
+                    ));
+                }
+                if i.plan_first {
+                    notes.push("It requires a plan: an agent plans it first".into());
+                }
+                acts.push(line(notes.join(" · ")));
+            }
+        }
+    }
+    let n = acts.len();
+    let (heading, button) = match action {
+        BulkAction::Start => (
+            format!("Start {}?", plural(n, "task", "tasks")),
+            format!("Start {}", plural(n, "task", "tasks")),
+        ),
+        BulkAction::Plan => (
+            format!("Request {}?", plural(n, "plan", "plans")),
+            format!("Request {}", plural(n, "plan", "plans")),
+        ),
+    };
+    html(&BulkPage {
+        shell: Shell::load(&state, &session, Nav::Backlog).await?,
+        action: action.as_str(),
+        done: false,
+        heading,
+        wake: wake_words(action),
+        acts,
+        skipped,
+        button,
+        summary: String::new(),
+        back,
+    })
+}
+
+/// `POST /ui/backlog/bulk`: runs the action on each selected task and says what happened to
+/// each (200, not a redirect: the outcomes are the answer).
+pub(super) async fn bulk_apply(
+    State(state): State<AppState>,
+    Extension(session): Extension<SessionCtx>,
+    Form(form): Form<Vec<(String, String)>>,
+) -> UiResult<Response> {
+    let (action, ids, back) = bulk_fields(&form, "back")?;
+    let done = state
+        .tasks
+        .bulk_apply(action, &ids)
+        .await
+        .map_err(refused)?;
+    let summary = bulk_summary(action, done.iter().map(|d| &d.outcome));
+    let acts = done
+        .into_iter()
+        .map(|d| BulkLine {
+            id: d.id.to_string(),
+            short: short_id(d.id),
+            title: d.title.unwrap_or_else(|| d.id.to_string()),
+            note: d.outcome.to_string(),
+        })
+        .collect();
+    html(&BulkPage {
+        shell: Shell::load(&state, &session, Nav::Backlog).await?,
+        action: action.as_str(),
+        done: true,
+        heading: match action {
+            BulkAction::Start => "Started from the backlog".into(),
+            BulkAction::Plan => "Plans requested from the backlog".into(),
+        },
+        wake: wake_words(action),
+        acts,
+        skipped: Vec::new(),
+        button: String::new(),
+        summary,
+        back,
+    })
+}
+
+/// "3 started, 2 skipped": the counts that are not zero (the action's own always).
+fn bulk_summary<'a>(action: BulkAction, outcomes: impl Iterator<Item = &'a BulkOutcome>) -> String {
+    let (mut acted, mut skipped, mut failed) = (0, 0, 0);
+    for o in outcomes {
+        match o {
+            BulkOutcome::Skipped { .. } => skipped += 1,
+            BulkOutcome::Failed => failed += 1,
+            _ => acted += 1,
+        }
+    }
+    let mut parts = vec![match action {
+        BulkAction::Start => format!("{acted} started"),
+        BulkAction::Plan => format!("{} requested", plural(acted, "plan", "plans")),
+    }];
+    if skipped > 0 {
+        parts.push(format!("{skipped} skipped"));
+    }
+    if failed > 0 {
+        parts.push(format!("{failed} failed"));
+    }
+    parts.join(", ")
 }
