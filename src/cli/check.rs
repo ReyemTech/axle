@@ -34,6 +34,36 @@ pub struct CheckArgs {
     /// Print the result as JSON instead of the tables and the Markdown blocks
     #[arg(long)]
     pub json: bool,
+    /// Record a local PR review result: codex:clean, codex:findings, claude:clean or
+    /// claude:findings.
+    #[arg(long, value_name = "REVIEWER:OUTCOME", value_parser = parse_review)]
+    pub review: Option<Review>,
+}
+
+/// A local PR review result to attach to the check report.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Review {
+    /// Reviewer that performed the check.
+    pub reviewer: &'static str,
+    /// Whether the review found issues.
+    pub outcome: &'static str,
+}
+
+fn parse_review(s: &str) -> Result<Review, String> {
+    let (reviewer, outcome) = s
+        .split_once(':')
+        .ok_or_else(|| "expected <codex|claude>:<clean|findings>".to_string())?;
+    let reviewer = match reviewer {
+        "codex" => "codex",
+        "claude" => "claude",
+        _ => return Err("reviewer must be codex or claude".into()),
+    };
+    let outcome = match outcome {
+        "clean" => "clean",
+        "findings" => "findings",
+        _ => return Err("outcome must be clean or findings".into()),
+    };
+    Ok(Review { reviewer, outcome })
 }
 
 fn parse_reason(s: &str) -> Result<(String, String), String> {
@@ -89,7 +119,7 @@ pub async fn run(args: CheckArgs) -> ExitCode {
             None
         }
     };
-    if rules.is_none() && specs.is_empty() {
+    if rules.is_none() && specs.is_empty() && args.review.is_none() {
         return fail_open(&format!("no rules in {}", check::RULES_FILE));
     }
     let reasons: BTreeMap<String, String> = args.reasons.into_iter().collect();
@@ -161,7 +191,7 @@ pub async fn run(args: CheckArgs) -> ExitCode {
     // With specs but no rules configured, an empty rules report carries them and the head.
     let posted = match &report {
         Some(report) => Some(report.clone()),
-        None if !rules_failed && !own.is_empty() => {
+        None if !rules_failed && (!own.is_empty() || args.review.is_some()) => {
             check::git::diff(&root).ok().map(|d| check::Report {
                 head: d.head,
                 base: d.base,
@@ -175,7 +205,10 @@ pub async fn run(args: CheckArgs) -> ExitCode {
     if let Some(posted) = &posted
         && !args.no_report
     {
-        eprintln!("{}", record(&root, posted, &own, dirty).await);
+        eprintln!(
+            "{}",
+            record(&root, posted, &own, dirty, args.review.as_ref()).await
+        );
     }
     if report.as_ref().is_some_and(check::Report::blocked) || check::specs::failed(&spec_results) {
         ExitCode::FAILURE
@@ -293,8 +326,9 @@ async fn record(
     report: &check::Report,
     specs: &[check::specs::SpecResult],
     dirty: bool,
+    review: Option<&Review>,
 ) -> String {
-    match tokio::time::timeout(RECORD_TIMEOUT, post(root, report, specs, dirty)).await {
+    match tokio::time::timeout(RECORD_TIMEOUT, post(root, report, specs, dirty, review)).await {
         Ok(Ok(tasks)) if dirty && !tasks.is_empty() => format!(
             "axl check: recorded on {} with uncommitted changes, so it does not pass this \
              head; commit, then check again",
@@ -314,6 +348,7 @@ async fn post(
     report: &check::Report,
     specs: &[check::specs::SpecResult],
     dirty: bool,
+    review: Option<&Review>,
 ) -> Result<Vec<String>, String> {
     #[derive(serde::Deserialize)]
     struct Reply {
@@ -358,6 +393,9 @@ async fn post(
             })
             .collect::<Vec<_>>()
     );
+    if let Some(review) = review {
+        body["review"] = serde_json::to_value(review).map_err(|e| e.to_string())?;
+    }
     let res = server
         .client
         .post(format!("{}/v1/checks", server.url))
@@ -373,4 +411,30 @@ async fn post(
         .await
         .map(|r| r.tasks)
         .map_err(|e| format!("bad reply: {}", e.without_url()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_supported_review_records_and_rejects_unknown_values() {
+        assert_eq!(
+            parse_review("codex:clean").unwrap(),
+            Review {
+                reviewer: "codex",
+                outcome: "clean"
+            }
+        );
+        assert_eq!(
+            parse_review("claude:findings").unwrap(),
+            Review {
+                reviewer: "claude",
+                outcome: "findings"
+            }
+        );
+        assert!(parse_review("other:clean").is_err());
+        assert!(parse_review("codex:unknown").is_err());
+        assert!(parse_review("codex").is_err());
+    }
 }

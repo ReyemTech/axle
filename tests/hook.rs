@@ -4237,9 +4237,10 @@ store_matrix!(
         let layer =
             |who: &str| format!("{who} says \"do this\".\n").repeat(200)[..4_000].to_string();
         l.instruct(&layer("owner"), &layer("project")).await;
-        // Nine: each held task's thread message now leads with its short id, the human's
-        // mail goes first, and ten of them left no room for the owner's instructions.
-        for i in 0..9 {
+        // Eight: each held task's thread message leads with its short id, the human's mail
+        // goes first, and nine of them (with the `axl check --review` rule) left no room for
+        // the owner's instructions.
+        for i in 0..8 {
             l.hold(&format!("{i} {}", "a \"long\" task title ".repeat(9)))
                 .await;
         }

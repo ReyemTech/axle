@@ -81,6 +81,7 @@ pub struct ProjectCheck<'a> {
     pub report: &'a crate::check::Report,
     pub specs: &'a [crate::service::specs::Reported],
     pub dirty: bool,
+    pub review: Option<&'a serde_json::Value>,
 }
 
 /// The most links one task may have (both directions count); the store enforces it.
@@ -4011,6 +4012,57 @@ impl TaskService {
         }
     }
 
+    /// The review to write on a checked event: worker receipts take precedence, then this
+    /// request's review, then the previous checked event for the same head.
+    async fn review_for_check(
+        &self,
+        task: TaskId,
+        pr: Option<&TaskPr>,
+        head: &str,
+        requested: Option<&serde_json::Value>,
+        dirty: bool,
+    ) -> Result<Option<serde_json::Value>, TaskError> {
+        if let Some(pr) = pr
+            && let Some(number) = pr.number
+        {
+            let receipts = self
+                .store
+                .list_review_receipts(&pr.repo, number, Some(head))
+                .await?;
+            if let Some(receipt) = receipts.last() {
+                return Ok(Some(serde_json::json!({
+                    "reviewer": receipt.reviewer.as_str(),
+                    "outcome": if receipt.clean { "clean" } else { "findings" },
+                })));
+            }
+        }
+        // A local review run against an uncommitted tree does not review this PR head. Do not
+        // record it or carry a previous local review into this dirty check. The checked event
+        // still records `dirty`, so a later clean check will not revive a dirty review.
+        if dirty {
+            return Ok(None);
+        }
+        if let Some(requested) = requested {
+            return Ok(Some(requested.clone()));
+        }
+        let Some(payload) = self
+            .store
+            .latest_check(task, head)
+            .await?
+            .and_then(|event| event.payload)
+        else {
+            return Ok(None);
+        };
+        if payload
+            .get("dirty")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        {
+            return Ok(None);
+        }
+        Ok(payload.get("review").cloned())
+    }
+
     /// Records an `axl check` run (`POST /v1/checks`): a `checked` event on every task the
     /// caller's session holds (`planning`, `claimed`, `blocked`, `review` or `delivering`)
     /// whose workspace is on `branch`, or whose linked PR's head branch is `branch`. Each
@@ -4025,6 +4077,20 @@ impl TaskService {
         report: &crate::check::Report,
         specs: &[crate::service::specs::Reported],
         dirty: bool,
+    ) -> Result<Vec<Task>, TaskError> {
+        self.record_check_with_review(caller, branch, report, specs, dirty, None)
+            .await
+    }
+
+    /// The same operation with an optional local PR review result.
+    pub async fn record_check_with_review(
+        &self,
+        caller: &Resolved,
+        branch: &str,
+        report: &crate::check::Report,
+        specs: &[crate::service::specs::Reported],
+        dirty: bool,
+        review: Option<&serde_json::Value>,
     ) -> Result<Vec<Task>, TaskError> {
         use crate::service::guardrails as g;
         let branch = branch.trim();
@@ -4044,6 +4110,12 @@ impl TaskService {
                 reason,
             }
         })?;
+        if let Some(review) = review {
+            g::validate_review(review).map_err(|reason| TaskError::InvalidField {
+                field: "review",
+                reason,
+            })?;
+        }
         let mut payload = g::payload(&head, report, dirty);
         payload["host"] = serde_json::json!(caller.agent.host);
         let token_label = self
@@ -4093,7 +4165,8 @@ impl TaskService {
                 continue;
             }
             let pr = self.store.task_pr(task.id).await?;
-            payload["current"] = serde_json::json!(pr.as_ref().is_some_and(|pr| {
+            let mut task_payload = payload.clone();
+            task_payload["current"] = serde_json::json!(pr.as_ref().is_some_and(|pr| {
                 pr.state == crate::domain::PrState::Open
                     && pr.head_ref.as_deref() == Some(branch)
                     && pr
@@ -4101,12 +4174,18 @@ impl TaskService {
                         .as_deref()
                         .is_some_and(|sha| sha.eq_ignore_ascii_case(&head))
             }));
+            if let Some(review) = self
+                .review_for_check(task.id, pr.as_ref(), &head, review, dirty)
+                .await?
+            {
+                task_payload["review"] = review;
+            }
             let event = self.event(
                 task.id,
                 actor_of(caller),
                 TaskEventKind::Checked,
                 Some(g::note(&head, report, dirty)),
-                Some(payload.clone()),
+                Some(task_payload),
             );
             self.store.append_task_event(&event).await?;
             for (rule, reason) in g::reasons(report) {
@@ -4152,6 +4231,7 @@ impl TaskService {
             report,
             specs,
             dirty,
+            review,
         } = check;
         let branch = branch.trim();
         if branch.is_empty() {
@@ -4170,6 +4250,12 @@ impl TaskService {
                 reason,
             }
         })?;
+        if let Some(review) = review {
+            g::validate_review(review).map_err(|reason| TaskError::InvalidField {
+                field: "review",
+                reason,
+            })?;
+        }
         let mut payload = g::payload(&head, report, dirty);
         payload["run_id"] = serde_json::Value::String(Uuid::now_v7().to_string());
         payload["host"] = serde_json::json!(host.trim());
@@ -4233,6 +4319,13 @@ impl TaskService {
             if !linked && short_task != Some(task.id) {
                 continue;
             }
+            let mut task_payload = payload.clone();
+            if let Some(review) = self
+                .review_for_check(task.id, pr, &head, review, dirty)
+                .await?
+            {
+                task_payload["review"] = review;
+            }
             let current = pr.as_ref().is_some_and(|p| {
                 p.state == crate::domain::PrState::Open
                     && p.repo.eq_ignore_ascii_case(&expected_repo)
@@ -4241,7 +4334,7 @@ impl TaskService {
                         .as_deref()
                         .is_some_and(|sha| sha.eq_ignore_ascii_case(&head))
             });
-            payload["current"] = serde_json::json!(current);
+            task_payload["current"] = serde_json::json!(current);
             let note = format!(
                 "{} (checked by {} / {})",
                 g::note(&head, report, dirty),
@@ -4253,7 +4346,7 @@ impl TaskService {
                 Actor::Human,
                 TaskEventKind::Checked,
                 Some(note),
-                Some(payload.clone()),
+                Some(task_payload),
             );
             self.store.append_task_event(&event).await?;
             for (rule, reason) in g::reasons(report) {

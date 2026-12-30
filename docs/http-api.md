@@ -1263,13 +1263,16 @@ short id in `branch`. Sessionless reports carry the machine host and token label
 overridden rule's reason also becomes a thread note, once per rule and head. `task_complete`
 reads the result under `guardrails.enforce`
 ([`task_complete`](mcp-tools.md#task_complete)). The body is `axl check --json`'s report plus
-optional `session_id`, `project_key`, `folder` and `host`, plus `branch` and `dirty` (optional, default `false`: the run included
+optional `session_id`, `project_key`, `folder` and `host`, plus `branch`, `dirty` (optional, default `false`: the run included
 uncommitted changes, so it is recorded but never passes `head`), and `specs` (optional):
 the [acceptance specs](specs.md#completion) of the branch's own spec file, each with `file`,
 `name`, `run`, `expect` (`pass` or `fail`), `passed`, `timed_out` and an optional bounded
 failure `reason`. With specs and no
 rules file, `axl check` posts an empty `rules` list. `axl check` leaves out
-`changed_files` and each rule's `output`; the server stores neither:
+`changed_files` and each rule's `output`; the server stores neither. `review` is optional and
+has `reviewer` (`codex` or `claude`) and `outcome` (`clean` or `findings`). It is saved as
+`payload.review` on the `checked` event. A worker receipt for the same head takes precedence;
+the server carries forward the review when another check is recorded at that head.
 
 ```json
 {
@@ -1284,6 +1287,7 @@ rules file, `axl check` posts an empty `rules` list. `axl check` leaves out
     {"id": "docs", "status": "override", "exit_code": 1, "timed_out": false,
      "duration_ms": 40, "reason": "internal refactor", "output": "..."}
   ],
+  "review": {"reviewer": "codex", "outcome": "clean"},
   "specs": [
     {"file": "axl-1a2b3c4d", "name": "login-rate-limit", "run": "cargo test login_rate_limit",
      "expect": "fail", "passed": false, "timed_out": false}
@@ -1292,10 +1296,12 @@ rules file, `axl check` posts an empty `rules` list. `axl check` leaves out
 ```
 
 `200` with `{"tasks": ["axl-1a2b3c4d"]}`, the short ids it was recorded on (empty when no task
-matches the session or sessionless project and branch). An empty branch, a `head` or `base` that is not a full hex
-commit id, a `base_ref` over 200 characters, more than 200 rules, an empty or over-long rule id, an `override` without a reason,
-more than 200 specs, or a spec with an empty or over-long `name` (60) or `file` (60) or a `run` over 2000 characters
-is `400`. The rule output and changed files are not stored.
+matches the session or sessionless project and branch). An empty branch, a `head` or `base`
+that is not a full hex commit id, a `base_ref` over 200 characters, more than 200 rules, an
+empty or over-long rule id, an `override` without a reason, more than 200 specs, a spec with
+an empty or over-long `name` (60) or `file` (60) or a `run` over 2000 characters, or a review
+with an unknown reviewer, outcome or shape is `400`. The rule output and changed files are not
+stored.
 
 ## `POST /v1/push`
 

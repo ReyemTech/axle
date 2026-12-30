@@ -8,8 +8,8 @@
 
 ## Checklist
 
-- [ ] `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` pass
-- [ ] Store changes are covered on both SQLite and Postgres (`cargo test --features pg-tests`)
-- [ ] Docs and `CHANGELOG.md` (`[Unreleased]`) are updated for user-visible changes
-- [ ] No tokens, secrets or personal data in code, tests, screenshots or logs
-- [ ] I have signed the [CLA](../CLA.md)
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` pass
+- Store changes are covered on both SQLite and Postgres (`cargo test --features pg-tests`)
+- Docs and `CHANGELOG.md` (`[Unreleased]`) are updated for user-visible changes
+- No tokens, secrets or personal data in code, tests, screenshots or logs
+- I have signed the [CLA](../CLA.md)

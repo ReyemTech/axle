@@ -23,7 +23,6 @@ run = "cargo nextest run --features pg-tests -E 'test(/^engine_pr_checklist::unc
 [[spec]]
 name = "check-review-recorded-at-head"
 run = "cargo nextest run --features pg-tests -E 'test(/^http_v1::check_review_is_recorded_and_carried/)'"
-expect = "fail"
 
 [[spec]]
 name = "checklist-ci-tick-is-sticky"
