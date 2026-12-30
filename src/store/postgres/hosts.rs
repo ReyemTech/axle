@@ -10,7 +10,7 @@ use crate::store::{
 };
 
 use super::PostgresStore;
-use super::common::{MERGE_LOCK, materialize_for, scope_lock, task_lock, task_mail_seq};
+use super::common::{MERGE_LOCK, materialize_for, scope_lock, task_lock};
 
 /// The project `local_project` finds for (host `$h`, folder `$f`), as an SQL expression: the
 /// live local project, else the newest folder alias to a still-local project, else the newest
@@ -435,7 +435,6 @@ async fn ack_own_mail(
     own: &[Uuid],
     now: OffsetDateTime,
 ) -> StoreResult<()> {
-    let watermark = task_mail_seq(c, Some(target)).await?;
     for sender in own {
         sqlx::query(concat!(
             "INSERT INTO message_recipients
@@ -447,7 +446,9 @@ async fn ack_own_mail(
         .bind(target)
         .bind(sender)
         .bind(now)
-        .bind(watermark)
+        // Watermark 0: an own post behind the watermark still needs its receipt, or it
+        // comes back unread once the watermark resets (an archive import starts at 0).
+        .bind(0i64)
         .execute(&mut *c)
         .await?;
     }

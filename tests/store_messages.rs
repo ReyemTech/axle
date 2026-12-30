@@ -2464,3 +2464,49 @@ store_matrix!(claimed_live_task_thread_is_due_in_full, |store: Arc<
     due.sort_by_key(|id| id.to_string());
     assert_eq!(got, due);
 });
+
+// A host rename folds an agent: its own posts get acked receipts for the survivor regardless
+// of the survivor's watermark, so a post in a closed task's thread behind the watermark stays
+// read when the watermark resets to 0 (as an archive import leaves it).
+store_matrix_raw!(
+    folded_own_closed_task_post_stays_read_after_watermark_reset,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let env = Env::new(store.clone());
+        let a = env.session(INFRA, "mac").await;
+        let b = env.session(INFRA, "linux").await;
+        let filler = env.session(WEB_APP, "laptop-01").await;
+        let task = env
+            .tasks
+            .create(
+                Caller::Agent(&a),
+                NewTask {
+                    project_id: project_of(&a),
+                    title: "created".into(),
+                    body: "b".into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        let mine = env.send(&a, Address::Task(task.id), "mine").await;
+        let theirs = env.send(&b, Address::Task(task.id), "theirs").await;
+        assert_eq!(env.inbox_ids(&a).await, vec![theirs]);
+        env.msgs.ack(Caller::Agent(&a), &[theirs]).await.unwrap();
+        env.tasks.cancel(Caller::Human, task.id).await.unwrap();
+        task_mail_past_slack(&env, &filler).await;
+
+        store
+            .rename_host(a.session.token_id, "macbook", env.clock.now())
+            .await
+            .unwrap();
+        let x = env.session(INFRA, "macbook").await;
+        assert_ne!(x.agent.id, a.agent.id, "the rename folded the agent");
+        assert!(env.inbox_ids(&x).await.is_empty());
+
+        raw.execute("UPDATE agents SET task_mail_seq = 0").await;
+        assert_eq!(env.msgs.unread_count(&x).await.unwrap(), 0);
+        let got = env.inbox_ids(&x).await;
+        assert!(!got.contains(&mine), "own post {mine} came back: {got:?}");
+        assert!(got.is_empty(), "{got:?}");
+    }
+);

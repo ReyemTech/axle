@@ -1120,8 +1120,18 @@ pub(super) async fn task_locked(
 /// survivor is not hidden: the merge gives it its own row before the fold.
 /// Threads of closed tasks count only after the agent's task-mail watermark (see
 /// `store::TASK_MAIL_SLACK`); live tasks' threads in full.
+/// `pending_messages!(unbounded)` ignores the watermark (every closed-task post counts).
 macro_rules! pending_messages {
     () => {
+        pending_messages!(
+            "COALESCE((SELECT a.task_mail_seq FROM agents a WHERE a.scope_id = ?1 AND a.id = ?2), 0)"
+        )
+    };
+    (unbounded) => {
+        pending_messages!("0")
+    };
+    ($wm:literal) => {
+        concat!(
         "m.from_agent_id IS NOT ?2
          AND ((m.to_kind = 'project'
                AND EXISTS (SELECT 1 FROM agent_cursors c
@@ -1133,9 +1143,9 @@ macro_rules! pending_messages {
                               WHERE t.scope_id = ?1 AND t.id = m.task_id
                                 AND (t.owner_agent_id = ?2 OR t.created_by_agent_id IS ?2)
                                 AND (t.status NOT IN ('done', 'cancelled')
-                                     OR m.seq > COALESCE((SELECT a.task_mail_seq FROM agents a
-                                                          WHERE a.scope_id = ?1
-                                                            AND a.id = ?2), 0)))))
+                                     OR m.seq > ",
+        $wm,
+        "))))
          AND NOT EXISTS (SELECT 1 FROM message_recipients r
                          WHERE r.scope_id = ?1 AND r.message_id = m.id
                            AND r.recipient_session_id IS NULL
@@ -1143,6 +1153,7 @@ macro_rules! pending_messages {
                                 OR r.recipient_agent_id IN
                                    (SELECT f.id FROM agents f
                                      WHERE f.scope_id = ?1 AND f.merged_into = ?2)))"
+        )
     };
 }
 
