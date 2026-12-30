@@ -4103,6 +4103,21 @@ impl Store for PausingStore {
         self.inner.claim_webhook_deliveries(now, limit).await
     }
 
+    async fn renew_webhook_delivery(
+        &self,
+        forge: &str,
+        host: &str,
+        delivery_id: &str,
+        attempts: i64,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.before("renew_webhook_delivery").await;
+        self.maybe_fail("renew_webhook_delivery")?;
+        self.inner
+            .renew_webhook_delivery(forge, host, delivery_id, attempts, now)
+            .await
+    }
+
     async fn settle_webhook_delivery(
         &self,
         forge: &str,

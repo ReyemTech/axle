@@ -582,6 +582,9 @@ async fn work(
 /// Queued deliveries worked at once, and claimed at once: a claimed row is always running,
 /// never waiting out its lease behind the others in a batch.
 pub const DRAIN_PARALLEL: usize = 4;
+/// How often a worker renews the lease of the delivery it is working (a quarter of
+/// `WEBHOOK_LEASE`), so a slow one is not taken over and run twice by another replica.
+pub const WEBHOOK_RENEW_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 /// How often the `webhook-deliveries` job looks for queued deliveries without a wake.
 pub const WEBHOOK_DRAIN_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -610,26 +613,65 @@ pub async fn drain_webhook_deliveries(t: &AppState) -> Result<usize, crate::stor
 /// The longest `last_error` kept.
 const LAST_ERROR_MAX: usize = 500;
 
-/// Works one claimed delivery and settles it. Health and the metric are recorded only when
-/// the settle lands: a refused one means another worker holds the delivery now.
+/// Works one claimed delivery and settles it, renewing its lease every
+/// `Timing::webhook_renew_every` meanwhile. A lost lease (the renew finds it no longer this
+/// claim's) stops the work unsettled: the new holder owns it. Health and the metric are
+/// recorded only when the settle lands: a refused one means another worker holds it now.
 async fn work_queued(t: &AppState, item: QueuedWebhook) {
     let parsed = parse(&item.event, &item.body, &item.host);
-    let result = match &parsed {
-        Ok(delivery) => {
-            let verified = item.hook_project.map_or(Verified::App, Verified::Hook);
-            work(
-                t,
-                delivery,
-                verified,
-                Some(&item.delivery_id),
-                &item.host,
-                item.received_at,
-            )
-            .await
-            .map(|(o, _)| (o, source_of(verified, delivery)))
-            .map_err(|e| e.to_string())
+    let run = async {
+        match &parsed {
+            Ok(delivery) => {
+                let verified = item.hook_project.map_or(Verified::App, Verified::Hook);
+                work(
+                    t,
+                    delivery,
+                    verified,
+                    Some(&item.delivery_id),
+                    &item.host,
+                    item.received_at,
+                )
+                .await
+                .map(|(o, _)| (o, source_of(verified, delivery)))
+                .map_err(|e| e.to_string())
+            }
+            Err(e) => Err(format!("parse: {e}")),
         }
-        Err(e) => Err(format!("parse: {e}")),
+    };
+    // Each beat is one short statement on a pooled connection; none is held across `run`.
+    let lease = async {
+        loop {
+            tokio::time::sleep(t.timing.webhook_renew_every).await;
+            match t
+                .store
+                .renew_webhook_delivery(
+                    &item.forge,
+                    &item.host,
+                    &item.delivery_id,
+                    item.attempts,
+                    t.clock.now(),
+                )
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => return,
+                // A blip: the next beat, or the settle's fence, finds out whether it held.
+                Err(e) => eprintln!(
+                    "axl: forge webhook: renewing delivery {}: {e}",
+                    item.delivery_id
+                ),
+            }
+        }
+    };
+    let result = tokio::select! {
+        r = run => r,
+        () = lease => {
+            eprintln!(
+                "axl: forge webhook: delivery {} (attempt {}): lease lost, stopped",
+                item.delivery_id, item.attempts
+            );
+            return;
+        }
     };
     let now = t.clock.now();
     let settle = match &result {

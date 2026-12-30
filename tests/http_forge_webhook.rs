@@ -1406,6 +1406,80 @@ async fn a_drain_leases_only_the_deliveries_it_is_working() {
     }
 }
 
+/// The App with a short lease-renew beat and one queued PR delivery `d1`, held inside its
+/// work by a running drain; returns the drain and the held call.
+async fn held_delivery() -> (
+    App,
+    common::pausing_store::Paused,
+    tokio::task::JoinHandle<Result<usize, axle::store::StoreError>>,
+) {
+    let mut a = app().await;
+    a.auto();
+    a.state = a.state.clone().with_timing(axle::http::Timing {
+        webhook_renew_every: std::time::Duration::from_millis(10),
+        ..a.state.timing
+    });
+    let r = send(&a, "pull_request", Some("d1"), &pr_body(7, Some(77))).await;
+    assert_eq!(r.body["outcome"], "queued");
+    let mut held = a.counted.pause_at("enqueue_engine_work");
+    let state = a.state.clone();
+    let drain =
+        tokio::spawn(async move { axle::http::forge::drain_webhook_deliveries(&state).await });
+    held.reached().await;
+    (a, held, drain)
+}
+
+/// Renew calls that read the clock after the caller's last change: the second call after
+/// `base` started only once the first returned.
+async fn renewed_since(a: &App, base: u32) {
+    eventually(|| async { a.counted.calls("renew_webhook_delivery") >= base + 2 }).await;
+}
+
+/// A delivery worked past its original lease keeps it while the worker renews: no other
+/// drain takes it over, and the worker settles it once.
+#[tokio::test]
+async fn a_slow_delivery_keeps_its_lease() {
+    let (a, held, drain) = held_delivery().await;
+    a.clock.advance(time::Duration::seconds(90));
+    renewed_since(&a, a.counted.calls("renew_webhook_delivery")).await;
+    let past = axle::store::WEBHOOK_LEASE + time::Duration::seconds(1);
+    a.clock.advance(past - time::Duration::seconds(90));
+    assert!(
+        a.store
+            .claim_webhook_deliveries(T0 + past, 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the renewed lease is not taken over"
+    );
+    held.resume();
+    assert_eq!(drain.await.unwrap().unwrap(), 1);
+    let (state, attempts, _, _) = a.row("d1").await;
+    assert_eq!((state.as_str(), attempts), ("done", 1));
+    assert!(a.queued(7).await);
+}
+
+/// A worker whose lease lapsed and was taken over stops at its next renew, without
+/// settling: the row stays with its new holder.
+#[tokio::test]
+async fn a_lost_lease_stops_the_worker() {
+    let (a, held, drain) = held_delivery().await;
+    a.clock.advance(axle::store::WEBHOOK_LEASE);
+    let taken = a
+        .store
+        .claim_webhook_deliveries(T0 + axle::store::WEBHOOK_LEASE, 10)
+        .await
+        .unwrap();
+    assert_eq!(taken.len(), 1);
+    assert_eq!(taken[0].attempts, 2, "another worker holds it now");
+    // Never resumed: the drain ends only because the worker stopped.
+    assert_eq!(drain.await.unwrap().unwrap(), 1);
+    drop(held);
+    assert_eq!(a.counted.calls("settle_webhook_delivery"), 0);
+    let (state, attempts, _, body) = a.row("d1").await;
+    assert_eq!((state.as_str(), attempts, body), ("processing", 2, true));
+}
+
 /// A GitHub failure while working a queued delivery leaves it queued with its error, and a
 /// drain after the backoff works it.
 #[tokio::test]

@@ -176,6 +176,35 @@ impl PostgresStore {
         Ok(out)
     }
 
+    pub(super) async fn renew_webhook_delivery(
+        &self,
+        forge: &str,
+        host: &str,
+        delivery_id: &str,
+        attempts: i64,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let attempts = i32::try_from(attempts).unwrap_or(i32::MAX);
+        let mut tx = begin(&self.db).await?;
+        let done = sqlx::query(
+            "UPDATE forge_webhook_deliveries SET lease_until = $6
+              WHERE forge = $1 AND host = $2 AND delivery_id = $3
+                AND attempts = $4 AND state = 'processing' AND body IS NOT NULL
+                AND lease_until > $5",
+        )
+        .bind(forge)
+        .bind(host)
+        .bind(delivery_id)
+        .bind(attempts)
+        .bind(now)
+        .bind(now + WEBHOOK_LEASE)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(done == 1)
+    }
+
     pub(super) async fn settle_webhook_delivery(
         &self,
         forge: &str,

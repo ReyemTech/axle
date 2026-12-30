@@ -3279,6 +3279,17 @@ pub trait Store: Send + Sync {
         now: OffsetDateTime,
         limit: u32,
     ) -> StoreResult<Vec<QueuedWebhook>>;
+    /// Extends a claimed delivery's lease to `now + WEBHOOK_LEASE` (one statement), fenced on
+    /// `attempts` (the claim's): `false` when it is no longer that claim, no longer queued, or
+    /// its lease is already over at `now` (a lapsed lease is never revived).
+    async fn renew_webhook_delivery(
+        &self,
+        forge: &str,
+        host: &str,
+        delivery_id: &str,
+        attempts: i64,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
     /// Settles a claimed delivery, fenced on `attempts` (the claim's): `false` when it is no
     /// longer that claim (another worker took it after the lease) or no longer queued.
     async fn settle_webhook_delivery(

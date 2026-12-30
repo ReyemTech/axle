@@ -190,6 +190,36 @@ impl SqliteStore {
         Ok(out)
     }
 
+    pub(super) async fn renew_webhook_delivery(
+        &self,
+        forge: &str,
+        host: &str,
+        delivery_id: &str,
+        attempts: i64,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
+        let mut tx = self.db.write().await?;
+        let done = sqlx::query(
+            "UPDATE forge_webhook_deliveries SET lease_until = ?7
+              WHERE scope_id = ?1 AND forge = ?2 AND host = ?3 AND delivery_id = ?4
+                AND attempts = ?5 AND state = 'processing' AND body IS NOT NULL
+                AND lease_until > ?6",
+        )
+        .bind(in_scope)
+        .bind(forge)
+        .bind(host)
+        .bind(delivery_id)
+        .bind(attempts)
+        .bind(ts::enc(now))
+        .bind(ts::enc(now + WEBHOOK_LEASE))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(done == 1)
+    }
+
     pub(super) async fn settle_webhook_delivery(
         &self,
         forge: &str,
