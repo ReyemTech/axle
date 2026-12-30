@@ -901,6 +901,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("get", "/v1/operator/tasks/{id}", "teammate"),
     ("get", "/v1/operator/tasks/{id}/dispatch-targets", "device"),
     ("get", "/v1/operator/tasks/{id}/merge", "teammate"),
+    ("get", "/v1/operator/backlog/bulk", "teammate"),
     ("get", "/v1/operator/needs", "teammate"),
     ("get", "/v1/operator/inbox", "teammate"),
     ("get", "/v1/operator/chats", "device"),
@@ -922,6 +923,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("post", "/v1/operator/tasks/{id}/merge", "device"),
     ("post", "/v1/operator/tasks/{id}/merge/approve", "device"),
     ("post", "/v1/operator/tasks/{id}/merge/cancel", "device"),
+    ("post", "/v1/operator/backlog/bulk", "device"),
     ("post", "/v1/operator/tasks/{id}/plan-this", "device"),
     ("post", "/v1/operator/tasks/{id}/backlog", "device"),
     ("post", "/v1/operator/tasks/{id}/priority", "device"),
@@ -2496,3 +2498,315 @@ async fn operator_stuck_actions() {
         assert!(doc["paths"][path]["post"].is_object(), "{path}");
     }
 }
+
+// ---------------------------------------------------------------- backlog, several at once
+
+impl App {
+    /// A backlog task the human parked in `by`'s project.
+    async fn parked(
+        &self,
+        by: &Resolved,
+        title: &str,
+        parent: Option<TaskId>,
+        requires_plan: bool,
+    ) -> TaskId {
+        self.state
+            .tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: by.agent.project_id.unwrap(),
+                    parent_id: parent,
+                    title: title.into(),
+                    body: "body".into(),
+                    requires_plan: Some(requires_plan),
+                    backlog: true,
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap()
+            .id
+    }
+
+    /// An open task the human created in `by`'s project.
+    async fn open_task(&self, by: &Resolved, title: &str) -> TaskId {
+        self.state
+            .tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: by.agent.project_id.unwrap(),
+                    title: title.into(),
+                    requires_plan: Some(false),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap()
+            .id
+    }
+
+    /// A backlog task with an approved plan: planned by `by`, approved back to the backlog.
+    async fn approved_in_backlog(&self, by: &Resolved, title: &str) -> TaskId {
+        let id = self.parked(by, title, None, false).await;
+        self.state.tasks.plan_this(id).await.unwrap();
+        self.state.tasks.claim(by, id).await.unwrap();
+        let (_, plan) = self
+            .state
+            .tasks
+            .propose_plan(by, id, "1. build".into(), None)
+            .await
+            .unwrap();
+        self.state.tasks.approve_plan(id, plan.id).await.unwrap();
+        id
+    }
+
+    async fn versions(&self, ids: &[TaskId]) -> Vec<i64> {
+        let mut out = Vec::new();
+        for id in ids {
+            out.push(
+                self.state
+                    .store
+                    .get_task(*id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .version,
+            );
+        }
+        out
+    }
+
+    async fn count_events(&self, id: TaskId, kind: TaskEventKind) -> usize {
+        self.state
+            .store
+            .task_events(id)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|e| e.kind == kind)
+            .count()
+    }
+}
+
+fn csv(ids: &[TaskId]) -> String {
+    ids.iter()
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+stream_matrix!(
+    bulk_preview_is_a_teammates_read,
+    untuned,
+    |app: App| async move {
+        let infra = app.agent(INFRA, "mac").await;
+        let viewer = app.operator("viewer", OperatorRole::Teammate).await;
+        let a = app.parked(&infra, "no plan a", None, false).await;
+        let b = app.approved_in_backlog(&infra, "approved b").await;
+        let e = app.parked(&infra, "epic e", None, false).await;
+        app.parked(&infra, "child e1", Some(e), false).await;
+        let c = app.open_task(&infra, "open c").await;
+        let all = [a, b, e, c];
+        let before = app.versions(&all).await;
+
+        let path = |action: &str| {
+            format!(
+                "/v1/operator/backlog/bulk?action={action}&ids={}",
+                csv(&all)
+            )
+        };
+        let (status, body) = app.call("GET", &path("start"), Some(&viewer), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let tasks = body["tasks"].as_array().unwrap();
+        let eligible: Vec<bool> = tasks.iter().map(|t| t["eligible"] == true).collect();
+        assert_eq!(eligible, [true, true, true, false], "{body}");
+        assert_eq!(tasks[2]["starts"], 2);
+        assert_eq!(tasks[3]["reason"], "not_in_backlog");
+        assert_eq!(body["eligible"], 3);
+        assert_eq!(body["skipped"], 1);
+
+        let (status, body) = app.call("GET", &path("plan"), Some(&viewer), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["tasks"][1]["reason"], "plan_approved");
+        let counted = body["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["eligible"] == true)
+            .count() as u64;
+        assert_eq!(body["eligible"].as_u64(), Some(counted));
+        assert_eq!(body["skipped"].as_u64(), Some(4 - counted));
+        assert_eq!(
+            app.versions(&all).await,
+            before,
+            "a preview changes nothing"
+        );
+        if let Some(pool) = &app.pool {
+            let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operator_task_dispatches")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            assert_eq!(rows, 0, "a preview reserves nothing");
+        }
+
+        let many: Vec<TaskId> = (0..51).map(|_| TaskId::new()).collect();
+        let (status, body) = app
+            .call(
+                "GET",
+                &format!("/v1/operator/backlog/bulk?action=start&ids={}", csv(&many)),
+                Some(&viewer),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+);
+
+stream_matrix!(
+    bulk_start_answers_coded_outcomes,
+    untuned,
+    |app: App| async move {
+        let infra = app.agent(INFRA, "mac").await;
+        let device = app.paired("pixel").await;
+        let viewer = app.operator("viewer", OperatorRole::Teammate).await;
+        let e = app.parked(&infra, "epic e", None, false).await;
+        let e1 = app.parked(&infra, "child e1", Some(e), false).await;
+        let t = app.parked(&infra, "needs plan t", None, true).await;
+        let c = app.open_task(&infra, "open c").await;
+        let unknown = TaskId::new();
+        let ids: Vec<String> = [e, e1, t, c, unknown]
+            .iter()
+            .map(|i| i.to_string())
+            .collect();
+        let request = |rid: String| json!({"request_id": rid, "action": "start", "ids": ids});
+
+        let (status, body) = app
+            .call(
+                "POST",
+                "/v1/operator/backlog/bulk",
+                Some(&viewer),
+                Some(request(uuid::Uuid::now_v7().to_string())),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"], "insufficient_role");
+
+        let rid = uuid::Uuid::now_v7().to_string();
+        let (status, body) = app
+            .call(
+                "POST",
+                "/v1/operator/backlog/bulk",
+                Some(&device),
+                Some(request(rid.clone())),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["request_id"], rid);
+        let o = &body["outcomes"];
+        assert_eq!(o[0]["outcome"], "started");
+        assert_eq!(o[0]["moved"], 2);
+        assert_eq!(o[1]["outcome"], "started_with");
+        assert_eq!(o[1]["with"], e.to_string());
+        assert_eq!(o[2]["outcome"], "started");
+        assert_eq!(o[3]["outcome"], "skipped");
+        assert_eq!(o[3]["reason"], "not_in_backlog");
+        assert_eq!(o[4]["outcome"], "skipped");
+        assert_eq!(o[4]["reason"], "not_found");
+        assert_eq!(
+            body["summary"],
+            json!({"started": 3, "plan_requested": 0, "skipped": 2, "failed": 0})
+        );
+
+        // The Started events are the human's, through this device.
+        for id in [e, e1, t] {
+            let (_, detail) = app
+                .call(
+                    "GET",
+                    &format!("/v1/operator/tasks/{id}"),
+                    Some(&device),
+                    None,
+                )
+                .await;
+            let started = detail["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|ev| ev["kind"] == "started")
+                .unwrap_or_else(|| panic!("no started event: {detail}"))
+                .clone();
+            assert_eq!(started["agent_id"], Value::Null);
+            assert_eq!(started["via"], "my phone (pixel)");
+        }
+    }
+);
+
+stream_matrix!(bulk_request_id_acts_once, untuned, |app: App| async move {
+    let infra = app.agent(INFRA, "mac").await;
+    let device = app.paired("pixel").await;
+    let a = app.parked(&infra, "plan a", None, false).await;
+    let b = app.parked(&infra, "plan b", None, false).await;
+    let rid = uuid::Uuid::now_v7().to_string();
+    let both = json!({"request_id": rid, "action": "plan", "ids": [a.to_string(), b.to_string()]});
+
+    let post = |body: Value| {
+        let app = &app;
+        let device = device.clone();
+        async move {
+            app.call(
+                "POST",
+                "/v1/operator/backlog/bulk",
+                Some(&device),
+                Some(body),
+            )
+            .await
+        }
+    };
+    let (status, first) = post(both.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["summary"]["plan_requested"], 2);
+    let (status, again) = post(both).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again, first, "a retry answers the same");
+    for id in [a, b] {
+        assert_eq!(app.count_events(id, TaskEventKind::PlanRequested).await, 1);
+    }
+
+    // The id with another body: refused, nothing changes.
+    let before = app.versions(&[a, b]).await;
+    let (status, body) =
+        post(json!({"request_id": rid, "action": "plan", "ids": [a.to_string()]})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "request_id_reused");
+    assert_eq!(app.versions(&[a, b]).await, before);
+
+    // A reservation still pending: in progress while fresh, taken over once stale.
+    let c = app.parked(&infra, "plan c", None, false).await;
+    let token = app.token_id(&device).await.parse().unwrap();
+    let r2 = uuid::Uuid::now_v7();
+    let ids = vec![c.to_string()];
+    app.state
+        .store
+        .insert_operator_task_dispatch(&axle::store::OperatorTaskDispatch {
+            token,
+            request_id: r2,
+            task: c,
+            payload: json!({"bulk": {"action": "plan", "ids": ids}}).to_string(),
+            completed: false,
+            created_at: app.clock.now(),
+        })
+        .await
+        .unwrap();
+    let pending = json!({"request_id": r2.to_string(), "action": "plan", "ids": ids});
+    let (status, body) = post(pending.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "bulk_in_progress");
+    assert_eq!(app.count_events(c, TaskEventKind::PlanRequested).await, 0);
+
+    app.clock.advance(Duration::minutes(3));
+    let (status, body) = post(pending).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["outcomes"][0]["outcome"], "plan_requested");
+    assert_eq!(app.count_events(c, TaskEventKind::PlanRequested).await, 1);
+});

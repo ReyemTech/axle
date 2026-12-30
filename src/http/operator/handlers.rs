@@ -18,7 +18,7 @@ use crate::domain::{
 use crate::http::scope::RequestScope;
 use crate::http::{ApiError, AppState};
 use crate::service::messages::{MessageError, NewMessage};
-use crate::service::tasks::{Caller, HumanTask, TaskError};
+use crate::service::tasks::{BulkAction, BulkOutcome, Caller, HumanTask, TaskError, bulk_ids};
 use crate::settings::SettingScope;
 use crate::store::{InboxFilter, StoreError, TaskFilter, UsageFilter, UsageGroup};
 use crate::ui::views::UiError;
@@ -1568,4 +1568,209 @@ pub(super) async fn merge_cancel(
             e => merge_err(e),
         })?;
     Ok(Json(Done { ok: true }))
+}
+
+/// The bulk action and its ids, or a 422.
+fn bulk_input<S: AsRef<str>>(
+    action: &str,
+    ids: impl IntoIterator<Item = S>,
+) -> Result<(BulkAction, Vec<TaskId>), ApiError> {
+    let action =
+        BulkAction::parse(action.trim()).ok_or_else(|| invalid("action must be start or plan"))?;
+    let ids = bulk_ids(ids).map_err(|e| invalid(e.to_string()))?;
+    Ok((action, ids))
+}
+
+/// `GET /v1/operator/backlog/bulk?action=&ids=a,b`: a read; nothing is reserved or changed.
+pub(super) async fn bulk_preview(
+    State(state): State<AppState>,
+    Query(q): Query<BulkQuery>,
+) -> ApiResult<BulkPreview> {
+    let (action, ids) = bulk_input(&q.action, q.ids.split(','))?;
+    let items = state
+        .tasks
+        .bulk_preview(action, &ids)
+        .await
+        .map_err(task_err)?;
+    let start = action == BulkAction::Start;
+    let tasks: Vec<BulkPreviewTask> = items
+        .into_iter()
+        .map(|i| {
+            let eligible = i.skip.is_none();
+            let fact = |v| (start && eligible).then_some(v);
+            BulkPreviewTask {
+                id: i.id.to_string(),
+                title: i.task.map(|t| t.title),
+                eligible,
+                reason: i.skip.map(|r| r.as_str().to_string()),
+                starts: fact(i.starts),
+                gated: fact(i.gated),
+                plan_first: (start && eligible).then_some(i.plan_first),
+            }
+        })
+        .collect();
+    let eligible = tasks.iter().filter(|t| t.eligible).count();
+    Ok(Json(BulkPreview {
+        action: action.as_str().into(),
+        skipped: tasks.len() - eligible,
+        eligible,
+        tasks,
+    }))
+}
+
+/// How long a bulk reservation may stand unsettled before a retry takes it over: 50 tasks
+/// run in seconds, so one older than this was abandoned (the server stopped mid-loop).
+const BULK_RESERVATION_TTL: time::Duration = time::Duration::minutes(2);
+
+/// `POST /v1/operator/backlog/bulk`, idempotent on `request_id` through the operator request
+/// ledger (as Merge is): the first call acts and stores its result, a retry answers it.
+pub(super) async fn bulk_apply(
+    State(state): State<AppState>,
+    Extension(op): Extension<Operator>,
+    b: Result<Json<BulkRequest>, JsonRejection>,
+) -> ApiResult<BulkResult> {
+    let b = body(b)?;
+    let request_id = b
+        .request_id
+        .parse::<uuid::Uuid>()
+        .map_err(|_| invalid("request_id must be a UUID"))?;
+    let (action, ids) = bulk_input(&b.action, &b.ids)?;
+    let asked = serde_json::json!({
+        "action": action.as_str(),
+        "ids": ids.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
+    });
+    let mut held = false;
+    if let Some(p) = state
+        .store
+        .operator_task_dispatch(op.token, request_id)
+        .await
+        .map_err(ApiError::internal)?
+    {
+        match recorded_bulk(&state, &op, &p, ids[0], &asked).await? {
+            Some(done) => return Ok(Json(done)),
+            None => held = true,
+        }
+    }
+    let reserved = crate::store::OperatorTaskDispatch {
+        token: op.token,
+        request_id,
+        task: ids[0],
+        payload: serde_json::json!({ "bulk": asked }).to_string(),
+        completed: false,
+        created_at: state.clock.now(),
+    };
+    if !held
+        && !state
+            .store
+            .insert_operator_task_dispatch(&reserved)
+            .await
+            .map_err(ApiError::internal)?
+    {
+        // Lost the race for the id: answer as the winner's row says.
+        let p = state
+            .store
+            .operator_task_dispatch(op.token, request_id)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(|| ApiError::internal("bulk idempotency row disappeared"))?;
+        if let Some(done) = recorded_bulk(&state, &op, &p, ids[0], &asked).await? {
+            return Ok(Json(done));
+        }
+    }
+    let applied = match state.tasks.bulk_apply(action, &ids).await {
+        Ok(applied) => applied,
+        Err(e) => {
+            // The first read failed: nothing was done, so the id may be used again.
+            state
+                .store
+                .settle_operator_task_dispatch(op.token, request_id, None)
+                .await
+                .map_err(ApiError::internal)?;
+            return Err(task_err(e));
+        }
+    };
+    let mut summary = BulkSummary {
+        started: 0,
+        plan_requested: 0,
+        skipped: 0,
+        failed: 0,
+    };
+    let outcomes = applied
+        .into_iter()
+        .map(|a| {
+            let mut o = BulkTaskOutcome {
+                id: a.id.to_string(),
+                outcome: a.outcome.code().into(),
+                reason: None,
+                moved: None,
+                with: None,
+            };
+            match a.outcome {
+                BulkOutcome::Started { moved } => {
+                    summary.started += 1;
+                    o.moved = Some(moved);
+                }
+                BulkOutcome::StartedWith { with } => {
+                    summary.started += 1;
+                    o.with = Some(with.to_string());
+                }
+                BulkOutcome::PlanRequested => summary.plan_requested += 1,
+                BulkOutcome::Skipped { reason } => {
+                    summary.skipped += 1;
+                    o.reason = Some(reason.as_str().into());
+                }
+                BulkOutcome::Failed => summary.failed += 1,
+            }
+            o
+        })
+        .collect();
+    let done = BulkResult {
+        request_id: request_id.to_string(),
+        action: action.as_str().into(),
+        outcomes,
+        summary,
+    };
+    // Settled even when every task was skipped: a retry answers the same.
+    let payload = serde_json::json!({ "bulk": asked, "result": done }).to_string();
+    state
+        .store
+        .settle_operator_task_dispatch(op.token, request_id, Some(&payload))
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(done))
+}
+
+/// What a bulk request meeting the ledger row `p` of its id answers: another body or kind
+/// of request, `request_id_reused`; completed, its stored result; still reserved,
+/// `bulk_in_progress` unless it is older than `BULK_RESERVATION_TTL`, when this request
+/// takes it over (`Ok(None)`) and runs the loop again (each task's guard skips what the
+/// abandoned run already did).
+async fn recorded_bulk(
+    state: &AppState,
+    op: &Operator,
+    p: &crate::store::OperatorTaskDispatch,
+    first: TaskId,
+    asked: &serde_json::Value,
+) -> Result<Option<BulkResult>, ApiError> {
+    let stored: serde_json::Value =
+        serde_json::from_str(&p.payload).unwrap_or(serde_json::Value::Null);
+    if p.task != first || stored.get("bulk") != Some(asked) {
+        return Err(conflict("request_id_reused"));
+    }
+    if p.completed {
+        return serde_json::from_value(stored["result"].clone())
+            .map(Some)
+            .map_err(ApiError::internal);
+    }
+    let now = state.clock.now();
+    if p.created_at + BULK_RESERVATION_TTL < now
+        && state
+            .store
+            .take_over_operator_task_dispatch(op.token, p.request_id, p.created_at, now)
+            .await
+            .map_err(ApiError::internal)?
+    {
+        return Ok(None);
+    }
+    Err(conflict("bulk_in_progress"))
 }

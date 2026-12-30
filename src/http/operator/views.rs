@@ -873,3 +873,97 @@ impl From<&crate::service::delivery::owner_merge::MergeStatus> for MergeStatusVi
         }
     }
 }
+
+// ---------------------------------------------------------------- backlog, several at once
+
+/// `GET /v1/operator/backlog/bulk`: what Start or Plan this would do to each task.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct BulkQuery {
+    /// `start` or `plan`.
+    #[serde(default)]
+    pub action: String,
+    /// Task ids, comma-separated: at least 1 and at most 50 after duplicates are dropped.
+    #[serde(default)]
+    pub ids: String,
+}
+
+/// One task of a `BulkPreview`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BulkPreviewTask {
+    pub id: String,
+    /// `None` for an id that names no task.
+    pub title: Option<String>,
+    /// The action applies to it.
+    pub eligible: bool,
+    /// Why not: `not_found`, `not_in_backlog`, `plan_approved` or `nothing_to_start`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Start: how many tasks it moves (itself and its parked subtasks).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub starts: Option<u32>,
+    /// Start: of those, how many wait on a blocker still in the backlog.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gated: Option<u32>,
+    /// Start on a task that requires a plan with none approved: an agent plans it first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_first: Option<bool>,
+}
+
+/// The preview: changes nothing.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BulkPreview {
+    pub action: String,
+    pub tasks: Vec<BulkPreviewTask>,
+    pub eligible: usize,
+    pub skipped: usize,
+}
+
+/// `POST /v1/operator/backlog/bulk`: Start or Plan this on several backlog tasks.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct BulkRequest {
+    /// UUID generated once by the client and kept across retries: a retry answers the same
+    /// `BulkResult`; the id named again with another action or ids is a 409
+    /// `request_id_reused`.
+    pub request_id: String,
+    /// `start` or `plan`.
+    pub action: String,
+    /// At least 1 and at most 50 task ids after duplicates are dropped, acted on in order.
+    pub ids: Vec<String>,
+}
+
+/// What became of one task.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BulkTaskOutcome {
+    pub id: String,
+    /// `started`, `started_with`, `plan_requested`, `skipped` or `failed` (a store error;
+    /// retry with a new `request_id`).
+    pub outcome: String,
+    /// `skipped`: `not_found`, `not_in_backlog`, `plan_approved`, `nothing_to_start` or
+    /// `changed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// `started`: how many tasks it moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved: Option<usize>,
+    /// `started_with`: the task, earlier in `ids`, whose Start moved this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with: Option<String>,
+}
+
+/// The counts of a `BulkResult`; `started_with` counts under `started`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BulkSummary {
+    pub started: usize,
+    pub plan_requested: usize,
+    pub skipped: usize,
+    pub failed: usize,
+}
+
+/// The answer to a bulk request, and to every retry of it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BulkResult {
+    pub request_id: String,
+    pub action: String,
+    pub outcomes: Vec<BulkTaskOutcome>,
+    pub summary: BulkSummary,
+}
