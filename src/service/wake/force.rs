@@ -14,7 +14,7 @@ use crate::domain::{
 use crate::service::capacity;
 use crate::store::{AttemptQuery, StoreError, StoreResult, eligible};
 
-use super::{IDLE_SETTLE, OFFLINE, RouteOpts, SubmitOutcome, WakeService, decide, new_task};
+use super::{IDLE_SETTLE, OFFLINE, SubmitOutcome, WakeService, decide, new_task};
 
 /// The least time between two forced wakes of one session about one task.
 pub const FORCE_WAKE_GAP: Duration = Duration::seconds(60);
@@ -335,6 +335,14 @@ impl WakeService {
     ) -> Result<ForceWoken, ForceWakeError> {
         let choice = self.force_choice(task, target).await?;
         let session = choice.session.id;
+        // The pause and the cooldown are checked, and the wake submitted, under the routing
+        // lock `submit_intent` takes: of two concurrent forced wakes of one session about
+        // one task, exactly one goes.
+        let project = self.project_for_session(session).await?;
+        let _routing = self.lock_projects([project, Some(task.project_id)]).await?;
+        if self.store.server_settings().await?.wake_paused {
+            return Err(ForceWakeError::Paused);
+        }
         let now = self.clock.now();
         if self
             .forced_since(task, session, now - FORCE_WAKE_GAP, WakeOutcome::Sent)
@@ -358,7 +366,7 @@ impl WakeService {
             idle_before: None,
         };
         let outcome = match self
-            .submit_intent(intent, Some(task), None, None, &RouteOpts::default())
+            .submit_session_locked(intent, Some(task), None, session, project)
             .await?
         {
             SubmitOutcome::Session(Some(_)) => ForceOutcome::Sent,
@@ -378,7 +386,13 @@ impl WakeService {
                     ForceOutcome::Deferred
                 }
             }
+            // Paused meanwhile: a held forced wake is logged, never left pending.
             SubmitOutcome::Held("wake-ups paused") => return Err(ForceWakeError::Paused),
+            // Held for another reason: deferred, as a busy session's is.
+            SubmitOutcome::Held(_) => ForceOutcome::Deferred,
+            _ if self.store.server_settings().await?.wake_paused => {
+                return Err(ForceWakeError::Paused);
+            }
             _ => return Err(ForceWakeError::Unreachable),
         };
         let mut note = format!("Owner forced a wake of {}", choice.label());

@@ -2396,3 +2396,83 @@ store_matrix!(
         assert_eq!(env.history(task.id, TaskEventKind::AutonomyNudged).await, 0);
     }
 );
+
+store_matrix!(
+    two_concurrent_forced_wakes_of_one_session_send_one,
+    |store: Arc<dyn Store>| async move {
+        use axle::service::wake::force::{ForceTarget, ForceWakeError};
+        let env = Env::new(store);
+        let owner = env.session_of(PA, "a").await;
+        let task = env.task(PA, "only once", false).await;
+        env.claim(&owner, task.id).await;
+        env.idle(&owner).await;
+        let t = env.store.get_task(task.id).await.unwrap().unwrap();
+        let (first, second) = tokio::join!(
+            env.wake.force_wake(&t, ForceTarget::Default, Some("one")),
+            env.wake.force_wake(&t, ForceTarget::Default, Some("two")),
+        );
+        let refused = [&first, &second]
+            .iter()
+            .filter(|r| matches!(r, Err(ForceWakeError::TooRecent)))
+            .count();
+        assert_eq!(refused, 1, "{first:?} {second:?}");
+        assert!(first.is_ok() || second.is_ok());
+        let sent = forced(&env, owner.session.id, task.id, WakeOutcome::Sent).await
+            + forced(&env, owner.session.id, task.id, WakeOutcome::Deferred).await;
+        assert_eq!(sent, 1);
+        assert_eq!(env.history(task.id, TaskEventKind::WakeForced).await, 1);
+    }
+);
+
+store_matrix!(
+    a_forced_wake_held_by_a_pause_leaves_no_pending_row,
+    |store: Arc<dyn Store>| async move {
+        use axle::service::wake::decide::{Origin, Target, WakeIntent};
+        use axle::service::wake::{RouteOpts, SubmitOutcome};
+        let env = Env::new(store);
+        let owner = env.session_of(PA, "a").await;
+        let task = env.task(PA, "paused meanwhile", false).await;
+        env.claim(&owner, task.id).await;
+        env.busy(&owner).await;
+        env.store
+            .put_server_settings(
+                &axle::domain::ServerSettings {
+                    wake_paused: true,
+                    headless_paused: false,
+                },
+                env.now(),
+            )
+            .await
+            .unwrap();
+        // What a forced wake submits when wake-ups were paused after its own check.
+        let t = env.store.get_task(task.id).await.unwrap().unwrap();
+        let outcome = env
+            .wake
+            .submit_intent(
+                WakeIntent {
+                    target: Target::Session(owner.session.id),
+                    task: Some(task.id),
+                    trigger: WakeTrigger::ForceWake,
+                    priority: Some(t.priority),
+                    origin: Origin::Human,
+                    expires_at: None,
+                    stable_id: None,
+                    text: None,
+                    idle_before: None,
+                },
+                Some(&t),
+                None,
+                None,
+                &RouteOpts::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, SubmitOutcome::Held("wake-ups paused"));
+        assert!(env.pending(&owner).await.is_empty());
+        assert_eq!(
+            forced(&env, owner.session.id, task.id, WakeOutcome::Deferred).await,
+            0
+        );
+        assert_eq!(env.history(task.id, TaskEventKind::WakeDeferred).await, 0);
+    }
+);

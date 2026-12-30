@@ -564,6 +564,132 @@ impl WakeService {
         .await
     }
 
+    /// The session-target arm of [`Self::submit_intent`], with the routing lock of the
+    /// session's `project` and the task's project already held by the caller.
+    pub(super) async fn submit_session_locked(
+        &self,
+        intent: decide::WakeIntent,
+        task: Option<&Task>,
+        requester: Option<AgentId>,
+        session: SessionId,
+        project: Option<ProjectId>,
+    ) -> StoreResult<SubmitOutcome> {
+        match self
+            .decide_inbox_intent(&intent, task, project, Some(session))
+            .await?
+        {
+            decide::Decision::Drop { reason } => {
+                self.log_dropped_intent(&intent, Some(session), requester, reason)
+                    .await?;
+                return Ok(SubmitOutcome::Dropped(reason));
+            }
+            decide::Decision::Hold { reason, .. } => {
+                if let Some(task) = task.filter(|task| intent.task == Some(task.id)) {
+                    if matches!(
+                        intent.trigger,
+                        WakeTrigger::HandoffContinue | WakeTrigger::LimitResetContinue
+                    ) {
+                        // Durable continuation rows retry held prompts, so they do
+                        // not also create generic pending wakes or retained logs.
+                    } else if matches!(
+                        intent.trigger,
+                        WakeTrigger::AutonomyResume
+                            | WakeTrigger::HandoffCompose
+                            | WakeTrigger::Restack
+                    ) || (intent.trigger == WakeTrigger::ForceWake
+                        && reason == "wake-ups paused")
+                    {
+                        // A forced wake held by paused wake-ups is refused, never left
+                        // pending to fire once they resume.
+                        self.log_held_intent(&intent, Some(session), requester, reason)
+                            .await?;
+                    } else {
+                        self.defer(
+                            task,
+                            session,
+                            intent.trigger,
+                            requester,
+                            reason,
+                            self.clock.now(),
+                        )
+                        .await?;
+                    }
+                } else if matches!(
+                    intent.trigger,
+                    WakeTrigger::HandoffContinue | WakeTrigger::LimitResetContinue
+                ) {
+                    // Durable continuation rows retry; keep identity on that row.
+                } else if matches!(
+                    intent.trigger,
+                    WakeTrigger::Restack | WakeTrigger::HandoffCompose
+                ) {
+                    self.log_held_intent(&intent, Some(session), requester, reason)
+                        .await?;
+                } else {
+                    self.defer_inbox(session, intent.trigger, requester, reason, self.clock.now())
+                        .await?;
+                }
+                return Ok(SubmitOutcome::Held(reason));
+            }
+            decide::Decision::Send => {}
+        }
+        let now = self.clock.now();
+        if matches!(
+            intent.trigger,
+            WakeTrigger::HandoffCompose | WakeTrigger::HandoffContinue
+        ) {
+            return Ok(SubmitOutcome::Handoff(
+                self.perform_handoff_locked(
+                    session,
+                    intent.trigger,
+                    intent.text.unwrap_or_default(),
+                )
+                .await?,
+            ));
+        }
+        if intent.trigger == WakeTrigger::AutonomyResume
+            && let Some(id) = intent.task
+            && let Some(task) = task.filter(|task| task.id == id)
+        {
+            return Ok(SubmitOutcome::Nudge(
+                self.nudge_owner_locked(
+                    task,
+                    session,
+                    intent.trigger,
+                    intent.idle_before.unwrap_or(now - IDLE_SETTLE),
+                    intent.text.unwrap_or_default(),
+                )
+                .await?,
+            ));
+        }
+        let sent = if let Some(id) = intent.task {
+            match task.filter(|task| task.id == id) {
+                Some(task) => {
+                    self.wake_owner_locked(
+                        task,
+                        session,
+                        intent.trigger,
+                        requester,
+                        now,
+                        intent.stable_id.as_deref(),
+                    )
+                    .await?
+                }
+                None => None,
+            }
+        } else {
+            self.wake_session_locked(
+                session,
+                intent.trigger,
+                requester,
+                now,
+                intent.stable_id.as_deref(),
+            )
+            .await?
+        };
+        Ok(SubmitOutcome::Session(sent))
+    }
+
     /// The central wake submit/perform dispatcher. Task routing, project fan-out, and
     /// session/agent inbox wakes retain their distinct admission semantics while using one
     /// metadata-rich intent and one guarded channel performer per target.
@@ -622,122 +748,8 @@ impl WakeService {
                 let _routing = self
                     .lock_projects([project, task_project.unwrap_or(None)])
                     .await?;
-                match self
-                    .decide_inbox_intent(&intent, task, project, Some(session))
-                    .await?
-                {
-                    decide::Decision::Drop { reason } => {
-                        self.log_dropped_intent(&intent, Some(session), requester, reason)
-                            .await?;
-                        return Ok(SubmitOutcome::Dropped(reason));
-                    }
-                    decide::Decision::Hold { reason, .. } => {
-                        if let Some(task) = task.filter(|task| intent.task == Some(task.id)) {
-                            if matches!(
-                                intent.trigger,
-                                WakeTrigger::HandoffContinue | WakeTrigger::LimitResetContinue
-                            ) {
-                                // Durable continuation rows retry held prompts, so they do
-                                // not also create generic pending wakes or retained logs.
-                            } else if matches!(
-                                intent.trigger,
-                                WakeTrigger::AutonomyResume
-                                    | WakeTrigger::HandoffCompose
-                                    | WakeTrigger::Restack
-                            ) {
-                                self.log_held_intent(&intent, Some(session), requester, reason)
-                                    .await?;
-                            } else {
-                                self.defer(
-                                    task,
-                                    session,
-                                    intent.trigger,
-                                    requester,
-                                    reason,
-                                    self.clock.now(),
-                                )
-                                .await?;
-                            }
-                        } else if matches!(
-                            intent.trigger,
-                            WakeTrigger::HandoffContinue | WakeTrigger::LimitResetContinue
-                        ) {
-                            // Durable continuation rows retry; keep identity on that row.
-                        } else if matches!(
-                            intent.trigger,
-                            WakeTrigger::Restack | WakeTrigger::HandoffCompose
-                        ) {
-                            self.log_held_intent(&intent, Some(session), requester, reason)
-                                .await?;
-                        } else {
-                            self.defer_inbox(
-                                session,
-                                intent.trigger,
-                                requester,
-                                reason,
-                                self.clock.now(),
-                            )
-                            .await?;
-                        }
-                        return Ok(SubmitOutcome::Held(reason));
-                    }
-                    decide::Decision::Send => {}
-                }
-                let now = self.clock.now();
-                if matches!(
-                    intent.trigger,
-                    WakeTrigger::HandoffCompose | WakeTrigger::HandoffContinue
-                ) {
-                    return Ok(SubmitOutcome::Handoff(
-                        self.perform_handoff_locked(
-                            session,
-                            intent.trigger,
-                            intent.text.unwrap_or_default(),
-                        )
-                        .await?,
-                    ));
-                }
-                if intent.trigger == WakeTrigger::AutonomyResume
-                    && let Some(id) = intent.task
-                    && let Some(task) = task.filter(|task| task.id == id)
-                {
-                    return Ok(SubmitOutcome::Nudge(
-                        self.nudge_owner_locked(
-                            task,
-                            session,
-                            intent.trigger,
-                            intent.idle_before.unwrap_or(now - IDLE_SETTLE),
-                            intent.text.unwrap_or_default(),
-                        )
-                        .await?,
-                    ));
-                }
-                let sent = if let Some(id) = intent.task {
-                    match task.filter(|task| task.id == id) {
-                        Some(task) => {
-                            self.wake_owner_locked(
-                                task,
-                                session,
-                                intent.trigger,
-                                requester,
-                                now,
-                                intent.stable_id.as_deref(),
-                            )
-                            .await?
-                        }
-                        None => None,
-                    }
-                } else {
-                    self.wake_session_locked(
-                        session,
-                        intent.trigger,
-                        requester,
-                        now,
-                        intent.stable_id.as_deref(),
-                    )
-                    .await?
-                };
-                Ok(SubmitOutcome::Session(sent))
+                self.submit_session_locked(intent, task, requester, session, project)
+                    .await
             }
             decide::Target::Agent(agent) => {
                 let agent = survivor(&*self.store, agent).await?;
