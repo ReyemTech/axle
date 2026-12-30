@@ -3304,25 +3304,46 @@ store_matrix!(
         };
         let reason = "failed for good: GitHub did not add the pull request to its merge queue. \
                       Nothing was merged; open the PR on GitHub to see what its merge queue needs.";
-        assert!(store.finish_engine_send(&EngineSendFinish {
-            send_key: &key,
-            attempt,
-            lease_token,
-            state: SendState::Skipped,
-            error_class: Some("queue_refused"),
-            reason,
-            next_attempt_at: None,
-            refund: false,
-            now: T0,
-        }).await.unwrap());
-        f.set(SettingScope::User, "delivery.auto_merge_paused", json!(true)).await;
+        assert!(
+            store
+                .finish_engine_send(&EngineSendFinish {
+                    send_key: &key,
+                    attempt,
+                    lease_token,
+                    state: SendState::Skipped,
+                    error_class: Some("queue_refused"),
+                    reason,
+                    next_attempt_at: None,
+                    refund: false,
+                    now: T0,
+                })
+                .await
+                .unwrap()
+        );
+        f.set(
+            SettingScope::User,
+            "delivery.auto_merge_paused",
+            json!(true),
+        )
+        .await;
         f.pass().await;
-        assert_eq!(store.engine_send(&key).await.unwrap().unwrap().state, SendState::Skipped);
-        f.set(SettingScope::User, "delivery.auto_merge_paused", json!(false)).await;
+        assert_eq!(
+            store.engine_send(&key).await.unwrap().unwrap().state,
+            SendState::Skipped
+        );
+        f.set(
+            SettingScope::User,
+            "delivery.auto_merge_paused",
+            json!(false),
+        )
+        .await;
         row(&f.state, 9, "feat-a", "main", &sha('b'), PrState::Open).await;
         f.pass().await;
         assert!(f.enqueues().is_empty());
-        assert_eq!(store.engine_send(&key).await.unwrap().unwrap().state, SendState::Skipped);
+        assert_eq!(
+            store.engine_send(&key).await.unwrap().unwrap().state,
+            SendState::Skipped
+        );
         row(&f.state, 9, "feat-a", "main", head, PrState::Open).await;
         f.store_snap(&s).await;
         f.pass().await;

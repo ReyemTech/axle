@@ -758,6 +758,35 @@ pub struct EngineSendClaim<'a> {
     pub now: OffsetDateTime,
 }
 
+impl EngineSendClaim<'_> {
+    /// Before #867 an admission refusal permanently finished the send. Only a new
+    /// automatic decision for exactly that run may recover it. QueueRequired used
+    /// the same class, so match the complete historical reason as well.
+    pub(super) fn recovers_admission(&self, send: &EngineSend) -> bool {
+        const REFUSED: &str = "failed for good: GitHub did not add the pull request to its merge queue. \
+            Nothing was merged; open the PR on GitHub to see what its merge queue needs.";
+        const PENDING: &str = "gave up after 3 queue attempts: GitHub is still processing the pull request's merge queue request. \
+            Nothing was merged; open the PR on GitHub to see what its merge queue needs.";
+        self.rule == "auto_merge"
+            && matches!(self.action_kind, "merge_pr" | "merge_stack")
+            && self.send_key.starts_with("auto_merge:")
+            && !self.send_key.contains(":owner:")
+            && self.task_id.is_some()
+            && send.task_id == self.task_id
+            && send.rule == self.rule
+            && send.action_kind == self.action_kind
+            && send.key == *self.key
+            && send.head_sha == self.head_sha
+            && send.send_key == self.send_key
+            && !send.backfilled
+            && send.state == SendState::Skipped
+            && matches!(
+                (send.error_class.as_deref(), send.reason.as_str()),
+                (Some("queue_refused"), REFUSED) | (Some("queue_pending"), PENDING)
+            )
+    }
+}
+
 /// What a claim got.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendClaim {
