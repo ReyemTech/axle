@@ -1559,6 +1559,17 @@ with its status, outcome, node, harness and age, and **Cancel run…** on a live
   **Cancel task**. Each opens a confirm dialog that names the consequence (the holder loses
 the claim and the task reopens; a cancelled task stops for good). Force release also warns
 when the task's work is not pushed and has no open PR, naming the host and path it stays on.
+- **Wake**: wake one agent about this task now, without reassigning it (any task that is not
+  done, cancelled or in the backlog). The confirm names who: the holder when it can be
+  reached, else whoever is available ("Wake Claude (mbp): the holder is offline?"); with
+  nobody to wake it says why instead. **Choose…** opens the searchable picker with **Holder
+  only** (held for an offline holder until it is back) and the eligible idle agents. The
+  holder, status and lease stay as they are, and the history records "Owner forced a wake
+  of …". Unlike a project's **Wake now** (Needs you, Waiting on agents), which offers open
+  tasks to free agents and still waits out quiet hours, a forced wake goes even in quiet
+  hours and past the wake caps, at most once a minute per agent; paused wake-ups disable it
+  ("Wake-ups are paused"). The operator API's
+  [`POST …/tasks/{id}/wake`](operator-api.md#wake-an-agent-about-a-task) is the same action.
 - **Projects**: the lead and participating projects, and **Add project** for a top-level
   task. Projects are never removed.
 - **Link a task**: pick what this task is (*related to*, *a follow-up of*, *a duplicate of*,

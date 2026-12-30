@@ -56,4 +56,3 @@ run = "cargo nextest run --features pg-tests -E 'test(/^wake_deferred::a_forced_
 [[spec]]
 name = "task-page-wake-button"
 run = "cargo nextest run --features pg-tests -E 'test(/^wake::the_task_page_wake_form_uses_the_picker_and_records_it/)'"
-expect = "fail"

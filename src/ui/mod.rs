@@ -1001,6 +1001,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
             post(actions::cancel_limit_continue),
         )
         .route("/ui/tasks/{id}/force-release", post(actions::force_release))
+        .route("/ui/tasks/{id}/wake", post(actions::force_wake))
         .route(
             "/ui/stalls/{kind}/{id}/redispatch",
             post(actions::stall_redispatch),

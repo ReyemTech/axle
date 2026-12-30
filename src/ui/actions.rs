@@ -964,6 +964,55 @@ pub async fn force_release(
     Ok(see_other(&back_to(&form.back, id)))
 }
 
+/// The task page's **Wake** (no `target`) and **Choose…** (`holder` or an agent id).
+#[derive(Deserialize, Default)]
+pub struct ForceWakeForm {
+    #[serde(default)]
+    target: String,
+    #[serde(default)]
+    back: String,
+}
+
+pub async fn force_wake(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Form(form): Form<ForceWakeForm>,
+) -> UiResult<Response> {
+    use crate::service::wake::force::{ForceTarget, ForceWakeError};
+    let id = task_id(&id)?;
+    let target = match form.target.as_str() {
+        "" => ForceTarget::Default,
+        "holder" => ForceTarget::Holder,
+        agent => ForceTarget::Agent(
+            agent
+                .parse()
+                .map_err(|_| UiError::Invalid("choose the holder or an agent".into()))?,
+        ),
+    };
+    let task = state
+        .store
+        .get_task(id)
+        .await?
+        .ok_or(UiError::NotFound("task"))?;
+    match state.wake.force_wake(&task, target, None).await {
+        Ok(_) => Ok(see_other(&back_to(&form.back, id))),
+        Err(ForceWakeError::Store(e)) => Err(UiError::Internal(e.to_string())),
+        Err(ForceWakeError::NoTarget(why)) => {
+            Err(UiError::Conflict(format!("Nobody to wake: {why}")))
+        }
+        Err(e) => Err(UiError::Conflict(
+            match e {
+                ForceWakeError::NotWakeable => "This task is done, cancelled or in the backlog.",
+                ForceWakeError::Paused => "Wake-ups are paused.",
+                ForceWakeError::Unreachable => "That agent cannot be woken now (offline).",
+                ForceWakeError::Ineligible => "That agent is not eligible for this task.",
+                _ => "It was woken about this task less than a minute ago.",
+            }
+            .into(),
+        )),
+    }
+}
+
 pub async fn cancel(
     State(state): State<AppState>,
     Path(id): Path<String>,
