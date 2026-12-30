@@ -252,12 +252,30 @@ impl Fx {
     /// One live rule pass a minute after the last: every built-in rule acts, writes with the
     /// merge credential.
     async fn pass(&self) {
+        self.pass_with(ActionHandlers::new()).await;
+    }
+
+    /// One pass as [`Fx::pass`], with Axle's pull-request label handler registered.
+    async fn pass_with_labels(&self) {
+        let handlers = ActionHandlers::new()
+            .with(Arc::new(
+                axle::delivery::engine::labels::PullRequestLabelHandler::new(
+                    self.state.merger.clone().expect("a merge credential"),
+                    self.state.store.clone(),
+                    self.state.clock.clone(),
+                ),
+            ))
+            .unwrap();
+        self.pass_with(handlers).await;
+    }
+
+    async fn pass_with(&self, handlers: ActionHandlers) {
         self.clock.advance(time::Duration::minutes(1));
         let providers = self.state.github.clone().expect("a GitHub credential");
         let performer = Arc::new(ServicePerformer::new(
             self.state.delivery.clone(),
             self.state.merger.clone(),
-            Arc::new(ActionHandlers::new()),
+            Arc::new(handlers),
         ));
         let log: LogSink = Arc::new(|_| {});
         RulePass::new(
@@ -3122,6 +3140,36 @@ store_matrix!(
         );
         let m = auto_merged_mark(&f).await.expect("the auto-merged mark");
         assert_eq!(m.detail["confirmed"], json!(false), "{:?}", m.detail);
+    }
+);
+
+store_matrix!(
+    a_label_pass_after_a_refused_enqueue_adds_no_auto_merged_label,
+    |store: Arc<dyn Store>| async move {
+        // One pass: auto-merge's enqueue is refused, and the label rule, decided before it,
+        // still has its own labels to add when it acts after it.
+        let f = labelled_params_refused(store, unexplained()).await;
+        f.stub.get(
+            "/repos/acme/web/issues/9/labels?per_page=100&page=1",
+            vec![StubResponse::ok(json!([]))],
+        );
+        f.pass_with_labels().await;
+        assert_eq!(f.enqueues().len(), 1);
+        let adds = label_adds(&f, 9);
+        assert!(
+            !adds.is_empty(),
+            "the label rule acted in the same pass: {:?}",
+            f.stub.paths()
+        );
+        for add in &adds {
+            assert!(
+                !add["labels"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("merged-by-axle")),
+                "no auto-merged label for a refused enqueue: {add}"
+            );
+        }
     }
 );
 

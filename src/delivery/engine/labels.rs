@@ -66,6 +66,16 @@ fn auto_merged_request(marks: &[EngineMark]) -> Option<&serde_json::Value> {
         .get(super::decide::auto_merge::REQUESTED_AT)
 }
 
+/// Whether the request on the PR's latest [`AUTO_MERGED_MARK_RULE`] mark is not confirmed
+/// yet ([`AUTO_MERGED_CONFIRMED`] false): GitHub has not merged or queued it, so it holds no
+/// label. A mark without the field is not.
+fn auto_merged_unconfirmed(marks: &[EngineMark]) -> bool {
+    latest_auto_merged(marks)
+        .and_then(|m| m.detail.get(AUTO_MERGED_CONFIRMED))
+        .and_then(|v| v.as_bool())
+        == Some(false)
+}
+
 /// Whether `snapshot` is auto-merge's: its queue entry was made by the request on its
 /// latest [`AUTO_MERGED_MARK_RULE`] mark, the snapshot was read before that request (so
 /// it cannot show the entry yet), or the request is still unanswered
@@ -79,12 +89,7 @@ fn auto_merged(snapshot: &PrSnapshot, marks: &[EngineMark]) -> bool {
     let Some(request) = mark.detail.get(super::decide::auto_merge::REQUESTED_AT) else {
         return false;
     };
-    if mark
-        .detail
-        .get(AUTO_MERGED_CONFIRMED)
-        .and_then(|v| v.as_bool())
-        == Some(false)
-    {
+    if auto_merged_unconfirmed(marks) {
         return false;
     }
     let requested = request.as_str().and_then(|t| {
@@ -478,7 +483,8 @@ impl ActionHandler for PullRequestLabelHandler {
             }
         };
         // The pass decided before it acted: auto-merge may have added its label since (a
-        // request after the decision). Its mark is the truth, so the label is kept.
+        // request after the decision, GitHub merged or queued it). Its mark is the truth, so
+        // the label is kept; a request GitHub has not confirmed (refused, say) adds none.
         let planned = action.kind.detail();
         let marks = match self.store.engine_marks(target.key).await {
             Ok(marks) => marks,
@@ -492,6 +498,7 @@ impl ActionHandler for PullRequestLabelHandler {
         let auto_request = auto_merged_request(&marks).cloned().unwrap_or_default();
         let mut labels = labels;
         if Some(&auto_request) != planned.get("auto_merged_request")
+            && !auto_merged_unconfirmed(&marks)
             && let Some(name) = planned.get("auto_merged_name").and_then(|v| v.as_str())
             && !labels.iter().any(|l| l == name)
         {
