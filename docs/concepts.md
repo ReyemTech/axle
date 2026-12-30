@@ -730,6 +730,10 @@ reading** of each harness account: an account is one harness login on one machin
 **5-hour** (300 minutes) and **weekly** (10080). Codex readings come from its app-server and
 its rollouts; Claude Code readings come from the opt-in statusline reader
 (`axl install --statusline`). See [`POST /v1/limits`](http-api.md#post-v1limits).
+Once a machine has [named accounts](cli.md#axl-account) for a harness, each account, the
+harness's normal login included, reports under a hash of its own name instead, so two
+subscriptions on one machine are two accounts with their own windows, and wake routing
+prefers the one with headroom.
 
 The gate a session passes depends on its billing (that of its newest usage record):
 

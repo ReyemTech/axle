@@ -318,7 +318,11 @@ Windows are told apart by length, never by position: on some plans the only wind
 `primary` with 10080 minutes, the weekly one. The account id from the app-server is hashed on
 the machine (the first 16 hex characters of its SHA-256) before it is sent. A rollout names no
 account: its readings join the one Codex account the app-server named on that machine, so
-both ways update the same windows (with no named account, or several, they stay `default`). No credential is read
+both ways update the same windows (with no named account, or several, they stay `default`).
+With [several accounts](#several-accounts) on the machine, the app-server's readings and the
+rollouts of a session both go under its Axle account's own ref, so they never split. Codex
+starts the bridge without `AXL_ACCOUNT`, so the SessionStart hook leaves the account name in
+`~/.axl/sessions/<pid>.account` for it. No credential is read
 and no Codex traffic goes through Axle. Sending a reading is fail-open: a refusal or an outage
 is dropped quietly, and the next reading follows.
 

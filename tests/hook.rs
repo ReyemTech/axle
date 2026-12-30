@@ -6421,3 +6421,44 @@ store_matrix!(
         );
     }
 );
+
+#[test]
+fn codex_account_marker_is_written_by_a_later_hook_when_session_start_was_early() {
+    let home = TempDir::new();
+    let marker = axle::accounts::session_account_path(&home.0, std::process::id());
+    let envs = [("AXL_ACCOUNT", "work"), ("AXL_HOOK_BUDGET_MS", "3000")];
+    // SessionStart before the bridge wrote its session file: nothing to attach the name to.
+    hook_envs(
+        &home.0,
+        &["session-start", "--harness", "codex"],
+        CODEX_SESSION_START,
+        None,
+        &envs,
+    );
+    assert!(!marker.exists());
+    // The bridge is up now; the next Stop leaves the account for it.
+    write_session_for(
+        &home.0,
+        SessionId::new(),
+        "http://127.0.0.1:9",
+        "p",
+        "codex",
+    );
+    hook_envs(
+        &home.0,
+        &["stop", "--harness", "codex"],
+        CODEX_STOP,
+        None,
+        &envs,
+    );
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "work");
+    // Without an account the marker goes, so a reused pid never inherits one.
+    hook_envs(
+        &home.0,
+        &["stop", "--harness", "codex"],
+        CODEX_STOP,
+        None,
+        &[("AXL_HOOK_BUDGET_MS", "3000")],
+    );
+    assert!(!marker.exists());
+}

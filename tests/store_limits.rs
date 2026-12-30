@@ -620,3 +620,64 @@ store_matrix_raw!(
         assert_eq!(rows[0].window.used_percent, 40.0);
     }
 );
+
+// `axl account`: two named accounts of one harness on one machine report under refs of
+// their own (`accounts::Running::account_ref`); a leftover `default` row must not merge
+// either into the other or into itself.
+store_matrix!(two_named_accounts_on_one_host_stay_apart, |store: Arc<
+    dyn Store,
+>| async move {
+    let work = session(&store, "mbp", "claude-code").await;
+    let personal = session(&store, "mbp", "claude-code").await;
+    let stale = session(&store, "mbp", "claude-code").await;
+    let r = |n: &str| axle::usage::limits::account_ref(Some(&format!("axl-account:claude:{n}")));
+    let (w, p) = (r("work"), r("personal"));
+    store
+        .record_account_limits(&report(
+            &work,
+            &w,
+            T0,
+            vec![window(300, 95.0), window(10080, 60.0)],
+        ))
+        .await
+        .unwrap();
+    store
+        .record_account_limits(&report(&personal, &p, T0, vec![window(300, 5.0)]))
+        .await
+        .unwrap();
+    store
+        .record_account_limits(&report(
+            &stale,
+            "default",
+            T0 - Duration::hours(1),
+            vec![window(300, 50.0)],
+        ))
+        .await
+        .unwrap();
+    let mut rows: Vec<(String, i64, f64)> = store
+        .account_limits(Some("mbp"))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|l| (l.key.account_ref, l.window.minutes, l.window.used_percent))
+        .collect();
+    rows.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let mut want = vec![
+        (w.clone(), 300, 95.0),
+        (w.clone(), 10080, 60.0),
+        (p.clone(), 300, 5.0),
+        ("default".to_string(), 300, 50.0),
+    ];
+    want.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    assert_eq!(rows, want);
+    assert_eq!(
+        store
+            .session_accounts(&[work.session.id, personal.session.id])
+            .await
+            .unwrap(),
+        vec![
+            (work.session.id, key("mbp", "claude-code", &w)),
+            (personal.session.id, key("mbp", "claude-code", &p)),
+        ]
+    );
+});

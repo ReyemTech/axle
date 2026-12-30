@@ -515,7 +515,9 @@ for Pro, Max and Ultra plans, after the first API response). `axl install --stat
 [the CLI reference](../cli.md#claude-code-statusline-reader)). It is opt-in: without it,
 Claude subscription sessions have no reading and autonomy never wakes them. The reading is
 only as fresh as the last assistant message, so an account whose sessions have all been idle
-for more than 15 minutes holds autonomy until one works again.
+for more than 15 minutes holds autonomy until one works again. The reader takes the account
+from `.claude.json` in `CLAUDE_CONFIG_DIR` when that is set (else `~/.claude.json`); with
+[several accounts](#several-accounts) each one reports under a ref of its own.
 
 ### Models for planning
 

@@ -195,7 +195,12 @@ async fn run(c: Collect<'_>, cfg: &crate::client::UsageConfig, limits: Limits) -
                 .and_then(|r| r.cursor.state.rate_limits.clone())
         })
         .flatten()
-        .and_then(|seen| rollout_limits(session_id, &seen))
+        .and_then(|seen| {
+            let account =
+                crate::accounts::Running::from_vars(crate::accounts::Harness::Codex, c.env)
+                    .account_ref(c.home, crate::accounts::Harness::Codex, None);
+            rollout_limits(session_id, &seen, account)
+        })
         .map(|body| {
             tokio::spawn(send_limits(
                 server_url.clone(),
@@ -283,6 +288,7 @@ async fn run(c: Collect<'_>, cfg: &crate::client::UsageConfig, limits: Limits) -
 fn rollout_limits(
     session: crate::domain::SessionId,
     seen: &parsers::RateLimitsSeen,
+    account_ref: String,
 ) -> Option<crate::usage::limits::WireLimits> {
     use crate::usage::limits::{self, WireLimits};
     let windows = limits::snapshot_windows(&seen.snapshot);
@@ -292,8 +298,9 @@ fn rollout_limits(
     Some(WireLimits {
         session_id: session,
         harness: Harness::Codex.name().to_string(),
-        // A rollout names no account; one Codex login per machine is the default one.
-        account_ref: limits::account_ref(None),
+        // A rollout names no account: `default` without named accounts (the server joins it
+        // to the one login the app-server named), else the session's own account's ref.
+        account_ref,
         source: crate::shared::account_limits::LimitSource::CodexRollout
             .as_str()
             .to_string(),

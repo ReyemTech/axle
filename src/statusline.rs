@@ -7,7 +7,8 @@
 //! `~/.axl/sessions/<harness-pid>.limits`, which the bridge sends to the server with its next
 //! heartbeat. Fail-open: any problem reading or writing the limits is silent, and the
 //! user's line is printed as if Axle were not there. No network I/O, no credentials: the
-//! account is the SHA-256 prefix of `oauthAccount.accountUuid` in `~/.claude.json`.
+//! account is the SHA-256 prefix of `oauthAccount.accountUuid` in `~/.claude.json` (or a named
+//! account's own ref, `accounts::Running::account_ref`).
 //!
 //! It also leaves the measured `context_window` Claude Code passes only to the statusline in
 //! `~/.axl/sessions/<claude-session-id>.ctx.json`, which the Stop hook prefers over its
@@ -22,8 +23,9 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use crate::accounts::{Harness, Running};
 use crate::install::Manifest;
-use crate::usage::limits::{self, WireWindow};
+use crate::usage::limits::WireWindow;
 
 /// What the wrapper prints and exits with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,10 +69,11 @@ pub fn run(
     original: Option<&str>,
     home: &Path,
     harness_pid: Option<u32>,
+    account: &Running,
     now: OffsetDateTime,
 ) -> Output {
     if let Some(pid) = harness_pid {
-        let _ = write_limits(stdin, home, pid, now);
+        let _ = write_limits(stdin, home, pid, account, now);
     }
     let _ = write_ctx(stdin, home, now);
     match original {
@@ -191,8 +194,14 @@ pub fn minimal_line(stdin: &[u8]) -> String {
 }
 
 /// The reading in `stdin`, as the file holds it; `None` without `rate_limits` (an API-key
-/// session, or before the first API response).
-pub fn reading(stdin: &[u8], home: &Path, now: OffsetDateTime) -> Option<LimitsFile> {
+/// session, or before the first API response). `account` is the session's account
+/// ([`Running::from_env`]), which picks the ref and where `.claude.json` is.
+pub fn reading(
+    stdin: &[u8],
+    home: &Path,
+    account: &Running,
+    now: OffsetDateTime,
+) -> Option<LimitsFile> {
     let v: Value = serde_json::from_slice(stdin).ok()?;
     let rl = v.get("rate_limits")?;
     let mut windows = Vec::new();
@@ -224,7 +233,11 @@ pub fn reading(stdin: &[u8], home: &Path, now: OffsetDateTime) -> Option<LimitsF
         return None;
     }
     Some(LimitsFile {
-        account_ref: limits::account_ref(claude_account(home).as_deref()),
+        account_ref: account.account_ref(
+            home,
+            Harness::Claude,
+            claude_account(home, account).as_deref(),
+        ),
         source: crate::shared::account_limits::LimitSource::ClaudeStatusline
             .as_str()
             .into(),
@@ -234,8 +247,9 @@ pub fn reading(stdin: &[u8], home: &Path, now: OffsetDateTime) -> Option<LimitsF
     })
 }
 
-/// `oauthAccount.accountUuid` in `~/.claude.json`, when there is one.
-fn claude_account(home: &Path) -> Option<String> {
+/// `oauthAccount.accountUuid` in `.claude.json` (in `CLAUDE_CONFIG_DIR` when that is set,
+/// else `~/.claude.json`), when there is one.
+fn claude_account(home: &Path, account: &Running) -> Option<String> {
     #[derive(Deserialize)]
     struct ClaudeJson {
         #[serde(rename = "oauthAccount")]
@@ -246,7 +260,11 @@ fn claude_account(home: &Path) -> Option<String> {
         #[serde(rename = "accountUuid")]
         account_uuid: Option<String>,
     }
-    let bytes = std::fs::read(home.join(".claude.json")).ok()?;
+    let path = match &account.config_dir {
+        Some(dir) => dir.join(".claude.json"),
+        None => home.join(".claude.json"),
+    };
+    let bytes = std::fs::read(path).ok()?;
     serde_json::from_slice::<ClaudeJson>(&bytes)
         .ok()?
         .oauth_account?
@@ -255,8 +273,14 @@ fn claude_account(home: &Path) -> Option<String> {
 
 /// Writes the reading to the limits file, atomically and 0600, into an existing
 /// `~/.axl/sessions` only (the bridge makes it).
-fn write_limits(stdin: &[u8], home: &Path, pid: u32, now: OffsetDateTime) -> Option<()> {
-    let reading = reading(stdin, home, now)?;
+fn write_limits(
+    stdin: &[u8],
+    home: &Path,
+    pid: u32,
+    account: &Running,
+    now: OffsetDateTime,
+) -> Option<()> {
+    let reading = reading(stdin, home, account, now)?;
     let path = limits_path(home, pid);
     let dir = path.parent()?;
     if !dir.is_dir() {

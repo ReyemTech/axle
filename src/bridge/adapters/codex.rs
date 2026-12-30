@@ -281,6 +281,9 @@ pub struct CodexAdapter {
     codex_home: PathBuf,
     harness_pid: u32,
     session: SessionId,
+    /// `AXL_ACCOUNT` when Codex passed it to the bridge (it passes MCP servers only a few
+    /// variables); else the account the SessionStart hook recorded is read.
+    account: Option<String>,
     /// The embedding host in the bridge's own environment.
     host: Option<EmbeddingHost>,
     /// The version gate, computed once.
@@ -315,6 +318,10 @@ impl CodexAdapter {
             home,
             harness_pid,
             session,
+            account: crate::accounts::Running::from_vars(crate::accounts::Harness::Codex, &|k| {
+                env.get(k).map(str::to_string)
+            })
+            .name,
             host: crate::bridge::embedding::embedding_host(env.iter()),
             version: tokio::sync::OnceCell::new(),
             conn: tokio::sync::Mutex::new(None),
@@ -327,6 +334,19 @@ impl CodexAdapter {
             models_asked: StdMutex::new(false),
             model_switch: StdMutex::new(ModelSwitch::default()),
         }
+    }
+
+    /// The ref this session's readings go under (`accounts::Running::account_ref`).
+    fn account_ref(&self, native_id: Option<&str>) -> String {
+        let name = self
+            .account
+            .clone()
+            .or_else(|| crate::accounts::session_account(&self.home, self.harness_pid));
+        crate::accounts::Running {
+            name,
+            config_dir: None,
+        }
+        .account_ref(&self.home, crate::accounts::Harness::Codex, native_id)
     }
 
     /// Asks for rate limits every `poll` instead of [`LIMIT_POLL`] (tests).
@@ -870,9 +890,8 @@ impl WakeAdapter for CodexAdapter {
                 Ok(v) => {
                     if let Some(snapshot) = v.get("rateLimits").filter(|r| r.is_object()) {
                         st.snapshot = Some(snapshot.clone());
-                        st.account_ref = Some(crate::usage::limits::account_ref(
-                            v.get("accountId").and_then(Value::as_str),
-                        ));
+                        st.account_ref =
+                            Some(self.account_ref(v.get("accountId").and_then(Value::as_str)));
                         st.observed_at = Some(time::OffsetDateTime::now_utc());
                         st.fresh = true;
                     }
@@ -912,7 +931,7 @@ impl WakeAdapter for CodexAdapter {
             account_ref: st
                 .account_ref
                 .clone()
-                .unwrap_or_else(|| crate::usage::limits::account_ref(None)),
+                .unwrap_or_else(|| self.account_ref(None)),
             source: crate::shared::account_limits::LimitSource::CodexAppServer
                 .as_str()
                 .into(),

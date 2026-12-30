@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
+use axle::accounts::Running;
 use axle::install::Manifest;
 use axle::statusline::{limits_path, run};
 use serde_json::{Value, json};
@@ -45,13 +46,27 @@ fn statusline_passes_original_output_through() {
     // The original reads the same stdin and prints bytes that are not text, then fails.
     let original = r#"wc -c | tr -d ' '; printf '\001\377 done'; exit 3"#;
     let input = fixture();
-    let out = run(&input, Some(original), home.path(), Some(PID), NOW);
+    let out = run(
+        &input,
+        Some(original),
+        home.path(),
+        Some(PID),
+        &Running::default(),
+        NOW,
+    );
     let mut want = format!("{}\n", input.len()).into_bytes();
     want.extend_from_slice(b"\x01\xff done");
     assert_eq!(out.stdout, want);
     assert_eq!(out.code, 3);
     // No original: a minimal line of Axle's own (the model; no context in this payload).
-    let out = run(&input, None, home.path(), Some(PID), NOW);
+    let out = run(
+        &input,
+        None,
+        home.path(),
+        Some(PID),
+        &Running::default(),
+        NOW,
+    );
     assert_eq!(out.stdout, b"Opus");
     assert_eq!(out.code, 0);
 }
@@ -64,7 +79,14 @@ fn statusline_writes_limits_file() {
         r#"{"oauthAccount": {"accountUuid": "0000-synthetic-account", "emailAddress": "x"}}"#,
     )
     .unwrap();
-    let out = run(&fixture(), Some("printf ok"), home.path(), Some(PID), NOW);
+    let out = run(
+        &fixture(),
+        Some("printf ok"),
+        home.path(),
+        Some(PID),
+        &Running::default(),
+        NOW,
+    );
     assert_eq!(out.stdout, b"ok");
     let file = limits_path(home.path(), PID);
     let written: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
@@ -94,7 +116,14 @@ fn statusline_writes_limits_file() {
     );
     // Without `~/.claude.json` the account is the default one.
     std::fs::remove_file(home.path().join(".claude.json")).unwrap();
-    run(&fixture(), None, home.path(), Some(PID), NOW);
+    run(
+        &fixture(),
+        None,
+        home.path(),
+        Some(PID),
+        &Running::default(),
+        NOW,
+    );
     let written: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     assert_eq!(written["account_ref"], "default");
 }
@@ -106,12 +135,33 @@ fn statusline_without_rate_limits_writes_nothing() {
     let mut v: Value = serde_json::from_slice(&fixture()).unwrap();
     v.as_object_mut().unwrap().remove("rate_limits");
     let input = serde_json::to_vec(&v).unwrap();
-    let out = run(&input, Some("printf ok"), home.path(), Some(PID), NOW);
+    let out = run(
+        &input,
+        Some("printf ok"),
+        home.path(),
+        Some(PID),
+        &Running::default(),
+        NOW,
+    );
     assert_eq!(out.stdout, b"ok");
     assert!(!limits_path(home.path(), PID).exists());
     // Nor without a harness to name the file after, nor for input that is not JSON.
-    run(&fixture(), None, home.path(), None, NOW);
-    run(b"not json", None, home.path(), Some(PID), NOW);
+    run(
+        &fixture(),
+        None,
+        home.path(),
+        None,
+        &Running::default(),
+        NOW,
+    );
+    run(
+        b"not json",
+        None,
+        home.path(),
+        Some(PID),
+        &Running::default(),
+        NOW,
+    );
     assert!(!limits_path(home.path(), PID).exists());
 }
 
@@ -127,6 +177,7 @@ fn statusline_fails_open() {
         Some("printf still-here"),
         home.path(),
         Some(PID),
+        &Running::default(),
         NOW,
     );
     assert_eq!(out.stdout, b"still-here");
@@ -134,7 +185,14 @@ fn statusline_fails_open() {
     // No `~/.axl` at all: nothing is created.
     let bare = std::env::temp_dir().join(format!("axl-statusline-bare-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&bare).unwrap();
-    let out = run(&fixture(), Some("printf ok"), &bare, Some(PID), NOW);
+    let out = run(
+        &fixture(),
+        Some("printf ok"),
+        &bare,
+        Some(PID),
+        &Running::default(),
+        NOW,
+    );
     assert_eq!(out.stdout, b"ok");
     assert!(!bare.join(".axl").exists());
     std::fs::remove_dir_all(&bare).unwrap();
@@ -164,7 +222,14 @@ fn ctx_mode(path: &Path) -> u32 {
 #[test]
 fn statusline_writes_context_file() {
     let home = Home::new();
-    let out = run(&with_context(), Some("printf ok"), home.path(), None, NOW);
+    let out = run(
+        &with_context(),
+        Some("printf ok"),
+        home.path(),
+        None,
+        &Running::default(),
+        NOW,
+    );
     assert_eq!(out.stdout, b"ok");
     let path = axle::statusline::ctx_path(home.path(), SID).unwrap();
     let written: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -177,7 +242,7 @@ fn statusline_writes_context_file() {
     // Without `~/.axl/sessions` nothing is written, and the line still prints.
     let bare = std::env::temp_dir().join(format!("axl-statusline-bare-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&bare).unwrap();
-    let out = run(&with_context(), None, &bare, None, NOW);
+    let out = run(&with_context(), None, &bare, None, &Running::default(), NOW);
     assert_eq!(out.stdout, "Opus · ctx 42%".as_bytes());
     assert!(!bare.join(".axl").exists());
     std::fs::remove_dir_all(&bare).unwrap();
@@ -388,4 +453,58 @@ fn reinstall_records_a_statusline_changed_since() {
     let v: Value =
         serde_json::from_str(&std::fs::read_to_string(home.settings()).unwrap()).unwrap();
     assert_eq!(v["statusLine"]["command"], "second");
+}
+
+#[test]
+fn named_account_reading_uses_its_own_account_ref() {
+    use axle::statusline::reading;
+    let home = Home::new();
+    std::fs::write(
+        home.path().join(".claude.json"),
+        r#"{"oauthAccount": {"accountUuid": "0000-synthetic-account"}}"#,
+    )
+    .unwrap();
+    let on = |name: Option<&str>, dir: Option<PathBuf>| Running {
+        name: name.map(str::to_string),
+        config_dir: dir,
+    };
+    let ref_of = |r: &Running| {
+        reading(&fixture(), home.path(), r, NOW)
+            .unwrap()
+            .account_ref
+    };
+
+    // No accounts: the ref is the hashed account id, as before.
+    let unchanged = axle::usage::limits::account_ref(Some("0000-synthetic-account"));
+    assert_eq!(ref_of(&on(None, None)), unchanged);
+    // CLAUDE_CONFIG_DIR is honoured: its `.claude.json`, not `~/.claude.json`.
+    let dir = home.path().join("elsewhere");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(".claude.json"),
+        r#"{"oauthAccount": {"accountUuid": "1111-other-account"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        ref_of(&on(None, Some(dir))),
+        axle::usage::limits::account_ref(Some("1111-other-account"))
+    );
+
+    // With named accounts every account, the normal login too, has a ref of its own.
+    for name in ["work", "personal"] {
+        std::fs::create_dir_all(home.path().join(".axl/accounts/claude").join(name)).unwrap();
+    }
+    let accounts_dir = |n: &str| Some(home.path().join(".axl/accounts/claude").join(n));
+    let refs = [
+        ref_of(&on(None, None)),
+        ref_of(&on(Some("work"), accounts_dir("work"))),
+        ref_of(&on(Some("personal"), accounts_dir("personal"))),
+    ];
+    for r in &refs {
+        assert!(axle::usage::limits::valid_account_ref(r), "{r}");
+        assert_ne!(r, "default");
+    }
+    assert_ne!(refs[0], refs[1]);
+    assert_ne!(refs[1], refs[2]);
+    assert_ne!(refs[0], refs[2]);
 }
