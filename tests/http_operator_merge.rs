@@ -501,6 +501,7 @@ store_matrix!(owner_merge_refuses_untracked_repo, |store: Arc<
     let path = format!("/v1/operator/tasks/{task}/merge");
     let (_, view) = f.call("GET", &path, &device, None).await;
     let body = json!({"request_id": R2, "fingerprint": view["fingerprint"]});
+    let queued_before = f.state.store.list_engine_work(10).await.unwrap();
 
     let mut delivery = f
         .state
@@ -532,7 +533,11 @@ store_matrix!(owner_merge_refuses_untracked_repo, |store: Arc<
         number: 9,
     };
     assert!(f.state.store.engine_marks(&key).await.unwrap().is_empty());
-    assert!(f.state.store.list_engine_work(10).await.unwrap().is_empty());
+    assert_eq!(
+        f.state.store.list_engine_work(10).await.unwrap(),
+        queued_before,
+        "refusing an untracked repo must not change existing engine work"
+    );
 
     delivery.github_enabled = true;
     f.state
@@ -738,6 +743,7 @@ store_matrix!(
         );
         assert_eq!(view["ready"], 2, "both PRs should be ready: {view}");
         let body = json!({"request_id": R2, "fingerprint": view["fingerprint"]});
+        let queued_before = f.state.store.list_engine_work(10).await.unwrap();
 
         failing.fail_once("put_engine_mark_and_enqueue");
         let (status, failed) = f.call("POST", &path, &device, Some(body.clone())).await;
@@ -751,7 +757,11 @@ store_matrix!(
         for key in &keys {
             assert!(f.state.store.engine_marks(key).await.unwrap().is_empty());
         }
-        assert!(f.state.store.list_engine_work(10).await.unwrap().is_empty());
+        assert_eq!(
+            f.state.store.list_engine_work(10).await.unwrap(),
+            queued_before,
+            "a failed atomic enqueue must leave existing engine work unchanged"
+        );
 
         let (status, accepted) = f.call("POST", &path, &device, Some(body)).await;
         assert_eq!(status, StatusCode::OK, "{accepted}");
