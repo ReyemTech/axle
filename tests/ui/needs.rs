@@ -4256,6 +4256,7 @@ async fn a_spec_change_card_approves_in_one_click() {
                 spec("writes", "cargo test bucket_writes"),
             ],
             None,
+            Vec::new(),
         )
         .await
         .unwrap()
