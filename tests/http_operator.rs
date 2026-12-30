@@ -920,6 +920,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("post", "/v1/operator/tasks/{id}/request/reply", "device"),
     ("post", "/v1/operator/tasks/{id}/start", "device"),
     ("post", "/v1/operator/tasks/{id}/dispatch", "device"),
+    ("post", "/v1/operator/tasks/{id}/wake", "device"),
     ("post", "/v1/operator/tasks/{id}/merge", "device"),
     ("post", "/v1/operator/tasks/{id}/merge/approve", "device"),
     ("post", "/v1/operator/tasks/{id}/merge/cancel", "device"),
@@ -2860,4 +2861,454 @@ async fn reprioritize_files_one_task() {
     let (status, refused) = app.call("POST", &path, Some(&viewer), Some(body)).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
     assert_eq!(refused["error"], "insufficient_role");
+}
+
+// ---------------------------------------------------------------- force-wake
+
+use axle::domain::{TurnState, WakeChannel, WakeKind, WakeOutcome, WakeTrigger};
+
+impl App {
+    /// An agent session in `project` on `host` running `harness`.
+    async fn agent_on(&self, project: &str, host: &str, harness: &str) -> Resolved {
+        let (token, _) = self.state.auth.create(host).await.unwrap();
+        IdentityService::resolve(
+            &*self.state.store,
+            &*self.state.clock,
+            IdentityInput {
+                project_key: Some(project.into()),
+                folder: None,
+                host: host.into(),
+                harness: harness.into(),
+                session: SessionId::new(),
+                token,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    /// `s` live, wakeable and idle past the settle time.
+    async fn ready(&self, s: &Resolved) {
+        let now = self.clock.now();
+        self.state
+            .store
+            .report_turn(
+                s.session.id,
+                Some(TurnState::Idle),
+                Some(WakeChannel::ClaudeSocket),
+                now - Duration::seconds(10),
+            )
+            .await
+            .unwrap();
+        self.state
+            .store
+            .touch_heartbeat(s.session.id, now)
+            .await
+            .unwrap();
+    }
+
+    /// A task the human created in `project`, open (or claimed by `holder`).
+    async fn wake_task(
+        &self,
+        by: &Resolved,
+        title: &str,
+        holder: bool,
+        harness: Option<&str>,
+    ) -> TaskId {
+        let task = self
+            .state
+            .tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: by.agent.project_id.unwrap(),
+                    title: title.into(),
+                    requires_plan: Some(false),
+                    eligibility: Eligibility {
+                        harness: harness.map(Into::into),
+                        host: None,
+                    },
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        if holder {
+            self.state.tasks.claim(by, task.id).await.unwrap();
+        }
+        task.id
+    }
+
+    async fn force(&self, token: &str, task: TaskId, extra: Value) -> (StatusCode, Value) {
+        let mut body = json!({ "request_id": uuid::Uuid::now_v7().to_string() });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        self.call(
+            "POST",
+            &format!("/v1/operator/tasks/{task}/wake"),
+            Some(token),
+            Some(body),
+        )
+        .await
+    }
+
+    /// Forced wakes about `task` logged `outcome`.
+    async fn forced(&self, task: TaskId, outcome: WakeOutcome) -> u32 {
+        self.state
+            .store
+            .count_wake_attempts(&axle::store::AttemptQuery {
+                kind: WakeKind::Wake,
+                outcome,
+                session: None,
+                task: Some(task),
+                from_agent: None,
+                triggers: Some(vec![WakeTrigger::ForceWake]),
+                since: self.clock.now() - Duration::days(1),
+                per_prompt: false,
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn wake_forced_events(&self, task: TaskId) -> Vec<axle::domain::TaskEvent> {
+        self.state
+            .store
+            .task_events(task)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == TaskEventKind::WakeForced)
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn operator_force_wake_nudges_the_holder_without_reassigning() {
+    let app = app().await;
+    let device = app.paired("pixel").await;
+    let teammate = app.operator("reader", OperatorRole::Teammate).await;
+    let a = app.agent(INFRA, "mac").await;
+    let task = app
+        .wake_task(&a, "Finish the bucket policy", true, None)
+        .await;
+    app.ready(&a).await;
+    let before = app.state.store.get_task(task).await.unwrap().unwrap();
+    let mut events = app.state.bus.subscribe();
+
+    let (status, body) = app.force(&teammate, task, json!({})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    let (status, body) = app.force(&device, task, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["chosen_by"], "holder");
+    assert_eq!(body["outcome"], "sent");
+    assert_eq!(body["holder"], true);
+    assert_eq!(body["agent"], a.agent.id.to_string());
+
+    let after = app.state.store.get_task(task).await.unwrap().unwrap();
+    assert_eq!(after.owner_session_id, before.owner_session_id);
+    assert_eq!(after.owner_agent_id, before.owner_agent_id);
+    assert_eq!(after.status, before.status);
+    assert_eq!(after.version, before.version);
+    assert_eq!(after.lease_expires_at, before.lease_expires_at);
+    assert_eq!(app.forced(task, WakeOutcome::Sent).await, 1);
+    let forced = app.wake_forced_events(task).await;
+    assert_eq!(forced.len(), 1);
+    assert!(
+        forced[0]
+            .note
+            .as_deref()
+            .unwrap()
+            .starts_with("Owner forced a wake of "),
+        "{:?}",
+        forced[0].note
+    );
+    assert_eq!(forced[0].payload.as_ref().unwrap()["chosen_by"], "holder");
+
+    let mut prompt = None;
+    while let Ok(e) = events.try_recv() {
+        if let Event::WakeRequested {
+            session,
+            text,
+            trigger,
+            steer_ok,
+            ..
+        } = e
+            && session == a.session.id
+        {
+            // Older bridges cannot read `force_wake`: it is a human post on the wire.
+            assert_eq!(trigger, WakeTrigger::HumanPost);
+            assert!(!steer_ok);
+            prompt = Some(text);
+        }
+    }
+    let prompt = prompt.expect("a wake prompt for the holder");
+    assert!(prompt.contains("it is not reassigned to you"), "{prompt}");
+    assert!(prompt.contains("does not reassign the task"), "{prompt}");
+    assert!(
+        prompt.contains("[axl from"),
+        "the title stays framed: {prompt}"
+    );
+    assert!(prompt.contains("Finish the bucket policy"), "{prompt}");
+}
+
+#[tokio::test]
+async fn operator_force_wake_picks_whoever_is_available() {
+    let app = app().await;
+    let device = app.paired("pixel").await;
+    let codex = app.agent_on(INFRA, "box", "codex").await;
+    let claude = app.agent_on(INFRA, "mac", "claude-code").await;
+    // Open, pinned to claude-code: the codex agent is not eligible. (Made before the
+    // sessions are idle, so its own routing wakes nobody.)
+    let open = app
+        .wake_task(&claude, "Pinned to claude", false, Some("claude-code"))
+        .await;
+    app.ready(&codex).await;
+    app.ready(&claude).await;
+    let (status, body) = app.force(&device, open, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["chosen_by"], "available");
+    assert_eq!(body["agent"], claude.agent.id.to_string());
+    assert_eq!(body["holder"], false);
+    let t = app.state.store.get_task(open).await.unwrap().unwrap();
+    assert_eq!(t.status, TaskStatus::Open);
+    assert_eq!(t.owner_session_id, None);
+
+    // A held task whose holder went offline: someone available is woken, the holder keeps it.
+    let holder = app.agent_on(INFRA, "laptop", "claude-code").await;
+    let held = app
+        .wake_task(&holder, "Held by a sleeper", true, None)
+        .await;
+    app.clock.advance(Duration::minutes(3));
+    let spare = app.agent_on(INFRA, "spare", "claude-code").await;
+    app.ready(&spare).await;
+    let (status, body) = app.force(&device, held, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["chosen_by"], "available");
+    assert_eq!(body["agent"], spare.agent.id.to_string());
+    assert_eq!(body["note"], "the holder is offline");
+    let t = app.state.store.get_task(held).await.unwrap().unwrap();
+    assert_eq!(t.owner_session_id, Some(holder.session.id));
+    assert!(
+        app.wake_forced_events(held).await[0]
+            .note
+            .as_deref()
+            .unwrap()
+            .ends_with("the holder is offline")
+    );
+
+    // Everyone busy (spare is reserved by its wake): nobody to wake, and why.
+    let busy = app
+        .wake_task(&spare, "Nobody is free", false, Some("claude-code"))
+        .await;
+    let (status, body) = app.force(&device, busy, json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let error = body["error"].as_str().unwrap();
+    assert!(error.starts_with("no_target_available: "), "{error}");
+    assert!(error.len() > "no_target_available: ".len(), "{error}");
+    assert_eq!(app.forced(busy, WakeOutcome::Sent).await, 0);
+}
+
+#[tokio::test]
+async fn operator_force_wake_targets_a_chosen_agent_or_refuses() {
+    let app = app_with(|c| c.wake_hold_hours = 0).await;
+    let device = app.paired("pixel").await;
+    let a = app.agent_on(INFRA, "mac", "claude-code").await;
+    let b = app.agent_on(INFRA, "box", "claude-code").await;
+    let task = app.wake_task(&a, "Held by a", true, None).await;
+    app.ready(&a).await;
+    app.ready(&b).await;
+
+    let (status, body) = app
+        .force(&device, task, json!({ "agent": b.agent.id.to_string() }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["chosen_by"], "you");
+    assert_eq!(body["agent"], b.agent.id.to_string());
+    assert_eq!(body["holder"], false);
+    let t = app.state.store.get_task(task).await.unwrap().unwrap();
+    assert_eq!(t.owner_session_id, Some(a.session.id));
+
+    let (status, body) = app
+        .force(
+            &device,
+            task,
+            json!({ "agent": AgentId::new().to_string() }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "target_ineligible");
+
+    // The holder offline with holding off: it cannot be reached.
+    app.clock.advance(Duration::minutes(3));
+    let (status, body) = app
+        .force(&device, task, json!({ "target": "holder" }))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "target_unreachable");
+
+    let done = app.wake_task(&a, "Already over", false, None).await;
+    app.state.tasks.cancel(Caller::Human, done).await.unwrap();
+    let (status, body) = app.force(&device, done, json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "task_not_wakeable");
+    assert!(app.wake_forced_events(done).await.is_empty());
+}
+
+#[tokio::test]
+async fn operator_force_wake_request_id_is_reserved_and_replayed() {
+    let app = app().await;
+    let device = app.paired("pixel").await;
+    let token: axle::domain::TokenId = app.token_id(&device).await.parse().unwrap();
+    let a = app.agent(INFRA, "mac").await;
+    let task = app.wake_task(&a, "Replay me", true, None).await;
+    app.ready(&a).await;
+    let path = format!("/v1/operator/tasks/{task}/wake");
+
+    let id = uuid::Uuid::now_v7().to_string();
+    let (status, first) = app
+        .call(
+            "POST",
+            &path,
+            Some(&device),
+            Some(json!({ "request_id": id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let (status, again) = app
+        .call(
+            "POST",
+            &path,
+            Some(&device),
+            Some(json!({ "request_id": id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again, first);
+    assert_eq!(app.forced(task, WakeOutcome::Sent).await, 1);
+    let (status, body) = app
+        .call(
+            "POST",
+            &path,
+            Some(&device),
+            Some(json!({ "request_id": id, "target": "holder" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "request_id_reused");
+
+    // A reservation a minute old is still in progress; at three minutes it was abandoned.
+    // (Made after the first wake, so that wake is not taken for this one's.)
+    app.clock.advance(Duration::minutes(2));
+    let stale = uuid::Uuid::now_v7();
+    assert!(
+        app.state
+            .store
+            .insert_operator_task_dispatch(&axle::store::OperatorTaskDispatch {
+                token,
+                request_id: stale,
+                task,
+                payload: json!({ "wake": { "target": null, "agent": null } }).to_string(),
+                completed: false,
+                created_at: app.clock.now() - Duration::minutes(1),
+            })
+            .await
+            .unwrap()
+    );
+    let retry = json!({ "request_id": stale.to_string() });
+    let (status, body) = app
+        .call("POST", &path, Some(&device), Some(retry.clone()))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "wake_in_progress");
+    app.clock.advance(Duration::minutes(2));
+    app.ready(&a).await;
+    let (status, body) = app
+        .call("POST", &path, Some(&device), Some(retry.clone()))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let sent =
+        app.forced(task, WakeOutcome::Sent).await + app.forced(task, WakeOutcome::Deferred).await;
+    assert_eq!(sent, 2, "taken over with one send");
+    let (status, replay) = app.call("POST", &path, Some(&device), Some(retry)).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay, body);
+
+    // Another abandoned request is not answered with that wake: it is its own, and the
+    // session was just woken, so it is refused (and its id freed).
+    let other = uuid::Uuid::now_v7();
+    assert!(
+        app.state
+            .store
+            .insert_operator_task_dispatch(&axle::store::OperatorTaskDispatch {
+                token,
+                request_id: other,
+                task,
+                payload: json!({ "wake": { "target": null, "agent": null } }).to_string(),
+                completed: false,
+                created_at: app.clock.now() - Duration::minutes(3),
+            })
+            .await
+            .unwrap()
+    );
+    let (status, body) = app
+        .call(
+            "POST",
+            &path,
+            Some(&device),
+            Some(json!({ "request_id": other.to_string() })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "wake_too_recent");
+
+    // A refusal frees its id.
+    let refused = uuid::Uuid::now_v7();
+    let (status, body) = app
+        .call(
+            "POST",
+            &path,
+            Some(&device),
+            Some(json!({ "request_id": refused.to_string(), "agent": AgentId::new().to_string() })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        app.state
+            .store
+            .operator_task_dispatch(token, refused)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_second_forced_wake_within_a_minute_is_refused() {
+    let app = app().await;
+    let device = app.paired("pixel").await;
+    let a = app.agent_on(INFRA, "mac", "claude-code").await;
+    let b = app.agent_on(INFRA, "box", "claude-code").await;
+    let task = app.wake_task(&a, "Not so fast", true, None).await;
+    app.ready(&a).await;
+    app.ready(&b).await;
+
+    let (status, body) = app.force(&device, task, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    app.clock.advance(Duration::seconds(30));
+    let (status, body) = app.force(&device, task, json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "wake_too_recent");
+    let (status, body) = app
+        .force(&device, task, json!({ "agent": b.agent.id.to_string() }))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "another agent is not limited: {body}"
+    );
+    app.clock.advance(Duration::seconds(31));
+    let (status, body) = app.force(&device, task, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }

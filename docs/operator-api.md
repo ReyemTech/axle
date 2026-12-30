@@ -22,7 +22,7 @@ Each route takes a least role. A token below it gets 403 `{"error":"insufficient
 | Role | May |
 |---|---|
 | `teammate` | Read: who it is, projects, tasks, a task with its plan, history and thread, what a bulk Start or Plan this would do, Needs you, your inbox, settings, autonomy, usage, stats, whether wake-ups are paused. |
-| `device` | Everything a teammate may, plus read direct agent chats and act as you: create tasks, post, approve plans and ask for changes, approve, decline and answer work requests, start, plan, park, reprioritise, cancel and ack tasks (backlog tasks several at once too), dispatch tasks to an explicitly selected eligible agent or fleet destination, merge a stack's ready PRs and approve high-risk ones, send and archive mail, snooze and restore Needs you cards, pause wake-ups, write and reset settings, turn a project's autonomy off or wake its waiting tasks. |
+| `device` | Everything a teammate may, plus read direct agent chats and act as you: create tasks, post, approve plans and ask for changes, approve, decline and answer work requests, start, plan, park, reprioritise, cancel and ack tasks (backlog tasks several at once too), dispatch tasks to an explicitly selected eligible agent or fleet destination, wake an agent about a task without reassigning it, merge a stack's ready PRs and approve high-risk ones, send and archive mail, snooze and restore Needs you cards, pause wake-ups, write and reset settings, turn a project's autonomy off or wake its waiting tasks. |
 | `owner` | Everything a device may, and list and revoke paired devices, rename and hide projects. |
 
 What a stolen device token can and cannot do is in
@@ -45,7 +45,7 @@ Every error is `{"error": "<text>"}`.
 | 401 | No live operator token. |
 | 403 | `insufficient_role`, or `wrong_token_kind` (not an operator token). |
 | 404 | `unknown task`, `unknown project`, `unknown device`, … |
-| 409 | The state does not allow it, or what you read changed: `plan_changed` (a newer plan was submitted), `request_changed` (the request moved past the version you read), `card_changed` (the Needs you card is not the situation you saw), `task_not_dispatchable`, `target_ineligible`, `request_id_reused` (a dispatch or merge request id was reused with a changed task, target or fingerprint), and for Merge `not_ready`, `approval_required`, `merge_unavailable` and `merge_in_progress` (see [Merge](#merge-a-ready-stack)), and `bulk_in_progress` (see [Several backlog tasks at once](#several-backlog-tasks-at-once)). A reused id does not perform a second action. |
+| 409 | The state does not allow it, or what you read changed: `plan_changed` (a newer plan was submitted), `request_changed` (the request moved past the version you read), `card_changed` (the Needs you card is not the situation you saw), `task_not_dispatchable`, `target_ineligible`, `request_id_reused` (a dispatch, wake or merge request id was reused with a changed task, target or fingerprint), and for Merge `not_ready`, `approval_required`, `merge_unavailable` and `merge_in_progress` (see [Merge](#merge-a-ready-stack)), and `bulk_in_progress` (see [Several backlog tasks at once](#several-backlog-tasks-at-once)). A reused id does not perform a second action. |
 | 422 | A value the action cannot use (an empty title, an unknown priority, a setting value the key refuses). |
 
 Stale guards are not optional: a plan decision names the plan you read (`plan`), a request
@@ -84,6 +84,7 @@ RFC 3339.
 | `POST /v1/operator/tasks/{id}/request/reply` | `device` | `RequestReply` (`version`, `body`); wakes the requester | `MessageView` |
 | `POST /v1/operator/tasks/{id}/start` | `device` | none | `TaskView` |
 | `POST /v1/operator/tasks/{id}/dispatch` | `device` | `DispatchRequest` (`request_id`, `target`) | `DispatchAccepted` |
+| `POST /v1/operator/tasks/{id}/wake` | `device` | `ForceWakeRequest` (`request_id`, `target`, `agent`) | `ForceWakeAccepted` (see [Wake an agent](#wake-an-agent-about-a-task)) |
 | `POST /v1/operator/tasks/{id}/merge` | `device` | `MergeRequest` (`request_id`, `fingerprint`, `approve_high_risk`) | `MergeAccepted` |
 | `POST /v1/operator/tasks/{id}/merge/approve` | `device` | `MergeApprove` (`fingerprint`) | `MergeApproved`: the high-risk PRs approved for auto-merge |
 | `POST /v1/operator/tasks/{id}/merge/cancel` | `device` | none | `Done` |
@@ -145,6 +146,61 @@ retrying. The same operator token, task, request id and target returns the same
 409 `request_id_reused`. The acknowledgment means Axle accepted a wake or queued a fleet
 run; it does not promise that the target will execute the task. A selected agent may defer a
 wake when its session becomes busy or unavailable after the target check.
+
+## Wake an agent about a task
+
+`POST /v1/operator/tasks/{id}/wake` wakes one agent about the task, in any live state
+(open, planning, claimed, blocked, review, delivering), without reassigning it: Axle writes
+no claim, lease, status or reservation for the task. The body:
+
+```json
+{ "request_id": "019b0000-0000-7000-8000-000000000002" }
+{ "request_id": "…", "target": "holder" }
+{ "request_id": "…", "agent": "<agent-uuid>" }
+```
+
+- **Neither `target` nor `agent`:** the holder, when the task is held and the holder can be
+  reached (idle, or busy: then the wake waits for its turn to end). Otherwise whoever is
+  available: the best live, idle, eligible session in the router's order (never woken
+  first, then least recently woken, most subscription headroom first), without the router's
+  claim cap or subscription gate. With an offline holder the answer's `note` is
+  `the holder is offline`; the holder keeps the task.
+- **`"target": "holder"`:** only the holder. An offline holder gets it when it heartbeats
+  again (`held_offline`, within `AXL_WAKE_HOLD_HOURS`).
+- **`agent`:** that agent, which must be eligible for the task (its project, host and harness
+  pins) and live.
+
+The answer is `ForceWakeAccepted`:
+
+```json
+{ "request_id": "…", "agent": "<agent-uuid>", "holder": true, "chosen_by": "holder", "outcome": "sent" }
+```
+
+`chosen_by` is `holder`, `available` or `you` (the agent you named); `outcome` is `sent`,
+`deferred` (busy: sent when its turn ends) or `held_offline`. The prompt tells the agent the
+owner forced the wake and that it does not reassign the task: the holder continues or posts
+what blocks it, another agent posts what it finds and does not claim, and for an open task
+nobody holds, the agent may claim it as usual. The title stays framed as information.
+
+A forced wake skips quiet hours and the wake caps, not paused wake-ups. It goes at most once
+per task and agent session a minute. History records `wake_forced` ("Owner forced a wake of
+…", payload `session_id`, `agent_id`, `chosen_by`, `outcome`). Its errors are 409:
+
+| Code | When |
+|---|---|
+| `task_not_wakeable` | The task is done, cancelled or in the backlog. |
+| `wakes_paused` | Wake-ups are paused (the kill switch). Nothing is written. |
+| `no_target_available: <why>` | No holder to reach and nobody available; the rest says why, in the router's words. |
+| `target_unreachable` | The holder or the named agent cannot be woken (no holder, offline with holding off, or no live session). |
+| `target_ineligible` | The named agent is unknown or not eligible for the task. |
+| `wake_too_recent` | The same session was force-woken about the task within the last minute. |
+| `wake_in_progress` | A request with this id is still under way (reserved less than 2 minutes ago). |
+| `request_id_reused` | The id was used before with another task or body. |
+
+`request_id` works as Merge's: keep it and the body unchanged when retrying, and the same
+answer comes back. Axle reserves the id before it wakes anyone; a reservation older than 2
+minutes was abandoned, and a retry takes it over, without waking again if the wake already
+went out. A refused request gives its id back.
 
 ## Reprioritize a project
 

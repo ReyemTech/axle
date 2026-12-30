@@ -933,8 +933,10 @@ word changed; GitHub source), `stage_reached`, `delivered`, the work-request eve
 `routed`, `wake_deferred`, `wake_sent`, `wake_failed`, and `autonomy_nudged` (autonomy woke the owner to carry
 on; payload `session_id`, `nudge`, `of`), and the spec change events `spec_change_proposed`
 (payload `specs`, `reason`), `spec_change_approved` and `spec_change_rejected` (payload
-`proposal`, the proposed event's id), and `order_applied` (an approved reprioritize plan's
-order was applied; see `task_propose_plan`'s `order`).
+`proposal`, the proposed event's id), `order_applied` (an approved reprioritize plan's
+order was applied; see `task_propose_plan`'s `order`), and `wake_forced` (the owner forced a
+wake of one session about the task without reassigning it; payload `session_id`,
+`agent_id`, `chosen_by`, `outcome`).
 A `backlogged` event's payload `reason` is `human` (Move to backlog), `plan_approved` (a
 plan-only task's plan was approved) or `fruitless`: Axle parked the task because agents
 released it [`work.fruitless_release_limit`](configuration.md#fruitless-releases) times with

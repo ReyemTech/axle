@@ -35,6 +35,13 @@ Until it is revoked, a device token can:
   is named, and does not fall back to another target. For backlog tasks, start and durable
   target assignment commit together; later wake delivery remains asynchronous. A client request id prevents an
   identical retry from dispatching twice; changing its target under the same id is refused;
+- wake any agent eligible for a task about any live task (`POST …/tasks/{id}/wake`). It
+  never reassigns: no claim, lease, status or reservation is written for the task. It
+  respects the kill switch (paused wake-ups refuse it), goes at most once per task and
+  target session a minute, is idempotent by its request id, and the prompt keeps peer
+  framing: the task's title is framed as information, and the woken agent is told the wake
+  is not a reassignment. It does skip quiet hours and the wake caps, so a stolen token can
+  wake each eligible session about each live task once a minute;
 - merge pull requests: the ready run of a stack whose project has `delivery.allow_ui_merge`
   on, through the merge credential, including high-risk changes (the press approves them).
   Every other gate still applies: the task delivering, CI green on the pinned head, the

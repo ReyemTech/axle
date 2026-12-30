@@ -6,6 +6,7 @@
 //! reservation only stops Axle waking two sessions for one task.
 
 pub mod decide;
+pub mod force;
 pub mod fruitless;
 pub mod guards;
 mod held;
@@ -116,6 +117,13 @@ fn wake_event(
             model,
         }
     } else {
+        // Bridges older than `force_wake` cannot read it and would drop the wake; on the wire
+        // it is a human post (not mail, never steers: `steer_ok` is already decided).
+        let trigger = if trigger == WakeTrigger::ForceWake {
+            WakeTrigger::HumanPost
+        } else {
+            trigger
+        };
         Event::WakeRequested {
             session,
             task,
@@ -556,6 +564,132 @@ impl WakeService {
         .await
     }
 
+    /// The session-target arm of [`Self::submit_intent`], with the routing lock of the
+    /// session's `project` and the task's project already held by the caller.
+    pub(super) async fn submit_session_locked(
+        &self,
+        intent: decide::WakeIntent,
+        task: Option<&Task>,
+        requester: Option<AgentId>,
+        session: SessionId,
+        project: Option<ProjectId>,
+    ) -> StoreResult<SubmitOutcome> {
+        match self
+            .decide_inbox_intent(&intent, task, project, Some(session))
+            .await?
+        {
+            decide::Decision::Drop { reason } => {
+                self.log_dropped_intent(&intent, Some(session), requester, reason)
+                    .await?;
+                return Ok(SubmitOutcome::Dropped(reason));
+            }
+            decide::Decision::Hold { reason, .. } => {
+                if let Some(task) = task.filter(|task| intent.task == Some(task.id)) {
+                    if matches!(
+                        intent.trigger,
+                        WakeTrigger::HandoffContinue | WakeTrigger::LimitResetContinue
+                    ) {
+                        // Durable continuation rows retry held prompts, so they do
+                        // not also create generic pending wakes or retained logs.
+                    } else if matches!(
+                        intent.trigger,
+                        WakeTrigger::AutonomyResume
+                            | WakeTrigger::HandoffCompose
+                            | WakeTrigger::Restack
+                    ) || (intent.trigger == WakeTrigger::ForceWake
+                        && reason == "wake-ups paused")
+                    {
+                        // A forced wake held by paused wake-ups is refused, never left
+                        // pending to fire once they resume.
+                        self.log_held_intent(&intent, Some(session), requester, reason)
+                            .await?;
+                    } else {
+                        self.defer(
+                            task,
+                            session,
+                            intent.trigger,
+                            requester,
+                            reason,
+                            self.clock.now(),
+                        )
+                        .await?;
+                    }
+                } else if matches!(
+                    intent.trigger,
+                    WakeTrigger::HandoffContinue | WakeTrigger::LimitResetContinue
+                ) {
+                    // Durable continuation rows retry; keep identity on that row.
+                } else if matches!(
+                    intent.trigger,
+                    WakeTrigger::Restack | WakeTrigger::HandoffCompose
+                ) {
+                    self.log_held_intent(&intent, Some(session), requester, reason)
+                        .await?;
+                } else {
+                    self.defer_inbox(session, intent.trigger, requester, reason, self.clock.now())
+                        .await?;
+                }
+                return Ok(SubmitOutcome::Held(reason));
+            }
+            decide::Decision::Send => {}
+        }
+        let now = self.clock.now();
+        if matches!(
+            intent.trigger,
+            WakeTrigger::HandoffCompose | WakeTrigger::HandoffContinue
+        ) {
+            return Ok(SubmitOutcome::Handoff(
+                self.perform_handoff_locked(
+                    session,
+                    intent.trigger,
+                    intent.text.unwrap_or_default(),
+                )
+                .await?,
+            ));
+        }
+        if intent.trigger == WakeTrigger::AutonomyResume
+            && let Some(id) = intent.task
+            && let Some(task) = task.filter(|task| task.id == id)
+        {
+            return Ok(SubmitOutcome::Nudge(
+                self.nudge_owner_locked(
+                    task,
+                    session,
+                    intent.trigger,
+                    intent.idle_before.unwrap_or(now - IDLE_SETTLE),
+                    intent.text.unwrap_or_default(),
+                )
+                .await?,
+            ));
+        }
+        let sent = if let Some(id) = intent.task {
+            match task.filter(|task| task.id == id) {
+                Some(task) => {
+                    self.wake_owner_locked(
+                        task,
+                        session,
+                        intent.trigger,
+                        requester,
+                        now,
+                        intent.stable_id.as_deref(),
+                    )
+                    .await?
+                }
+                None => None,
+            }
+        } else {
+            self.wake_session_locked(
+                session,
+                intent.trigger,
+                requester,
+                now,
+                intent.stable_id.as_deref(),
+            )
+            .await?
+        };
+        Ok(SubmitOutcome::Session(sent))
+    }
+
     /// The central wake submit/perform dispatcher. Task routing, project fan-out, and
     /// session/agent inbox wakes retain their distinct admission semantics while using one
     /// metadata-rich intent and one guarded channel performer per target.
@@ -614,122 +748,8 @@ impl WakeService {
                 let _routing = self
                     .lock_projects([project, task_project.unwrap_or(None)])
                     .await?;
-                match self
-                    .decide_inbox_intent(&intent, task, project, Some(session))
-                    .await?
-                {
-                    decide::Decision::Drop { reason } => {
-                        self.log_dropped_intent(&intent, Some(session), requester, reason)
-                            .await?;
-                        return Ok(SubmitOutcome::Dropped(reason));
-                    }
-                    decide::Decision::Hold { reason, .. } => {
-                        if let Some(task) = task.filter(|task| intent.task == Some(task.id)) {
-                            if matches!(
-                                intent.trigger,
-                                WakeTrigger::HandoffContinue | WakeTrigger::LimitResetContinue
-                            ) {
-                                // Durable continuation rows retry held prompts, so they do
-                                // not also create generic pending wakes or retained logs.
-                            } else if matches!(
-                                intent.trigger,
-                                WakeTrigger::AutonomyResume
-                                    | WakeTrigger::HandoffCompose
-                                    | WakeTrigger::Restack
-                            ) {
-                                self.log_held_intent(&intent, Some(session), requester, reason)
-                                    .await?;
-                            } else {
-                                self.defer(
-                                    task,
-                                    session,
-                                    intent.trigger,
-                                    requester,
-                                    reason,
-                                    self.clock.now(),
-                                )
-                                .await?;
-                            }
-                        } else if matches!(
-                            intent.trigger,
-                            WakeTrigger::HandoffContinue | WakeTrigger::LimitResetContinue
-                        ) {
-                            // Durable continuation rows retry; keep identity on that row.
-                        } else if matches!(
-                            intent.trigger,
-                            WakeTrigger::Restack | WakeTrigger::HandoffCompose
-                        ) {
-                            self.log_held_intent(&intent, Some(session), requester, reason)
-                                .await?;
-                        } else {
-                            self.defer_inbox(
-                                session,
-                                intent.trigger,
-                                requester,
-                                reason,
-                                self.clock.now(),
-                            )
-                            .await?;
-                        }
-                        return Ok(SubmitOutcome::Held(reason));
-                    }
-                    decide::Decision::Send => {}
-                }
-                let now = self.clock.now();
-                if matches!(
-                    intent.trigger,
-                    WakeTrigger::HandoffCompose | WakeTrigger::HandoffContinue
-                ) {
-                    return Ok(SubmitOutcome::Handoff(
-                        self.perform_handoff_locked(
-                            session,
-                            intent.trigger,
-                            intent.text.unwrap_or_default(),
-                        )
-                        .await?,
-                    ));
-                }
-                if intent.trigger == WakeTrigger::AutonomyResume
-                    && let Some(id) = intent.task
-                    && let Some(task) = task.filter(|task| task.id == id)
-                {
-                    return Ok(SubmitOutcome::Nudge(
-                        self.nudge_owner_locked(
-                            task,
-                            session,
-                            intent.trigger,
-                            intent.idle_before.unwrap_or(now - IDLE_SETTLE),
-                            intent.text.unwrap_or_default(),
-                        )
-                        .await?,
-                    ));
-                }
-                let sent = if let Some(id) = intent.task {
-                    match task.filter(|task| task.id == id) {
-                        Some(task) => {
-                            self.wake_owner_locked(
-                                task,
-                                session,
-                                intent.trigger,
-                                requester,
-                                now,
-                                intent.stable_id.as_deref(),
-                            )
-                            .await?
-                        }
-                        None => None,
-                    }
-                } else {
-                    self.wake_session_locked(
-                        session,
-                        intent.trigger,
-                        requester,
-                        now,
-                        intent.stable_id.as_deref(),
-                    )
-                    .await?
-                };
-                Ok(SubmitOutcome::Session(sent))
+                self.submit_session_locked(intent, task, requester, session, project)
+                    .await
             }
             decide::Target::Agent(agent) => {
                 let agent = survivor(&*self.store, agent).await?;
@@ -2035,7 +2055,9 @@ impl WakeService {
             self.publish_restack_wake(session, task, restack_id.unwrap_or("restack"))
                 .await?;
         } else {
-            self.request_wake(session, Some(task), trigger, true).await;
+            // A forced wake may go to a session that does not hold the task.
+            let owns = trigger != WakeTrigger::ForceWake || task.owner_session_id == Some(session);
+            self.request_wake(session, Some(task), trigger, owns).await;
         }
         Ok(Some(session))
     }
@@ -2391,6 +2413,10 @@ impl WakeService {
                     if row.trigger == WakeTrigger::NewTask {
                         // A new-task wake stands while nobody has claimed the task.
                         new_task::claimable(t)
+                    } else if row.trigger == WakeTrigger::ForceWake {
+                        // The owner chose this session, holder or not: it stands while the
+                        // task is live.
+                        !matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled)
                     } else {
                         t.owner_session_id == Some(session) && HELD.contains(&t.status)
                     }
@@ -4608,7 +4634,11 @@ impl WakeService {
         let hours = crate::service::settings::effective(&*self.store, project)
             .await?
             .quiet_hours();
-        if hours.ranges.is_empty() || (hours.human_mail_only && human_trigger(trigger)) {
+        // The owner forcing a wake asked for it now: quiet hours never hold it.
+        if hours.ranges.is_empty()
+            || trigger == WakeTrigger::ForceWake
+            || (hours.human_mail_only && human_trigger(trigger))
+        {
             return Ok(false);
         }
         Ok(hours.quiet_at(self.clock.local_now().time()))
@@ -5216,6 +5246,7 @@ fn ignored_for_routing(kind: TaskEventKind) -> bool {
             | TaskEventKind::SpecChangeApproved
             | TaskEventKind::SpecChangeRejected
             | TaskEventKind::OrderApplied
+            | TaskEventKind::WakeForced
     )
 }
 
@@ -5277,6 +5308,9 @@ fn reason(trigger: WakeTrigger) -> &'static str {
             "every PR of your task was closed without merging; link a replacement PR with \
              task_update { pr } or say in the task thread why it is done without one"
         }
+        WakeTrigger::ForceWake => {
+            "the human owner forced a wake about this task; it is not reassigned to you"
+        }
     }
 }
 
@@ -5291,6 +5325,7 @@ pub fn human_trigger(trigger: WakeTrigger) -> bool {
             | WakeTrigger::StartNow
             | WakeTrigger::RequestApproved
             | WakeTrigger::DirectMessage
+            | WakeTrigger::ForceWake
     )
 }
 
@@ -5323,7 +5358,8 @@ pub fn steer_ok(trigger: WakeTrigger, owns_task: bool) -> bool {
         | WakeTrigger::AutonomyChain
         | WakeTrigger::NewTask
         | WakeTrigger::PeerMessage
-        | WakeTrigger::DependencyReady => false,
+        | WakeTrigger::DependencyReady
+        | WakeTrigger::ForceWake => false,
         // Session handoff: a compose request mid-turn would cut into running work, and a
         // continue prompt only goes to a fresh session.
         WakeTrigger::HandoffCompose
@@ -5411,6 +5447,8 @@ pub fn wake_text_ready(
         new_task::next_line(id, &flatten(project, LABEL_CHARS), task.plan_only)
     } else if trigger == WakeTrigger::DependencyReady {
         dependency_next_line(id, ready)
+    } else if trigger == WakeTrigger::ForceWake {
+        force::next_line(task)
     } else if new_job(trigger) {
         let why = if trigger == WakeTrigger::RequestApproved {
             "The approval lets you take this task"

@@ -1,0 +1,59 @@
+# .axle/specs/axl-d07fa484.toml: Force-wake, wake an agent about one task in any state (operator API + task page)
+
+# Given a held task whose holder is live and idle,
+# when a device POSTs /v1/operator/tasks/{id}/wake with no target,
+# then it answers 200 chosen_by holder, outcome sent; owner, status, version and lease are
+# unchanged; one attempt and one wake_forced event; the prompt says not reassigned with the
+# title framed; a teammate token gets 403.
+[[spec]]
+name = "force-wake-nudges-holder"
+run = "cargo nextest run --features pg-tests -E 'test(/^http_operator::operator_force_wake_nudges_the_holder_without_reassigning/)'"
+
+# Given an open task with two eligible agents, one pinned out by harness,
+# when it is force-woken with no target, then the eligible one wakes, chosen_by available;
+# a held task with an offline holder wakes an available agent with the offline note and the
+# holder still holds; all busy gives 409 no_target_available with the reason.
+[[spec]]
+name = "force-wake-whoever-available"
+run = "cargo nextest run --features pg-tests -E 'test(/^http_operator::operator_force_wake_picks_whoever_is_available/)'"
+
+# Given a task held by A, when agent B is named, then 200 chosen_by you and A still holds;
+# an unknown agent gives 409 target_ineligible; target holder while offline with holding off
+# gives 409 target_unreachable; a done task gives 409 task_not_wakeable.
+[[spec]]
+name = "force-wake-chosen-or-refused"
+run = "cargo nextest run --features pg-tests -E 'test(/^http_operator::operator_force_wake_targets_a_chosen_agent_or_refuses/)'"
+
+# Given a request_id, when the same request repeats, then the same answer and one attempt;
+# another body gives request_id_reused; a reserved row at 1 minute gives wake_in_progress, at
+# 3 minutes it is taken over with one send; a refusal leaves no row.
+[[spec]]
+name = "force-wake-request-id"
+run = "cargo nextest run --features pg-tests -E 'test(/^http_operator::operator_force_wake_request_id_is_reserved_and_replayed/)'"
+
+# Given a forced wake of a target, when the same target is forced again at +30 s, then 409
+# wake_too_recent; at +61 s 200; another agent at +30 s 200.
+[[spec]]
+name = "force-wake-rate-limit"
+run = "cargo nextest run --features pg-tests -E 'test(/^http_operator::a_second_forced_wake_within_a_minute_is_refused/)'"
+
+# Given quiet hours and hit caps, when a wake is forced, then it sends; with wakes paused it
+# refuses wakes_paused with no attempt row and no event.
+[[spec]]
+name = "force-wake-gates"
+run = "cargo nextest run --features pg-tests -E 'test(/^wake_deferred::a_forced_wake_skips_quiet_hours_and_caps_but_not_the_pause/)'"
+
+# Given an asleep holder and target holder, when forced, then held_offline and woken once on
+# return; a busy chosen non-holder keeps its pending row and the prompt says not reassigned;
+# nudge counts are unchanged.
+[[spec]]
+name = "force-wake-offline-and-busy"
+run = "cargo nextest run --features pg-tests -E 'test(/^wake_deferred::a_forced_wake_is_held_for_offline_and_kept_for_a_non_holder/)'"
+
+# Given the task page, then the Wake button's confirm names the target, a Choose... picker
+# (select[data-picker]) lists targets, a done task has no form; a POST without CSRF is
+# refused, with CSRF it redirects, the timeline line appears and the owner is unchanged.
+[[spec]]
+name = "task-page-wake-button"
+run = "cargo nextest run --features pg-tests -E 'test(/^wake::the_task_page_wake_form_uses_the_picker_and_records_it/)'"
+expect = "fail"
