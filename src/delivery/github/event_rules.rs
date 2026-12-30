@@ -112,6 +112,24 @@ struct RepoRow {
     default_branch: Option<String>,
 }
 
+/// Logs and skips an alert GitHub answered badly (`None`), so one alert cannot end the pass;
+/// it is not marked handled, so the next pass retries it. Store and task errors propagate.
+fn skip_bad_alert(
+    result: Result<usize, TaskSourceError>,
+    kind: &str,
+    number: i64,
+    repo: &RepoRef,
+) -> Result<Option<usize>, TaskSourceError> {
+    match result {
+        Ok(n) => Ok(Some(n)),
+        Err(TaskSourceError::Adapter(e)) => {
+            eprintln!("axl: security_alert rules: skip {kind} alert #{number} for {repo}: {e}");
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AlertState {
     state: String,
@@ -347,9 +365,13 @@ impl GithubEventRules {
         }) {
             for (project, _, rules) in &targets {
                 for rule in rules.iter().filter(|r| r.on == "security_alert") {
-                    changed += self
+                    let result = self
                         .observe_alert(project, rule, repo, alert.0, alert.1)
-                        .await?;
+                        .await;
+                    let Some(n) = skip_bad_alert(result, alert.0, alert.1, repo)? else {
+                        break;
+                    };
+                    changed += n;
                 }
             }
         }
@@ -408,10 +430,17 @@ impl GithubEventRules {
                         }
                     };
                     for body in alerts.into_iter().take(20) {
+                        let number = body.get("number").and_then(serde_json::Value::as_i64);
                         for rule in &alert_rules {
-                            changed += self
+                            let result = self
                                 .observe_alert_body(&project, rule, &repo, kind, body.clone())
-                                .await?;
+                                .await;
+                            let Some(n) =
+                                skip_bad_alert(result, kind, number.unwrap_or(0), &repo)?
+                            else {
+                                break;
+                            };
+                            changed += n;
                         }
                     }
                 }
