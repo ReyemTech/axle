@@ -104,7 +104,9 @@ pub fn utc_minute(at: OffsetDateTime) -> String {
 fn code_text(code: &str) -> &'static str {
     match code {
         "reason" => "The planner's reason is invalid.",
-        "not_owner_task" => "The task was not filed by the owner or by an agent in its own project.",
+        "not_owner_task" => {
+            "The task was not filed by the owner or by an agent in its own project."
+        }
         "size" => "The task is not sized XS or S.",
         "options" => "The plan offers options for the owner to choose from.",
         "open_question" => "The task has an open question for the owner.",
@@ -188,8 +190,7 @@ impl TaskService {
             .is_some();
         let creator_home = match task.created_by {
             Actor::Agent(a, _) => {
-                self.store.get_agent(a).await?.and_then(|a| a.project_id)
-                    == Some(task.project_id)
+                self.store.get_agent(a).await?.and_then(|a| a.project_id) == Some(task.project_id)
             }
             Actor::Human => false,
         };

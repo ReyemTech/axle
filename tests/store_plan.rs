@@ -1848,7 +1848,10 @@ store_matrix!(plan_auto_gates_unrequested_plan_is_queued, |store: Arc<
         .remove(0);
     let auto = &ev.payload.as_ref().unwrap()["auto"];
     assert_eq!(auto["why"], "Touches only docs/cli.md (docs/**)");
-    assert!(auto.get("reason").is_none(), "the summary is never the reason");
+    assert!(
+        auto.get("reason").is_none(),
+        "the summary is never the reason"
+    );
     assert!(matches!(
         env.view(&task).await,
         Some(PlanAutoView::Pending { why, .. }) if why == "Touches only docs/cli.md (docs/**)"
@@ -1899,73 +1902,79 @@ store_matrix!(plan_auto_gates_own_agent_task_is_queued, |store: Arc<
     assert_eq!(env.approvals(&task).await, 1);
 });
 
-store_matrix!(plan_auto_gates_peer_and_foreign_tasks_stay_manual, |store: Arc<
-    dyn Store,
->| async move {
-    let env = Env::new(store);
-    env.auto("15m").await;
-    let lead = env.session("mac").await;
-    let foreign = env.session_in(OTHER, "mini").await;
-    let expect = "not filed by the owner or by an agent in its own project";
+store_matrix!(
+    plan_auto_gates_peer_and_foreign_tasks_stay_manual,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        env.auto("15m").await;
+        let lead = env.session("mac").await;
+        let foreign = env.session_in(OTHER, "mini").await;
+        let expect = "not filed by the owner or by an agent in its own project";
 
-    // A peer request, raised while the peer works on its own task, approved by the owner.
-    let origin = env.gated(project_of(&foreign)).await;
-    env.claimed(&foreign, &origin).await;
-    let asked = env
-        .svc
-        .request(
-            &foreign,
-            axle::service::tasks::NewRequest {
-                project_id: project_of(&lead),
-                title: "Fix the CLI docs example".into(),
-                body: "The status example is out of date.".into(),
-                eligibility: Default::default(),
-                importance: Default::default(),
-                parent_id: None,
-                priority: Default::default(),
-            },
-        )
-        .await
-        .unwrap()
-        .task;
-    assert!(asked.request_depth > 0);
-    assert!(!asked.request_chain.is_empty());
-    assert!(asked.request_dedupe_key.is_some());
-    let (requested, _) = env
-        .svc
-        .approve_request(asked.id, asked.version)
-        .await
-        .unwrap();
-    env.claimed(&lead, &requested).await;
-    env.svc
-        .declare_paths(&lead, requested.id, &["docs/cli.md".to_string()])
-        .await
-        .unwrap();
-    let requested = env.task(&requested).await;
-
-    // A task another project's agent filed here.
-    let filed = env
-        .small_as(&lead, Caller::Agent(&foreign), TaskSize::S, &["docs/cli.md"])
-        .await;
-
-    for task in [requested, filed] {
-        let (_, msg, state) = env.submit(&lead, &task, PLAN, None).await;
-        let reasons = manual(&state);
-        assert!(has(&reasons, expect), "{reasons:?}");
-        assert!(env.job(&msg).await.is_none(), "nothing queued");
-        let ev = env
-            .store
-            .latest_task_events(&[task.id], TaskEventKind::PlanSubmitted)
+        // A peer request, raised while the peer works on its own task, approved by the owner.
+        let origin = env.gated(project_of(&foreign)).await;
+        env.claimed(&foreign, &origin).await;
+        let asked = env
+            .svc
+            .request(
+                &foreign,
+                axle::service::tasks::NewRequest {
+                    project_id: project_of(&lead),
+                    title: "Fix the CLI docs example".into(),
+                    body: "The status example is out of date.".into(),
+                    eligibility: Default::default(),
+                    importance: Default::default(),
+                    parent_id: None,
+                    priority: Default::default(),
+                },
+            )
             .await
             .unwrap()
-            .remove(0);
-        let codes = ev.payload.as_ref().unwrap()["auto"]["codes"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string();
-        assert!(codes.contains("not_owner_task"), "{codes}");
+            .task;
+        assert!(asked.request_depth > 0);
+        assert!(!asked.request_chain.is_empty());
+        assert!(asked.request_dedupe_key.is_some());
+        let (requested, _) = env
+            .svc
+            .approve_request(asked.id, asked.version)
+            .await
+            .unwrap();
+        env.claimed(&lead, &requested).await;
+        env.svc
+            .declare_paths(&lead, requested.id, &["docs/cli.md".to_string()])
+            .await
+            .unwrap();
+        let requested = env.task(&requested).await;
+
+        // A task another project's agent filed here.
+        let filed = env
+            .small_as(
+                &lead,
+                Caller::Agent(&foreign),
+                TaskSize::S,
+                &["docs/cli.md"],
+            )
+            .await;
+
+        for task in [requested, filed] {
+            let (_, msg, state) = env.submit(&lead, &task, PLAN, None).await;
+            let reasons = manual(&state);
+            assert!(has(&reasons, expect), "{reasons:?}");
+            assert!(env.job(&msg).await.is_none(), "nothing queued");
+            let ev = env
+                .store
+                .latest_task_events(&[task.id], TaskEventKind::PlanSubmitted)
+                .await
+                .unwrap()
+                .remove(0);
+            let codes = ev.payload.as_ref().unwrap()["auto"]["codes"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            assert!(codes.contains("not_owner_task"), "{codes}");
+        }
     }
-});
+);
 
 store_matrix!(
     plan_auto_races_never_early_once_and_after_restart,
