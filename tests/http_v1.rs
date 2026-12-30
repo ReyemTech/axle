@@ -884,17 +884,15 @@ async fn check_review_is_recorded_and_carried_at_the_same_head() {
             .await
             .unwrap();
         assert_eq!(events.len(), if id == other_task.id { 3 } else { 4 });
-        let dirty_event = &events[events.len() - 2];
+        let dirty_event = &events[1];
         let dirty_payload = dirty_event.payload.as_ref().unwrap();
         assert_eq!(dirty_payload["dirty"], true);
-        assert!(!dirty_payload.contains_key("review"));
+        assert!(dirty_payload.get("review").is_none());
         assert!(
-            events
-                .last()
-                .unwrap()
+            events[0]
                 .payload
                 .as_ref()
-                .is_none_or(|payload| { !payload.contains_key("review") }),
+                .is_none_or(|payload| payload.get("review").is_none()),
             "a dirty local review must not carry forward to a later clean check"
         );
     }
