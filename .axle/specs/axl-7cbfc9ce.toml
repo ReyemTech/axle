@@ -6,7 +6,6 @@
 [[spec]]
 name = "unrequested-plan-is-queued"
 run = "cargo nextest run --features pg-tests -E 'test(/^store_plan::plan_auto_gates_unrequested_plan_is_queued/)'"
-expect = "fail"
 
 # given: the same settings and an S task created by an agent whose home project is the task's project, declaring docs/cli.md
 # when: that agent submits its plan and the window ends
@@ -14,7 +13,6 @@ expect = "fail"
 [[spec]]
 name = "own-agent-task-is-queued"
 run = "cargo nextest run --features pg-tests -E 'test(/^store_plan::plan_auto_gates_own_agent_task_is_queued/)'"
-expect = "fail"
 
 # given: the same settings, a task from task_request (depth, chain, dedupe key set) and a task created by another project's agent
 # when: a plan is submitted on each
@@ -22,7 +20,6 @@ expect = "fail"
 [[spec]]
 name = "peer-and-foreign-tasks-stay-manual"
 run = "cargo nextest run --features pg-tests -E 'test(/^store_plan::plan_auto_gates_peer_and_foreign_tasks_stay_manual/)'"
-expect = "fail"
 
 # given: the same settings and owner-filed tasks each breaking one gate (size M, options, open question, no paths, non-low path, high path, migration or setting words, invalid reason)
 # when: a plan is submitted on each
@@ -30,7 +27,6 @@ expect = "fail"
 [[spec]]
 name = "other-gates-unchanged"
 run = "cargo nextest run --features pg-tests -E 'test(/^store_plan::plan_auto_gates_each_failure_stays_manual/)'"
-expect = "fail"
 
 # given: the same settings and a claimed owner S task declaring docs/cli.md
 # when: task_propose_plan is called with only id and plan
@@ -38,4 +34,3 @@ expect = "fail"
 [[spec]]
 name = "mcp-reports-pending-without-opt-in"
 run = "cargo nextest run --features pg-tests -E 'test(/^mcp_tools::plan_auto_via_mcp/)'"
-expect = "fail"
