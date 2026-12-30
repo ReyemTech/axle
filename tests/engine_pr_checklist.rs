@@ -108,6 +108,10 @@ fn section(a: &Action) -> String {
 
 /// The mark the handler would write after performing `a` at `head`.
 fn mark_of(a: &Action, head: &str) -> EngineMark {
+    mark_at(a, head, datetime!(2026-12-15 10:00 UTC))
+}
+
+fn mark_at(a: &Action, head: &str, at: time::OffsetDateTime) -> EngineMark {
     let d = a.kind.detail();
     EngineMark {
         key: snapshot(head, "none").key(),
@@ -116,8 +120,9 @@ fn mark_of(a: &Action, head: &str) -> EngineMark {
         detail: json!({
             "digest": d["digest"], "ci_green_head": d["ci_green_head"],
             "action_key": a.idempotency_key, "inserted": true, "removed": false,
+            "seq": d["seq"],
         }),
-        created_at: datetime!(2026-12-15 10:00 UTC),
+        created_at: at,
     }
 }
 
@@ -376,4 +381,43 @@ async fn inserts_once_and_never_again() {
         decide(&snapshot(HEAD_A, "failing"), &marks, ticked()),
         Decision::Skip { .. }
     ));
+}
+
+#[test]
+fn a_return_to_an_earlier_head_renders_again() {
+    let at_a = acted(decide(&snapshot(HEAD_A, "passing"), &[], ticked()));
+    let mark_a = mark_of(&at_a, HEAD_A);
+    let at_b = acted(decide(
+        &snapshot(HEAD_B, "passing"),
+        std::slice::from_ref(&mark_a),
+        ticked(),
+    ));
+    // B's mark is written later, but A's mark keeps its own (earlier) created_at.
+    let mark_b = mark_at(&at_b, HEAD_B, datetime!(2026-12-15 09:00 UTC));
+    let back = acted(decide(
+        &snapshot(HEAD_A, "passing"),
+        &[mark_a, mark_b.clone()],
+        ticked(),
+    ));
+    assert_eq!(section(&back), section(&at_a), "A's checklist again");
+    assert_ne!(
+        back.idempotency_key, at_a.idempotency_key,
+        "a fresh send key"
+    );
+    let mark_back = mark_of(&back, HEAD_A);
+    assert!(matches!(
+        decide(&snapshot(HEAD_A, "passing"), &[mark_back, mark_b], ticked()),
+        Decision::Satisfied { .. }
+    ));
+}
+
+#[test]
+fn an_incomplete_thread_listing_is_not_all_resolved() {
+    let mut s = snapshot(HEAD_A, "passing");
+    s.threads.complete = false;
+    let text = section(&acted(decide(&s, &[], ticked())));
+    assert!(
+        text.contains("- [ ] Review threads: not fully read"),
+        "{text}"
+    );
 }

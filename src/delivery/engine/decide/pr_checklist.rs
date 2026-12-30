@@ -133,7 +133,10 @@ pub fn render(s: &PrSnapshot, facts: &ChecklistFacts, ci: bool, marks: &[EngineM
         };
         item(false, format!("CI: {word} at {at}"))
     };
-    out += &if s.open_thread_counts(marks).0 == 0 {
+    // An incomplete listing (a paging error, the page cap) may hide an open thread.
+    out += &if !s.threads.complete {
+        item(false, "Review threads: not fully read".to_string())
+    } else if s.open_thread_counts(marks).0 == 0 {
         item(true, "Review threads: all resolved".to_string())
     } else {
         item(false, "Review threads: some are unresolved".to_string())
@@ -191,10 +194,11 @@ impl crate::delivery::engine::registry::Rule for PrChecklist {
             );
         }
         let head = &s.change.head_sha;
-        let at_head = own
-            .iter()
-            .filter(|m| m.head_sha.eq_ignore_ascii_case(head))
-            .max_by_key(|m| m.created_at);
+        // The last render written, whatever its head (`seq` counts them; a mark's
+        // `created_at` stays at its first write): A → B → A must render A again.
+        let seq = |m: &EngineMark| m.detail.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
+        let latest = own.iter().copied().max_by_key(|m| (seq(m), m.created_at));
+        let at_head = latest.filter(|m| m.head_sha.eq_ignore_ascii_case(head));
         let detail = |field: &str| at_head.and_then(|m| m.detail.get(field)?.as_str());
         // Sticky per head: green stays ticked while CI is pending again at the same head.
         let ci = s.checks.rollup == CheckRollup::Passing
@@ -202,7 +206,9 @@ impl crate::delivery::engine::registry::Rule for PrChecklist {
                 && detail("ci_green_head").is_some_and(|h| h.eq_ignore_ascii_case(head)));
         let section = render(s, facts, ci, marks);
         let digest = hex(section.as_bytes());
-        let previous = detail("action_key").unwrap_or("initial");
+        let previous = latest
+            .and_then(|m| m.detail.get("action_key")?.as_str())
+            .unwrap_or("initial");
         let unchanged = detail("digest") == Some(digest.as_str());
         let idempotency_key = if unchanged {
             previous.to_string()
@@ -224,6 +230,7 @@ impl crate::delivery::engine::registry::Rule for PrChecklist {
                     "digest": digest,
                     "ci_green_head": ci.then_some(head),
                     "inserted": flag(&own, "inserted"),
+                    "seq": latest.map_or(0, seq) + 1,
                 }),
             },
             idempotency_key,

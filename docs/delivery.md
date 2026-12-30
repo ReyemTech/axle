@@ -2211,7 +2211,8 @@ the body of every open PR linked to a task, from facts at the PR's current head:
 - **CI:** the rollup at the head. Once green, the tick holds while CI is pending again at the
   same head, so editing the body (which may re-run CI) never loops; a failure or a new head
   unticks it.
-- **Review threads:** all resolved.
+- **Review threads:** all resolved; unticked as "not fully read" while GitHub's thread
+  listing is incomplete (a paging error or the page cap).
 
 The head's short sha is in each head-tied line, so a push unticks them until the new head's
 facts arrive. Axle rewrites only the text between `<!-- axl:verification:start -->` and

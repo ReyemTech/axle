@@ -39,6 +39,7 @@ impl PrChecklistHandler {
         let detail = serde_json::json!({
             "digest": planned["digest"],
             "ci_green_head": planned["ci_green_head"],
+            "seq": planned["seq"],
             "action_key": action.idempotency_key,
             "inserted": inserted,
             "removed": removed,
