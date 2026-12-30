@@ -633,6 +633,7 @@ mod scope_filter {
             for setting in ["jit", "jit_above_cost"] {
                 let v =
                     sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!("SHOW {setting}")))
+                        .persistent(false)
                         .fetch_one(&mut *conn)
                         .await
                         .expect("show");
@@ -693,6 +694,8 @@ mod scope_filter {
         let plan = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
             "EXPLAIN (ANALYZE, BUFFERS) {execute}"
         )))
+        // Not cached by sqlx: `prepare_agent_unread` runs `DEALLOCATE ALL` between passes.
+        .persistent(false)
         .fetch_all(conn)
         .await
         .expect("explain");
