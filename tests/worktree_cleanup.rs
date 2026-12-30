@@ -225,12 +225,17 @@ async fn release(fx: &Fx, id: TaskId) {
 
 /// Links PR `n` of `acme/app` on `branch` at `sha` to the task.
 async fn pr(fx: &Fx, id: TaskId, n: i64, branch: &str, sha: &str, state: PrState) {
+    pr_in(fx, id, "acme/app", n, branch, sha, state).await;
+}
+
+/// Links PR `n` of `repo` on `branch` at `sha` to the task.
+async fn pr_in(fx: &Fx, id: TaskId, repo: &str, n: i64, branch: &str, sha: &str, state: PrState) {
     fx.state
         .delivery
         .link_pr(
             Caller::Human,
             id,
-            &format!("https://github.com/acme/app/pull/{n}"),
+            &format!("https://github.com/{repo}/pull/{n}"),
         )
         .await
         .unwrap();
@@ -239,7 +244,7 @@ async fn pr(fx: &Fx, id: TaskId, n: i64, branch: &str, sha: &str, state: PrState
         .store
         .update_pr_snapshot(
             &axle::store::PrSnapshot {
-                repo: "acme/app".into(),
+                repo: repo.into(),
                 number: n,
                 state,
                 title: "x".into(),
@@ -602,4 +607,110 @@ async fn worktree_cleanup_run_removes_only_safe_worktrees_and_verified_branches(
     );
     assert!(fx.repo().join(".env").exists());
     assert_eq!(worktrees(&fx).len(), 4, "main, fresh, dirty, held");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worktree_cleanup_ignores_a_merged_pr_of_another_repository() {
+    // No idle_days: only a done task or a merged PR of acme/app frees a worktree.
+    let fx = setup(Arc::new(SystemClock)).await;
+    let head = git(&fx, &fx.repo(), &["rev-parse", "HEAD"]);
+    // A registered project, so its PRs link.
+    fx.state
+        .store
+        .upsert_project("github.com/acme/lib", "lib", fx.state.clock.now())
+        .await
+        .unwrap();
+
+    // Released, its only merged PR on this branch is in acme/lib: no evidence, kept.
+    let lib = task(&fx, "lib").await;
+    let lib_wt = managed(&fx, lib);
+    let lib_b = short_id(lib);
+    workspace(&fx, lib, &lib_wt, &lib_b).await;
+    pr_in(&fx, lib, "acme/lib", 1, &lib_b, &head, PrState::Merged).await;
+    release(&fx, lib).await;
+    // The control: released, merged in acme/app: removed with its branch.
+    let app = task(&fx, "app").await;
+    let app_wt = managed(&fx, app);
+    let app_b = short_id(app);
+    workspace(&fx, app, &app_wt, &app_b).await;
+    pr(&fx, app, 2, &app_b, &head, PrState::Merged).await;
+    release(&fx, app).await;
+    // Done, its merged PR in acme/lib: the worktree goes, the branch stays.
+    let fin = task(&fx, "done").await;
+    let fin_wt = managed(&fx, fin);
+    let fin_b = short_id(fin);
+    workspace(&fx, fin, &fin_wt, &fin_b).await;
+    pr_in(&fx, fin, "acme/lib", 3, &fin_b, &head, PrState::Merged).await;
+    done(&fx, fin).await;
+
+    let out = cleanup(&fx, "run").await;
+    let o = text(&out);
+    assert!(out.status.success(), "{o}");
+
+    let l = line(&o, &lib_wt);
+    assert!(
+        l.starts_with("kept") && l.contains("idle cleanup is off"),
+        "{l}"
+    );
+    assert!(lib_wt.exists());
+    assert_eq!(git(&fx, &fx.repo(), &["rev-parse", &lib_b]), head);
+
+    let l = line(&o, &app_wt);
+    assert!(
+        l.starts_with("removed") && l.contains(&format!("PR for {app_b} merged")),
+        "{l}"
+    );
+    assert!(!app_wt.exists());
+    assert!(
+        o.contains(&format!("branch {app_b}: deleted (was {head})")),
+        "{o}"
+    );
+    assert_eq!(git(&fx, &fx.repo(), &["branch", "--list", &app_b]), "");
+
+    let l = line(&o, &fin_wt);
+    assert!(l.starts_with("removed") && l.contains("is done"), "{l}");
+    assert!(
+        o.contains(&format!(
+            "branch {fin_b}: kept (no merged PR of acme/app has head branch {fin_b})"
+        )),
+        "{o}"
+    );
+    assert_eq!(git(&fx, &fx.repo(), &["rev-parse", &fin_b]), head);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worktree_cleanup_keeps_a_branch_checked_out_in_another_worktree() {
+    let fx = setup(Arc::new(SystemClock)).await;
+    let head = git(&fx, &fx.repo(), &["rev-parse", "HEAD"]);
+
+    // Done, merged at the branch head: removable, its branch deletable on the evidence alone.
+    let id = task(&fx, "merged").await;
+    let wt = managed(&fx, id);
+    let b = short_id(id);
+    workspace(&fx, id, &wt, &b).await;
+    pr(&fx, id, 1, &b, &head, PrState::Merged).await;
+    done(&fx, id).await;
+    // A second, plain worktree with the same branch out.
+    let other = fx.root.join("other");
+    git(
+        &fx,
+        &fx.repo(),
+        &["worktree", "add", "-q", "-f", other.to_str().unwrap(), &b],
+    );
+
+    let out = cleanup(&fx, "run").await;
+    let o = text(&out);
+    assert!(out.status.success(), "{o}");
+    assert!(line(&o, &wt).starts_with("removed"), "{o}");
+    assert!(!wt.exists());
+    assert!(
+        o.contains(&format!(
+            "branch {b}: kept (checked out in another worktree)"
+        )),
+        "{o}"
+    );
+    assert_eq!(git(&fx, &fx.repo(), &["rev-parse", &b]), head);
+    let l = line(&o, &other);
+    assert!(l.starts_with("kept") && l.contains("unknown"), "{l}");
+    assert!(other.exists());
 }

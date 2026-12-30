@@ -1,0 +1,20 @@
+# .axle/specs/axl-11706cfe.toml: worktree cleanup trusts only the project's own repository, and keeps a branch another worktree has out
+
+# Given a released task whose only merged PR on the worktree's branch is in acme/lib, in a checkout of
+# acme/app; a control with an acme/app PR; a done task with an acme/lib PR.
+# When axl worktree cleanup run.
+# Then the first is kept ('idle cleanup is off') with its branch; the control is removed
+# ('PR for <branch> merged') and its branch deleted; the done task's branch is kept
+# ('no merged PR of acme/app').
+[[spec]]
+name = "cross-repo-merged-pr-is-no-evidence"
+run = "cargo nextest run -E 'test(/^worktree_cleanup::worktree_cleanup_ignores_a_merged_pr_of_another_repository/)'"
+
+# Given a done task with a merged PR at the branch head, and a second worktree force-checked-out on
+# the same branch.
+# When axl worktree cleanup run.
+# Then exit 0, the task's worktree is removed, 'branch <b>: kept (checked out in another worktree)',
+# the ref is unchanged, and the second worktree is kept as unknown.
+[[spec]]
+name = "branch-checked-out-elsewhere-survives"
+run = "cargo nextest run -E 'test(/^worktree_cleanup::worktree_cleanup_keeps_a_branch_checked_out_in_another_worktree/)'"
