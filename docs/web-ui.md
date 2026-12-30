@@ -531,7 +531,9 @@ The charts are drawn by the vendored [uPlot](https://github.com/leeoniya/uPlot)
 (pinned in `static/vendor.json`) in the chart series colours (`chart-1` to
 `chart-6`, red for blocked or failed and green for merged; the same category
 has the same colour on every chart), show the values under the pointer, and are
-images with their values in the `aria-label`. A chart of several series has a
+images with their values in the `aria-label`. Where a narrow chart has no room
+for every period's label, the labels wrap and every second (or third, …) is shown,
+always including the newest. A chart of several series has a
 legend naming each one beside its swatch, its lines are named at their ends, and
 its numbers are folded under **Weekly numbers** (**Daily numbers** for work in
 progress); the tables and counts say the same, so without JavaScript the page
