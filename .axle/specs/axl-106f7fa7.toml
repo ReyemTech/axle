@@ -1,0 +1,58 @@
+# given: two parked tasks and one sent to Plan this
+# when: GET /ui/backlog
+# then: form#backlog-bulk has Start/Plan selected buttons; only parked rows carry a checkbox for it; per-row actions stay; no <select>
+[[spec]]
+name = "bulk-rows-carry-checkbox-and-bar"
+run = "cargo nextest run --features pg-tests -E 'test(/^backlog::bulk_rows_carry_a_checkbox_and_the_bar/)'"
+
+# given: parked A (no plan), parked B (plan approved), open C
+# when: GET /ui/backlog/bulk?action=plan with A, B and C
+# then: A is to be planned, B and C skipped with reasons; the form posts only A with csrf; 'Request 1 plan'; nothing changed
+[[spec]]
+name = "bulk-review-changes-nothing"
+run = "cargo nextest run --features pg-tests -E 'test(/^backlog::bulk_review_changes_nothing_and_names_each_task/)'"
+
+# given: parked epic E with child E1, parked T requiring a plan, parked P under a plan-only parent, an unknown id
+# when: POST /ui/backlog/bulk action=start
+# then: each task's outcome is named; T open and sanctioned with requires_plan; P and the unknown id skipped; '3 started, 2 skipped'
+[[spec]]
+name = "bulk-start-reports-each-task"
+run = "cargo nextest run --features pg-tests -E 'test(/^backlog::bulk_start_reports_each_task/)'"
+
+# given: parked A and B without a plan, parked D with an approved plan
+# when: POST /ui/backlog/bulk action=plan
+# then: A and B open, plan_only and sanctioned; D skipped and still parked; without csrf 403 and nothing changes
+[[spec]]
+name = "bulk-plan-skips-approved-plan"
+run = "cargo nextest run --features pg-tests -E 'test(/^backlog::bulk_plan_skips_an_approved_plan/)'"
+
+# given: 51 ids, no ids, 50 ids plus a duplicate
+# when: GET and POST /ui/backlog/bulk
+# then: 422 for 51 and for none, nothing changes; 50 plus a duplicate is accepted
+[[spec]]
+name = "bulk-refuses-over-cap"
+run = "cargo nextest run --features pg-tests -E 'test(/^backlog::bulk_refuses_more_than_the_cap/)'"
+
+# given: a teammate token; A parked, B approved, E epic with a child, C open
+# when: GET /v1/operator/backlog/bulk
+# then: eligibility and reasons per task, counts match, nothing changed, no dispatch row; 51 ids 422
+[[spec]]
+name = "operator-bulk-preview-is-a-read"
+run = "cargo nextest run --features pg-tests -E 'test(/^http_operator::bulk_preview_is_a_teammates_read/)'"
+expect = "fail"
+
+# given: a device token; E, E1, T, C and an unknown id
+# when: POST /v1/operator/backlog/bulk action=start
+# then: coded outcomes and summary; events record the device as via; a teammate gets 403
+[[spec]]
+name = "operator-bulk-start-coded-outcomes"
+run = "cargo nextest run --features pg-tests -E 'test(/^http_operator::bulk_start_answers_coded_outcomes/)'"
+expect = "fail"
+
+# given: a device token and a request_id
+# when: the same request posted twice, reused with another body, pending fresh and stale
+# then: the same body once; 409 request_id_reused; 409 bulk_in_progress; a stale row is taken over
+[[spec]]
+name = "operator-bulk-request-id-acts-once"
+run = "cargo nextest run --features pg-tests -E 'test(/^http_operator::bulk_request_id_acts_once/)'"
+expect = "fail"

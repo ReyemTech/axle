@@ -1,0 +1,53 @@
+{#- Start or Plan this on several backlog tasks (src/ui/backlog.rs `BulkPage`): the review
+    (`done` false: what will happen to each, then one confirm) and the result (`done`: what
+    happened to each). Every outcome is in words. -#}
+{% extends "components/shell.html" %}
+{% import "components/layout.html" as layout %}
+{% import "components/ui.html" as ui %}
+{% block title %}{{ heading }}{% endblock %}
+{% block content %}
+<p class="crumb"><a href="{{ back }}"><span class="crumb-label">Back to the backlog</span></a></p>
+{% call layout::page_head(heading) %}<p class="lede">{{ wake }}</p>{% endcall %}
+<section class="panel confirm" aria-labelledby="bulk-title">
+  {% if done %}
+  <h2 class="panel-title" id="bulk-title" role="status">{{ summary }}</h2>
+  <ul class="child-list" data-bulk-results>
+  {% for l in acts %}
+    <li class="child"><a class="child-title" href="/ui/tasks/{{ l.id }}"><span class="peer-text">{{ l.title }}</span></a> {% call ui::short_id(l.short) %}{% endcall %} <span class="child-owner" data-bulk-outcome>{{ l.note }}</span></li>
+  {% endfor %}
+  </ul>
+  <div class="button-row"><a class="button-like" href="{{ back }}">Back to the backlog</a></div>
+  {% else %}
+  {% if acts.is_empty() %}
+  <h2 class="panel-title" id="bulk-title">None of the selected tasks can be {% if action == "start" %}started{% else %}sent to plan{% endif %}</h2>
+  {% else %}
+  <h2 class="panel-title" id="bulk-title">{% if action == "start" %}Will start{% else %}Will ask a plan for{% endif %}</h2>
+  <ul class="child-list" data-bulk-acts>
+  {% for l in acts %}
+    <li class="child"><a class="child-title" href="/ui/tasks/{{ l.id }}"><span class="peer-text">{{ l.title }}</span></a> {% call ui::short_id(l.short) %}{% endcall %}{% if !l.note.is_empty() %} <span class="child-owner">{{ l.note }}</span>{% endif %}</li>
+  {% endfor %}
+  </ul>
+  {% endif %}
+  {% if !skipped.is_empty() %}
+  <h3 class="backlog-sub">Skipped</h3>
+  <ul class="child-list" data-bulk-skipped>
+  {% for l in skipped %}
+    <li class="child">{% if l.title.is_empty() %}<code>{{ l.id }}</code>{% else %}<a class="child-title" href="/ui/tasks/{{ l.id }}"><span class="peer-text">{{ l.title }}</span></a> {% call ui::short_id(l.short) %}{% endcall %}{% endif %} <span class="child-owner">{{ l.note }}</span></li>
+  {% endfor %}
+  </ul>
+  {% endif %}
+  <div class="button-row">
+    {% if !acts.is_empty() %}
+    <form method="post" action="/ui/backlog/bulk">
+      {% if let Some(token) = shell.csrf %}{% call ui::csrf(token) %}{% endcall %}{% endif %}
+      <input type="hidden" name="action" value="{{ action }}">
+      <input type="hidden" name="back" value="{{ back }}">
+      {% for l in acts %}<input type="hidden" name="id" value="{{ l.id }}">{% endfor %}
+      <button type="submit">{{ button }}</button>
+    </form>
+    {% endif %}
+    <a class="button-like" href="{{ back }}">Cancel</a>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}

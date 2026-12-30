@@ -2265,6 +2265,7 @@ html:not(.js) [data-js-only] { display: none; }
 .backlog-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; flex: 1 1 auto; min-width: 0; }
 .backlog-fact { font-size: 0.85rem; }
 .backlog-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.backlog-bulk { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 0 0 10px; }
 .backlog-epic { flex-basis: 100%; margin: 4px 0 0 28px; }
 .backlog-epic > summary { cursor: pointer; font-size: 0.85rem; color: var(--muted); }
 .backlog-children { margin-top: 4px; }

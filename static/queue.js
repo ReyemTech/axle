@@ -77,10 +77,59 @@
     if (target) target.focus();
   });
 
+  // The Backlog's bulk bar (templates/backlog.html): the ticked rows survive the live
+  // refresh, the count says how many (and how many the page filter hides), both buttons
+  // wait for a tick, and Select all shown ticks every visible top-level row.
+  var picked = new Set();
+  var pickedOn = null;
+  function bulkSync() {
+    var bar = document.getElementById('backlog-bulk');
+    if (!bar) return;
+    var boxes = document.querySelectorAll('[data-bulk-pick]');
+    bar.hidden = !document.querySelector('#backlog-projects .backlog-project');
+    // A new page (a boosted navigation) starts from its own ticks, not the last page's.
+    if (bar !== pickedOn) {
+      pickedOn = bar;
+      picked = new Set();
+      Array.prototype.forEach.call(boxes, function (b) { if (b.checked) picked.add(b.value); });
+    }
+    var shown = new Set();
+    var hidden = 0;
+    Array.prototype.forEach.call(boxes, function (b) {
+      b.checked = picked.has(b.value);
+      if (!b.checked || shown.has(b.value)) return;
+      shown.add(b.value);
+      if (b.closest('[hidden]')) hidden += 1;
+    });
+    // A ticked task no longer parked (started elsewhere) has no box: it is dropped.
+    picked = shown;
+    bar.querySelector('[data-bulk-count]').textContent = picked.size + ' selected' +
+      (hidden ? ', ' + hidden + ' hidden by the filter' : '');
+    Array.prototype.forEach.call(bar.querySelectorAll('[data-bulk-act]'), function (btn) {
+      btn.disabled = picked.size === 0;
+    });
+  }
+  document.addEventListener('change', function (e) {
+    var b = e.target;
+    if (!b.matches || !b.matches('[data-bulk-pick]')) return;
+    if (b.checked) picked.add(b.value); else picked.delete(b.value);
+    bulkSync();
+  });
+  // The page filter hides rows on input: count after it ran.
+  document.addEventListener('input', function () { setTimeout(bulkSync, 0); });
+  document.addEventListener('htmx:afterSettle', bulkSync);
+  document.addEventListener('click', function (e) {
+    if (!e.target.closest || !e.target.closest('[data-bulk-all]')) return;
+    var rows = document.querySelectorAll('.backlog-list > .backlog-row > .backlog-line [data-bulk-pick]');
+    Array.prototype.forEach.call(rows, function (b) { if (!b.closest('[hidden]')) picked.add(b.value); });
+    bulkSync();
+  });
+
   document.addEventListener('htmx:load', function (e) { init(e.target); });
+  function boot() { init(document); bulkSync(); }
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', function () { init(document); });
+    document.addEventListener('DOMContentLoaded', boot);
   } else {
-    init(document);
+    boot();
   }
 })();

@@ -940,6 +940,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/board/density", get(views::set_density))
         .route("/ui/board/queue", get(queue::queue_page))
         .route("/ui/backlog", get(backlog::backlog_page))
+        .route(
+            "/ui/backlog/bulk",
+            get(backlog::bulk_review).post(backlog::bulk_apply),
+        )
         .route("/ui/tasks/{id}/plan-this", post(backlog::plan_this))
         .route("/ui/tasks/{id}/start", post(backlog::start))
         .route("/ui/tasks/{id}/backlog", post(backlog::move_to_backlog))

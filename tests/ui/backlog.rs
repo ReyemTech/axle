@@ -481,3 +481,333 @@ async fn filter_this_page_reaches_backlog_rows() {
         "applySearch fills the empty line"
     );
 }
+
+// Several at once: the Backlog's bulk bar, its review page and the result page.
+
+/// A backlog task `by` parks with an approved plan (planned, then approved back to it).
+async fn approved(app: &App, by: &Resolved, title: &str) -> Task {
+    let t = parked(app, by, title, None).await;
+    app.state.tasks.plan_this(t.id).await.unwrap();
+    app.state.tasks.claim(by, t.id).await.unwrap();
+    let (_, plan) = app
+        .state
+        .tasks
+        .propose_plan(by, t.id, "1. build".into(), None)
+        .await
+        .unwrap();
+    let back = app.state.tasks.approve_plan(t.id, plan.id).await.unwrap();
+    assert_eq!(back.status, TaskStatus::Backlog);
+    back
+}
+
+/// Each task's status and version, to show nothing changed.
+async fn states(app: &App, ids: &[TaskId]) -> Vec<(TaskStatus, i64)> {
+    let mut out = Vec::new();
+    for id in ids {
+        let t = task_of(app, *id).await;
+        out.push((t.status, t.version));
+    }
+    out
+}
+
+fn bulk_query(action: &str, ids: &[String]) -> String {
+    let mut q: Vec<(&str, &str)> = vec![("action", action)];
+    q.extend(ids.iter().map(|i| ("id", i.as_str())));
+    serde_urlencoded::to_string(&q).unwrap()
+}
+
+fn bulk_form(csrf: &str, action: &str, ids: &[String]) -> String {
+    format!("csrf={csrf}&{}", bulk_query(action, ids))
+}
+
+#[tokio::test]
+async fn bulk_rows_carry_a_checkbox_and_the_bar() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let a = parked(&app, &infra, "parked a", None).await;
+    let b = parked(&app, &infra, "parked b", None).await;
+    let planned = parked(&app, &infra, "being planned", None).await;
+    app.state.tasks.plan_this(planned.id).await.unwrap();
+
+    let page = app.get("/ui/backlog", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert_eq!(page.attrs("form#backlog-bulk", "method"), ["get"]);
+    assert_eq!(
+        page.attrs("form#backlog-bulk", "action"),
+        ["/ui/backlog/bulk"]
+    );
+    assert_eq!(
+        page.attrs(
+            "form#backlog-bulk button[type=submit][name=action]",
+            "value"
+        ),
+        ["start", "plan"]
+    );
+    assert_eq!(
+        page.attrs("form#backlog-bulk [data-bulk-count][role=status]", "role")
+            .len(),
+        1
+    );
+    let mut boxed = page.attrs("input[type=checkbox][name=id][form=backlog-bulk]", "value");
+    boxed.sort();
+    let mut want = vec![a.id.to_string(), b.id.to_string()];
+    want.sort();
+    assert_eq!(boxed, want, "only the parked rows");
+    let actions = page.attrs("form", "action");
+    for t in [&a, &b] {
+        assert!(actions.contains(&format!("/ui/tasks/{}/plan-this", t.id)));
+        assert!(actions.contains(&format!("/ui/tasks/{}/start", t.id)));
+    }
+    assert!(
+        page.html()
+            .select(&Selector::parse("#backlog-bulk select, #backlog-projects select").unwrap())
+            .next()
+            .is_none(),
+        "no select: checkboxes and buttons only"
+    );
+}
+
+#[tokio::test]
+async fn bulk_review_changes_nothing_and_names_each_task() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let a = parked(&app, &infra, "needs a plan", None).await;
+    let b = approved(&app, &infra, "already approved").await;
+    let c = app.task(&infra, "open task", None).await;
+    let ids = [a.id, b.id, c.id];
+    let before = states(&app, &ids).await;
+    let strs: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
+
+    let page = app
+        .get(
+            &format!("/ui/backlog/bulk?{}", bulk_query("plan", &strs)),
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert_eq!(
+        select_texts(&page, "[data-bulk-acts] .child-title"),
+        ["needs a plan"]
+    );
+    let skipped = select_texts(&page, "[data-bulk-skipped] li");
+    assert_eq!(skipped.len(), 2, "{skipped:?}");
+    assert!(
+        skipped[0].contains("already approved")
+            && skipped[0].contains("already approved: Start builds it"),
+        "{skipped:?}"
+    );
+    assert!(
+        skipped[1].contains("open task") && skipped[1].contains("Not in the backlog"),
+        "{skipped:?}"
+    );
+    let post = "form[method=post][action='/ui/backlog/bulk']";
+    assert_eq!(
+        page.attrs(&format!("{post} input[name=csrf]"), "name")
+            .len(),
+        1
+    );
+    assert_eq!(
+        page.attrs(&format!("{post} input[name=id]"), "value"),
+        [a.id.to_string()]
+    );
+    assert_eq!(
+        select_texts(&page, &format!("{post} button")),
+        ["Request 1 plan"]
+    );
+    assert_eq!(states(&app, &ids).await, before, "a review changes nothing");
+}
+
+#[tokio::test]
+async fn bulk_start_reports_each_task() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let e = parked(&app, &infra, "epic e", None).await;
+    let e1 = parked(&app, &infra, "child e1", Some(e.id)).await;
+    let t = app
+        .state
+        .tasks
+        .create(
+            Caller::Agent(&infra),
+            NewTask {
+                project_id: infra.agent.project_id.unwrap(),
+                title: "needs plan t".into(),
+                body: "body".into(),
+                requires_plan: Some(true),
+                backlog: true,
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    let q = parked(&app, &infra, "plan-only parent", None).await;
+    let p = parked(&app, &infra, "under plan p", Some(q.id)).await;
+    app.state.tasks.plan_this(q.id).await.unwrap();
+    let unknown = TaskId::new();
+    let ids: Vec<String> = [e.id, e1.id, t.id, p.id, unknown]
+        .iter()
+        .map(|i| i.to_string())
+        .collect();
+
+    let page = app
+        .post_form(
+            "/ui/backlog/bulk",
+            Some(&cookie),
+            &bulk_form(&csrf, "start", &ids),
+        )
+        .await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let outcomes = select_texts(&page, "[data-bulk-outcome]");
+    assert_eq!(outcomes[0], "Started (+1 subtask)");
+    assert_eq!(
+        outcomes[1],
+        format!("Started with {}", axle::domain::short_id(e.id))
+    );
+    assert_eq!(outcomes[2], "Started");
+    assert!(outcomes[3].starts_with("Skipped: "), "{outcomes:?}");
+    assert_eq!(outcomes[4], "Skipped: Task not found");
+    assert_eq!(select_texts(&page, "#bulk-title"), ["3 started, 2 skipped"]);
+    let t = task_of(&app, t.id).await;
+    assert!(t.status == TaskStatus::Open && t.sanctioned && t.requires_plan);
+    assert_eq!(task_of(&app, p.id).await.status, TaskStatus::Backlog);
+}
+
+#[tokio::test]
+async fn bulk_plan_skips_an_approved_plan() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let a = parked(&app, &infra, "plan a", None).await;
+    let b = parked(&app, &infra, "plan b", None).await;
+    let d = approved(&app, &infra, "approved d").await;
+    let ids: Vec<String> = [a.id, b.id, d.id].iter().map(|i| i.to_string()).collect();
+
+    let before = states(&app, &[a.id, b.id, d.id]).await;
+    let refused = app
+        .post_form("/ui/backlog/bulk", Some(&cookie), &bulk_query("plan", &ids))
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    assert_eq!(states(&app, &[a.id, b.id, d.id]).await, before);
+
+    let page = app
+        .post_form(
+            "/ui/backlog/bulk",
+            Some(&cookie),
+            &bulk_form(&csrf, "plan", &ids),
+        )
+        .await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let outcomes = select_texts(&page, "[data-bulk-outcome]");
+    assert_eq!(outcomes[..2], ["Plan requested", "Plan requested"]);
+    assert!(outcomes[2].contains("already approved"), "{outcomes:?}");
+    for id in [a.id, b.id] {
+        let t = task_of(&app, id).await;
+        assert!(t.status == TaskStatus::Open && t.plan_only && t.sanctioned);
+    }
+    assert_eq!(task_of(&app, d.id).await.status, TaskStatus::Backlog);
+}
+
+#[tokio::test]
+async fn bulk_refuses_more_than_the_cap() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let mut tasks = Vec::new();
+    for i in 0..51 {
+        tasks.push(parked(&app, &infra, &format!("task {i}"), None).await);
+    }
+    let all: Vec<TaskId> = tasks.iter().map(|t| t.id).collect();
+    let ids: Vec<String> = all.iter().map(|i| i.to_string()).collect();
+    let before = states(&app, &all).await;
+    let get = app
+        .get(
+            &format!("/ui/backlog/bulk?{}", bulk_query("start", &ids)),
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(get.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", get.body);
+    let post = app
+        .post_form(
+            "/ui/backlog/bulk",
+            Some(&cookie),
+            &bulk_form(&csrf, "start", &ids),
+        )
+        .await;
+    assert_eq!(
+        post.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        post.body
+    );
+    assert_eq!(states(&app, &all).await, before, "nothing changed");
+    let none = app
+        .get("/ui/backlog/bulk?action=start", Some(&cookie))
+        .await;
+    assert_eq!(none.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let mut fifty: Vec<String> = ids[..50].to_vec();
+    fifty.push(ids[0].clone());
+    let ok = app
+        .get(
+            &format!("/ui/backlog/bulk?{}", bulk_query("start", &fifty)),
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
+    assert_eq!(
+        select_texts(&ok, "form[method=post][action='/ui/backlog/bulk'] button"),
+        ["Start 50 tasks"]
+    );
+}
+
+#[tokio::test]
+async fn bulk_start_of_a_child_before_its_parent_still_starts_the_parent() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let parent = parked(&app, &infra, "parent", None).await;
+    let first = parked(&app, &infra, "first child", Some(parent.id)).await;
+    let second = parked(&app, &infra, "second child", Some(parent.id)).await;
+    let ids = vec![first.id.to_string(), parent.id.to_string()];
+
+    let page = app
+        .post_form(
+            "/ui/backlog/bulk",
+            Some(&cookie),
+            &bulk_form(&csrf, "start", &ids),
+        )
+        .await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert_eq!(
+        select_texts(&page, "[data-bulk-outcome]"),
+        ["Started", "Started"],
+        "the parent's own Start ran after the child lifted it"
+    );
+    for id in [parent.id, first.id, second.id] {
+        assert_eq!(task_of(&app, id).await.status, TaskStatus::Open, "{id}");
+    }
+    assert!(task_of(&app, second.id).await.sanctioned);
+}
+
+#[tokio::test]
+async fn an_empty_backlog_keeps_the_bulk_form_for_rows_a_refresh_brings() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let page = app.get("/ui/backlog", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert_eq!(
+        page.attrs("form#backlog-bulk[hidden]", "action"),
+        ["/ui/backlog/bulk"]
+    );
+    let js = include_str!("../../static/queue.js");
+    assert!(
+        js.contains("bar.hidden = "),
+        "queue.js shows it once rows arrive"
+    );
+}

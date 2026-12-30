@@ -3,6 +3,7 @@
     rankable among themselves. Every state is in words; every action is a labelled button. -#}
 <li class="queue-row backlog-row" id="backlog-row-{{ row.id }}" data-nav tabindex="-1"{% if row.rankable && numbered %} data-queue-row="{{ row.id }}"{% endif %}>
   <div class="backlog-line">
+    {% if row.rankable && csrf.is_some() %}<input type="checkbox" name="id" value="{{ row.id }}" form="backlog-bulk" data-bulk-pick aria-label="Select: {{ row.title }}">{% endif %}
     {% if row.rankable && numbered %}<span class="queue-handle" data-js-only data-queue-handle title="Drag to reorder in the backlog" aria-hidden="true">drag</span>{% endif %}
     {% if numbered %}<span class="queue-pos">{{ pos }}.</span>{% endif %}
     <a class="queue-title" href="/ui/tasks/{{ row.id }}">{{ row.title }}</a>
@@ -64,6 +65,7 @@
     {% for child in row.children %}
       <li class="queue-row backlog-row"{% if child.rankable %} data-queue-row="{{ child.id }}"{% endif %}>
         <div class="backlog-line">
+          {% if child.rankable && csrf.is_some() %}<input type="checkbox" name="id" value="{{ child.id }}" form="backlog-bulk" data-bulk-pick aria-label="Select: {{ child.title }}">{% endif %}
           {% if child.rankable %}<span class="queue-handle" data-js-only data-queue-handle title="Drag to reorder in this epic" aria-hidden="true">drag</span>{% endif %}
           <a class="queue-title" href="/ui/tasks/{{ child.id }}">{{ child.title }}</a>
           {% call ui::short_id(child.short) %}{% endcall %}

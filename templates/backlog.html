@@ -7,6 +7,20 @@
 {% let csrf = shell.csrf %}
 {% call layout::page_head("Backlog") %}<p class="lede">Work parked until you press Start: no agent claims it, is woken for it or is offered it. Plan this asks an agent for a plan only; the approved plan stays with the task, which comes back here.</p>{% endcall %}
 <p class="filter-empty" data-filter-empty="search" hidden>No task matches "<span data-filter-query></span>".</p>
+{#- Several at once: the rows' checkboxes belong to this form (`form="backlog-bulk"`), which
+    opens the review page (/ui/backlog/bulk); static/queue.js keeps the count and the ticks
+    across the live refresh. Outside the live region, so a refresh never replaces it: it is
+    always there with a session, hidden while the backlog is empty (queue.js shows it once a
+    refresh brings rows). -#}
+{% if csrf.is_some() %}
+<form id="backlog-bulk" class="backlog-bulk" method="get" action="/ui/backlog/bulk"{% if sections.is_empty() %} hidden{% endif %}>
+  <input type="hidden" name="project" value="{{ project }}">
+  <span data-bulk-count role="status" aria-live="polite">Tick tasks to start or plan several at once.</span>
+  <button type="submit" name="action" value="start" data-bulk-act>Start selected</button>
+  <button type="submit" name="action" value="plan" class="secondary" data-bulk-act>Plan selected</button>
+  <button type="button" class="link" data-js-only data-bulk-all>Select all shown</button>
+</form>
+{% endif %}
 <div id="queue-status" class="visually-hidden" role="status" aria-live="polite"></div>
 {#- Live like the Queue: a task change re-reads this region (static/queue.js holds it back
     while a drag is in progress). -#}
