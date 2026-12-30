@@ -8,4 +8,3 @@
 [[spec]]
 name = "keeps-branch-another-worktree-is-rebasing"
 run = "cargo nextest run -E 'test(/^worktree_cleanup::worktree_cleanup_run_keeps_a_branch_another_worktree_is_rebasing/)'"
-expect = "fail"

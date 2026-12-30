@@ -8,4 +8,3 @@
 [[spec]]
 name = "preview-matches-run-for-checked-out-branch"
 run = "cargo nextest run -E 'test(/^worktree_cleanup::worktree_cleanup_preview_matches_run_for_a_branch_checked_out_elsewhere/)'"
-expect = "fail"
