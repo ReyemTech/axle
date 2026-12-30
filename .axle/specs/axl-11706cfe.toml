@@ -9,7 +9,6 @@
 [[spec]]
 name = "cross-repo-merged-pr-is-no-evidence"
 run = "cargo nextest run -E 'test(/^worktree_cleanup::worktree_cleanup_ignores_a_merged_pr_of_another_repository/)'"
-expect = "fail"
 
 # Given a done task with a merged PR at the branch head, and a second worktree force-checked-out on
 # the same branch.
@@ -19,4 +18,3 @@ expect = "fail"
 [[spec]]
 name = "branch-checked-out-elsewhere-survives"
 run = "cargo nextest run -E 'test(/^worktree_cleanup::worktree_cleanup_keeps_a_branch_checked_out_in_another_worktree/)'"
-expect = "fail"
