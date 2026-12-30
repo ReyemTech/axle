@@ -156,6 +156,8 @@ pub enum Kind {
     Labels,
     /// A list of path globs, normalised as task paths are, at most `MAX_TIER_GLOBS`.
     Globs,
+    /// `[{"id", "text", "reset_on_push"?}]`: extra PR verification checklist items.
+    ChecklistItems,
 }
 
 /// One registered key.
@@ -228,6 +230,7 @@ impl KeySpec {
             Kind::NodeName => node_name(v),
             Kind::Labels => labels(v),
             Kind::Globs => globs(v),
+            Kind::ChecklistItems => checklist_items(v),
         }
     }
 }
@@ -353,7 +356,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 92] = [
+pub static KEYS: [KeySpec; 93] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -783,6 +786,22 @@ pub static KEYS: [KeySpec; 92] = [
         gated: false,
         from_file: true,
         default: || json!(true),
+    },
+    KeySpec {
+        key: "delivery.pr_checklist_items",
+        label: "PR checklist extra items",
+        help: "Your own items for the PR verification checklist, after Axle's: a JSON list \
+               of {\"id\", \"text\", \"reset_on_push\"}. An id is lowercase letters, digits \
+               and -, unique; text is at most 120 characters; at most 20 items. They start \
+               unticked; a tick someone makes on the PR is kept, across pushes too unless \
+               reset_on_push is true. A check field is reserved for items an extension ticks \
+               (a later release) and is refused for now.",
+        kind: Kind::ChecklistItems,
+        per_project: true,
+        enforced: true,
+        gated: false,
+        from_file: true,
+        default: || json!([]),
     },
     KeySpec {
         key: "delivery.auto_merge_release_prs",
@@ -2226,6 +2245,76 @@ fn triggers(v: &Value) -> Result<Value, String> {
 }
 
 /// A label mode and optional names keyed by the built-in label id.
+/// The most extra checklist items, and the longest item text in characters.
+pub const MAX_CHECKLIST_ITEMS: usize = 20;
+const MAX_CHECKLIST_TEXT: usize = 120;
+
+fn checklist_items(v: &Value) -> Result<Value, String> {
+    let items = v
+        .as_array()
+        .ok_or_else(|| "must be a list of {id, text, reset_on_push} items".to_string())?;
+    if items.len() > MAX_CHECKLIST_ITEMS {
+        return Err(format!("may hold at most {MAX_CHECKLIST_ITEMS} items"));
+    }
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for item in items {
+        let o = item
+            .as_object()
+            .ok_or_else(|| "each item must be an object with id and text".to_string())?;
+        if let Some(extra) = o
+            .keys()
+            .find(|k| !["id", "text", "reset_on_push", "check"].contains(&k.as_str()))
+        {
+            return Err(format!("an item has an unknown field {extra:?}"));
+        }
+        let id = o
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| {
+                !id.is_empty()
+                    && id.len() <= 60
+                    && id
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            })
+            .ok_or_else(|| {
+                "an item id must be lowercase letters, digits and -, at most 60".to_string()
+            })?;
+        if !seen.insert(id) {
+            return Err(format!("item id {id:?} appears twice"));
+        }
+        if o.contains_key("check") {
+            return Err(format!(
+                "item {id}: check is reserved for items an extension ticks, which a later \
+                 release adds"
+            ));
+        }
+        let text = o
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|t| {
+                !t.is_empty()
+                    && t.chars().count() <= MAX_CHECKLIST_TEXT
+                    && !t.chars().any(char::is_control)
+            })
+            .ok_or_else(|| {
+                format!(
+                    "item {id}: text must be one line of at most {MAX_CHECKLIST_TEXT} characters"
+                )
+            })?;
+        let reset = match o.get("reset_on_push") {
+            None => false,
+            Some(b) => b
+                .as_bool()
+                .ok_or_else(|| format!("item {id}: reset_on_push must be true or false"))?,
+        };
+        out.push(json!({"id": id, "text": text, "reset_on_push": reset}));
+    }
+    Ok(Value::Array(out))
+}
+
 fn label_policy(v: &Value) -> Result<Value, String> {
     let o = object(v, &["mode", "names"])?;
     let mode = field(o, "mode", &["shadow", "live"])?;
@@ -3191,6 +3280,11 @@ impl Effective {
         self.value("delivery.pr_checklist")
             .as_bool()
             .unwrap_or(true)
+    }
+
+    /// `delivery.pr_checklist_items`: the validated list (empty when unset).
+    pub fn pr_checklist_items(&self) -> Value {
+        self.value("delivery.pr_checklist_items")
     }
 
     /// `delivery.write_credential`: `app` (the GitHub App where installed) or `pat`.
@@ -5950,11 +6044,36 @@ mod tests {
     }
 
     #[test]
+    fn checklist_items_are_validated() {
+        let spec = spec("delivery.pr_checklist_items").unwrap();
+        assert_eq!(spec.validate(&json!([])).unwrap(), json!([]));
+        assert_eq!(
+            spec.validate(&json!([{"id": "qa", "text": " QA signed off "}]))
+                .unwrap(),
+            json!([{"id": "qa", "text": "QA signed off", "reset_on_push": false}])
+        );
+        let bad = |v: Value| spec.validate(&v).unwrap_err();
+        assert!(
+            bad(json!([{"id": "qa", "text": "a"}, {"id": "qa", "text": "b"}])).contains("twice")
+        );
+        assert!(bad(json!([{"id": "Q A", "text": "a"}])).contains("lowercase"));
+        let many: Vec<Value> = (0..21)
+            .map(|i| json!({"id": format!("i{i}"), "text": "t"}))
+            .collect();
+        assert!(bad(Value::Array(many)).contains("at most 20"));
+        assert!(bad(json!([{"id": "qa", "text": "x".repeat(121)}])).contains("120"));
+        assert!(
+            bad(json!([{"id": "qa", "text": "t", "check": "extension:ci"}])).contains("reserved")
+        );
+        assert!(bad(json!([{"id": "qa", "text": "t", "color": "red"}])).contains("unknown field"));
+    }
+
+    #[test]
     fn every_key_is_classified_for_files() {
         let gated = KEYS.iter().filter(|s| s.gated).count();
         let never = KEYS.iter().filter(|s| !s.from_file).count();
         let plain = KEYS.iter().filter(|s| s.from_file && !s.gated).count();
-        assert_eq!((gated, never, plain), (41, 8, 43));
+        assert_eq!((gated, never, plain), (41, 8, 44));
         assert!(KEYS.iter().all(|s| s.from_file || !s.gated));
         for key in [
             "delivery.auto_merge_paused",
