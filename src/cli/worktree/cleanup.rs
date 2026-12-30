@@ -420,7 +420,13 @@ fn branch_check(
         .iter()
         .find(|p| p.head_sha.as_deref() == Some(oid.as_str()))
     {
-        Some(_) if oid.len() == 40 || oid.len() == 64 => Ok(oid),
+        // As `delete_branch` will see it once this worktree is gone.
+        Some(_) if oid.len() == 40 || oid.len() == 64 => {
+            if branch_in_use(cx.primary, branch, Some(wt))? {
+                return Err("checked out in another worktree".into());
+            }
+            Ok(oid)
+        }
         _ => Err(format!(
             "its head {} is not the merged PR's head {}",
             &oid[..oid.len().min(12)],
@@ -620,7 +626,11 @@ fn remove(primary: &Path, d: &Decision) -> Result<(), String> {
 /// (git lists those as detached). Rebase `--update-refs` targets are not seen.
 fn branch_in_use(primary: &Path, branch: &str, except: Option<&Path>) -> Result<bool, String> {
     let full = format!("refs/heads/{branch}");
-    let read = |p: PathBuf| std::fs::read_to_string(p).ok().map(|s| s.trim().to_string());
+    let read = |p: PathBuf| {
+        std::fs::read_to_string(p)
+            .ok()
+            .map(|s| s.trim().to_string())
+    };
     Ok(list(primary)?
         .iter()
         .filter(|e| Some(e.path.as_path()) != except)

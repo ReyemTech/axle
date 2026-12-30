@@ -855,3 +855,42 @@ async fn worktree_cleanup_run_keeps_a_branch_another_worktree_is_rebasing() {
         head
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worktree_cleanup_preview_matches_run_for_a_branch_checked_out_elsewhere() {
+    let fx = setup(Arc::new(SystemClock)).await;
+    let head = git(&fx, &fx.repo(), &["rev-parse", "HEAD"]);
+    let id = task(&fx, "merged").await;
+    let wt = managed(&fx, id);
+    let b = short_id(id);
+    workspace(&fx, id, &wt, &b).await;
+    pr(&fx, id, 1, &b, &head, PrState::Merged).await;
+    done(&fx, id).await;
+    let other = fx.root.join("other");
+    git(
+        &fx,
+        &fx.repo(),
+        &["worktree", "add", "-q", "-f", other.to_str().unwrap(), &b],
+    );
+
+    let out = cleanup(&fx, "preview").await;
+    let o = text(&out);
+    assert!(out.status.success(), "{o}");
+    assert!(line(&o, &wt).starts_with("remove"), "{o}");
+    assert!(
+        o.contains(&format!(
+            "branch {b}: keep (checked out in another worktree)"
+        )),
+        "{o}"
+    );
+    let out = cleanup(&fx, "run").await;
+    let o = text(&out);
+    assert!(out.status.success(), "{o}");
+    assert!(
+        o.contains(&format!(
+            "branch {b}: kept (checked out in another worktree)"
+        )),
+        "{o}"
+    );
+    assert_eq!(git(&fx, &fx.repo(), &["rev-parse", &b]), head);
+}
