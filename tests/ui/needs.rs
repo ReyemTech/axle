@@ -4990,6 +4990,20 @@ async fn admission_card(hostile: bool) {
         assert!(cards[0].contains("after 3 queue attempts"));
         assert!(cards[0].contains("<script>alert(1)</script>"));
         assert!(!page.contains("<script>alert(1)</script>"));
+        // Disabling the button must not hide an existing queue refusal.
+        axle::service::settings::set(
+            &*app.state.store,
+            app.clock.now(),
+            SettingScope::Project(project.id),
+            "delivery.allow_ui_merge",
+            &serde_json::json!(false),
+        )
+        .await
+        .unwrap();
+        let page = app.get("/ui/needs", Some(&cookie)).await;
+        let cards = select_texts(&page, "[data-need='ready-to-merge']");
+        assert_eq!(cards.len(), 1);
+        assert!(cards[0].contains("after 3 queue attempts"));
         record("PR #1 added to the merge queue", ActionOutcome::Done).await;
         let page = app.get("/ui/needs", Some(&cookie)).await;
         assert!(select_texts(&page, "[data-need='ready-to-merge']").is_empty());

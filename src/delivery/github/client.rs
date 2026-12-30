@@ -239,7 +239,7 @@ impl MergeMethod {
     }
 }
 
-/// Why GitHub did not merge, in our own words (GitHub's message is not passed on).
+/// Why GitHub did not merge. Only enqueue refusals include sanitized GraphQL detail.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MergeRefused {
     #[error("no merge token is configured (AXL_GITHUB_MERGE_TOKEN)")]
@@ -257,8 +257,10 @@ pub enum MergeRefused {
     QueueRequired,
     #[error("GitHub did not add the pull request to its merge queue")]
     QueueRefused,
-    #[error("GitHub is still processing the pull request's merge queue request")]
-    QueuePending,
+    #[error("GitHub did not add the pull request to its merge queue: {0}")]
+    QueuePending(String),
+    #[error("GitHub refused queue admission: {0}")]
+    QueueBlocked(String),
     #[error("GitHub refused the merge (403): the merge token may not merge in this repository")]
     Forbidden,
     /// `Forbidden` for a credential other than the env merge token, named.
@@ -1934,9 +1936,9 @@ impl GithubClient {
                 other => MergeRefused::Gh(other),
             })?;
         if !body.errors.is_empty() {
-            let words: Vec<&str> = body.errors.iter().map(|e| e.message.as_str()).collect();
-            log_enqueue_refusal(repo, node_id, &words.join("; "));
-            return Err(enqueue_refusal(&body.errors));
+            let refusal = enqueue_refusal(&body.errors);
+            log_enqueue_refusal(repo, node_id, &refusal.to_string());
+            return Err(refusal);
         }
         let entry = body
             .data
@@ -2456,9 +2458,7 @@ fn valid_sha(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Classify GraphQL enqueue errors using only stable codes and expected-head wording.
-/// GitHub's own words for a refused enqueue, once per refusal: the engine's records keep
-/// only the class. Peer-controlled text, so defused and kept to one line.
+/// Log the same bounded refusal the engine records.
 fn log_enqueue_refusal(repo: &RepoRef, node_id: &str, words: &str) {
     let words = crate::shared::protocol::defuse(words);
     eprintln!(
@@ -2469,44 +2469,107 @@ fn log_enqueue_refusal(repo: &RepoRef, node_id: &str, words: &str) {
     );
 }
 
+/// Keep GitHub text to one line and out of Axle's protocol and ledger markers.
+/// Drop credential-bearing tails before limiting the displayed reason.
+fn admission_detail(message: &str) -> String {
+    use crate::shared::protocol::{defuse, invisible};
+    let clean: String = message
+        .chars()
+        .filter(|&c| !invisible(c))
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let line = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = line.to_ascii_lowercase();
+    let cut = [
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "bearer ",
+        "authorization:",
+        "token=",
+        "token:",
+        "token ",
+        "authorization=",
+        "password:",
+        "secret:",
+        "password=",
+        "secret=",
+        "://",
+    ]
+    .iter()
+    .filter_map(|prefix| lower.find(prefix))
+    .min();
+    let safe = match cut {
+        Some(i) => format!("{}[redacted]", &line[..i]),
+        None => line,
+    };
+    let safe = defuse(&safe).replace("[axl:", "(axl:");
+    safe.chars().take(320).collect()
+}
+
 fn enqueue_refusal(errors: &[GqlError]) -> MergeRefused {
-    if errors
-        .iter()
-        .any(|error| error.kind.as_deref() == Some("FORBIDDEN"))
-    {
-        return MergeRefused::Forbidden;
-    }
-    if errors
-        .iter()
-        .any(|error| error.kind.as_deref() == Some("NOT_FOUND"))
-    {
-        return MergeRefused::NoAccess;
-    }
-    if errors.iter().any(|error| {
-        let message = error.message.to_ascii_lowercase();
+    // A stale head is never a refusal of the newly pushed commit.
+    if errors.iter().any(|e| {
+        let message = e.message.to_ascii_lowercase();
         message.contains("expected head")
             || message.contains("head oid")
             || message.contains("expectedheadoid")
     }) {
-        MergeRefused::HeadMoved
-    } else {
-        errors
-            .iter()
-            .find_map(|error| match enqueue_message_refusal(&error.message) {
-                MergeRefused::QueuePending => Some(MergeRefused::QueuePending),
-                _ => None,
-            })
-            .unwrap_or(MergeRefused::QueueRefused)
+        return MergeRefused::HeadMoved;
     }
-}
-
-fn enqueue_message_refusal(message: &str) -> MergeRefused {
-    let message = message.to_ascii_lowercase();
-    if message.contains("still processing") || message.contains("not added to the merge queue") {
-        MergeRefused::QueuePending
-    } else {
-        MergeRefused::QueueRefused
+    // A generic pending message may accompany a more specific denial.
+    for error in errors {
+        let message = error.message.to_ascii_lowercase();
+        let denied = matches!(
+            error.kind.as_deref(),
+            Some("FORBIDDEN" | "NOT_FOUND" | "UNAUTHORIZED")
+        );
+        let blocked = [
+            "permission denied",
+            "does not have permission",
+            "do not have permission",
+            "requires write permission",
+            "not authorized",
+            "not permitted",
+            "forbidden",
+            "branch rules require",
+            "branch protection rule",
+            "branch rules prohibit",
+            "repository rules prohibit",
+            "ruleset violation",
+            "repository rule violation",
+            "required approvals",
+            "requires approval",
+            "merge queue is disabled",
+            "merge queue is not enabled",
+            "merge queue is not configured",
+            "merge queue is not supported",
+            "merge queue is not allowed",
+            "merge queue is not active",
+            "does not have a merge queue",
+        ]
+        .iter()
+        .any(|phrase| message.contains(phrase));
+        if denied || blocked {
+            let detail = admission_detail(&error.message);
+            return if !detail.is_empty() {
+                MergeRefused::QueueBlocked(detail)
+            } else if error.kind.as_deref() == Some("NOT_FOUND") {
+                MergeRefused::NoAccess
+            } else {
+                MergeRefused::Forbidden
+            };
+        }
     }
+    errors
+        .iter()
+        .rev()
+        .map(|e| admission_detail(&e.message))
+        .find(|s| !s.is_empty())
+        .map_or(MergeRefused::QueueRefused, MergeRefused::QueuePending)
 }
 
 /// Whether an async merge request's `failed` message says the base branch merges through a
@@ -2689,18 +2752,33 @@ mod tests {
 
     #[test]
     fn enqueue_refusal_distinguishes_transient_queue_messages() {
+        let refusal = |s: &str| {
+            enqueue_refusal(&[GqlError {
+                kind: None,
+                message: s.into(),
+            }])
+        };
+        for message in [
+            "Pull request is still processing",
+            "Pull request was not added to the merge queue",
+            "Something went wrong",
+        ] {
+            assert_eq!(refusal(message), MergeRefused::QueuePending(message.into()));
+        }
+        assert!(matches!(
+            refusal("Base branch rules require approval"),
+            MergeRefused::QueueBlocked(_)
+        ));
         assert_eq!(
-            enqueue_message_refusal("Pull request is still processing"),
-            MergeRefused::QueuePending
+            refusal("Expected head oid changed"),
+            MergeRefused::HeadMoved
         );
+        assert_eq!(refusal(""), MergeRefused::QueueRefused);
         assert_eq!(
-            enqueue_message_refusal("Pull request was not added to the merge queue"),
-            MergeRefused::QueuePending
+            admission_detail("Oops\nAuthorization: Bearer abc"),
+            "Oops [redacted]"
         );
-        assert_eq!(
-            enqueue_message_refusal("Base branch rules require approval"),
-            MergeRefused::QueueRefused
-        );
+        assert_eq!(admission_detail(&"é".repeat(400)).chars().count(), 320);
     }
 
     #[test]
